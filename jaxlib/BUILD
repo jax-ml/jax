@@ -1225,6 +1225,7 @@ cc_library(
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/pjrt:exceptions",
+        "@xla//xla/pjrt:host_callback",
         "@xla//xla/pjrt:host_memory_spaces",
         "@xla//xla/pjrt:lru_cache",
         "@xla//xla/pjrt:mlir_to_hlo",

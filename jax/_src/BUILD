@@ -1770,3 +1770,17 @@ py_library(
         "//jax/_src/lib",
     ],
 )
+
+py_library(
+    name = "xla_debug_log",
+    srcs = ["xla_debug_log.py"],
+    deps = [
+        ":ad",
+        ":batching",
+        ":core",
+        ":debugging",
+        ":effects",
+        ":mlir",
+        "//jax/_src/lib",
+    ] + py_deps("numpy"),
+)

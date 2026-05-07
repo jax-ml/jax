@@ -150,3 +150,7 @@ custom_derivatives_allowed_effects.add_type(ErrorEffect)
 remat_allowed_effects.add_type(ErrorEffect)
 
 partial_eval_kept_effects: EffectTypeSet = EffectTypeSet()
+# Effects that allocate per-lowering-site state (such as unique HLO output
+# callback IDs) and therefore forbid reusing cached MLIR FuncOp or pjit
+# lowerings across distinct call sites within a module.
+non_cacheable_effects: EffectTypeSet = EffectTypeSet()
