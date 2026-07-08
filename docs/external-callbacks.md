@@ -58,7 +58,7 @@ def f(x):
 result = f(2)
 ```
 
-This works by passing the runtime value of `y` as a CPU {class}`jax.Array` back to the host process, where the host can print it.
+This works by passing the runtime value of `y` as a CPU {class}`jax.Array` back to the host process, where the host can print it. Note that if you pass a sharded value to a callback, your callback function will see the value resharded to a single device.
 
 (external-callbacks-flavors-of-callback)=
 ## Flavors of callback
