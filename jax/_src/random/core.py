@@ -20,6 +20,7 @@ import math
 from operator import index
 import typing
 import warnings
+from contextlib import nullcontext
 
 import numpy as np
 
@@ -1941,7 +1942,10 @@ def beta(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``a`` and ``b``. The default
       (None) produces a result shape by broadcasting ``a`` and ``b``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``a`` and ``b`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     method: optional, the sampling algorithm to use, either ``'exact'`` (the
       default) or ``'approximate'``. The ``'exact'`` method is a rejection
       sampler. The ``'approximate'`` method is loop-free and faster but carries
@@ -1964,14 +1968,19 @@ def beta(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   if method not in {'exact', 'approximate'}:
     raise ValueError("method argument to `beta` must be one of "
                      f"{{'exact', 'approximate'}}, got {method!r}")
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `beta` must be a float "
                      f"dtype, got {dtype}")
-  _check_all_safe_to_cast("beta", dtype, a, b)
   shape = _check_broadcast_shapes("beta", shape, a, b)
   out_sharding = canonicalize_sharding(out_sharding, "beta")
+  with cxt:
+    _check_all_safe_to_cast("beta", dtype, a, b)
   return _beta(key, a, b, method, shape, dtype, out_sharding)
 
 
@@ -2084,7 +2093,10 @@ def dirichlet(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       ``alpha.shape[:-1]``. The default (None) produces a result shape equal to
       ``alpha.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``alpha`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: Optional. Specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -2100,14 +2112,20 @@ def dirichlet(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``alpha.shape``.
   """
   key, _ = _check_prng_key("dirichlet", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `dirichlet` must be a float "
                      f"dtype, got {dtype}")
-  if shape is not None:
-    shape = core.canonicalize_shape(shape)
+  alpha = jnp.asarray(alpha)
+  shape = _check_broadcast_shapes("dirichlet", shape, np.empty(alpha.shape[:-1]))
   out_sharding = canonicalize_sharding(out_sharding, "dirichlet")
+  with cxt:
+    _check_all_safe_to_cast("dirichlet", dtype, alpha)
   return _dirichlet(key, alpha, shape, dtype, out_sharding)
 
 
@@ -2118,11 +2136,6 @@ def _dirichlet(key: Key, alpha, shape, dtype, out_sharding=None) -> Array:
   if not np.ndim(alpha) >= 1:
     msg = "dirichlet requires alpha.ndim >= 1, got alpha.ndim == {}"
     raise ValueError(msg.format(np.ndim(alpha)))
-
-  if shape is None:
-    shape = np.shape(alpha)[:-1]
-  else:
-    _check_shape("dirichlet", shape, np.shape(alpha)[:-1])
 
   alpha = lax.convert_element_type(alpha, dtype)
   out_shape = shape + np.shape(alpha)[-1:]
@@ -3655,7 +3668,10 @@ def pareto(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``b``. The default (None)
       produces a result shape equal to ``b.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``b`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: Optional. Specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -3670,13 +3686,18 @@ def pareto(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``b.shape``.
   """
   key, _ = _check_prng_key("pareto", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `pareto` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("pareto", shape, b)
-  _check_all_safe_to_cast("pareto", dtype, b)
+  with cxt:
+    _check_all_safe_to_cast("pareto", dtype, b)
   out_sharding = canonicalize_sharding(out_sharding, "pareto")
   return _pareto(key, b, shape, dtype, out_sharding)
 
@@ -3713,7 +3734,10 @@ def t(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``df``. The default (None)
       produces a result shape equal to ``df.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``df`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: Optional. Specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -3728,13 +3752,18 @@ def t(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``df.shape``.
   """
   key, _ = _check_prng_key("t", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `t` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("t", shape, df)
-  _check_all_safe_to_cast("t", dtype, df)
+  with cxt:
+    _check_all_safe_to_cast("t", dtype, df)
   out_sharding = canonicalize_sharding(out_sharding, "t")
   return _t(key, df, shape, dtype, out_sharding)
 
@@ -3782,7 +3811,10 @@ def chisquare(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``df``. The default (None)
       produces a result shape equal to ``df.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``df`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     method: optional, the sampling algorithm to use, either ``'exact'`` (the
       default) or ``'approximate'``. The ``'exact'`` method is a rejection
       sampler. The ``'approximate'`` method is loop-free and faster but carries
@@ -3805,13 +3837,18 @@ def chisquare(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   if method not in {"exact", "approximate"}:
     raise ValueError("method argument to `chisquare` must be one of "
                      f"{{'exact', 'approximate'}}, got {method!r}")
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `chisquare` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("chisquare", shape, df)
-  _check_all_safe_to_cast("chisquare", dtype, df)
+  with cxt:
+    _check_all_safe_to_cast("chisquare", dtype, df)
   out_sharding = canonicalize_sharding(out_sharding, "chisquare")
   return _chisquare(key, df, method, shape, dtype, out_sharding)
 
@@ -3858,7 +3895,10 @@ def f(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       The default (None) produces a result shape equal to ``dfnum.shape``,
       and ``dfden.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``dfnum`` and ``dfden`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: optional, specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -3873,13 +3913,18 @@ def f(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``df.shape``.
   """
   key, _ = _check_prng_key("f", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `f` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("f", shape, dfnum, dfden)
-  _check_all_safe_to_cast("f", dtype, dfnum, dfden)
+  with cxt:
+    _check_all_safe_to_cast("f", dtype, dfnum, dfden)
   out_sharding = canonicalize_sharding(out_sharding, "f")
   return _f(key, dfnum, dfden, shape, dtype, out_sharding)
 
@@ -4307,7 +4352,10 @@ def rayleigh(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``scale``. The default (None)
       produces a result shape equal to ``scale.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``scale`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: Optional. Specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -4322,13 +4370,18 @@ def rayleigh(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``scale.shape``.
   """
   key, _ = _check_prng_key("rayleigh", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `rayleigh` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("rayleigh", shape, scale)
-  _check_all_safe_to_cast("rayleigh", dtype, scale)
+  with cxt:
+    _check_all_safe_to_cast("rayleigh", dtype, scale)
   out_sharding = canonicalize_sharding(out_sharding, "rayleigh")
   return _rayleigh(key, scale, shape, dtype, out_sharding)
 
@@ -4371,7 +4424,10 @@ def wald(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       shape. Must be broadcast-compatible with ``mean``. The default
       (None) produces a result shape equal to ``np.shape(mean)``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``mean`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: optional, specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -4386,13 +4442,18 @@ def wald(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``mean.shape``.
   """
   key, _ = _check_prng_key("wald", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `wald` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("wald", shape, mean)
-  _check_all_safe_to_cast("wald", dtype, mean)
+  with cxt:
+    _check_all_safe_to_cast("wald", dtype, mean)
   out_sharding = canonicalize_sharding(out_sharding, "wald")
   return _wald(key, mean, shape, dtype, out_sharding)
 
@@ -4511,7 +4572,10 @@ def triangular(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       The default (None) produces a result shape equal to ``left.shape``, ``mode.shape``
       and ``right.shape``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``left``, ``mode`` and ``right`` will be seen as
+      explicit. If left unspecified, type promotion will be seen as implicit,
+      and may fail if `jax_numpy_dtype_promotion='strict'`.
     out_sharding: optional, specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -4526,13 +4590,18 @@ def triangular(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``left.shape``, ``mode.shape`` and ``right.shape``.
   """
   key, _ = _check_prng_key("triangular", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `triangular` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("triangular", shape, left, mode, right)
-  _check_all_safe_to_cast("triangular", dtype, left, mode, right)
+  with cxt:
+    _check_all_safe_to_cast("triangular", dtype, left, mode, right)
   out_sharding = canonicalize_sharding(out_sharding, "triangular")
   return _triangular(key, left, mode, right, shape, dtype, out_sharding)
 
@@ -4581,7 +4650,10 @@ def lognormal(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     shape: optional, a tuple of nonnegative integers specifying the result
       shape. The default (None) produces a result shape equal to ``()``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      type promotion of ``sigma`` will be seen as explicit. If
+      left unspecified, type promotion will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     out_sharding: optional, specifies how the output array should be sharded
       across devices in multi-device computation. Can be a
       :class:`~jax.sharding.NamedSharding`, a :class:`~jax.sharding.PartitionSpec`
@@ -4595,12 +4667,17 @@ def lognormal(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     A random array with the specified dtype and with shape given by ``shape``.
   """
   key, _ = _check_prng_key("lognormal", key)
+  if dtype is not None:
+    cxt = config.numpy_dtype_promotion('standard')
+  else:
+    cxt = nullcontext()
   dtype = dtypes.check_and_canonicalize_user_dtype(float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.inexact):
     raise ValueError(f"dtype argument to `lognormal` must be a float or complex dtype, "
                     f"got {dtype}")
   shape = _check_broadcast_shapes("lognormal", shape, sigma)
-  _check_all_safe_to_cast("lognormal", dtype, sigma)
+  with cxt:
+    _check_all_safe_to_cast("lognormal", dtype, sigma)
   out_sharding = canonicalize_sharding(out_sharding, "lognormal")
   return _lognormal(key, sigma, shape, dtype, out_sharding)
 
