@@ -270,7 +270,7 @@ class RandomOutShardingTest(RandomTestBase):
 
 _DTYPE_CASES = [
     ('beta', float, lambda key, dtype: random.beta(key, np.float16(0.5), np.float16(0.5), shape=(10,), dtype=dtype)),
-    # ('binomial', float, lambda key, dtype: random.binomial(key, np.float16(10.), np.float16(0.5), shape=(10,), dtype=dtype)),
+    ('binomial', float, lambda key, dtype: random.binomial(key, np.float16(10.), np.float16(0.5), shape=(10,), dtype=dtype)),
     ('chisquare', float, lambda key, dtype: random.chisquare(key, np.float16(2.0), shape=(10,), dtype=dtype)),
     ('dirichlet', float, lambda key, dtype: random.dirichlet(key, np.ones(3, np.float16), shape=(10,), dtype=dtype)),
     # ('double_sided_maxwell', float, lambda key, dtype: random.double_sided_maxwell(key, loc=np.float16(0.), scale=np.float16(1.), shape=(10,), dtype=dtype)),
@@ -2001,7 +2001,14 @@ class DistributionsTest(RandomTestBase):
     key = jax.random.key(0)
     n = jax.numpy.float16(100)
     p = jax.numpy.float16(0.5)
-    jax.random.binomial(key, n, p)  # doesn't error
+    # An explicit dtype makes the cast of n and p explicit, so it is allowed
+    # even under strict promotion.
+    jax.random.binomial(key, n, p, dtype='float32')  # doesn't error
+    # Without one, reaching the default dtype is an implicit promotion.
+    with self.assertRaises(dtypes.TypePromotionError):
+      jax.random.binomial(key, n, p)
+    with jax.numpy_dtype_promotion('standard'):
+      jax.random.binomial(key, n, p)  # doesn't error
 
   def testMultinomialExample(self):
     key = random.key(0)

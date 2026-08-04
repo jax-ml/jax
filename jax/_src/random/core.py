@@ -4799,10 +4799,6 @@ def _binomial(key: Key, count, prob, shape, dtype) -> Array:
   # https://github.com/tensorflow/tensorflow/blob/v2.2.0-rc3/tensorflow/core/kernels/random_binomial_op.cc
   # and tensorflow_probability.substrates.jax.distributions.Binomial
   # For n * p < 10, we use the binomial inverse algorithm; otherwise btrs.
-  if shape is None:
-    shape = jnp.broadcast_shapes(np.shape(count), np.shape(prob))
-  else:
-    _check_shape("binomial", shape, np.shape(count), np.shape(prob))
   (prob,) = promote_dtypes_inexact(prob)
   count = lax.convert_element_type(count, prob.dtype)
   count = jnp.broadcast_to(count, shape)
@@ -4888,14 +4884,18 @@ def binomial(
   """
   key, _ = _check_prng_key("binomial", key)
   check_arraylike("binomial", n, p)
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(
         f"dtype argument to `binomial` must be a float dtype, got {dtype}"
       )
-  if shape is not None:
-    shape = core.canonicalize_shape(shape)
+  shape = _check_broadcast_shapes("binomial", shape, n, p)
+  if implicit_dtype:
+    _check_all_safe_to_promote("binomial", dtype, n, p)
+  else:
+    _check_all_safe_to_cast("binomial", dtype, n, p)
   return _binomial(key, n, p, shape, dtype)
 
 
