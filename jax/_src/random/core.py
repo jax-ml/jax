@@ -20,7 +20,6 @@ import math
 from operator import index
 import typing
 import warnings
-from contextlib import nullcontext
 
 import numpy as np
 
@@ -86,10 +85,23 @@ def _check_broadcast_shapes(name: str, shape: tuple | Shape | None, *args: Array
   return shape
 
 
-def _check_all_safe_to_cast(name: str, dtype: DTypeLike, *args):
+def _check_all_safe_to_promote(name: str, dtype: DTypeLike, *args):
   for arg in args:
     if not dtypes.safe_to_cast(arg, dtype):
       raise dtypes.TypePromotionError(f"In arguments to {name}, cannot safely cast argument of type {jnp.asarray(arg).dtype} to {dtype}")
+
+
+def _check_all_safe_to_cast(name: str, dtype: DTypeLike, *args):
+  # Like _check_all_safe_to_promote, but only asks whether the cast is lossless,
+  # without consulting jax_numpy_dtype_promotion: an explicitly-requested dtype
+  # is not an implicit promotion, so it must not fail under strict promotion.
+  # Weakly-typed arguments carry no dtype of their own and are always castable.
+  for arg in args:
+    if dtypes.is_weakly_typed(arg):
+      continue
+    arg_dtype = dtypes.dtype(arg)
+    if not dtypes.can_cast(arg_dtype, dtype, casting='safe'):
+      raise dtypes.TypePromotionError(f"In arguments to {name}, cannot safely cast argument of type {arg_dtype} to {dtype}")
 
 
 def _isnan(x: ArrayLike) -> Array:
@@ -1968,10 +1980,7 @@ def beta(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   if method not in {'exact', 'approximate'}:
     raise ValueError("method argument to `beta` must be one of "
                      f"{{'exact', 'approximate'}}, got {method!r}")
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
@@ -1979,7 +1988,9 @@ def beta(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("beta", shape, a, b)
   out_sharding = canonicalize_sharding(out_sharding, "beta")
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("beta", dtype, a, b)
+  else:
     _check_all_safe_to_cast("beta", dtype, a, b)
   return _beta(key, a, b, method, shape, dtype, out_sharding)
 
@@ -2112,10 +2123,7 @@ def dirichlet(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``alpha.shape``.
   """
   key, _ = _check_prng_key("dirichlet", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
@@ -2124,7 +2132,9 @@ def dirichlet(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   alpha = jnp.asarray(alpha)
   shape = _check_broadcast_shapes("dirichlet", shape, np.empty(alpha.shape[:-1]))
   out_sharding = canonicalize_sharding(out_sharding, "dirichlet")
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("dirichlet", dtype, alpha)
+  else:
     _check_all_safe_to_cast("dirichlet", dtype, alpha)
   return _dirichlet(key, alpha, shape, dtype, out_sharding)
 
@@ -3686,17 +3696,16 @@ def pareto(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``b.shape``.
   """
   key, _ = _check_prng_key("pareto", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `pareto` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("pareto", shape, b)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("pareto", dtype, b)
+  else:
     _check_all_safe_to_cast("pareto", dtype, b)
   out_sharding = canonicalize_sharding(out_sharding, "pareto")
   return _pareto(key, b, shape, dtype, out_sharding)
@@ -3752,17 +3761,16 @@ def t(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``df.shape``.
   """
   key, _ = _check_prng_key("t", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `t` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("t", shape, df)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("t", dtype, df)
+  else:
     _check_all_safe_to_cast("t", dtype, df)
   out_sharding = canonicalize_sharding(out_sharding, "t")
   return _t(key, df, shape, dtype, out_sharding)
@@ -3837,17 +3845,16 @@ def chisquare(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   if method not in {"exact", "approximate"}:
     raise ValueError("method argument to `chisquare` must be one of "
                      f"{{'exact', 'approximate'}}, got {method!r}")
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `chisquare` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("chisquare", shape, df)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("chisquare", dtype, df)
+  else:
     _check_all_safe_to_cast("chisquare", dtype, df)
   out_sharding = canonicalize_sharding(out_sharding, "chisquare")
   return _chisquare(key, df, method, shape, dtype, out_sharding)
@@ -3913,17 +3920,16 @@ def f(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``df.shape``.
   """
   key, _ = _check_prng_key("f", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `f` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("f", shape, dfnum, dfden)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("f", dtype, dfnum, dfden)
+  else:
     _check_all_safe_to_cast("f", dtype, dfnum, dfden)
   out_sharding = canonicalize_sharding(out_sharding, "f")
   return _f(key, dfnum, dfden, shape, dtype, out_sharding)
@@ -4370,17 +4376,16 @@ def rayleigh(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``scale.shape``.
   """
   key, _ = _check_prng_key("rayleigh", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `rayleigh` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("rayleigh", shape, scale)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("rayleigh", dtype, scale)
+  else:
     _check_all_safe_to_cast("rayleigh", dtype, scale)
   out_sharding = canonicalize_sharding(out_sharding, "rayleigh")
   return _rayleigh(key, scale, shape, dtype, out_sharding)
@@ -4442,17 +4447,16 @@ def wald(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``mean.shape``.
   """
   key, _ = _check_prng_key("wald", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `wald` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("wald", shape, mean)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("wald", dtype, mean)
+  else:
     _check_all_safe_to_cast("wald", dtype, mean)
   out_sharding = canonicalize_sharding(out_sharding, "wald")
   return _wald(key, mean, shape, dtype, out_sharding)
@@ -4590,17 +4594,16 @@ def triangular(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by ``left.shape``, ``mode.shape`` and ``right.shape``.
   """
   key, _ = _check_prng_key("triangular", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError("dtype argument to `triangular` must be a float "
                      f"dtype, got {dtype}")
   shape = _check_broadcast_shapes("triangular", shape, left, mode, right)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("triangular", dtype, left, mode, right)
+  else:
     _check_all_safe_to_cast("triangular", dtype, left, mode, right)
   out_sharding = canonicalize_sharding(out_sharding, "triangular")
   return _triangular(key, left, mode, right, shape, dtype, out_sharding)
@@ -4667,16 +4670,15 @@ def lognormal(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     A random array with the specified dtype and with shape given by ``shape``.
   """
   key, _ = _check_prng_key("lognormal", key)
-  if dtype is not None:
-    cxt = config.numpy_dtype_promotion('standard')
-  else:
-    cxt = nullcontext()
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.inexact):
     raise ValueError(f"dtype argument to `lognormal` must be a float or complex dtype, "
                     f"got {dtype}")
   shape = _check_broadcast_shapes("lognormal", shape, sigma)
-  with cxt:
+  if implicit_dtype:
+    _check_all_safe_to_promote("lognormal", dtype, sigma)
+  else:
     _check_all_safe_to_cast("lognormal", dtype, sigma)
   out_sharding = canonicalize_sharding(out_sharding, "lognormal")
   return _lognormal(key, sigma, shape, dtype, out_sharding)
