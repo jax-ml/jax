@@ -1703,19 +1703,23 @@ def truncated_normal(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     ``shape`` is not None, or else by broadcasting ``lower`` and ``upper``.
     Returns values in the open interval ``(lower, upper)``.
   """
-  if shape is not None:
-    shape = core.canonicalize_shape(shape)
+  shape = _check_broadcast_shapes("truncated_normal", shape, lower, upper)
   if mode not in ("low", "high"):
     raise ValueError(
         f"Must provide valid mode for truncated_normal, got: {mode}"
     )
   key, _ = _check_prng_key("truncated_normal", key)
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `truncated_normal` must be a float "
                      f"dtype, got {dtype}")
   out_sharding = canonicalize_sharding(out_sharding, "truncated_normal")
+  if implicit_dtype:
+    _check_all_safe_to_promote("truncated_normal", dtype, lower, upper)
+  else:
+    _check_all_safe_to_cast("truncated_normal", dtype, lower, upper)
   return _truncated_normal(
       key, lower, upper, shape, dtype, mode, out_sharding)
 
