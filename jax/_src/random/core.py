@@ -718,7 +718,7 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
 
 
 def uniform(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
-            shape: Shape = (),
+            shape: Shape | None = None,
             dtype: DTypeLikeFloat | None = None,
             minval: RealArray = 0.,
             maxval: RealArray = 1.,
@@ -729,9 +729,13 @@ def uniform(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   Args:
     key: a PRNG key used as the random key.
     shape: optional, a tuple of nonnegative integers representing the result
-      shape. Default ().
+      shape. If ``None``, the result will broadcast the shapes of ``minval``
+      and ``maxval``.
     dtype: optional, a float dtype for the returned values (default float64 if
-      jax_enable_x64 is true, otherwise float32).
+      jax_enable_x64 is true, otherwise float32). If this argument is specified,
+      any type promotions of ``minval`` or ``maxval`` will be seen as explicit. If
+      left unspecified, type promotions will be seen as implicit, and may fail if
+      `jax_numpy_dtype_promotion='strict'`.
     minval: optional, a minimum (inclusive) value broadcast-compatible with shape for the range (default 0).
     maxval: optional, a maximum (exclusive) value broadcast-compatible with shape for the range (default 1).
     out_sharding: Optional. Specifies how the output array should be sharded
@@ -747,13 +751,18 @@ def uniform(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
     A random array with the specified shape and dtype.
   """
   key, _ = _check_prng_key("uniform", key)
+  implicit_dtype = dtype is None
   dtype = dtypes.check_and_canonicalize_user_dtype(
       float if dtype is None else dtype)
-  shape = core.canonicalize_shape(shape)
+  shape = _check_broadcast_shapes("uniform", shape, minval, maxval)
   if not dtypes.issubdtype(dtype, np.floating):
     raise ValueError(f"dtype argument to `uniform` must be a float dtype, "
                      f"got {dtype}")
   out_sharding = canonicalize_sharding(out_sharding, "uniform")
+  if implicit_dtype:
+    _check_all_safe_to_promote("uniform", dtype, minval, maxval)
+  else:
+    _check_all_safe_to_cast("uniform", dtype, minval, maxval)
   return _uniform(key, minval, maxval, shape, dtype, out_sharding)
 
 
