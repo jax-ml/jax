@@ -165,6 +165,26 @@ def run_on_sm80(method):
   return method
 
 
+# The transforms that put a float32 copy on the tiled (swizzled) cp.async path.
+_TILED_F32 = (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128))
+
+# (name, operand shape, block shape, transforms) for the pre-Hopper cp.async
+# out-of-bounds tests. In each case the block overhangs the operand, so the
+# copy has to be bounded rather than promised in bounds.
+_OOB_ZERO_FILL_CASES = (
+    # The block overhangs by a whole row, so the transfers covering it are
+    # entirely out of bounds and copy no bytes at all.
+    ("whole_rows", (3, 128), (4, 128), ()),
+    # The bound falls *inside* a transfer: 386 is not a multiple of the
+    # 4-element vector, so one transfer is partly valid and the hardware
+    # zero-fills the rest of it.
+    ("split_transfer", (386,), (512,), ()),
+    # The tiled (swizzled) path. Rows of a tile are strided in GMEM, so the
+    # row bound has to be checked per row rather than as a flat byte count.
+    ("tiled_whole_rows", (60, 64), (64, 64), _TILED_F32),
+)
+
+
 class PallasTest(jtu.JaxTestCase, metaclass=PallasTestMetaclass):
   LOWERING_SEMANTICS: ClassVar[plgpu.LoweringSemantics]
 
@@ -9555,24 +9575,68 @@ class PipelineTest(PallasTest):
     x = jax.random.uniform(jax.random.key(0), (m, n)).astype(dtype)
     np.testing.assert_allclose(kernel(x), x.sum(0, keepdims=True), rtol=1e-6)
 
+  @parameterized.named_parameters(*_OOB_ZERO_FILL_CASES)
   @run_on_sm80
-  def test_emit_in_specs_only_requires_in_bounds(self):
+  def test_emit_in_specs_out_of_bounds_zero_fill(
+      self, shape, block, transforms
+  ):
     if jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("cp.async OOB constraint is pre-Hopper only")
 
-    n = 128
+    def kernel(x_gmem, o_gmem):
+      # The output covers the whole (overhanging) block, so nothing but the
+      # pipelined input copy can go out of bounds.
+      def body(_, x_smem):
+        o_gmem[...] = x_smem[...] * 2.0
 
-    @self.kernel()
-    def kernel(x_gmem):
       plgpu.emit_pipeline(
-          lambda _, x_smem: None,
-          in_specs=[plgpu.BlockSpec((4, n), lambda i: (i, 0))],
-          grid=(2,),
+          body,
+          in_specs=[
+              plgpu.BlockSpec(
+                  block,
+                  lambda i: (i, *(0,) * (len(block) - 1)),
+                  oob_fill_mode=plgpu.OOBFillMode.ZEROS,
+                  transforms=transforms,
+              )
+          ],
+          grid=(1,),
       )(x_gmem)
 
-    x = jnp.zeros((6, n), dtype=jnp.float32)
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    f = self.kernel(kernel, out_type=jax.ShapeDtypeStruct(block, jnp.float32))
+    expected = np.zeros(block, np.float32)
+    expected[tuple(slice(s) for s in shape)] = np.asarray(x) * 2.0
+    np.testing.assert_array_equal(f(x), expected)
 
-    with self.assertRaisesRegex(NotImplementedError, "provably in bounds"):
+  @run_on_sm80
+  def test_copy_gmem_to_smem_minor_dim_overhang_unsupported(self):
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (8, 100), (8, 128)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # A dynamic start, so the slice reaches the cp.async bounds check rather
+      # than being rejected as statically out of bounds first.
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[:, pl.ds(jax.lax.axis_index("g"), block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(
+        Exception, "only the leading dimension may overhang"
+    ):
       kernel(x)
 
   @parameterized.product(num_steps=[0, 1, 5, 100], max_concurrent_steps=[2, 3])
