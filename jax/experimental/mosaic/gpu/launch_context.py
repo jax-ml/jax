@@ -1657,6 +1657,19 @@ class LaunchContext:
         gmem_offset = arith.divui(gmem_offset, c(offset_scale, index))
       gmem_offset = arith.index_castui(i64, gmem_offset)
 
+      # ``gmem_offset`` recovers the linear offset of the slice origin by
+      # dotting the transformed indices with the transformed strides. Doing the
+      # same with the strides of a unit vector along one logical dimension
+      # instead recovers that dimension's base index.
+      # Only valid before the squeeze below, which rebinds
+      # ``untransformed_gmem_ref_ty``.
+      def base_index(dim, rank=untransformed_gmem_ref_ty.rank):
+        strides = [0] * rank
+        strides[dim] = 1
+        for t in gmem_transform:
+          strides = t.transform_strides(strides)
+        return utils.dyn_dot(dyn_base_indices, [c(s, index) for s in strides])
+
       # ``sliced_dims`` and ``squeezed_offset`` are used by the bounded
       # transfers below, which run whether or not anything was squeezed.
       sliced_dims = [
@@ -1863,10 +1876,10 @@ class LaunchContext:
           )
       else:
         assert swizzle is not None
-        if bound_transfers:
+        if bound_transfers and offset_scale > 1:
           raise NotImplementedError(
-              "Out-of-bounds handling for tiled CP_ASYNC copies is not"
-              " implemented"
+              "Out-of-bounds handling for tiled CP_ASYNC copies of sub-byte"
+              " types is not implemented"
           )
         swizzle_elems = 8 * swizzle // element_bitwidth
         tiling = (8, swizzle_elems)
@@ -1875,20 +1888,28 @@ class LaunchContext:
         layout = fa.tiled_copy_smem_gmem_layout(
             *smem_ref_ty.shape[-4:-2], swizzle, element_bitwidth  # pyrefly: ignore[bad-argument-count]
         )
-        dst_tiled_strides = [
-            arith.constant(i32, s)
-            for s in layout.tiling.tile_strides(
-                tuple(untransformed_gmem_strides)
-            )[untransformed_gmem_ref_ty.rank :]
-        ]
-        lane_offset = utils.dyn_dot(layout.lane_indices(), dst_tiled_strides)
-        warp_offset = utils.dyn_dot(layout.warp_indices(), dst_tiled_strides)
+        if untransformed_gmem_ref_ty.rank != 2:
+          raise NotImplementedError("Only 2D copies implemented")
+        # Bound outside the closure: ``layout`` is assigned in both branches
+        # of this copy, so inside a nested function it widens back to the union
+        # of their types and loses ``tiling``.
+        layout_tiling = layout.tiling
+        def tiled_strides(strides):
+          return [
+              arith.constant(i32, s)
+              for s in layout_tiling.tile_strides(tuple(strides))[
+                  untransformed_gmem_ref_ty.rank :
+              ]
+          ]
+        dst_tiled_strides = tiled_strides(untransformed_gmem_strides)
+        lane_indices = layout.lane_indices()
+        warp_indices = layout.warp_indices()
+        lane_offset = utils.dyn_dot(lane_indices, dst_tiled_strides)
+        warp_offset = utils.dyn_dot(warp_indices, dst_tiled_strides)
         dyn_offset = arith.addi(lane_offset, warp_offset)
         dyn_offset = arith.divui(dyn_offset, c(offset_scale, i32))
         dyn_offset = arith.extui(i64, dyn_offset)
         dyn_offset = arith.addi(dyn_offset, gmem_offset)
-        if untransformed_gmem_ref_ty.rank != 2:
-          raise NotImplementedError("Only 2D copies implemented")
         gmem_slice_shape = tuple(
             s
             for i, s in enumerate(untransformed_slice_shape)
@@ -1897,11 +1918,12 @@ class LaunchContext:
         transfers = fa.FragmentedArray.transfer_tiled(
             smem_ref, swizzle, layout, gmem_slice_shape, optimized=False
         )
-        gmem_base_ptr = utils.getelementptr(
-            utils.memref_ptr(untransformed_gmem_ref), [dyn_offset], gep_type
+        gmem_ref_ptr = llvm.addrspacecast(
+            llvm.PointerType.get(address_space=1),
+            utils.memref_ptr(untransformed_gmem_ref),
         )
-        gmem_base_ptr = llvm.addrspacecast(
-            llvm.PointerType.get(address_space=1), gmem_base_ptr
+        gmem_base_ptr = utils.getelementptr(
+            gmem_ref_ptr, [dyn_offset], gep_type
         )
         bytes_per_transfer = layout.vector_length * element_bitwidth // 8
         # Only 16-byte transfers can skip the L1 cache (this is what CG means).
@@ -1910,15 +1932,86 @@ class LaunchContext:
             if bytes_per_transfer == 16
             else nvvm.LoadCacheModifierKind.CA
         )
+        if bound_transfers:
+          # The row and column bounds below only see the two sliced
+          # dimensions. An index past the end of a squeezed one selects a
+          # plane that does not exist, so every transfer of the tile is out of
+          # bounds. ``base_index`` recovers the untransformed index to compare
+          # against, the same check the untiled path makes.
+          base_in_ref = None
+          for d in squeezed_dims:
+            d_in_bounds = arith.cmpi(
+                arith.CmpIPredicate.ult,
+                base_index(d),
+                c(full_ref_extents[d], index),
+            )
+            base_in_ref = (
+                d_in_bounds
+                if base_in_ref is None
+                else arith.andi(base_in_ref, d_in_bounds)
+            )
+          tiled_indices = [
+              arith.addi(l, w)
+              for l, w in zip(lane_indices, warp_indices, strict=True)
+          ]
+          dyn_row = utils.dyn_dot(tiled_indices, tiled_strides([1, 0]))
+          dyn_col = utils.dyn_dot(tiled_indices, tiled_strides([0, 1]))
+          dyn_row = arith.addi(
+              dyn_row, arith.index_castui(i32, base_index(sliced_dims[0]))
+          )
+          dyn_col = arith.addi(
+              dyn_col, arith.index_castui(i32, base_index(sliced_dims[1]))
+          )
+          num_rows, num_cols = untransformed_gmem_ref_ty.shape
+
+          def src_size_for(base_idx):
+            """The bytes of this transfer that fall inside the GMEM ref.
+
+            The transfer reads ``vector_length`` elements contiguous along the
+            minor dimension, so a partial row tail transfers fewer bytes and
+            the hardware zero-fills the rest. A row past the end transfers
+            nothing at all.
+            """
+            row = arith.addi(dyn_row, c(base_idx[0], i32))
+            col = arith.addi(dyn_col, c(base_idx[1], i32))
+            valid_cols = arith.subi(
+                c(num_cols, i32), arith.minui(col, c(num_cols, i32))
+            )
+            valid_cols = arith.minui(valid_cols, c(layout.vector_length, i32))
+            valid_cols = arith.select(
+                arith.cmpi(arith.CmpIPredicate.ult, row, c(num_rows, i32)),
+                valid_cols,
+                c(0, i32),
+            )
+            if base_in_ref is not None:
+              valid_cols = arith.select(base_in_ref, valid_cols, c(0, i32))
+            return arith.muli(valid_cols, c(element_bitwidth // 8, i32))
+        else:
+          src_size_for = lambda base_idx: None
         for _get, _update, get_base_idx, smem_ptr in transfers:
+          base_idx = get_base_idx()
           constant_offset = sum(
               i * s
-              for i, s in zip(
-                  get_base_idx(), untransformed_gmem_strides, strict=True
-              )
+              for i, s in zip(base_idx, untransformed_gmem_strides, strict=True)
+          ) // offset_scale
+          src_size = src_size_for(base_idx)
+          if src_size is None:
+            gmem_ptr = utils.getelementptr(
+                gmem_base_ptr, [constant_offset], gep_type
+            )
+          else:
+            # See the untiled path: a zero-sized transfer still needs a valid
+            # source address.
+            offset = arith.select(
+                arith.cmpi(arith.CmpIPredicate.eq, src_size, c(0, i32)),
+                c(0, i64),
+                arith.addi(dyn_offset, c(constant_offset, i64)),
+            )
+            gmem_ptr = utils.getelementptr(gmem_ref_ptr, [offset], gep_type)
+          nvvm.cp_async_shared_global(
+              smem_ptr, gmem_ptr, bytes_per_transfer, cache_modifier,
+              cp_size=src_size,
           )
-          gmem_ptr = utils.getelementptr(gmem_base_ptr, [constant_offset // offset_scale], gep_type)
-          nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, bytes_per_transfer, cache_modifier)
       if barrier is None:
         nvvm.cp_async_commit_group()
       else:

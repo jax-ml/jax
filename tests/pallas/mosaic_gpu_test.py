@@ -165,6 +165,9 @@ def run_on_sm80(method):
   return method
 
 
+# The transforms that put a float32 copy on the tiled (swizzled) cp.async path.
+_TILED_F32 = (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128))
+
 # (name, operand shape, block shape, transforms) for the pre-Hopper cp.async
 # out-of-bounds tests. In each case the block overhangs the operand, so the
 # copy has to be bounded rather than promised in bounds.
@@ -176,6 +179,9 @@ _OOB_ZERO_FILL_CASES = (
     # 4-element vector, so one transfer is partly valid and the hardware
     # zero-fills the rest of it.
     ("split_transfer", (386,), (512,), ()),
+    # The tiled (swizzled) path. Rows of a tile are strided in GMEM, so the
+    # row bound has to be checked per row rather than as a flat byte count.
+    ("tiled_whole_rows", (60, 64), (64, 64), _TILED_F32),
 )
 
 
@@ -9855,6 +9861,67 @@ class PipelineTest(PallasTest):
       row = jax.lax.axis_index("g") + shape[1]
       plgpu.copy_gmem_to_smem(
           x_gmem.at[0, row],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    np.testing.assert_array_equal(kernel(x), np.zeros(block, np.float32))
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_tiled_oob_plane_zero_fill(self):
+    # As the untiled case, on the tiled path: the per-transfer row and column
+    # bounds do not see the squeezed dimension, so the whole tile has to be
+    # zero-filled on the strength of its base offset alone.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (2, 64, 64), (64, 64)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32, transforms=_TILED_F32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # Dynamic, so it is not rejected as statically out of bounds first.
+      plane = jax.lax.axis_index("g") + shape[0]
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[plane],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    np.testing.assert_array_equal(kernel(x), np.zeros(block, np.float32))
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_tiled_oob_inner_plane_zero_fill(self):
+    # The tiled counterpart of the untiled inner-plane case: the bogus index is
+    # on the minor of two squeezed dimensions, so its offset stays inside the
+    # ref and only its own extent rules the plane out.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (2, 2, 64, 64), (64, 64)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32, transforms=_TILED_F32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      plane = jax.lax.axis_index("g") + shape[1]
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[0, plane],
           smem,
           None,
           oob_mode=plgpu.OOBFillMode.ZEROS,
