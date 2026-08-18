@@ -4748,6 +4748,47 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         shape, plgpu.Layout.TCGEN05_TMEM_NATIVE, axis=1, hint=False
     )
 
+  # Regression test for https://github.com/jax-ml/jax/issues/40081: a rank-2
+  # tiled layout should still broadcast into a higher-rank shape, as long as
+  # the extra (leading) dimensions are outside of the tiling.
+  @parameterized.product(
+      shape_and_dims=(
+          # Broadcasts the untiled dim 0 and the tiled dim 2 at once.
+          ((2, 128, 128), (1,)),
+          # Keeps the untiled dim 0, broadcasts the tiled dim 2.
+          ((2, 128, 128), (0, 1)),
+          # Two untiled dims.
+          ((2, 2, 128, 128), (2,)),
+      ),
+      # With the hint the lowering uses the layout directly; without it, it has
+      # to find a compatible candidate, which is a separate code path.
+      hint=(True, False),
+  )
+  def test_broadcast_in_dim_untiled_leading_dims(self, shape_and_dims, hint):
+    shape, source_dimensions = shape_and_dims
+    layout = plgpu.Layout.WGMMA
+    untiled_rank = len(shape) - 2
+    reduced_layout = layout.reduce(tuple(
+        d - untiled_rank
+        for d in range(untiled_rank, len(shape))
+        if d not in source_dimensions
+    ))
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct(shape, jnp.float32))
+    def kernel(x_ref, y_ref):
+      x = plgpu.load(x_ref, layout=reduced_layout, optimized=False)
+      y = lax.broadcast_in_dim(x, shape, source_dimensions)
+      if hint:
+        y = plgpu.layout_cast(y, layout)
+      plgpu.store(y_ref, y, optimized=False)
+
+    x_shape = tuple(shape[d] for d in source_dimensions)
+    x = jax.random.uniform(jax.random.key(0), x_shape, dtype=jnp.float32)
+    np.testing.assert_array_equal(
+        jax.block_until_ready(kernel(x)),
+        lax.broadcast_in_dim(x, shape, source_dimensions),
+    )
+
   def test_broadcast_in_dim_wg_strided_majormost_dim(self):
     @functools.partial(
         self.pallas_call,

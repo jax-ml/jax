@@ -639,6 +639,23 @@ class TiledLayout:
       )
     return reduced_layout
 
+  def untiled_rank(self, rank: int) -> int:
+    """The number of leading dims of a rank-`rank` array outside of the tiling.
+
+    Negative when the tiling is too large to apply to a rank-`rank` array.
+    """
+    return rank - len(self.base_tile_shape)
+
+  def reduce_array_axes(self, axes: Sequence[int], rank: int) -> TiledLayout:
+    """Like `reduce`, but `axes` index into an array of rank `rank`.
+
+    Axes outside of the tiling (i.e. the leading dims) are ignored, since the
+    layout says nothing about them.
+    """
+    untiled_rank = self.untiled_rank(rank)
+    tiled_axes = [a - untiled_rank for a in axes if a >= untiled_rank]
+    return self.reduce(tiled_axes) if tiled_axes else self
+
   def canonicalize(self) -> TiledLayout:
     """Returns a version of this layout where tiling is canonical."""
     canonical_tiling = self.tiling.canonicalize()
@@ -3983,13 +4000,14 @@ class FragmentedArray:
       )
     if not isinstance(self.layout, TiledLayout) or not isinstance(layout, TiledLayout):
       raise NotImplementedError(self.layout, layout)
-    if len(layout.base_tile_shape) != len(shape):
+    untiled_rank = layout.untiled_rank(len(shape))
+    if untiled_rank < 0:
       raise NotImplementedError(
-          "Tiling rank different than broadcast result rank, "
+          "Tiling rank exceeds broadcast result rank, "
           f"{layout.base_tile_shape} vs {shape}"
       )
     new_dimensions = sorted(set(range(len(shape))) - set(source_dimensions))
-    expected_layout = layout.reduce(new_dimensions)
+    expected_layout = layout.reduce_array_axes(new_dimensions, len(shape))
     if expected_layout != self.layout:
       raise ValueError(
           "Source and destination layouts aren't compatible for a broadcast"
@@ -3997,9 +4015,13 @@ class FragmentedArray:
     new_registers_shape = layout.registers_shape(shape)
     pre_broadcast_registers_shape = list(new_registers_shape)
     for new_dim in new_dimensions:
-      for i, is_new in enumerate(layout.tiling.tile_dimension(new_dim)):
+      if new_dim < untiled_rank:
+        pre_broadcast_registers_shape[new_dim] = 1
+        continue
+      tile_dims = layout.tiling.tile_dimension(new_dim - untiled_rank)
+      for i, is_new in enumerate(tile_dims):
         if is_new:
-          pre_broadcast_registers_shape[i] = 1
+          pre_broadcast_registers_shape[untiled_rank + i] = 1
     # The broadcast for all dims but the vector_dim amounts to repeating the
     # registers along the new dimensions. Along the vector_dim, we actually need
     # to extend the vector length to change the type of the registers.
