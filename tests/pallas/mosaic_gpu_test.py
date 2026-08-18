@@ -4706,6 +4706,20 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jax.random.uniform(jax.random.key(0), shape=(128, 128), dtype=jnp.float32)
     np.testing.assert_allclose(kernel(x), jnp.sum(x, axis=0), atol=5e-5)
 
+  def test_reduction_axis_canonicalization(self):
+    # The layout only tiles the trailing 2 dims, so the reduced axis has to be
+    # rebased onto the tiling before it can be looked up.
+    shape = (2, 128, 128)
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct(shape[:-1], jnp.float32))
+    def kernel(x_ref, y_ref):
+      layout = plgpu.Layout.TCGEN05_TMEM_NATIVE(4)
+      x_val = plgpu.load(x_ref, layout=layout, optimized=False)
+      y_ref[...] = jnp.sum(x_val, axis=-1)
+
+    x = jax.random.uniform(jax.random.key(0), shape=shape, dtype=jnp.float32)
+    np.testing.assert_allclose(kernel(x), jnp.sum(x, axis=-1), atol=5e-5)
+
   def _test_broadcast_in_dim_base(self, shape, layout, *, axis, hint):
     assert len(shape) == 2
 
