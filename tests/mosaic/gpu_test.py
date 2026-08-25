@@ -5906,7 +5906,7 @@ class AsyncCopyTest(TestCase, jtu.CudaArchSpecificTest):
 
   @parameterized.product(
       swizzle=(16, 32, 64, 128),
-      shape=((64, 128), (128, 32)),
+      shape=((64, 128), (128, 32), (2, 64, 128)),
       dtype=(jnp.float32, jnp.float16, jnp.float8_e5m2, jnp.int4),
       use_barrier=(False, True),
   )
