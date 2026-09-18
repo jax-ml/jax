@@ -530,6 +530,9 @@ absl::StatusOr<ShardFn> HandleNumpyScalar(nb::handle h, ifrt::Client* client,
   } else if (std::is_same<T, tsl::float8_e5m2fnuz>()) {
     PyArray_ScalarAsCtype(h.ptr(), &data.template emplace<2>());
     type = xla::F8E5M2FNUZ;
+  } else if (std::is_same<T, tsl::float8_e5m3fnu>()) {
+    PyArray_ScalarAsCtype(h.ptr(), &data.template emplace<2>());
+    type = xla::F8E5M3FNU;
   } else if (std::is_same<T, tsl::float8_e8m0fnu>()) {
     PyArray_ScalarAsCtype(h.ptr(), &data.template emplace<2>());
     type = xla::F8E8M0FNU;
@@ -880,6 +883,8 @@ absl::StatusOr<ShardFn> MakeShardFn(nb::handle arg, ifrt::Client* client,
         HandleNumpyScalar<tsl::float8_e4m3fnuz>;
     (*p)[dtypes.np_float8_e5m2fnuz.ptr()] =
         HandleNumpyScalar<tsl::float8_e5m2fnuz>;
+    (*p)[dtypes.np_float8_e5m3fnu.ptr()] =
+        HandleNumpyScalar<tsl::float8_e5m3fnu>;
     (*p)[dtypes.np_float8_e8m0fnu.ptr()] =
         HandleNumpyScalar<tsl::float8_e8m0fnu>;
     (*p)[dtypes.np_bfloat16.ptr()] = HandleNumpyScalar<xla::bfloat16>;
@@ -1289,6 +1294,7 @@ absl::StatusOr<PyArgSignature> PyArgSignatureOfValue(nb::handle arg,
         (*p)[dtypes.np_float8_e4m3fnuz.ptr()] = numpy_array_handler;
         (*p)[dtypes.np_float8_e5m2.ptr()] = numpy_array_handler;
         (*p)[dtypes.np_float8_e5m2fnuz.ptr()] = numpy_array_handler;
+        (*p)[dtypes.np_float8_e5m3fnu.ptr()] = numpy_array_handler;
         (*p)[dtypes.np_float8_e8m0fnu.ptr()] = numpy_array_handler;
         (*p)[dtypes.np_float16.ptr()] = numpy_array_handler;
         (*p)[dtypes.np_bfloat16.ptr()] = numpy_array_handler;
