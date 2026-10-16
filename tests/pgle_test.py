@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import tempfile
+from unittest import mock
 import warnings
 
 from absl.testing import absltest, parameterized
@@ -30,6 +31,7 @@ from jax._src import monitoring
 from jax._src import pjit
 from jax._src import profiler
 from jax._src import test_util as jtu
+from jax._src.interpreters import pxla
 from jax.experimental import profiler as exp_profiler
 from jax.experimental.serialize_executable import (
     deserialize_and_load,
@@ -322,6 +324,109 @@ class PgleTest(jtu.JaxTestCase):
         monitoring.unregister_event_listener(check_if_cache_hit)
 
         self.assertGreater(cache_hit, 0)
+
+  def testPgleBarrierRunsAfterProfilerStart(self):
+    # The barrier absorbs the skew between the processes' profiler starts, so
+    # it must be enqueued after the profiler has started, not before.
+    runner = profiler.PGLEProfiler(retries=1, percentile=90)
+    barrier_calls = []
+
+    def barrier():
+      barrier_calls.append(runner.is_running())
+
+    x = jnp.arange(16, dtype=np.float32)
+    with profiler.PGLEProfiler.trace(runner, barrier):
+      jax.block_until_ready(x * 2)
+    self.assertEqual(barrier_calls, [True])
+    self.assertFalse(runner.is_running())
+    self.assertEqual(runner.called_times, 1)
+
+  def testPgleBarrierCompiledBeforeProfilerStart(self):
+    # Like the profiled module, the barrier is compiled before the profiler
+    # starts, not in the first profiled run.
+    mesh = jtu.create_mesh((2,), ('x',))
+
+    @partial(
+        jax.jit,
+        in_shardings=NamedSharding(mesh, PartitionSpec('x')),
+        out_shardings=NamedSharding(mesh, PartitionSpec('x')),
+    )
+    def f(x):
+      return x * 2
+
+    x = jax.device_put(np.arange(16, dtype=np.float32),
+                       NamedSharding(mesh, PartitionSpec('x')))
+    pjit._pgle_profiler_dict.clear()
+    # The profilers left behind would fail later tests' checks on all of them.
+    self.addCleanup(pjit._pgle_profiler_dict.clear)
+    device_barrier = pxla._pgle_device_barrier
+    # Whether a PGLE profiler was running at each compile of the barrier.
+    profiling = []
+
+    def barrier_fn(devices):
+      profiling.append(any(runner.is_running()
+                           for runner in pjit._pgle_profiler_dict.values()))
+      return device_barrier(devices)
+
+    with (mock.patch.object(pxla, '_pgle_device_barrier',
+                            barrier_fn),
+          config.pgle_profiling_runs(1), config.enable_pgle(True)):
+      jax.block_until_ready(f(x))  # Compiled, then profiled.
+    # Compiled once, when `f` was, before the profiled run.
+    self.assertEqual(profiling, [False])
+
+  def testPgleBarrierPerDeviceList(self):
+    # One function, compiled for two lists of devices with the same shape, has
+    # one jaxpr and one PGLE profiler, but each executable's profiled runs are
+    # preceded by a barrier over its own devices.
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('Requires 4 devices')
+    xs = [jax.device_put(np.arange(16, dtype=np.float32),
+                         NamedSharding(jax.sharding.Mesh(
+                             np.array(devices[i:i + 2]), ('x',)),
+                                       PartitionSpec('x')))
+          for i in (0, 2)]
+    f = jax.jit(lambda x: x * 2)
+    pjit._pgle_profiler_dict.clear()
+    # The profilers left behind would fail later tests' checks on all of them.
+    self.addCleanup(pjit._pgle_profiler_dict.clear)
+    device_barrier = pxla._pgle_device_barrier
+    # The devices of each barrier, at each call.
+    barrier_calls = []
+
+    def barrier_fn(devices):
+      barrier = device_barrier(devices)
+
+      def logged_barrier():
+        barrier_calls.append(tuple(d.id for d in devices))
+        return barrier()
+      return logged_barrier
+
+    with (mock.patch.object(pxla, '_pgle_device_barrier',
+                            barrier_fn),
+          config.pgle_profiling_runs(2), config.enable_pgle(True)):
+      for x in xs:
+        jax.block_until_ready(f(x))
+    (pgle_profiler,) = pjit._pgle_profiler_dict.values()
+    self.assertEqual(pgle_profiler.called_times, 2)
+    self.assertEqual(
+        barrier_calls,
+        [(devices[0].id, devices[1].id), (devices[2].id, devices[3].id)])
+
+  def testDeviceBarrier(self):
+    devices = tuple(jax.devices())
+    barrier = pxla._pgle_device_barrier(devices)
+    self.assertEqual(barrier().block_until_ready(), 0)
+
+  def testDeviceBarrierIgnoresContextMesh(self):
+    # The barrier is reached from the dispatch of an arbitrary computation,
+    # which may run under a mesh set with `jax.set_mesh` (as in MaxText) that
+    # differs from the barrier's own mesh.
+    mesh = jtu.create_mesh((len(jax.devices()),), ('x',))
+    with jax.set_mesh(mesh):
+      barrier = pxla._pgle_device_barrier(tuple(jax.devices()))
+      self.assertEqual(barrier().block_until_ready(), 0)
 
   def testPassingFDOProfile(self):
     mesh = jtu.create_mesh((2,), ('x',))

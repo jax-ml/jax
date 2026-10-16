@@ -340,12 +340,32 @@ def global_avals_to_results_handler(
   return ResultsHandler(handlers, shardings, global_out_avals)
 
 
+def _pgle_barrier_sum(x):
+  return x.sum()
+
+
+def _pgle_device_barrier(
+    devices: tuple[xc.Device, ...]) -> Callable[[], Any]:
+  if not devices:
+    raise ValueError("A device barrier needs at least one device.")
+  mesh = Mesh(np.array(devices, dtype=object), ('devices',))
+  in_sharding = NamedSharding(mesh, P('devices'))
+
+  # The barrier has its own mesh, even if the caller set a different one.
+  with sharding_impls.set_mesh(mesh):
+    x = array.make_array_from_callback(
+        (len(devices),), in_sharding, lambda _: np.zeros((1,), np.int32))
+    # Compiled ahead of time, so that it never goes through PGLE itself.
+    compiled = api.jit(_pgle_barrier_sum).lower(x).compile()
+  return partial(compiled, x)
+
+
 class ExecuteReplicated:
   """The logic to shard inputs, execute a replicated model, returning outputs."""
   __slots__ = ['xla_executable', 'name', 'backend', 'in_handler', 'out_handler',
                'has_unordered_effects', 'ordered_effects', 'keepalive',
                'has_host_callbacks', '_cached_local_devices', 'kept_var_idx',
-               'mut', 'pgle_profiler', '__weakref__']
+               'mut', 'pgle_profiler', 'pgle_barrier', '__weakref__']
 
   def __init__(self, xla_executable, name, backend, in_handler: InputsHandler,
                out_handler: ResultsHandler,
@@ -353,7 +373,8 @@ class ExecuteReplicated:
                ordered_effects: list[core.Effect], keepalive: Any,
                has_host_callbacks: bool, kept_var_idx: frozenset[int],
                mut: MutationData | None,
-               pgle_profiler: profiler.PGLEProfiler | None = None):
+               pgle_profiler: profiler.PGLEProfiler | None = None,
+               pgle_barrier: Callable[[], Any] | None = None):
     self.xla_executable = xla_executable
     self.name = name
     self.backend = backend
@@ -367,6 +388,7 @@ class ExecuteReplicated:
     self.kept_var_idx = kept_var_idx
     self.mut = mut
     self.pgle_profiler = pgle_profiler
+    self.pgle_barrier = pgle_barrier
 
   @property
   def _local_devices(self):
@@ -417,7 +439,7 @@ class ExecuteReplicated:
     if self.mut:
       args = [*args, *self.mut.in_mut]
     input_bufs = self.in_handler(args)
-    with profiler.PGLEProfiler.trace(self.pgle_profiler):
+    with profiler.PGLEProfiler.trace(self.pgle_profiler, self.pgle_barrier):
       if (self.ordered_effects or self.has_unordered_effects
           or self.has_host_callbacks):
         input_bufs = self._add_tokens_to_inputs(input_bufs)
@@ -1683,11 +1705,18 @@ class UnloadedMeshExecutable:
     handle_outs = global_avals_to_results_handler(
         self.output_avals, self.output_shardings, self.committed)
 
+    pgle_barrier = None
+    if (self.pgle_profiler is not None and self.pgle_profiler.is_enabled()
+        and len(self.device_list) > 1):
+      # Compile the barrier and allocate its tiny input buffer now, rather than
+      # in the first profiled run.
+      pgle_barrier = _pgle_device_barrier(tuple(self.device_list))
+
     unsafe_call = ExecuteReplicated(
         self.xla_executable, self.name, self.backend, handle_args,
         handle_outs, self.unordered_effects, self.ordered_effects, self.keepalive,
         bool(self.host_callbacks), self.kept_var_idx, self.mut,
-        self.pgle_profiler)
+        self.pgle_profiler, pgle_barrier)
     return unsafe_call
 
   def load(self) -> MeshExecutable:
