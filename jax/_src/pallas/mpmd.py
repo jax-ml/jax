@@ -282,7 +282,7 @@ def _mpmd_map_discharge_rule(
     in_avals_trace, orig_out_avals_trace, scratch_avals_trace = util.split_list(
         all_in_avals, [num_in, num_out_orig]
     )
-    new_out_avals_trace = [ctx.in_avals[i] for i in write_indices]
+    new_out_avals_trace = [in_avals_trace[i] for i in write_indices]
     tracing_avals = (
         in_avals_trace
         + orig_out_avals_trace
@@ -930,10 +930,21 @@ def _aval_to_ref_aval(
     meshes: Sequence[pallas_core.Mesh],
 ) -> state.AbstractRef | state.TransformedRef:
   match aval:
-    case state.AbstractRef():
+    case state.AbstractRef(memory_space=memory_space):
+      if memory_space in (None, jax_core.MemorySpace.Device):
+        return state.AbstractRef(
+            aval.inner_aval, _default_memory_space(meshes), aval.kind
+        )
       return aval
-    case state.TransformedRef():
-      return aval
+    case state.TransformedRef(ref=ref, transforms=transforms):
+      return state.TransformedRef(
+          tree_util.tree_map(
+              functools.partial(_aval_to_ref_aval, meshes=meshes),
+              ref,
+              is_leaf=lambda x: isinstance(x, state.TransformedRef),
+          ),
+          transforms,
+      )
     case jax_core.ShapedArray(memory_space=memory_space):
       if memory_space == jax_core.MemorySpace.Device:
         memory_space = _default_memory_space(meshes)
