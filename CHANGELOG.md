@@ -62,6 +62,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     or outside the support boundaries.
   * Fixed second-order differentiation of {func}`jax.scipy.special.erfcx` on
     non-scalar arrays.
+  * Fixed {func}`jax.scipy.signal.stft`, {func}`jax.scipy.signal.csd` and
+    {func}`jax.scipy.signal.welch` passing transposed segments to a callable
+    `detrend`, which produced incorrect results; segments are now passed in the
+    same layout as in SciPy ({jax-issue}`#42599`).
 
 ## JAX 0.12.1 (November 18, 2026)
 
