@@ -1443,6 +1443,10 @@ def _interpret_jaxpr(
         # not produce.
         out = []
 
+      elif prim is mosaic_primitives.sfence_p:
+        # Scalar memory ordering fence is a no-op in host interpret mode.
+        out = []
+
       elif prim is mosaic_primitives.prng_random_bits_p:
         # TODO(jburnim): Implement this properly?
         out = jnp.zeros(eqn.params['shape'], jnp.int32)
