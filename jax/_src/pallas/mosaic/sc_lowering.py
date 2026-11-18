@@ -1121,3 +1121,13 @@ def _dynamic_slice_lowering_rule(
       )
       x = tpu.dynamic_gather(x, idx, [axis])
   return x
+
+
+@register_lowering_rule(
+    state_primitives.broadcast_to_p,
+    kernel_types=[tpu_core.CoreType.SC_VECTOR_SUBCORE],
+)
+def _broadcast_to_lowering_rule(
+    ctx: LoweringRuleContext, x, *, shape: Sequence[int]
+):
+  return tc_lowering.lower_fun(lambda a: jnp.broadcast_to(a, shape))(ctx, x)
