@@ -24,6 +24,9 @@ Remember to align the itemized text with the first line of an item within a list
 
   * {func}`jax.pallas.run_scoped` now supports {class}`jax.pallas.RefUnion` for
     VMEM and SMEM allocations on TensorCore.
+  * Added {func}`jax.pallas.tpu_sc.fetch_and_add_scatter` to perform indexed
+    read-modify-write addition on SparseCore VMEM refs and return the
+    unmodified pre-add values.
 
 * Deprecations
 
