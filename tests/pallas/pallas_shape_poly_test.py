@@ -520,6 +520,51 @@ class ShapePolyTest(jtu.JaxTestCase, parameterized.TestCase):
       self.assertEqual(exp.out_avals[0].shape, (8, 4))
       self.assertEqual(exp.out_avals[1].shape, (8, 4))
 
+  def test_dim_as_value_preserves_user_int32_max(self):
+    block_shape = (8, 128)
+    int32_max = int(np.iinfo(np.int32).max)
+    unmapped_placeholder = int32_max - 10
+
+    def kernel(x_ref, o_ref, *, outer_dim):
+      # Lower symbolic outer_dim via dim_as_value_p both inside an unrolled
+      # fori_loop (exercising lowering_cache / inlined_func_call) and directly,
+      # alongside colliding and unmapped user scalar constants.
+      carry = jax.lax.fori_loop(
+          0,
+          2,
+          lambda _, acc: acc + jnp.int32(outer_dim),
+          x_ref[...],
+          unroll=2,
+      )
+      o_ref[...] = jnp.bitwise_and(
+          carry + jnp.int32(outer_dim), jnp.int32(int32_max)
+      ) ^ jnp.int32(unmapped_placeholder)
+
+    def f(x):
+      return pl.pallas_call(
+          functools.partial(kernel, outer_dim=x.shape[0]),
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          in_specs=[pl.BlockSpec(block_shape, lambda i: (i, 0))],
+          out_specs=pl.BlockSpec(block_shape, lambda i: (i, 0)),
+          grid=(pl.cdiv(x.shape[0], block_shape[0]),),
+      )(x)
+
+    (m,) = export.symbolic_shape("m", constraints=["mod(m, 8) == 0"])
+    x_shape = jax.ShapeDtypeStruct((m, block_shape[1]), jnp.int32)
+    with core.pallas_export_experimental(dynamic_shapes=True):
+      exp = export.export(jax.jit(f), platforms=["tpu"])(x_shape)
+
+    self.assertIn("tpu_custom_call", exp.mlir_module())
+    if jtu.device_under_test() == "tpu":
+      for outer_size in (16, 32):
+        x = jnp.arange(outer_size * block_shape[1], dtype=jnp.int32).reshape(
+            (outer_size, block_shape[1])
+        )
+        expected = jnp.bitwise_and(
+            x + jnp.int32(3 * outer_size), jnp.int32(int32_max)
+        ) ^ jnp.int32(unmapped_placeholder)
+        self.assertAllClose(exp.call(x), expected)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
