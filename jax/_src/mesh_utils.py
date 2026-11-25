@@ -622,10 +622,10 @@ def _prefer_first_logical_axis_assignment(
   assigned_physical_mesh_shape = np.prod(assignment, axis=-1)
 
   x_non_overlapping_axis_size = np.prod(
-      [s for i, s in enumerate(x) if assigned_physical_mesh_shape[i] > 1]
+      [s for i, s in enumerate(x) if assigned_physical_mesh_shape[i] == 1]
   )
   y_non_overlapping_axis_size = np.prod(
-      [s for i, s in enumerate(y) if assigned_physical_mesh_shape[i] > 1]
+      [s for i, s in enumerate(y) if assigned_physical_mesh_shape[i] == 1]
   )
 
   if x_non_overlapping_axis_size != y_non_overlapping_axis_size:

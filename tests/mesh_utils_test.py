@@ -934,6 +934,47 @@ class SplitAxesDeviceMeshCreationTest(jtu.JaxTestCase):
             assignment=int64_array([[1, 2]]).T,
         )
     )
+    # 4x4x4 docstring example: previous assignments are 1x2x4, placing size 2
+    # prefers unassigned axis 0 ([2, 1, 1]) over already-assigned axis 1
+    # ([1, 2, 1]) without relying on whole-axis tie-breakers.
+    self.assertTrue(
+        mesh_utils._prefer_first_logical_axis_assignment(
+            int64_array([2, 1, 1]),
+            int64_array([1, 2, 1]),
+            physical_mesh_shape=[4, 4, 4],
+            assignment=int64_array([[1, 2, 4]]).T,
+        )
+    )
+    # Also verify when the unassigned axis is last ([1, 1, 2] vs [1, 2, 1] with
+    # assigned [4, 2, 1]), where reverse-lexicographical order alone would pick
+    # the overlapping axis [1, 2, 1].
+    self.assertTrue(
+        mesh_utils._prefer_first_logical_axis_assignment(
+            int64_array([1, 1, 2]),
+            int64_array([1, 2, 1]),
+            physical_mesh_shape=[4, 4, 4],
+            assignment=int64_array([[4, 2, 1]]).T,
+        )
+    )
+
+  def test_split_axes_prefers_unassigned_physical_torus_axes(self):
+    jax_devices = mock_4x4x4_devices(True)
+    physical_mesh = mesh_utils._get_physical_tpu_mesh(jax_devices)
+    logical_mesh, assignment = mesh_utils._create_device_mesh_for_nd_torus(
+        physical_mesh, (4, 2, 2, 4), allow_split_physical_axes=True
+    )
+    self.assertEqual(logical_mesh.shape, (4, 2, 2, 4))
+    # Axes 3 (size 4), 2 (size 2), and 1 (size 2) should land on distinct
+    # physical torus axes (0, 1, and 2) rather than stacking both size-2 axes
+    # onto physical axis 1 while leaving physical axis 2 idle.
+    self.assertArraysEqual(
+        assignment,
+        int64_array([
+            [1, 1, 1, 4],
+            [2, 1, 2, 1],
+            [2, 2, 1, 1],
+        ]),
+    )
 
 
 if __name__ == '__main__':
