@@ -3669,6 +3669,12 @@ class APITest(jtu.JaxTestCase):
         TypeError, r"vmap out_axes must be an int, None, or .*"):
       api.vmap(lambda x: x, out_axes=(jnp.array([1., 2.]),))(jnp.array([1., 2.]))
 
+  def test_vmap_out_axes_error_path_skips_empty_outputs(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"at vmap out_axes\[1\], got axis spec None but output was batched on axis 0"):
+      api.vmap(lambda x: (None, x), out_axes=(None, None))(jnp.arange(3))
+
   def test_vmap_unbatched_object_passthrough_issue_183(self):
     # https://github.com/jax-ml/jax/issues/183
     fun = lambda f, x: f(x)

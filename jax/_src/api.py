@@ -1259,11 +1259,12 @@ def _vmap[F: Callable](
           sum_match=sum_match, transform_stack=transform_stack
       ).call_wrapped(*args_flat)
     except batching.SpecMatchError as e:
-      out_axes_flat = _flatten_axes("vmap out_axes", out_tree(), out_axes)
-      out_axes_full = tree_unflatten(out_tree(), out_axes_flat)
-      pairs, _ = tree_flatten_with_path(out_axes_full, is_leaf=lambda x: x is None)
-
-      path, _ = pairs[e.leaf_idx]
+      out_tree_ = out_tree()
+      # SpecMatchError indexes flattened leaves, omitting e.g. None nodes.
+      _flatten_axes("vmap out_axes", out_tree_, out_axes)
+      out_skeleton = tree_unflatten(out_tree_, list(range(out_tree_.num_leaves)))
+      paths, _ = tree_flatten_with_path(out_skeleton)
+      path = paths[e.leaf_idx][0]
       raise ValueError(f'at vmap out_axes{keystr(path)}, got axis spec {e.dst} '
                        f'but output was batched on axis {e.src}') from None
     if any(d is batching.infer for d in tree_leaves(out_axes)):
