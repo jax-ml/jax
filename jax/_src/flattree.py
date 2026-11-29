@@ -134,7 +134,31 @@ class FlatTree:
       assert len(paths) == len(self.vals)
       return self.update(paths)
     except:
-      return self.update([()] * len(self.vals))  # not our fault
+      def unfilter(tree):
+        if isinstance(tree, FTFiltered):
+          return tree.val.map(lambda x: x.val)
+        elif isinstance(tree, FTTuple):
+          return FTTuple(*(unfilter(elt) for elt in tree.elts))
+        else:
+          return tree
+
+      def keep_mask(tree):
+        if isinstance(tree, FTFiltered):
+          return [x.is_right for x in tree.val]
+        elif isinstance(tree, FTTuple):
+          return list(it.chain.from_iterable(keep_mask(elt) for elt in tree.elts))
+        else:
+          return [True] * len(tree)
+
+      try:
+        full_tree = unfilter(self)
+        paths, _ = unzip2(
+            tracing_registry.flatten_with_path(full_tree.unflatten())[0])
+        mask = keep_mask(self)
+        assert len(paths) == len(mask)
+        return self.update(path for path, keep in zip(paths, mask) if keep)
+      except:
+        return self.update([()] * len(self.vals))  # not our fault
 
   @cached_property
   def vals(self):

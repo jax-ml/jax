@@ -2060,6 +2060,15 @@ class RegistrationTest(jtu.JaxTestCase):
 
 class FlatTreeTest(jtu.JaxTestCase):
 
+  def test_filtered_paths(self):
+    xs = ft.flatten({"a": 1, "b": [2, 3]})
+    filtered = xs.filter_with_mask([True, False, True])
+
+    self.assertEqual(filtered.paths.vals, (
+        (DictKey("a"),),
+        (DictKey("b"), SequenceKey(1)),
+    ))
+
   def test_filter_and_tupling_commute(self):
     xs = ft.flatten({'a': 0, 'b': 1})
     ys = ft.flatten({'c': 2, 'd': 3, 'e': 4})
