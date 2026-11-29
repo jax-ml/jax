@@ -295,6 +295,11 @@ def transpose(outer_treedef: tree_util.PyTreeDef,
     >>> jax.tree.transpose(outer_structure, None, tree)
     ([1, 4], [2, 5], [3, 6])
   """
+  if inner_treedef is not None and not outer_treedef.num_leaves:
+    outer_treedef.flatten_up_to(pytree_to_transpose)
+    return inner_treedef.unflatten(
+        outer_treedef.unflatten([]) for _ in range(inner_treedef.num_leaves)
+    )
   return tree_util.tree_transpose(outer_treedef, inner_treedef, pytree_to_transpose)
 
 

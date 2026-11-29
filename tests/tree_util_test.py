@@ -1847,6 +1847,13 @@ class TreeAliasTest(jtu.JaxTestCase):
       tree_util.tree_transpose(outer_treedef, inner_treedef, obj)
     )
 
+  def test_tree_transpose_empty_outer(self):
+    outer_treedef = jax.tree.structure([])
+    inner_treedef = jax.tree.structure((0, 0))
+    self.assertEqual(
+        jax.tree.transpose(outer_treedef, inner_treedef, []), ([], [])
+    )
+
   def test_tree_broadcast(self):
     prefix = (1, 2, 3)
     full = (0, {'a': 0, 'b': 0}, (0, 0))
