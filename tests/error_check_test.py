@@ -305,6 +305,17 @@ class ErrorCheckTests(jtu.JaxTestCase):
     serialized = run_export()
     run_import(serialized)
 
+  def test_wrap_for_export_restores_state_when_function_raises(self):
+    def f(x):
+      error_check.set_error_if(x < 0, "temporary export error")
+      raise RuntimeError("export tracing failed")
+
+    wrapped = error_check.wrap_for_export(f)
+    with error_check.error_checking_context():
+      with self.assertRaisesRegex(RuntimeError, "export tracing failed"):
+        wrapped(jnp.float32(-1))
+      error_check.raise_if_error()
+
   def test_error_check_aot_includes_traceback(self):
     def run_export():
       def function_that_triggers_error_for_traceback_test(x):

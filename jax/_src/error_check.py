@@ -324,19 +324,23 @@ def wrap_for_export(f):
     # 1. Save the old state and initialize a new state.
     with core.eval_context():
       old_ref = _error_storage.ref
-    _initialize_error_code_ref()
-    with _error_list_lock:
-      old_error_list, _error_list = _error_list, []
+    try:
+      _initialize_error_code_ref()
+      with _error_list_lock:
+        old_error_list, _error_list = _error_list, []
 
-      # 2. Trace the function.
-      out = f(*args, **kwargs)
-      assert _error_storage.ref is not None
-      error_code = _error_storage.ref[...].min()
-
-      # 3. Restore the old state.
-      _error_list, new_error_list = old_error_list, _error_list
-    with core.eval_context():
-      _error_storage.ref = old_ref
+        try:
+          # 2. Trace the function.
+          out = f(*args, **kwargs)
+          assert _error_storage.ref is not None
+          error_code = _error_storage.ref[...].min()
+          new_error_list = _error_list
+        finally:
+          # 3. Restore the old error list, even if tracing raised an exception.
+          _error_list = old_error_list
+    finally:
+      with core.eval_context():
+        _error_storage.ref = old_ref
 
     new_error_list = [
         (msg, _traceback_to_str(traceback)) for msg, traceback in new_error_list
