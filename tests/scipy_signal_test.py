@@ -163,6 +163,14 @@ class LaxBackedScipySignalTests(jtu.JaxTestCase):
                             tol=tol)
     self._CompileAndCheck(jsp_fun, args_maker, tol=tol)
 
+  def testStftEmptyInput(self):
+    x = jnp.array([], dtype=jnp.float32)
+    kwargs = dict(window='boxcar', nperseg=4, noverlap=0)
+    expected = osp_signal.stft(np.asarray(x), **kwargs)
+    actual = jsp_signal.stft(x, **kwargs)
+    for expected_array, actual_array in zip(expected, actual):
+      np.testing.assert_array_equal(np.asarray(actual_array), expected_array)
+
   @jtu.sample_product(
     mode=['full', 'same', 'valid'],
     op=['convolve2d', 'correlate2d'],

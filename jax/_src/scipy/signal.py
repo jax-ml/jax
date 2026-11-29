@@ -686,6 +686,16 @@ def _spectral_helper(x: Array, y: ArrayLike | None, fs: ArrayLike = 1.0,
         int, nperseg, "nperseg of windowed-FFT")
     if nperseg_int < 1:
       raise ValueError('nperseg must be a positive integer')
+
+  # Special cases for size == 0
+  if y is None:
+    if x.size == 0:
+      return jnp.zeros(x.shape, freq_dtype), jnp.zeros(x.shape, freq_dtype), jnp.zeros(x.shape, result_dtype)
+  else:
+    if x.size == 0 or y_arr.size == 0:
+      shape = tuple_insert(outershape, min(x.shape[axis], y_arr.shape[axis]), axis)
+      return jnp.zeros(shape, freq_dtype), jnp.zeros(shape, freq_dtype), jnp.zeros(shape, result_dtype)
+
   # parse window; if array like, then set nperseg = win.shape
   win, nperseg_int = signal_helper._triage_segments(
       window, nperseg if nperseg is None else nperseg_int,
@@ -701,15 +711,6 @@ def _spectral_helper(x: Array, y: ArrayLike | None, fs: ArrayLike = 1.0,
     nfft_int = nperseg_int
   else:
     nfft_int = core.concrete_or_error(int, nfft, "nfft of windowed-FFT")
-
-  # Special cases for size == 0
-  if y is None:
-    if x.size == 0:
-      return jnp.zeros(x.shape, freq_dtype), jnp.zeros(x.shape, freq_dtype), jnp.zeros(x.shape, result_dtype)
-  else:
-    if x.size == 0 or y_arr.size == 0:
-      shape = tuple_insert(outershape, min(x.shape[axis], y_arr.shape[axis]), axis)
-      return jnp.zeros(shape, freq_dtype), jnp.zeros(shape, freq_dtype), jnp.zeros(shape, result_dtype)
 
   # Move time-axis to the end
   x = jnp.moveaxis(x, axis, -1)
