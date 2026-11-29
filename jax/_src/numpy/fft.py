@@ -1231,6 +1231,9 @@ def rfftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
           "The d argument of jax.numpy.fft.rfftfreq only takes a single value. "
           "Got d = %s." % list(d))
 
+  if n == 0:
+    raise ZeroDivisionError("float division by zero")
+
   if n % 2 == 0:
     k = jnp.arange(0, n // 2 + 1, dtype=dtype)
 

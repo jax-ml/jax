@@ -167,6 +167,10 @@ class LaxBackedScipyFftTests(jtu.JaxTestCase):
         ValueError, r"s must have at most x.ndim \(2\) elements, got 3"):
       jsp_func(x, s=(2, 3, 4))
 
+  def testRfftfreqZeroLength(self):
+    with self.assertRaises(ZeroDivisionError):
+      jnp.fft.rfftfreq(0)
+
 
 if __name__ == "__main__":
     absltest.main(testLoader=jtu.JaxTestLoader())
