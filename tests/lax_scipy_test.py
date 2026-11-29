@@ -96,6 +96,23 @@ def _initialize_polar_test(rng, shape, n_zero_svs, degeneracy, geometric_spectru
 class LaxBackedScipyTests(jtu.JaxTestCase):
   """Tests for LAX-backed Scipy implementation."""
 
+  def testSolvePositiveDefiniteComplexGradient(self):
+    def matrix(t):
+      return jnp.array([[3.0 + 0.0j, 1j * t], [-1j * t, 4.0 + 0.0j]])
+
+    b = jnp.array([1.0 + 2.0j, 3.0 - 1.0j])
+    c = jnp.array([0.3 + 0.7j, -0.2 + 1.1j])
+
+    def objective(t):
+      x = jsp.linalg.solve(matrix(t), b, assume_a="pos")
+      return jnp.real(jnp.vdot(c, x))
+
+    t = jnp.array(0.4)
+    eps = jnp.array(1e-3)
+    grad = jax.grad(objective)(t)
+    finite_difference = (objective(t + eps) - objective(t - eps)) / (2 * eps)
+    self.assertAllClose(grad, finite_difference, atol=1e-4, rtol=1e-3)
+
   @jtu.sample_product(
     [dict(shapes=shapes, axis=axis, use_b=use_b)
       for shape_group in compatible_shapes

@@ -1250,11 +1250,14 @@ def _solve(a: ArrayLike, b: ArrayLike, assume_a: str, lower: bool) -> Array:
   # With custom_linear_solve, we can reuse the same factorization when
   # computing sensitivities. This is considerably faster.
   factors = cho_factor(lax.stop_gradient(a), lower=lower)
+  # Complex Hermitian matrices need a separate solve for the transpose system.
+  transpose_factors = (jnp.conj(factors[0]), lower)
   custom_solve = partial(
       lax.custom_linear_solve,
       lambda x: lax_linalg._broadcasted_matvec(a, x),
       solve=lambda _, x: cho_solve(factors, x[..., None]).squeeze(-1),
-      symmetric=True)
+      transpose_solve=lambda _, x: cho_solve(
+          transpose_factors, x[..., None]).squeeze(-1))
   if a.ndim == b.ndim + 1:
     # b.shape == [..., m]
     return custom_solve(b)
