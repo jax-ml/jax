@@ -28,6 +28,10 @@ jax.config.parse_flags_with_absl()
 
 class ApiUtilTest(jtu.JaxTestCase):
 
+  def test_value_and_grad_rejects_duplicate_argnums(self):
+    with self.assertRaisesRegex(ValueError, "argnums must not contain duplicate"):
+      jax.value_and_grad(lambda x: x, argnums=(0, 0))
+
   def test_donation_vector(self):
     params = {"a": jnp.ones([]), "b": jnp.ones([])}
     state = {"c": jnp.ones([]), "d": jnp.ones([])}

@@ -46,7 +46,11 @@ def _ensure_index(x: Any) -> int | tuple[int, ...]:
   try:
     return operator.index(x)
   except TypeError:
-    return tuple(map(operator.index, x))
+    indices = tuple(map(operator.index, x))
+    if len(indices) != len(set(indices)):
+      raise ValueError(
+          f"argnums must not contain duplicate indices, got {indices}.")
+    return indices
 
 def _ensure_index_tuple(x: Any) -> tuple[int, ...]:
   """Convert x to a tuple of indices."""
