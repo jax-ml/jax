@@ -128,6 +128,16 @@ class NdimageTest(jtu.JaxTestCase):
     with jtu.strict_promotion_if_dtypes_match([dtype, c.dtype]):
       self._CheckAgainstNumpy(osp_op, lsp_op, args_maker)
 
+  def testMapCoordinatesLargePeriodicCoordinate(self):
+    x = np.arange(5, dtype=np.float32)
+    coordinates = [np.array([2**31], dtype=np.float32)]
+    for order in (0, 1):
+      actual = lsp_ndimage.map_coordinates(
+          x, coordinates, order=order, mode='wrap')
+      expected = osp_ndimage.map_coordinates(
+          x, coordinates, order=order, mode='grid-wrap')
+      self.assertAllClose(actual, expected, atol=0, rtol=0)
+
   def testContinuousGradients(self):
     # regression test for https://github.com/jax-ml/jax/issues/3024
 

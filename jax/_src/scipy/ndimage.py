@@ -101,6 +101,18 @@ def _map_coordinates(input: ArrayLike, coordinates: Sequence[ArrayLike],
 
   valid_1d_interpolations = []
   for coordinate, size in zip(coordinate_arrs, input_arr.shape):
+    if size > 0 and mode in ('wrap', 'mirror', 'reflect'):
+      # Reduce before the interpolation helpers cast indices to int32.
+      period = {'wrap': size, 'mirror': 2 * (size - 1),
+                'reflect': 2 * size}[mode]
+      if period == 0:
+        coordinate = jnp.zeros_like(coordinate)
+      elif order == 0:
+        coordinate = jnp.mod(
+            _round_half_away_from_zero(coordinate), period)
+      else:
+        lower = jnp.floor(coordinate)
+        coordinate = jnp.mod(lower, period) + (coordinate - lower)
     interp_nodes = interp_fun(coordinate)
     valid_interp = []
     for index, weight in interp_nodes:
