@@ -7046,6 +7046,15 @@ def _dot_general_dtype_rule(lhs, rhs, *, dimension_numbers, precision,
     if lhs.dtype != rhs.dtype:
       raise TypeError(f'{name} argument type error: {lhs.dtype}, {rhs.dtype}')
     result_dtype = lhs.dtype
+  # A floating-point dot with an integer preferred element type lowers to a
+  # dot_general with incompatible input and output types, whose result can
+  # depend on how the contracting dimension is partitioned. Keep mixed
+  # floating/integer operands on their existing lowering path.
+  if (preferred_element_type is not None and
+      dtypes.issubdtype(lhs.dtype, np.floating) and
+      dtypes.issubdtype(rhs.dtype, np.floating) and
+      dtypes.issubdtype(preferred_element_type, np.integer)):
+    _validate_preferred_element_type(result_dtype, preferred_element_type)
   has_algorithm = isinstance(precision, (DotAlgorithm, DotAlgorithmPreset))
   return _maybe_upcast(result_dtype, preferred_element_type,
                        check_bit_width=not has_algorithm)

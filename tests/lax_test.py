@@ -1766,6 +1766,36 @@ class LaxTest(jtu.JaxTestCase):
       y.astype(preferred_element_type))
     self.assertArraysAllClose(result_with_preferred_type, result_with_upcast_inputs)
 
+  def testDotPreferredElementRejectsFloatToInt(self):
+    lhs = jnp.ones((2, 2), dtype=jnp.float32)
+    rhs = jnp.ones((2, 2), dtype=jnp.float32)
+    dimension_numbers = (((1,), (0,)), ((), ()))
+    error = "Input type is incompatible with `preferred_element_type`"
+
+    with self.assertRaisesRegex(TypeError, error):
+      lax.dot_general(
+          lhs, rhs, dimension_numbers, preferred_element_type=jnp.int32)
+    with self.assertRaisesRegex(TypeError, error):
+      jnp.matmul(lhs, rhs, preferred_element_type=jnp.int32)
+    with self.assertRaisesRegex(TypeError, error):
+      jnp.dot(lhs, rhs, preferred_element_type=jnp.int32)
+
+  def testDotPreferredElementIntegerToFloatStillAllowed(self):
+    lhs = jnp.ones((2, 2), dtype=jnp.int8)
+    rhs = jnp.ones((2, 2), dtype=jnp.int8)
+    result = lax.dot_general(
+        lhs, rhs, (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32)
+    self.assertEqual(result.dtype, jnp.float32)
+
+  def testDotMixedFloatIntPreferredElementIntStillAllowed(self):
+    lhs = jnp.ones((2, 2), dtype=jnp.float32)
+    rhs = jnp.ones((2, 2), dtype=jnp.int8)
+    result = lax.dot_general(
+        lhs, rhs, (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.int32)
+    self.assertEqual(result.dtype, jnp.int32)
+
   @jtu.sample_product(
     [dict(lhs_shape=lhs_shape, rhs_shape=rhs_shape)
      for lhs_shape in [(3,), (4, 3)] for rhs_shape in [(3,), (3, 6)]],

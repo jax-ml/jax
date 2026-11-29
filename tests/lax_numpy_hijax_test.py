@@ -1150,13 +1150,14 @@ class EinsumTest(jtu.JaxTestCase):
     self.assertEqual(actual.dtype, np.float32)
     self.assertAllClose(expected, actual, atol=1e-3, rtol=1e-3)
 
-    # Preferred type is int32
+    # Floating-point inputs and an integer preferred type are incompatible.
     x_f32 = x.astype(np.float32)
     y_f32 = y.astype(np.float32)
-    expected_int = jnp.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
-    actual_int = hijax.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
-    self.assertEqual(actual_int.dtype, np.int32)
-    self.assertAllClose(expected_int, actual_int, atol=1e-5, rtol=1e-5)
+    error = "Input type is incompatible with `preferred_element_type`"
+    with self.assertRaisesRegex(TypeError, error):
+      jnp.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
+    with self.assertRaisesRegex(TypeError, error):
+      hijax.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
 
   def test_vmap_none(self):
     x = self.rng().uniform(size=(2, 3))
