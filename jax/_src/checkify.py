@@ -621,6 +621,18 @@ nan_primitives = [lax.acos_p, lax.acosh_p, lax.acospi_p, lax.add_p,
 for _prim in nan_primitives:
   error_checks[_prim] = functools.partial(nan_error_check, _prim)
 
+def integer_pow_error_check(ctx: CheckifyContext, error, enabled_errors,
+                            x, *, y):
+  out = lax.integer_pow_p.bind(x, y=y)
+  if DivisionByZeroError in enabled_errors and y < 0:
+    any_zero = jnp.any(jnp.equal(x, 0))
+    error = assert_func(
+        ctx, error, any_zero, DivisionByZeroError(get_traceback()))
+  error = check_nans(lax.integer_pow_p, ctx, error, enabled_errors, out)
+  return error, out
+
+error_checks[lax.integer_pow_p] = integer_pow_error_check
+
 
 def dynamic_slice_error_check(ctx: CheckifyContext, error, enabled_errors,
                               operand, *start_indices, slice_sizes):
