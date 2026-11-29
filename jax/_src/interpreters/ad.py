@@ -305,7 +305,9 @@ def backward_pass3(
   # contribute entries by returning a dict (None, which all accumulator-style
   # rules return today, means the same as {}). Entries are merged in backward
   # execution order, and repeated keys are an error.
-  if all(type(ct) is Zero for ct in cotangents_in) and not jaxpr.effects:
+  # Fancy transpose rules may return logs even when all cotangents are zero.
+  if (all(type(ct) is Zero for ct in cotangents_in) and not jaxpr.effects
+      and not any(eqn.primitive in fancy_transposes for eqn in jaxpr.eqns)):
     return {}
 
   env: dict = dict(zip((*jaxpr.constvars, *jaxpr.invars),

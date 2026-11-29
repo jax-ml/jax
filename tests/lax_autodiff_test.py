@@ -1354,6 +1354,19 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     expected = 1.
     self.assertEqual(actual, expected)
 
+  def test_custom_gradient_with_logs_and_symbolic_zero_cotangent(self):
+    from jax._src import core
+    from jax._src.interpreters.ad import Zero
+
+    @jax.custom_gradient(with_logs=True)
+    def f(x):
+      return x * x, lambda ct: (ct * 2 * x, {"seen": x})
+
+    _, f_vjp = jax.vjp(f, jnp.array(3.))
+    arg_cts, logs = f_vjp.with_logs(Zero(core.typeof(jnp.array(9.))))
+    self.assertAllClose(arg_cts, (0.,))
+    self.assertAllClose(logs, {"seen": 3.})
+
   def test_linear_transpose_imag(self):
     f = lambda x: x.imag
     transpose = jax.linear_transpose(f, 1.j)
