@@ -611,6 +611,13 @@ class DtypesTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(ValueError, 'dtype cannot be None'):
       dtypes.itemsize_bits(None)
 
+  def test_supports_inf_for_finite_only_float_types(self):
+    finite_only_dtypes = [*fp4_dtypes, *fp6_dtypes,
+                          np.dtype(dtypes.float8_e8m0fnu)]
+    for dtype in finite_only_dtypes:
+      with self.subTest(dtype=dtype):
+        self.assertFalse(dtypes.supports_inf(dtype))
+
 
 class ExtendedDTypeTest(jtu.JaxTestCase):
 

@@ -126,7 +126,9 @@ _float4_e2m1fn_dtype: np.dtype = np.dtype(float4_e2m1fn)
 def supports_inf(dtype: DTypeLike) -> bool:
   """Return true if the dtype supports infinity, else return False."""
   typ = np.dtype(dtype).type
-  if typ in {float8_e4m3b11fnuz, float8_e4m3fn, float8_e4m3fnuz, float8_e5m2fnuz, float8_e5m3fnu}:
+  if typ in {float4_e2m1fn, float6_e2m3fn, float6_e3m2fn, float8_e8m0fnu,
+             float8_e4m3b11fnuz, float8_e4m3fn, float8_e4m3fnuz,
+             float8_e5m2fnuz, float8_e5m3fnu}:
     return False
   return issubdtype(dtype, np.inexact)
 
