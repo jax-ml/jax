@@ -405,4 +405,4 @@ def _hash_xla_flags(hash_obj, extra_flag_prefixes: list[str]):
 
 
 def _hash_string(hash_obj, str_var):
-  hash_obj.update(str_var.encode("utf-8").strip())
+  hash_obj.update(str_var.encode("utf-8"))
