@@ -162,6 +162,68 @@ class JaxprStatsTest(jtu.JaxTestCase):
     # (should be > 1 due to the condition and branch eqns)
     self.assertEqual(jaxpr_util.count_eqns(jaxpr_nested), 5)
 
+  def test_eqns_using_var_control_flow_binders(self):
+    def cond_fun(pred, x):
+      return lax.cond(pred, lambda y: y + 1, lambda y: y - 1, x)
+
+    cond_jaxpr = make_jaxpr(cond_fun)(True, 3.).jaxpr
+    cond_eqn = next(eqn for eqn in cond_jaxpr.eqns if eqn.primitive.name == "cond")
+    pred, operand = cond_eqn.invars
+    self.assertEqual(list(jaxpr_util.eqns_using_var(cond_jaxpr, pred)), [cond_eqn])
+    self.assertCountEqual(
+        [eqn.primitive.name for eqn in jaxpr_util.eqns_using_var(cond_jaxpr, operand)],
+        ["add", "sub"],
+    )
+
+    def while_fun(x, limit, increment):
+      return lax.while_loop(lambda y: y < limit, lambda y: y + increment, x)
+
+    while_jaxpr = make_jaxpr(while_fun)(0., 5., 1.).jaxpr
+    while_eqn = next(eqn for eqn in while_jaxpr.eqns if eqn.primitive.name == "while")
+    limit, increment, carry = while_eqn.invars
+    self.assertEqual(
+        [eqn.primitive.name for eqn in jaxpr_util.eqns_using_var(while_jaxpr, limit)],
+        ["lt"],
+    )
+    self.assertEqual(
+        [
+            eqn.primitive.name
+            for eqn in jaxpr_util.eqns_using_var(while_jaxpr, increment)
+        ],
+        ["add"],
+    )
+    self.assertCountEqual(
+        [eqn.primitive.name for eqn in jaxpr_util.eqns_using_var(while_jaxpr, carry)],
+        ["lt", "add"],
+    )
+
+    def aliased_while_fun(x):
+      def cond(_):
+        return x > 0.
+
+      def body(y):
+        z = y + 1.
+        return z + x
+
+      return lax.while_loop(cond, body, x)
+
+    aliased_while_jaxpr = make_jaxpr(aliased_while_fun)(2.).jaxpr
+    aliased_while_eqn = next(
+        eqn for eqn in aliased_while_jaxpr.eqns if eqn.primitive.name == "while"
+    )
+    self.assertTrue(
+        all(var is aliased_while_eqn.invars[0] for var in aliased_while_eqn.invars)
+    )
+    self.assertCountEqual(
+        [
+            eqn.primitive.name
+            for eqn in jaxpr_util.eqns_using_var(
+                aliased_while_jaxpr, aliased_while_jaxpr.invars[0]
+            )
+        ],
+        ["gt", "add", "add"],
+    )
+
   def test_jaxpr_to_html(self):
     def f(x):
       return x + 2

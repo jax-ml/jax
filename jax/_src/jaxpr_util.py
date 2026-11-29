@@ -279,31 +279,72 @@ def eqns_using_var_with_invar_index(jaxpr: core.Jaxpr, invar: core.Var) -> Itera
     for invar_index, eqn_var in enumerate(eqn.invars):
       if eqn_var == invar:
         yield eqn, invar_index
-        break # we found the var, no need to keep looking in this eqn
 
-def jaxpr_and_binder_in_params(params, index: int) -> Iterator[tuple[core.Jaxpr, core.Var]]:
+def jaxpr_and_binder_in_params(
+    eqn: core.JaxprEqn, index: int
+) -> Iterator[tuple[core.Jaxpr, core.Var]]:
+  params = eqn.params
+  if eqn.primitive.name == "cond":
+    if index == 0:  # The predicate is not passed to the branches.
+      return
+    index -= 1
+    for jaxpr in params["branches"]:
+      if index >= len(jaxpr.invars):
+        raise RuntimeError(
+            f"Failed to find index {index} in jaxpr.invars while building report"
+        )
+      yield jaxpr, jaxpr.invars[index]
+    return
+  if eqn.primitive.name == "while":
+    cond_nconsts = params["cond_nconsts"]
+    body_nconsts = params["body_nconsts"]
+    cond_jaxpr = params["cond_jaxpr"]
+    body_jaxpr = params["body_jaxpr"]
+    if index < cond_nconsts:
+      binders = ((cond_jaxpr, index),)
+    elif index < cond_nconsts + body_nconsts:
+      binders = ((body_jaxpr, index - cond_nconsts),)
+    else:
+      carry_index = index - cond_nconsts - body_nconsts
+      binders = (
+          (cond_jaxpr, cond_nconsts + carry_index),
+          (body_jaxpr, body_nconsts + carry_index),
+      )
+    for jaxpr, binder_index in binders:
+      if binder_index >= len(jaxpr.invars):
+        raise RuntimeError(
+            f"Failed to find index {binder_index} in jaxpr.invars while building report"
+        )
+      yield jaxpr, jaxpr.invars[binder_index]
+    return
   for val in params.values():
     vals = val if isinstance(val, tuple) else (val,)
     for v in vals:
       if isinstance(v, core.Jaxpr):
         if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
-        yield v, v.invars[index]
-      elif isinstance(v, core.Jaxpr):
-        if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
+          raise RuntimeError(
+              f"Failed to find index {index} in jaxpr.invars while building report"
+          )
         yield v, v.invars[index]
 
 def eqns_using_var(jaxpr: core.Jaxpr, invar: core.Var) -> Iterator[core.JaxprEqn]:
   """Find the leaf equations using a variable"""
   # The complexity of this call is because the invar might originate from a nested jaxpr
-  for eqn, invar_index in eqns_using_var_with_invar_index(jaxpr, invar):
-    if (child_jaxprs_and_vars := tuple(jaxpr_and_binder_in_params(eqn.params, invar_index))):
-      for (jaxpr, invar) in child_jaxprs_and_vars:
-        yield from eqns_using_var(jaxpr, invar)
-    else:
-      # if the previous condition fails, there is no deeper jaxpr to explore =(
-      yield eqn
+  seen_eqns: set[int] = set()
+
+  def visit(jaxpr: core.Jaxpr, invar: core.Var) -> Iterator[core.JaxprEqn]:
+    for eqn, invar_index in eqns_using_var_with_invar_index(jaxpr, invar):
+      if (child_jaxprs_and_vars := tuple(
+          jaxpr_and_binder_in_params(eqn, invar_index)
+      )):
+        for child_jaxpr, child_var in child_jaxprs_and_vars:
+          yield from visit(child_jaxpr, child_var)
+      elif id(eqn) not in seen_eqns:
+        # If there is no deeper jaxpr to explore, this is a leaf equation.
+        seen_eqns.add(id(eqn))
+        yield eqn
+
+  yield from visit(jaxpr, invar)
 
 
 _jaxpr_id_counter = itertools.count()
