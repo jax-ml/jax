@@ -869,6 +869,22 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     self.assertEqual(fun(2), cfun(2))
     self.assertEqual(fun(3), cfun(3))
 
+  def testSwitchClampsWideIndicesBeforeNarrowing(self):
+    branches = [lambda: 10, lambda: 20, lambda: 30]
+    with jax.enable_x64():
+      cases = [
+          (jnp.asarray(1 << 32, dtype=jnp.int64), 30),
+          (jnp.asarray(-(1 << 32) + 2, dtype=jnp.int64), 10),
+          (jnp.asarray(1 << 32, dtype=jnp.uint64), 30),
+      ]
+      for index, expected in cases:
+        f = lambda i: lax.switch(i, branches)
+        self.assertEqual(int(f(index)), expected)
+        self.assertEqual(int(jax.jit(f)(index)), expected)
+
+    with jax.enable_x64(False):
+      self.assertEqual(lax.switch(1 << 32, branches), 30)
+
   def testSwitchMultiOperands(self):
     branches = [lax.add, lax.mul]
 

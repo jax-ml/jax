@@ -118,6 +118,10 @@ def switch(index, branches: Sequence[Callable], *operands: Any,
   if index_dtype.kind not in 'iu':
     raise TypeError(
         f"Index type must be an integer, got {index} as {index_dtype}")
+  # Clamp Python integers before typeof below, which can reject values outside
+  # the configured default integer type.
+  if isinstance(index, (int, np.integer)) and len(branches):
+    index = min(max(int(index), 0), len(branches) - 1)
   _check_index_not_unreduced('switch', index)
 
   branches = tuple(branches)
@@ -127,10 +131,10 @@ def switch(index, branches: Sequence[Callable], *operands: Any,
   elif len(branches) == 1:
     return branches[0](*operands)
 
+  if not isinstance(index, (int, np.integer)):
+    index = lax.clamp(lax._const(index, 0), index,
+                      lax._const(index, len(branches) - 1))
   index = lax.convert_element_type(index, np.int32)
-  lo = np.array(0, np.int32)
-  hi = np.array(len(branches) - 1, np.int32)
-  index = lax.clamp(lo, index, hi)
   return _switch_internal(index, branches, operands,
                           branches_platforms=None)
 
