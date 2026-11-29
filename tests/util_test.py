@@ -34,6 +34,13 @@ except:
 
 class UtilTest(jtu.JaxTestCase):
 
+  def test_moveaxis_validates_identity_axes(self):
+    x = jax.numpy.zeros((2, 3))
+    with self.assertRaises(ValueError):
+      util.moveaxis(x, 2, 2)
+    with self.assertRaises((TypeError, ValueError)):
+      util.moveaxis(x, (0, 0), (0, 0))
+
   def test_wrapped_fun_transforms(self):
     """Test a combination of transforms."""
 

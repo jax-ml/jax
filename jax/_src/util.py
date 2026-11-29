@@ -473,14 +473,14 @@ def canonicalize_axis_tuple(axis: int | Sequence[int] | None, ndim: int, allow_d
     return (canonicalize_axis(axis, ndim),)
 
 def moveaxis(x: Array, src: int | Sequence[int], dst: int | Sequence[int]) -> Array:
-  if src == dst:
-    return x
   if isinstance(src, int):
     src = (src,)
   if isinstance(dst, int):
     dst = (dst,)
   src = [canonicalize_axis(a, x.ndim) for a in src]
   dst = [canonicalize_axis(a, x.ndim) for a in dst]
+  if src == dst and len(set(src)) == len(src):
+    return x
   perm = [i for i in range(np.ndim(x)) if i not in src]
   for d, s in sorted(zip(dst, src)):
     perm.insert(d, s)
