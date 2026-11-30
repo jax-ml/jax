@@ -178,6 +178,25 @@ def copy(src: ir.Value, dst: ir.Value, swizzle: int | None = None):
   nvvm.fence_proxy(nvvm.ProxyKind.async_)
 
 
+def _load_and_wait(src, dst, barrier, shape, dtype, indices=None):
+  """Synchronously loads `src` into `dst` via `mgpu_dialect.async_load`."""
+  transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
+  assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
+  barrier.arrive_expect_tx(transfer_size_bits // 8)
+  if indices is None:
+    zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
+    indices = [zero_i32] * len(shape)
+  mgpu_dialect.async_load(
+      source=src,
+      destination=dst,
+      barrier=barrier.as_barrier_memref(),
+      indices=indices,
+      slice_lengths=shape,
+      collective=ir.ArrayAttr.get([]),
+  )
+  barrier.wait()
+
+
 def iota_tensor(m, n, dtype, layout=mgpu.WGMMA_LAYOUT):
   """A tensor with given layout where arr[i, j] = i * N + j."""
   index = ir.IndexType.get()
@@ -10391,22 +10410,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     meta_shape = (m // 128, k // 128, 128, 64)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10420,9 +10423,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype
+      )
 
       mgpu_dialect.async_store_sparse_metadata_smem_to_tmem(meta_smem, meta_tmem)
       mgpu_dialect.tcgen05_mma(
@@ -10523,21 +10528,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     acc_shape = (m, n)
     acc_block_shape = (m // 2, n)
 
-    def cp(src, dst, barrier, shape, dtype, indices):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=indices,
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       (
           a_smem,
@@ -10561,9 +10551,19 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       n_index_i32 = arith.muli(block_id_i32, arith.constant(i32_type, n // 2))
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_block_shape, ab_type, indices=[zero_i32, n_index_i32])
-      cp(a_gmem, a_smem, tma_barrier, a_block_shape, ab_type, indices=[m_index_i32, zero_i32])
-      cp(meta_gmem, meta_smem, tma_barrier, meta_block_shape, sparse_meta_dtype, indices=[block_id_i32, zero_i32, zero_i32, zero_i32])
+      _load_and_wait(
+          b_gmem, b_smem, tma_barrier, b_block_shape, ab_type,
+          indices=[zero_i32, n_index_i32],
+      )
+      _load_and_wait(
+          a_gmem, a_smem, tma_barrier, a_block_shape, ab_type,
+          indices=[m_index_i32, zero_i32],
+      )
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_block_shape,
+          sparse_meta_dtype,
+          indices=[block_id_i32, zero_i32, zero_i32, zero_i32],
+      )
 
       cluster_barrier.arrive(orders_tensor_core=True)
       cluster_barrier.wait(orders_tensor_core=True)
@@ -10823,23 +10823,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    # TODO(olechwierowicz): Move these sync cp helpers in the top of the file.
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10855,10 +10838,14 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, b_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, a_type)
-      cp(a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, b_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, a_type)
+      _load_and_wait(
+          a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type
+      )
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
 
       mgpu_dialect.async_store_scales_smem_to_tmem(a_scale_smem, a_scale_tmem)
       mgpu_dialect.async_store_scales_smem_to_tmem(b_scale_smem, b_scale_tmem)
@@ -10972,21 +10959,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      barrier.arrive_expect_tx(transfer_size_bits // 8)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -11000,9 +10972,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
           b_scale_tmem,
       ) = scratch
 
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
       a_scale_tmem = mgpu_dialect.tmem_layout_cast(
           a_scale_tmem, layouts.to_layout_attr(tcgen05.scales_128_lane_layout())
       )
