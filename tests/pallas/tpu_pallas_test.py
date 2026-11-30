@@ -4837,6 +4837,29 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(out, state_utils.bitcast(x, jnp.uint32))
 
   @parameterized.product(
+      size=(128, 256),
+      shift=(0, 1, 129),
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int32),
+      is_dynamic=(False, True),
+  )
+  def test_roll_1d(self, size, shift, dtype, is_dynamic):
+    # https://github.com/jax-ml/jax/issues/42987
+    x = np.arange(size, dtype=dtype)
+    if is_dynamic:
+      def kernel(x_ref, shift_ref, out_ref):
+        out_ref[...] = pltpu.roll(x_ref[...], shift=shift_ref[0], axis=0)
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(x.shape, dtype)
+      )(x, np.array([shift], dtype=np.int32))
+    else:
+      def kernel(x_ref, out_ref):
+        out_ref[...] = pltpu.roll(x_ref[...], shift=shift, axis=0)
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(x.shape, dtype)
+      )(x)
+    np.testing.assert_array_equal(out, np.roll(x, shift))
+
+  @parameterized.product(
       shape=((5, 8, 64), (15, 4, 128), (8, 3, 256), (7, 32, 384)),
       shift=(0, 2, 3, 19),
       dtype=(jnp.float32, jnp.bfloat16, jnp.int8, jnp.int4),
@@ -6528,6 +6551,57 @@ class PallasHloNamesTest(ptu.PallasTPUTest):
     self.assertRegex(
         hlo, r'%add[.\d]*\.foo_ref_bar__y__[.\d]* = .* add'
     )
+
+
+class MosaicRollLoweringTest(jtu.JaxTestCase):
+
+  @parameterized.product(
+      size=(128, 256),
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int32),
+      is_dynamic=(False, True),
+  )
+  def test_roll_1d_lowering(self, size, dtype, is_dynamic):
+    # TPU compilation rejects a rank-one tpu.dynamic_rotate. Check the
+    # emitted Mosaic operation on CPU, where the interpreter cannot detect
+    # this backend layout restriction.
+    rotations = []
+    original_lowering = pallas_call_registration._lower_to_custom_call
+
+    def capture_rotations(*args, **kwargs):
+      def visit(op):
+        if op.name == 'tpu.dynamic_rotate':
+          rotations.append((
+              tuple(ir.VectorType(op.operands[0].type).shape),
+              ir.IntegerAttr(op.attributes['dimension']).value,
+          ))
+        return ir.WalkResult.ADVANCE
+      kwargs['mosaic_module'].operation.walk(visit)
+      return original_lowering(*args, **kwargs)
+
+    x = jax.ShapeDtypeStruct((size,), dtype)
+    if is_dynamic:
+      def kernel(x_ref, shift_ref, out_ref):
+        out_ref[...] = pltpu.roll(x_ref[...], shift=shift_ref[0], axis=0)
+      args = (x, jax.ShapeDtypeStruct((1,), jnp.int32))
+    else:
+      def kernel(x_ref, out_ref):
+        out_ref[...] = pltpu.roll(x_ref[...], shift=1, axis=0)
+      args = (x,)
+    f = pl.pallas_call(kernel, out_shape=x)
+    device = jax.sharding.AbstractDevice(
+        device_kind='TPU v5 lite', num_cores=1, platform='tpu'
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+      with mock.patch.object(
+          pallas_call_registration, '_lower_to_custom_call', capture_rotations
+      ):
+        jax.jit(f).trace(*args).lower(lowering_platforms=('tpu',))
+
+    self.assertLen(rotations, 1)
+    shape, axis = rotations[0]
+    self.assertGreaterEqual(len(shape), 2)
+    self.assertEqual(shape[axis], size)
 
 
 class MosaicLoweringForLoopTest(jtu.JaxTestCase):
