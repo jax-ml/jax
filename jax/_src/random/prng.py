@@ -576,10 +576,18 @@ random_seed_p = core.Primitive('random_seed')
 ad.defjvp_zero(random_seed_p)
 batching.defvectorized(random_seed_p)
 
+def _random_seed_sharding_rule(seeds_aval, *, impl):
+  del impl
+  if seeds_aval.sharding.mesh.empty:
+    return core.get_cur_mesh_sharding()
+  return seeds_aval.sharding
+
 @random_seed_p.def_abstract_eval
 def random_seed_abstract_eval(seeds_aval, *, impl):
-  return keys_shaped_array(impl, seeds_aval.shape, seeds_aval.sharding,
-                           seeds_aval.mat)
+  out_sharding = lax.lax_utils.call_sharding_rule(
+      random_seed_p, _random_seed_sharding_rule, None, None, seeds_aval,
+      impl=impl)
+  return keys_shaped_array(impl, seeds_aval.shape, out_sharding, seeds_aval.mat)
 
 @random_seed_p.def_impl
 def random_seed_impl(seeds, *, impl):
