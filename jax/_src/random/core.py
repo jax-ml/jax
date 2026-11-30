@@ -1122,8 +1122,10 @@ def choice(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   Args:
     key: a PRNG key used as the random key.
     a : array or int. If an ndarray, a random sample is generated from
-      its elements. If an int, the random sample is generated as if a were
-      arange(a).
+      its elements. If an int, ``a`` must be a static (concrete) value, and the random sample
+      is generated as if ``a`` were ``arange(a)``. For uniform sampling with replacement from
+      a dynamically-sized range, use :func:`jax.random.randint` instead, e.g.
+      ``jax.random.randint(key, shape, 0, n)``.
     shape : tuple of ints, optional. Output shape.  If the given shape is,
       e.g., ``(m, n)``, then ``m * n`` samples are drawn.  Default is (),
       in which case a single value is returned.
