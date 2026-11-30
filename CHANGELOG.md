@@ -40,6 +40,13 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     `compiler_options` still apply; inside another `jit` they are ignored
     (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
     raised a `ValueError`.
+  * `jax_numpy_dtype_promotion='strict'` now allows promotion between real and
+    complex floating-point dtypes when the real dtype matches the complex
+    element dtype (`float32` with `complex64`, and `float64` with `complex128`),
+    as well as between `float32` or `float64` and weakly-typed Python `complex`
+    scalars. Promotions that change floating-point precision (such as `float32`
+    with `complex128`, or `float16` with `complex64`) still raise a
+    {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously

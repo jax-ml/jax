@@ -767,7 +767,9 @@ def _type_promotion_lattice(strict: bool, x64: bool) -> dict[JAXType, list[JAXTy
       i_: [f_] + _int_types,
       f_: [c_] + _float_types,
       c_: _complex_types,
-      **{t: [] for t in _jax_types}
+      **{t: [] for t in _jax_types},
+      f32: [c64],
+      f64: [c128],
     }
 
 def _make_lattice_upper_bounds(strict: bool, x64: bool) -> dict[JAXType, set[JAXType]]:

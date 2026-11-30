@@ -780,7 +780,6 @@ class JaxNumpyOperatorTests(jtu.JaxTestCase):
                            err_msg=f"isneginf check failed for {dtype}")
 
   @jtu.sample_product(complex_dtype=complex_dtypes)
-  @jax.numpy_dtype_promotion("standard")
   def testMixedRealComplexInfAndSignedZero(self, complex_dtype):
     real_dtype = dtypes.to_floating_dtype(complex_dtype)
     c, inf = complex, np.inf
