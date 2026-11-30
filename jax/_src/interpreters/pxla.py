@@ -153,6 +153,10 @@ def is_default_layout(curr_layout, sharding, aval):
     return True
   if isinstance(curr_layout, AutoLayoutSingleton):
     return False
+  if not sharding._is_concrete:
+    # AbstractMesh has no concrete devices to query default layouts from, so
+    # conservatively return False which causes callers to preservethe layout.
+    return False
   d = sharding._device_assignment[0]
   shard_shape = sharding.shard_shape(aval.shape)
   try:

@@ -29,7 +29,7 @@ from jax._src.util import safe_zip
 from jax.experimental.layout import (Format, Layout, with_layout_constraint,
                                      explicit_layout)
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 config.parse_flags_with_absl()
@@ -2081,6 +2081,29 @@ class LayoutInTypesTest(jtu.JaxTestCase):
       out_relayout = f_relayout(arr)
     self.assertEqual(out_relayout.sharding, s)
     self.assertArraysEqual(out_relayout, arr)
+
+  def test_abstract_mesh_custom_layout(self):
+    mesh = jtu.create_mesh((2, 2), ('x', 'y'))
+    abstract_mesh = AbstractMesh((2, 2), ('x', 'y'))
+    custom_layout = Layout((1, 0))
+    fmt = Format(custom_layout, NamedSharding(abstract_mesh, P('x', 'y')))
+    sds = jax.ShapeDtypeStruct((16, 128), jnp.float32, sharding=fmt)
+
+    # Lower on AbstractMesh and compile on a concrete mesh.
+    lowered = (
+        jax.jit(lambda x: x * 2.0, in_shardings=fmt, out_shardings=fmt)
+        .trace(sds)
+        .lower(lowering_platforms=(jax.default_backend(),))
+    )
+    compiled = lowered.compile(device_assignment=tuple(mesh.devices.flat))
+    self.assertEqual(
+        compiled.input_formats[0][0].layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
+    self.assertEqual(
+        compiled.output_formats.layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
 
 
 if __name__ == '__main__':
