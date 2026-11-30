@@ -258,7 +258,12 @@ class CustomCallBackendConfig:
         lowered_module_asm_version=version,
     )
 
-  def to_json(self, use_core_ids: bool = False) -> bytes:
+  def to_json(
+      self,
+      *,
+      use_core_ids: bool,
+      include_debug_locations: bool,
+  ) -> bytes:
     """Serializes the backend config into JSON."""
     # We format the JSON ourselves, because json.dumps seems to be overly slow.
     config = io.BytesIO()
@@ -354,7 +359,7 @@ class CustomCallBackendConfig:
     if self.skip_device_barrier:
       config.write(b', "skip_device_barrier": ')
       config.write(str(self.skip_device_barrier).lower().encode("ascii"))
-    if self.debug_locations:
+    if include_debug_locations and self.debug_locations:
       config.write(b', "debug_locations": "')
       config.write(base64.b64encode(self.debug_locations))
       config.write(b'"')
@@ -424,6 +429,40 @@ def _avals_to_layouts(avals) -> Sequence[Sequence[int]]:
   return [tuple(range(a.ndim - 1, -1, -1)) for a in avals]
 
 
+# Shared `FusedLoc` metadata key read by XLA's StableHLO/MHLO-to-HLO conversion
+# to re-inject unzipped Mosaic debug locations into `tpu_custom_call`'s
+# `backend_config`.
+_XLA_DEBUG_LOCATIONS_ATTR = "xla.debug_locations"
+
+
+def _attach_debug_locations(
+    loc: ir.Location, debug_locations: bytes
+) -> ir.Location:
+  """Attaches base64-encoded `debug_locations` as `FusedLoc` metadata.
+
+  The metadata dictionary is nested inside non-frame `NameLoc` wrappers so
+  `InlinedCall` and StableHLO-to-HLO location export preserve `op_type`,
+  `op_name`, and `stack_frame_id`.
+  """
+  # `ir.Location.current` returns a base `Location`; downcast via `from_attr`
+  # before checking concrete subclasses.
+  loc = ir.Location.from_attr(loc.attr)
+  outer_names: list[str] = []
+  while isinstance(loc, ir.NameLoc) and not isinstance(
+      loc.child_loc, ir.FileLineColLoc
+  ):
+    outer_names.append(loc.name_str)
+    loc = loc.child_loc
+  debug_locs_attr = ir.StringAttr.get(base64.b64encode(debug_locations))
+  fused = ir.Location.fused(
+      [loc],
+      metadata=ir.DictAttr.get({_XLA_DEBUG_LOCATIONS_ATTR: debug_locs_attr}),
+  )
+  for name in reversed(outer_names):
+    fused = ir.Location.name(name, childLoc=fused)
+  return fused
+
+
 def _tpu_custom_call_lowering(
     ctx: mlir.LoweringRuleContext,
     *in_nodes,
@@ -479,19 +518,37 @@ def _tpu_custom_call_lowering(
     config = config.downgrade_lowered_module_asm(ir_version)
   # TODO(b/536052236): Always use core_ids after 2026-11-06.
   use_core_ids = not ctx.is_forward_compat()
-  call = mlir.custom_call(
-      "tpu_custom_call",
-      result_types=result_types,
-      operands=in_nodes,
-      backend_config=config.to_json(use_core_ids=use_core_ids),
-      api_version=1,
-      has_side_effect=has_side_effects != TpuSideEffectType.PURE,
-      operand_output_aliases=dict(input_output_aliases),
-      operand_layouts=_avals_to_layouts(ctx.avals_in),
-      result_layouts=_avals_to_layouts(ctx.avals_out),
-      result_shapes=result_shapes,
-      extra_attributes=extra_attributes,
+  # TODO(hyeontaek): Always emit unzipped debug locations via `FusedLoc`
+  # metadata (and enable unzipping in forward-compat mode / `jax.export`) after
+  # 2027-01-17, once XLA's StableHLO/MHLO-to-HLO `FusedLoc` re-injection has
+  # rolled past the 1-month forward-compatibility window and the minimum
+  # `libtpu` pin includes `0.0.56`.
+  use_fused_loc_debug_locations = (
+      not ctx.is_forward_compat()
+      and cloud_tpu_init.is_libtpu_at_least("0.0.56")
   )
+  call_loc = ir.Location.current
+  if call_loc is None:
+    call_loc = ir.Location.unknown()
+  if config.debug_locations and use_fused_loc_debug_locations:
+    call_loc = _attach_debug_locations(call_loc, config.debug_locations)
+  with call_loc:
+    call = mlir.custom_call(
+        "tpu_custom_call",
+        result_types=result_types,
+        operands=in_nodes,
+        backend_config=config.to_json(
+            use_core_ids=use_core_ids,
+            include_debug_locations=not use_fused_loc_debug_locations,
+        ),
+        api_version=1,
+        has_side_effect=has_side_effects != TpuSideEffectType.PURE,
+        operand_output_aliases=dict(input_output_aliases),
+        operand_layouts=_avals_to_layouts(ctx.avals_in),
+        result_layouts=_avals_to_layouts(ctx.avals_out),
+        result_shapes=result_shapes,
+        extra_attributes=extra_attributes,
+    )
   metadata_dict: dict[str, ir.Attribute] = {}
   if metadata is not None:
     metadata_dict["kernel_metadata"] = ir.StringAttr.get(

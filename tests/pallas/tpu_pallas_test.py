@@ -15,8 +15,9 @@
 """Test TPU-specific extensions to pallas_call."""
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import contextlib
+import dataclasses
 import functools
 import gc
 import itertools
@@ -33,6 +34,8 @@ import jax
 from jax import api_util
 from jax import lax
 from jax import pallas as pl
+from jax._src import cache_key as jax_cache_key
+from jax._src import cloud_tpu_init
 from jax._src import compilation_cache
 from jax._src import config
 from jax._src import core as jax_core
@@ -40,9 +43,13 @@ from jax._src import flattree as ft
 from jax._src import shard_map
 from jax._src import state
 from jax._src import test_util as jtu
+from jax._src import tpu_custom_call
+from jax._src.interpreters import mlir as jax_mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters import pxla
+from jax._src.lib import xla_version
 from jax._src.lib.mlir import ir
+from jax._src.pallas import pallas_call as pallas_call_lib
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
@@ -50,13 +57,13 @@ from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
+import jax.ad_checkpoint
 from jax.experimental import mesh_utils
 from jax.experimental import mosaic
 from jax.experimental.layout import Layout
 from jax.experimental.layout import with_layout_constraint
 from jax.experimental.mosaic.dialects import tpu
 from jax.experimental.pallas.ops.tpu import example_kernel
-import jax.ad_checkpoint
 import jax.numpy as jnp
 from jax.pallas import tpu as pltpu
 import numpy as np
@@ -8238,24 +8245,24 @@ class TPUPallasCacheKeyTest(ptu.PallasTPUTest):
         pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct.like(x))
     ).lower(x, y)
 
-    custom_call_config = None
-
-    def _find_custom_call_config(op: ir.Operation) -> ir.WalkResult:
-      nonlocal custom_call_config
-      if (
-          'call_target_name' in op.attributes
-          and ir.StringAttr(op.attributes['call_target_name']).value
-          == 'tpu_custom_call'
-      ):
-        custom_call_config = json.loads(
-            ir.StringAttr(op.attributes['backend_config']).value
-        )['custom_call_config']
-        return ir.WalkResult.INTERRUPT
-      return ir.WalkResult.ADVANCE
-
-    lowered.compiler_ir().operation.walk(_find_custom_call_config)
-    self.assertIsNotNone(custom_call_config)
-    debug_bytes = base64.b64decode(custom_call_config['debug_locations'])
+    custom_call_op = _find_tpu_custom_call_op(lowered.compiler_ir())
+    self.assertIsNotNone(custom_call_op)
+    custom_call_config = json.loads(
+        ir.StringAttr(custom_call_op.attributes['backend_config']).value
+    )['custom_call_config']
+    if jtu.is_libtpu_at_least('0.0.56'):
+      self.assertNotIn('debug_locations', custom_call_config)
+      debug_b64 = _extract_fused_debug_locations(custom_call_op.location)
+      self.assertIsNotNone(debug_b64)
+      assert debug_b64 is not None
+      self.assertTrue(debug_b64.isascii())
+      debug_bytes = base64.b64decode(debug_b64, validate=True)
+    else:
+      self.assertIn('debug_locations', custom_call_config)
+      self.assertIsNone(_extract_fused_debug_locations(custom_call_op.location))
+      debug_bytes = base64.b64decode(
+          custom_call_config['debug_locations'], validate=True
+      )
     body_bytes = base64.b64decode(custom_call_config['body'])
 
     with ir.Context() as ctx:
@@ -8564,6 +8571,962 @@ class MpmdMapDCETest(jtu.JaxTestCase):
         e.primitive.name == 'mpmd_map' for e in jtu.iter_eqns(jaxpr)
     )
     self.assertEqual(mpmd_count, expected_count)
+
+
+def _find_tpu_custom_call_op(module: ir.Module) -> ir.Operation | None:
+  found = None
+
+  def _visit(op: ir.Operation) -> ir.WalkResult:
+    nonlocal found
+    if (
+        'call_target_name' in op.attributes
+        and ir.StringAttr(op.attributes['call_target_name']).value
+        == 'tpu_custom_call'
+    ):
+      found = op
+      return ir.WalkResult.INTERRUPT
+    return ir.WalkResult.ADVANCE
+
+  module.operation.walk(_visit)
+  return found
+
+
+def _extract_fused_debug_locations(loc: ir.Location) -> bytes | None:
+  with loc.context:
+    curr = ir.Location.from_attr(loc.attr)
+    for _ in range(4096):
+      if isinstance(curr, ir.FusedLoc):
+        if curr.metadata is not None:
+          try:
+            d = ir.DictAttr(curr.metadata)
+          except ValueError:
+            d = None
+          if d is not None and 'xla.debug_locations' in d:
+            return ir.StringAttr(d['xla.debug_locations']).value_bytes
+        return None
+      if isinstance(curr, ir.NameLoc):
+        if isinstance(curr.child_loc, ir.FileLineColLoc):
+          return None
+        curr = curr.child_loc
+      elif isinstance(curr, ir.CallSiteLoc):
+        curr = curr.callee
+      else:
+        return None
+    return None
+
+
+_PROTO_WIRE_VARINT = 0
+_PROTO_WIRE_I64 = 1
+_PROTO_WIRE_LEN = 2
+_PROTO_WIRE_I32 = 5
+
+
+@dataclasses.dataclass(frozen=True)
+class _HloOpMetadata:
+  op_type: str
+  op_name: str
+  source_file: str
+  source_line: int
+  stack_frame_id: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _HloStackFrame:
+  file_name: str
+  function_name: str
+  line: int
+  parent_frame_id: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _HloCustomCall:
+  custom_call_target: str
+  backend_config: bytes
+  metadata: _HloOpMetadata
+
+
+@dataclasses.dataclass(frozen=True)
+class _HloModuleSummary:
+  custom_calls: tuple[_HloCustomCall, ...]
+  stack_frames: tuple[_HloStackFrame, ...]
+
+
+def _read_proto_varint(data: bytes, pos: int) -> tuple[int, int]:
+  value = 0
+  shift = 0
+  while pos < len(data):
+    byte = data[pos]
+    pos += 1
+    value |= (byte & 0x7F) << shift
+    if not (byte & 0x80):
+      return value, pos
+    shift += 7
+    if shift >= 70:
+      raise ValueError('Protobuf varint exceeded 10 bytes.')
+  raise ValueError('Truncated protobuf varint.')
+
+
+def _iter_proto_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
+  """Iterates `(field_number, wire_type, value)` over binary protobuf bytes."""
+  pos = 0
+  end = len(data)
+  while pos < end:
+    tag, pos = _read_proto_varint(data, pos)
+    field_number = tag >> 3
+    wire_type = tag & 0x7
+    if field_number == 0:
+      raise ValueError('Invalid protobuf field number 0.')
+    if wire_type == _PROTO_WIRE_VARINT:
+      val, pos = _read_proto_varint(data, pos)
+      yield field_number, wire_type, val
+    elif wire_type == _PROTO_WIRE_I64:
+      if pos + 8 > end:
+        raise ValueError('Truncated 64-bit protobuf field.')
+      yield field_number, wire_type, data[pos : pos + 8]
+      pos += 8
+    elif wire_type == _PROTO_WIRE_LEN:
+      length, pos = _read_proto_varint(data, pos)
+      if pos + length > end:
+        raise ValueError('Truncated length-delimited protobuf field.')
+      yield field_number, wire_type, data[pos : pos + length]
+      pos += length
+    elif wire_type == _PROTO_WIRE_I32:
+      if pos + 4 > end:
+        raise ValueError('Truncated 32-bit protobuf field.')
+      yield field_number, wire_type, data[pos : pos + 4]
+      pos += 4
+    else:
+      raise ValueError(f'Unsupported protobuf wire type: {wire_type}')
+
+
+def _decode_hlo_op_metadata(data: bytes) -> _HloOpMetadata:
+  """Decodes `xla.OpMetadata` fields from serialized protobuf bytes."""
+  op_type = ''
+  op_name = ''
+  source_file = ''
+  source_line = 0
+  stack_frame_id = 0
+  for field_number, wire_type, value in _iter_proto_fields(data):
+    if field_number == 1 and wire_type == _PROTO_WIRE_LEN:
+      assert isinstance(value, bytes)
+      op_type = value.decode('utf-8')
+    elif field_number == 2 and wire_type == _PROTO_WIRE_LEN:
+      assert isinstance(value, bytes)
+      op_name = value.decode('utf-8')
+    elif field_number == 3 and wire_type == _PROTO_WIRE_LEN:
+      assert isinstance(value, bytes)
+      source_file = value.decode('utf-8')
+    elif field_number == 4 and wire_type == _PROTO_WIRE_VARINT:
+      assert isinstance(value, int)
+      source_line = value
+    elif field_number == 15 and wire_type == _PROTO_WIRE_VARINT:
+      assert isinstance(value, int)
+      stack_frame_id = value
+  return _HloOpMetadata(
+      op_type=op_type,
+      op_name=op_name,
+      source_file=source_file,
+      source_line=source_line,
+      stack_frame_id=stack_frame_id,
+  )
+
+
+def _decode_hlo_stack_frame_index(data: bytes) -> tuple[_HloStackFrame, ...]:
+  """Decodes `xla.StackFrameIndexProto` into 1-based indexed stack frames."""
+  file_names: list[str] = []
+  function_names: list[str] = []
+  file_locations: list[tuple[int, int, int]] = []
+  raw_frames: list[tuple[int, int]] = []
+  for field_number, wire_type, value in _iter_proto_fields(data):
+    if wire_type != _PROTO_WIRE_LEN:
+      continue
+    assert isinstance(value, bytes)
+    if field_number == 1:
+      file_names.append(value.decode('utf-8'))
+    elif field_number == 2:
+      function_names.append(value.decode('utf-8'))
+    elif field_number == 3:
+      file_name_id = 0
+      function_name_id = 0
+      line = 0
+      for sub_field, sub_wire, sub_val in _iter_proto_fields(value):
+        if sub_wire != _PROTO_WIRE_VARINT:
+          continue
+        assert isinstance(sub_val, int)
+        if sub_field == 1:
+          file_name_id = sub_val
+        elif sub_field == 2:
+          function_name_id = sub_val
+        elif sub_field == 3:
+          line = sub_val
+      file_locations.append((file_name_id, function_name_id, line))
+    elif field_number == 4:
+      file_location_id = 0
+      parent_frame_id = 0
+      for sub_field, sub_wire, sub_val in _iter_proto_fields(value):
+        if sub_wire != _PROTO_WIRE_VARINT:
+          continue
+        assert isinstance(sub_val, int)
+        if sub_field == 1:
+          file_location_id = sub_val
+        elif sub_field == 2:
+          parent_frame_id = sub_val
+      raw_frames.append((file_location_id, parent_frame_id))
+
+  frames: list[_HloStackFrame] = []
+  for file_location_id, parent_frame_id in raw_frames:
+    if not (1 <= file_location_id <= len(file_locations)):
+      raise ValueError(
+          f'Invalid file_location_id={file_location_id} for'
+          f' {len(file_locations)} file_locations.'
+      )
+    file_name_id, function_name_id, line = file_locations[file_location_id - 1]
+    if file_name_id == 0:
+      file_name = ''
+    elif 1 <= file_name_id <= len(file_names):
+      file_name = file_names[file_name_id - 1]
+    else:
+      raise ValueError(
+          f'Invalid file_name_id={file_name_id} for {len(file_names)}'
+          ' file_names.'
+      )
+    if function_name_id == 0:
+      function_name = ''
+    elif 1 <= function_name_id <= len(function_names):
+      function_name = function_names[function_name_id - 1]
+    else:
+      raise ValueError(
+          f'Invalid function_name_id={function_name_id} for'
+          f' {len(function_names)} function_names.'
+      )
+    frames.append(
+        _HloStackFrame(
+            file_name=file_name,
+            function_name=function_name,
+            line=line,
+            parent_frame_id=parent_frame_id,
+        )
+    )
+  return tuple(frames)
+
+
+def _decode_hlo_custom_call(data: bytes) -> _HloCustomCall | None:
+  """Decodes a `custom-call` `xla.HloInstructionProto`, or returns `None`."""
+  opcode = ''
+  custom_call_target = ''
+  backend_config = b''
+  metadata_chunks: list[bytes] = []
+  for field_number, wire_type, value in _iter_proto_fields(data):
+    if wire_type != _PROTO_WIRE_LEN:
+      continue
+    assert isinstance(value, bytes)
+    if field_number == 2:
+      opcode = value.decode('utf-8')
+    elif field_number == 7:
+      metadata_chunks.append(value)
+    elif field_number == 28:
+      custom_call_target = value.decode('utf-8')
+    elif field_number == 43:
+      backend_config = value
+  if opcode != 'custom-call':
+    return None
+  return _HloCustomCall(
+      custom_call_target=custom_call_target,
+      backend_config=backend_config,
+      metadata=_decode_hlo_op_metadata(b''.join(metadata_chunks)),
+  )
+
+
+def _parse_hlo_module_proto(data: bytes) -> _HloModuleSummary:
+  """Parses `custom-call` instructions and `stack_frame_index` from `HloModuleProto`."""
+  custom_calls: list[_HloCustomCall] = []
+  stack_frame_chunks: list[bytes] = []
+  for field_number, wire_type, value in _iter_proto_fields(data):
+    if wire_type != _PROTO_WIRE_LEN:
+      continue
+    assert isinstance(value, bytes)
+    if field_number == 3:
+      for comp_field, comp_wire, comp_val in _iter_proto_fields(value):
+        if comp_field == 2 and comp_wire == _PROTO_WIRE_LEN:
+          assert isinstance(comp_val, bytes)
+          custom_call = _decode_hlo_custom_call(comp_val)
+          if custom_call is not None:
+            custom_calls.append(custom_call)
+    elif field_number == 17:
+      stack_frame_chunks.append(value)
+  stack_frames = (
+      _decode_hlo_stack_frame_index(b''.join(stack_frame_chunks))
+      if stack_frame_chunks
+      else ()
+  )
+  return _HloModuleSummary(
+      custom_calls=tuple(custom_calls),
+      stack_frames=stack_frames,
+  )
+
+
+def _resolve_hlo_stack_trace(
+    summary: _HloModuleSummary, stack_frame_id: int
+) -> list[_HloStackFrame]:
+  """Resolves a 1-based `stack_frame_id` chain from innermost to outermost."""
+  frames: list[_HloStackFrame] = []
+  visited: set[int] = set()
+  curr = stack_frame_id
+  while curr != 0:
+    if curr in visited:
+      raise ValueError(
+          f'Cycle detected in HloModule stack_frame_index at {curr}'
+      )
+    if not (1 <= curr <= len(summary.stack_frames)):
+      raise ValueError(
+          f'Invalid stack_frame_id={curr} for {len(summary.stack_frames)}'
+          ' stack_frames.'
+      )
+    visited.add(curr)
+    frame = summary.stack_frames[curr - 1]
+    frames.append(frame)
+    curr = frame.parent_frame_id
+  return frames
+
+
+def _make_synthetic_pallas_kernel(filename: str) -> Callable[..., None]:
+  source = 'def kernel(x_ref, out_ref):\n  out_ref[...] = x_ref[...] + 1.0\n'
+  ns: dict[str, Any] = {}
+  exec(compile(source, filename, 'exec'), ns)  # pylint: disable=exec-used
+  return ns['kernel']
+
+
+class TPUPallasFusedLocDebugInfoLoweringTest(jtu.JaxTestCase):
+  """CPU-runnable tests verifying FusedLoc Mosaic debug location invariants."""
+
+  def _extract_hlo_tpu_custom_call(
+      self, lowered: jax.stages.Lowered
+  ) -> tuple[_HloCustomCall, _HloModuleSummary]:
+    xla_comp = lowered.compiler_ir(dialect='hlo')
+    self.assertIsNotNone(xla_comp)
+    summary = _parse_hlo_module_proto(xla_comp.as_serialized_hlo_module_proto())
+    tpu_calls = [
+        cc
+        for cc in summary.custom_calls
+        if cc.custom_call_target == 'tpu_custom_call'
+    ]
+    self.assertLen(tpu_calls, 1)
+    return tpu_calls[0], summary
+
+  def _decode_mosaic_locs(self, debug_b64: str) -> str:
+    debug_bytes = base64.b64decode(debug_b64, validate=True)
+    with ir.Context() as ctx:
+      tpu.register_dialect(ctx)
+      ctx.allow_unregistered_dialects = True
+      debug_module = ir.Module.parse(debug_bytes, context=ctx)
+      locs_attr = ir.ArrayAttr(debug_module.operation.attributes['tpu.locs'])
+      self.assertNotEmpty(locs_attr)
+      return str(locs_attr)
+
+  def _assert_fused_loc_hlo_reinjection(
+      self,
+      lowered: jax.stages.Lowered,
+      legacy_lowered: jax.stages.Lowered,
+      *,
+      expected_kernel_source_path: str,
+      expected_op_type: str | None,
+      expected_op_name_substrings: tuple[str, ...],
+      expected_frame_functions: tuple[str, ...],
+      require_callsite_loc: bool,
+  ) -> bytes:
+    """Verifies StableHLO FusedLoc emission and XLA MLIR-to-HLO re-injection."""
+    stablehlo_mod = lowered.compiler_ir(dialect='stablehlo')
+    self.assertIsNotNone(stablehlo_mod)
+    stablehlo_op = _find_tpu_custom_call_op(stablehlo_mod)
+    self.assertIsNotNone(stablehlo_op)
+    assert stablehlo_op is not None
+
+    stablehlo_cc_config = json.loads(
+        ir.StringAttr(stablehlo_op.attributes['backend_config']).value
+    )['custom_call_config']
+    self.assertNotIn('debug_locations', stablehlo_cc_config)
+
+    debug_b64 = _extract_fused_debug_locations(stablehlo_op.location)
+    self.assertIsNotNone(debug_b64)
+    assert debug_b64 is not None
+    self.assertTrue(debug_b64.isascii())
+    self.assertNotEmpty(debug_b64)
+
+    if require_callsite_loc:
+      with stablehlo_op.location.context:
+        inner_loc = ir.Location.from_attr(stablehlo_op.location.attr)
+        while isinstance(inner_loc, ir.NameLoc) and not isinstance(
+            inner_loc.child_loc, ir.FileLineColLoc
+        ):
+          inner_loc = ir.Location.from_attr(inner_loc.child_loc.attr)
+        self.assertIsInstance(inner_loc, ir.CallSiteLoc)
+        assert isinstance(inner_loc, ir.CallSiteLoc)
+        self.assertEqual(
+            _extract_fused_debug_locations(inner_loc.callee), debug_b64
+        )
+
+    legacy_stablehlo_op = _find_tpu_custom_call_op(
+        legacy_lowered.compiler_ir(dialect='stablehlo')
+    )
+    self.assertIsNotNone(legacy_stablehlo_op)
+    assert legacy_stablehlo_op is not None
+    legacy_stablehlo_cc_config = json.loads(
+        ir.StringAttr(legacy_stablehlo_op.attributes['backend_config']).value
+    )['custom_call_config']
+    self.assertIn('debug_locations', legacy_stablehlo_cc_config)
+    self.assertIsNone(
+        _extract_fused_debug_locations(legacy_stablehlo_op.location)
+    )
+
+    hlo_call, summary = self._extract_hlo_tpu_custom_call(lowered)
+    legacy_hlo_call, legacy_summary = self._extract_hlo_tpu_custom_call(
+        legacy_lowered
+    )
+
+    hlo_cc_config = json.loads(hlo_call.backend_config.decode('utf-8'))[
+        'custom_call_config'
+    ]
+    legacy_hlo_cc_config = json.loads(
+        legacy_hlo_call.backend_config.decode('utf-8')
+    )['custom_call_config']
+    self.assertIn('debug_locations', hlo_cc_config)
+    self.assertEqual(
+        hlo_cc_config['debug_locations'], debug_b64.decode('ascii')
+    )
+
+    locs_str = self._decode_mosaic_locs(hlo_cc_config['debug_locations'])
+    legacy_locs_str = self._decode_mosaic_locs(
+        legacy_hlo_cc_config['debug_locations']
+    )
+    self.assertEqual(locs_str, legacy_locs_str)
+    self.assertIn(expected_kernel_source_path, locs_str)
+    self.assertIn('x_ref', locs_str)
+
+    metadata = hlo_call.metadata
+    legacy_metadata = legacy_hlo_call.metadata
+    self.assertEqual(metadata.op_type, legacy_metadata.op_type)
+    if expected_op_type is not None:
+      self.assertEqual(metadata.op_type, expected_op_type)
+    self.assertNotEmpty(metadata.op_name)
+    self.assertEqual(metadata.op_name, legacy_metadata.op_name)
+    for expected_substr in expected_op_name_substrings:
+      self.assertIn(expected_substr, metadata.op_name)
+    self.assertEqual(metadata.source_file, legacy_metadata.source_file)
+    self.assertEqual(metadata.source_line, legacy_metadata.source_line)
+
+    has_direct_source_loc = (
+        bool(metadata.source_file) and metadata.source_line > 0
+    )
+    has_stack_frame = metadata.stack_frame_id > 0
+    self.assertTrue(
+        has_direct_source_loc or has_stack_frame,
+        f'Expected source location or stack_frame_id in OpMetadata: {metadata}',
+    )
+    if has_stack_frame:
+      frames = _resolve_hlo_stack_trace(summary, metadata.stack_frame_id)
+      legacy_frames = _resolve_hlo_stack_trace(
+          legacy_summary, legacy_metadata.stack_frame_id
+      )
+      self.assertNotEmpty(frames)
+      self.assertEqual(
+          [(f.file_name, f.function_name, f.line) for f in frames],
+          [(f.file_name, f.function_name, f.line) for f in legacy_frames],
+      )
+      for fn_name in expected_frame_functions:
+        matching_frames = [
+            frame
+            for frame in frames
+            if frame.function_name == fn_name
+            or frame.function_name.endswith(f'.{fn_name}')
+        ]
+        self.assertNotEmpty(
+            matching_frames,
+            f'Expected frame ending with {fn_name!r} in {frames!r}',
+        )
+        frame = matching_frames[0]
+        self.assertIn('tpu_pallas_test.py', frame.file_name)
+        self.assertGreater(frame.line, 0)
+    else:
+      self.assertIn('tpu_pallas_test.py', metadata.source_file)
+      self.assertGreater(metadata.source_line, 0)
+
+    return debug_b64
+
+  def test_fused_loc_invariants_across_source_paths_and_export(self):
+    if not jtu.is_libtpu_at_least('0.0.56'):
+      self.skipTest('FusedLoc debug locations require libtpu >= 0.0.56')
+
+    kernel_a = _make_synthetic_pallas_kernel('dir_a/my_kernel.py')
+    kernel_b = _make_synthetic_pallas_kernel('dir_b/my_kernel.py')
+
+    def make_fn(k):
+      @jax.jit
+      def inner(x):
+        return pl.pallas_call(k, out_shape=jax.ShapeDtypeStruct.like(x))(x)
+
+      @jax.jit
+      def outer(x):
+        return inner(x)
+
+      return outer
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    with config.export_ignore_forward_compatibility(True):
+      exp_a = jax.export.export(make_fn(kernel_a), platforms=['tpu'])(aval)
+      exp_b = jax.export.export(make_fn(kernel_b), platforms=['tpu'])(aval)
+
+    # Round-trip through VHLO versioned bytecode serialization.
+    rt_a = jax.export.deserialize(exp_a.serialize())
+    rt_b = jax.export.deserialize(exp_b.serialize())
+
+    with jax_mlir.make_ir_context():
+      mod_a = rt_a.mlir_module(serialized=False)
+      mod_b = rt_b.mlir_module(serialized=False)
+
+      op_a = _find_tpu_custom_call_op(mod_a)
+      op_b = _find_tpu_custom_call_op(mod_b)
+      self.assertIsNotNone(op_a)
+      self.assertIsNotNone(op_b)
+
+      # 1. Identical clean `backend_config` without `debug_locations`.
+      raw_bc_a = ir.StringAttr(op_a.attributes['backend_config']).value
+      raw_bc_b = ir.StringAttr(op_b.attributes['backend_config']).value
+      self.assertEqual(raw_bc_a, raw_bc_b)
+      self.assertNotIn(
+          'debug_locations', json.loads(raw_bc_a)['custom_call_config']
+      )
+
+      # 2. Outer NameLoc wrapping is preserved.
+      loc_a = ir.Location.from_attr(op_a.location.attr)
+      self.assertIsInstance(loc_a, (ir.NameLoc, ir.CallSiteLoc))
+
+      # 3. Distinct base64-encoded ASCII `tpu.locs` bytecodes survive VHLO
+      # round-trip with original source paths intact and print unescaped in
+      # MLIR text dumps.
+      debug_b64_a = _extract_fused_debug_locations(op_a.location)
+      debug_b64_b = _extract_fused_debug_locations(op_b.location)
+      self.assertIsNotNone(debug_b64_a)
+      self.assertIsNotNone(debug_b64_b)
+      assert debug_b64_a is not None
+      assert debug_b64_b is not None
+      self.assertTrue(debug_b64_a.isascii())
+      self.assertTrue(debug_b64_b.isascii())
+      self.assertNotEqual(debug_b64_a, debug_b64_b)
+      debug_b64_a_str = debug_b64_a.decode('ascii')
+      self.assertIn(
+          debug_b64_a_str,
+          mod_a.operation.get_asm(enable_debug_info=True),
+      )
+
+      locs_a_str = self._decode_mosaic_locs(debug_b64_a_str)
+      locs_b_str = self._decode_mosaic_locs(debug_b64_b.decode('ascii'))
+      self.assertIn('dir_a/my_kernel.py', locs_a_str)
+      self.assertIn('dir_b/my_kernel.py', locs_b_str)
+
+      # 4. Canonical cache-key IR collides when metadata is stripped and
+      # differs when metadata is included.
+      canon_a = jax_cache_key._canonicalize_ir(mod_a, False)
+      canon_b = jax_cache_key._canonicalize_ir(mod_b, False)
+      self.assertEqual(canon_a, canon_b)
+      self.assertNotEqual(
+          jax_cache_key._serialize_ir(mod_a, False),
+          jax_cache_key._serialize_ir(mod_b, False),
+      )
+
+  def test_unzip_debug_locations_deduplication_cpu(self):
+    if not jtu.is_libtpu_at_least('0.0.56'):
+      self.skipTest('FusedLoc debug locations require libtpu >= 0.0.56')
+
+    def kernel(x_ref, y_ref, out_ref):
+      out_ref[...] = jax.lax.fori_loop(
+          0,
+          2,
+          lambda _, acc: acc + (x_ref[...] + y_ref[...]),
+          jnp.zeros_like(x_ref[...]),
+      )
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    with config.export_ignore_forward_compatibility(True):
+      exp = jax.export.export(
+          jax.jit(pl.pallas_call(kernel, out_shape=aval)), platforms=['tpu']
+      )(aval, aval)
+
+    with jax_mlir.make_ir_context() as ctx:
+      mod = exp.mlir_module(serialized=False)
+      custom_call_op = _find_tpu_custom_call_op(mod)
+      self.assertIsNotNone(custom_call_op)
+      custom_call_config = json.loads(
+          ir.StringAttr(custom_call_op.attributes['backend_config']).value
+      )['custom_call_config']
+      self.assertNotIn('debug_locations', custom_call_config)
+      debug_b64 = _extract_fused_debug_locations(custom_call_op.location)
+      self.assertIsNotNone(debug_b64)
+      assert debug_b64 is not None
+      self.assertTrue(debug_b64.isascii())
+      debug_bytes = base64.b64decode(debug_b64, validate=True)
+      body_bytes = base64.b64decode(custom_call_config['body'])
+
+      tpu.register_dialect(ctx)
+      ctx.allow_unregistered_dialects = True
+      debug_module = ir.Module.parse(debug_bytes, context=ctx)
+      locs_attr = ir.ArrayAttr(debug_module.operation.attributes['tpu.locs'])
+
+      kernel_module = ir.Module.parse(body_bytes, context=ctx)
+      loc_count = 0
+
+      def check_unknown(op: ir.Operation) -> ir.WalkResult:
+        nonlocal loc_count
+        loc_count += 1
+        self.assertEqual(str(op.location), 'loc(unknown)')
+        for region in op.regions:
+          for block in region:
+            for arg in block.arguments:
+              loc_count += 1
+              self.assertEqual(str(arg.location), 'loc(unknown)')
+        return ir.WalkResult.ADVANCE
+
+      kernel_module.operation.walk(
+          check_unknown, walk_order=ir.WalkOrder.PRE_ORDER
+      )
+
+      self.assertLen(locs_attr, loc_count)
+      locs_str = str(locs_attr)
+      self.assertIn('x_ref', locs_str)
+      self.assertLess(len(debug_bytes), len(locs_str))
+
+  @jtu.thread_unsafe_test()  # patches module-global `cloud_tpu_init.is_libtpu_at_least`
+  def test_attach_debug_locations_edge_cases_and_libtpu_gate(self):
+    expected_b64 = base64.b64encode(b'payload')
+    with jax_mlir.make_ir_context():
+      op_name_loc = ir.Location.name('jit(f)/kernel')
+      file_loc = ir.Location.file('src.py', 5, 1)
+
+      # Outer non-frame NameLocs wrap the FusedLoc; inner locations wrap cleanly.
+      outer_named = ir.Location.name(
+          'pallas_call:',
+          childLoc=ir.Location.name('jit(f)/k', childLoc=file_loc),
+      )
+      attached_named = ir.Location.from_attr(
+          tpu_custom_call._attach_debug_locations(outer_named, b'payload').attr
+      )
+      self.assertIsInstance(attached_named, ir.NameLoc)
+      self.assertEqual(
+          _extract_fused_debug_locations(attached_named), expected_b64
+      )
+
+      # UnknownLoc wraps cleanly.
+      attached_unk = tpu_custom_call._attach_debug_locations(
+          ir.Location.unknown(), b'payload'
+      )
+      self.assertEqual(
+          _extract_fused_debug_locations(attached_unk), expected_b64
+      )
+
+      # Frame NameLoc (`NameLoc(name, FileLineColLoc)`) is wrapped rather than
+      # peeled through.
+      frame_loc = ir.Location.name('frame_fn', childLoc=file_loc)
+      attached_frame = ir.Location.from_attr(
+          tpu_custom_call._attach_debug_locations(frame_loc, b'payload').attr
+      )
+      self.assertIsInstance(attached_frame, ir.FusedLoc)
+      self.assertEqual(
+          _extract_fused_debug_locations(attached_frame), expected_b64
+      )
+
+      # CallSiteLoc wraps cleanly in FusedLoc while preserving the inner
+      # CallSiteLoc.
+      caller_loc = ir.Location.name('caller_fn', childLoc=file_loc)
+      callsite = ir.Location.callsite(op_name_loc, [caller_loc])
+      attached_cs = ir.Location.from_attr(
+          tpu_custom_call._attach_debug_locations(callsite, b'payload').attr
+      )
+      self.assertIsInstance(attached_cs, ir.FusedLoc)
+      assert isinstance(attached_cs, ir.FusedLoc)
+      self.assertIsInstance(
+          ir.Location.from_attr(attached_cs.locations[0].attr), ir.CallSiteLoc
+      )
+      self.assertEqual(
+          _extract_fused_debug_locations(attached_cs), expected_b64
+      )
+
+    # `cloud_tpu_init.is_libtpu_at_least("0.0.56")` gates `FusedLoc` emission vs
+    # legacy `backend_config.debug_locations` outside forward-compat mode.
+    def kernel(x_ref, out_ref):
+      out_ref[...] = x_ref[...] + 1.0
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    with (
+        config.export_ignore_forward_compatibility(True),
+        mock.patch.object(
+            cloud_tpu_init, 'is_libtpu_at_least', return_value=False
+        ) as mock_is_libtpu,
+    ):
+      exp_old = jax.export.export(
+          jax.jit(pl.pallas_call(kernel, out_shape=aval)), platforms=['tpu']
+      )(aval)
+      mock_is_libtpu.assert_called_with('0.0.56')
+      with jax_mlir.make_ir_context():
+        mod_old = exp_old.mlir_module(serialized=False)
+        op_old = _find_tpu_custom_call_op(mod_old)
+        self.assertIsNotNone(op_old)
+        bc_old = json.loads(
+            ir.StringAttr(op_old.attributes['backend_config']).value
+        )['custom_call_config']
+        self.assertIn('debug_locations', bc_old)
+        self.assertIsNone(_extract_fused_debug_locations(op_old.location))
+
+    with (
+        config.export_ignore_forward_compatibility(True),
+        mock.patch.object(
+            cloud_tpu_init, 'is_libtpu_at_least', return_value=True
+        ) as mock_is_libtpu,
+    ):
+      exp_new = jax.export.export(
+          jax.jit(pl.pallas_call(kernel, out_shape=aval)), platforms=['tpu']
+      )(aval)
+      mock_is_libtpu.assert_called_with('0.0.56')
+      with jax_mlir.make_ir_context():
+        mod_new = exp_new.mlir_module(serialized=False)
+        op_new = _find_tpu_custom_call_op(mod_new)
+        self.assertIsNotNone(op_new)
+        bc_new = json.loads(
+            ir.StringAttr(op_new.attributes['backend_config']).value
+        )['custom_call_config']
+        self.assertNotIn('debug_locations', bc_new)
+        debug_b64 = _extract_fused_debug_locations(op_new.location)
+        self.assertIsNotNone(debug_b64)
+        assert debug_b64 is not None
+        self.assertTrue(debug_b64.isascii())
+
+  def test_forward_compat_as_tpu_kernel_uses_legacy_backend_config(self):
+    with jax_mlir.make_ir_context() as ctx:
+      tpu.register_dialect(ctx)
+      kernel_mlir = """
+      module {
+        func.func @main(%arg0: memref<8x128xf32>, %arg1: memref<8x128xf32>)
+            attributes {tpu.core_type = #tpu.core_type<tc>} {
+          %c0 = arith.constant 0 : index loc("kernel.py":10:1)
+          %0 = vector.load %arg0[%c0, %c0] : memref<8x128xf32>, vector<8x128xf32> loc("kernel.py":11:1)
+          vector.store %0, %arg1[%c0, %c0] : memref<8x128xf32>, vector<8x128xf32> loc("kernel.py":12:1)
+          return loc("kernel.py":13:1)
+        } loc("kernel.py":9:1)
+      }
+      """
+      kernel_mod = ir.Module.parse(kernel_mlir, context=ctx)
+      out_type = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+      fn_latest = tpu_custom_call.as_tpu_kernel(kernel_mod, out_type)
+      exp_fwd = jax.export.export(jax.jit(fn_latest), platforms=['tpu'])(
+          out_type
+      )
+      rt_fwd = jax.export.deserialize(exp_fwd.serialize())
+      mod_fwd = rt_fwd.mlir_module(serialized=False)
+      op_fwd = _find_tpu_custom_call_op(mod_fwd)
+      self.assertIsNotNone(op_fwd)
+      bc_fwd = json.loads(
+          ir.StringAttr(op_fwd.attributes['backend_config']).value
+      )['custom_call_config']
+      self.assertIn('debug_locations', bc_fwd)
+      self.assertIsNone(_extract_fused_debug_locations(op_fwd.location))
+      # Legacy fallback in `cache_key._canonicalize_ir` still strips
+      # `debug_locations` cleanly.
+      canon_fwd = jax_cache_key._canonicalize_ir(mod_fwd, False)
+      self.assertNotIn(b'debug_locations', canon_fwd)
+      self.assertNotIn(b'kernel.py', canon_fwd)
+
+  @parameterized.named_parameters(
+      ('cached_lowering', True),
+      ('uncached_op_type_wrapper', False),
+  )
+  @jtu.thread_unsafe_test()  # patches module-global `cloud_tpu_init.is_libtpu_at_least`
+  def test_fused_loc_direct_pallas_call_mlir_to_hlo_reinjection(
+      self, cache_lowering: bool
+  ):
+    if xla_version < 100:
+      self.skipTest(
+          'FusedLoc MLIR-to-HLO re-injection requires xla_version >= 100'
+      )
+
+    kernel_path = 'dir_direct/direct_kernel.py'
+    kernel = _make_synthetic_pallas_kernel(kernel_path)
+
+    @jax.jit
+    def direct_fn(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          name='my_direct_kernel',
+      )(x)
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    cache_patch = (
+        contextlib.nullcontext()
+        if cache_lowering
+        else mock.patch.object(
+            jax_mlir,
+            '_uncacheable_primitives',
+            jax_mlir._uncacheable_primitives | {pallas_call_lib.pallas_call_p},
+        )
+    )
+    lowered_by_mode: dict[bool, jax.stages.Lowered] = {}
+    with cache_patch:
+      for use_fused_loc in (False, True):
+        jax.clear_caches()
+        with mock.patch.object(
+            cloud_tpu_init, 'is_libtpu_at_least', return_value=use_fused_loc
+        ) as mock_is_libtpu:
+          lowered_by_mode[use_fused_loc] = direct_fn.trace(aval).lower(
+              lowering_platforms=('tpu',)
+          )
+          mock_is_libtpu.assert_called_with('0.0.56')
+
+    self._assert_fused_loc_hlo_reinjection(
+        lowered_by_mode[True],
+        lowered_by_mode[False],
+        expected_kernel_source_path=kernel_path,
+        expected_op_type=None if cache_lowering else 'pallas_call',
+        expected_op_name_substrings=(
+            'jit(direct_fn)',
+            'my_direct_kernel',
+            'pallas_call',
+        ),
+        expected_frame_functions=('direct_fn',),
+        require_callsite_loc=False,
+    )
+
+  @parameterized.named_parameters(
+      ('inlined_call', True),
+      ('non_inlined', False),
+  )
+  @jtu.thread_unsafe_test()  # patches module-global `cloud_tpu_init.is_libtpu_at_least`
+  def test_fused_loc_nested_jit_mlir_to_hlo_reinjection(self, inline: bool):
+    if xla_version < 100:
+      self.skipTest(
+          'FusedLoc MLIR-to-HLO re-injection requires xla_version >= 100'
+      )
+
+    kernel_path = 'dir_nested/nested_kernel.py'
+    kernel = _make_synthetic_pallas_kernel(kernel_path)
+
+    @partial(jax.jit, inline=inline)
+    def inner_fn(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          name='my_nested_kernel',
+      )(x)
+
+    @jax.jit
+    def outer_fn(x):
+      return inner_fn(x)
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    lowered_by_mode: dict[bool, jax.stages.Lowered] = {}
+    for use_fused_loc in (False, True):
+      jax.clear_caches()
+      with mock.patch.object(
+          cloud_tpu_init, 'is_libtpu_at_least', return_value=use_fused_loc
+      ) as mock_is_libtpu:
+        lowered_by_mode[use_fused_loc] = outer_fn.trace(aval).lower(
+            lowering_platforms=('tpu',)
+        )
+        mock_is_libtpu.assert_called_with('0.0.56')
+
+    self._assert_fused_loc_hlo_reinjection(
+        lowered_by_mode[True],
+        lowered_by_mode[False],
+        expected_kernel_source_path=kernel_path,
+        expected_op_type=None,
+        expected_op_name_substrings=(
+            (
+                'jit(outer_fn)',
+                'jit(inner_fn)',
+                'my_nested_kernel',
+                'pallas_call',
+            )
+            if inline
+            else ('my_nested_kernel', 'pallas_call')
+        ),
+        expected_frame_functions=(
+            ('inner_fn', 'outer_fn') if inline else ('inner_fn',)
+        ),
+        require_callsite_loc=inline,
+    )
+
+  @jtu.thread_unsafe_test()  # patches module-global `cloud_tpu_init.is_libtpu_at_least`
+  def test_fused_loc_export_deserialize_mlir_to_hlo_reinjection(self):
+    if xla_version < 100:
+      self.skipTest(
+          'FusedLoc MLIR-to-HLO re-injection requires xla_version >= 100'
+      )
+
+    kernel_path = 'dir_export/exported_kernel.py'
+    kernel = _make_synthetic_pallas_kernel(kernel_path)
+
+    @partial(jax.jit, inline=True)
+    def exported_inner(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          name='my_exported_kernel',
+      )(x)
+
+    @jax.jit
+    def exported_outer(x):
+      return exported_inner(x)
+
+    aval = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    fused_deserialized: jax.export.Exported | None = None
+    lowered_by_mode: dict[bool, jax.stages.Lowered] = {}
+    with config.export_ignore_forward_compatibility(True):
+      for use_fused_loc in (False, True):
+        jax.clear_caches()
+        with mock.patch.object(
+            cloud_tpu_init, 'is_libtpu_at_least', return_value=use_fused_loc
+        ) as mock_is_libtpu:
+          exp = jax.export.export(exported_outer, platforms=['tpu'])(aval)
+          mock_is_libtpu.assert_called_with('0.0.56')
+          rt = jax.export.deserialize(exp.serialize())
+          if use_fused_loc:
+            fused_deserialized = rt
+
+          @jax.jit
+          def invoke_exported(x):
+            return rt.call(x)  # pylint: disable=cell-var-from-loop
+
+          lowered_by_mode[use_fused_loc] = invoke_exported.trace(aval).lower(
+              lowering_platforms=('tpu',)
+          )
+
+    self.assertIsNotNone(fused_deserialized)
+    assert fused_deserialized is not None
+    with jax_mlir.make_ir_context():
+      rt_mod = fused_deserialized.mlir_module(serialized=False)
+      rt_op = _find_tpu_custom_call_op(rt_mod)
+      self.assertIsNotNone(rt_op)
+      assert rt_op is not None
+      rt_cc_config = json.loads(
+          ir.StringAttr(rt_op.attributes['backend_config']).value
+      )['custom_call_config']
+      self.assertNotIn('debug_locations', rt_cc_config)
+      rt_debug_b64 = _extract_fused_debug_locations(rt_op.location)
+      self.assertIsNotNone(rt_debug_b64)
+      assert rt_debug_b64 is not None
+
+    relowered_debug_b64 = self._assert_fused_loc_hlo_reinjection(
+        lowered_by_mode[True],
+        lowered_by_mode[False],
+        expected_kernel_source_path=kernel_path,
+        expected_op_type=None,
+        expected_op_name_substrings=(
+            'jit(exported_outer)',
+            'jit(exported_inner)',
+            'my_exported_kernel',
+            'pallas_call',
+        ),
+        expected_frame_functions=('exported_inner', 'exported_outer'),
+        require_callsite_loc=True,
+    )
+    self.assertEqual(relowered_debug_b64, rt_debug_b64)
 
 
 if __name__ == '__main__':
