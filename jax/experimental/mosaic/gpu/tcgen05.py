@@ -791,35 +791,20 @@ def _do_mma(
   packing = 8 * 4 // elem_bitwidth
 
   if is_scaled:
-    assert scale_block is not None and scale_element_type is not None
-    if isinstance(a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType)):
-      assert isinstance(scale_element_type, ir.Float8E8M0FNUType)
-      # .block32 is an alias for .scale_vec::1X available on sm_103 or later.
-      if utils.get_arch() >= utils.Arch(10, 3):
-        scale_vec = "block32"
-      else:
-        scale_vec = "scale_vec::1X"
-      kind = f"mxf8f6f4.block_scale.{scale_vec}"
-    elif isinstance(a_element_type, ir.Float4E2M1FNType):
-      assert not a_transpose and not b_transpose
-      base_scale_block = scale_block // (2 if is_sparse else 1)
-      assert base_scale_block in (16, 32)
-      assert isinstance(
-          scale_element_type,
-          (ir.Float8E8M0FNUType, ir.Float8E4M3FNType, ir.Float8E5M3FNUType),
-      )
-      # .blockN is an alias for .scale_vec::NX available on sm_103 or later.
-      if utils.get_arch() >= utils.Arch(10, 3):
-        scale_vec = f"block{base_scale_block}"
-      else:
-        scale_vec = (
-            "scale_vec::2X" if base_scale_block == 32 else "scale_vec::4X"
-        )
-      kind = f"mxf4nvf4.block_scale.{scale_vec}"
+    assert scale_block is not None
+    base_kind = {8: "mxf8f6f4", 4: "mxf4nvf4"}[elem_bitwidth]
+    base_scale_block = scale_block // (1 + is_sparse)
+    # .blockN is an alias for .scale_vec::NX available on sm_103 or later.
+    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-valid-comb-detail
+    if utils.get_arch() >= utils.Arch(10, 3):
+      scale_vec = f"block{base_scale_block}"
     else:
-      raise NotImplementedError(
-          f"Unsupported element type for block scaling: {a_element_type}"
-      )
+      scale_vec = {
+          ("mxf8f6f4", 32): "scale_vec::1X",
+          ("mxf4nvf4", 32): "scale_vec::2X",
+          ("mxf4nvf4", 16): "scale_vec::4X",
+      }[base_kind, base_scale_block]
+    kind = f"{base_kind}.block_scale.{scale_vec}"
     extra_ptx = "[$5], [$6], "
   else:
     if isinstance(a_element_type, (ir.F16Type, ir.BF16Type)):
