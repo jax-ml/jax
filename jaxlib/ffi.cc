@@ -298,7 +298,7 @@ PyFfiAnyBuffer::PyFfiAnyBuffer(DLDeviceType device_type, int32_t device_ordinal,
                                void* data, ffi::Span<int64_t const> dimensions,
                                ffi::DataType element_type, bool writeable)
     : device_type_(device_type),
-      device_ordinal_(device_ordinal),
+      device_ordinal_(device_type == kDLCPU ? 0 : device_ordinal),
       data_(data),
       dimensions_(dimensions.begin(), dimensions.size()),
       element_type_(PrimitiveTypeForFfiDataType(element_type)),
