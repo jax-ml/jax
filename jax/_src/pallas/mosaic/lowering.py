@@ -3240,6 +3240,31 @@ def _dot_general_lowering_rule(
   else:
     raise NotImplementedError(ctx.avals_out[0].dtype)
   lhs_aval, rhs_aval = ctx.avals_in
+  if isinstance(precision, (lax.DotAlgorithmPreset, lax.DotAlgorithm)):
+    match precision:
+      case (
+          lax.DotAlgorithmPreset.DEFAULT
+          | lax.DotAlgorithmPreset.BF16_BF16_F32
+      ):
+        precision = lax.Precision.DEFAULT
+      case lax.DotAlgorithmPreset.BF16_BF16_F32_X3:
+        precision = lax.Precision.HIGH
+      case lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
+        precision = lax.Precision.HIGHEST
+      case _:
+        raise NotImplementedError(
+            f"Unsupported dot algorithm on TPU: {precision}"
+        )
+  elif isinstance(precision, tuple):
+    if precision[0] != precision[1]:
+      raise NotImplementedError("Per-operand dot precision unsupported")
+    precision = precision[0]
+  if (
+      precision in (lax.Precision.HIGH, lax.Precision.HIGHEST)
+      and lhs_aval.dtype != jnp.float32
+      and rhs_aval.dtype != jnp.float32
+  ):
+    precision = lax.Precision.DEFAULT
   # This is really a matrix-vector product. It only looks like matrix-matrix.
   if (
       lhs_dims == (1,)
@@ -3251,6 +3276,7 @@ def _dot_general_lowering_rule(
           lhs_aval.dtype != jnp.float32
           or rhs_aval.dtype != jnp.float32
       )
+      and precision in (None, lax.Precision.DEFAULT)
   ):
     if ctx.avals_in[0].shape != ctx.avals_in[1].shape:
       bcast_shape = jnp.broadcast_shapes(
@@ -3304,10 +3330,6 @@ def _dot_general_lowering_rule(
       dimension_numbers, lhs_aval.shape, rhs_aval.shape
   )
 
-  if precision is not None:
-    if precision[0] != precision[1]:
-      raise NotImplementedError("Per-operand dot precision unsupported")
-    precision = precision[0]
   if precision is None or precision == lax.Precision.DEFAULT:
     precision_attr = None  # That's the default in Mosaic.
   elif precision == lax.Precision.HIGH:
