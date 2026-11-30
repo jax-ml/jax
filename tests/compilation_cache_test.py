@@ -142,13 +142,16 @@ class CompilationCacheTestCase(jtu.JaxTestCase):
 )
 class CompilationCacheTest(CompilationCacheTestCase):
   def setUp(self):
-    super().setUp()
+    # Skip before calling the base setUp, which replaces the compilation cache
+    # object. If setUp raises, tearDown does not run, so the cache would never
+    # be reset.
     supported_platforms = ["tpu", "gpu", "cpu"]
 
     if not jtu.test_device_matches(supported_platforms):
       raise SkipTest(
           "serialize executable only works on " + ",".join(supported_platforms)
       )
+    super().setUp()
 
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
