@@ -17,10 +17,18 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * Added {func}`jax.scipy.stats.truncnorm.ppf` and
+    {func}`jax.scipy.stats.truncnorm.isf` with forward-, reverse-, and
+    higher-order differentiation, and added `bfloat16` and `float16` support
+    across {mod}`jax.scipy.stats.truncnorm` (evaluated internally in `float32`).
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
 * Changes
+  * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
+    `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
+    intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to
+    the shape of `x`, and supporting accurate higher-order differentiation.
   * {func}`jax.random.gumbel` (and {func}`jax.random.categorical`) with
     `dtype=float32` and `mode="highest"` now draws two bit streams in a single
     PRNG pass (`num_streams=2`), changing the exact random values produced for
@@ -36,6 +44,13 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.
+  * Fixed {mod}`jax.scipy.stats.truncnorm` bugs: functions now return `nan`
+    when `scale <= 0` (matching SciPy), `logpdf` and `pdf` no longer return
+    `nan`, `-inf`, or `0` when `scale**2` underflows or overflows, and
+    derivatives no longer produce `nan` at infinite bounds, in the tails, or at
+    or outside the support boundaries.
+  * Fixed second-order differentiation of {func}`jax.scipy.special.erfcx` on
+    non-scalar arrays.
 
 ## JAX 0.12.1 (November 18, 2026)
 
