@@ -4909,6 +4909,176 @@ class AsyncCopyTest(TestCase, jtu.CudaArchSpecificTest):
     y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, smem)(x)
     np.testing.assert_array_equal(y, x)
 
+  def _check_tma_bounded_slice(
+      self,
+      gmem_shape,
+      gmem_slice,
+      box,
+      bound_dim,
+      bound,
+      *,
+      dtype=jnp.float32,
+      gmem_transform=(),
+      swizzle=None,
+  ):
+    """Runs a TMA store of `box` at `gmem_slice` with `bound` on a dim.
+
+    `gmem_slice` entries are slice starts, or `(index,)` for squeezed dims.
+    """
+    squeezed = [isinstance(s, tuple) for s in gmem_slice]
+    starts = [s[0] if q else s for s, q in zip(gmem_slice, squeezed)]
+    lengths = [1] * len(gmem_shape)
+    for d, b in zip([i for i, q in enumerate(squeezed) if not q], box, strict=True):
+      lengths[d] = b
+    transforms = (
+        gmem_transform if isinstance(gmem_transform, tuple) else (gmem_transform,)
+    )
+
+    def apply_transforms(arr):
+      for t in transforms:
+        if isinstance(t, mgpu.TileTransform):
+          k = len(t.tiling)
+          prefix = arr.shape[:-k]
+          split = [
+              d for s, ts in zip(arr.shape[-k:], t.tiling) for d in (s // ts, ts)
+          ]
+          n = len(prefix)
+          perm = (*range(n), *range(n, n + 2 * k, 2), *range(n + 1, n + 2 * k, 2))
+          arr = arr.reshape((*prefix, *split)).transpose(perm)
+        elif isinstance(t, mgpu.TransposeTransform):
+          arr = arr.transpose(t.permutation)
+        else:
+          raise NotImplementedError(t)
+      return arr
+
+    def mgpu_slice():
+      bound_arg = c(bound, ir.IntegerType.get_signless(32))
+      return tuple(
+          start
+          if q
+          else (
+              bds(start, length, bound_arg)
+              if d == bound_dim
+              else ds(start, length)
+          )
+          for d, (start, length, q) in enumerate(zip(starts, lengths, squeezed))
+      )
+
+    def kernel(ctx, src, dst, tile):
+      copy(src, tile, swizzle=swizzle)
+      ctx.async_copy(
+          src_ref=tile, dst_ref=dst, gmem_slice=mgpu_slice(),
+          gmem_transform=transforms, swizzle=swizzle,
+      )
+      ctx.await_async_copy(0)
+
+    x = (np.arange(math.prod(box), dtype=np.float32).reshape(box) % 251).astype(dtype)
+    x_smem = apply_transforms(x)
+    init = np.full(gmem_shape, -7.0, dtype)
+    (out,) = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), x_smem, (), x_smem, inout_shape=init
+    )(x_smem, init)
+    stops = [
+        min(start + (bound if d == bound_dim else length), size)
+        for d, (start, length, size) in enumerate(
+            zip(starts, lengths, gmem_shape)
+        )
+    ]
+    gmem_window = tuple(slice(a, b) for a, b in zip(starts, stops))
+    box_window = tuple(
+        slice(0, b - a) for d, (a, b) in enumerate(zip(starts, stops))
+        if not squeezed[d]
+    )
+    squeeze = lambda x: x.reshape(
+        [x.shape[d] for d in range(x.ndim) if not squeezed[d]]
+    )
+    expected = init.copy()
+    region = squeeze(expected[gmem_window])
+    region[...] = x[box_window]
+    expected[gmem_window] = region.reshape(expected[gmem_window].shape)
+    np.testing.assert_array_equal(np.asarray(out, np.float32), expected.astype(np.float32))
+
+  @parameterized.named_parameters(
+      ("full", 128, 128),
+      ("partial", 128, 50),
+      ("one_row", 128, 1),
+      ("empty", 128, 0),
+      ("clipped_by_array_end", 256, 128),
+  )
+  def test_tma_bounded_slice(self, start, bound):
+    self.skip_unless_sm107f()
+    self._check_tma_bounded_slice(
+        gmem_shape=(300, 256), gmem_slice=[start, 128], box=(128, 128), bound_dim=0,
+        bound=bound, dtype=jnp.bfloat16,
+    )
+
+  def test_tma_bounded_slice_tiled_swizzled(self):
+    self.skip_unless_sm107f()
+    self._check_tma_bounded_slice(
+        (300, 256), [128, 128], (128, 128), 0, 50,
+        dtype=jnp.bfloat16, gmem_transform=mgpu.TileTransform((1, 64)),
+        swizzle=128,
+    )
+    with self.assertRaisesRegex(NotImplementedError, "tiled dim"):
+      self._check_tma_bounded_slice(
+          (304, 256), [128, 128], (128, 128), 0, 50,
+          dtype=jnp.bfloat16, gmem_transform=mgpu.TileTransform((8, 64)),
+          swizzle=128,
+      )
+
+  def test_tma_bounded_slice_unit_dim(self):
+    self.skip_unless_sm107f()
+    self._check_tma_bounded_slice(
+        (1, 300, 256), [0, 128, 128], (1, 128, 128), 1, 50, dtype=jnp.bfloat16,
+    )
+    with self.assertRaisesRegex(ValueError, "dimension of size 1"):
+      self._check_tma_bounded_slice(
+          (1, 300, 256), [0, 128, 128], (1, 128, 128), 0, 1,
+          dtype=jnp.bfloat16,
+      )
+
+  def test_tma_bounded_slice_transpose(self):
+    self.skip_unless_sm107f()
+    self._check_tma_bounded_slice(
+        (8, 12, 64), [1, 2, 0], (4, 6, 32), 1, 3,
+        gmem_transform=mgpu.TransposeTransform((1, 0, 2)),
+    )
+
+  @parameterized.named_parameters(
+      (f"_{rank}d_dim{dim}", rank, dim)
+      for rank in range(1, 6)
+      for dim in range(rank)
+  )
+  def test_tma_bounded_slice_nd(self, rank, dim):
+    self.skip_unless_sm107f()
+    gmem_shape = (5, 6, 7, 9, 96)[-rank:]
+    box = (2, 3, 4, 4, 32)[-rank:]
+    starts = list((1, 2, 1, 3, 16)[-rank:])
+    minor = dim == rank - 1
+    starts[dim] = gmem_shape[dim] - box[dim] + (4 if minor else 1)
+    bound = box[dim]
+    self._check_tma_bounded_slice(gmem_shape, starts, box, dim, bound)
+
+  def test_tma_bounded_slice_squeezed_dims(self):
+    self.skip_unless_sm107f()
+    # A squeezed (integer-indexed) leading dimension.
+    self._check_tma_bounded_slice((3, 40, 64), [(1,), 4, 0], (32, 64), 1, 21)
+
+  def test_tma_bounded_slice_requires_sm107f(self):
+    if jtu.is_sm107f():
+      self.skipTest("Checks the error on GPUs without TMA overrides.")
+    x = np.zeros((64, 64), np.float32)
+
+    def kernel(ctx, src, dst, smem):
+      del src
+      ctx.async_copy(
+          src_ref=smem,
+          dst_ref=dst,
+          gmem_slice=(bds(0, 64, c(4, ir.IntegerType.get_signless(32))),),
+      )
+
+    with self.assertRaisesRegex(NotImplementedError, "requires sm_107f"):
+      mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, x)
   def test_tma_load_oob_over_trivial_gmem_dimension(self):
     src_shape = (64, 1, 64)
     dst_shape = (64, 2, 64)
@@ -11389,6 +11559,15 @@ class UtilsTest(TestCase):
       with self.subTest(s=s):
         with self.assertRaisesRegex(NotImplementedError, "has dynamic bounds"):
           utils.parse_indices(s, (2, 3, 4))
+
+  @parameterized.named_parameters(
+      ("negative_base", -1, 64, "base must be non-negative"),
+      ("negative_length", 0, -1, "length must be non-negative"),
+  )
+  def test_bounded_dynamic_slice_validation(self, base, length, pattern):
+    bound = c(4, ir.IntegerType.get_signless(32))
+    with self.assertRaisesRegex(ValueError, pattern):
+      bds(base, length, bound)
 
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_assert(self):
