@@ -42,6 +42,7 @@ from jax._src import util
 from jax._src.interpreters import ad
 from jax._src.interpreters import partial_eval as pe
 import jax._src.lax as lax
+from jax._src.lax import lax as lax_internal
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import utils as pallas_utils
 from jax._src.state import discharge as state_discharge
@@ -497,8 +498,14 @@ def _handle_small(dtype: jax_typing.DTypeLike):
   return dtype
 
 
-def dot(a, b, trans_a: bool = False, trans_b: bool = False,
-        allow_tf32: bool | None = None, precision=None):
+def dot(
+    a,
+    b,
+    trans_a: bool = False,
+    trans_b: bool = False,
+    allow_tf32: bool | None = None,
+    precision: lax_internal.PrecisionLike = None,
+):
   """Computes the dot product of two arrays.
 
   The inputs can optionally be transposed before computing the
@@ -512,7 +519,8 @@ def dot(a, b, trans_a: bool = False, trans_b: bool = False,
     trans_b: Whether to transpose ``b`` before the product.
     allow_tf32: Whether to use tf32 precision.
       Mutually exclusive with ``precision``.
-    precision: Specifies the precision of the dot product.
+    precision: Specifies the precision or algorithm of the dot product (see
+      :class:`~jax.lax.Precision` and :class:`~jax.lax.DotAlgorithmPreset`).
 
   See Also:
     :func:`jax.numpy.dot`
