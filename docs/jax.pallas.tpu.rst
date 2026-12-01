@@ -65,6 +65,7 @@ Matrix multiplication
 
    conv
    matmul_acc_lhs
+   matmul_done_with_rhs
    matmul_lhs_fifo
    matmul_pop
    matmul_pop_fifo

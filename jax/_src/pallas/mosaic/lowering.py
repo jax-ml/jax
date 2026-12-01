@@ -6633,6 +6633,21 @@ def _matmul_lhs_fifo_lowering_rule(
   return []
 
 
+@register_lowering_rule(tpu_primitives.matmul_done_with_rhs_p)
+def _matmul_done_with_rhs_lowering_rule(
+    ctx: LoweringRuleContext, *, mxu_index: int, transpose: bool
+):
+  del ctx
+  if not hasattr(tpu, "MatmulDoneWithRhsOp"):
+    raise NotImplementedError(
+        "matmul_done_with_rhs requires a jaxlib with tpu.matmul_done_with_rhs"
+    )
+  tpu.matmul_done_with_rhs(  # pyrefly: ignore[missing-attribute]
+      mxu_index, transpose=transpose
+  )
+  return []
+
+
 @register_lowering_rule(tpu_primitives.matmul_pop_fifo_p)
 def _matmul_pop_fifo_lowering_rule(
     ctx: LoweringRuleContext,
