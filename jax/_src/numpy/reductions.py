@@ -2748,7 +2748,7 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
   keepdim = []
   if dtypes.issubdtype(a.dtype, np.complexfloating):
     raise ValueError("quantile does not support complex input, as the operation is poorly defined.")
-  if not dtypes.issubdtype(q.dtype, np.inexact):
+  if not dtypes.issubdtype(q.dtype, np.floating):
     raise TypeError(
         f"quantile requires q to be a floating-point value in the range [0, 1], "
         f"got q with dtype {q.dtype}. If q is a percentile, use jnp.percentile "
