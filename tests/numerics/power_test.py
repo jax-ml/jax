@@ -495,6 +495,178 @@ class HypotTest(jtu.JaxTestCase):
       )
 
 
+def _is_odd_int(fy: float) -> bool:
+  if not math.isfinite(fy) or not fy.is_integer():
+    return False
+  # Any finite float64 with |fy| >= 2**53 is an even integer (LSB >= 2).
+  if abs(fy) >= 9007199254740992.0:
+    return False
+  return int(fy) % 2 != 0
+
+
+def _mpmath_pow(x, y):
+  fx, fy = float(x), float(y)
+  if fx == 1.0 or fy == 0.0:
+    return mpmath.mpf(1)
+  if math.isnan(fx) or math.isnan(fy):
+    return mpmath.nan
+  if fx == -1.0 and math.isinf(fy):
+    return mpmath.mpf(1)
+  if fx == 0.0:
+    neg = bool(np.signbit(fx)) and _is_odd_int(fy)
+    if fy < 0.0:
+      return -mpmath.inf if neg else mpmath.inf
+    return -0.0 if neg else 0.0
+  if math.isinf(fy):
+    return mpmath.inf if (abs(fx) > 1.0) == (fy > 0.0) else 0.0
+  if math.isinf(fx):
+    neg = fx < 0.0 and _is_odd_int(fy)
+    if fy > 0.0:
+      return -mpmath.inf if neg else mpmath.inf
+    return -0.0 if neg else 0.0
+  neg = False
+  if fx < 0.0:
+    if not fy.is_integer():
+      return mpmath.nan
+    neg = _is_odd_int(fy)
+  ax = abs(fx)
+  if ax == 1.0:
+    return mpmath.mpf(-1) if neg else mpmath.mpf(1)
+  log2_ax = (
+      math.log1p(ax - 1.0) / math.log(2.0)
+      if 0.5 <= ax <= 2.0
+      else math.log2(ax)
+  )
+  log2_res = fy * log2_ax
+  if log2_res > 2000.0:
+    return -mpmath.inf if neg else mpmath.inf
+  if log2_res < -2000.0:
+    return -0.0 if neg else 0.0
+  with mpmath.extraprec(30):
+    res = mpmath.power(abs(x), y)
+  return -res if neg else res
+
+
+def _pow_interesting_points(dtype):
+  finfo = jnp.finfo(dtype)
+  eps = float(finfo.eps)
+  tiny = float(finfo.tiny)
+  fmax = float(finfo.max)
+  min_sub = float(finfo.smallest_subnormal)
+  max_exp = finfo.maxexp - 1
+  min_exp = finfo.minexp
+  nmant = finfo.nmant
+  max_odd = float((1 << (nmant + 1)) - 1)
+  first_all_even = float(1 << (nmant + 1))
+
+  points: list[float | tuple[float, float]] = [
+      (-2.0, 3.0),
+      (-2.0, -3.0),
+      (-2.0, 2.0),
+      (-2.0, 2.5),
+      (-0.5, 3.0),
+      (-0.5, -3.0),
+      (-1.0, max_odd),
+      (-1.0, first_all_even),
+      (-1.0, -max_odd),
+      (-1.0, -first_all_even),
+      (-0.0, max_odd),
+      (-0.0, first_all_even),
+      (-0.0, -max_odd),
+      (-0.0, -first_all_even),
+      (-np.inf, max_odd),
+      (-np.inf, first_all_even),
+      (-np.inf, -max_odd),
+      (-np.inf, -first_all_even),
+      (-1.0 - eps, max_odd),
+      (-1.0 + eps / 2.0, max_odd),
+      (min_sub, 0.5),
+      (min_sub, 1.0),
+      (min_sub, -0.5),
+      (tiny, 0.5),
+      (tiny, 1.0 + eps),
+      (tiny, 1.5),
+      (2.0, float(min_exp - 1)),
+      (2.0, float(min_exp - nmant)),
+      (2.0, float(max_exp)),
+      (0.5, float(max_exp)),
+      (fmax, 1.0),
+      (fmax, 1.0 - eps),
+      (fmax, 1.0 + eps),
+      (math.sqrt(fmax), 2.0),
+      (1.5, math.log(fmax) / math.log(1.5)),
+      (1.5, math.log(tiny) / math.log(1.5)),
+      (1.5, math.log(min_sub) / math.log(1.5)),
+      (-1.5, 3.0),
+      (-tiny, 1.0),
+      (-min_sub, 1.0),
+  ]
+
+  for k in sorted({1, nmant // 2, nmant}):
+    dx = math.ldexp(1.0, -k)
+    for bx in (1.0 + dx, 1.0 - dx / 2.0):
+      log2_bx = abs(math.log1p(bx - 1.0) / math.log(2.0))
+      for y_mag in (
+          (max_exp - 1) / log2_bx,
+          abs(min_exp + 1) / log2_bx,
+          1.0 / log2_bx,
+      ):
+        if y_mag <= fmax:
+          points.append((bx, y_mag))
+          points.append((bx, -y_mag))
+  return points
+
+
+def _is_snan(a: np.ndarray) -> np.ndarray:
+  dt = np.dtype(a.dtype)
+  udt = np.dtype(f"u{dt.itemsize}")
+  nmant = jnp.finfo(dt).nmant
+  exp_bits = dt.itemsize * 8 - 1 - nmant
+  exp_mask = udt.type(((1 << exp_bits) - 1) << nmant)
+  mant_mask = udt.type((1 << nmant) - 1)
+  quiet_bit = udt.type(1 << (nmant - 1))
+  u = np.asarray(a, dtype=dt).view(udt)
+  return (
+      ((u & exp_mask) == exp_mask)
+      & ((u & mant_mask) != 0)
+      & ((u & quiet_bit) == 0)
+  )
+
+
+def _pow_ignore_snan(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+  # IEEE 754-2008 specifies pow(sNaN, +-0) = qNaN and pow(+1, sNaN) = qNaN,
+  # whereas backends that quiet sNaNs return 1.0 and widening inputs to float64
+  # for the reference also quiets sNaNs. Exclude these sNaN pairs (including
+  # subnormal y under FTZ).
+  tiny = float(jnp.finfo(y.dtype).tiny)
+  return (_is_snan(x) & (np.abs(y) < tiny)) | ((x == 1.0) & _is_snan(y))
+
+
+@jtu.thread_unsafe_test_class()
+class PowTest(jtu.JaxTestCase):
+
+  @parameterized.named_parameters(*DTYPE_PARAMS)
+  def test_pow_accuracy(self, dtype):
+    bounds = [
+        ("cpu", {bf16: 1.0, f16: 1.0, f32: 1.0, f64: 1.0}),
+        ("gpu", {bf16: 1.0, f16: 1.0, f32: 2.0, f64: 1.5}),
+        (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 218.5}),
+        ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 204.0}),
+        ("tpu_v6e", {bf16: 1.0, f16: 1.0, f32: 210.0}),
+        ("tpu_7x", {bf16: 1.0, f16: 1.0, f32: 209.0}),
+    ]
+    util.check_nary_precision(
+        self,
+        lax.pow,
+        util.mpmath_reference(_mpmath_pow, np.power),
+        dtype,
+        nargs=2,
+        bounds=bounds,
+        ignore_inputs=_pow_ignore_snan,
+        interesting_points=_pow_interesting_points(dtype),
+    )
+
+
 @jtu.thread_unsafe_test_class()
 class ComplexAbsTest(jtu.JaxTestCase):
 
@@ -699,6 +871,7 @@ util.register_benchmark(jnp.cbrt)
 util.register_benchmark(jnp.square)
 util.register_benchmark(jnp.reciprocal)
 util.register_benchmark(jnp.hypot, nargs=2)
+util.register_benchmark(lax.pow, nargs=2)
 
 
 if __name__ == "__main__":
