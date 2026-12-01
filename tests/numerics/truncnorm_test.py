@@ -1028,10 +1028,14 @@ def _check_density_or_cdf_second_order_rev_grads(tc, fn_names, dtype):
       "cdf": (truncnorm.cdf, _mp_hessian(_mpmath_cdf), cdf_xab),
   }
   # At (-19.07, -19.35, -19.0), h_bb = r(b) * (b + r(b)) cancels ~253x; TPU v5p
-  # float32 reaches 279.43 ULP.
+  # and 7x float32 reach 279.43 ULP.
   max_ulp = (
       280.0
-      if dtype == f32 and jtu.is_device_tpu(version=5, variant="p")
+      if dtype == f32
+      and (
+          jtu.is_device_tpu(version=5, variant="p")
+          or jtu.is_device_tpu(version=7, variant="x")
+      )
       else 256.0
   )
   mp_narrow = tuple(mpmath.mpf(v) for v in narrow_xab)
@@ -1235,7 +1239,14 @@ class TruncnormQuantileGradTest(jtu.JaxTestCase):
       neg_b, neg_a = mpmath.fneg(b, exact=True), mpmath.fneg(a, exact=True)
       return mp_ppf_da(q, neg_b, neg_a)
 
-    max_ulp = 4.0
+    # At (0.5, -1.375, -1.25), |z| ~= 1.31 < sqrt(2) uses direct phi(z)
+    # evaluation where each 1 ULP in z shifts dz/dq (~= 0.12464) by ~2.61 ULP;
+    # TPU 7x float32 reaches 5.87 ULP.
+    max_ulp = (
+        6.0
+        if dtype == f32 and jtu.is_device_tpu(version=7, variant="x")
+        else 4.0
+    )
     _check_grads_ulp(
         self,
         truncnorm.ppf,
