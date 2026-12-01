@@ -2303,15 +2303,10 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     self._CompileAndCheck(jsp.linalg.rsf2csf, args_maker)
 
   @jtu.sample_product(
-    [dict(shape=shape, side=side)
-     for shape, side in [
-       ((4, 4), 'right'),  # square, side='right' (m >= n)
-       ((5, 3), 'right'),  # tall, side='right' (m > n)
-       ((3, 5), 'left'),   # wide, side='left' (m < n, qdwh constraint)
-     ]
-    ],
+    shape=[(4, 4), (5, 3), (3, 5)],
+    side=['right', 'left'],
     batch=[3],
-    dtype=float_types,
+    dtype=float_types + complex_types,
   )
   @jax.numpy_rank_promotion('allow')  # This test explicitly exercises implicit rank promotion.
   def testPolarBatch(self, batch, shape, side, dtype):
