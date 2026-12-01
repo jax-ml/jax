@@ -217,7 +217,11 @@ jax_multiplatform_test(
     name = "truncnorm_test",
     srcs = ["truncnorm_test.py"],
     backend_tags = {
-        "cpu": ["cpu:4"],
+        "cpu": [
+            "cpu:4",
+            "noasan",  # Times out.
+        ],
+        "gpu": ["noasan"],  # Times out.
     },
     disable_configs = DISABLED_CONFIGS,
     shard_count = 19,
