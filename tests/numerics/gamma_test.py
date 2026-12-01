@@ -126,8 +126,7 @@ class DigammaTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.digamma,
-        _digamma_reference,
-        _mpmath_digamma,
+        util.mpmath_reference(_mpmath_digamma, _digamma_reference),
         dtype,
         bounds=bounds,
         interesting_points=_DIGAMMA_INTERESTING_POINTS,
@@ -363,8 +362,7 @@ class LgammaTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.lgamma,
-        ref_fn,
-        _mpmath_lgamma,
+        util.mpmath_reference(_mpmath_lgamma, ref_fn),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -533,9 +531,8 @@ class GammaincinvTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jsp.special.gammaincinv,
-        _gammaincinv_ref,
-        mpmath_fn=None,
-        dtype=dtype,
+        util.float64_reference(_gammaincinv_ref),
+        dtype,
         nargs=2,
         bounds=bounds,
         ignore_inputs=_gammaincinv_ignored,
@@ -556,9 +553,8 @@ class GammainccinvTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jsp.special.gammainccinv,
-        _gammainccinv_ref,
-        mpmath_fn=None,
-        dtype=dtype,
+        util.float64_reference(_gammainccinv_ref),
+        dtype,
         nargs=2,
         bounds=bounds,
         ignore_inputs=_gammainccinv_ignored,
@@ -629,8 +625,7 @@ class GammaTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jsp.special.gamma,
-        _scipy_gamma,
-        _mpmath_gamma,
+        util.mpmath_reference(_mpmath_gamma, _scipy_gamma),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -890,8 +885,7 @@ class BetalnTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jsp.special.betaln,
-        _betaln_reference,
-        _mpmath_betaln,
+        util.mpmath_reference(_mpmath_betaln, _betaln_reference),
         dtype,
         nargs=2,
         bounds=bounds,

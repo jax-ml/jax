@@ -3454,6 +3454,21 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self.assertEqual(dtypes.is_weakly_typed(func(val)), expected_weak_type)
     self.assertEqual(dtypes.is_weakly_typed(fjit(val)), expected_weak_type)
 
+  def testAsarrayConcreteTracer(self):
+    # `jax.Array` includes tracers, but jnp.asarray must still stage concrete
+    # scalar tracers into arrays (see the fast path in jnp.array).
+    p, t = jax.jvp(jnp.asarray, (1.0,), (1.0,))
+    self.assertIsInstance(p, jax.Array)
+    self.assertIsInstance(t, jax.Array)
+    self.assertEqual(p, 1.0)
+    self.assertEqual(t, 1.0)
+
+    p, _ = jax.linearize(jnp.asarray, 1.0)
+    self.assertIsInstance(p, jax.Array)
+
+    p, _ = jax.vjp(jnp.asarray, 1.0)
+    self.assertIsInstance(p, jax.Array)
+
   @jtu.sample_product(
     shape=nonempty_nonscalar_array_shapes,
     dtype=[int, float, complex],
@@ -4705,7 +4720,12 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     if jtu.test_device_matches(["tpu"]):
       if jnp.dtype(a_dtype).itemsize in [1, 2] or jnp.dtype(dtype).itemsize in [1, 2]:
         self.skipTest("arr.view() not supported on TPU for 8- or 16-bit types.")
-    rng = jtu.rand_fullrange(self.rng())
+    # It is possible to fill bool arrays with arbitrary bits (not just 0/1
+    # bytes), but the behavior is implementation-defined. We therefore only test
+    # the well-defined case.
+    rng = (jtu.rand_bool if a_dtype == np.bool_ else jtu.rand_fullrange)(
+        self.rng()
+    )
     args_maker = lambda: [jnp.array(rng((), a_dtype))]
     np_op = lambda x: np.asarray(x).view(dtype)
     jnp_op = lambda x: jnp.asarray(x).view(dtype)
@@ -6319,6 +6339,46 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
                               check_dtypes=False, atol=atol, rtol=tol)
 
   @jtu.sample_product(
+    [dict(start_shape=start_shape, stop_shape=stop_shape,
+          base_shape=base_shape)
+      for start_shape, stop_shape, base_shape in [
+        ((), (), (3,)),
+        ((2,), (), (2,)),
+        ((), (2,), (1,)),
+        ((2,), (2,), (3, 1)),
+        ((2, 3), (), (3,)),
+        ((), (), (2, 3)),
+        ((1, 3), (2, 1), (2, 1)),
+      ]
+    ],
+    num=[0, 1, 5],
+    endpoint=[True, False],
+    dtype=jtu.dtypes.floating + [None,],
+    axis=[0, -1],
+  )
+  @jax.numpy_rank_promotion("allow")
+  def testLogspaceArrayBase(self, start_shape, stop_shape, base_shape, num,
+                            endpoint, dtype, axis):
+    # A non-scalar base is broadcast with start and stop, and is expanded
+    # along the new axis.
+    rng = jtu.rand_default(self.rng())
+    base_rng = jtu.rand_uniform(self.rng(), low=0.5, high=2.0)
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    def args_maker():
+      return [rng(start_shape, dtype or jnp.float_),
+              rng(stop_shape, dtype or jnp.float_),
+              base_rng(base_shape, dtype or jnp.float_)]
+    def jnp_op(start, stop, base):
+      return jnp.logspace(start, stop, num, endpoint=endpoint, base=base,
+                          dtype=dtype, axis=axis)
+    def np_op(start, stop, base):
+      return np.logspace(start, stop, num, endpoint=endpoint, base=base,
+                         dtype=dtype, axis=axis)
+    self._CheckAgainstNumpy(np_op, jnp_op, args_maker,
+                            check_dtypes=False, tol=tol)
+    self._CompileAndCheck(jnp_op, args_maker, check_dtypes=False, rtol=tol)
+
+  @jtu.sample_product(
     [dict(start_shape=start_shape, stop_shape=stop_shape, axis=axis)
       for start_shape in [(), (2,), (2, 2)]
       for stop_shape in [(), (2,), (2, 2)]
@@ -7042,6 +7102,14 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     exponents_bf16 = np.array([-7, 7, 9, 11, 14, 17, 18, 22, 23, 27, 28, 29, 31, 34, 36])
     values_bf16 = np.power(10.0, exponents_bf16).astype(jnp.bfloat16)
     self.assertArraysEqual(jnp.log10(values_bf16), exponents_bf16.astype(jnp.bfloat16))
+
+  @jtu.sample_product(dtype=jtu.dtypes.complex)
+  def testAngleDegreesExact(self, dtype):
+    z = jnp.array([1, 1 + 1j, 1j, -1 + 1j, -1, -1 - 1j, -1j, 1 - 1j], dtype=dtype)
+    expected = jnp.array(
+        [0, 45, 90, 135, 180, -135, -90, -45], dtype=jnp.finfo(dtype).dtype
+    )
+    self.assertArraysEqual(jnp.angle(z, deg=True), expected)
 
 
 # Most grad tests are at the lax level (see lax_test.py), but we add some here

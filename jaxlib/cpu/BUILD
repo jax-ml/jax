@@ -43,15 +43,12 @@ cc_library(
     deps = [
         ":thread_pool",
         "//jaxlib:ffi_helpers",
-        "//jaxlib:tridiagonal_solve_perturbed",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/functional:function_ref",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
-        "@tsl//tsl/platform",
         "@xla//xla/ffi/api:c_api",
         "@xla//xla/ffi/api:ffi",
     ],
@@ -61,7 +58,10 @@ cc_library(
     name = "lapack_kernels_using_lapack",
     srcs = ["lapack_kernels_using_lapack.cc"],
     # compatible with libtpu
-    deps = [":lapack_kernels"],
+    deps = [
+        ":lapack_kernels",
+        "@lapack",
+    ],
     alwayslink = 1,
 )
 
@@ -95,11 +95,11 @@ nanobind_extension(
     ],
     deps = [
         ":lapack_kernels",
+        ":lapack_kernels_using_lapack",
         ":tridiagonal_solve_kernels",
         "//jaxlib:kernel_nanobind_helpers",
         "@nanobind",
         "@xla//xla/ffi/api:ffi",
-        "@xla//xla/python:safe_static_init",
     ],
 )
 

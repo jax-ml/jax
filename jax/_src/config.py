@@ -1757,7 +1757,9 @@ numpy_dtype_promotion = enum_class_state(
     help=('Specify the rules used for implicit type promotion in operations '
           'between arrays. Options are "standard" or "strict"; in strict-mode, '
           'binary operations between arrays of differing strongly-specified '
-          'dtypes will result in an error.'),
+          'dtypes will result in an error, except for promotions between '
+          'floating-point and complex dtypes of matching element precision '
+          '(float32 with complex64, or float64 with complex128).'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -2536,17 +2538,6 @@ jax_accurate_logistic = bool_state(
     help=(
         'Temporary flag enabling ``exp(-|x|)`` lowering for'
         ' ``AccuracyMode.HIGHEST`` ``lax.logistic``.'
-    ),
-    include_in_jit_key=True,
-    include_in_trace_context=True,
-)
-
-jax_accurate_default_erfc = bool_state(
-    name='jax_accurate_default_erfc',
-    default=True,
-    help=(
-        'Temporary flag enabling single-branch polynomial default lowering'
-        ' for ``lax.erfc`` with subnormal support.'
     ),
     include_in_jit_key=True,
     include_in_trace_context=True,

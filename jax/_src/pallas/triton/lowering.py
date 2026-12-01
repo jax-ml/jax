@@ -1939,8 +1939,9 @@ def _compute_offsets_from_indices(
 
   array_dtype = jnp.dtype(block_info.full_shape_dtype.dtype)
   full_size = math.prod(full_shape) * array_dtype.itemsize
-  # Use 64-bit indexing when offset might be >= 2**32 bytes.
-  offset_eltype = ir.IntegerType.get_signless(64 if full_size > 2**32 else 32)
+  # Use 64-bit indexing when offset might be >= 2**31 bytes: a 32-bit offset
+  # is sign-extended when it is added to the pointer.
+  offset_eltype = ir.IntegerType.get_signless(64 if full_size > 2**31 else 32)
   if indexer_shape:
     offsets = _zeros(ir.RankedTensorType.get(indexer_shape, offset_eltype))
   else:

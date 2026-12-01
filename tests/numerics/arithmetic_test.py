@@ -116,8 +116,7 @@ class RemTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jax_fn,
-        np.fmod,
-        _mpmath_fmod,
+        util.mpmath_reference(_mpmath_fmod, np.fmod),
         dtype,
         nargs=2,
         bounds=bounds,

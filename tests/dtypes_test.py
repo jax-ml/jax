@@ -244,11 +244,21 @@ class DtypesTest(jtu.JaxTestCase):
       self.assertRaisesRegex, jax.dtypes.TypePromotionError, msg,
       dtypes.promote_types)
 
-    # Check that strong types have diagonal promotion table:
+    # Check that strong types only promote on the diagonal, except when
+    # promoting a float type to the complex type with matching element type:
+    allowed_promotions = {
+      (np.dtype(np.float32), np.dtype(np.complex64)): np.dtype(np.complex64),
+      (np.dtype(np.complex64), np.dtype(np.float32)): np.dtype(np.complex64),
+      (np.dtype(np.float64), np.dtype(np.complex128)): np.dtype(np.complex128),
+      (np.dtype(np.complex128), np.dtype(np.float64)): np.dtype(np.complex128),
+    }
     for t1 in all_dtypes:
       for t2 in all_dtypes:
         if t1 == t2:
           self.assertEqual(t1, dtypes.promote_types(t1, t2))
+        elif (t1, t2) in allowed_promotions:
+          self.assertEqual(allowed_promotions[t1, t2],
+                           dtypes.promote_types(t1, t2))
         else:
           assertTypePromotionError(t1, t2)
 
@@ -264,7 +274,7 @@ class DtypesTest(jtu.JaxTestCase):
         self.assertEqual(lattice_dtype,
                          dtypes.canonicalize_dtype(py_result_dtype))
 
-    # Check that weak promotion only works if strong value is not cast:
+    # Check that weak promotion only works if strong value precision is preserved:
     for t1 in bool_dtypes:
       assertTypePromotionError(t1, int)
       assertTypePromotionError(t1, float)
@@ -276,11 +286,56 @@ class DtypesTest(jtu.JaxTestCase):
     for t1 in float_dtypes:
       self.assertEqual(dtypes.promote_types(t1, int), t1)
       self.assertEqual(dtypes.promote_types(t1, float), t1)
-      assertTypePromotionError(t1, complex)
+      if t1 == np.dtype(np.float32):
+        self.assertEqual(dtypes.promote_types(t1, complex), np.dtype(np.complex64))
+      elif t1 == np.dtype(np.float64):
+        self.assertEqual(dtypes.promote_types(t1, complex), np.dtype(np.complex128))
+      else:
+        assertTypePromotionError(t1, complex)
     for t1 in complex_dtypes:
       self.assertEqual(dtypes.promote_types(t1, int), t1)
       self.assertEqual(dtypes.promote_types(t1, float), t1)
       self.assertEqual(dtypes.promote_types(t1, complex), t1)
+
+  @parameterized.named_parameters(
+    {"testcase_name": f"_{swap=}_{jit=}", "swap": swap, "jit": jit}
+    for swap in [False, True] for jit in [False, True])
+  @jax.numpy_dtype_promotion('strict')
+  def testBinaryFloatComplexPromotionStrict(self, swap, jit):
+    op = jax.jit(operator.add) if jit else operator.add
+
+    valid_cases = [
+      (jnp.array(1.0, dtype=jnp.float32), jnp.array(2.0j, dtype=jnp.complex64), jnp.complex64),
+      (jnp.array(1.0, dtype=jnp.float32), 2.0j, jnp.complex64),
+    ]
+    invalid_cases = [
+      (jnp.array(1.0, dtype=jnp.float16), jnp.array(2.0j, dtype=jnp.complex64)),
+      (jnp.array(1.0, dtype=jnp.bfloat16), jnp.array(2.0j, dtype=jnp.complex64)),
+      (jnp.array(1.0, dtype=jnp.float16), 2.0j),
+      (jnp.array(1.0, dtype=jnp.bfloat16), 2.0j),
+    ]
+    if config.enable_x64.value:
+      valid_cases.extend([
+        (jnp.array(1.0, dtype=jnp.float64), jnp.array(2.0j, dtype=jnp.complex128), jnp.complex128),
+        (jnp.array(1.0, dtype=jnp.float64), 2.0j, jnp.complex128),
+      ])
+      invalid_cases.extend([
+        (jnp.array(1.0, dtype=jnp.float32), jnp.array(2.0j, dtype=jnp.complex128)),
+        (jnp.array(1.0, dtype=jnp.float64), jnp.array(2.0j, dtype=jnp.complex64)),
+      ])
+
+    for x, y, expected_dtype in valid_cases:
+      lhs, rhs = (y, x) if swap else (x, y)
+      out = op(lhs, rhs)
+      self.assertEqual(out.dtype, expected_dtype)
+      self.assertAllClose(out, jnp.asarray(1.0 + 2.0j, dtype=expected_dtype))
+
+    msg = ("Input dtypes .* have no available implicit dtype promotion "
+           "path when jax_numpy_dtype_promotion=strict")
+    for x, y in invalid_cases:
+      lhs, rhs = (y, x) if swap else (x, y)
+      with self.assertRaisesRegex(jax.dtypes.TypePromotionError, msg):
+        op(lhs, rhs)
 
   @jax.numpy_dtype_promotion('standard')
   def testPromoteDtypesStandard(self):

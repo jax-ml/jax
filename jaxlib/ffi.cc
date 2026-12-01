@@ -140,6 +140,10 @@ xla::PrimitiveType PrimitiveTypeForFfiDataType(ffi::DataType dtype) {
       return F4E2M1FN;
     case ffi::F8E8M0FNU:
       return F8E8M0FNU;
+    // Temporary default until XLA pin includes F8E5M3FNU; will be replaced
+    // with an explicit case soon.
+    default:
+      return PRIMITIVE_TYPE_INVALID;
   }
 }
 // Registers a 'fn' as a custom call target.
@@ -294,7 +298,7 @@ PyFfiAnyBuffer::PyFfiAnyBuffer(DLDeviceType device_type, int32_t device_ordinal,
                                void* data, ffi::Span<int64_t const> dimensions,
                                ffi::DataType element_type, bool writeable)
     : device_type_(device_type),
-      device_ordinal_(device_ordinal),
+      device_ordinal_(device_type == kDLCPU ? 0 : device_ordinal),
       data_(data),
       dimensions_(dimensions.begin(), dimensions.size()),
       element_type_(PrimitiveTypeForFfiDataType(element_type)),

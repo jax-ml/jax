@@ -8063,6 +8063,24 @@ class ShardingInTypesTest(jtu.JaxTestCase):
       self.assertEqual(out.sharding, NamedSharding(mesh, spec))
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_random_key_explicit_context_mesh(self, mesh):
+    @jax.jit
+    def f(seeds):
+      k_lit = jax.random.key(0)
+      k_sharded = jax.vmap(jax.random.key)(seeds)
+      self.assertEqual(
+          jax.typeof(k_lit).sharding, NamedSharding(mesh.abstract_mesh, P()))
+      self.assertEqual(
+          jax.typeof(k_sharded).sharding,
+          NamedSharding(mesh.abstract_mesh, P('x')))
+      return k_lit, k_sharded
+
+    seeds = jax.device_put(jnp.arange(4), NamedSharding(mesh, P('x')))
+    k_lit, k_sharded = f(seeds)
+    self.assertEqual(k_lit.sharding, NamedSharding(mesh, P()))
+    self.assertEqual(k_sharded.sharding, NamedSharding(mesh, P('x')))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_random_gamma_ad(self, mesh):
     key = jax.random.key(23)
     s2d = NamedSharding(mesh, P('x', 'y'))

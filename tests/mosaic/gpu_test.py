@@ -178,6 +178,25 @@ def copy(src: ir.Value, dst: ir.Value, swizzle: int | None = None):
   nvvm.fence_proxy(nvvm.ProxyKind.async_)
 
 
+def _load_and_wait(src, dst, barrier, shape, dtype, indices=None):
+  """Synchronously loads `src` into `dst` via `mgpu_dialect.async_load`."""
+  transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
+  assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
+  barrier.arrive_expect_tx(transfer_size_bits // 8)
+  if indices is None:
+    zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
+    indices = [zero_i32] * len(shape)
+  mgpu_dialect.async_load(
+      source=src,
+      destination=dst,
+      barrier=barrier.as_barrier_memref(),
+      indices=indices,
+      slice_lengths=shape,
+      collective=ir.ArrayAttr.get([]),
+  )
+  barrier.wait()
+
+
 def iota_tensor(m, n, dtype, layout=mgpu.WGMMA_LAYOUT):
   """A tensor with given layout where arr[i, j] = i * N + j."""
   index = ir.IndexType.get()
@@ -2615,7 +2634,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       block_size=(16, 32),
       m=(128,),  # TODO(apaszke): 256
       n=(8, 32, 64, 128, 192, 256),
-      swizzle=(32, 128),
+      swizzle=(32, 64, 128),
       lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_basic(
@@ -2685,21 +2704,23 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         b_scale_rows=256,
     )
 
-  def test_mma_block_scaled_128_lane_a_scales(self):
+  @parameterized.parameters(jnp.float4_e2m1fn, jnp.float8_e4m3fn)
+  def test_mma_block_scaled_128_lane_a_scales(self, in_jax_dtype):
     self.skip_unless_sm107f()  # 128-lane A scales are only supported on sm_107f.
-    # With f4 inputs and swizzle=128, K=512, so A has 16 scales per row. That's
-    # exactly the 16 bytes per row that tcgen05.cp needs, so no padding is
-    # required. K=512 also mixes K=96 and K=64 instructions (see `_do_mma`).
+    # With swizzle=128, K=512 (2 steps for f4 inputs, 4 steps for f8 inputs), so
+    # A has 16 scales per row. That's exactly the 16 bytes per row that
+    # tcgen05.cp needs, so no padding is required. With f4 inputs, K=512 also
+    # mixes K=96 and K=64 instructions (see `_do_mma`).
     self._run_mma_block_scaled(
         m=128,
         n=128,
-        in_jax_dtype=jnp.float4_e2m1fn,
+        in_jax_dtype=in_jax_dtype,
         scale_jax_dtype=jnp.float8_e8m0fnu,
         block_size=32,
         swizzle=128,
         lhs_in_tmem=False,
         a_scale_128_lane=True,
-        k_steps=2,
+        k_steps=2 if in_jax_dtype == jnp.float4_e2m1fn else 4,
     )
 
   def _run_mma_block_scaled(
@@ -3111,6 +3132,19 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         k_steps=2,
     )
 
+  def test_mma_block_scaled_collective_fp8(self):
+    # On sm_107f, this uses K=64 instructions (see `tcgen05.mma`).
+    self._run_mma_block_scaled_collective(
+        m=256,
+        n=256,
+        scale_jax_dtype=jnp.float8_e8m0fnu,
+        block_size=32,
+        lhs_in_tmem=False,
+        a_scale_128_lane=False,
+        k_steps=2,
+        in_jax_dtype=jnp.float8_e4m3fn,
+    )
+
   def _run_mma_block_scaled_collective(
       self,
       m,
@@ -3120,8 +3154,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       lhs_in_tmem,
       a_scale_128_lane,
       k_steps,
+      in_jax_dtype=jnp.float4_e2m1fn,
   ):
-    in_jax_dtype = jnp.float4_e2m1fn
     out_jax_dtype = jnp.float32
     scale_block = block_size
     swizzle = 128
@@ -10376,22 +10410,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     meta_shape = (m // 128, k // 128, 128, 64)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10405,9 +10423,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype
+      )
 
       mgpu_dialect.async_store_sparse_metadata_smem_to_tmem(meta_smem, meta_tmem)
       mgpu_dialect.tcgen05_mma(
@@ -10508,21 +10528,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     acc_shape = (m, n)
     acc_block_shape = (m // 2, n)
 
-    def cp(src, dst, barrier, shape, dtype, indices):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=indices,
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       (
           a_smem,
@@ -10546,9 +10551,19 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       n_index_i32 = arith.muli(block_id_i32, arith.constant(i32_type, n // 2))
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_block_shape, ab_type, indices=[zero_i32, n_index_i32])
-      cp(a_gmem, a_smem, tma_barrier, a_block_shape, ab_type, indices=[m_index_i32, zero_i32])
-      cp(meta_gmem, meta_smem, tma_barrier, meta_block_shape, sparse_meta_dtype, indices=[block_id_i32, zero_i32, zero_i32, zero_i32])
+      _load_and_wait(
+          b_gmem, b_smem, tma_barrier, b_block_shape, ab_type,
+          indices=[zero_i32, n_index_i32],
+      )
+      _load_and_wait(
+          a_gmem, a_smem, tma_barrier, a_block_shape, ab_type,
+          indices=[m_index_i32, zero_i32],
+      )
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_block_shape,
+          sparse_meta_dtype,
+          indices=[block_id_i32, zero_i32, zero_i32, zero_i32],
+      )
 
       cluster_barrier.arrive(orders_tensor_core=True)
       cluster_barrier.wait(orders_tensor_core=True)
@@ -10808,23 +10823,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    # TODO(olechwierowicz): Move these sync cp helpers in the top of the file.
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10840,10 +10838,14 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, b_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, a_type)
-      cp(a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, b_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, a_type)
+      _load_and_wait(
+          a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type
+      )
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
 
       mgpu_dialect.async_store_scales_smem_to_tmem(a_scale_smem, a_scale_tmem)
       mgpu_dialect.async_store_scales_smem_to_tmem(b_scale_smem, b_scale_tmem)
@@ -10957,21 +10959,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      barrier.arrive_expect_tx(transfer_size_bits // 8)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10985,9 +10972,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
           b_scale_tmem,
       ) = scratch
 
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
       a_scale_tmem = mgpu_dialect.tmem_layout_cast(
           a_scale_tmem, layouts.to_layout_attr(tcgen05.scales_128_lane_layout())
       )

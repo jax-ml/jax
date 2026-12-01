@@ -517,6 +517,109 @@ class CustomLinearSolveTest(jtu.JaxTestCase):
     f(x)
     jax.jacrev(f)(x)  # don't crash
 
+  @parameterized.named_parameters(
+      {"testcase_name": "b_only", "diff_matvec": False, "diff_b": True},
+      {"testcase_name": "matvec_only", "diff_matvec": True, "diff_b": False},
+      {"testcase_name": "matvec_and_b", "diff_matvec": True, "diff_b": True},
+  )
+  def test_custom_linear_solve_pytree_partial_tangents(
+      self, diff_matvec, diff_b
+  ):
+    # https://github.com/jax-ml/jax/issues/10929
+    def block_solve(a, b):
+      # a holds the block rows of the matrix and b the blocks of the right-hand
+      # side, so each leaf of matvec's output depends on a single leaf of a.
+      split = lambda v: (v[:2], v[2:])
+
+      def matvec(x):
+        return tuple(high_precision_dot(row, jnp.concatenate(x)) for row in a)
+
+      def solve(_, y):
+        return split(jnp.linalg.solve(jnp.concatenate(a), jnp.concatenate(y)))
+
+      def transpose_solve(_, y):
+        return split(jnp.linalg.solve(jnp.concatenate(a).T, jnp.concatenate(y)))
+
+      return lax.custom_linear_solve(matvec, b, solve, transpose_solve)
+
+    def dense_solve(a0, a1, b0, b1):
+      x = jnp.linalg.solve(
+          jnp.concatenate([a0, a1]), jnp.concatenate([b0, b1])
+      )
+      return (x[:2], x[2:])
+
+    rng = self.rng()
+    a0, a1 = np.split(rng.randn(5, 5) + 5 * np.eye(5), [2])
+    b0, b1 = rng.randn(2), rng.randn(3)
+    # The first leaves, a0 and b0, are never differentiated.
+    if diff_matvec and diff_b:
+      f = lambda a1_, b1_: block_solve((a0, a1_), (b0, b1_))
+      ref = lambda a1_, b1_: dense_solve(a0, a1_, b0, b1_)
+      args = (a1, b1)
+    elif diff_matvec:
+      f = lambda a1_: block_solve((a0, a1_), (b0, b1))
+      ref = lambda a1_: dense_solve(a0, a1_, b0, b1)
+      args = (a1,)
+    else:
+      f = lambda b1_: block_solve((a0, a1), (b0, b1_))
+      ref = lambda b1_: dense_solve(a0, a1, b0, b1_)
+      args = (b1,)
+
+    self.assertAllClose(f(*args), ref(*args))
+
+    # Compare scalar-loss gradients directly against the dense reference.
+    loss = lambda *xs: sum(jnp.sum(v ** 2) for v in f(*xs))
+    ref_loss = lambda *xs: sum(jnp.sum(v ** 2) for v in ref(*xs))
+    argnums = tuple(range(len(args)))
+    self.assertAllClose(
+        jax.grad(loss, argnums)(*args),
+        jax.grad(ref_loss, argnums)(*args),
+        rtol={np.float32: 1e-4, np.float64: 1e-10},
+    )
+
+    jtu.check_grads(f, args, order=2)
+    jtu.check_grads(jax.jit(f), args, order=1)
+    batched_args = [np.stack([arg, 2 * arg]) for arg in args]
+    jtu.check_grads(jax.vmap(f), batched_args, order=1)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "no_aux", "has_aux": False},
+      {"testcase_name": "with_aux", "has_aux": True},
+  )
+  def test_custom_linear_solve_solve_only_tangents(self, has_aux):
+    # The solution does not depend on values that only solve closes over, such
+    # as an initial guess, so its derivative with respect to them is zero.
+    aux_val = {"n": 3, "r": np.float32(0.5)}
+
+    def solve_from(x0):
+      def solve(matvec, y):
+        x = x0 + jnp.linalg.solve(a, y - matvec(x0))
+        return (x, aux_val) if has_aux else x
+
+      matvec = partial(high_precision_dot, a)
+      return lax.custom_linear_solve(
+          matvec, b, solve, symmetric=True, has_aux=has_aux
+      )
+
+    rng = self.rng()
+    a = rng.randn(3, 3) + 3 * np.eye(3)
+    a = a + a.T
+    b = rng.randn(3)
+    x0 = rng.randn(3)
+
+    out = solve_from(x0)
+    expected = jnp.linalg.solve(a, b)
+    self.assertAllClose(out[0] if has_aux else out, expected)
+
+    _, tangent = jax.jvp(solve_from, (x0,), (np.ones_like(x0),))
+    x_tangent = tangent[0] if has_aux else tangent
+    self.assertArraysEqual(x_tangent, np.zeros_like(x_tangent))
+
+    sol_only = (lambda x0_: solve_from(x0_)[0]) if has_aux else solve_from
+    jacobian = jax.jacrev(sol_only)(x0)
+    self.assertArraysEqual(jacobian, np.zeros_like(jacobian))
+    self.assertArraysEqual(jax.jit(jax.jacrev(sol_only))(x0), jacobian)
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
