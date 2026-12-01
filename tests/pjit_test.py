@@ -739,7 +739,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     x = jnp.arange(5*4).reshape((5, 4))
     jaxpr = jax.make_jaxpr(jax.vmap(f))(x)
     pjit_eqn, = jaxpr.eqns
-    constraint_eqn, = pjit_eqn.params['jaxpr'].eqns
+    constraint_eqn, = pjit_eqn.params['spec'].jaxpr.eqns
     op = constraint_eqn.params['sharding']._to_xla_hlo_sharding(x.ndim)
     self.assertTrue(op.is_tiled())
     self.assertListEqual(op.tile_assignment_dimensions(), [1, 2])
@@ -759,7 +759,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     x = jnp.arange(16 * 4).reshape((16, 4))
     jaxpr = jax.make_jaxpr(f)(x)
     pjit_eqn, = jaxpr.eqns
-    constraint_eqn, = pjit_eqn.params['jaxpr'].eqns
+    constraint_eqn, = pjit_eqn.params['spec'].jaxpr.eqns
     op = constraint_eqn.params['sharding']._to_xla_hlo_sharding(x.ndim)
     self.assertTrue(op.is_tiled())
     self.assertListEqual(op.tile_assignment_dimensions(), [2, 1])
@@ -3664,7 +3664,7 @@ class ArrayPjitTest(jtu.JaxTestCase):
 
     jaxpr = f.trace(const).jaxpr
     pjit_e, = (e for e in jaxpr.eqns if e.primitive.name == "jit")
-    inner_pjit_jaxpr = pjit_e.params["jaxpr"]
+    inner_pjit_jaxpr = pjit_e.params["spec"].jaxpr
     self.assertEmpty(jaxpr.consts)
     self.assertIs(const, inner_pjit_jaxpr.consts[0])
 
@@ -4833,7 +4833,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
     x = jnp.arange(4, dtype=jnp.float32)
     kvs = (("xla_embed_ir_in_executable", True),)
     self.assertEqual(
-        jax.make_jaxpr(g_valid)(x).eqns[0].params["compiler_options_kvs"], kvs)
+        jax.make_jaxpr(g_valid)(x).eqns[0].params["spec"].compiler_options_kvs,
+        kvs)
     self.assertArraysEqual(jax.grad(g_valid)(x), 2 * x)
     self.assertArraysEqual(jax.vmap(g_valid)(x[:, None]), x * x)
     self.assertArraysEqual(jax.checkpoint(g_valid)(x), jnp.sum(x * x))
@@ -4841,8 +4842,10 @@ class ArrayPjitTest(jtu.JaxTestCase):
     self.assertArraysEqual(y, jnp.sum(x * x))
     self.assertArraysEqual(f_lin(jnp.ones_like(x)), jnp.sum(2 * x))
     # The staged tangent computation keeps g_valid's compiler_options.
-    self.assertTrue(any(e.params.get("compiler_options_kvs") == kvs
-                        for e in jax.make_jaxpr(f_lin)(x).eqns))
+    self.assertTrue(
+        any(s.compiler_options_kvs == kvs
+            for e in jax.make_jaxpr(f_lin)(x).eqns
+            if (s := e.params.get("spec")) is not None))
 
     @jax.jit(compiler_options={"invalid_key": "invalid_value"})
     def g_invalid(x):
@@ -5174,11 +5177,11 @@ class ShardingInTypesTest(jtu.JaxTestCase):
       self.assertEqual(out[1].sharding, arr2.sharding)
 
       jaxpr = jitted_grad.trace(arr1, arr2).jaxpr
-      bwd_jaxpr = next(e for e in reversed(jaxpr.eqns) if 'jaxpr' in e.params)
+      bwd_eqn = next(e for e in reversed(jaxpr.eqns) if 'spec' in e.params)
       expected_spec = {'broadcast_in_dim': P('x', None),
                        'dot_general': P('x', None),
                        'transpose': P(None, 'x')}
-      for eqn in bwd_jaxpr.params['jaxpr'].eqns:
+      for eqn in bwd_eqn.params['spec'].jaxpr.eqns:
         spec = expected_spec.get(eqn.primitive.name)
         if spec is not None:
           self.assertEqual(eqn.outvars[0].aval.sharding.spec, spec)
@@ -8525,7 +8528,7 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     f_bar(x, y, a, b)  # doesn't crash
 
     grad_jaxpr = f_bar.trace(x, y, a, b).jaxpr
-    reshard_eqn = grad_jaxpr.eqns[4].params['jaxpr'].eqns[0]
+    reshard_eqn = grad_jaxpr.eqns[4].params['spec'].jaxpr.eqns[0]
     self.assertEqual(reshard_eqn.params['dst_sharding'].spec.reduced,
                     frozenset('y'))
     self.assertEqual(reshard_eqn.params['dst_sharding'].spec.unreduced,

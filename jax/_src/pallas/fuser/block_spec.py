@@ -2909,13 +2909,19 @@ def _reduce_sum_eval_rule(
 # Higher order primitives
 
 
-@register_usage_rule(pjit.jit_p)
 def _call_jaxpr_usage_rule(
     ctx: UsageRuleContext, used_out: list[set[Usage]], *, jaxpr: core.Jaxpr, **_
 ):
   del ctx
   read_usage_env = compute_usage(jaxpr, used_out)
   return util.safe_map(read_usage_env, jaxpr.invars)
+
+
+@register_usage_rule(pjit.jit_p)
+def _pjit_usage_rule(
+    ctx: UsageRuleContext, used_out: list[set[Usage]], *, spec
+):
+  return _call_jaxpr_usage_rule(ctx, used_out, jaxpr=spec.jaxpr)
 
 
 @register_usage_rule(custom_derivatives.custom_jvp_call_p)
@@ -2943,6 +2949,10 @@ def _custom_call_hi_primitive_usage_rule(
 
 
 @register_eval_rule(pjit.jit_p)
+def _pjit_eval_rule(ctx: KernelEvalContext, *args, spec):
+  return _call_jaxpr_eval_rule(ctx, *args, jaxpr=spec.jaxpr)
+
+
 def _call_jaxpr_eval_rule(
     ctx: KernelEvalContext,
     *args,
@@ -3052,6 +3062,14 @@ def _custom_derivative_eval_rule(
 
 
 @register_pull_block_spec_rule(pjit.jit_p)
+def _pjit_pull_block_spec_rule(
+    ctx: PullRuleContext, out_block_transforms, *, spec
+):
+  return _call_jaxpr_pull_block_spec_rule(
+      ctx, out_block_transforms, jaxpr=spec.jaxpr
+  )
+
+
 def _call_jaxpr_pull_block_spec_rule(
     ctx: PullRuleContext,
     out_block_transforms,
@@ -3585,6 +3603,12 @@ def _dot_general_push_rule(
 
 
 @register_push_block_spec_rule(pjit.jit_p)
+def _pjit_push_block_spec_rule(ctx: PushRuleContext, *block_specs, spec):
+  return _call_jaxpr_push_block_spec_rule(
+      ctx, *block_specs, jaxpr=spec.jaxpr
+  )
+
+
 def _call_jaxpr_push_block_spec_rule(
     ctx: PushRuleContext,
     *block_specs,

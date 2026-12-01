@@ -2482,7 +2482,7 @@ class ShardMapTest(jtu.JaxTestCase):
     jaxpr = jax.make_jaxpr(jax.vjp(g, 1.)[1])(1.)
     e, = jaxpr.eqns
     e1, = e.params['jaxpr'].eqns
-    self.assertLen(e1.params['jaxpr'].eqns, 1)
+    self.assertLen(e1.params['spec'].jaxpr.eqns, 1)
 
   def test_fanout_specs_transpose_to_psum(self):
     mesh = jtu.create_mesh((4,), ('x',))

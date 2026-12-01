@@ -5345,7 +5345,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         )
     )(indices)
     [jit_eqn] = (eqn for eqn in jaxpr.eqns if eqn.primitive.name == 'jit')
-    nested_jaxpr = jit_eqn.params['jaxpr']
+    nested_jaxpr = jit_eqn.params['spec'].jaxpr
     [gather_eqn] = (
         eqn for eqn in nested_jaxpr.eqns if eqn.primitive == lax.gather_p
     )
@@ -5361,7 +5361,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         )
     )(indices)
     [jit_eqn] = (eqn for eqn in jaxpr.eqns if eqn.primitive.name == 'jit')
-    nested_jaxpr = jit_eqn.params['jaxpr']
+    nested_jaxpr = jit_eqn.params['spec'].jaxpr
     [gather_eqn] = (
         eqn for eqn in nested_jaxpr.eqns if eqn.primitive == lax.gather_p
     )
@@ -5451,7 +5451,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
       for eqn in jaxpr.eqns:
         prims.add(eqn.primitive.name)
         if eqn.primitive.name == 'jit':
-          prims.update(get_all_primitives(eqn.params['jaxpr']))
+          prims.update(get_all_primitives(eqn.params['spec'].jaxpr))
       return prims
 
     wrap_prims = get_all_primitives(jaxpr_wrap)

@@ -530,7 +530,7 @@ def _saved_residuals(jaxpr: core.Jaxpr,
           results.append((v.aval, f"named '{name}' from {src}"))
         elif eqn.primitive.name == 'jit':
           results.append((v.aval,
-                          f"output of jitted function '{eqn.params['name']}' "
+                          f"output of jitted function '{eqn.params['spec'].name}' "
                           f"from {src}"))
         else:
           results.append((v.aval, f'output of {eqn.primitive.name} from {src}'))

@@ -313,12 +313,20 @@ def _shift_arg_names(dbg: DebugInfo, delta: int) -> DebugInfo:
 def join_effects(*effects: Effects) -> Effects:
   return set().union(*effects) if effects else no_effects
 
+class HasJaxpr:
+  __slots__ = ()
+  if TYPE_CHECKING:
+    @property
+    def jaxpr(self) -> Jaxpr: ...
+
 def jaxprs_in_params(params) -> Iterator[Jaxpr]:
   for val in params.values():
     vals = val if isinstance(val, tuple) else (val,)
     for v in vals:
       if isinstance(v, Jaxpr):
         yield v
+      elif isinstance(v, HasJaxpr):
+        yield v.jaxpr
 
 
 def subjaxprs(jaxpr: Jaxpr) -> Iterator[Jaxpr]:

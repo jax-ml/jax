@@ -140,22 +140,22 @@ def _run_python_pjit(p, args_flat, fun: Callable, args, kwargs):
   for arg in args_flat:
     dispatch.check_arg(arg)
 
-  jaxpr = p.params['jaxpr']
+  spec = p.spec
+  jaxpr = spec.jaxpr
   try:
     if (core.trace_state_clean() and not config.debug_key_reuse.value
         and not any(a.is_high for a in (*jaxpr.in_avals, *jaxpr.out_avals))):
-      params = p.params
       if jaxpr.is_high:
         # Only intermediates are hijax. Lower to lojax here so that we compile
         # directly, which lets the C++ dispatch path call the executable.
-        params = dict(params, jaxpr=pe.lower_jaxpr2(jaxpr))
-        jaxpr = params['jaxpr']
+        spec, _ = spec.to_lojax()
+        jaxpr = spec.jaxpr
       args_flat = map(core.full_lower, args_flat)
       core.check_eval_args(args_flat)
       out_flat, compiled, profiler, const_args = _pjit_call_impl_python(
-          *args_flat, **params)
+          *args_flat, spec=spec)
     else:
-      out_flat = jit_p.bind(*args_flat, **p.params)
+      out_flat = jit_p.bind(*args_flat, spec=spec)
       compiled = None
       profiler = None
       const_args = []
@@ -169,7 +169,7 @@ def _run_python_pjit(p, args_flat, fun: Callable, args, kwargs):
   except dtypes.InvalidInputException as e:
     arg_names = [''] * len(args_flat) if p.arg_names is None else p.arg_names
     # Run canonicalization again to figure out which arg failed.
-    if p.params['jaxpr'].consts:
+    if p.spec.jaxpr.consts:
       raise TypeError(e.args[0]) from e
     else:
       for arg, name, aval in zip(args_flat, arg_names, p.in_avals):
@@ -326,7 +326,7 @@ def _cpp_pjit(fun: Callable, jit_info: PjitInfo):
 def jit_trace(jit_func, *args, **kwargs) -> stages.Traced:
   p, args_flat = _infer_params(jit_func._fun, jit_func._jit_info, args, kwargs)
   arg_types = map(convert_to_metaty, args_flat)
-  return stages.Traced(arg_types, p.params, p.in_tree, p.out_tree, p.consts,
+  return stages.Traced(arg_types, p.spec, p.in_tree, p.out_tree, p.consts,
                        jit_func._jit_info.fun_sourceinfo)
 
 @api_boundary
@@ -486,11 +486,11 @@ def make_jit(fun: Callable,
 
 class PjitParams(NamedTuple):
   # Only jaxpr constants, we can't keep other arguments alive. These go as
-  # first arguments for `params['jaxpr']`.
+  # first arguments for `spec.jaxpr`.
   consts: list[ArrayLike]  # Corresponding to jaxpr.constvars
   # Everything we need to trace, lower, and compile the jit function; passed
   # to `pjit_call_impl_python`, along with the `args_flat`
-  params: dict[str, Any]
+  spec: stages.JitSpec
   in_avals: tuple[core.AbstractValue, ...]  # Not including the const_args
   in_tree: PyTreeDef  # Not including the const_args
   out_tree: PyTreeDef
@@ -590,27 +590,22 @@ def _trace_for_jit(
 
   assert len(args_ft.vals) == len(in_shardings_flat) == len(in_layouts_flat)
 
-  num_extra_args = len(consts)
-  in_shardings_flat = (UNSPECIFIED,) * num_extra_args + in_shardings_flat
-  in_layouts_flat = (None,) * num_extra_args + in_layouts_flat
-  donated_invars = (False,) * num_extra_args + donated_invars
-  assert (len(in_shardings_flat) == len(in_layouts_flat) ==
-          len(donated_invars) == len(consts) + len(avals_ft))
-
-  params = dict(
+  spec = stages.JitSpec(
       jaxpr=jaxpr,
       in_shardings=in_shardings_flat,
-      out_shardings=out_shardings_flat,
+      out_shardings=tuple(out_shardings_flat),
       in_layouts=in_layouts_flat,
-      out_layouts=out_layouts_flat,
+      out_layouts=tuple(out_layouts_flat),
       donated_invars=donated_invars,
       ctx_mesh=ctx_mesh,
       name=fun_name(fun),
       keep_unused=ji.keep_unused,
       inline=ji.inline,
       compiler_options_kvs=ji.compiler_options_kvs,
-  )
-  return PjitParams(consts, params, avals_ft.vals, in_tree_filtered,
+  ).pad_in(pre=len(consts))
+  assert (len(spec.in_shardings) == len(spec.in_layouts) ==
+          len(spec.donated_invars) == len(consts) + len(avals_ft))
+  return PjitParams(consts, spec, avals_ft.vals, in_tree_filtered,
                     out_avals.tree, dbg.safe_arg_names(len(avals_ft)))
 
 
@@ -897,65 +892,26 @@ def check_aval_layout_compatibility(
 # -------------------- pjit rules --------------------
 
 jit_p = core.Primitive("jit")
-jit_p.is_effectful = lambda params: bool(params['jaxpr'].effects)
+jit_p.is_effectful = lambda params: bool(params['spec'].jaxpr.effects)
 jit_p.multiple_results = True
 jit_p.skip_canonicalization = True
 
-def _is_high(*_, jaxpr, **__) -> bool:
-  return jaxpr.is_high
+def _is_high(*_, spec: stages.JitSpec) -> bool:
+  return spec.jaxpr.is_high
 jit_p.is_high = _is_high
 
-def _to_lojax(*hi_args, jaxpr, **params):
+def _to_lojax(*hi_args, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   lo_args_lol = [aval.lower_val(x) for aval, x in zip(jaxpr.in_avals, hi_args)]
   lo_args = [x for xs in lo_args_lol for x in xs]
 
   in_avals = ft.flatten(([[typeof(x) for x in xs] for xs in lo_args_lol], {}))
-  lo_jaxpr, out_avals = pe.lower_jaxpr(jaxpr, in_avals)
-  params = _lojax_expand_params(in_avals, out_avals, **params)
+  lo_spec, out_avals = spec.to_lojax(in_avals)
 
-  all_outs = jit_p.bind(*lo_args, jaxpr=lo_jaxpr, **params)
+  all_outs = jit_p.bind(*lo_args, spec=lo_spec)
   lo_outs = out_avals.update(all_outs)
   return [a.raise_val2(y) for a, y in zip(jaxpr.out_avals, lo_outs.unpack())]
 jit_p.to_lojax = _to_lojax
-
-
-def _lojax_expand_params(
-    in_avals_, out_avals, donated_invars, in_shardings, in_layouts,
-    out_shardings, out_layouts, **params):
-  in_avals, () = in_avals_.unpack()
-  in_lol = in_avals.unpack()
-  out_lol = out_avals.unpack()
-
-  def _lower_sharding(s):
-    if isinstance(s, NamedSharding) and s.spec.unreduced:
-      u_axes = core.order_wrt_mesh(s.mesh, s.spec.unreduced)
-      lo_spec = s.spec.update(
-          partitions=(*u_axes, *s.spec.partitions),
-          unreduced=frozenset(), unreduced_kind=None)
-      return s.update(spec=lo_spec)
-    return s
-
-  def _lower_layout(lay, lo_aval):
-    if (isinstance(lay, Layout) and isinstance(lo_aval, core.ShapedArray) and
-        (k := lo_aval.ndim - len(lay.major_to_minor))):
-      return lay.update(
-          major_to_minor=(*range(k), *(m + k for m in lay.major_to_minor)))
-    return lay
-
-  def expand(lol, stuff, lower_s=False, lower_l=False):
-    return tuple(_lower_sharding(x) if lower_s else
-                 _lower_layout(x, a) if lower_l else x
-                 for l, x in zip(lol, stuff) for a in l)
-  donated_invars = expand(in_lol , donated_invars)
-  in_shardings   = expand(in_lol , in_shardings  , lower_s=True)
-  in_layouts     = expand(in_lol , in_layouts    , lower_l=True)
-  out_shardings  = expand(out_lol, out_shardings , lower_s=True)
-  out_layouts    = expand(out_lol, out_layouts   , lower_l=True)
-
-  new_params = dict(params, donated_invars=donated_invars,
-                    in_shardings=in_shardings, in_layouts=in_layouts,
-                    out_shardings=out_shardings, out_layouts=out_layouts)
-  return new_params
 
 
 def _resolve_in_layouts(args, jit_in_layouts, resolved_in_shardings,
@@ -1049,7 +1005,7 @@ def _resolve_in_shardings(args, pjit_in_shardings: Sequence[PjitSharding]
   # checks and just return the pjit_in_shardings directly. `shard_args` will
   # handle the resharding.
   if pxla.check_device_backend_on_shardings(pjit_in_shardings):
-    return pjit_in_shardings
+    return tuple(pjit_in_shardings)
 
   resolved_in_shardings: list[PjitSharding] = []
   for i, (arg, pjit_in_s) in enumerate(zip(args, pjit_in_shardings)):
@@ -1096,47 +1052,6 @@ def _resolve_in_shardings(args, pjit_in_shardings: Sequence[PjitSharding]
   return tuple(resolved_in_shardings)
 
 
-def _finalize_lojax(
-    args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
-    out_layouts, donated_invars, keep_unused) -> stages.FinalizedLoJax:
-  in_shardings = _resolve_in_shardings(args, in_shardings)
-  in_layouts = _resolve_in_layouts(args, in_layouts, in_shardings,
-                                   jaxpr.in_avals)
-  out_layouts = _resolve_out_layouts(out_layouts, out_shardings, jaxpr.out_avals)
-
-  all_args_info = pxla.AllArgsInfo(tuple(jaxpr.in_avals), jaxpr._debug_info)
-
-  jaxpr, donated_invars, kept_var_idx = pxla._dce_jaxpr(
-      jaxpr, keep_unused, tuple(donated_invars))
-  in_shardings = tuple(s for i, s in enumerate(in_shardings) if i in kept_var_idx)
-  in_layouts = tuple(l for i, l in enumerate(in_layouts) if i in kept_var_idx)
-
-  (jaxpr, inout_aliases, mut, in_shardings, in_layouts,
-   donated_invars, out_shardings, out_layouts) = pxla._discharge_refs_jaxpr(
-       jaxpr, in_shardings, in_layouts, donated_invars, out_shardings,
-       out_layouts)
-  return stages.FinalizedLoJax(
-      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-      donated_invars, kept_var_idx, inout_aliases, mut, all_args_info)
-
-
-def _resolve_and_lower(
-    args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
-    out_layouts, donated_invars, ctx_mesh, name, keep_unused, inline,
-    lowering_platforms, lowering_parameters, pgle_profiler,
-    compiler_options_kvs) -> pxla.MeshComputation:
-  fin = _finalize_lojax(
-      args, jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-      donated_invars, keep_unused)
-  return _pjit_lower(
-      fin.jaxpr, fin.in_shardings, fin.out_shardings, fin.in_layouts,
-      fin.out_layouts, fin.donated_invars, ctx_mesh, name, inline,
-      compiler_options_kvs, all_args_info=fin._all_args_info,
-      kept_var_idx=fin.kept_var_idx, inout_aliases=fin.inout_aliases,
-      mut=fin.mut, lowering_platforms=lowering_platforms,
-      lowering_parameters=lowering_parameters,
-      pgle_profiler=pgle_profiler)
-
 _pgle_profiler_dict = weakref.WeakKeyDictionary()
 
 
@@ -1176,16 +1091,11 @@ def convert_to_metaty(arg):
                         is_np_array)
 
 
-def _pjit_call_impl_python(
-    *args,
-    jaxpr: core.Jaxpr,
-    in_shardings, out_shardings, in_layouts, out_layouts,
-    donated_invars, ctx_mesh, name, keep_unused, inline,
-    compiler_options_kvs):
+def _pjit_call_impl_python(*args, spec: stages.JitSpec):
   util.test_event("jit_cpp_cache_miss")
   pgle_compile_options, pgle_profiler = {}, None
   if config.enable_pgle.value and config.pgle_profiling_runs.value > 0:
-    compilation_target_key = jaxpr
+    compilation_target_key = spec.jaxpr
     pgle_profiler = _pgle_profiler_dict.get(compilation_target_key)
     if pgle_profiler is None:
       pgle_profiler = profiler.PGLEProfiler(
@@ -1200,20 +1110,12 @@ def _pjit_call_impl_python(
     if fdo_profile is not None:
       pgle_compile_options['fdo_profile'] = fdo_profile
 
-  compiler_options_kvs = compiler_options_kvs + tuple(pgle_compile_options.items())
   # Passing mutable PGLE profile here since it should be extracted by JAXPR to
   # initialize the fdo_profile compile option.
   arg_types = map(convert_to_metaty, args)
-  computation = _resolve_and_lower(
-      arg_types, jaxpr=jaxpr, in_shardings=in_shardings,
-      out_shardings=out_shardings, in_layouts=in_layouts,
-      out_layouts=out_layouts, donated_invars=donated_invars,
-      ctx_mesh=ctx_mesh, name=name, keep_unused=keep_unused,
-      inline=inline, lowering_platforms=None,
-      lowering_parameters=mlir.LoweringParameters(),
+  computation = spec.finalize(arg_types)._lower(
       pgle_profiler=pgle_profiler,
-      compiler_options_kvs=compiler_options_kvs,
-  )
+      extra_compiler_options=tuple(pgle_compile_options.items()))
   compiled = computation.compile()
   sharded_const_args = compiled.shard_const_args(computation.const_args)
 
@@ -1225,9 +1127,12 @@ def _pjit_call_impl_python(
     if fingerprint is not None:
       fingerprint = fingerprint.hex()
     distributed_debug_log(
-        ("Running pjit'd function", name), ("in_shardings", in_shardings),
-        ("out_shardings", out_shardings), ("in_layouts", in_layouts),
-        ("out_layouts", out_layouts), ("abstract args", map(core.typeof, args)),
+        ("Running pjit'd function", spec.name),
+        ("in_shardings", spec.in_shardings),
+        ("out_shardings", spec.out_shardings),
+        ("in_layouts", spec.in_layouts),
+        ("out_layouts", spec.out_layouts),
+        ("abstract args", map(core.typeof, args)),
         ("fingerprint", fingerprint))
   return (compiled.unsafe_call(*sharded_const_args, *args),
           compiled, pgle_profiler, sharded_const_args)
@@ -1246,20 +1151,14 @@ def _get_jaxpr_as_fun(jaxpr, in_shardings, out_shardings, in_layouts,
   return lambda *args: core.jaxpr_as_fun(jaxpr())(*args)
 
 
-def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
-                    in_shardings, out_shardings, in_layouts, out_layouts,
-                    donated_invars, ctx_mesh, name, keep_unused, inline,
-                    compiler_options_kvs):
+def _pjit_call_impl(*args, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   def call_impl_cache_miss(*args_, **kwargs_):
     # args_ do not include the const args
     # See https://docs.jax.dev/en/latest/internals/constants.html.
     # TODO(necula): remove num_const_args when fixing the C++ path
     out_flat, compiled, pgle_profiler, const_args = _pjit_call_impl_python(
-        *args, jaxpr=jaxpr, in_shardings=in_shardings,
-        out_shardings=out_shardings, in_layouts=in_layouts,
-        out_layouts=out_layouts, donated_invars=donated_invars,
-        ctx_mesh=ctx_mesh, name=name, keep_unused=keep_unused,
-        inline=inline, compiler_options_kvs=compiler_options_kvs)
+        *args, spec=spec)
     fastpath_data = _get_fastpath_data(
         compiled, tree_structure(out_flat), args, out_flat,
         jaxpr.effects, jaxpr.consts, pgle_profiler,
@@ -1267,21 +1166,21 @@ def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
     return out_flat, fastpath_data, _need_to_rebuild_with_fdo(pgle_profiler)
 
   f = _get_jaxpr_as_fun(
-      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-      donated_invars, ctx_mesh, name, keep_unused, inline,
-      compiler_options_kvs)
-  donated_argnums = tuple(i for i, d in enumerate(donated_invars) if d)
+      jaxpr, spec.in_shardings, spec.out_shardings, spec.in_layouts,
+      spec.out_layouts, spec.donated_invars, spec.ctx_mesh, spec.name,
+      spec.keep_unused, spec.inline, spec.compiler_options_kvs)
+  donated_argnums = tuple(i for i, d in enumerate(spec.donated_invars) if d)
   cache_key = pxla.JitGlobalCppCacheKeys(
       donate_argnums=donated_argnums, donate_argnames=None,
       device=None, backend=None,
-      in_shardings_treedef=None, in_shardings_leaves=in_shardings,
-      out_shardings_treedef=None, out_shardings_leaves=out_shardings,
-      in_layouts_treedef=None, in_layouts_leaves=in_layouts,
-      out_layouts_treedef=None, out_layouts_leaves=out_layouts,
-      keep_unused=keep_unused)
+      in_shardings_treedef=None, in_shardings_leaves=spec.in_shardings,
+      out_shardings_treedef=None, out_shardings_leaves=spec.out_shardings,
+      in_layouts_treedef=None, in_layouts_leaves=spec.in_layouts,
+      out_layouts_treedef=None, out_layouts_leaves=spec.out_layouts,
+      keep_unused=spec.keep_unused)
   try:
     return _jax.pjit(
-        name, f, call_impl_cache_miss, [], [], cache_key,
+        spec.name, f, call_impl_cache_miss, [], [], cache_key,
         tree_util.dispatch_registry, pxla.cc_shard_arg,
         _get_cpp_global_cache(cache_key.contains_explicit_attributes))(*args)
   except api_util.InternalFloatingPointError as e:
@@ -1323,35 +1222,31 @@ def _pjit_lower(
       pgle_profiler=pgle_profiler)
 
 
-def pjit_staging_rule(trace, source_info, *args, **params):
+def pjit_staging_rule(trace, source_info, *args, spec: stages.JitSpec):
   # If we're inlining, no need to compute forwarding information; the inlined
   # computation will in effect forward things. Don't inline jits with
   # compiler_options, so top-level transformations (e.g. linearize) keep them.
-  if (params["inline"] is api.Inline.JAX_EARLY and
-      not params["compiler_options_kvs"] and
-      all(isinstance(i, UnspecifiedValue) for i in params["in_shardings"]) and
-      all(isinstance(o, UnspecifiedValue) for o in params["out_shardings"]) and
-      all(i is None for i in params["in_layouts"]) and
-      all(o is None for o in params["out_layouts"])):
-    jaxpr = params["jaxpr"]
+  jaxpr = spec.jaxpr
+  if (spec.inline is api.Inline.JAX_EARLY and
+      not spec.compiler_options_kvs and
+      all(isinstance(i, UnspecifiedValue) for i in spec.in_shardings) and
+      all(isinstance(o, UnspecifiedValue) for o in spec.out_shardings) and
+      all(i is None for i in spec.in_layouts) and
+      all(o is None for o in spec.out_layouts)):
     out = pe.inline_jaxpr_into_trace(
         trace, source_info, jaxpr, jaxpr.consts, *args)
     return [trace.to_jaxpr_tracer(x, source_info) for x in out]
 
-  jaxpr = params['jaxpr']
   if any(isinstance(c, core.Ref) for c in jaxpr.consts):
     jaxpr, consts = pxla._move_mutable_consts(jaxpr)
     consts = [trace.new_const(c, source_info) for c in consts]
-    in_shardings = (*params['in_shardings'],) + (UNSPECIFIED,) * len(consts)
-    in_layouts = (*params['in_layouts'],) + (None,) * len(consts)
-    donated_invars = (*params['donated_invars'],) + (False,) * len(consts)
-    new_params = dict(params, jaxpr=jaxpr, in_shardings=in_shardings,
-                      in_layouts=in_layouts, donated_invars=donated_invars)
+    new_spec = spec.pad_in(post=len(consts)).replace(jaxpr=jaxpr)
     out_tracers = trace.default_process_primitive(
-        jit_p, (*args, *consts), new_params, source_info=source_info)
+        jit_p, (*args, *consts), dict(spec=new_spec),
+        source_info=source_info)
   else:
     out_tracers = trace.default_process_primitive(
-        jit_p, args, params, source_info=source_info)
+        jit_p, args, dict(spec=spec), source_info=source_info)
   return out_tracers
 pe.custom_staging_rules[jit_p] = pjit_staging_rule
 
@@ -1362,14 +1257,14 @@ def pjit_forwarding_rule(eqn):
 pe.forwarding_rules[jit_p] = pjit_forwarding_rule
 
 
-def _pjit_typecheck(ctx_factory, *in_atoms, jaxpr, **params):
+def _pjit_typecheck(ctx_factory, *in_atoms, spec: stages.JitSpec):
   return core._check_call(ctx_factory, jit_p, in_atoms,
-                          dict(params, call_jaxpr=jaxpr))
+                          dict(call_jaxpr=spec.jaxpr))
 core.custom_typechecks[jit_p] = _pjit_typecheck
 
 
-def _pjit_abstract_eval(*args, jaxpr, out_shardings, **_):
-  return jaxpr.out_avals, core.positional_effects(jaxpr)
+def _pjit_abstract_eval(*args, spec: stages.JitSpec):
+  return spec.jaxpr.out_avals, core.positional_effects(spec.jaxpr)
 jit_p.def_effectful_abstract_eval(_pjit_abstract_eval)
 
 
@@ -1430,11 +1325,10 @@ def _pjit_lower_jaxpr_to_fun(
   return PjitLoweringResult(func, flat_output_types, output_treedef, const_args_and_avals, effects, symbol_ref, wrapped_name)
 
 
-def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
-                   jaxpr: core.Jaxpr, in_shardings,
-                   out_shardings, in_layouts, out_layouts, donated_invars,
-                   ctx_mesh, keep_unused, inline, compiler_options_kvs):
-  if compiler_options_kvs:
+def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args,
+                   spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
+  if spec.compiler_options_kvs:
     log_priority = logging.WARNING if config.log_compiles.value else logging.DEBUG
     if logger.isEnabledFor(log_priority):
       source_info = source_info_util.summarize(
@@ -1445,7 +1339,7 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
           log_priority,
           "Ignoring compiler_options=%s specified on nested jit '%s'%s; only"
           " top-level jit compiler_options take effect.",
-          dict(compiler_options_kvs), name, loc,
+          dict(spec.compiler_options_kvs), spec.name, loc,
       )
   mod_ctx = ctx.module_context
   axis_ctx = ctx.module_context.axis_context
@@ -1454,17 +1348,18 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
     num_devices = axis_ctx.num_devices
   elif isinstance(axis_ctx, sharding_impls.SPMDAxisContext):
     num_devices = axis_ctx.mesh.size
-  is_jax_late = inline is api.Inline.JAX_LATE
-  key = (jit_p, name, jaxpr, num_devices,
-         pxla.SemanticallyEqualShardings(in_shardings, jaxpr.in_avals),
-         pxla.SemanticallyEqualShardings(out_shardings, jaxpr.out_avals),
-         in_layouts, out_layouts, tuple(mod_ctx.platforms), is_jax_late)
+  is_jax_late = spec.inline is api.Inline.JAX_LATE
+  key = (jit_p, spec.name, jaxpr, num_devices,
+         pxla.SemanticallyEqualShardings(spec.in_shardings, jaxpr.in_avals),
+         pxla.SemanticallyEqualShardings(spec.out_shardings, jaxpr.out_avals),
+         spec.in_layouts, spec.out_layouts, tuple(mod_ctx.platforms),
+         is_jax_late)
 
   result = mod_ctx.cached_primitive_lowerings.get(key, None)
   if result is None:
     result = _pjit_lower_jaxpr_to_fun(
-        ctx, name, jaxpr, in_shardings, out_shardings,
-        in_layouts, out_layouts, detached=is_jax_late)
+        ctx, spec.name, jaxpr, spec.in_shardings, spec.out_shardings,
+        spec.in_layouts, spec.out_layouts, detached=is_jax_late)
     mod_ctx.cached_primitive_lowerings[key] = result
 
   effects = result.effects
@@ -1486,8 +1381,8 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
     else:
       call = func_dialect.CallOp(
           result.flat_output_types, result.symbol_ref, flat_args)
-      if inline in (api.Inline.XLA_EARLY, api.Inline.XLA_LATE):
-        dict_attr = {'inlineable': ir.StringAttr.get(inline.value)}
+      if spec.inline in (api.Inline.XLA_EARLY, api.Inline.XLA_LATE):
+        dict_attr = {'inlineable': ir.StringAttr.get(spec.inline.value)}
         call.operation.attributes['mhlo.frontend_attributes'] = ir.DictAttr.get(dict_attr)  # type: ignore
       mlir.wrap_compute_type_in_place(ctx, call.operation)
       results = call.results
@@ -1528,43 +1423,30 @@ def const_args_layouts(
   return _resolve_in_layouts(
       const_args_types, (None,) * len(const_args), shardings, avals)
 
-def _pjit_batcher(axis_data, vals_in,
-                  dims_in: tuple[int, ...],
-                  jaxpr: core.Jaxpr,
-                  in_shardings, out_shardings, in_layouts, out_layouts,
-                  donated_invars, ctx_mesh, name, keep_unused, inline,
-                  compiler_options_kvs):
-  new_jaxpr, axes_out = batching.batch_jaxpr2(jaxpr, axis_data, dims_in)
+def _pjit_batcher(axis_data, vals_in, dims_in: tuple[int, ...],
+                  spec: stages.JitSpec):
+  new_jaxpr, axes_out = batching.batch_jaxpr2(spec.jaxpr, axis_data, dims_in)
   in_shardings = tuple(
-      _pjit_batcher_for_sharding(i, axis_in, axis_data.spmd_name, ctx_mesh,
-                                 aval)
+      _pjit_batcher_for_sharding(i, axis_in, axis_data.spmd_name,
+                                 spec.ctx_mesh, aval)
       if axis_in is not None else i
-      for axis_in, i, aval in zip(dims_in, in_shardings, new_jaxpr.in_avals))
+      for axis_in, i, aval in zip(
+          dims_in, spec.in_shardings, new_jaxpr.in_avals))
   out_shardings = tuple(
-      _pjit_batcher_for_sharding(o, axis_out, axis_data.spmd_name, ctx_mesh,
-                                 aval)
+      _pjit_batcher_for_sharding(o, axis_out, axis_data.spmd_name,
+                                 spec.ctx_mesh, aval)
       if axis_out is not None else o
-      for axis_out, o, aval in zip(axes_out, out_shardings, new_jaxpr.out_avals))
+      for axis_out, o, aval in zip(
+          axes_out, spec.out_shardings, new_jaxpr.out_avals))
   # TODO(yashkatariya): Figure out layouts should change under vmap.
-  if not (all(l is None for l in in_layouts) and
-          all(l is None for l in out_layouts)):
+  if not (all(l is None for l in spec.in_layouts) and
+          all(l is None for l in spec.out_layouts)):
     raise NotImplementedError(
         'Concrete layouts are not supported for vmap(jit).')
 
-  vals_out = jit_p.bind(
-    *vals_in,
-    jaxpr=new_jaxpr,
-    in_shardings=in_shardings,
-    out_shardings=out_shardings,
-    in_layouts=in_layouts,
-    out_layouts=out_layouts,
-    donated_invars=donated_invars,
-    ctx_mesh=ctx_mesh,
-    name=name,
-    keep_unused=keep_unused,
-    inline=inline,
-    compiler_options_kvs=compiler_options_kvs)
-
+  new_spec = spec.replace(
+      jaxpr=new_jaxpr, in_shardings=in_shardings, out_shardings=out_shardings)
+  vals_out = jit_p.bind(*vals_in, spec=new_spec)
   return vals_out, axes_out
 
 batching.fancy_primitive_batchers[jit_p] = _pjit_batcher
@@ -1615,31 +1497,24 @@ def _pjit_batcher_for_sharding(
         mesh, pxla.batch_spec(spec, dim, spmd_axis_name))
 
 
-def _pjit_jvp(primals_in, tangents_in,
-              jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-              donated_invars, ctx_mesh, name, keep_unused, inline,
-              compiler_options_kvs):
+def _pjit_jvp(primals_in, tangents_in, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   is_nz_tangents_in = [type(t) is not ad.Zero for t in tangents_in]
   jaxpr_jvp, is_nz_tangents_out = ad.jvp_jaxpr(
       jaxpr, is_nz_tangents_in, instantiate=False)
 
-  def _filter_zeros(is_nz_l, l):
-    return (x for nz, x in zip(is_nz_l, l) if nz)
-  _filter_zeros_in = partial(_filter_zeros, is_nz_tangents_in)
-  _filter_zeros_out = partial(_filter_zeros, is_nz_tangents_out)
-  outputs = jit_p.bind(
-      *primals_in, *_filter_zeros_in(tangents_in),
+  t_in = spec.filter_in(is_nz_tangents_in)
+  t_out = spec.filter_out(is_nz_tangents_out)
+  jvp_spec = spec.replace(
       jaxpr=jaxpr_jvp,
-      in_shardings=(*in_shardings, *_filter_zeros_in(in_shardings)),
-      out_shardings=(*out_shardings, *_filter_zeros_out(out_shardings)),
-      in_layouts=(*in_layouts, *_filter_zeros_in(in_layouts)),
-      out_layouts=(*out_layouts, *_filter_zeros_out(out_layouts)),
-      donated_invars=(*donated_invars, *_filter_zeros_in(donated_invars)),
-      ctx_mesh=ctx_mesh,
-      name=name,
-      keep_unused=keep_unused,
-      inline=inline,
-      compiler_options_kvs=compiler_options_kvs)
+      in_shardings=(*spec.in_shardings, *t_in.in_shardings),
+      out_shardings=(*spec.out_shardings, *t_out.out_shardings),
+      in_layouts=(*spec.in_layouts, *t_in.in_layouts),
+      out_layouts=(*spec.out_layouts, *t_out.out_layouts),
+      donated_invars=(*spec.donated_invars, *t_in.donated_invars),
+  )
+  tangents_in_nz = [t for nz, t in zip(is_nz_tangents_in, tangents_in) if nz]
+  outputs = jit_p.bind(*primals_in, *tangents_in_nz, spec=jvp_spec)
 
   primals_out, tangents_out = split_list(outputs, [len(jaxpr.outvars)])
   assert len(primals_out) == len(jaxpr.outvars)
@@ -1649,21 +1524,15 @@ def _pjit_jvp(primals_in, tangents_in,
 ad.primitive_jvps[jit_p] = _pjit_jvp
 
 
-def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings,
-                    in_layouts, out_layouts, donated_invars, ctx_mesh, name,
-                    keep_unused, inline, compiler_options_kvs):
+def _pjit_linearize(is_vjp, nzs, *primals_in, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   fwd_jaxpr, fwd_out_tree, nzs_out, in_fwd_res, tangent_jaxpr = \
       ad.linearize_jaxpr(jaxpr, nzs, is_vjp=is_vjp)
   primal_out_avals, ures_out_avals, sres_out_avals = fwd_out_tree.unpack()
   num_residuals_out = len(ures_out_avals) + len(sres_out_avals)
-  primal_out_shardings = tuple(out_shardings) + (UNSPECIFIED,) * num_residuals_out
-  primal_out_layouts = tuple(out_layouts) + (None,) * num_residuals_out
 
   config.enable_checks.value and core.check_jaxpr(fwd_jaxpr)
   config.enable_checks.value and core.check_jaxpr(tangent_jaxpr)
-
-  def keep_where(l, should_keep):
-    return tuple(x for x, keep in zip(l, should_keep) if keep)
 
   # Input-to-output forwarding. Forwarded ures were already pruned by
   # linearize_jaxpr (hence the assert); sres keep their tree structure either
@@ -1674,13 +1543,13 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
   assert all(f is None for f in in_fwd_ures)
   in_fwd = [
       fwd if isinstance(os, UnspecifiedValue) and ol is None else None
-      for os, ol, fwd in zip(out_shardings, out_layouts, in_fwd_primal)
+      for os, ol, fwd in zip(
+          spec.out_shardings, spec.out_layouts, in_fwd_primal)
   ] + in_fwd_ures + in_fwd_sres
   del in_fwd_primal, in_fwd_ures, in_fwd_sres
   keep = [f is None for f in in_fwd]
   fwd_jaxpr = pe.prune_closed_jaxpr_outputs(fwd_jaxpr, keep)
-  primal_out_shardings = keep_where(primal_out_shardings, keep)
-  primal_out_layouts = keep_where(primal_out_layouts, keep)
+  fwd_spec = spec.pad_out(post=num_residuals_out).filter_out(keep)
   _, kept_res = split_list(keep, [len(primal_out_avals)])
   num_kept_residuals = sum(kept_res)
   del keep, kept_res, primal_out_avals
@@ -1692,50 +1561,30 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
   num_primals_out = len(fwd_jaxpr.out_avals) - num_kept_residuals
   fwd_jaxpr, out_fwd = pe.dedup_jaxpr_outputs(fwd_jaxpr, num_primals_out)
   keep = [f is None for f in out_fwd]
-  primal_out_shardings = keep_where(primal_out_shardings, keep)
-  primal_out_layouts = keep_where(primal_out_layouts, keep)
+  fwd_spec = fwd_spec.filter_out(keep).replace(jaxpr=fwd_jaxpr)
   del keep
 
   tangent_avals_out = [a.to_tangent_aval() for a in jaxpr.out_avals]
-
-  def _pad(nzs, primal_stuff, filler):
-    return ((filler,) * len(in_fwd_res) + _filter_zeros(nzs, primal_stuff) +
-            (filler,) * len(sres_out_avals))
+  tangent_spec = (
+      spec.filter_in(nzs)
+      .pad_in(pre=len(in_fwd_res), post=len(sres_out_avals))
+      .filter_out(nzs_out)
+      .replace(jaxpr=tangent_jaxpr))
 
   def tangent_fun(residuals, structured_residuals, *tangents):
-    tangents_nz = _filter_zeros(nzs, tangents)
+    tangents_nz = [x for nz, x in zip(nzs, tangents) if nz]
     sres_flat = tree_leaves(structured_residuals)
     prim = ad.vjp_node(jit_p) if is_vjp else jit_p
     nz_tangents_out = prim.bind(
-        *residuals, *tangents_nz, *sres_flat, jaxpr=tangent_jaxpr,
-        in_shardings=_pad(nzs, in_shardings, UNSPECIFIED),
-        in_layouts=_pad(nzs, in_layouts, None),
-        donated_invars=_pad(nzs, donated_invars, False),
-        out_shardings=_filter_zeros(nzs_out, out_shardings),
-        out_layouts=_filter_zeros(nzs_out, out_layouts),
-        ctx_mesh=ctx_mesh, name=name, keep_unused=keep_unused, inline=inline,
-        compiler_options_kvs=compiler_options_kvs)
+        *residuals, *tangents_nz, *sres_flat, spec=tangent_spec)
     nz_tangents_out_ = iter(nz_tangents_out)
     tangents_out = [next(nz_tangents_out_) if nz else ad.Zero(aval)
                    for (aval, nz) in zip(tangent_avals_out, nzs_out)]
     assert next(nz_tangents_out_, sentinel := object()) is sentinel
     return tangents_out
 
-  def _filter_zeros(is_nz_l, l):
-    return tuple(x for nz, x in zip(is_nz_l, l) if nz)
-
-  assert len(in_shardings) == len(fwd_jaxpr.in_avals)
-  ans = jit_p.bind(*primals_in, jaxpr=fwd_jaxpr,
-                   in_shardings=in_shardings,
-                   out_shardings=primal_out_shardings,
-                   in_layouts=in_layouts,
-                   out_layouts=primal_out_layouts,
-                   donated_invars=donated_invars,
-                   ctx_mesh=ctx_mesh,
-                   name=name,
-                   keep_unused=keep_unused,
-                   inline=inline,
-                   compiler_options_kvs=compiler_options_kvs)
+  assert len(spec.in_shardings) == len(fwd_jaxpr.in_avals)
+  ans = jit_p.bind(*primals_in, spec=fwd_spec)
   ans = subs_list(out_fwd, ans, ans)
   ans = subs_list(in_fwd, primals_in, ans)
   primal_ans, residuals_ans = split_list(ans, [len(ans) - num_residuals_out])
@@ -1746,42 +1595,26 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
 ad.primitive_linearizations[jit_p] = _pjit_linearize
 
 
-def _pjit_remat(trace, *args, jaxpr, **params):
+def _pjit_remat(trace, *args, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   jaxpr_fwd, jaxpr_rem, fwds = remat.remat_jaxpr(
       jaxpr, trace.policy, trace.custom_vjp_rules, allow_fwds=True)
   num_res_out = sum(f is None for f in fwds)
-  params_fwd, params_rem = _add_res_to_params(num_res_out, len(fwds), **params)
-  primals_res_out = jit_p.bind(*args, jaxpr=jaxpr_fwd, **params_fwd)
+  spec_fwd = spec.pad_out(post=num_res_out).replace(jaxpr=jaxpr_fwd)
+  spec_rem = spec.pad_in(pre=len(fwds)).replace(jaxpr=jaxpr_rem)
+  primals_res_out = jit_p.bind(*args, spec=spec_fwd)
   primals_out, res = split_list(primals_res_out, [len(jaxpr.outvars)])
   res_ = iter(res)
   res_full = [primals_out[f] if f is not None else next(res_) for f in fwds]
   assert next(res_, None) is None
-  rem = lambda res_full, *args: jit_p.bind(*res_full, *args, jaxpr=jaxpr_rem, **params_rem)
+  rem = lambda res_full, *args: jit_p.bind(*res_full, *args, spec=spec_rem)
   return primals_out, res_full, rem
 remat.rules[jit_p] = _pjit_remat
 
-def _add_res_to_params(num_res_out, num_res_in, in_shardings, out_shardings,
-                       in_layouts, out_layouts, donated_invars, **params):
-  params_fwd = dict(params,
-                    in_shardings=in_shardings,
-                    out_shardings=out_shardings + (UNSPECIFIED,) * num_res_out,
-                    in_layouts=in_layouts,
-                    out_layouts=out_layouts + (None,) * num_res_out,
-                    donated_invars=donated_invars)
-  params_rem = dict(params,
-                    in_shardings=(UNSPECIFIED,) * num_res_in + in_shardings,
-                    out_shardings=out_shardings,
-                    in_layouts=(None,) * num_res_in + in_layouts,
-                    out_layouts=out_layouts,
-                    donated_invars=(False,) * num_res_in + donated_invars)
-  return params_fwd, params_rem
 
-
-def _pjit_partial_eval(trace: pe.JaxprTrace,
-                       *in_tracers,
-                       jaxpr: core.Jaxpr, in_shardings, out_shardings,
-                       in_layouts, out_layouts, donated_invars, ctx_mesh,
-                       name, keep_unused, inline, compiler_options_kvs):
+def _pjit_partial_eval(trace: pe.JaxprTrace, *in_tracers,
+                       spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   in_pvals = [t.pval for t in in_tracers]
   known_ins = tuple(pv.is_known() for pv in in_pvals)
   unknown_ins = tuple(not k for k in known_ins)
@@ -1790,14 +1623,7 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   unknown_outs = tuple(unknown_outs)
   known_outs = tuple(not uk for uk in unknown_outs)
 
-  # out_shardings and out_layouts for residual values output by known_jaxpr
-  def keep_where(l, should_keep):
-    return tuple(x for x, keep in zip(l, should_keep) if keep)
-
-  known_out_shardings = (keep_where(out_shardings, known_outs)
-                         + (UNSPECIFIED,) * len(res_out_avals))
-  known_out_layouts = (keep_where(out_layouts, known_outs)
-                       + (None,) * len(res_out_avals))
+  known_spec = spec.filter_in(known_ins).filter_out(known_outs)
 
   # Input-to-output forwarding: compute which outputs are just forwarded inputs.
   num_out_primals = len(known_jaxpr.out_avals) - len(res_out_avals)
@@ -1807,15 +1633,13 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   in_fwd = [
       fwd if isinstance(os, UnspecifiedValue) and ol is None else None
       for os, ol, fwd in zip(
-          keep_where(out_shardings, known_outs),
-          keep_where(out_layouts, known_outs), in_fwd_primal)
+          known_spec.out_shardings, known_spec.out_layouts, in_fwd_primal)
   ] + in_fwd_res_
   del in_fwd_primal, in_fwd_res_
   # Prune jaxpr outputs and out_shardings by removing the input-forwards.
   keep = [f is None for f in in_fwd]
   known_jaxpr = pe.prune_closed_jaxpr_outputs(known_jaxpr, keep)
-  known_out_shardings = keep_where(known_out_shardings, keep)
-  known_out_layouts = keep_where(known_out_layouts, keep)
+  known_spec = known_spec.pad_out(post=len(res_out_avals)).filter_out(keep)
   # Update num_out_primals to reflect pruning.
   kept_primals, kept_res = split_list(keep, [num_out_primals])
   num_out_primals = sum(kept_primals)
@@ -1828,25 +1652,15 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   # Prune jaxpr outputs and out_shardings by removing forwarded residuals.
   keep = [f is None for f in out_fwd]
   known_jaxpr = pe.prune_closed_jaxpr_outputs(known_jaxpr, keep)
-  known_out_shardings = keep_where(known_out_shardings, keep)
-  known_out_layouts = keep_where(known_out_layouts, keep)
+  known_spec = known_spec.filter_out(keep).replace(jaxpr=known_jaxpr)
   del keep
 
-  known_params = dict(
-      jaxpr=known_jaxpr, in_shardings=keep_where(in_shardings, known_ins),
-      out_shardings=known_out_shardings,
-      in_layouts=keep_where(in_layouts, known_ins),
-      out_layouts=known_out_layouts,
-      donated_invars=keep_where(donated_invars, known_ins),
-      ctx_mesh=ctx_mesh,
-      name=name, keep_unused=keep_unused, inline=inline,
-      compiler_options_kvs=compiler_options_kvs)
-  assert len(known_params['out_shardings']) == len(known_params['jaxpr'].out_avals)
-  assert len(known_params['out_layouts']) == len(known_params['jaxpr'].out_avals)
+  assert len(known_spec.out_shardings) == len(known_jaxpr.out_avals)
+  assert len(known_spec.out_layouts) == len(known_jaxpr.out_avals)
 
-  # Bind known things to pjit_p.
+  # Bind known things to jit_p.
   known_inputs = [pv.get_known() for pv in in_pvals if pv.is_known()]
-  all_known_outs = jit_p.bind(*known_inputs, **known_params)
+  all_known_outs = jit_p.bind(*known_inputs, spec=known_spec)
   # Add back in the output fwds.
   all_known_outs = subs_list(out_fwd, all_known_outs, all_known_outs)
   # Add back in the input fwds.
@@ -1868,24 +1682,11 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
       unknown_jaxpr, [True] * len(residual_vals) + [False] * sum(unknown_ins))
 
   # Set up staged-out 'unknown' eqn
-  unknown_in_shardings = (keep_where(in_shardings, unknown_ins)
-                          + (UNSPECIFIED,) * len(residual_tracers))
-  unknown_in_layouts = (keep_where(in_layouts, unknown_ins)
-                        + (None,) * len(residual_tracers))
-  unknown_donated_invars = (keep_where(donated_invars, unknown_ins)
-                            + (False,) * len(residual_tracers))
-  unknown_params = dict(
-      jaxpr=unknown_jaxpr,
-      in_shardings=unknown_in_shardings,
-      in_layouts=unknown_in_layouts,
-      out_shardings=keep_where(out_shardings, unknown_outs),
-      out_layouts=keep_where(out_layouts, unknown_outs),
-      donated_invars=unknown_donated_invars,
-      ctx_mesh=ctx_mesh,
-      name=name,
-      keep_unused=keep_unused,
-      inline=inline,
-      compiler_options_kvs=compiler_options_kvs)
+  unknown_spec = (
+      spec.filter_in(unknown_ins)
+      .pad_in(post=len(residual_tracers))
+      .filter_out(unknown_outs)
+      .replace(jaxpr=unknown_jaxpr))
   unknown_tracers_in = [t for t in in_tracers if not t.pval.is_known()]
   unknown_out_avals = unknown_jaxpr.out_avals
   unknown_tracers_out = [
@@ -1896,7 +1697,7 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   eqn = pe.new_eqn_recipe(trace, unknown_tracers_in,
                           unknown_tracers_out,
                           jit_p,
-                          unknown_params,
+                          dict(spec=unknown_spec),
                           core.positional_effects(unknown_jaxpr),
                           source_info_util.current())
   for t in unknown_tracers_out: t.recipe = eqn
@@ -1908,89 +1709,69 @@ pe.custom_partial_eval_rules[jit_p] = _pjit_partial_eval
 
 
 def _pjit_partial_eval_custom_params_updater(
+    spec: stages.JitSpec,
     unks_in: Sequence[bool], inst_in: Sequence[bool],
     kept_outs_known: Sequence[bool], kept_outs_staged: Sequence[bool],
     num_res_out: int, num_res_in: int, params_known: dict, params_staged: dict
   ) -> tuple[dict, dict]:
   # prune inputs to jaxpr_known according to unks_in
-  donated_invars_known, _ = pe.partition_list(unks_in, params_known['donated_invars'])
-  in_shardings_known, _ = pe.partition_list(unks_in, params_known['in_shardings'])
-  _, out_shardings_known = pe.partition_list(kept_outs_known, params_known['out_shardings'])
-  in_layouts_known, _ = pe.partition_list(unks_in, params_known['in_layouts'])
-  _, out_layouts_known = pe.partition_list(kept_outs_known, params_known['out_layouts'])
-
-  new_params_known = dict(params_known,
-                          in_shardings=tuple(in_shardings_known),
-                          out_shardings=(*out_shardings_known,
-                                         *[UNSPECIFIED] * num_res_out),
-                          in_layouts=tuple(in_layouts_known),
-                          out_layouts=(*out_layouts_known, *[None] * num_res_out),
-                          donated_invars=tuple(donated_invars_known))
-  assert len(new_params_known['in_shardings']) == len(params_known['jaxpr'].in_avals)
-  assert len(new_params_known['out_shardings']) == len(params_known['jaxpr'].out_avals)
-  assert len(new_params_known['in_layouts']) == len(params_known['jaxpr'].in_avals)
-  assert len(new_params_known['out_layouts']) == len(params_known['jaxpr'].out_avals)
+  jaxpr_known = params_known['jaxpr']
+  spec_known = (
+      spec.filter_in([not u for u in unks_in])
+      .filter_out(kept_outs_known)
+      .pad_out(post=num_res_out)
+      .replace(jaxpr=jaxpr_known))
+  assert len(spec_known.in_shardings) == len(jaxpr_known.in_avals)
+  assert len(spec_known.out_shardings) == len(jaxpr_known.out_avals)
+  assert len(spec_known.in_layouts) == len(jaxpr_known.in_avals)
+  assert len(spec_known.out_layouts) == len(jaxpr_known.out_avals)
 
   # added num_res new inputs to jaxpr_staged, and pruning according to inst_in
-  _, donated_invars_staged = pe.partition_list(inst_in, params_staged['donated_invars'])
-  donated_invars_staged = [False] * num_res_in + donated_invars_staged
-  _, in_shardings_staged = pe.partition_list(inst_in, params_staged['in_shardings'])
-  in_shardings_staged = [*[UNSPECIFIED] * num_res_in, *in_shardings_staged]
-  _, out_shardings_staged = pe.partition_list(kept_outs_staged, params_staged['out_shardings'])
-  _, in_layouts_staged = pe.partition_list(inst_in, params_staged['in_layouts'])
-  in_layouts_staged = [*[None] * num_res_in, *in_layouts_staged]
-  _, out_layouts_staged = pe.partition_list(kept_outs_staged, params_staged['out_layouts'])
+  jaxpr_staged = params_staged['jaxpr']
+  spec_staged = (
+      spec.filter_in(inst_in)
+      .pad_in(pre=num_res_in)
+      .filter_out(kept_outs_staged)
+      .replace(jaxpr=jaxpr_staged))
+  assert len(spec_staged.in_shardings) == len(jaxpr_staged.in_avals)
+  assert len(spec_staged.out_shardings) == len(jaxpr_staged.out_avals)
+  assert len(spec_staged.in_layouts) == len(jaxpr_staged.in_avals)
+  assert len(spec_staged.out_layouts) == len(jaxpr_staged.out_avals)
+  return dict(spec=spec_known), dict(spec=spec_staged)
 
-  new_params_staged = dict(params_staged,
-                           in_shardings=tuple(in_shardings_staged),
-                           out_shardings=tuple(out_shardings_staged),
-                           in_layouts=tuple(in_layouts_staged),
-                           out_layouts=tuple(out_layouts_staged),
-                           donated_invars=tuple(donated_invars_staged))
-  assert len(new_params_staged['in_shardings']) == len(params_staged['jaxpr'].in_avals)
-  assert len(new_params_staged['out_shardings']) == len(params_staged['jaxpr'].out_avals)
-  assert len(new_params_staged['in_layouts']) == len(params_staged['jaxpr'].in_avals)
-  assert len(new_params_staged['out_layouts']) == len(params_staged['jaxpr'].out_avals)
-  return new_params_known, new_params_staged
+def _pjit_partial_eval_custom_rule(saveable, unks_in, inst_in, eqn):
+  spec: stages.JitSpec = eqn.params['spec']
+  flat_eqn = eqn.replace(params=dict(
+      jaxpr=spec.jaxpr, in_shardings=spec.in_shardings,
+      in_layouts=spec.in_layouts))
+  return pe.closed_call_partial_eval_custom_rule(
+      'jaxpr', partial(_pjit_partial_eval_custom_params_updater, spec),
+      saveable, unks_in, inst_in, flat_eqn)
 
-pe.partial_eval_jaxpr_custom_rules[jit_p] = \
-    partial(pe.closed_call_partial_eval_custom_rule, 'jaxpr',
-            _pjit_partial_eval_custom_params_updater)
+pe.partial_eval_jaxpr_custom_rules[jit_p] = _pjit_partial_eval_custom_rule
 
 
-def _pjit_transpose_fancy(
-    cts_in, *args, jaxpr, in_shardings, out_shardings, in_layouts,
-    out_layouts, donated_invars, ctx_mesh, name, keep_unused, inline,
-    compiler_options_kvs):
+def _pjit_transpose_fancy(cts_in, *args, spec: stages.JitSpec):
+  jaxpr = spec.jaxpr
   primals_ctrefs, specs = ad.project_accums(args)
   in_flat, in_tree = tree_flatten((primals_ctrefs, cts_in))
   in_avals = [typeof(x) for x in in_flat]
   trans_jaxpr, out_tree = _transpose_jaxpr_fancy(jaxpr, in_tree, (*in_avals,), specs)
 
-  trans_in_shardings = (
-      [s for (k, _), s in zip(specs, in_shardings)
-       if k is None or k is ad.RefAccum] +
-      [s for x, s in zip(cts_in, out_shardings) if not isinstance(x, ad.Zero)])
-  trans_in_layouts = (
-      [l for (k, _), l in zip(specs, in_layouts)
-       if k is None or k is ad.RefAccum] +
-      [l for x, l in zip(cts_in, out_layouts) if not isinstance(x, ad.Zero)])
   cts_out_, logs_ = tree_unflatten(out_tree, trans_jaxpr.out_avals)
-  num_log_leaves = len(tree_leaves(logs_))
-  trans_out_shardings = tuple(s for x, s in zip(cts_out_, in_shardings)
-                              if isinstance(x, core.AbstractValue)
-                              ) + (UNSPECIFIED,) * num_log_leaves
-  trans_out_layouts   = tuple(l for x, l in zip(cts_out_, in_layouts  )
-                              if isinstance(x, core.AbstractValue)
-                              ) + (None,) * num_log_leaves
-
+  t_in = spec.filter_in([k is None or k is ad.RefAccum for k, _ in specs])
+  t_ct = spec.filter_out([not isinstance(x, ad.Zero) for x in cts_in])
+  t_out = spec.filter_in([isinstance(x, core.AbstractValue) for x in cts_out_])
+  trans_spec = spec.replace(
+      jaxpr=trans_jaxpr,
+      in_shardings=t_in.in_shardings + t_ct.out_shardings,
+      in_layouts=t_in.in_layouts + t_ct.out_layouts,
+      out_shardings=t_out.in_shardings,
+      out_layouts=t_out.in_layouts,
+      donated_invars=(False,) * len(in_flat),
+  ).pad_out(post=len(tree_leaves(logs_)))
   try:
-    cts_out = jit_p.bind(
-        *in_flat, jaxpr=trans_jaxpr, in_shardings=tuple(trans_in_shardings),
-        in_layouts=tuple(trans_in_layouts), out_shardings=trans_out_shardings,
-        out_layouts=trans_out_layouts, donated_invars=(False,) * len(in_flat),
-        ctx_mesh=ctx_mesh, name=name, keep_unused=keep_unused, inline=inline,
-        compiler_options_kvs=compiler_options_kvs)
+    cts_out = jit_p.bind(*in_flat, spec=trans_spec)
   except api_util.InternalFloatingPointError as e:
     print("Invalid nan value encountered in the backward pass of a jax.jit "
           "function. Calling the de-optimized backward pass.")
@@ -2041,33 +1822,26 @@ def dce_jaxpr_pjit_rule(used_outputs: list[bool], live_ins: list[bool],
   if not any(used_outputs) and not pe.has_effects(eqn, live_ins):
     return [False] * len(eqn.invars), None
 
+  spec: stages.JitSpec = eqn.params['spec']
   dced_jaxpr, used_inputs = _dce_jaxpr_pjit(
-      eqn.params['jaxpr'], tuple(used_outputs), tuple(live_ins))
+      spec.jaxpr, tuple(used_outputs), tuple(live_ins))
   if not any(used_inputs) and not any(used_outputs) and not dced_jaxpr.effects:
     return used_inputs, None
-  if (dced_jaxpr is eqn.params['jaxpr'] and
+  if (dced_jaxpr is spec.jaxpr and
       all(used_inputs) and all(used_outputs)):
     return used_inputs, eqn
 
-  def keep_where(xs, keeps):
-    return tuple(x for x, keep in zip(xs, keeps) if keep)
-
-  eqn_params = eqn.params
-  new_params = dict(
-      eqn_params,
-      jaxpr=dced_jaxpr,
-      in_shardings=keep_where(eqn_params["in_shardings"], used_inputs),
-      out_shardings=keep_where(eqn_params["out_shardings"], used_outputs),
-      in_layouts=keep_where(eqn_params["in_layouts"], used_inputs),
-      out_layouts=keep_where(eqn_params["out_layouts"], used_outputs),
-      donated_invars=keep_where(eqn_params["donated_invars"], used_inputs),
-  )
+  new_spec = (
+      spec.filter_in(used_inputs)
+      .filter_out(used_outputs)
+      .replace(jaxpr=dced_jaxpr))
   new_invars = [v for v, used in zip(eqn.invars, used_inputs) if used]
   new_effs = core.eqn_effects(dced_jaxpr, new_invars)
   new_eqn = core.new_jaxpr_eqn(
       new_invars,
       [v for v, used in zip(eqn.outvars, used_outputs) if used],
-      eqn.primitive, new_params, new_effs, eqn.source_info, eqn.ctx)
+      eqn.primitive, dict(spec=new_spec), new_effs, eqn.source_info,
+      eqn.ctx)
   return used_inputs, new_eqn
 
 pe.dce_rules[jit_p] = dce_jaxpr_pjit_rule
@@ -2076,34 +1850,37 @@ pe.dce_rules[jit_p] = dce_jaxpr_pjit_rule
 def _pjit_pp_rule(eqn: core.JaxprEqn,
                   context: core.JaxprPpContext,
                   settings: core.JaxprPpSettings) -> core.pp.Doc:
-  params = dict(eqn.params)
-  del params['inline']
-  if not any(params['donated_invars']):
-    del params['donated_invars']
-  if all(isinstance(s, UnspecifiedValue) for s in params['in_shardings']):
-    del params['in_shardings']
-  if all(isinstance(s, UnspecifiedValue) for s in params['out_shardings']):
-    del params['out_shardings']
-  if all(l is None for l in params['in_layouts']):
-    del params['in_layouts']
-  if all(l is None for l in params['out_layouts']):
-    del params['out_layouts']
-  if not params['keep_unused']:
-    del params['keep_unused']
-  if params['ctx_mesh'].empty:
-    del params['ctx_mesh']
-  if not params['compiler_options_kvs']:
-    del params['compiler_options_kvs']
+  spec: stages.JitSpec = eqn.params['spec']
+  params: dict[str, Any] = {'jaxpr': spec.jaxpr}
+  if any(spec.donated_invars):
+    params['donated_invars'] = spec.donated_invars
+  if not all(isinstance(s, UnspecifiedValue) for s in spec.in_shardings):
+    params['in_shardings'] = spec.in_shardings
+  if not all(isinstance(s, UnspecifiedValue) for s in spec.out_shardings):
+    params['out_shardings'] = spec.out_shardings
+  if not all(l is None for l in spec.in_layouts):
+    params['in_layouts'] = spec.in_layouts
+  if not all(l is None for l in spec.out_layouts):
+    params['out_layouts'] = spec.out_layouts
+  if spec.keep_unused:
+    params['keep_unused'] = spec.keep_unused
+  if not spec.ctx_mesh.empty:
+    params['ctx_mesh'] = spec.ctx_mesh
+  if spec.compiler_options_kvs:
+    params['compiler_options_kvs'] = spec.compiler_options_kvs
 
-  if params['jaxpr'] not in context.shared_jaxprs:
-    context.suggest_same_var_names(params['jaxpr'].invars, eqn.invars)
-    context.suggest_same_var_names(params['jaxpr'].outvars, eqn.outvars)
+  if spec.jaxpr not in context.shared_jaxprs:
+    context.suggest_same_var_names(spec.jaxpr.invars, eqn.invars)
+    context.suggest_same_var_names(spec.jaxpr.outvars, eqn.outvars)
 
   # Move name= to the front to make the resulting equation easier to scan.
-  del params["name"]
-  return core._pp_eqn(eqn, context, settings, params=["name"] + sorted(params))
+  pp_eqn = eqn.replace(params={'name': spec.name, **params})
+  return core._pp_eqn(
+      pp_eqn, context, settings, params=['name'] + sorted(params))
 
 core.pp_eqn_rules[jit_p] = _pjit_pp_rule
+core.pp_subjaxprs_rules[jit_p] = lambda eqn: [
+    (eqn.params['spec'].name, eqn.params['spec'].jaxpr)]
 
 
 # -------------------- with_sharding_constraint --------------------

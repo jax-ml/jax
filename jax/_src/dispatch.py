@@ -296,8 +296,9 @@ def get_intermediate_shardings(
       out.append((s, source_info))
     elif eqn.primitive is pjit.jit_p:
       source_info = SourceInfo(eqn.source_info, eqn.primitive.name)
-      out.extend((i, source_info) for i in eqn.params['in_shardings'])
-      out.extend((o, source_info) for o in eqn.params['out_shardings'])
+      spec = eqn.params['spec']
+      out.extend((i, source_info) for i in spec.in_shardings)
+      out.extend((o, source_info) for o in spec.out_shardings)
     elif eqn.primitive is shard_map.shard_map_p:
       mesh = eqn.params['mesh']
       if isinstance(mesh, AbstractMesh):
