@@ -8814,10 +8814,10 @@ def packbits(a: ArrayLike, axis: int | None = None, bitorder: str = "big") -> Ar
     axis = 0
   arr = swapaxes(arr, axis, -1)
 
-  remainder = arr.shape[-1] % 8
-  if remainder:
+  padding = (-arr.shape[-1]) % 8
+  if not core.definitely_equal(padding, 0):
     arr = lax.pad(arr, np.uint8(0),
-                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, 8 - remainder, 0)])
+                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, padding, 0)])
 
   arr = arr.reshape(arr.shape[:-1] + (arr.shape[-1] // 8, 8))
   bits = expand_dims(bits, tuple(range(arr.ndim - 1)))
