@@ -52,8 +52,7 @@ class SqrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sqrt,
-        np.sqrt,
-        mpmath.sqrt,
+        util.mpmath_reference(mpmath.sqrt, np.sqrt),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -96,8 +95,7 @@ class RsqrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.rsqrt,
-        lambda x: np.reciprocal(np.sqrt(x)),
-        _mpmath_rsqrt,
+        util.mpmath_reference(_mpmath_rsqrt, lambda x: np.reciprocal(np.sqrt(x))),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -135,8 +133,9 @@ class CbrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.cbrt,
-        np.cbrt,
-        lambda x: -mpmath.cbrt(-x) if x < 0 else mpmath.cbrt(x),
+        util.mpmath_reference(
+            lambda x: -mpmath.cbrt(-x) if x < 0 else mpmath.cbrt(x), np.cbrt
+        ),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -150,7 +149,11 @@ class SquareTest(jtu.JaxTestCase):
   def test_square_accuracy(self, dtype):
     bounds = []
     util.check_unary_precision(
-        self, jnp.square, np.square, lambda x: x * x, dtype, bounds=bounds
+        self,
+        jnp.square,
+        util.mpmath_reference(lambda x: x * x, np.square),
+        dtype,
+        bounds=bounds,
     )
 
 
@@ -174,8 +177,7 @@ class ReciprocalTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.reciprocal,
-        np.reciprocal,
-        _mpmath_reciprocal,
+        util.mpmath_reference(_mpmath_reciprocal, np.reciprocal),
         dtype,
         bounds=bounds,
     )
@@ -257,8 +259,7 @@ class HypotTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jnp.hypot,
-        _hypot_ref,
-        _mpmath_hypot,
+        util.mpmath_reference(_mpmath_hypot, _hypot_ref),
         dtype,
         nargs=2,
         bounds=bounds,

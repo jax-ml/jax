@@ -392,8 +392,7 @@ class SinTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sin,
-        np.sin,
-        mpmath.sin,
+        util.mpmath_reference(mpmath.sin, np.sin),
         dtype,
         bounds=bounds,
         input_ftz=input_ftz,
@@ -432,8 +431,7 @@ class CosTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.cos,
-        np.cos,
-        mpmath.cos,
+        util.mpmath_reference(mpmath.cos, np.cos),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -471,8 +469,7 @@ class TanTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.tan,
-        np.tan,
-        mpmath.tan,
+        util.mpmath_reference(mpmath.tan, np.tan),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -535,8 +532,7 @@ class SincTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sinc,
-        _sinc_ref,
-        mpmath.sincpi,
+        util.mpmath_reference(mpmath.sincpi, _sinc_ref),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -557,8 +553,7 @@ class AcosTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.acos,
-        np.arccos,
-        mpmath.acos,
+        util.mpmath_reference(mpmath.acos, np.arccos),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -578,8 +573,7 @@ class AsinTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.asin,
-        np.arcsin,
-        mpmath.asin,
+        util.mpmath_reference(mpmath.asin, np.arcsin),
         dtype,
         bounds=bounds,
         interesting_points=_ASIN_INTERESTING_POINTS,
@@ -602,8 +596,7 @@ class AtanTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.atan,
-        np.arctan,
-        mpmath.atan,
+        util.mpmath_reference(mpmath.atan, np.arctan),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -655,8 +648,7 @@ class Atan2Test(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jnp.atan2,
-        np.arctan2,
-        _mpmath_atan2,
+        util.mpmath_reference(_mpmath_atan2, np.arctan2),
         dtype,
         nargs=2,
         bounds=bounds,
@@ -735,8 +727,7 @@ class Deg2radTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.deg2rad,
-        np.deg2rad,
-        mpmath.radians,
+        util.mpmath_reference(mpmath.radians, np.deg2rad),
         dtype,
         bounds=bounds,
     )
@@ -755,8 +746,7 @@ class Rad2degTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.rad2deg,
-        np.rad2deg,
-        mpmath.degrees,
+        util.mpmath_reference(mpmath.degrees, np.rad2deg),
         dtype,
         bounds=bounds,
     )
@@ -778,8 +768,7 @@ class SinpiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.sinpi,
-        _sinpi_ref,
-        _mpmath_sinpi,
+        util.mpmath_reference(_mpmath_sinpi, _sinpi_ref),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -832,8 +821,7 @@ class CospiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.cospi,
-        _cospi_ref,
-        _mpmath_cospi,
+        util.mpmath_reference(_mpmath_cospi, _cospi_ref),
         dtype,
         bounds=bounds,
         interesting_points=_PI_TRIG_INTERESTING_POINTS,
@@ -888,8 +876,7 @@ class TanpiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.tanpi,
-        _tanpi_ref,
-        _mpmath_tanpi,
+        util.mpmath_reference(_mpmath_tanpi, _tanpi_ref),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -952,8 +939,7 @@ class AsinpiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.asinpi,
-        _asinpi_ref,
-        _mpmath_asinpi,
+        util.mpmath_reference(_mpmath_asinpi, _asinpi_ref),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -1018,8 +1004,7 @@ class AcospiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.acospi,
-        _acospi_ref,
-        _mpmath_acospi,
+        util.mpmath_reference(_mpmath_acospi, _acospi_ref),
         dtype,
         bounds=bounds,
         interesting_points=_ACOS_INTERESTING_POINTS,
@@ -1072,8 +1057,7 @@ class AtanpiTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.atanpi,
-        _atanpi_ref,
-        _mpmath_atanpi,
+        util.mpmath_reference(_mpmath_atanpi, _atanpi_ref),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -1195,8 +1179,7 @@ class Atan2piTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         lax.atan2pi,
-        _atan2pi_ref,
-        _mpmath_atan2pi,
+        util.mpmath_reference(_mpmath_atan2pi, _atan2pi_ref),
         dtype,
         nargs=2,
         bounds=bounds,

@@ -84,8 +84,7 @@ class LogTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.log,
-        np.log,
-        mpmath.log,
+        util.mpmath_reference(mpmath.log, np.log),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -127,8 +126,7 @@ class Log2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.log2,
-        np.log2,
-        mpmath.log2,
+        util.mpmath_reference(mpmath.log2, np.log2),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -144,8 +142,7 @@ class Log2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _log2_highest,
-        np.log2,
-        mpmath.log2,
+        util.mpmath_reference(mpmath.log2, np.log2),
         dtype,
         bounds=bounds,
     )
@@ -166,8 +163,7 @@ class Log10Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.log10,
-        np.log10,
-        mpmath.log10,
+        util.mpmath_reference(mpmath.log10, np.log10),
         dtype,
         bounds=bounds,
         interesting_points=[
@@ -233,8 +229,7 @@ class Log1pTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.log1p,
-        np.log1p,
-        mpmath.log1p,
+        util.mpmath_reference(mpmath.log1p, np.log1p),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -285,8 +280,7 @@ class Log2p1Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.log2p1,
-        _log2p1_ref,
-        _mpmath_log2p1,
+        util.mpmath_reference(_mpmath_log2p1, _log2p1_ref),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -388,8 +382,7 @@ class LogitTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.logit),
-        scipy.special.logit,
-        _mpmath_logit,
+        util.mpmath_reference(_mpmath_logit, scipy.special.logit),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,

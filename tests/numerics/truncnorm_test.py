@@ -473,8 +473,7 @@ def _check_interval_sweep(
   util.check_unary_precision(
       tc,
       jax_fn,
-      ref_fn,
-      mpmath_fn,
+      util.mpmath_reference(mpmath_fn, ref_fn),
       dtype,
       bounds=bounds,
       input_ftz=[("gpu", False)],
@@ -717,8 +716,7 @@ class TruncnormPpfQuantileTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax_fn,
-        ref_fn,
-        mpmath_fn,
+        util.mpmath_reference(mpmath_fn, ref_fn),
         dtype,
         bounds=bounds,
         input_ftz=[("gpu", False)],
@@ -778,8 +776,7 @@ class TruncnormPpfWindowTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax_fn,
-        ref_fn,
-        mpmath_fn,
+        util.mpmath_reference(mpmath_fn, ref_fn),
         dtype,
         bounds=bounds,
         ignore_inputs=lambda a: _ppf_window_ignored(a, width, q),
