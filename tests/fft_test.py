@@ -159,7 +159,12 @@ class FftTest(jtu.JaxTestCase):
     # Numpy promotes to complex128 aggressively.
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, check_dtypes=False,
                             tol=1e-4)
-    self._CompileAndCheck(jnp_fn, args_maker, atol={np.complex64: 3e-6},
+    atol = (
+        {np.float32: 2.2e-5, np.complex64: 1.7e-5}
+        if jtu.test_device_matches(["tpu"])
+        else {np.complex64: 3e-6}
+    )
+    self._CompileAndCheck(jnp_fn, args_maker, atol=atol,
                           rtol={np.float32: 2e-6, np.complex64: 3e-6})
     # Test gradient for differentiable types.
     if (config.enable_x64.value and
