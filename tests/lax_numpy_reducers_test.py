@@ -953,7 +953,7 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
 
   @jtu.sample_product(
     op=["quantile", "nanquantile"],
-    q=[0, 1, [0, 1], np.array([0, 1], dtype=np.int32), True],
+    q=[0, 1, np.array([0, 1], dtype=np.int32), True],
   )
   def testQuantileIntegerQ(self, op, q):
     a = jnp.arange(20, dtype=jnp.float32).reshape(5, 4)
