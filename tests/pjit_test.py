@@ -5867,10 +5867,10 @@ class ShardingInTypesTest(jtu.JaxTestCase):
   def test_full_like_eager_non_concrete_sharding(self):
     s = NamedSharding(mesh_lib.AbstractMesh((2,), ('x',)), P('x'))
     arr = jax.ShapeDtypeStruct((8, 2), np.float32, sharding=s)
-    out = jax.lax.full_like(arr, 0)
-    # The sharding is single device because the sharding of input `arr`` to
-    # full_like is not concrete.
-    self.assertEqual(out.sharding, make_single_device_sharding(jax.devices()[0]))
+    with self.assertRaisesRegex(
+        ValueError,
+        "Length of device assignment 1 is not equal to the size of the mesh 2"):
+      jax.lax.full_like(arr, 0)
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_slice(self, mesh):
@@ -7799,6 +7799,83 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         lambda a, u: lax.dynamic_update_slice(a, u, (3,))
     ).trace(a1, a2).out_info.sharding
     self.assertEqual(out_s, NamedSharding(mesh.abstract_mesh, P(None)))
+
+  def test_empty_aval_preserves_auto_or_manual_cur_mesh(self):
+    for axis_type in (AxisType.Auto, AxisType.Manual):
+      mesh = mesh_lib.AbstractMesh((2,), ('x',), axis_types=(axis_type,))
+      with use_abstract_mesh(mesh):
+        @jax.jit
+        def f():
+          y = lax.convert_element_type(0, jnp.int32)
+          self.assertEqual(jax.typeof(y).sharding, NamedSharding(mesh, P()))
+          return y
+
+        f.trace()
+
+  @parameterized.named_parameters(
+      ('zeros', lambda s: jnp.zeros((8, 4), np.float32, out_sharding=s)),
+      ('dot', lambda s: jnp.dot(
+          jnp.ones((8, 4), np.float32), jnp.ones((4, 4), np.float32),
+          out_sharding=s)),
+      ('ragged_dot', lambda s: lax.ragged_dot(
+          np.ones((8, 4), np.float32), np.ones((2, 4, 4), np.float32),
+          np.array([4, 4], np.int32), out_sharding=s)),
+      ('reshape', lambda s: lax.reshape(
+          jnp.ones((4, 8), np.float32), (8, 4), out_sharding=s)),
+      ('gather', lambda s: jnp.ones((8, 4), np.float32).at[jnp.arange(8)].get(
+          out_sharding=s)),
+      ('reduce_sum', lambda s: lax.reduce_sum(
+          jnp.ones((8, 4, 2), np.float32), axes=(2,), out_sharding=s)),
+      ('broadcasted_iota',
+       lambda s: lax.broadcasted_iota(np.int32, (8, 4), 0, out_sharding=s)),
+  )
+  def test_empty_context_mesh_explicit_out_sharding(self, fun):
+    mesh = jax.sharding.AbstractMesh((2,), ('x',), (AxisType.Explicit,))
+    s = NamedSharding(mesh, P('x', None))
+
+    @jax.jit
+    def f():
+      out = fun(s)
+      self.assertEqual(jax.typeof(out).sharding, s)
+      return out
+
+    f.trace()
+
+  def test_empty_context_mesh_explicit_out_sharding_with_sharded_arg(self):
+    mesh = jtu.create_mesh((2, 2), ('x', 'y'),
+                           axis_types=(AxisType.Explicit,) * 2)
+    s = NamedSharding(mesh, P('x', 'y'))
+    abs_s = NamedSharding(mesh.abstract_mesh, P('x', 'y'))
+    np_inp = np.arange(32, dtype=np.float32).reshape(8, 4)
+    arr = jax.device_put(np_inp, s)
+
+    @jax.jit
+    def f(x):
+      z = jnp.zeros((8, 4), np.float32, out_sharding=abs_s)
+      self.assertEqual(jax.typeof(z).sharding, abs_s)
+      return x + z
+
+    out = f(arr)
+    self.assertEqual(out.sharding, s)
+    self.assertArraysEqual(out, np_inp)
+
+  def test_ragged_dot_empty_mesh_inputs(self):
+    lhs = np.ones((8, 4), np.float32)
+    rhs = np.ones((2, 4, 4), np.float32)
+    gs = np.array([4, 4], np.int32)
+    for cur_mesh in (
+        mesh_lib.empty_abstract_mesh,
+        mesh_lib.AbstractMesh((2,), ('x',), axis_types=(AxisType.Explicit,)),
+    ):
+      with use_abstract_mesh(cur_mesh):
+        @jax.jit
+        def f():
+          out = lax.ragged_dot(lhs, rhs, gs)
+          self.assertEqual(
+              jax.typeof(out).sharding, NamedSharding(cur_mesh, P(None, None)))
+          return out
+
+        f.trace()
 
   def test_auto_axes_computation_follows_data(self):
     mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
