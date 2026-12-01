@@ -5931,7 +5931,9 @@ def _semaphore_signal_lowering_rule(
     args_tree,
     device_id_type,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   i32 = ir.IntegerType.get_signless(32)
   sem, transforms, value, device_id, core_index = tree_util.tree_unflatten(
       args_tree, args
@@ -6044,7 +6046,9 @@ def _semaphore_wait_lowering_rule(
     args_tree,
     decrement: bool,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   sem_aval, transform_avals, *_ = tree_util.tree_unflatten(
       args_tree, ctx.avals_in

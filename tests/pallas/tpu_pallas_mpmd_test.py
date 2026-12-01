@@ -312,6 +312,44 @@ class MpmdAsyncTest(jtu.JaxTestCase):
     )(x)
     np.testing.assert_array_equal(out, x)
 
+  @parameterized.parameters([TC, SCS])
+  def test_semaphore_unsafe_no_write_effect(self, core_type):
+    mesh = from_core_type(core_type)
+    sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+
+    signal_jaxpr = jax.make_jaxpr(
+        lambda s: pl.semaphore_signal(s, 1, _unsafe_no_write_effect=True)
+    )(sem_aval)
+    self.assertFalse(any("Write" in str(e) for e in signal_jaxpr.effects))
+    self.assertTrue(any("Read" in str(e) for e in signal_jaxpr.effects))
+
+    wait_jaxpr = jax.make_jaxpr(
+        lambda s: pl.semaphore_wait(s, 1, _unsafe_no_write_effect=True)
+    )(sem_aval)
+    self.assertFalse(any("Write" in str(e) for e in wait_jaxpr.effects))
+    self.assertTrue(any("Read" in str(e) for e in wait_jaxpr.effects))
+
+    mem = pltpu.VMEM if core_type == TC else pltpu.SMEM
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    def body(x_ref, out_ref, scratch_ref, dma_sem, sem):
+      pltpu.async_copy(x_ref, scratch_ref, dma_sem).wait()
+      pl.semaphore_signal(sem, 1, _unsafe_no_write_effect=True)
+      pl.semaphore_wait(sem, 1, _unsafe_no_write_effect=True)
+      pltpu.async_copy(scratch_ref, out_ref, dma_sem).wait()
+
+    out = pl.kernel(
+        body,
+        mesh=mesh,
+        out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        scratch_types=[
+            mem(x.shape, x.dtype),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.REGULAR(()),
+        ],
+    )(x)
+    np.testing.assert_array_equal(out, x)
+
 
 # TODO(rdyro): A temporary workaround to avoid flakiness.
 @jtu.thread_unsafe_test_class()

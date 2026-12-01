@@ -5788,7 +5788,9 @@ def _semaphore_signal_lowering_rule(
     *args,
     args_tree,
     device_id_type: primitives.DeviceIdType,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem_aval, _, _, device_id_aval, _ = tree_util.tree_unflatten(args_tree, ctx.avals_in)
   sem, transforms, value, device_id, core_index = tree_util.tree_unflatten(
       args_tree, args
@@ -5824,8 +5826,13 @@ def _semaphore_signal_lowering_rule(
     primitives.semaphore_wait_p, kernel_types=[*tpu_core.CoreType]
 )
 def _semaphore_wait_lowering_rule(
-    ctx: LoweringRuleContext, *args, args_tree, decrement: bool
+    ctx: LoweringRuleContext,
+    *args,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem_aval, _, _ = tree_util.tree_unflatten(args_tree, ctx.avals_in)
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   if not decrement:
