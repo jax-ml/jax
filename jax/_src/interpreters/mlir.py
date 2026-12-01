@@ -1071,6 +1071,8 @@ shard_map_collective_rules: dict[core.Primitive, Callable[..., PartitioningRule 
     core.closed_call_p: lambda *_, **__: None,
 }
 
+j2p_lowerings: dict[core.Primitive, Callable[..., Any]] = {}
+
 def register_lowering(prim: core.Primitive, rule: LoweringRule,
                       platform: str | None = None,
                       inline: bool | core.Inline = True,
@@ -2612,8 +2614,40 @@ def _maybe_lower_with_shard_map(
         xs = partitioning_rule.out_collective(xs)
       return xs
     return body(*operands)
-
   return lower_fun(fn, multiple_results=_prim.multiple_results)(ctx, *args)
+
+
+def _maybe_lower_with_j2p(_prim: core.Primitive, ctx: LoweringRuleContext,
+                          *args, **params):
+  if not config.jax_to_pallas.value:
+    return None
+  if not config.jax_partitioning.value:
+    raise ValueError(
+        f'Cannot lower `{_prim}` with `jax_to_pallas=True` when'
+        ' `jax_partitioning` is not True.')
+
+  platforms = _platforms_for_eqn(ctx)
+  if platforms != ('tpu',):
+    raise ValueError(
+        f'Cannot lower `{_prim}` with `jax_to_pallas=True` on non-TPU'
+        f' platform(s): {platforms}.')
+
+  j2p_rule = j2p_lowerings.get(_prim, None)
+  if j2p_rule is None:
+    return None
+
+  mesh = get_abstract_mesh()
+  if mesh.empty:
+    raise ValueError(f"Cannot lower `{_prim}` with `jax_to_pallas=True` "
+                     "when mesh is empty.")
+  if not mesh.are_all_axes_manual:
+    raise ValueError(f'Cannot lower `{_prim}` with `jax_to_pallas=True` when '
+                     f'mesh axes are not all manual: {mesh}.')
+
+  with config.jax_to_pallas(False), config._check_vma(False):
+    return lower_fun(
+        j2p_rule, multiple_results=_prim.multiple_results)(ctx, *args, **params)
+
 
 def _uncached_lowering(
     primitive: core.Primitive, eqn_ctx: core.JaxprEqnContext,
@@ -2623,6 +2657,8 @@ def _uncached_lowering(
   assert not isinstance(default_rule, LoweringRuleEntry)
   assert not any(isinstance(r, LoweringRuleEntry) for r in platform_rules.values())
   ans = _maybe_lower_with_shard_map(primitive, ctx, *args, **params)
+  if ans is None:
+    ans = _maybe_lower_with_j2p(primitive, ctx, *args, **params)
   if ans is None:
     ans = lower_per_platform(ctx, str(primitive), platform_rules, default_rule,
                              effects, *args, **params)

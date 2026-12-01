@@ -83,6 +83,7 @@ from jax._src.config import (
     remove_size_one_mesh_axis_from_type as remove_size_one_mesh_axis_from_type,
     thread_guard as thread_guard,
     auto_pcast as auto_pcast,
+    jax_to_pallas as jax_to_pallas,
 )
 
 from jax._src.environment_info import print_environment_info as print_environment_info
