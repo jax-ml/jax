@@ -1460,6 +1460,17 @@ class ShapePolyTest(jtu.JaxTestCase):
                          arg_descriptors=[RandArg((3, 3), _f32)],
                          polymorphic_shapes=polymorphic_shapes)
 
+  @jtu.sample_product(axis=[None, -1], bitorder=["big", "little"])
+  def test_packbits_symbolic_length(self, axis, bitorder):
+    pack = jax.jit(partial(jnp.packbits, axis=axis, bitorder=bitorder))
+    exported = export.export(pack)(
+        jax.ShapeDtypeStruct(export.symbolic_shape("3, b"), np.int32))
+    for width in (7, 8, 9, 16):
+      with self.subTest(width=width):
+        x = np.arange(3 * width, dtype=np.int32).reshape(3, width) % 3
+        self.assertArraysEqual(
+            exported.call(x), np.packbits(x, axis=axis, bitorder=bitorder))
+
   @jtu.parameterized_filterable(
     kwargs=[
       dict(testcase_name=f"expr={name}", expr=expr)
