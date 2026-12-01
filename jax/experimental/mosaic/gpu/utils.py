@@ -750,6 +750,28 @@ class DynamicSlice:
 ds = DynamicSlice
 
 
+@dataclasses.dataclass(frozen=True)
+class BoundedDynamicSlice:
+  """A dynamic slice with a runtime `length` clipped to `[0, bound]`.
+
+  Generalizes `DynamicSlice` to a dynamic `length` whose static upper bound is
+  `bound` (effective length is `min(length, bound)`).
+  """
+
+  base: ir.Value | int
+  length: ir.Value
+  bound: int
+
+  def __post_init__(self):
+    if isinstance(self.base, int) and self.base < 0:
+      raise ValueError(f"base must be non-negative, got {self.base}")
+    if self.bound < 0:
+      raise ValueError(f"bound must be non-negative, got {self.bound}")
+
+
+bds = BoundedDynamicSlice
+
+
 def memref_slice(ref: ir.Value[ir.MemRefType], index) -> ir.Value[ir.MemRefType]:
   ref_ty = ir.MemRefType(ref.type)
   base_indices, slice_shape, is_squeezed = parse_indices(index, ref_ty.shape)
