@@ -1027,7 +1027,13 @@ def _check_density_or_cdf_second_order_rev_grads(tc, fn_names, dtype):
       "logcdf": (truncnorm.logcdf, _mp_hessian(_mpmath_logcdf), cdf_xab),
       "cdf": (truncnorm.cdf, _mp_hessian(_mpmath_cdf), cdf_xab),
   }
-  max_ulp = 256.0
+  # At (-19.07, -19.35, -19.0), h_bb = r(b) * (b + r(b)) cancels ~253x; TPU v5p
+  # float32 reaches 279.43 ULP.
+  max_ulp = (
+      280.0
+      if dtype == f32 and jtu.is_device_tpu(version=5, variant="p")
+      else 256.0
+  )
   mp_narrow = tuple(mpmath.mpf(v) for v in narrow_xab)
   for fn_name in fn_names:
     fn, mp_hess, fn_xab = specs[fn_name]
