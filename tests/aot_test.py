@@ -24,6 +24,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import monitoring
 from jax._src import test_util as jtu
+from jax._src.state.types import AbstractRef
 from jax._src.lib import xla_client as xc
 from jax.experimental import topologies
 from jax.experimental.serialize_executable import (
@@ -633,6 +634,37 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertGreater(stats.temp_size_in_bytes, 0)
     self.assertLessEqual(stats.temp_size_in_bytes, stats.total_allocation_bytes)
     self.assertEqual(stats.temp_size_in_bytes % (16 * 1024), 0)
+
+  def test_lojax_finalize_dce(self):
+    @jax.jit
+    def f(x, y):
+      _ = jnp.cos(x)
+      return jnp.sin(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    lo = f.trace(x, x).lojax
+    self.assertLen(lo.jaxpr.invars, 2)
+    self.assertLen(lo.jaxpr.eqns, 2)
+
+    fin = lo.finalize()
+    self.assertLen(fin.jaxpr.invars, 1)
+    self.assertLen(fin.jaxpr.eqns, 1)
+    self.assertEqual(fin.jaxpr.eqns[0].primitive.name, 'sin')
+
+  def test_lojax_finalize_discharge_refs(self):
+    @jax.jit
+    def f(r):
+      r[...] = r[...] + 1.0
+
+    r = jax.new_ref(jnp.array(2.0, dtype=jnp.float32))
+    lo = f.trace(r).lojax
+    self.assertIsInstance(lo.jaxpr.in_avals[0], AbstractRef)
+    self.assertNotEmpty(lo.jaxpr.effects)
+
+    fin = lo.finalize()
+    self.assertIsInstance(fin.jaxpr.in_avals[0], core.ShapedArray)
+    self.assertEmpty(fin.jaxpr.effects)
+    self.assertLen(fin.jaxpr.outvars, 1)
 
 
 if __name__ == '__main__':
