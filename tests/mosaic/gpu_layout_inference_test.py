@@ -36,7 +36,6 @@ import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import constraints as cs
 from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import inference_utils
-from jax.experimental.mosaic.gpu import launch_context as lc
 from jax.experimental.mosaic.gpu import layout_inference
 from jax.experimental.mosaic.gpu import layouts
 from jax.experimental.mosaic.gpu import tcgen05
@@ -1736,7 +1735,7 @@ class LayoutInferenceTest(parameterized.TestCase):
         cs.ConstraintSystem(constraints=[is_transferable]),
         arch=mgpu.utils.HOPPER,
     ))
-    self.assertEqual(tiling, cs.SMEMTransforms(None, None))
+    self.assertEqual(tiling, cs.SMEMTransforms((), None))
 
   def test_conjure_smem_tiling_for_arbitrary_tiled_layout_transfer(self):
     shape = (128, 128)
@@ -1765,9 +1764,9 @@ class LayoutInferenceTest(parameterized.TestCase):
         arch=mgpu.utils.HOPPER,
     ))
     # Empty tiling is always a possible assignment.
-    self.assertIn((var, cs.SMEMTransforms(None, None)), assignments)
+    self.assertIn((var, cs.SMEMTransforms((), None)), assignments)
     # Check that there is at least one non-empty tiling.
-    self.assertTrue(any(tiling.tiling is not None for _, tiling in assignments))
+    self.assertTrue(any(tiling.tiling for _, tiling in assignments))
 
   @parameterized.parameters([False, True])
   def test_conjure_smem_assignment_from_is_transferable(self, transposed):
@@ -1797,14 +1796,14 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     # Yield only empty tiling with no constraints.
     with self.subTest("no_constraints_yield_empty_tiling"):
-      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms((), None))])
 
     # Yield empty if not a tiled layout.
     with self.subTest("not_tiled_layout_yield_empty_tiling"):
       layout = cs.RegisterLayout(fa.WGSplatFragLayout(shape))
       constraints = [transfer_constraint(layout)]
       conjured = conjure(constraints)
-      self.assertEqual(conjured, [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjured, [(var, cs.SMEMTransforms((), None))])
 
     wgmma_layout = cs.RegisterLayout(fa.WGMMA_LAYOUT)
 
@@ -1820,12 +1819,12 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
     # Yield also valid tilings and max swizzle with Divides constraints.
@@ -1843,12 +1842,12 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
   def test_conjure_tries_high_priority_assignments_first(self):

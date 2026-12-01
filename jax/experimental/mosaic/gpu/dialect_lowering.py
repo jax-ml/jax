@@ -2281,7 +2281,7 @@ def _check_collapse_shape(
   reassociation = tuple(len(ir.ArrayAttr(idx)) for idx in op.reassociation)
 
   collapsed_tiling = cs.reduce_expression(
-      cs.CollapseShape(cs.SMEMTransforms(t_in, None), tuple(src_ty.shape),
+      cs.CollapseShape(cs.SMEMTransforms(t_in.tiling, None), tuple(src_ty.shape),
                        reassociation),
       {},
   )
@@ -2291,11 +2291,10 @@ def _check_collapse_shape(
 
   assert isinstance(collapsed_tiling, cs.SMEMTransforms)
   expected_t_out = collapsed_tiling.tiling
-  assert expected_t_out is not None
-  if expected_t_out != t_out:
+  if expected_t_out != t_out.tiling:
     raise ValueError(
         "Input/output tiling mismatch when attempting to collapse a shape. "
-        f"Expected output tiling to be {expected_t_out.tiling} for input "
+        f"Expected output tiling to be {expected_t_out} for input "
         f"tiling {t_in.tiling}, but got {t_out.tiling}"
     )
 
