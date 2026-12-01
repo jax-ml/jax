@@ -681,5 +681,4 @@ def outer(a: ArrayLike, b: ArrayLike, out: None = None) -> Array:
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.outer is not supported.")
   a, b = util.ensure_arraylike("outer", a, b)
-  a, b = util.promote_dtypes(a, b)
   return a.ravel()[:, None] * b.ravel()[None, :]

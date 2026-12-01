@@ -900,7 +900,8 @@ def histogram(a: ArrayLike, bins: str | ArrayLike = 10,
           "type of weights must match type of a. Got"
           f" typeof(a)={core.typeof(a).str_short(True, True)} and"
           f" typeof(weights)={core.typeof(weights).str_short(True, True)}")
-    a, weights = util.promote_dtypes_inexact(a, weights)
+    a, weights = util.promote_dtypes_inexact(
+        a, weights, allow_mixed_real_complex=True)
 
   return _histogram(a, range, weights, bins, density, out_sharding=sharding)
 
@@ -1845,7 +1846,8 @@ def gradient(
     raise NotImplementedError(
         "The 'edge_order' argument to jnp.gradient is not supported."
     )
-  a, *spacing = util.promote_dtypes_inexact(f, *varargs)
+  a, *spacing = util.promote_dtypes_inexact(
+      f, *varargs, allow_mixed_real_complex=True)
 
   def gradient_along_axis(a, h, axis):
     sliced = partial(lax_slicing.slice_in_dim, a, axis=axis)
@@ -6633,7 +6635,8 @@ def trapezoid(y: ArrayLike, x: ArrayLike | None = None, dx: ArrayLike = 1.0,
       dx_array = moveaxis(dx_array, axis, -1)
   else:
     y, x = util.ensure_arraylike('trapezoid', y, x)
-    y_arr, x_arr = util.promote_dtypes_inexact(y, x)
+    y_arr, x_arr = util.promote_dtypes_inexact(
+        y, x, allow_mixed_real_complex=True)
     if x_arr.ndim == 1:
       dx_array = diff(x_arr)
     else:
@@ -8193,8 +8196,7 @@ def kron(a: ArrayLike, b: ArrayLike) -> Array:
            [15, 18, 20, 24],
            [21, 24, 28, 32]], dtype=int32)
   """
-  util.check_arraylike("kron", a, b)
-  a, b = util.promote_dtypes(a, b)
+  a, b = util.ensure_arraylike("kron", a, b)
   if np.ndim(a) < np.ndim(b):
     a = expand_dims(a, range(np.ndim(b) - np.ndim(a)))
   elif np.ndim(b) < np.ndim(a):

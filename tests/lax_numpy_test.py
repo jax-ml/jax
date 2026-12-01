@@ -7111,6 +7111,93 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     )
     self.assertArraysEqual(jnp.angle(z, deg=True), expected)
 
+  @jtu.sample_product(complex_dtype=complex_dtypes)
+  def testMixedRealComplexGradientAndTrapezoid(self, complex_dtype):
+    real_dtype = dtypes.to_floating_dtype(complex_dtype)
+    c, inf = complex, np.inf
+    tol = {np.complex64: 1e-5, np.complex128: 1e-12}[complex_dtype]
+    rng = jtu.rand_default(self.rng())
+    f_comp = jnp.asarray(rng((5,), complex_dtype))
+    x_real = jnp.cumsum(jnp.abs(jnp.asarray(rng((5,), real_dtype))) + 0.5)
+    # Keep complex coordinates well-separated with strictly increasing real part.
+    x_comp = lax.complex(x_real, jnp.asarray(rng((5,), real_dtype)))
+
+    # jnp.gradient with 1D and scalar spacings.
+    self.assertAllClose(
+        jnp.gradient(f_comp, x_real),
+        np.gradient(np.asarray(f_comp), np.asarray(x_real)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(x_real, x_comp),
+        np.gradient(np.asarray(x_real, dtype=complex_dtype), np.asarray(x_comp)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(f_comp, jnp.array(2.0, dtype=real_dtype)),
+        np.gradient(np.asarray(f_comp), 2.0).astype(complex_dtype),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(x_real, jnp.array(1.0 + 2.0j, dtype=complex_dtype)),
+        np.gradient(np.asarray(x_real, dtype=complex_dtype),
+                    complex_dtype(1.0 + 2.0j)),
+        atol=tol, rtol=tol)
+
+    # jnp.gradient inf preservation (no 0 * inf -> nan) for scalar and 1D h.
+    z_inf_grad = jnp.array([c(inf, 1.0), c(2.0, 2.0), c(2.0, 5.0)],
+                           dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.gradient(z_inf_grad, jnp.array(2.0, dtype=real_dtype)),
+        np.array([c(-inf, 0.5), c(-inf, 1.0), c(0.0, 1.5)],
+                 dtype=complex_dtype))
+    self.assertArraysEqual(
+        jnp.gradient(z_inf_grad, jnp.array([0.0, 1.0, 2.0], dtype=real_dtype)),
+        np.array([c(-inf, 1.0), c(-inf, 2.0), c(0.0, 3.0)],
+                 dtype=complex_dtype))
+
+    # jnp.trapezoid general path and constant-spacing fast path.
+    self.assertAllClose(
+        jnp.trapezoid(f_comp, x_real),
+        np.trapezoid(np.asarray(f_comp), np.asarray(x_real)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.trapezoid(x_real, x_comp),
+        np.trapezoid(np.asarray(x_real), np.asarray(x_comp)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.trapezoid(f_comp[:2], x_real[:2]),
+        np.trapezoid(np.asarray(f_comp[:2]), np.asarray(x_real[:2])),
+        atol=tol, rtol=tol)
+    z_inf = jnp.array([c(inf, 1.0), c(2.0, 1.0), c(2.0, 1.0)],
+                      dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.trapezoid(z_inf, x=jnp.array([0.0, 0.25, 1.0], dtype=real_dtype)),
+        np.array(c(inf, 1.0), dtype=complex_dtype))
+    z_mid_inf = jnp.array([c(1.0, 1.0), c(inf, 1.0), c(1.0, 1.0)],
+                          dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.trapezoid(z_mid_inf, dx=jnp.array(0.5, dtype=real_dtype)),
+        np.array(c(inf, 1.0), dtype=complex_dtype))
+
+  @jtu.sample_product(
+      complex_dtype=complex_dtypes,
+      density=[False, True],
+      hist_range=[(0.0, 2.0), None],
+  )
+  def testMixedRealComplexHistogram(self, complex_dtype, density, hist_range):
+    real_dtype = dtypes.to_floating_dtype(complex_dtype)
+    tol = {np.complex64: 1e-5, np.complex128: 1e-12}[complex_dtype]
+    pts = jnp.array([0.2, 0.7, 1.3, 1.8], dtype=real_dtype)
+    w = jnp.array([1.0 + 2.0j, 3.0 - 1.0j, 0.5 + 0.5j, 2.0 + 1.0j],
+                  dtype=complex_dtype)
+    h, edges = jnp.histogram(pts, bins=2, range=hist_range, weights=w,
+                             density=density)
+    np_h, np_edges = np.histogram(
+        np.asarray(pts), bins=2, range=hist_range, weights=np.asarray(w),
+        density=density)
+    self.assertEqual(edges.dtype, real_dtype)
+    self.assertEqual(h.dtype, complex_dtype)
+    self.assertAllClose(edges, np_edges, atol=tol, rtol=tol)
+    self.assertAllClose(h, np_h, check_dtypes=False, atol=tol, rtol=tol)
+
 
 # Most grad tests are at the lax level (see lax_test.py), but we add some here
 # as needed for e.g. particular compound ops of interest.
@@ -7680,7 +7767,6 @@ class NumpySignaturesTest(jtu.JaxTestCase):
         mismatches[name] = {'np_params': list(np_params), 'jnp_params': list(jnp_params)}
 
     self.assertEqual(mismatches, {})
-
 
 _available_numpy_dtypes: list[str] = [dtype.__name__ for dtype in jtu.dtypes.all
                                       if dtype != dtypes.bfloat16]

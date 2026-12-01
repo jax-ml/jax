@@ -799,6 +799,11 @@ class JaxNumpyOperatorTests(jtu.JaxTestCase):
     check(r - z, [c(-inf, -1.0), c(-0.5, -inf), c(-4.0, -0.0), c(-1.0, 0.0)])
     check(z - r, [c(inf, 1.0), c(0.5, inf), c(4.0, 0.0), c(1.0, -0.0)])
     check(z / r, [c(inf, 2.0), c(2.0, inf), c(-1.0, -0.0), c(2.0, -0.0)])
+    r2, z2 = r[jnp.array([0, 2])], z[jnp.array([0, 3])]
+    expected_outer = [[c(inf, 0.5), c(1.0, -0.0)], [c(-inf, -2.0), c(-4.0, 0.0)]]
+    check(jnp.outer(r2, z2), expected_outer)
+    check(jnp.outer(z2, r2), np.transpose(expected_outer))
+    check(jnp.kron(r2, z2), np.ravel(expected_outer))
 
   @jtu.sample_product(
       op=["gcd", "lcm"],
