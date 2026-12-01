@@ -52,9 +52,6 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
-  * {func}`jax.numpy.quantile` and {func}`jax.numpy.nanquantile` now raise a
-    `TypeError` with a clear message when `q` is not a floating-point value,
-    instead of an obscure "floor does not accept dtype" error.
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.
