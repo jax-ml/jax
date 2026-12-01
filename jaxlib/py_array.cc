@@ -1356,7 +1356,7 @@ PyArray::Storage::~PyArray_Storage() {
 
 absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
     absl::Span<const PyArray> py_arrays,
-    absl::Span<const ifrt::DeviceListRef> dst_device_lists,
+    absl::Span<const nb_class_ptr<PyDeviceList>> dst_device_lists,
     absl::Span<const nb::object> dst_shardings,
     absl::Span<const ifrt::ArrayCopySemantics> array_copy_semantics) {
   if (py_arrays.empty()) {
@@ -1379,6 +1379,15 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
     std::vector<ifrt::ArrayRef> ifrt_arrays;
   };
   absl::flat_hash_map<BatchedCopyToDeviceWithShardingKey, Batch> batches;
+  // Cache per-sharding lookups, consecutive `PyDeviceList` conversions, and
+  // the most recent batch to avoid repeated `nb::cast`/`MemoryKind` interning
+  // (or custom-subclass attribute lookups) and hash probes on homogeneous
+  // batches.
+  absl::flat_hash_map<PyObject*, ifrt::MemoryKind> dst_memory_kind_cache;
+  const PyDeviceList* prev_py_devices = nullptr;
+  ifrt::DeviceListRef prev_ifrt_devices;
+  const BatchedCopyToDeviceWithShardingKey* last_key = nullptr;
+  Batch* last_batch = nullptr;
 
   PyUserContextScope user_context_scope;
   {
@@ -1394,14 +1403,26 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
           py_array.GetIfrtArray("BatchedCopyToDeviceWithSharding()"));
       const ifrt::DeviceListRef& src_devices =
           ifrt_array_ptr->sharding().devices();
-      const ifrt::DeviceListRef& dst_devices = dst_device_lists[i];
+      if (dst_device_lists[i].get() != prev_py_devices) {
+        ABSL_ASSIGN_OR_RETURN(prev_ifrt_devices,
+                              dst_device_lists[i]->ifrt_device_list());
+        prev_py_devices = dst_device_lists[i].get();
+      }
+      const ifrt::DeviceListRef& dst_devices = prev_ifrt_devices;
 
       const ifrt::MemoryKind& src_memory_kind =
           ifrt_array_ptr->sharding().memory_kind();
-      ifrt::MemoryKind dst_memory_kind = GetMemoryKind(dst_sharding);
+      auto [mem_it, mem_inserted] =
+          dst_memory_kind_cache.try_emplace(dst_sharding.ptr());
+      if (mem_inserted) {
+        mem_it->second = GetMemoryKind(dst_sharding);
+      }
+      const ifrt::MemoryKind dst_memory_kind = mem_it->second;
 
-      if (*src_devices == *dst_devices && src_memory_kind == dst_memory_kind &&
-          array_cs == ifrt::ArrayCopySemantics::kReuseInput) {
+      if (src_memory_kind == dst_memory_kind &&
+          array_cs == ifrt::ArrayCopySemantics::kReuseInput &&
+          (src_devices.get() == dst_devices.get() ||
+           *src_devices == *dst_devices)) {
         if (py_array.sharding().equal(dst_sharding)) {
           results[i] = py_arrays[i];
         } else {
@@ -1429,15 +1450,30 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
       ABSL_RETURN_IF_ERROR(
           ApplyTransferGuardToDeviceToDevice(transfer_guard_formatter));
 
-      Batch& batch = batches[BatchedCopyToDeviceWithShardingKey{
-          src_devices, src_memory_kind, dst_devices, dst_memory_kind,
-          array_cs}];
-      batch.indexes.push_back(i);
-      batch.ifrt_arrays.push_back(ifrt_array_ptr);
+      Batch* batch = nullptr;
+      if (last_batch != nullptr &&
+          src_devices.get() == last_key->src_devices.get() &&
+          src_memory_kind == last_key->src_memory_kind &&
+          dst_devices.get() == last_key->dst_devices.get() &&
+          dst_memory_kind == last_key->dst_memory_kind &&
+          array_cs == last_key->array_copy_semantics) {
+        batch = last_batch;
+      } else {
+        auto [it, inserted] = batches.try_emplace(
+            BatchedCopyToDeviceWithShardingKey{
+                src_devices, src_memory_kind, dst_devices, dst_memory_kind,
+                array_cs});
+        last_key = &it->first;
+        last_batch = &it->second;
+        batch = last_batch;
+      }
+      batch->indexes.push_back(i);
+      batch->ifrt_arrays.push_back(ifrt_array_ptr);
     }
   }
 
   std::vector<std::pair<int, ifrt::ArrayRef>> ifrt_arrays;
+  ifrt_arrays.reserve(py_arrays.size());
   {
     GlobalPyRefManager()->CollectGarbage();
     nb::gil_scoped_release gil_release;
@@ -1462,16 +1498,14 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
   tsl::profiler::TraceMe results_traceme(
       "BatchedCopyToDeviceWithSharding create results");
   for (auto& [i, ifrt_array] : ifrt_arrays) {
-    ABSL_ASSIGN_OR_RETURN(nb_class_ptr<PyDeviceList> dst_device_list,
-                          GetPyDeviceList(dst_shardings[i]));
-    nb_class_ptr<PyClient> py_client = dst_device_list->py_client();
     const auto& py_array = py_arrays[i];
     absl::Span<const int64_t> shape_span = py_array.shape();
     results[i] =
         PyArray(py_array.aval(), py_array.weak_type(), py_array.dtype(),
                 std::vector<int64_t>(shape_span.begin(), shape_span.end()),
-                dst_shardings[i], py_client, std::move(ifrt_array),
-                py_array.committed(), py_array.result_status());
+                dst_shardings[i], dst_device_lists[i]->py_client(),
+                std::move(ifrt_array), py_array.committed(),
+                py_array.result_status());
   }
   return results;
 }
@@ -2999,19 +3033,8 @@ absl::Status PyArray::Register(nb::module_& m) {
         }
         tsl::profiler::TraceMe traceme(
             "batched_copy_array_to_devices_with_sharding");
-        std::vector<ifrt::DeviceListRef> device_lists;
-        {
-          tsl::profiler::TraceMe device_list_traceme(
-              "batched_copy_array_to_devices_with_sharding: assemble device "
-              "lists");
-          device_lists.reserve(dst_device_lists.size());
-          for (const auto& dst_devices : dst_device_lists) {
-            device_lists.push_back(
-                xla::ValueOrThrow(dst_devices->ifrt_device_list()));
-          }
-        }
         return xla::ValueOrThrow(PyArray::BatchedCopyToDeviceWithSharding(
-            arrays, device_lists, shardings, array_copy_semantics));
+            arrays, dst_device_lists, shardings, array_copy_semantics));
       });
   m.attr("array_result_handler") = nb::cpp_function(
       [](nb::object aval, nb::object sharding,
