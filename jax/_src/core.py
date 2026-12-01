@@ -1870,7 +1870,7 @@ def valid_jaxtype(x) -> bool:
   except TypeError:
     return False
   else:
-    if hasattr(aval, "dtype") and aval.dtype == dtypes.string_dtype:
+    if hasattr(aval, "dtype") and dtypes.is_string_or_bytes_dtype(aval.dtype):
       return False
     else:
       return True

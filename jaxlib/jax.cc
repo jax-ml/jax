@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/status_casters.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/device.h"
@@ -1224,6 +1225,7 @@ NB_MODULE(_jax, m) {
   m.def("set_typed_ndarray_type", &SetTypedNdArrayType);
   m.def("set_invalid_input_exception", &SetInvalidInputException);
   m.def("set_valid_dtypes", &SetValidDtypes);
+  xla::ExportBytesDType(m);
   m.def(
       "register_canonicalize_value_handler",
       [](nb::object type, nb::object handler) {
