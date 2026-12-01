@@ -445,6 +445,58 @@ class LayoutInferenceTest(parameterized.TestCase):
     ):
       mgpu.infer_layout(self.module)
 
+  def test_check_unsatisfiable_divisibility_allows_untiled_candidate(self):
+    shape = (32, 64)
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier, idx = undefs(
+          ir.MemRefType.get(shape, elt_ty),
+          ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem()),
+          mgpu.dialect.BarrierType.get(),
+          i32,
+      )
+      zero = arith.constant(i32, 0)
+      op = mgpu.dialect.AsyncLoadOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[idx, zero],
+          slice_lengths=shape,
+          collective=ir.ArrayAttr.get([]),
+      )
+
+    smem_site = layout_inference.ValueSite(
+        op, layout_inference.VariableType.OPERAND, 1
+    )
+    var = cs.Variable(smem_site)
+    ctx = layout_inference.DerivationContext(arch=mgpu.utils.HOPPER)
+    ctx.update({var: [smem_site]})
+
+    tiled = cs.SMEMTransforms((8, 64), 128)
+    untiled = cs.SMEMTransforms((), None)
+
+    with self.subTest("one_of_contains_untiled"):
+      system = cs.ConstraintSystem(
+          constraints=[
+              cs.Divides(var, (1, 64)),
+              cs.OneOf(var, (tiled, untiled)),
+          ]
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
+
+    with self.subTest("assigned_untiled"):
+      system = cs.ConstraintSystem(
+          assignments={var: untiled},
+          constraints=[cs.Divides(var, (1, 64))],
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
+
   def test_unsatisfiable_dynamic_index_with_subview_and_wgmma_suggests_multiple_of(
       self,
   ):

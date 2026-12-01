@@ -2661,7 +2661,7 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, cst in system.assignments.items():
     if var in candidates_per_var:
-      if isinstance(cst, cs.SMEMTransforms) and cst.tiling:
+      if isinstance(cst, cs.SMEMTransforms):
         candidates_per_var[var].append(cst)
 
   # We only look at candidates from `OneOf` because candidates extracted from it
@@ -2674,7 +2674,7 @@ def _check_unsatisfiable_divisibility_constraints(
         if var not in candidates_per_var or var in system.assignments:
           continue
         for cand in allowed:
-          if isinstance(cand, cs.SMEMTransforms) and cand.tiling:
+          if isinstance(cand, cs.SMEMTransforms):
             candidates_per_var[var].append(cand)
 
   def _culprit_indices(tiling: tuple[int, ...], multiple: tuple[int, ...]):
