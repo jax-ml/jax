@@ -1062,22 +1062,22 @@ def _wrap_main_func(
               for_export=True, hoist_constants_as_args=False,
               export_ignore_forward_compatibility=config.export_ignore_forward_compatibility.value,
           ))
+      kept_args_avals = [args_avals_flat[i] for i in module_kept_var_idx]
+      assert len(kept_args_avals) == nr_array_args
       ctx = mlir.LoweringRuleContext(
         module_context=module_context,
         name_stack=source_info_util.new_name_stack(), traceback=None,
         primitive=None,
-        avals_in=args_avals_flat, avals_out=None,
+        avals_in=kept_args_avals, avals_out=None,
         tokens_in=mlir.TokenSet(), tokens_out=None,
         const_lowering={})
       # We compute dim_values from the array arguments.
       new_main_op_array_args = new_main_op.arguments[-nr_array_args:]
       if shape_poly.all_dim_vars(args_avals_flat):
-        # TODO(necula): handle module_kept_var_idx in presence of shape
-        # polymorphism. For now we ensured upstream that we keep all variables.
-        assert len(set(module_kept_var_idx)) == len(args_avals_flat)
         dim_values = mlir.lower_fun(
             functools.partial(shape_poly.compute_dim_vars_from_arg_shapes,
-                              args_avals_flat, args_kwargs_tree=args_kwargs_tree),
+                              args_avals_flat, args_kwargs_tree=args_kwargs_tree,
+                              kept_var_idx=module_kept_var_idx),
             multiple_results=True)(ctx, *new_main_op_array_args)
       else:
         dim_values = ()
@@ -1343,6 +1343,7 @@ def _get_vjp_fun(
     apply_jit: bool,
     flat_primal_fun: bool = False,
     mesh: mesh_lib.AbstractMesh | None = None,
+    keep_unused: bool = False,
 ) -> tuple[Callable, Sequence[core.AbstractValue]]:
   # Since jax.vjp does not handle kwargs, it is easier to do all the work
   # here with flattened functions.
@@ -1375,7 +1376,8 @@ def _get_vjp_fun(
         for named_sharding in in_named_shardings)
     return pjit.pjit(fun_vjp_jax,
                      in_shardings=vjp_in_shardings,
-                     out_shardings=vjp_out_shardings), vjp_in_avals
+                     out_shardings=vjp_out_shardings,
+                     keep_unused=keep_unused), vjp_in_avals
   else:
     return fun_vjp_jax, vjp_in_avals
 
