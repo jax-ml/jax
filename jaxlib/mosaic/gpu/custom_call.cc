@@ -13,11 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <fcntl.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,7 +21,6 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -44,7 +38,6 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -233,14 +226,12 @@ auto AppendDiagnosticTo(std::string* diagnostic) {
 }
 
 absl::StatusOr<mlir::OpPassManager> GetPassPipeline(
-    mlir::MLIRContext* ctx,
     const se::cuda::CompilationProvider* compilation_provider,
     const se::CudaComputeCapability& cc, const std::string& sm,
     const std::string& ptx_isa, const std::string& nvshmem_path,
     bool verify_target) {
   static absl::once_flag register_passes_flag;
   absl::call_once(register_passes_flag, [&compilation_provider, &cc]() {
-    mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
     EnsureLLVMisInitialized();
     mlir::registerCanonicalizerPass();
     mlir::registerCSEPass();
@@ -349,7 +340,6 @@ absl::Status RunPasses(mlir::OpPassManager&& passes, mlir::ModuleOp module,
         dump_stream.reset();
         LOG(ERROR) << error.message();
         LOG(ERROR) << "Output will be written to stdout instead.";
-        dump_stream = std::nullopt;
       }
     }
     pm.getContext()->disableMultithreading();
@@ -386,7 +376,6 @@ void InitContext(mlir::MLIRContext* context) {
   mlir::cf::registerConvertControlFlowToLLVMInterface(registry);
   mlir::ub::registerConvertUBToLLVMInterface(registry);
   mlir::arith::registerConvertArithToLLVMInterface(registry);
-  mlir::registerConvertMemRefToLLVMInterface(registry);
   mlir::gpu::registerOffloadingLLVMTranslationInterfaceExternalModels(registry);
   mlir::registerBuiltinDialectTranslation(registry);
   mlir::registerGPUDialectTranslation(registry);
@@ -407,7 +396,7 @@ void LoadNvDialects(mlir::MLIRContext* context) {
   context->loadAllAvailableDialects();
 }
 
-bool is_nvshmem_used(mlir::ModuleOp module) {
+bool IsNvshmemUsed(mlir::ModuleOp module) {
   constexpr std::string_view prefix1 = "nvshmem_";
   constexpr std::string_view prefix2 = "nvshmemx_";
   for (mlir::LLVM::LLVMFuncOp llvm_func :
@@ -425,11 +414,7 @@ bool is_nvshmem_used(mlir::ModuleOp module) {
   return false;
 }
 
-bool is_multimem_used(mlir::ModuleOp mod) {
-  return static_cast<bool>(mod->getAttr("mosaic_gpu.multimem_used"));
-}
-
-absl::StatusOr<std::string> get_nvshmem_llvm_lib_path() {
+absl::StatusOr<std::string> GetNvshmemLlvmLibPath() {
   const char* nvshmem_path_ptr = getenv("MOSAIC_GPU_NVSHMEM_BC_PATH");
   if (!nvshmem_path_ptr)
     return absl::InternalError("Failed to get MOSAIC_GPU_NVSHMEM_BC_PATH");
@@ -616,15 +601,14 @@ absl::Status RunMlirPasses(mlir::ModuleOp module, se::CudaComputeCapability cc,
                    GetPtxIsaVersion(*compilation_provider));
   std::string nvshmem_path = "";
   if (is_nvshmem_used) {
-    ASSIGN_OR_RETURN(nvshmem_path, get_nvshmem_llvm_lib_path());
+    ASSIGN_OR_RETURN(nvshmem_path, GetNvshmemLlvmLibPath());
   }
   // nvbug/5809460: spurious LLVM/MLIR errors with tcgen05+sm_103a; disable
   // verification on sm_103a, sm_110a etc. where we see spurious failures.
   bool verify_target = !((cc.major == 10 && cc.minor > 0) || cc.major == 11);
-  ASSIGN_OR_RETURN(
-      auto passes,
-      GetPassPipeline(module.getContext(), compilation_provider, cc, sm,
-                      llvm_ptx_isa, nvshmem_path, verify_target));
+  ASSIGN_OR_RETURN(auto passes,
+                   GetPassPipeline(compilation_provider, cc, sm, llvm_ptx_isa,
+                                   nvshmem_path, verify_target));
   return RunPasses(std::move(passes), module, dump_opts);
 }
 
@@ -857,7 +841,10 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   const char* dump_llvm = getenv("MOSAIC_GPU_DUMP_LLVM");
   const char* llvm_debug_only = getenv("MOSAIC_GPU_LLVM_DEBUG_ONLY");
 #ifndef NDEBUG
-  bool old_debug_state = false;
+  // Restores `llvm::DebugFlag` on every return path.
+  absl::Cleanup restore_debug_flag = [old_debug_flag = llvm::DebugFlag] {
+    llvm::DebugFlag = old_debug_flag;
+  };
   std::vector<std::string_view> debug_only_types;
   if (llvm_debug_only) {
     debug_only_types = absl::StrSplit(llvm_debug_only, ',');
@@ -866,7 +853,6 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
     debug_only_types.push_back("serialize-to-llvm");
   }
   if (!debug_only_types.empty()) {
-    old_debug_state = llvm::DebugFlag;
     std::vector<const char*> debug_only_types_ptrs;
     debug_only_types_ptrs.reserve(debug_only_types.size());
     for (std::string_view debug_only_type : debug_only_types) {
@@ -899,8 +885,8 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   // outside state/non-deterministic.
   xla::llvm_ir::LLVMCommandLineOptionsLock llvm_lock(llvm_cl_options);
 
-  bool use_nvshmem = is_nvshmem_used(*module);
-  bool multimem_used = is_multimem_used(*module);
+  bool use_nvshmem = IsNvshmemUsed(*module);
+  bool multimem_used = (*module)->hasAttr("mosaic_gpu.multimem_used");
   // Set by `_lower_as_gpu_kernel` in jax/experimental/mosaic/gpu/core.py.
   bool uses_pdl = (*module)->hasAttr("mosaic_gpu.uses_pdl");
   mosaic::gpu::DumpOptions dump_opts =
@@ -932,12 +918,6 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
       auto object_file,
       CompileModuleToObject(*module, dump_opts, cpu_target_machine_options));
   VLOG(5) << "Successfully compiled Mosaic GPU kernel to object file";
-
-#ifndef NDEBUG
-  if (llvm_debug_only || dump_llvm) {
-    llvm::DebugFlag = old_debug_state;
-  }
-#endif
 
   ASSIGN_OR_RETURN(auto host_func_name, GetHostFuncName(*module));
 
@@ -980,11 +960,6 @@ absl::StatusOr<CompiledKernel*> GetOrCreateKernel(
   return iter->second.get();
 }
 
-struct InitResult {
-  CUmodule module;
-  CUfunction function;
-};
-
 // Checks that `device` can run a kernel that uses multimem instructions.
 absl::Status ValidateMultimemSupport(const CompiledKernel& kernel,
                                      CUdevice device) {
@@ -1017,7 +992,7 @@ absl::Status ValidateMultimemSupport(const CompiledKernel& kernel,
   return absl::OkStatus();
 }
 
-absl::StatusOr<InitResult> InitKernel(const CompiledKernel& kernel) {
+absl::StatusOr<CUfunction> InitKernel(const CompiledKernel& kernel) {
   if (kernel.is_nvshmem_used &&
       !NvshmemApi::Default(/*assert_ok=*/false).is_loaded()) {
     return absl::InternalError(
@@ -1051,7 +1026,7 @@ absl::StatusOr<InitResult> InitKernel(const CompiledKernel& kernel) {
         function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
   }
   VLOG(5) << "Successfully initialized Mosaic GPU kernel";
-  return InitResult{module, function};
+  return function;
 }
 
 // Structure stores data needed during the execution and filled during the
@@ -1072,6 +1047,9 @@ struct DeviceState {
 };
 
 constexpr int kMaxLocalDevices = 8;
+
+// Version of the serialized `MosaicGpuKernelProto` format.
+constexpr int kKernelProtoVersion = 6;
 
 }  // namespace
 
@@ -1107,7 +1085,7 @@ absl::StatusOr<std::string> CustomCallResources::Serialize(
     return absl::InternalError(
         "Failed to serialize CustomCallResources: CompiledKernel is null");
   }
-  kernel_proto.set_version(6);
+  kernel_proto.set_version(kKernelProtoVersion);
   kernel_proto.set_object_file(kernel->object_file);
   kernel_proto.set_is_nvshmem_used(kernel->is_nvshmem_used);
   kernel_proto.set_is_multimem_used(kernel->is_multimem_used);
@@ -1148,7 +1126,7 @@ CustomCallResources::Deserialize(absl::string_view data) {
   std::memcpy(resources->hash.data(), kernel_proto.kernel_hash().data(),
               sizeof(KernelHash));
 
-  if (kernel_proto.version() != 6) {
+  if (kernel_proto.version() != kKernelProtoVersion) {
     return absl::InternalError(absl::StrCat(
         "Unsupported Mosaic GPU kernel version: ", kernel_proto.version()));
   }
@@ -1195,9 +1173,7 @@ using ::mosaic::gpu::CustomCallResources;
 
 absl::StatusOr<std::vector<int64_t>> ParseInts(std::string_view str) {
   std::vector<int64_t> result;
-  std::vector<std::string> strs = absl::StrSplit(str, ',');
-  result.reserve(strs.size());
-  for (const std::string& s : strs) {
+  for (std::string_view s : absl::StrSplit(str, ',')) {
     int64_t result_int;
     if (!absl::SimpleAtoi(s, &result_int)) {
       return absl::InvalidArgumentError(
@@ -1209,7 +1185,7 @@ absl::StatusOr<std::vector<int64_t>> ParseInts(std::string_view str) {
 }
 
 absl::StatusOr<std::vector<int64_t>> GetReplicaIds(
-    const xla::ffi::Dictionary& attributes) {
+    const ffi::Dictionary& attributes) {
   std::string_view replica_ids_str =
       attributes.get<std::string_view>("xla_replica_ids").value_or("");
   if (replica_ids_str.empty()) {
@@ -1221,7 +1197,7 @@ absl::StatusOr<std::vector<int64_t>> GetReplicaIds(
 // Returns the vector of booleans indicating whether the corresponding buffer
 // is used with multimem instruction or across several processes.
 absl::StatusOr<std::vector<bool>> ParseCollectiveMemoryParameters(
-    const xla::ffi::Dictionary& attributes, size_t num_buffers) {
+    const ffi::Dictionary& attributes, size_t num_buffers) {
   std::string_view attribute_value =
       attributes.get<std::string_view>("symmetric_memory_parameters")
           .value_or("");
@@ -1246,17 +1222,11 @@ absl::StatusOr<std::vector<bool>> ParseCollectiveMemoryParameters(
   std::vector<bool> result(num_buffers);
   for (int64_t arg = 0; arg < num_buffers; ++arg) {
     const int collective_memory = collective_memory_parameters[arg];
-    switch (collective_memory) {
-      case 0:
-        result[arg] = false;
-        break;
-      case 1:
-        result[arg] = true;
-        break;
-      default:
-        return absl::InvalidArgumentError(absl::StrFormat(
-            "Invalid collective memory parameter: %d", collective_memory));
+    if (collective_memory != 0 && collective_memory != 1) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Invalid collective memory parameter: %d", collective_memory));
     }
+    result[arg] = collective_memory == 1;
   }
   return result;
 }
@@ -1332,8 +1302,6 @@ absl::StatusOr<std::vector<ffi::AnyBuffer>> GetBuffers(
     buffers.push_back(input_buffer);
   }
 
-  std::vector<ffi::AnyBuffer> result_buffers;
-  result_buffers.reserve(results.size());
   for (int i = 0; i < results.size(); ++i) {
     ASSIGN_OR_RETURN(auto result_buffer, results.get<ffi::AnyBuffer>(i));
     if (reinterpret_cast<uintptr_t>(result_buffer->untyped_data()) %
@@ -1360,10 +1328,7 @@ absl::StatusOr<xla::gpu::GpuCliqueKey> GetCliqueKey(
     const xla::gpu::CollectiveParams& collective_params,
     absl::Span<const int64_t> replica_ids) {
   xla::ReplicaGroup group;
-  group.mutable_replica_ids()->Reserve(replica_ids.size());
-  for (int64_t replica_id : replica_ids) {
-    group.add_replica_ids(replica_id);
-  }
+  group.mutable_replica_ids()->Assign(replica_ids.begin(), replica_ids.end());
 
   return GetGpuCliqueKey(
       collective_params, {group},
@@ -1388,14 +1353,6 @@ std::vector<std::vector<xla::GlobalDeviceId>> GetCliqueDeviceGroups(
 struct PtrFormatter {
   void operator()(std::string* out, const void* ptr) const {
     absl::StrAppend(out, absl::StrFormat("%p", ptr));
-  }
-};
-
-struct DeviceAddressFormatter {
-  void operator()(std::string* out,
-                  const se::DeviceAddressBase& address) const {
-    absl::StrAppend(out, absl::StrFormat("DeviceAddress(ptr=%p, size=%d)",
-                                         address.opaque(), address.size()));
   }
 };
 
@@ -2008,7 +1965,7 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGpuPrepare, MosaicGpuPrepare,
                            .Ctx<ffi::CollectiveCliqueRequests>()
                            .Ctx<ffi::CommandBufferRequests>()
                            .Ctx<ffi::Allocator>()
-                           .Ctx<xla::ffi::State<CustomCallResources>>()
+                           .Ctx<ffi::State<CustomCallResources>>()
                            .RemainingArgs()
                            .RemainingRets());
 
@@ -2020,7 +1977,7 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGpuPrepare, MosaicGpuPrepare,
 // - xla_replica_ids (required if uses_xla_collective_metadata is true)
 // - symmetric_memory_parameters (optional)
 // - collective_id (optional, enables barrier semaphores)
-XLA_FFI_DEFINE_HANDLER(kMosaicGPUInstantiate, InstantiateResources,
+XLA_FFI_DEFINE_HANDLER(kMosaicGpuInstantiate, InstantiateResources,
                        ffi::Ffi::BindInstantiate()
                            .Ctx<ffi::TargetGpuComputeCapability>()
                            .Ctx<ffi::CpuTargetMachineOptions>()
@@ -2028,44 +1985,41 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGPUInstantiate, InstantiateResources,
                            .RemainingRets()
                            .Attrs());
 
-XLA_FFI_DEFINE_HANDLER(
-    kMosaicGpuInitialize, MosaicGpuInitialize,
-    ffi::Ffi::BindInitialize()
-        .Ctx<ffi::Stream>()
-        .Ctx<ffi::CollectiveParams>()
-        .Ctx<ffi::CollectiveCliques>()
-        .Ctx<ffi::CollectiveMemory>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Ctx<xla::ffi::State<mosaic::gpu::CustomCallResources>>(),
-    {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER(kMosaicGpuInitialize, MosaicGpuInitialize,
+                       ffi::Ffi::BindInitialize()
+                           .Ctx<ffi::Stream>()
+                           .Ctx<ffi::CollectiveParams>()
+                           .Ctx<ffi::CollectiveCliques>()
+                           .Ctx<ffi::CollectiveMemory>()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Ctx<ffi::State<CustomCallResources>>(),
+                       {ffi::Traits::kCmdBufferCompatible});
 
-XLA_FFI_DEFINE_HANDLER(
-    kMosaicGpuRecord, MosaicGpuRecord,
-    xla::ffi::Ffi::BindRecord()
-        .Ctx<ffi::Stream>()
-        .Ctx<ffi::CollectiveParams>()
-        .Ctx<ffi::CollectiveCliques>()
-        .Ctx<ffi::Extension<ffi::RecordExtension>>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Ctx<xla::ffi::State<mosaic::gpu::CustomCallResources>>());
+XLA_FFI_DEFINE_HANDLER(kMosaicGpuRecord, MosaicGpuRecord,
+                       ffi::Ffi::BindRecord()
+                           .Ctx<ffi::Stream>()
+                           .Ctx<ffi::CollectiveParams>()
+                           .Ctx<ffi::CollectiveCliques>()
+                           .Ctx<ffi::Extension<ffi::RecordExtension>>()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Ctx<ffi::State<CustomCallResources>>());
 
-XLA_FFI_DEFINE_HANDLER(
-    kMosaicGpuExecute, MosaicGpuExecute,
-    ffi::Ffi::BindExecute()
-        .Ctx<ffi::Stream>()
-        .Ctx<ffi::KernelRegistry>()
-        .Ctx<ffi::CollectiveParams>()
-        .Ctx<ffi::CollectiveCliques>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Ctx<xla::ffi::State<mosaic::gpu::CustomCallResources>>(),
-    {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER(kMosaicGpuExecute, MosaicGpuExecute,
+                       ffi::Ffi::BindExecute()
+                           .Ctx<ffi::Stream>()
+                           .Ctx<ffi::KernelRegistry>()
+                           .Ctx<ffi::CollectiveParams>()
+                           .Ctx<ffi::CollectiveCliques>()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Ctx<ffi::State<CustomCallResources>>(),
+                       {ffi::Traits::kCmdBufferCompatible});
 
 XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "mosaic_gpu_v2", "CUDA",
                          {
-                             .instantiate = kMosaicGPUInstantiate,
+                             .instantiate = kMosaicGpuInstantiate,
                              .prepare = kMosaicGpuPrepare,
                              .initialize = kMosaicGpuInitialize,
                              .execute = kMosaicGpuExecute,
@@ -2094,22 +2048,21 @@ __attribute__((visibility("default"))) void** MosaicGpuCompile(
   // We should make sure that NVPTX target is initialized before
   // getting cuda compute capability
   mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
-  std::string module_str(module, num_module_bytes);
   auto cc = GetCudaComputeCapability();
   if (!cc.ok()) {
     return nullptr;
   }
-  auto kernel =
-      Compile(module_str, *cc, xla::cpu::TargetMachineOptions::Native());
+  auto kernel = Compile(llvm::StringRef(module, num_module_bytes), *cc,
+                        xla::cpu::TargetMachineOptions::Native());
   if (!kernel.ok()) {
     return nullptr;
   }
-  absl::StatusOr<InitResult> init_res = InitKernel(**kernel);
-  if (!init_res.ok()) {
+  absl::StatusOr<CUfunction> function = InitKernel(**kernel);
+  if (!function.ok()) {
     return nullptr;
   }
   auto tuple_ptr = new void*[3];
-  tuple_ptr[0] = init_res->function;
+  tuple_ptr[0] = *function;
   tuple_ptr[1] = reinterpret_cast<void*>(&MosaicGpuLaunch);
   tuple_ptr[2] = (*kernel).release();
   return tuple_ptr;
