@@ -309,7 +309,10 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:private"],
     deps = [
+        ":free_threading",
         ":nb_class_ptr",
+        ":py_compat",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:check",
         "@nanobind",
@@ -982,6 +985,17 @@ cc_library(
     deps = [
         "@com_google_absl//absl/base:core_headers",
         "@nanobind",
+    ],
+)
+
+cc_library(
+    name = "py_compat",
+    hdrs = ["py_compat.h"],
+    copts = ["-fexceptions"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@nanobind",
+        "@xla//third_party/python_runtime:headers",
     ],
 )
 

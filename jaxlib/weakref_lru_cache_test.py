@@ -712,6 +712,65 @@ class WeakKeyWeakValueCacheTest(absltest.TestCase):
     for t in threads:
       t.join()
 
+  def testMultiThreadedCrossThreadEviction(self):
+    # Under free-threaded Python, Py_DECREF on an object created by another
+    # thread queues it onto the owning thread's biased-reference-counting (BRC)
+    # bucket, acquiring a bucket lock that suspends active critical sections if
+    # contended. If the cache decrefs weakrefs inside its critical section,
+    # eviction and insertion can interleave mid-update and corrupt the maps.
+    class WeakObj:
+      pass
+
+    keys = [WeakObj() for _ in range(32)]
+    val_slots: list[object] = [None] * len(keys)
+    cache = weakref_lru_cache.weak_key_weak_value_cache(lambda _: WeakObj())
+    stop = threading.Event()
+    hammer_lists: list[list[object]] = [[] for _ in range(8)]
+    barrier = threading.Barrier(1 + len(hammer_lists) + 4)
+
+    def producer():
+      # Allocate dummy objects on this thread so hammer threads contend this
+      # thread's BRC bucket lock when they drop them below.
+      for i in range(len(hammer_lists)):
+        hammer_lists[i] = [object() for _ in range(100000)]
+      barrier.wait()
+      for _ in range(4000):
+        for i, k in enumerate(keys):
+          val_slots[i] = cache(k)
+      stop.set()
+
+    def hammer(idx):
+      # Drop producer-owned objects in a tight loop to keep producer's BRC
+      # bucket lock contended.
+      barrier.wait()
+      objs = hammer_lists[idx]
+      hammer_lists[idx] = []
+      while objs and not stop.is_set():
+        del objs[-64:]
+
+    def worker(idx):
+      # Evict and re-populate cache entries from non-producer threads so
+      # producer-owned weakrefs are decref'd against the contended bucket lock.
+      barrier.wait()
+      while not stop.is_set():
+        slot = idx % len(keys)
+        idx += 1
+        val_slots[slot] = None
+        _ = cache(keys[slot])
+
+    threads = [
+        threading.Thread(target=producer),
+        *(
+            threading.Thread(target=hammer, args=(i,))
+            for i in range(len(hammer_lists))
+        ),
+        *(threading.Thread(target=worker, args=(i,)) for i in range(4)),
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+
 
 class StrongLRUCacheTest(absltest.TestCase):
 
