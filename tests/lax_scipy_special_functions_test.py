@@ -842,6 +842,87 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self._CheckAgainstNumpy(osp_special.betainc, lsp_special.betainc, args_maker, rtol=rtol)
     self._CompileAndCheck(lsp_special.betainc, args_maker, rtol=rtol)
 
+  @jtu.run_on_devices("cpu", "gpu")
+  def testBetaIncLargeParamAndSymmetryUlp(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/41678:
+    # certified 60-digit mpmath references for large (a, b), tiny (a + b),
+    # and b <= 1 regimes (generated via mpmath with mp.dps = 60:
+    #   float(mpmath.betainc(mpf(a), mpf(b), 0, mpf(x), regularized=True))).
+    # Untested on TPU (float32-pair float64 arithmetic).
+    certified_f64 = [
+        (170.14007970410853, 7.063291545468863, 0.381646572597626,
+         1.732454973013431e-62),
+        (164.93605942738154, 0.027065444102122704, 0.6156738229997158,
+         8.66909529056035e-39),
+        (5.071001278782578, 0.11186044140964943, 0.8874567825471773,
+         0.05918570630242508),
+        (50.0, 60.0, 0.45, 0.4642352914306036),
+        (0.6729797933675461, 0.01446774277865901, 0.9425232008397618,
+         0.050057453983172885),
+        (161.2687, 168.6154, 0.480072, 0.3750426876241882),
+        (30.3802, 0.0128, 0.988466, 0.010285604368415625),
+        (166.0158, 17.6924, 0.017598, 7.154967551672527e-269),
+        (156.963, 0.874, 0.035352, 6.953467846315978e-229),
+        (1e-12, 50.0, 0.5, 1.0),
+        (50.0, 1e-12, 0.5, 3.4855905508530146e-29),
+        (1e-12, 1e-12, 0.5, 0.5),
+        (1000.0, 1000.0, 0.48, 0.03677948327863957),
+        (10000.0, 10000.0, 0.49, 0.0023370593301101496),
+        # Points in 0.99 < x < a / (a + b) (uses symmetry fallback):
+        (1000.0, 0.5, 0.999, 0.15724727426672383),
+        (300.0, 0.02, 0.998, 0.009211153817908463),
+    ]
+    a = np.array([p[0] for p in certified_f64], dtype=np.float64)
+    b = np.array([p[1] for p in certified_f64], dtype=np.float64)
+    x = np.array([p[2] for p in certified_f64], dtype=np.float64)
+    ref = np.array([p[3] for p in certified_f64], dtype=np.float64)
+
+    with jax.enable_x64():
+      betainc = jax.jit(lsp_special.betainc)
+      got = np.asarray(betainc(a, b, x), dtype=np.float64)
+      ulps = np.abs(got - ref) / np.abs(np.spacing(ref))
+      self.assertLessEqual(float(np.max(ulps)), 64.0)
+
+      # Verify float64 batch-independence (allowing 1-ULP GPU FMA tolerance).
+      single = np.array(
+          [float(betainc(a[i], b[i], x[i])) for i in range(len(certified_f64))],
+          dtype=np.float64,
+      )
+      self.assertAllClose(got, single, rtol=1e-14, atol=0)
+
+      # Huge finite inputs near float64 max should not overflow to NaN.
+      huge_a = np.array([1e300, 1e300], dtype=np.float64)
+      huge_b = np.array([1e300, 1.0], dtype=np.float64)
+      huge_x = np.array([0.5, 0.5], dtype=np.float64)
+      self.assertTrue(np.all(np.isfinite(betainc(huge_a, huge_b, huge_x))))
+
+    # Certified float32 references computed at the float32-rounded inputs:
+    #   mpmath.betainc(mpf(float(f32(a))), mpf(float(f32(b))), 0, mpf(float(f32(x))), regularized=True)
+    certified_f32 = [
+        (5.071001052856445, 0.11186043918132782, 0.8874567747116089,
+         0.0591857023537159),
+        (50.0, 60.0, 0.44999998807907104, 0.46423518657684326),
+        (0.6729797720909119, 0.01446774322539568, 0.942523181438446,
+         0.05005745217204094),
+        (161.26870727539062, 168.6154022216797, 0.4800719916820526,
+         0.37504246830940247),
+        (30.380199432373047, 0.012799999676644802, 0.9884660243988037,
+         0.010285623371601105),
+        (9.999999960041972e-13, 50.0, 0.5, 1.0),
+        (50.0, 9.999999960041972e-13, 0.5, 3.485590443996107e-29),
+        (9.999999960041972e-13, 9.999999960041972e-13, 0.5, 0.5),
+        (1000.0, 1000.0, 0.47999998927116394, 0.036779407411813736),
+        (10000.0, 10000.0, 0.49000000953674316, 0.002337079029530287),
+    ]
+    a32 = np.array([p[0] for p in certified_f32], dtype=np.float32)
+    b32 = np.array([p[1] for p in certified_f32], dtype=np.float32)
+    x32 = np.array([p[2] for p in certified_f32], dtype=np.float32)
+    ref32 = np.array([p[3] for p in certified_f32], dtype=np.float32)
+    got32 = np.asarray(jax.jit(lsp_special.betainc)(a32, b32, x32),
+                       dtype=np.float32)
+    ulps32 = np.abs(got32 - ref32) / np.abs(np.spacing(ref32))
+    self.assertLessEqual(float(np.max(ulps32)), 48.0)
+
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp2f1SpecialCases(self, dtype):
     eps = np.finfo(dtype).eps
