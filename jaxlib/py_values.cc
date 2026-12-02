@@ -1035,7 +1035,7 @@ void SetTypedNdArrayType(nb::object t) {
   auto cache = WeakKeyWeakValueCache::Create(CanonicalizeNumpyArray);
   RegisterCanonicalizeValueHandler(reinterpret_cast<PyObject*>(&PyArray_Type),
                                    [cache](nb::handle x) -> nb::object {
-                                     return cache->Call(cache.ptr(), x);
+                                     return cache->Call(x);
                                    });
   RegisterCanonicalizeValueHandler(t.ptr(), IdentityHandler);
   RegisterCanonicalizeValueHandler(NumpyTypes::Get().numpy_generic.ptr(),

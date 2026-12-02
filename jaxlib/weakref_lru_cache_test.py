@@ -14,7 +14,9 @@
 # ==============================================================================
 
 import gc
+import os
 import random
+import sys
 import threading
 import time
 import weakref
@@ -709,6 +711,152 @@ class WeakKeyWeakValueCacheTest(absltest.TestCase):
     threads = [threading.Thread(target=worker) for _ in range(num_threads)]
     for t in threads:
       t.start()
+    for t in threads:
+      t.join()
+
+  def testReentrantCallDuringWeakrefEviction(self):
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+      self.skipTest("Requires free-threaded Python (BRC cross-thread decref)")
+
+    class WeakKey:
+      pass
+
+    class WeakValue:
+      pass
+
+    next_val = [None]
+    cache = weakref_lru_cache.weak_key_weak_value_cache(lambda x: next_val[0])
+    k = WeakKey()
+    holder = []
+
+    r_fd, w_fd = os.pipe()
+    ev_ready = threading.Event()
+    shared = [None]
+    stop = False
+    in_drop_v = [False]
+    err = []
+
+    class Bomb:
+
+      def __del__(self):
+        if in_drop_v[0]:
+          next_val[0] = WeakValue()
+          holder.append(cache(k))
+          next_val[0] = None
+
+    # Calibrate a pure-C BINARY_OP (`big * big`, which does not check the eval
+    # breaker) so the main thread queues `bomb` onto producer's BRC queue while
+    # producer is attached, and producer then detaches in os.read() before
+    # processing its BRC queue. Dropping `v` on the main thread then triggers
+    # OnWeakrefDestroyed -> Py_DECREF(W_k) -> _Py_brc_queue_object ->
+    # decref_merged_objects -> Bomb.__del__() -> cache(k).
+    big = (1 << 1_000_000) - 1
+    t0 = time.monotonic()
+    _ = big * big
+    dt = max(time.monotonic() - t0, 0.005)
+    in_index = [False]
+
+    class DetachTrigger:
+
+      def __index__(self):
+        in_index[0] = True
+        _ = big * big
+        return 1
+
+    trigger = DetachTrigger()
+
+    def producer():
+      try:
+        while not stop:
+          if not ev_ready.wait(timeout=5.0):
+            return
+          if stop:
+            return
+          ev_ready.clear()
+          bomb = Bomb()
+          _ = cache(k)
+          shared[0] = bomb
+          del bomb, _
+          os.read(r_fd, trigger)
+      except BaseException as e:  # pylint: disable=broad-except
+        err.append(e)
+
+    t = threading.Thread(target=producer)
+    t.start()
+    try:
+      for _ in range(5):
+        v = WeakValue()
+        next_val[0] = v
+        in_index[0] = False
+        ev_ready.set()
+        deadline = time.monotonic() + 5.0
+        while not in_index[0]:
+          self.assertFalse(err, f"Producer err: {err}")
+          self.assertLess(
+              time.monotonic(), deadline, "Timed out waiting for __index__"
+          )
+        next_val[0] = None
+        time.sleep(dt * 0.3)
+        shared[0] = None
+        time.sleep(dt * 1.5 + 0.005)
+        in_drop_v[0] = True
+        del v
+        in_drop_v[0] = False
+        os.write(w_fd, b"x")
+        holder.clear()
+    finally:
+      stop = True
+      ev_ready.set()
+      try:
+        os.write(w_fd, b"x")
+      except OSError:
+        pass
+      t.join(timeout=5.0)
+      os.close(r_fd)
+      os.close(w_fd)
+
+  def testConcurrentCrossThreadEvictionAndLookup(self):
+    class WeakKey:
+      pass
+
+    class WeakValue:
+      pass
+
+    cache = weakref_lru_cache.weak_key_weak_value_cache(lambda x: WeakValue())
+    k = WeakKey()
+    stop = threading.Event()
+    trash = [None] * 8
+
+    def producer():
+      while not stop.is_set():
+        for j in range(8):
+          if trash[j] is None:
+            trash[j] = [object() for _ in range(128)]
+        v = cache(k)
+        for _ in range(20):
+          pass
+        del v
+
+    def brc_hammer(idx):
+      while not stop.is_set():
+        x = trash[idx]
+        if x is not None:
+          trash[idx] = None
+          del x
+
+    def caller():
+      for _ in range(20000):
+        v = cache(k)
+        del v
+
+    threads = [threading.Thread(target=producer)]
+    threads += [threading.Thread(target=brc_hammer, args=(i,)) for i in range(8)]
+    callers = [threading.Thread(target=caller) for _ in range(6)]
+    for t in threads + callers:
+      t.start()
+    for t in callers:
+      t.join()
+    stop.set()
     for t in threads:
       t.join()
 
