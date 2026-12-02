@@ -50,6 +50,7 @@ from jax._src import core
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
+from jax._src.lib import xla_version
 from jax._src.numpy import ufuncs as jnp_ufuncs
 from jax._src.util import safe_zip, tuple_update
 
@@ -1723,6 +1724,20 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     arrays = [np.int32(0), np.int32(1)]
     self.assertArraysEqual(jnp.concatenate(arrays, axis=None),
                            np.concatenate(arrays, axis=None))
+
+  @unittest.skipIf(xla_version < 93, "Requires xla_version >= 93")
+  def testConcatenateIndexedElements(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42758
+    @jax.jit
+    def f(a, i):
+      extra = [a[i - j] for j in range(1, 5)]
+      return jnp.concatenate([a[i[None]], a[i + 1][None]]), extra
+
+    a = jnp.arange(8.0)
+    out, extra = f(a, jnp.asarray(5))
+    self.assertArraysEqual(out, np.array([5.0, 6.0], dtype=a.dtype))
+    for j, val in enumerate(extra, start=1):
+      self.assertArraysEqual(val, np.asarray(5.0 - j, dtype=a.dtype))
 
   @jtu.sample_product(
     [dict(base_shape=base_shape, axis=axis)
