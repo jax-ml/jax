@@ -579,7 +579,10 @@ def is_hoistable(val: Any) -> bool:
           np.ndim(val) > 0 and
           getattr(val, "nbytes", 4) > config.embedded_constants_max_bytes.value)
 
-@partial(weakref_lru_cache, trace_context_in_key=False)
+@partial(weakref_lru_cache,
+         trace_context_in_key=(
+             lambda: (config.embedded_constants_max_bytes.value,
+                      config.use_simplified_jaxpr_constants.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
   # The non-scalar constants in jaxpr.consts, in the entire Jaxpr,
   # uniquified by id. These will be hoisted as const arguments to the functions
