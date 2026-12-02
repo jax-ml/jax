@@ -246,8 +246,13 @@ def reduce_reshape_expression(
           # potentially mapping different elements to lanes and warps. We don't
           # attempt to handle this case at the moment.
           num_minor_tiled_dims = len(tile_shape) - 1
-          source_minor_tiled_dims = reshape.source_shape[-num_minor_tiled_dims:]
-          target_minor_tiled_dims = reshape.target_shape[-num_minor_tiled_dims:]
+          # A positive start, since `x[-0:]` would be the whole shape.
+          source_minor_tiled_dims = reshape.source_shape[
+              len(reshape.source_shape) - num_minor_tiled_dims :
+          ]
+          target_minor_tiled_dims = reshape.target_shape[
+              len(reshape.target_shape) - num_minor_tiled_dims :
+          ]
           major_tiled_dim = tile_shape[0]
           if (source_minor_tiled_dims != target_minor_tiled_dims or
               reshape.target_shape[-len(tile_shape)] % major_tiled_dim != 0):

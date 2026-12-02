@@ -391,6 +391,14 @@ class ConstraintSystemTest(parameterized.TestCase):
     eq = cs.Reshape(layout, source_shape, target_shape)
     self.assertEqual(cs.reduce_expression(eq, {}), layout)
 
+  @parameterized.parameters(((128,), (2, 64)), ((2, 64), (128,)))
+  def test_reduce_reshape_of_rank_1_tiled_layout_with_compatible_shape_is_identity(
+      self, source_shape, target_shape
+  ):
+    layout = RL(mgpu.WGMMA_ROW_LAYOUT)
+    eq = cs.Reshape(layout, source_shape, target_shape)
+    self.assertEqual(cs.reduce_expression(eq, {}), layout)
+
   def test_reduce_strict_relayout_produces_equals_constraint(self):
     layout = RL(mgpu.WGStridedFragLayout((128, 128), vec_size=1))
     relayout = cs.Relayout(layout, V(0), 32, strict=True)
