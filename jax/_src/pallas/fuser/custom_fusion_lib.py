@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import functools
 from typing import Any, Protocol
@@ -35,8 +35,56 @@ from jax._src.pallas.fuser import block_spec as block_spec_lib
 custom_fusion_p = core.Primitive('custom_fusion')
 custom_fusion_p.multiple_results = True
 
-CustomPullBlockSpecRuleFn = Callable[[tuple[block_spec_lib.BlockIndexTransform, ...]],
-                                     Sequence[block_spec_lib.BlockIndexTransform]]
+@dataclasses.dataclass(frozen=True)
+class CustomPullContext:
+  """Context passed to ``def_pull_block_spec_with_ctx`` rules."""
+
+  _grid_len: int | None
+  _extra_index_maps: Mapping[str, Callable[..., Any]] = dataclasses.field(
+      default_factory=dict
+  )
+
+  @property
+  def program_ids(self) -> tuple[Any, ...]:
+    """Grid program IDs, valid only inside a ``block_index_transform``."""
+    if self._grid_len is None:
+      raise ValueError(
+          'grid_len must be provided to pull_block_spec to use ctx.program_ids.'
+      )
+    if (pids := block_spec_lib._sp_env.program_ids) is None:
+      raise ValueError(
+          'ctx.program_ids can only be accessed inside a block_index_transform.'
+      )
+    return pids
+
+  def get_extra_index(self, name: str) -> Any:
+    """Evaluates kernel-provided ``extra_index_maps[name]`` for this tile."""
+    if name not in self._extra_index_maps:
+      raise KeyError(
+          f'Unknown extra index map {name!r}; available:'
+          f' {sorted(self._extra_index_maps)}'
+      )
+    if (pids := block_spec_lib._sp_env.program_ids) is None:
+      raise ValueError(
+          'ctx.get_extra_index() can only be called inside a'
+          ' block_index_transform.'
+      )
+    if (extra := block_spec_lib._sp_env.extra_indices) is not None:
+      return extra[name]
+    return self._extra_index_maps[name](
+        *pids, *(block_spec_lib._sp_env.scalar_prefetch or ())
+    )
+
+
+CustomPullBlockSpecRuleFn = Callable[
+    [tuple[block_spec_lib.BlockIndexTransform, ...]],
+    Sequence[block_spec_lib.BlockIndexTransform | None],
+]
+
+CustomPullBlockSpecWithCtxRuleFn = Callable[
+    [CustomPullContext, tuple[block_spec_lib.BlockIndexTransform, ...]],
+    Sequence[block_spec_lib.BlockIndexTransform | None],
+]
 
 CustomPushBlockSpecRuleFn = Callable[[tuple[pallas_core.BlockSpec, ...]],
                                      tuple[pallas_core.BlockSpec, ...]]
@@ -70,9 +118,13 @@ class custom_fusion:
     - ``def_eval_rule(fn)``: Required. ``fn(ctx: CustomEvalContext, *args) ->
       Sequence[Any]`` evaluates the operation on a single block and must return
       a sequence of flat output leaves (even for a single output).
-    - ``def_pull_block_spec(fn)``: Required. ``fn(out_block_transforms:
-      tuple[BlockIndexTransform, ...]) -> Sequence[BlockIndexTransform]``
-      propagates output block transforms backward to the inputs.
+    - ``def_pull_block_spec(fn)`` / ``def_pull_block_spec_with_ctx(fn)``:
+      Required (register one). ``fn(out_block_transforms)`` or
+      ``fn(ctx: CustomPullContext, out_block_transforms)`` propagates output
+      block transforms backward to the inputs. Inside a returned
+      ``block_index_transform``, ``ctx.program_ids`` and
+      ``ctx.get_extra_index(name)`` read the kernel's grid program IDs and
+      kernel-provided ``extra_index_maps``.
     - ``def_push_block_spec(fn)``: Optional (only needed for output fusions).
       ``fn(in_block_specs: tuple[BlockSpec, ...]) -> tuple[BlockSpec, ...]``
       propagates input ``BlockSpecs`` forward to the outputs.
@@ -88,7 +140,7 @@ class custom_fusion:
 
   eval_rule: CustomEvalRuleFn | None = None
 
-  pull_block_spec_rule: CustomPullBlockSpecRuleFn | None = None
+  pull_block_spec_rule: CustomPullBlockSpecWithCtxRuleFn | None = None
 
   # Optional if this custom_fusion is only used as an input fusion.
   push_block_spec_rule: CustomPushBlockSpecRuleFn | None = None
@@ -107,6 +159,21 @@ class custom_fusion:
 
   def def_pull_block_spec(
       self, pull_block_spec_rule: CustomPullBlockSpecRuleFn):
+    if self.pull_block_spec_rule is not None:
+      raise ValueError(
+          'custom_fusion pull_block_spec rule is already defined; register'
+          ' either def_pull_block_spec or def_pull_block_spec_with_ctx.'
+      )
+    self.pull_block_spec_rule = lambda _, bts: pull_block_spec_rule(bts)
+    return pull_block_spec_rule
+
+  def def_pull_block_spec_with_ctx(
+      self, pull_block_spec_rule: CustomPullBlockSpecWithCtxRuleFn):
+    if self.pull_block_spec_rule is not None:
+      raise ValueError(
+          'custom_fusion pull_block_spec rule is already defined; register'
+          ' either def_pull_block_spec or def_pull_block_spec_with_ctx.'
+      )
     self.pull_block_spec_rule = pull_block_spec_rule
     return pull_block_spec_rule
 
@@ -132,7 +199,8 @@ class custom_fusion:
     if self.pull_block_spec_rule is None:
       raise ValueError(
           f"custom_fusion-decorated function {debug_fun.func_name} is missing "
-          "a pull_block_spec rule (use def_pull_block_spec to define one)."
+          "a pull_block_spec rule (use def_pull_block_spec or "
+          "def_pull_block_spec_with_ctx to define one)."
       )
 
     try:
@@ -245,22 +313,30 @@ def _custom_fusion_eval_rule(
 
 @block_spec_lib.register_pull_block_spec_rule(custom_fusion_p)
 def _custom_fusion_pull_block_spec_rule(
-    ctx : block_spec_lib.PullRuleContext,
-    out_block_transforms : tuple[block_spec_lib.BlockIndexTransform, ...],
+    ctx: block_spec_lib.PullRuleContext,
+    out_block_transforms: tuple[block_spec_lib.BlockIndexTransform, ...],
     *,
-    pull_block_spec_rule : CustomPullBlockSpecRuleFn,
+    pull_block_spec_rule: CustomPullBlockSpecWithCtxRuleFn,
+    num_consts: int,
+    pallas_num_consts: int,
     **_,
-) -> Sequence[block_spec_lib.BlockIndexTransform]:
-  del ctx
-  return pull_block_spec_rule(out_block_transforms)
+) -> Sequence[block_spec_lib.BlockIndexTransform | None]:
+  custom_ctx = CustomPullContext(
+      _grid_len=ctx.grid_len,
+      _extra_index_maps=ctx.extra_index_maps,
+  )
+  in_block_transforms = pull_block_spec_rule(custom_ctx, out_block_transforms)
+  return [None] * (num_consts + pallas_num_consts) + list(in_block_transforms)
 
 
 @block_spec_lib.register_push_block_spec_rule(custom_fusion_p)
 def _custom_fusion_push_block_spec_rule(
-    ctx : block_spec_lib.PushRuleContext,
-    *block_specs : pallas_core.BlockSpec,
-    push_block_spec_rule : CustomPushBlockSpecRuleFn | None,
-    **_
+    ctx: block_spec_lib.PushRuleContext,
+    *block_specs: pallas_core.BlockSpec,
+    push_block_spec_rule: CustomPushBlockSpecRuleFn | None,
+    num_consts: int,
+    pallas_num_consts: int,
+    **_,
 ) -> tuple[pallas_core.BlockSpec, ...]:
   del ctx
   if push_block_spec_rule is None:
@@ -268,18 +344,24 @@ def _custom_fusion_push_block_spec_rule(
         "custom_fusion is missing a push_block_spec rule "
         "(use def_push_block_spec to define one)."
     )
-  return push_block_spec_rule(block_specs)
+  return push_block_spec_rule(block_specs[num_consts + pallas_num_consts:])
 
 
 @block_spec_lib.register_usage_rule(custom_fusion_p)
 def _custom_fusion_usage_rule(
-    ctx : block_spec_lib.UsageRuleContext,
+    ctx: block_spec_lib.UsageRuleContext,
     used_out: Sequence[set[block_spec_lib.Usage]],
     *,
     jaxpr: core.Jaxpr,
-    **_
+    pallas_num_consts: int,
+    **_,
 ) -> Sequence[set[block_spec_lib.Usage]]:
   del ctx
   # TODO(jburnim): Error if jaxpr gives different usage than pallas_jaxpr?
   read_usage_env = block_spec_lib.compute_usage(jaxpr, used_out)
-  return util.safe_map(read_usage_env, jaxpr.invars)
+  pallas_const_usage = set().union(*used_out)
+  return [
+      *util.safe_map(read_usage_env, jaxpr.constvars),
+      *(set(pallas_const_usage) for _ in range(pallas_num_consts)),
+      *util.safe_map(read_usage_env, jaxpr.invars),
+  ]

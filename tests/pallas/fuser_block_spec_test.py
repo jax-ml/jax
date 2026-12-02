@@ -429,6 +429,320 @@ class PullBlockSpecTest(jtu.JaxTestCase):
     result = kernel_fn((0, 0, 0), scalar_prefetch_inputs, new_values, x)
     np.testing.assert_array_equal(result, x * 2.0 + 5.0)
 
+  def _make_group_add_fusion(
+      self,
+      *,
+      x_index_fn=None,
+      eval_rule=None,
+      scale=None,
+      pallas_bias=None,
+  ):
+    @custom_fusion_lib.custom_fusion
+    def group_add(x, w):
+      out = x + w[0]
+      return out if scale is None else out * scale
+
+    if pallas_bias is not None:
+      group_add.def_pallas_impl(
+          lambda x, w: (
+              (x + w[0]) * (1.0 if scale is None else scale) + pallas_bias
+          )
+      )
+
+    @group_add.def_pull_block_spec_with_ctx
+    def _(ctx, out_bts):
+      (out,) = out_bts
+      idx = out.block_index_transform
+      x_bt = (
+          out
+          if x_index_fn is None
+          else out.replace(block_index_transform=x_index_fn(ctx, idx))
+      )
+      w_bt = out.replace(
+          block_shape=(None, *out.block_shape),
+          block_index_transform=lambda *i: (
+              ctx.get_extra_index('group_id'),
+              *idx(*i),
+          ),
+      )
+      return (x_bt, w_bt)
+
+    group_add.def_push_block_spec(lambda in_bss: (in_bss[0],))
+    group_add.def_eval_rule(
+        eval_rule
+        or (lambda _, x, w: (x + w if scale is None else (x + w) * scale,))
+    )
+    return group_add
+
+  def test_custom_fusion_pull_ctx_extra_index_maps_and_program_ids(self):
+    group_add = self._make_group_add_fusion(
+        x_index_fn=lambda ctx, idx: lambda *i: (
+            idx(*i)[0],
+            ctx.program_ids[1],
+        ),
+    )
+
+    row_offset = jnp.array(128, dtype=jnp.int32)
+    x_arr = jax.ShapeDtypeStruct((512, 128), jnp.float32)
+    w_arr = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+
+    def fused(x, w):
+      return group_add(lax.dynamic_slice(x, (row_offset, 0), (256, 128)), w)
+
+    f2, values, sp_values = block_spec_lib.get_fusion_values(
+        fused, x_arr, w_arr
+    )
+    self.assertEmpty(values)
+    self.assertLen(sp_values, 1)
+
+    bs = pl.BlockSpec((128, 128), lambda i, j, *sp: (i, 0))
+    group_id_sp = block_spec_lib.make_scalar_prefetch_handler(0)
+    fusion_sp = block_spec_lib.make_scalar_prefetch_handler(1)
+    kernel_fn, (_, x_bs, w_bs), _ = block_spec_lib.pull_block_spec(
+        f2,
+        bs,
+        scalar_prefetch_handler=fusion_sp,
+        grid_len=2,
+        extra_index_maps={'group_id': lambda i, j, *sp: group_id_sp(*sp)[i]},
+    )(values, x_arr, w_arr)
+
+    group_ids = jnp.array([2, 3], dtype=jnp.int32)
+    kernel_sp = (group_ids, (jnp.array([128], dtype=jnp.int32),))
+    # row_offset=128 shifts x's block row by 1; col comes from program_ids[1].
+    self.assertEqual(x_bs.index_map(1, 0, *kernel_sp), (2, 0))
+    self.assertEqual(x_bs.index_map(1, 7, *kernel_sp), (2, 7))
+    self.assertEqual(w_bs.block_shape, (None, 128, 128))
+    self.assertEqual(w_bs.index_map(0, 0, *kernel_sp), (2, 0, 0))
+    self.assertEqual(w_bs.index_map(1, 0, *kernel_sp), (3, 1, 0))
+
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 3.0, dtype=np.float32)
+    np.testing.assert_array_equal(
+        kernel_fn((1, 0), kernel_sp, values, x_blk, w_blk), x_blk + w_blk
+    )
+
+  def test_custom_fusion_pull_ctx_strict_mode_dag(self):
+    def make_cf(key: str | None, pid_axis: int = 0):
+      @custom_fusion_lib.custom_fusion
+      def cf(w):
+        return w[0]
+
+      @cf.def_pull_block_spec_with_ctx
+      def _(ctx, out_bts):
+        (out,) = out_bts
+        idx = out.block_index_transform
+        return (
+            out.replace(
+                block_shape=(None, *out.block_shape),
+                block_index_transform=lambda *i: (
+                    ctx.get_extra_index(key)
+                    if key is not None
+                    else ctx.program_ids[pid_axis],
+                    *idx(*i),
+                ),
+            ),
+        )
+
+      cf.def_eval_rule(lambda _, w: (w,))
+      return cf
+
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, j, *sp: (i, 0))
+    extra = {
+        'group_id': lambda i, j, gids: gids[i],
+        'other_id': lambda i, j, gids: gids[j],
+    }
+
+    cf_g1, cf_g2 = make_cf('group_id'), make_cf('group_id')
+    _, (w_bs,), _ = block_spec_lib.pull_block_spec(
+        lambda w: cf_g1(w) + cf_g2(w),
+        bs,
+        grid_len=2,
+        strict_mode=True,
+        extra_index_maps=extra,
+    )(w_type)
+    self.assertEqual(w_bs.index_map(1, 0, jnp.array([2, 3])), (3, 1, 0))
+
+    cf_other = make_cf('other_id')
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(
+          lambda w: cf_g1(w) + cf_other(w),
+          bs,
+          grid_len=2,
+          strict_mode=True,
+          extra_index_maps=extra,
+      )(w_type)
+
+    cf_p0, cf_p1 = make_cf(None, 0), make_cf(None, 1)
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(
+          lambda w: cf_p0(w) + cf_p1(w),
+          bs,
+          grid_len=2,
+          strict_mode=True,
+      )(w_type)
+
+  def test_custom_fusion_pull_ctx_errors(self):
+    def make_id_cf(pull_rule):
+      cf = custom_fusion_lib.custom_fusion(lambda x: x)
+      cf.def_pull_block_spec_with_ctx(pull_rule)
+      cf.def_eval_rule(lambda _, x: (x,))
+      return cf
+
+    dup = custom_fusion_lib.custom_fusion(lambda x: x)
+    dup.def_pull_block_spec(lambda bts: bts)
+    with self.assertRaisesRegex(ValueError, 'already defined'):
+      dup.def_pull_block_spec_with_ctx(lambda ctx, bts: bts)
+
+    in_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i: (i, 0))
+    extra = {'group_id': lambda i: i}
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.pull_block_spec(lambda x: x, bs, extra_index_maps=extra)(
+          in_type
+      )
+
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.push_pull_block_spec(
+          lambda values, x: x, bs, extra_index_maps=extra
+      )((), in_type)
+
+    eager_pid = make_id_cf(lambda ctx, bts: (ctx.program_ids, bts)[1])
+    with self.assertRaisesRegex(ValueError, 'inside a block_index_transform'):
+      block_spec_lib.pull_block_spec(eager_pid, bs, grid_len=1)(in_type)
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.pull_block_spec(eager_pid, bs, grid_len=None)(in_type)
+
+    bad_key = make_id_cf(
+        lambda ctx, bts: (
+            bts[0].replace(
+                block_index_transform=lambda *i: (
+                    ctx.get_extra_index('missing'),
+                    0,
+                )
+            ),
+        )
+    )
+    _, (bad_bs,), _ = block_spec_lib.pull_block_spec(
+        bad_key, bs, grid_len=1, extra_index_maps=extra
+    )(in_type)
+    with self.assertRaisesRegex(KeyError, 'missing'):
+      bad_bs.index_map(0)
+
+    eager_extra = make_id_cf(
+        lambda ctx, bts: (ctx.get_extra_index('group_id'), bts)[1]
+    )
+    with self.assertRaisesRegex(ValueError, 'inside a block_index_transform'):
+      block_spec_lib.pull_block_spec(
+          eager_extra, bs, grid_len=1, extra_index_maps=extra
+      )(in_type)
+
+  def test_custom_fusion_pull_ctx_nested_jit_and_push_pull(self):
+    cf = self._make_group_add_fusion(
+        x_index_fn=lambda ctx, idx: lambda *i: (
+            ctx.get_extra_index('group_id'),
+            idx(*i)[1],
+        ),
+        eval_rule=lambda ctx, x, w: (
+            x + w + jnp.float32(ctx.out_block_indices[0][0]),
+        ),
+    )
+
+    # Chaining cf(cf(x, w1), w2) forces the inner cf's eval_rule to evaluate
+    # the outer cf's pulled index_map (which calls ctx.get_extra_index) inside
+    # _call_jaxpr_eval_rule.
+    @jax.jit
+    def wrapped(x, w1, w2):
+      return cf(cf(x, w1), w2)
+
+    x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+    group_ids = jnp.array([1, 3], dtype=jnp.int32)
+    extra = {'group_id': lambda i, gids: gids[i]}
+
+    kernel_fn, (x_bs, w1_bs, w2_bs), _ = block_spec_lib.pull_block_spec(
+        wrapped, bs, grid_len=1, extra_index_maps=extra
+    )(x_type, w_type, w_type)
+    self.assertEqual(x_bs.index_map(1, group_ids), (3, 0))
+    self.assertEqual(w1_bs.index_map(1, group_ids), (3, 3, 0))
+    self.assertEqual(w2_bs.index_map(1, group_ids), (3, 1, 0))
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 2.0, dtype=np.float32)
+    # Inner cf sees out_idx[0] == group_ids[1] == 3; outer sees out_idx[0] == 1.
+    np.testing.assert_array_equal(
+        kernel_fn((1,), (group_ids,), x_blk, w_blk, w_blk),
+        (x_blk + w_blk + 3.0) + w_blk + 1.0,
+    )
+
+    # Also verify push_pull_block_spec forwards extra_index_maps.
+    pp_fn, (w_pp_bs,), _, _, _ = block_spec_lib.push_pull_block_spec(
+        lambda values, acc: cf(acc, values[0]),
+        bs,
+        grid_len=1,
+        extra_index_maps=extra,
+    )((w_type,), x_type)
+    self.assertEqual(w_pp_bs.index_map(1, group_ids), (3, 1, 0))
+    np.testing.assert_array_equal(
+        pp_fn((1,), (group_ids,), (w_blk,), x_blk),
+        x_blk + w_blk + 1.0,
+    )
+
+  def test_custom_fusion_consts_arity(self):
+    scale = jnp.array([[2.0]], dtype=jnp.float32)
+    pallas_bias = jnp.array([[1.0]], dtype=jnp.float32)
+    cf = self._make_group_add_fusion(scale=scale, pallas_bias=pallas_bias)
+
+    x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+    group_ids = jnp.array([1, 3], dtype=jnp.int32)
+    extra = {'group_id': lambda i, gids: gids[i]}
+
+    pp_fn, (w_pp_bs,), _, _, _ = block_spec_lib.push_pull_block_spec(
+        lambda values, acc: cf(acc, values[0]),
+        bs,
+        grid_len=1,
+        extra_index_maps=extra,
+    )((w_type,), x_type)
+    self.assertEqual(w_pp_bs.index_map(1, group_ids), (3, 1, 0))
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 2.0, dtype=np.float32)
+    np.testing.assert_array_equal(
+        pp_fn((1,), (group_ids,), (w_blk,), x_blk),
+        (x_blk + w_blk) * 2.0,
+    )
+
+  def test_custom_fusion_pull_ctx_shard_map_check_vma(self):
+    n_dev = min(jax.device_count(), 2)
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:n_dev]), ('d',))
+    spec = jax.sharding.PartitionSpec('d')
+    cf = self._make_group_add_fusion()
+
+    @jax.shard_map(
+        mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=True
+    )
+    def run(x_blk, w_blk, gids):
+      x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+      w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+      bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+      kernel_fn, (_, w_bs), _ = block_spec_lib.pull_block_spec(
+          cf,
+          bs,
+          grid_len=1,
+          extra_index_maps={'group_id': lambda i, g: g[i]},
+      )(x_type, w_type)
+      idx = w_bs.index_map(1, gids)
+      return kernel_fn((1,), (gids,), x_blk, w_blk) + idx[0].astype(jnp.float32)
+
+    x_in = jnp.ones((128 * n_dev, 128), dtype=jnp.float32)
+    w_in = jnp.full((128 * n_dev, 128), 2.0, dtype=jnp.float32)
+    gids_in = jnp.array([1, 2, 3, 0][: 2 * n_dev], dtype=jnp.int32)
+    out = run(x_in, w_in, gids_in)
+    np.testing.assert_array_equal(out[:128], 3.0 + 2.0)
+    if n_dev == 2:
+      np.testing.assert_array_equal(out[128:], 3.0 + 0.0)
+
   @parameterized.product(
       fn=[
           lax.mul,

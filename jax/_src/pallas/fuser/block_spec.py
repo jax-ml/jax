@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
@@ -57,6 +57,7 @@ import numpy as np
 
 
 type ShapedAbstractValue = pallas_utils.ShapedAbstractValue
+type ExtraIndexMaps = Mapping[str, Callable[..., int | jax.Array]]
 
 
 pull_block_spec_rules: dict[core.Primitive, PullBlockSpecRuleFn] = {}
@@ -167,6 +168,8 @@ class PullRuleContext:
   out_usages: tuple[set[Usage], ...]
   scalar_prefetch_fn: Any = dataclasses.field(default=None, init=False)
   strict_mode: bool = True
+  grid_len: int | None = None
+  extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -286,12 +289,13 @@ class KernelEvalContext:
   in_block_specs: tuple[pallas_core.BlockSpec, ...]
   out_block_specs: tuple[pallas_core.BlockSpec, ...]
   out_usages: tuple[set[Usage], ...]
+  extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
 
   def get_program_ids(self):
     return self.program_ids
 
   def get_in_block_indices(self):
-    with _sp_context(*self.scalar_prefetch):
+    with _sp_context(*self.scalar_prefetch, program_ids=self.program_ids):
       return tuple(
           None
           if bs is pallas_core.no_block_spec
@@ -300,7 +304,7 @@ class KernelEvalContext:
       )
 
   def get_out_block_indices(self):
-    with _sp_context(*self.scalar_prefetch):
+    with _sp_context(*self.scalar_prefetch, program_ids=self.program_ids):
       return tuple(
           None
           if bs is pallas_core.no_block_spec
@@ -316,19 +320,27 @@ class _SpEnv(threading.local):
 
   def __init__(self):
     self.scalar_prefetch = None
+    self.program_ids = None
+    self.extra_indices = None
 
 
 _sp_env = _SpEnv()
 
 
 @contextlib.contextmanager
-def _sp_context(*scalar_prefetch):
-  prev = _sp_env.scalar_prefetch
+def _sp_context(
+    *scalar_prefetch,
+    program_ids=None,
+    extra_indices: Mapping[str, Any] | None = None,
+):
+  prev = (_sp_env.scalar_prefetch, _sp_env.program_ids, _sp_env.extra_indices)
   _sp_env.scalar_prefetch = scalar_prefetch
+  _sp_env.program_ids = program_ids
+  _sp_env.extra_indices = extra_indices
   try:
     yield
   finally:
-    _sp_env.scalar_prefetch = prev
+    _sp_env.scalar_prefetch, _sp_env.program_ids, _sp_env.extra_indices = prev
 
 
 def _get_scalar_prefetch():
@@ -352,7 +364,7 @@ def _wrap_index_map(
         args_and_scalar_prefetch,
         [num_grid_args],
     )
-    with _sp_context(*scalar_prefetch):
+    with _sp_context(*scalar_prefetch, program_ids=tuple(args)):
       return index_map(*args)
 
   return new_index_map
@@ -406,6 +418,7 @@ def pull_block_spec(
     scalar_prefetch_handler: Any | None = None,
     grid_len: int | None = None,
     strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ):
   """Pulls output ``BlockSpecs`` backward through ``f`` to derive input ``BlockSpecs``.
 
@@ -417,16 +430,26 @@ def pull_block_spec(
       ``make_scalar_prefetch_handler`` that selects this fusion's scalar
       prefetch values from the kernel's scalar prefetch inputs.
     grid_len: Optional number of grid dimensions in the enclosing kernel
-      (required if any block index depends on scalar prefetch values).
+      (required if any block index depends on scalar prefetch values or
+      ``extra_index_maps``).
     strict_mode: If ``True``, converging paths to the same value must have
       equivalent block index transforms; if ``False``, only block shapes must
       match.
+    extra_index_maps: Optional mapping from name to kernel-provided index map
+      callable ``(*program_ids, *scalar_prefetch) -> scalar_index``, accessible
+      inside ``custom_fusion.def_pull_block_spec_with_ctx`` via
+      ``ctx.get_extra_index(name)``.
 
   Returns:
     A function taking example ``(*args, **kwargs)`` (or their abstract types)
     and returning ``(kernel_fn, in_block_arg_specs, in_block_kwarg_specs)`` for
     evaluating ``f`` on a single block inside a Pallas kernel.
   """
+  if extra_index_maps and grid_len is None:
+    raise ValueError(
+        'grid_len must be provided to pull_block_spec when extra_index_maps'
+        ' is set.'
+    )
   if scalar_prefetch_handler is None:
     scalar_prefetch_handler = _identity_scalar_prefetch_handler
 
@@ -455,6 +478,7 @@ def pull_block_spec(
         read_usage_env=read_usage_env,
         grid_len=grid_len,
         strict_mode=strict_mode,
+        extra_index_maps=extra_index_maps,
     )
     kernel_fn = make_kernel_function(
         jaxpr,
@@ -464,6 +488,7 @@ def pull_block_spec(
         read_usage_env,
         env,
         scalar_prefetch_handler,
+        extra_index_maps=extra_index_maps,
     )
     # The scalars this fusion prefetches, in the order its index maps and body
     # expect to be handed them back.
@@ -527,23 +552,50 @@ def _block_specs_equal(
 
 
 def _compare_index_transforms(
-    idx_map1, idx_map2, block_idxs_avals, scalar_prefetch_avals=()
+    idx_map1,
+    idx_map2,
+    block_idxs_avals,
+    scalar_prefetch_avals=(),
+    *,
+    grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ) -> bool:
   if idx_map1 is idx_map2:
     return True
 
-  # An index map may read the scalar prefetch; trace it on placeholders.
+  program_ids_avals = (
+      (core.ShapedArray((), jnp.int32),) * grid_len
+      if grid_len is not None
+      else None
+  )
+  extra_indices_avals = (
+      {k: core.ShapedArray((), jnp.int32) for k in extra_index_maps}
+      if extra_index_maps
+      else None
+  )
+
+  # An index map may read the scalar prefetch, program_ids, or extra_indices;
+  # trace it on placeholders.
   def to_jaxpr(idx_map):
-    def traced(idxs, scalar_prefetch):
+    def traced(idxs, scalar_prefetch, program_ids, extra_indices):
       # `None` marks a block index that is always 0 (see `_block_idxs_avals`).
       idxs = tuple(
           None if idx is None else tuple(0 if i is None else i for i in idx)
           for idx in idxs
       )
-      with _sp_context(*scalar_prefetch):
+      with _sp_context(
+          *scalar_prefetch,
+          program_ids=program_ids,
+          extra_indices=extra_indices,
+      ):
         return idx_map(*idxs)
 
-    return jax.make_jaxpr(traced)(block_idxs_avals, scalar_prefetch_avals)
+    return jax.make_jaxpr(traced)(
+        block_idxs_avals,
+        scalar_prefetch_avals,
+        program_ids_avals,
+        extra_indices_avals,
+    )
 
   return fuser_utils.compare_jaxprs(to_jaxpr(idx_map1), to_jaxpr(idx_map2))
 
@@ -575,6 +627,9 @@ def _block_transforms_equal(
     block_idxs_avals: tuple[tuple[ShapedAbstractValue, ...], ...],
     scalar_prefetch_avals: tuple[ShapedAbstractValue, ...] = (),
     strict_mode: bool = True,
+    *,
+    grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ) -> bool:
   if bs1 is bs2:
     return True
@@ -589,6 +644,8 @@ def _block_transforms_equal(
           bs2.block_index_transform,
           block_idxs_avals,
           scalar_prefetch_avals,
+          grid_len=grid_len,
+          extra_index_maps=extra_index_maps,
       )
     return True
   return False
@@ -702,6 +759,7 @@ def _pull_block_transform(
     grid_len: int | None = None,
     strict_mode: bool = True,
     block_idxs_avals: tuple[Any, ...] | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ) -> tuple[
     tuple[BlockIndexTransform | None, ...],
     tuple[
@@ -711,6 +769,7 @@ def _pull_block_transform(
 ]:
   env: dict[core.Var, BlockIndexTransform | None] = {}
   scalar_prefetch_fn_env = {}
+  extra_index_maps_dict = extra_index_maps or {}
   scalar_prefetch_avals = tuple(
       v.aval for v, sp in zip(
           jaxpr.constvars,
@@ -764,6 +823,8 @@ def _pull_block_transform(
         out_usages=tuple(read_usage_env(v) for v in eqn.outvars),
         strict_mode=strict_mode,
         invars=tuple(eqn.invars),
+        grid_len=grid_len,
+        extra_index_maps=extra_index_maps_dict,
     )
     eqn_invar_usages = [
         read_usage_env(v) if not isinstance(v, core.Literal) else set()
@@ -794,6 +855,8 @@ def _pull_block_transform(
               env[v], in_block_transform, block_idxs_avals,
               scalar_prefetch_avals=scalar_prefetch_avals,
               strict_mode=strict_mode,
+              grid_len=grid_len,
+              extra_index_maps=extra_index_maps_dict,
           )
       ):
         in_block_transform = BlockIndexTransform(_illegal, _illegal)
@@ -826,6 +889,7 @@ def _pull_block_spec(
     scalar_prefetch_handler: Callable = _identity_scalar_prefetch_handler,
     grid_len: int | None = None,
     strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ) -> tuple[
     tuple[pallas_core.BlockSpec | pallas_core.NoBlockSpec, ...],
     tuple[dict[core.Var, pallas_core.BlockSpec], dict[int, Any]],
@@ -845,6 +909,7 @@ def _pull_block_spec(
           _block_idxs_avals(bs, v.aval.shape)
           for bs, v in zip(out_block_specs, jaxpr.outvars, strict=True)
       ),
+      extra_index_maps=extra_index_maps,
   )
 
   # apply accumulated block transforms to get final block specs
@@ -868,8 +933,10 @@ def make_kernel_function(
     read_usage_env,
     block_spec_env,
     scalar_prefetch_handler,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ):
   bs_env, scalar_prefetch_fn_env = block_spec_env
+  extra_index_maps_dict = extra_index_maps or {}
 
   def _read_block_spec(atom: core.Atom) -> pallas_core.BlockSpec | Any:
     if isinstance(atom, core.Literal):
@@ -951,6 +1018,7 @@ def make_kernel_function(
             in_block_specs=in_block_specs,
             out_block_specs=out_block_specs,
             out_usages=out_usages,
+            extra_index_maps=extra_index_maps_dict,
         )
         name_stack = (
             source_info_util.current_name_stack() + eqn.source_info.name_stack
@@ -2960,7 +3028,9 @@ def _call_jaxpr_eval_rule(
       jaxpr,
       ctx.out_block_specs,
       read_usage_env=read_usage_env,
+      grid_len=len(ctx.program_ids),
       strict_mode=False,
+      extra_index_maps=ctx.extra_index_maps,
   )
   kernel_fn = make_kernel_function(
       jaxpr,
@@ -2970,6 +3040,7 @@ def _call_jaxpr_eval_rule(
       read_usage_env,
       env,
       _identity_scalar_prefetch_handler,
+      extra_index_maps=ctx.extra_index_maps,
   )
   return kernel_fn(ctx.get_program_ids(), ctx.scalar_prefetch, *args)
 
@@ -3068,7 +3139,9 @@ def _call_jaxpr_pull_block_spec_rule(
       jaxpr,
       out_block_transforms,
       read_usage_env=read_usage_env,
+      grid_len=ctx.grid_len,
       strict_mode=ctx.strict_mode,
+      extra_index_maps=ctx.extra_index_maps,
   )
   return in_block_transforms
 
@@ -3213,6 +3286,7 @@ def push_pull_block_spec(
     *block_specs: Any,
     scalar_prefetch_handler: Any | None = None,
     grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
     **block_spec_kwargs: Any,
 ):
   """Pushes ``BlockSpecs`` forward through an output fusion, then pulls them back.
@@ -3230,6 +3304,8 @@ def push_pull_block_spec(
       ``make_scalar_prefetch_handler`` that selects this fusion's scalar
       prefetch values from the kernel's scalar prefetch inputs.
     grid_len: Optional number of grid dimensions in the enclosing kernel; see
+      ``pull_block_spec``.
+    extra_index_maps: Optional kernel-provided index maps; see
       ``pull_block_spec``.
     **block_spec_kwargs: ``BlockSpecs`` for the keyword kernel outputs
       ``**kwargs``.
@@ -3268,6 +3344,7 @@ def push_pull_block_spec(
         scalar_prefetch_handler=scalar_prefetch_handler,
         grid_len=grid_len,
         strict_mode=False,
+        extra_index_maps=extra_index_maps,
     )(values, *args, **kwargs)
     # A push-pull mismatch indicates an unsound output fusion.
     # For example, if a kernel outputs x and y of shape (64, 128) with
