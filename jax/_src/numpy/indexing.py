@@ -1754,8 +1754,12 @@ def put(a: ArrayLike, ind: ArrayLike, v: ArrayLike,
     v: array of values to put into the array.
     mode: string specifying how to handle out-of-bound indices. Supported values:
 
-      - ``"clip"`` (default): clip out-of-bound indices to the final index.
+      - ``None`` (default): indices are clamped to the range ``[-a.size, a.size - 1]``,
+        with negative indices counting from the end of the array.
+      - ``"clip"``: indices are clamped to the range ``[0, a.size - 1]``, i.e. negative
+        indices are clamped to ``0``.
       - ``"wrap"``: wrap out-of-bound indices to the beginning of the array.
+      - ``"raise"``: not supported by JAX.
 
     inplace: must be set to False to indicate that the input is not modified
       in-place, but rather a modified copy is returned.
