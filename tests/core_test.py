@@ -444,6 +444,39 @@ class CoreTest(jtu.JaxTestCase):
     jax.grad(f)(jnp.float16(1.0))
     self.assertRegex(x_repr, r"^Traced<float16\[\]>with<(JVP)|(Linearize)Trace>")
 
+  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", False)
+  def test_jaxpr_const_args_cache_keying(self):
+    const = np.ones((8,), dtype=np.int32)  # 32 bytes
+    closed_jaxpr = make_jaxpr(lambda x: x + const)(1)
+    jaxpr = closed_jaxpr.jaxpr
+
+    core.jaxpr_const_args.cache_clear()
+
+    # 1. With embedded_constants_max_bytes=0, const is hoisted.
+    with config.embedded_constants_max_bytes(0):
+      hoisted = core.jaxpr_const_args(jaxpr)
+      self.assertLen(hoisted, 1)
+      self.assertArraysEqual(hoisted[0][0], const)
+      info1 = core.jaxpr_const_args.cache_info()
+      self.assertEqual(info1.misses, 1)
+
+      # Unrelated config change does not thrash the cache.
+      curr_val = config.enable_checks.value
+      with config.enable_checks(not curr_val):
+        hoisted_again = core.jaxpr_const_args(jaxpr)
+        self.assertLen(hoisted_again, 1)
+        self.assertArraysEqual(hoisted_again[0][0], const)
+        info2 = core.jaxpr_const_args.cache_info()
+        self.assertEqual(info2.hits, 1)
+        self.assertEqual(info2.misses, 1)
+
+    # 2. Changing embedded_constants_max_bytes invalidates the cache (cache miss).
+    with config.embedded_constants_max_bytes(100):
+      embedded = core.jaxpr_const_args(jaxpr)
+      self.assertLen(embedded, 0)
+      info3 = core.jaxpr_const_args.cache_info()
+      self.assertEqual(info3.misses, 2)
+
 
 @jtu.with_config(jax_pprint_use_color=False)
 class JaxprTypeChecks(jtu.JaxTestCase):

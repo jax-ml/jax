@@ -159,6 +159,32 @@ class UtilTest(jtu.JaxTestCase):
     for _ in range(4097):
       reference_loop_generator(lambda x: x)
 
+  def test_weakref_lru_cache_callable_trace_context(self):
+    ctx_val = 1
+    def context_fn():
+      return ctx_val
+
+    calls = 0
+    @partial(weakref_lru_cache, trace_context_in_key=context_fn)
+    def fn(k):
+      nonlocal calls
+      calls += 1
+      return calls
+
+    class Key:
+      pass
+
+    k = Key()
+    self.assertEqual(fn(k), 1)
+    self.assertEqual(fn(k), 1)
+    self.assertEqual(calls, 1)
+
+    ctx_val = 2
+    self.assertEqual(fn(k), 2)
+    self.assertEqual(calls, 2)
+    self.assertEqual(fn(k), 2)
+    self.assertEqual(calls, 2)
+
   @parameterized.named_parameters(
       dict(weakref_count=weakref_count,
            testcase_name=f"_{weakref_count=}")
