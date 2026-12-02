@@ -75,6 +75,9 @@ JAX_SPECIAL_FUNCTION_RECORDS = [
         functools.partial(jtu.rand_uniform, low=-0.5, high=5.0), True
     ),
     op_record(
+        "cosm1", 1, float_dtypes, jtu.rand_default, True
+    ),
+    op_record(
         "gamma", 1, float_dtypes, jtu.rand_default, True
     ),
     op_record(
@@ -2959,6 +2962,243 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         rtol=0,
         atol=0,
     )
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testCosm1(self, dtype):
+    udt = np.dtype(f"u{np.dtype(dtype).itemsize}")
+    finfo = jnp.finfo(dtype)
+    tiny = float(finfo.tiny)
+
+    # Test small values (where cos(x) - 1 suffers catastrophic cancellation)
+    # and moderate/large values away from non-zero multiples of 2*pi against
+    # scipy.special.cosm1.
+    if dtype == np.float64:
+      pos = np.array([
+          1e-150, 1e-100, 1e-50, 1e-20, 1e-12, 1e-8, 1e-5, 1e-3, 1e-1,
+          0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 1e-14
+    elif dtype == np.float32:
+      pos = np.array([
+          1e-18, 1e-15, 1e-12, 1e-8, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1,
+          0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 1e-5
+    elif dtype == np.float16:
+      pos = np.array([
+          1e-3, 1e-2, 0.1, 0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0,
+          100.0,
+      ], dtype=dtype)
+      rtol = 1e-2
+    else:  # bfloat16
+      pos = np.array([
+          1e-18, 1e-15, 1e-10, 1e-5, 1e-3, 1e-2, 0.1, 0.5, 0.785, 1.0,
+          np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 2e-2
+    x = np.concatenate([np.array([0.0, -0.0], dtype=dtype), pos, -pos])
+    actual = lsp_special.cosm1(x)
+    expected = osp_special.cosm1(x.astype(np.float64)).astype(dtype)
+    self.assertDtypesMatch(actual, expected)
+    self.assertAllClose(actual, expected, rtol=rtol, atol=0)
+
+    # Near non-zero multiples of 2*pi, scipy.special.cosm1 falls back to
+    # cos(x) - 1 and loses precision; verify JAX remains accurate against
+    # the half-angle identity evaluated in float64.
+    two_pi_mults = np.array(
+        [2 * np.pi, -2 * np.pi, 4 * np.pi, -4 * np.pi, 100 * np.pi],
+        dtype=dtype,
+    )
+    two_pi_actual = lsp_special.cosm1(two_pi_mults)
+    s64 = np.sin(0.5 * two_pi_mults.astype(np.float64))
+    two_pi_expected = ((-2.0 * s64) * s64).astype(dtype)
+    self.assertAllClose(two_pi_actual, two_pi_expected, rtol=rtol, atol=0)
+
+    # Exact +0.0 at x = +-0.0.
+    zeros_in = np.array([0.0, -0.0], dtype=dtype)
+    zeros_out = np.asarray(lsp_special.cosm1(zeros_in))
+    self.assertDtypesMatch(zeros_out, zeros_in)
+    self.assertArraysEqual(
+        zeros_out.view(udt), np.array([0.0, 0.0], dtype=dtype).view(udt)
+    )
+
+    # Non-finite inputs return NaN.
+    non_finite = lsp_special.cosm1(
+        np.array([np.inf, -np.inf, np.nan], dtype=dtype)
+    )
+    self.assertTrue(np.all(np.isnan(np.asarray(non_finite))))
+
+    # Even symmetry, range [-2, 0], and FTZ boundary protection across finite
+    # inputs including tiny, underflow boundary, multiples of pi/2*pi, and fmax.
+    special_pos = np.array([
+        tiny,
+        math.sqrt(2.0 * tiny),
+        math.sqrt(3.0 * tiny),
+        math.sqrt(4.0 * tiny),
+        1e-4,
+        0.25,
+        math.pi / 4.0,
+        math.pi / 2.0,
+        math.pi,
+        2.0 * math.pi,
+        4.0 * math.pi,
+        100.0,
+        float(finfo.max),
+    ], dtype=dtype)
+    pos_out = np.asarray(lsp_special.cosm1(special_pos))
+    neg_out = np.asarray(lsp_special.cosm1(-special_pos))
+    self.assertArraysEqual(neg_out.view(udt), pos_out.view(udt))
+    self.assertTrue(np.all((pos_out >= -2.0) & (pos_out <= 0.0)))
+    # For |x| >= sqrt(3 * tiny), |cosm1(x)| is strictly above tiny (even after
+    # rounding to narrow dtypes) and must not flush to zero under FTZ.
+    self.assertTrue(
+        np.all(
+            pos_out[special_pos >= np.dtype(dtype).type(math.sqrt(3.0 * tiny))]
+            < 0.0
+        )
+    )
+
+    # Empty array preserves shape and dtype.
+    empty = np.empty((0,), dtype=dtype)
+    empty_out = lsp_special.cosm1(empty)
+    self.assertEqual(empty_out.shape, (0,))
+    self.assertEqual(empty_out.dtype, dtype)
+
+  def testCosm1DtypePromotionAndComplex(self):
+    # Integer, unsigned, and bool inputs promote to float matching jnp.cos.
+    for in_arr in [
+        np.array([0, 1, -2, 3], dtype=np.int32),
+        np.array([0, 1, 2, 3], dtype=np.uint8),
+        np.array([0, 1, 2, 3], dtype=np.uint32),
+        np.array([False, True], dtype=np.bool_),
+    ]:
+      out = lsp_special.cosm1(in_arr)
+      expected_dtype = jnp.cos(in_arr).dtype
+      self.assertEqual(out.dtype, expected_dtype)
+      self.assertAllClose(
+          out,
+          osp_special.cosm1(in_arr.astype(np.float64)).astype(expected_dtype),
+          rtol=1e-5,
+          atol=0,
+      )
+
+    # Weak-typed Python scalars under strict dtype promotion.
+    with jax.numpy_dtype_promotion("strict"):
+      for scalar in (0.5, 1):
+        out = lsp_special.cosm1(scalar)
+        self.assertEqual(out.dtype, jnp.cos(scalar).dtype)
+        self.assertAllClose(
+            out,
+            np.asarray(osp_special.cosm1(float(scalar)), dtype=out.dtype),
+            rtol=1e-5,
+            atol=0,
+        )
+
+    # Complex inputs are rejected (matching scipy.special.cosm1).
+    for complex_dtype in jtu.dtypes.complex:
+      with self.assertRaisesRegex(ValueError, "complex"):
+        lsp_special.cosm1(complex_dtype(1.0 + 1.0j))
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testCosm1Grads(self, dtype):
+    udt = np.dtype(f"u{np.dtype(dtype).itemsize}")
+    finfo = jnp.finfo(dtype)
+    tiny = float(finfo.tiny)
+
+    if dtype in (np.float32, np.float64):
+      x = np.array([-2.5, -0.5, 0.0, 0.25, 1.5, 3.0], dtype=dtype)
+      tol = 1e-2 if dtype == np.float32 else 1e-5
+      jtu.check_grads(
+          lsp_special.cosm1,
+          (x,),
+          order=2,
+          modes=["fwd", "rev"],
+          atol=tol,
+          rtol=tol,
+      )
+
+    grad_fn = jax.jit(jax.grad(lsp_special.cosm1))
+    hess_fn = jax.jit(jax.hessian(lsp_special.cosm1))
+    d3_fn = jax.jit(jax.grad(jax.grad(jax.grad(lsp_special.cosm1))))
+    jvp_fn = jax.jit(lambda x, t: jax.jvp(lsp_special.cosm1, (x,), (t,)))
+
+    # At +-0.0: d1 == -+0.0 (matching jnp.cos), d2 == -1, d3 == +-0.0.
+    for z, expected_d1, expected_d3 in (
+        (0.0, -0.0, 0.0),
+        (-0.0, 0.0, -0.0),
+    ):
+      xz = jnp.array(z, dtype=dtype)
+      self.assertArraysEqual(
+          np.asarray(grad_fn(xz)).view(udt),
+          np.array(expected_d1, dtype=dtype).view(udt),
+      )
+      self.assertEqual(float(hess_fn(xz)), -1.0)
+      self.assertArraysEqual(
+          np.asarray(d3_fn(xz)).view(udt),
+          np.array(expected_d3, dtype=dtype).view(udt),
+      )
+
+    # Verify exact 1st, 2nd, and 3rd derivatives (-sin(x), -cos(x), sin(x)),
+    # including at tiny x and x = pi/2 (no cancellation in 2nd deriv).
+    pts = [
+        tiny,
+        math.sqrt(tiny),
+        1e-4,
+        0.25,
+        math.pi / 4.0,
+        math.pi / 2.0,
+        math.pi,
+        2.0 * math.pi,
+        10.0,
+    ]
+    all_pts = jnp.array([*pts, *(-v for v in pts)], dtype=dtype)
+    d1 = np.asarray(jax.jit(jax.vmap(grad_fn))(all_pts))
+    d2 = np.asarray(jax.jit(jax.vmap(hess_fn))(all_pts))
+    d3 = np.asarray(jax.jit(jax.vmap(d3_fn))(all_pts))
+    if dtype in (dtypes.bfloat16, np.float16):
+      # Narrow floats evaluate and differentiate internally in float32; compare
+      # against float32 sin/cos cast back to dtype (exact and portable to ARM
+      # where sin(f32(+-2^-126)) flushes to +-0.0).
+      pts32 = all_pts.astype(jnp.float32)
+      self.assertAllClose(
+          d1, np.asarray((-jnp.sin(pts32)).astype(dtype)), rtol=0, atol=0
+      )
+      self.assertAllClose(
+          d2, np.asarray((-jnp.cos(pts32)).astype(dtype)), rtol=0, atol=0
+      )
+      self.assertAllClose(
+          d3, np.asarray(jnp.sin(pts32).astype(dtype)), rtol=0, atol=0
+      )
+    else:
+      self.assertAllClose(d1, np.asarray(-jnp.sin(all_pts)), rtol=0, atol=0)
+      self.assertAllClose(d2, np.asarray(-jnp.cos(all_pts)), rtol=0, atol=0)
+      self.assertAllClose(d3, np.asarray(jnp.sin(all_pts)), rtol=0, atol=0)
+
+    # Finite inputs must not trigger NaNs/Infs in forward or reverse mode.
+    finite_probe = jnp.array(
+        [0.0, -0.0, tiny, -tiny, 1.0, float(finfo.max), -float(finfo.max)],
+        dtype=dtype,
+    )
+    with jax.debug_nans(True), jax.debug_infs(True):
+      _ = jax.jit(lsp_special.cosm1)(finite_probe)
+      _ = jvp_fn(finite_probe, jnp.ones_like(finite_probe))
+      _ = jax.jit(jax.vmap(grad_fn))(finite_probe)
+      _ = jax.jit(jax.vmap(hess_fn))(finite_probe)
+      _ = jax.jit(jax.vmap(d3_fn))(finite_probe)
+
+    # Non-finite derivatives return NaN (matching jnp.cos), including concrete
+    # zero tangents, while symbolic-zero AD wrt unrelated args stays finite.
+    sym_grad = jax.jit(
+        jax.grad(lambda a, b: lsp_special.cosm1(a) + b, argnums=1)
+    )
+    for v in (np.inf, -np.inf, np.nan):
+      xv = jnp.array(v, dtype=dtype)
+      self.assertTrue(np.isnan(float(grad_fn(xv))))
+      self.assertTrue(np.isnan(float(hess_fn(xv))))
+      primal, tangent = jvp_fn(xv, jnp.array(0.0, dtype=dtype))
+      self.assertTrue(np.isnan(float(primal)))
+      self.assertTrue(np.isnan(float(tangent)))
+      self.assertEqual(float(sym_grad(xv, jnp.array(1.0, dtype=dtype))), 1.0)
 
 
 if __name__ == "__main__":

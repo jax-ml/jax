@@ -172,6 +172,7 @@ jax.scipy.special
    boxcox
    boxcox1p
    comb
+   cosm1
    dawsn
    digamma
    entr

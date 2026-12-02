@@ -22,6 +22,7 @@ from jax import lax
 from jax._src import config
 from jax._src import test_util as jtu
 import jax.numpy as jnp
+import jax.scipy as jsp
 from jax.tests.numerics import numerics_test_util as util
 import mpmath
 import numpy as np
@@ -148,6 +149,89 @@ def _sinc_ref(x: np.ndarray) -> np.ndarray:
   return np.where(
       x == 0, 1.0, np.where((r == 0) | np.isinf(x), 0.0, val)
   ).astype(np.float64)
+
+
+def _cosm1_ref(x: np.ndarray) -> np.ndarray:
+  # scipy.special.cosm1 falls back to cos(x) - 1 for |x| > pi/4, which suffers
+  # catastrophic cancellation near non-zero multiples of 2*pi. Use the exact
+  # half-angle identity -2 * sin(x / 2)^2 in float64 instead.
+  with np.errstate(all="ignore"):
+    x64 = x.astype(np.float64)
+    s = np.sin(0.5 * x64)
+    res = (-2.0 * s) * s
+    return np.where(x64 == 0.0, 0.0, res).astype(np.float64)
+
+
+def _mpmath_cosm1(x):
+  if mpmath.isnan(x) or mpmath.isinf(x):
+    return mpmath.nan
+  with mpmath.extraprec(40):
+    s = mpmath.sin(x / 2)
+    return -2 * s * s
+
+
+def _cosm1_interesting_points(dtype) -> list[float]:
+  dt = np.dtype(dtype).type
+  finfo = np.finfo(dtype)
+  tiny = float(finfo.tiny)
+  with np.errstate(all="ignore"):
+    min_sub = float(np.nextafter(dt(0.0), dt(1.0)))
+  # Underflow boundaries for -x^2 / 2 crossing smallest_normal and
+  # min_subnormal, including sqrt(3 * tiny) where naive -2 * (s * s) would
+  # prematurely flush s * s to zero under FTZ.
+  pos = [
+      math.sqrt(2.0 * min_sub),
+      math.sqrt(4.0 * min_sub),
+      math.sqrt(2.0 * tiny),
+      math.sqrt(3.0 * tiny),
+      math.sqrt(4.0 * tiny),
+      # Small-angle cancellation thresholds across bf16/f16/f32/f64 and
+      # Cephes's pi/4 threshold.
+      2.0**-4,
+      2.0**-6,
+      2.0**-8,
+      2.0**-12,
+      2.0**-13,
+      2.0**-24,
+      2.0**-26,
+      2.0**-27,
+      1e-30,
+      1e-150,
+      math.pi / 4.0,
+      # Non-zero multiples of 2*pi where cos(x) - 1 cancels.
+      *(2.0 * k * math.pi for k in (1, 2, 3, 4, 10, 100, 1000)),
+      *(math.ldexp(math.pi, k) for k in (11, 21, 31, 51)),
+  ]
+  pts = [sign * v for v in pos for sign in (-1.0, 1.0)]
+  # 2 * h for Gladman et al. worst-case sin inputs (since cosm1 calls sin(x/2)),
+  # plus exhaustive float32 worst-case inputs across CPU/GPU/TPU.
+  pts.extend(
+      2.0 * float.fromhex(h)
+      for h in (
+          "-0x1.f8b791cafcdefp+4",
+          "-0x1.0e16eb809a35dp+944",
+          "0x1.9eb7148f354d6p+21",
+          "-0x1.842d8ec8f752fp+21",
+          "0x1.4d84db080b9fdp+21",
+          "-0x1.07e4c92b5349dp+4",
+          "0x1.1031fb019618p-8",
+          "-0x1.11b624b546894p+9",
+          "-0x1.1c49ad613ff3bp+19",
+          "-0x1.f05ed802c1cc7p+5",
+      )
+  )
+  pts.extend(
+      sign * float.fromhex(h)
+      for h in (
+          "0x1.11afcep+16",  # GPU H100 float32 worst case (70063.8046875)
+          "0x1.816f8p+70",  # CPU float32 worst case (1.7775e+21)
+          "0x1.e2c964p+46",  # TPU v4/v5e/v5p float32 worst case
+          "0x1.c20b48p+90",  # TPU v6e float32 worst case
+          "0x1.494c9ap+113",  # TPU 7x float32 worst case
+      )
+      for sign in (-1.0, 1.0)
+  )
+  return pts
 
 
 def _sinpi_ref(x: np.ndarray) -> np.ndarray:
@@ -1338,8 +1422,78 @@ class Atan2piTest(jtu.JaxTestCase):
         self.assertTrue(np.isnan(float(gx)))
 
 
+@jtu.thread_unsafe_test_class()
+class Cosm1Test(jtu.JaxTestCase):
+
+  @jtu.run_on_devices("cpu")
+  def test_cosm1_ref(self):
+    # Verify that the float64 NumPy reference implementation _cosm1_ref matches
+    # _mpmath_cosm1 within a few float64 ULPs across random full-range inputs
+    # and explicit corner cases (zeros, infs, NaNs, tiny values, underflow
+    # boundaries, and multiples of 2*pi).
+    rng = jtu.rand_fullrange(self.rng())
+    random_x = rng((10_000,), np.float64)
+    tiny = float(np.finfo(np.float64).tiny)
+    special_vals = np.array([
+        0.0,
+        -0.0,
+        np.inf,
+        -np.inf,
+        np.nan,
+        math.sqrt(2.0 * tiny),
+        math.sqrt(3.0 * tiny),
+        1e-150,
+        -1e-150,
+        math.pi / 4.0,
+        math.pi / 2.0,
+        math.pi,
+        2.0 * math.pi,
+        -2.0 * math.pi,
+        4.0 * math.pi,
+        100.0 * math.pi,
+        1e6 * math.pi,
+        2.0 * float.fromhex("-0x1.0e16eb809a35dp+944"),
+    ])
+    finite_special = special_vals[np.isfinite(special_vals)]
+    special_x = np.concatenate([
+        special_vals,
+        np.nextafter(finite_special, np.inf),
+        np.nextafter(finite_special, -np.inf),
+    ])
+    x = np.concatenate([random_x, special_x])
+    with np.errstate(all="ignore"):
+      actual = _cosm1_ref(x)
+    expected = np.array(
+        [
+            util.eval_mpmath(_mpmath_cosm1, v.item(), dtype=np.float64)
+            for v in x
+        ],
+        dtype=object,
+    )
+    ulps = np.abs(util.ulp_diff(actual, expected, np.float64))
+    self.assertLessEqual(np.max(ulps), 2.0)
+
+  @parameterized.named_parameters(*DTYPE_PARAMS)
+  def test_cosm1_accuracy(self, dtype):
+    bounds = [
+        ("cpu", {f16: 1.0, f32: 2.0, f64: 2.0}),
+        ("gpu", {f16: 1.0, f32: 4.5, f64: 4.0}),
+        ([*TPU_EUPV1, "tpu_v5p", "tpu_v6e"], {f16: 1.0, f32: 7.0}),
+        ("tpu_7x", {f16: 1.0, f32: 6.5}),
+    ]
+    util.check_unary_precision(
+        self,
+        jsp.special.cosm1,
+        util.mpmath_reference(_mpmath_cosm1, _cosm1_ref),
+        dtype,
+        bounds=bounds,
+        interesting_points=_cosm1_interesting_points(dtype),
+    )
+
+
 util.register_benchmark(jnp.sin)
 util.register_benchmark(jnp.cos)
+util.register_benchmark(jsp.special.cosm1)
 util.register_benchmark(jnp.tan)
 util.register_benchmark(lax.sinpi)
 util.register_benchmark(lax.cospi)

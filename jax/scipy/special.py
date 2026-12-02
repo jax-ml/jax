@@ -24,6 +24,7 @@ from jax._src.scipy.special import (
   boxcox as boxcox,
   boxcox1p as boxcox1p,
   comb as comb,
+  cosm1 as cosm1,
   dawsn as dawsn,
   digamma as digamma,
   entr as entr,

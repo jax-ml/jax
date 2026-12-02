@@ -30,7 +30,7 @@ from jax._src import dtypes
 from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.numpy.ufuncs import isposinf, isneginf, sinc
-from jax._src.api import jit, jvp, vmap
+from jax._src.api import Inline, jit, jvp, vmap
 from jax._src.lax.double_word import two_sum
 from jax._src.lax.erf import (
     _erfcx_from_grad_large,
@@ -3678,6 +3678,69 @@ def sici_jvp(primals, tangents):
 
   tangent_out = (sin_term * t, cos_term * t)
   return primal_out, tangent_out
+
+
+@jit(inline=Inline.JAX_EARLY)
+def cosm1(x: ArrayLike) -> Array:
+  r"""Compute ``cos(x) - 1`` accurately for small ``x``.
+
+  JAX implementation of :obj:`scipy.special.cosm1`.
+
+  .. math::
+
+     \mathrm{cosm1}(x) = \cos(x) - 1 = -2 \sin^2\!\left(\frac{x}{2}\right)
+
+  Using the half-angle identity avoids catastrophic cancellation when ``x`` is
+  close to zero or near non-zero multiples of :math:`2\pi`.
+
+  Args:
+    x: arraylike, real-valued.
+
+  Returns:
+    array containing the values of ``cos(x) - 1``.
+
+  Notes:
+    ``cosm1`` does not support complex-valued inputs.
+
+  Numerical Precision:
+    For accuracy bounds, see :ref:`numerical-accuracy`.
+
+  Examples:
+    >>> x = jnp.array([0.0, 1e-4, 1e-8, jnp.pi])
+    >>> with jnp.printoptions(precision=4):
+    ...   print(jax.scipy.special.cosm1(x))
+    [ 0.e+00 -5.e-09 -5.e-17 -2.e+00]
+
+  See also:
+    - :func:`jax.numpy.cos`: cosine function
+    - :func:`jax.numpy.expm1`: accurate computation of ``exp(x) - 1``
+  """
+  (x,) = promote_args_inexact("cosm1", x)
+  if dtypes.issubdtype(x.dtype, np.complexfloating):
+    raise ValueError("cosm1 does not support complex-valued inputs.")
+  if dtypes.finfo(x.dtype).bits < 32:
+    return _cosm1(x.astype(np.float32)).astype(x.dtype)
+  return _cosm1(x)
+
+
+@custom_derivatives.custom_jvp
+def _cosm1(x: Array) -> Array:
+  s = lax.sin(lax.mul(_lax_const(x, 0.5), x))
+  # Compute (-2 * s) * s rather than -2 * (s * s) so that for |x| near
+  # sqrt(2 * tiny), s * s does not flush to zero under FTZ before the factor of
+  # 2 brings the result back into the normal range, and to avoid double
+  # rounding in the subnormal range when FTZ is disabled.
+  res = lax.mul(lax.mul(_lax_const(x, -2.0), s), s)
+  # (-2 * s) * s evaluates to -0.0 at x = +-0.0; select +0.0 at exact zero to
+  # match cos(+-0.0) - 1 and scipy.special.cosm1 while preserving IEEE-754 -0.0
+  # on negative underflow from tiny non-zero x.
+  return lax.select(lax.eq(x, _lax_const(x, 0.0)), lax.full_like(x, 0.0), res)
+
+
+@_cosm1.defjvp
+def _cosm1_jvp(primals, tangents):
+  (x,), (x_dot,) = primals, tangents
+  return _cosm1(x), lax.mul(x_dot, lax.neg(lax.sin(x)))
 
 
 def _expn1(x: Array, n: Array) -> Array:
