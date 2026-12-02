@@ -63,6 +63,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     shard_count = {
         "cpu": 8,
@@ -205,6 +206,7 @@ jax_multiplatform_test(
         "gpu_h100",
         "gpu_h100_x32",
         "gpu_b200",
+        "gpu_gb300",
     ],
     shard_count = 16,
     tags = [
@@ -283,6 +285,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 24,
@@ -315,6 +318,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     tags = [
@@ -337,6 +341,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100_x32",
         "gpu_b200",
+        "gpu_gb300",
     ],
     tags = [],
     deps = [
@@ -505,12 +510,22 @@ jax_multiplatform_test(
         "--num_processes=2",
         "--gpus_per_process=1",
     ],
+    backend_variant_args = {
+        # TODO(b/586216016): Re-enable multimem tests once fixed.
+        "gpu_gb300x2": if_oss(
+            [],
+            google_value = [
+                "--extra_test_args=--exclude_test_targets=PallasCallMultimem|test_semaphore_signal_collective_axes|test_semaphore_signal_multicast_collective_axes_warp_level",
+            ],
+        ),
+    },
     enable_backends = [],
     enable_configs = [
         # Need to use 2 physical GPUs since test checks P2P memory access unavailable with MIG
         # partitioning.
         "gpu_h100x2_full",
         "gpu_b200x2",
+        "gpu_gb300x2",
     ],
     env = {
         "MULTIPROCESS_TEST": "1",
@@ -534,6 +549,15 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "gpu_pallas_distributed_test",
     srcs = ["gpu_pallas_distributed_test.py"],
+    backend_variant_args = {
+        # TODO(b/586216016): Re-enable multimem tests once fixed.
+        "gpu_gb300x2": if_oss(
+            [],
+            google_value = [
+                "--exclude_test_targets=PallasCallMultimem|test_semaphore_signal_collective_axes|test_semaphore_signal_multicast_collective_axes_warp_level",
+            ],
+        ),
+    },
     config_tags_overrides = {
         "gpu_b200x2": {"ondemand": False},
     },
@@ -543,7 +567,7 @@ jax_multiplatform_test(
         # partitioning.
         "gpu_h100x2_full",
         "gpu_b200x2",
-        # "gpu_gb300x2",  # TODO(b/548528820): Re-enable this.
+        "gpu_gb300x2",
     ],
     tags = [
         "mosaic_gpu_test",
@@ -922,6 +946,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
@@ -942,7 +967,10 @@ jax_multiplatform_test(
     name = "mgpu_examples_test",
     srcs = ["mgpu_examples_test.py"],
     enable_backends = [],
-    enable_configs = ["gpu_b200"],
+    enable_configs = [
+        "gpu_b200",
+        "gpu_gb300",
+    ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
     tags = [
@@ -965,6 +993,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
@@ -1106,6 +1135,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 20,
