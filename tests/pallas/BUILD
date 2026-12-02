@@ -19,6 +19,7 @@ load(
     "jax_multiplatform_test",
     "jax_py_test",
     "py_deps",
+    "py_library",
 )
 
 licenses(["notice"])
@@ -1449,6 +1450,33 @@ jax_multiplatform_test(
         "//jax/experimental:pallas_fuser",
         "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_sc",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+py_library(
+    name = "tpu_pallas_mpmd_test_lib",
+    testonly = True,
+    srcs = ["tpu_pallas_mpmd_test.py"],
+    visibility = if_oss(
+        [],
+        google_value = ["//tests/pallas/google:__pkg__"],
+    ),
+    deps = [
+        "//jax",
+        "//jax/_src:config",
+        "//jax/_src:core",
+        "//jax/_src:hijax",
+        "//jax/_src:lax",
+        "//jax/_src:test_util",
+        "//jax/_src:tpu_custom_call",
+        "//jax/_src/lib",
+        "//jax/_src/pallas/fuser:fusible_dtype",
+        "//jax/experimental:pallas",
+        "//jax/experimental:pallas_fuser",
+        "//jax/experimental:pallas_tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
