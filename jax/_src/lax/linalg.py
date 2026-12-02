@@ -800,6 +800,9 @@ def linalg_sharding_rule(
     multiple_results, shape_rule, ranks, name, *avals, **kwargs
 ):
   output_shapes = shape_rule(*avals, **kwargs)
+  if all(a.sharding.mesh.empty for a in avals):
+    s = core.get_cur_mesh_sharding()
+    return [s] * len(output_shapes) if multiple_results else s
   batch_specs = []
   for i, (rank, aval) in enumerate(zip(ranks, avals)):
     spec = aval.sharding.spec
@@ -840,7 +843,7 @@ def linalg_primitive(result_dtype, accepted_dtypes, ranks, result_shape, name,
   shape_rule = partial(
       linalg_shape_rule, multiple_results, supports_batching, ranks,
       result_shape, name)
-  if sharding_rule is None and supports_batching:
+  if sharding_rule is None:
     sharding_rule = partial(
         linalg_sharding_rule, multiple_results, shape_rule, ranks, name)
   vma_rule = partial(linalg_vma_rule, multiple_results, shape_rule, name)
