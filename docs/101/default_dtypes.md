@@ -85,3 +85,9 @@ with jax.enable_x64(True):
 Use it sparingly: arrays created inside the context keep their 64-bit dtypes
 after it exits, but operations on them outside the context truncate the results
 back to 32 bits.
+
+## `float64` on TPU
+
+Enabling `jax_enable_x64` makes the `float64` dtype available. On TPU, float64
+is not backed by a true IEEE 64-bit floating point format, but rather is emulated via
+a pair of float32 values: refer to {ref}`tpu-float64` for details.
