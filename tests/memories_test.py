@@ -2033,7 +2033,7 @@ class SparsecoreOffloadTest(jtu.JaxTestCase):
     @compute_on(compute_type="tpu_sparsecore",
                  out_memory_spaces=jax.memory.Space.Device)
     def f_sc(operand, indices, updates):
-      return jax.lax.scatter(operand, indices, updates, dnums)
+      return jax.lax.scatter_mul(operand, indices, updates, dnums)
 
     inputs = (
         np.linspace(0, 1, 15677312).reshape(15677312),
