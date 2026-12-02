@@ -3198,6 +3198,50 @@ class VectorSubcoreTest(PallasSCTest):
 
     np.testing.assert_array_equal(kernel(x), x)
 
+  def test_o3_wrapped_vmem_row_index_copy(self):
+    if not jtu.is_libtpu_at_least("0.0.54"):
+      self.skipTest("Requires libtpu >= 0.0.54")
+    if self.USE_TC_TILING:
+      self.skipTest("Independent of TC tiling")
+
+    def body(x_hbm, o_hbm, b):
+      def trip(t, carry):
+        src = (t & 1) * 16
+        dst = 16 - src
+
+        def row(j, c):
+          k = (j >> 1) + (j & 1) * 6
+          pltpu.sync_copy(x_hbm.at[pl.ds(src + j, 1)], b.at[pl.ds(dst + k, 1)])
+          return c
+
+        return lax.fori_loop(0, 12, row, carry)
+
+      lax.fori_loop(0, 2, trip, 0)
+      pltpu.sync_copy(b, o_hbm)
+
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="c", subcore_axis_name="s", num_cores=1, num_subcores=1
+    )
+    kernel = pl.kernel(
+        body,
+        mesh=mesh,
+        out_type=jax.ShapeDtypeStruct((32, 128), jnp.int32),
+        scratch_types=[pltpu.VMEM((32, 128), jnp.int32)],
+        compiler_params=pltpu.CompilerParams(
+            opt_level=jax.experimental.mosaic.OptLevel.O3
+        ),
+    )
+    x = jnp.arange(32 * 128, dtype=jnp.int32).reshape(32, 128)
+    out = np.asarray(jax.jit(kernel)(x))
+    x_np = np.asarray(x)
+    expected = np.empty_like(x_np)
+    for j in range(12):
+      k = (j >> 1) + (j & 1) * 6
+      expected[k] = x_np[16 + j]
+      expected[16 + k] = x_np[j]
+    np.testing.assert_array_equal(out[:12], expected[:12])
+    np.testing.assert_array_equal(out[16:28], expected[16:28])
+
   @parameterized.parameters(jnp.int32, jnp.bfloat16, jnp.int16, jnp.int8)
   def test_broadcast_scalar_bool_mask(self, dtype):
     packing = 32 // jax.dtypes.itemsize_bits(dtype)
