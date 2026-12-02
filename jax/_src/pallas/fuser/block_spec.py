@@ -1473,6 +1473,7 @@ def _offset_indexer(
     slice_start,
     slice_size,
     skip_divisibility_check: bool = False,
+    negate: bool = False,
 ):
   _check_slice_alignment(
       bs,
@@ -1485,15 +1486,22 @@ def _offset_indexer(
 
   match bs:
     case None | pallas_core.Squeezed() | pallas_core.Element():
-      return indexer + slice_start
+      offset = slice_start
     case int() | pallas_core.Blocked():
-      block_size = pallas_core.get_block_size(bs)
       # indexer is a block index so we need to offset it by the block offset.
-      return indexer + slice_start // block_size
+      offset = slice_start // pallas_core.get_block_size(bs)
     case pallas_core.BoundedSlice():
-      return indexing.ds(indexer.start + slice_start, indexer.size)
+      # Negate inside _offset_indexer to avoid uint32 underflow or alignment
+      # mismatch on dynamic starts.
+      start = (
+          indexer.start - slice_start
+          if negate
+          else indexer.start + slice_start
+      )
+      return indexing.ds(start, indexer.size)
     case _:
       raise ValueError(f'Unsupported block size {bs}')
+  return indexer - offset if negate else indexer + offset
 
 
 @register_pull_block_spec_rule(lax.slice_p)
@@ -1555,28 +1563,22 @@ def _get_clamped_slice_starts(
     slice_sizes: tuple[int, ...],
     start_idx_offset: int = 2,
 ) -> tuple[Any, ...]:
-  # TODO(rdyro): Constant fold the static indices to skip scalar prefetch.
-  # Ref-write discharge `convert_element_type` makes start indices dynamic.
-  if ctx.scalar_prefetch_fn is not None:
+  start_invars = ctx.invars[start_idx_offset:]
+  if all(isinstance(invar, core.Literal) for invar in start_invars):
+    slice_starts = start_invars
+  else:
+    assert (
+        ctx.scalar_prefetch_fn is not None
+    ), 'All start indices must be static literals if scalar_prefetch_fn is None'
     slice_starts = ctx.scalar_prefetch_fn()
-    return tuple(
-        jnp.clip(start, 0, op_dim - size)
-        for start, op_dim, size in zip(
-            slice_starts, operand_shape, slice_sizes, strict=True
-        )
-    )
-
-  assert all(
-      isinstance(v, core.Literal) for v in ctx.invars[start_idx_offset:]
-  ), 'All start indices must be static literals if scalar_prefetch_fn is None'
-  slice_starts = tuple(v.val for v in ctx.invars[start_idx_offset:])
-  static_clamped_starts = tuple(
-      int(np.clip(np.asarray(start), 0, op_dim - size))
-      for start, op_dim, size in zip(
-          slice_starts, operand_shape, slice_sizes, strict=True
+  return tuple(
+      max(0, min(int(invar.val), op_dim - size))
+      if isinstance(invar, core.Literal)
+      else jnp.clip(start, 0, op_dim - size)
+      for invar, start, op_dim, size in zip(
+          start_invars, slice_starts, operand_shape, slice_sizes, strict=True
       )
   )
-  return static_clamped_starts
 
 
 @register_usage_rule(lax.dynamic_slice_p)
@@ -1710,8 +1712,12 @@ def _dynamic_update_slice_rule(
     bs = block_transform.block_shape
     for i in range(len(out_idx)):
       out_idx[i] = _offset_indexer(
-          bs[i], out_idx[i], -clamped_starts[i], update_shape[i],
+          bs[i],
+          out_idx[i],
+          clamped_starts[i],
+          update_shape[i],
           skip_divisibility_check=operand_shape[i] == update_shape[i],
+          negate=True,
       )
     return tuple(out_idx)
 

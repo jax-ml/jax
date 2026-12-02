@@ -3583,6 +3583,67 @@ class PushBlockSpecTest(parameterized.TestCase):
           lambda v, *, x: f(v, x), x=x_bs, grid_len=2
       )(jnp.zeros(v_shape), x=jnp.zeros(x_shape))
 
+  def test_sliced_ref_write_static_and_mixed_starts(self):
+    c = jnp.arange(48 * 256, dtype=jnp.float32).reshape(48, 256)
+    z = jnp.full((16, 256), 5.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((8, 128), lambda i, j, *_: (i, j))
+
+    # Static starts stay literal through state discharge (0 scalar prefetch).
+    g_static = jax.new_ref(c)
+    fn_s, _, sp_s, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: g_static.at[16:32, :].set(zv), z
+    )
+    self.assertEmpty(sp_s)
+    kfn_s, v_bs_s, _, _, (_, (o_bs_s,)) = block_spec_lib.push_pull_block_spec(
+        fn_s, z_bs, grid_len=2
+    )((c,), z)
+    self.assertEqual(v_bs_s, (pl.no_block_spec,))
+    self.assertEqual(o_bs_s.index_map(1, 0), (3, 0))
+    _, (extra_s,) = kfn_s((1, 0), (), (c[24:32, :128],), z[8:16, :128])
+    np.testing.assert_array_equal(extra_s, z[8:16, :128])
+
+    # Mixed dynamic + static-literal starts fold the static axis and subtract
+    # positive starts without uint32 underflow during DUS pull.
+    @jax.jit
+    def pull_mixed(c_, z_, off_):
+      g_dyn = jax.new_ref(c_)
+      def fus(zv):
+        g_dyn[pl.ds(off_, 16), :] = zv
+      fn_d, _, sp_d, _ = block_spec_lib.get_stateful_output_fusion_values(
+          fus, z_
+      )
+      self.assertLen(sp_d, 1)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      _, v_bs_d, _, _, (_, (o_bs_d,)) = block_spec_lib.push_pull_block_spec(
+          fn_d, z_bs, grid_len=2, scalar_prefetch_handler=sp_h
+      )((c_,), z_)
+      self.assertEqual(v_bs_d, (pl.no_block_spec,))
+      return o_bs_d.index_map(1, 0, (jax.new_ref(off_[None]),))
+
+    self.assertEqual(
+        tuple(int(x) for x in pull_mixed(c, z, jnp.int32(16))), (3, 0)
+    )
+
+    @jax.jit
+    def pull_uint32_dus(c_, z_, off_):
+      fn_u, _, sp_u, _ = block_spec_lib.get_stateful_output_fusion_values(
+          lambda zv: lax.dynamic_update_slice(c_, zv, (off_, jnp.uint32(0))),
+          z_,
+      )
+      self.assertLen(sp_u, 1)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      _, (_, z_bs_u), _ = block_spec_lib.pull_block_spec(
+          fn_u,
+          (pl.BlockSpec((8, 128), lambda i, j, *_: (i, j)), ()),
+          grid_len=2,
+          scalar_prefetch_handler=sp_h,
+      )((c_,), z_)
+      return z_bs_u.index_map(3, 0, (jax.new_ref(off_[None]),))
+
+    self.assertEqual(
+        tuple(int(x) for x in pull_uint32_dus(c, z, jnp.uint32(16))), (1, 0)
+    )
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

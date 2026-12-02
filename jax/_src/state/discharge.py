@@ -382,7 +382,16 @@ def _maybe_convert_to_dynamic_slice(
     if isinstance(i, indexing.Slice) and i.stride > 1:
       return None
 
-  _convert_i32 = lambda x: lax.convert_element_type(x, np.dtype("int32"))
+  # Keep in-range static ints as np.int32 so lax.dynamic_slice's static fast
+  # path does not stage convert_element_type ops.
+  def _convert_i32(x):
+    if (
+        isinstance(x, (int, np.integer))
+        and not isinstance(x, (bool, np.bool_))
+        and np.iinfo(np.int32).min <= int(x) <= np.iinfo(np.int32).max
+    ):
+      return np.int32(x)
+    return lax.convert_element_type(x, np.dtype("int32"))
   starts = tuple(
       _convert_i32(i.start) if isinstance(i, indexing.Slice)
       else _convert_i32(i) for i in indexer.indices
