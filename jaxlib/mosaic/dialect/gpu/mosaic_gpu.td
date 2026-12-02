@@ -32,9 +32,11 @@ include "mlir/IR/OpBase.td"
 def MosaicGPU_Dialect : Dialect {
   let name = "mosaic_gpu";
   let cppNamespace = "::mosaic_gpu";
-  let useDefaultTypePrinterParser = 1;
-  let useDefaultAttributePrinterParser = 1;
+  let hasTypes = 1;
+  let hasAttributes = 1;
   let useStrictPropertiesInAssemblyFormat = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 0;
 }
 
 class MosaicGPU_Type<string name, string mnemonic_, list<Trait> traits = []>
