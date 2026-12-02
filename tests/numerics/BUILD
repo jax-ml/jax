@@ -220,6 +220,7 @@ jax_multiplatform_test(
         "cpu": [
             "cpu:4",
             "noasan",  # Times out.
+            "notsan",  # Times out.
         ],
         "gpu": ["noasan"],  # Times out.
     },
