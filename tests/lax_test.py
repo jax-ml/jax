@@ -3088,6 +3088,14 @@ class LaxTest(jtu.JaxTestCase):
       tol = 1e-4
     self._CheckAgainstNumpy(np_fun, fun, args_maker, atol=tol, rtol=tol)
 
+  @jtu.sample_product(dtype=lax_test_util.complex_dtypes)
+  def testCumulativeLogSumExpComplex(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42942
+    x = np.array([-np.inf, -np.inf, 1.0, 2.0], dtype=dtype)
+    expected = np.logaddexp.accumulate(x.real).astype(dtype)
+    tol = 1e-3 if jtu.test_device_matches(["tpu"]) and dtype == np.complex64 else None
+    self.assertAllClose(lax.cumlogsumexp(x), expected, atol=tol, rtol=tol)
+
   @jtu.sample_product(
     shape=[(), (3,), (3, 4)],
     dtype=lax_test_util.float_dtypes,

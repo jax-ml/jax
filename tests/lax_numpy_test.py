@@ -6806,6 +6806,20 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
       self._CheckAgainstNumpy(jtu.promote_like_jnp(np_op), jnp.logaddexp2, args_maker, tol=tol)
       self._CompileAndCheck(jnp.logaddexp2, args_maker, rtol=tol, atol=tol)
 
+  @jtu.sample_product(
+      op_name=["logaddexp", "logaddexp2"],
+      dtype=complex_dtypes,
+  )
+  def testLogaddexpComplexInf(self, op_name, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42942
+    big = 0.6 * float(dtypes.finfo(dtype).max)
+    vals = np.array([-np.inf, 1.0, big, np.inf, np.nan], dtype=dtype)
+    actual = getattr(jnp, op_name)(vals[:, None], vals[None, :])
+    with np.errstate(invalid="ignore"):
+      expected = getattr(np, op_name)(vals.real[:, None], vals.real[None, :]).astype(dtype)
+    tol = 1e-3 if jtu.test_device_matches(["tpu"]) and dtype == np.complex64 else None
+    self.assertAllClose(actual, expected, atol=tol, rtol=tol)
+
   def testDefaultDtypes(self):
     self.assertEqual(jnp.bool_, np.bool_)
     self.assertEqual(jnp.int_, np.int64)
