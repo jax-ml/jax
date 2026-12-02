@@ -28,6 +28,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     {func}`jax.scipy.stats.truncnorm.isf` with forward-, reverse-, and
     higher-order differentiation, and added `bfloat16` and `float16` support
     across {mod}`jax.scipy.stats.truncnorm` (evaluated internally in `float32`).
+  * Added {func}`jax.scipy.special.betaincinv`, the inverse of the regularized
+    incomplete beta function in its last argument, with gradients with respect
+    to that argument only, like {func}`jax.scipy.special.betainc`.
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
