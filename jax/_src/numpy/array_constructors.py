@@ -188,9 +188,11 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
   # Fast path: if we're not actually doing any conversion, in many cases we
   # can call lax.stage to lift the value into the trace.
   if dtype is None and device is None and out_sharding is None and ndmin == 0:
-    # Fast path for eager array inputs and non-concrete tracers
+    # Fast path for eager array inputs and non-concrete ShapedArray tracers
     if isinstance(object, ArrayImpl) or (
-        isinstance(object, core.Tracer) and not core.is_concrete(object)
+        isinstance(object, core.Tracer)
+        and not core.is_concrete(object)
+        and isinstance(object.aval, core.ShapedArray)
     ):
       return lax._array_copy(object) if copy else object
     if isinstance(object, (int, float, complex, np.number)):
