@@ -333,6 +333,7 @@ nanobind_pywrap_extension(
     ],
     deps = [
         ":nb_class_ptr",
+        ":py_compat",
         ":pytree",
         ":reentrant_hash_map",
         ":weak_key_weak_value_cache",
