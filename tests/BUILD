@@ -72,8 +72,9 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",
+            "nomsan",
             "notsan",
-        ],
+        ],  # Times out.
         "gpu": ["noasan"],  # Times out.
         "tpu": [
             "noasan",
