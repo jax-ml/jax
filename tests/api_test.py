@@ -1732,6 +1732,49 @@ class APITest(jtu.JaxTestCase):
     assert api.value_and_grad(f, argnums=1)(1.0, 1.0, 1.0, flag=True) == (y, 2.0)
     assert api.value_and_grad(f, argnums=(2, 0))(1.0, 1.0, 1.0, flag=True) == (y, (3.0, 1.0))
 
+  @parameterized.named_parameters(
+      ("grad", lambda f, argnums: api.grad(f, argnums=argnums)),
+      ("value_and_grad",
+       lambda f, argnums: api.value_and_grad(f, argnums=argnums)),
+      ("fwd_and_bwd",
+       lambda f, argnums: api.fwd_and_bwd(f, argnums=argnums)[0]),
+      ("jacfwd", lambda f, argnums: api.jacfwd(f, argnums=argnums)),
+      ("jacrev", lambda f, argnums: api.jacrev(f, argnums=argnums)),
+      ("hessian", lambda f, argnums: api.hessian(f, argnums=argnums)),
+  )
+  def test_duplicate_argnums_error(self, transform):
+    # https://github.com/jax-ml/jax/issues/42952
+    def f(x, y):
+      if x is None or y is None:
+        raise AssertionError("f should not be called with a None argument.")
+      return 2.0 * x + y
+
+    x = jnp.array(4.0)
+    y = jnp.array(1.0)
+    msg = "must not contain duplicates"
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (0, 0))(x, y)
+    # Negative indices that alias a non-negative index are also duplicates.
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (1, -1))(x, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (-2, 0))(x, y)
+    # Unique argnums (in any order) still work.
+    transform(f, (1, 0))(x, y)
+    transform(f, (-1, 0))(x, y)
+
+  def test_value_and_grad_duplicate_argnums_does_not_call_fun(self):
+    # https://github.com/jax-ml/jax/issues/42952
+    calls = []
+
+    def f(x):
+      calls.append(x)
+      return 2 * x
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api.value_and_grad(f, argnums=(0, 0))(jnp.array(4.0))
+    self.assertEmpty(calls)
+
   @jtu.thread_unsafe_test()  # Concurrent cache eviction means we may retrace.
   def test_grad_of_jit(self):
     side = []
