@@ -1749,6 +1749,8 @@ def _dynamic_update_slice_shape_rule(operand, update, *start_indices):
   return operand.shape
 
 def _dynamic_update_slice_sharding_rule(operand, update, *start_indices):
+  if operand.sharding.mesh.empty and update.sharding.mesh.empty:
+    return core.get_cur_mesh_sharding()
   if operand.sharding != update.sharding:
     raise core.ShardingTypeError(
         "dynamic_update_slice operand sharding must be equal to update"

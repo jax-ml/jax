@@ -7787,6 +7787,20 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     out = jax.grad(g)(arr, update)
     self.assertEqual(out.sharding, arr.sharding)
 
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_dynamic_update_slice_empty_mesh(self, mesh):
+    s1 = NamedSharding(mesh_lib.empty_abstract_mesh, P(None))
+    s2 = NamedSharding(
+        mesh_lib.AbstractMesh(
+            (), (), abstract_device=AbstractDevice('cpu', None, 'cpu')),
+        P(None))
+    a1 = jax.ShapeDtypeStruct((16,), np.float32, sharding=s1)
+    a2 = jax.ShapeDtypeStruct((8,), np.float32, sharding=s2)
+    out_s = jax.jit(
+        lambda a, u: lax.dynamic_update_slice(a, u, (3,))
+    ).trace(a1, a2).out_info.sharding
+    self.assertEqual(out_s, NamedSharding(mesh.abstract_mesh, P(None)))
+
   def test_auto_axes_computation_follows_data(self):
     mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
     s = NamedSharding(mesh, P('x'))
