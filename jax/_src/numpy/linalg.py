@@ -2148,7 +2148,7 @@ def tensorsolve(a: ArrayLike, b: ArrayLike, axes: tuple[int, ...] | None = None)
   """
   a_arr, b_arr = ensure_arraylike("tensorsolve", a, b)
   if axes is not None:
-    a_arr = jnp.moveaxis(a_arr, axes, len(axes) * (a_arr.ndim - 1,))
+    a_arr = jnp.moveaxis(a_arr, axes, tuple(range(-len(axes), 0)))
   out_shape = a_arr.shape[b_arr.ndim:]
   if a_arr.shape[:b_arr.ndim] != b_arr.shape:
     raise ValueError("After moving axes to end, leading shape of a must match shape of b."

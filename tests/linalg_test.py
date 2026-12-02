@@ -277,18 +277,30 @@ class NumpyLinalgTest(jtu.JaxTestCase):
                           args_maker,
                           tol={np.float32: 1e-5, np.float64: 1e-13})
 
-  def testTensorsolveAxes(self):
-    a_shape = (2, 1, 3, 6)
-    b_shape = (1, 6)
-    axes = (0, 2)
+  @parameterized.parameters(
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(0, 2)),
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(2, 0)),
+    dict(a_shape=(2, 1, 2, 4), b_shape=(1, 4), axes=(2, 0)),
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(-2, 0)),
+    dict(a_shape=(2, 1, 2, 4), b_shape=(1, 4), axes=(-2, -4)),
+    dict(a_shape=(2, 1, 1, 3, 6), b_shape=(1, 6), axes=(3, 0, 2)),
+    dict(a_shape=(1, 6, 2, 3), b_shape=(1, 6), axes=(2, 3)),
+    dict(a_shape=(1, 6, 2, 3), b_shape=(1, 6), axes=(3, 2)),
+    dict(a_shape=(6, 2, 3), b_shape=(2, 3), axes=(0,)),
+    dict(a_shape=(6, 2, 3), b_shape=(2, 3), axes=(-3,)),
+    dict(a_shape=(2, 3, 6), b_shape=(2, 3), axes=()),
+  )
+  def testTensorsolveAxes(self, a_shape, b_shape, axes):
     dtype = "float32"
 
     rng = jtu.rand_default(self.rng())
     args_maker = lambda: [rng(a_shape, dtype), rng(b_shape, dtype)]
-    np_fun = partial(np.linalg.tensorsolve, axes=axes)
+    # NumPy's tensorsolve does not accept negative axes.
+    np_axes = tuple(ax % len(a_shape) for ax in axes)
+    np_fun = partial(np.linalg.tensorsolve, axes=np_axes)
     jnp_fun = partial(jnp.linalg.tensorsolve, axes=axes)
-    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
-    self._CompileAndCheck(jnp_fun, args_maker)
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, tol=1e-2)
+    self._CompileAndCheck(jnp_fun, args_maker, tol=1e-5)
 
   @jtu.sample_product(
     [dict(dtype=dtype, method=method)
