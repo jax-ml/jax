@@ -27,6 +27,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 #include <system_error>  // NOLINT
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1580,8 +1581,11 @@ absl::Status MosaicGpuInitialize(
     XLA_VLOG_DEVICE(6, device_ordinal)
         << "MosaicGpuInitialize processing buffer: " << i;
     se::DeviceAddressBase device_address = buffers[i].device_memory();
+    const bool is_symmetric = resources->symmetric_memory_parameters[i];
 
-    if (resources->symmetric_memory_parameters[i]) {
+    xla::SymmetricMemory* symmetric_memory = nullptr;
+    size_t offset = 0;
+    if (is_symmetric) {
       // The physical memory range contains several allocations
       // (for example we have separate allocations for the HLO module parameters
       // and temporary buffers). Each allocation can contain several HLO buffers
@@ -1589,9 +1593,9 @@ absl::Status MosaicGpuInitialize(
       // FindMultimemAddress returns the address of an allocation within which
       // a given buffer is located and the offset of this buffer. Since we are
       // mapping the allocation range to multimem address space we also need to
-      // substract the offset from the parameter base address to exchange the
+      // subtract the offset from the parameter base address to exchange the
       // addresses of allocation in which the parameter is located.
-      auto [symmetric_memory, offset] =
+      std::tie(symmetric_memory, offset) =
           collective_memory->FindSymmetricMemory(clique_key, device_address);
       if (symmetric_memory == nullptr) {
         return absl::InternalError(absl::StrFormat(
@@ -1611,38 +1615,28 @@ absl::Status MosaicGpuInitialize(
 
         parameter_multimem_addresses[i] = multimem_address.opaque();
       }
+    }
 
-      // Use the allocated memory allocation instead to correctly calculate
-      // the offset of the multimem parameter.
-      const size_t parameter_offset = i * clique_key.num_devices();
-      for (int device_rank = 0; device_rank < clique_key.num_devices();
-           ++device_rank) {
+    const size_t parameter_offset = i * clique_key.num_devices();
+    for (int device_rank = 0; device_rank < clique_key.num_devices();
+         ++device_rank) {
+      void* peer = nullptr;
+      size_t peer_size = 0;
+      if (is_symmetric) {
+        peer_size = device_address.size() + offset;
         if (device_rank == rank.value()) {
-          param_to_peers[parameter_offset + device_rank] =
-              se::DeviceAddressBase(
-                  SubtractOffset(device_address.opaque(), offset),
-                  device_address.size() + offset)
-                  .opaque();
+          // Use the base address of the enclosing allocation so that the
+          // offset of the multimem parameter is computed correctly.
+          peer = SubtractOffset(device_address.opaque(), offset);
         } else {
           // Peer address returns the address of XLA allocation on a peer
-          // device This address corresponds to the multimem address space.
+          // device. This address corresponds to the multimem address space.
           ASSIGN_OR_RETURN(
               se::DeviceAddressBase peer_address,
               symmetric_memory->peer_addr(xla::RankId(device_rank)));
-          param_to_peers[parameter_offset + device_rank] =
-              peer_address.opaque();
+          peer = peer_address.opaque();
         }
-        XLA_VLOG_DEVICE(7, device_ordinal)
-            << "MosaicGpuInitialize buffer: " << i << " device_address: ("
-            << device_address.opaque() << ", size: " << device_address.size()
-            << ") found peer [" << device_rank << "] address: ("
-            << param_to_peers[parameter_offset + device_rank]
-            << ", size: " << device_address.size() + offset << ")";
-      }
-    } else {
-      for (int device_rank = 0; device_rank < clique_key.num_devices();
-           ++device_rank) {
-        const size_t parameter_offset = i * clique_key.num_devices();
+      } else {
         std::optional<se::DeviceAddressBase> peer_address =
             collective_memory->FindPeerAddress(
                 clique_key, xla::RankId(device_rank), device_address);
@@ -1652,14 +1646,15 @@ absl::Status MosaicGpuInitialize(
               "in clique %s",
               i, device_rank, clique_key.ToString()));
         }
-        XLA_VLOG_DEVICE(7, device_ordinal)
-            << "MosaicGpuInitialize buffer: " << i << " device_address: ("
-            << device_address.opaque() << ", size: " << device_address.size()
-            << ") found peer [" << device_rank << "] address: ("
-            << peer_address->opaque() << ", size: " << peer_address->size()
-            << ")";
-        param_to_peers[parameter_offset + device_rank] = peer_address->opaque();
+        peer = peer_address->opaque();
+        peer_size = peer_address->size();
       }
+      XLA_VLOG_DEVICE(7, device_ordinal)
+          << "MosaicGpuInitialize buffer: " << i << " device_address: ("
+          << device_address.opaque() << ", size: " << device_address.size()
+          << ") found peer [" << device_rank << "] address: (" << peer
+          << ", size: " << peer_size << ")";
+      param_to_peers[parameter_offset + device_rank] = peer;
     }
   }
 
