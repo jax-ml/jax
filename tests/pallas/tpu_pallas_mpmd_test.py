@@ -31,6 +31,7 @@ from jax._src import tpu_custom_call
 from jax._src.lib.mlir import ir
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.state import primitives as state_primitives
+from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.experimental.pallas import tpu as pltpu
@@ -87,6 +88,36 @@ def _tpu_custom_call_configs(lowered) -> list[dict[str, object]]:
 
   lowered.compiler_ir().operation.walk(visit)
   return configs
+
+
+class DmaEffectTest(jtu.JaxTestCase):
+
+  @parameterized.product(
+      method=["start", "wait_recv", "wait_send"], shared_receiver=[False, True]
+  )
+  def test_shared_receive_semaphore_effect(self, method, shared_receiver):
+    data = pltpu.HBM((8, 128), jnp.int32)
+    dma_sem = pltpu.SemaphoreType.DMA(())
+
+    def transfer(src, dst, recv, send):
+      copy = pltpu.make_async_remote_copy(
+          src, dst, send, recv, device_id=0,
+          _unsafe_no_recv_sem_write_effect=shared_receiver,
+      )
+      getattr(copy, method)()
+
+    avals = (spec.get_ref_aval() for spec in (data, data, dma_sem, dma_sem))
+    jaxpr = jax.make_jaxpr(transfer)(*avals).jaxpr
+    src, dst, recv, send = jaxpr.invars
+    expected = {state_types.ReadEffect(src), state_types.WriteEffect(dst)}
+    if method != "wait_send":
+      effect = (
+          state_types.ReadEffect if shared_receiver else state_types.WriteEffect
+      )
+      expected.add(effect(recv))
+    if method != "wait_recv":
+      expected.add(state_types.WriteEffect(send))
+    self.assertSetEqual(jaxpr.effects, expected)
 
 
 # TODO(rdyro): A temporary workaround to avoid flakiness.
@@ -364,6 +395,60 @@ class MpmdAsyncTest(jtu.JaxTestCase):
         ],
     )(x)
     np.testing.assert_array_equal(out, x)
+
+  def test_async_copy_unsafe_no_recv_sem_write_effect(self):
+    tc = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
+    sc = plsc.ScalarSubcoreMesh(axis_name="sc", num_cores=1)
+    dma = pltpu.SemaphoreType.DMA(())
+    regular = pltpu.SemaphoreType.REGULAR(())
+    shape = (8, 128)
+    dtype = jnp.int32
+
+    def send(src, inbox, recv, request, marker, sem, scratch):
+      pl.semaphore_wait(request, 1, _unsafe_no_write_effect=True)
+      pltpu.async_remote_copy(
+          src, inbox, sem, recv, device_id={"tc": 0},
+          _unsafe_no_write_effect=True, _unsafe_no_recv_sem_write_effect=True,
+      ).wait_send()
+      scratch[0, 0] = 1
+      pltpu.async_copy(scratch, marker, sem).wait()
+
+    def receive(inbox, recv, request, out, sem, scratch):
+      pl.semaphore_signal(
+          request, 1, device_id={"sc": 0}, _unsafe_no_write_effect=True
+      )
+      pltpu.make_async_copy(
+          inbox, inbox, recv,
+          _unsafe_no_write_effect=True, _unsafe_no_recv_sem_write_effect=True,
+      ).wait()
+      pltpu.async_copy(inbox, scratch, sem).wait()
+      pltpu.async_copy(scratch, out, sem).wait()
+
+    @jax.jit(compiler_options=self.sc_mpmd_compiler_options)
+    def run(x):
+      inbox = jax.new_ref(
+          pltpu.with_memory_space_constraint(jnp.zeros_like(x), pltpu.HBM),
+          memory_space=pltpu.HBM,
+      )
+      recv = pl.kernel(lambda *_: None, mesh=tc, out_type=dma @ tc)(x)
+      request = pl.kernel(lambda *_: None, mesh=sc, out_type=regular @ sc)(x)
+      recv = jax.new_ref(recv, memory_space=pltpu.SEMAPHORE @ tc)
+      request = jax.new_ref(request, memory_space=pltpu.SEMAPHORE @ sc)
+      marker = pl.kernel(
+          send, mesh=sc, out_type=jax.ShapeDtypeStruct((1, 128), dtype),
+          scratch_types=[dma, pltpu.SMEM((1, 128), dtype)],
+          compiler_params=pltpu.CompilerParams(skip_device_barrier=True),
+      )(x, inbox, recv, request)
+      result = pl.kernel(
+          receive, mesh=tc, out_type=jax.ShapeDtypeStruct(shape, dtype),
+          scratch_types=[dma, pltpu.VMEM(shape, dtype)],
+      )(inbox, recv, request)
+      return result, marker[0, 0]
+
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    result, marker = run(x)
+    np.testing.assert_array_equal(result, x)
+    self.assertEqual(int(marker), 1)
 
 
 def _make_mpmd_async_variant(

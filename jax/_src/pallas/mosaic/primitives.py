@@ -225,6 +225,7 @@ class AsyncCopyDescriptor:
   device_id: MultiDimDeviceId | IntDeviceId | None
   device_id_type: primitives.DeviceIdType = primitives.DeviceIdType.MESH
   _unsafe_no_write_effect: bool = False
+  _unsafe_no_recv_sem_write_effect: bool = False
   _used: bool = dataclasses.field(
       default=False, init=False, compare=False, hash=False
   )
@@ -277,6 +278,7 @@ class AsyncCopyDescriptor:
         priority=priority,
         add=add,
         _unsafe_no_write_effect=self._unsafe_no_write_effect,
+        _unsafe_no_recv_sem_write_effect=self._unsafe_no_recv_sem_write_effect,
     )
 
   def wait(self):
@@ -299,6 +301,7 @@ class AsyncCopyDescriptor:
         *flat_args, tree=tree, device_id_type=self.device_id_type,
         is_wait_send=False,
         _unsafe_no_write_effect=self._unsafe_no_write_effect,
+        _unsafe_no_recv_sem_write_effect=self._unsafe_no_recv_sem_write_effect,
     )
 
   def wait_recv(self):
@@ -316,6 +319,7 @@ class AsyncCopyDescriptor:
         *flat_args, tree=tree, device_id_type=self.device_id_type,
         is_wait_send=True,
         _unsafe_no_write_effect=self._unsafe_no_write_effect,
+        _unsafe_no_recv_sem_write_effect=self._unsafe_no_recv_sem_write_effect,
     )
 
   def wait_send(self):
@@ -366,6 +370,7 @@ def _get_dma_effects(
     is_wait: bool = False,
     src_dst_swapped: bool = False,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
   n_src_transforms = len(_dma_tree_leaves(src_ref_aval))
   n_dst_transforms = len(_dma_tree_leaves(dst_ref_aval))
@@ -383,7 +388,12 @@ def _get_dma_effects(
       src_ref_aval, src_effect_cls, 0
   ) | _get_ref_effects(dst_ref_aval, dst_effect_cls, n_src_transforms)
   if dst_sem_aval is not None:
-    effs |= _get_ref_effects(dst_sem_aval, state.WriteEffect, dst_sem_index)
+    recv_sem_effect = (
+        state.ReadEffect
+        if _unsafe_no_recv_sem_write_effect and not src_dst_swapped
+        else state.WriteEffect
+    )
+    effs |= _get_ref_effects(dst_sem_aval, recv_sem_effect, dst_sem_index)
   # A wait never touches the semaphore in the `src_sem` slot. For `wait_read`
   # the args are pre-swapped, so the semaphore being awaited already sits in
   # the `dst_sem` slot and `src_sem` holds the untouched `dst_sem`; for
@@ -413,9 +423,10 @@ def _dma_is_high(*avals, **params):
 dma_start_p.is_high = _dma_is_high
 
 def _dma_start_to_lojax(
-    *args, tree, device_id_type, priority, add, _unsafe_no_write_effect: bool = False
+    *args, tree, device_id_type, priority, add, _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
-  del _unsafe_no_write_effect
+  del _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   src_ref, dst_ref, dst_sem, src_sem, device_id = _dma_unflatten(tree, args)
   src_ref_aval = jax_core.typeof(_get_ref(src_ref))
   dst_ref_aval = jax_core.typeof(_get_ref(dst_ref))
@@ -442,7 +453,8 @@ dma_start_p.to_lojax = _dma_start_to_lojax
 
 @dma_start_p.def_effectful_abstract_eval
 def _dma_start_abstract_eval(
-    *args, tree, device_id_type, priority, add, _unsafe_no_write_effect: bool = False
+    *args, tree, device_id_type, priority, add, _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
   del add
   if priority < 0:
@@ -478,6 +490,7 @@ def _dma_start_abstract_eval(
       device_id_aval,
       device_id_type,
       _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
   )
 
 def _dma_start_pp_eqn(eqn: jax_core.JaxprEqn,
@@ -507,10 +520,11 @@ jax_core.pp_eqn_rules[dma_start_p] = _dma_start_pp_eqn
 
 def dma_start_discharge_rule(
     ctx, *args, tree, device_id_type,
-    priority, add, _unsafe_no_write_effect: bool = False
+    priority, add, _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
   # Note: we ignore the DMA priority in discharge rules.
-  del priority, _unsafe_no_write_effect
+  del priority, _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   if add:
     raise NotImplementedError(
         "DMA partial discharge add=True not yet implemented.")
@@ -655,9 +669,10 @@ dma_wait_p.multiple_results = True
 dma_wait_p.is_high = _dma_is_high
 
 def _dma_wait_to_lojax(
-    *args, tree, device_id_type, is_wait_send: bool, _unsafe_no_write_effect: bool = False
+    *args, tree, device_id_type, is_wait_send: bool, _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
-  del _unsafe_no_write_effect
+  del _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   if is_wait_send:
     raise NotImplementedError(
         "wait_read/wait_send not implemented in LoJAX yet.")
@@ -686,7 +701,8 @@ dma_wait_p.to_lojax = _dma_wait_to_lojax
 
 @dma_wait_p.def_effectful_abstract_eval
 def _dma_wait_abstract_eval(
-    *args, tree, device_id_type, is_wait_send: bool, _unsafe_no_write_effect: bool = False
+    *args, tree, device_id_type, is_wait_send: bool, _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
   src_ref_aval, dst_ref_aval, dst_sem_aval, src_sem_aval, device_id_aval = (
       _dma_unflatten(tree, args)
@@ -716,6 +732,7 @@ def _dma_wait_abstract_eval(
       is_wait=True,
       src_dst_swapped=is_wait_send,
       _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
   )
 
 def _dma_wait_pp_eqn(eqn: jax_core.JaxprEqn,
@@ -746,9 +763,10 @@ def dma_wait_discharge_rule(
     device_id_type,
     is_wait_send: bool = False,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
   # TODO(b/370563115): perform ref update in dma_wait discharge rule instead of dma_start
-  del device_id_type, is_wait_send, _unsafe_no_write_effect
+  del device_id_type, is_wait_send, _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   _, dst_ref, dst_sem, _, _ = _dma_unflatten(tree, args)
   dst_ref, dst_ref_transforms = _get_ref_and_transforms(dst_ref)
   dst_sem, dst_sem_transforms = _get_ref_and_transforms(dst_sem)
@@ -802,6 +820,7 @@ def make_async_copy(
     *,
     src_sem=None,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ) -> AsyncCopyDescriptor:
   """Creates a description of an asynchronous copy operation.
 
@@ -812,6 +831,8 @@ def make_async_copy(
     src_sem: Optional semaphore tracking completion of the read from `src_ref`.
     _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
       `WriteEffect` on `dst_ref`.
+    _unsafe_no_recv_sem_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on `sem` for DMA start and destination waits.
 
   Returns:
     An AsyncCopyDescriptor.
@@ -824,6 +845,7 @@ def make_async_copy(
       None,
       primitives.DeviceIdType.MESH,
       _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
   )
 
 
@@ -836,6 +858,7 @@ def async_copy(
     priority: int = 0,
     add: bool = False,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ) -> AsyncCopyDescriptor:
   """Issues a DMA copying from src_ref to dst_ref."""
   copy_descriptor = make_async_copy(
@@ -844,6 +867,7 @@ def async_copy(
       sem,
       src_sem=src_sem,
       _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
   )
   copy_descriptor.start(priority=priority, add=add)
   return copy_descriptor
@@ -856,6 +880,9 @@ def make_async_remote_copy(
     recv_sem,
     device_id: MultiDimDeviceId | IntDeviceId | None,
     device_id_type: primitives.DeviceIdType | None = None,
+    *,
+    _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ) -> AsyncCopyDescriptor:
   """Creates a description of a remote copy operation.
 
@@ -875,6 +902,10 @@ def make_async_remote_copy(
       is typed as optional only because callers commonly hold it in an optional
       field, but `None` is rejected.
     device_id_type: The type of the device id.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on `dst_ref`.
+    _unsafe_no_recv_sem_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on `recv_sem` for DMA start and destination waits.
 
   Returns:
     An AsyncCopyDescriptor.
@@ -904,6 +935,8 @@ def make_async_remote_copy(
       send_sem,
       device_id,
       device_id_type=device_id_type,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
   )
 
 
@@ -914,10 +947,16 @@ def async_remote_copy(
     recv_sem,
     device_id,
     device_id_type: primitives.DeviceIdType | None = None,
+    *,
+    _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ) -> AsyncCopyDescriptor:
   """Issues a remote DMA copying from src_ref to dst_ref."""
-  copy_descriptor = make_async_remote_copy(src_ref, dst_ref, send_sem, recv_sem,
-                                           device_id, device_id_type)
+  copy_descriptor = make_async_remote_copy(
+      src_ref, dst_ref, send_sem, recv_sem, device_id, device_id_type,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
+      _unsafe_no_recv_sem_write_effect=_unsafe_no_recv_sem_write_effect,
+  )
   copy_descriptor.start()
   return copy_descriptor
 

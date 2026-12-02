@@ -652,8 +652,9 @@ def _dma_start_lowering_rule(
     priority: int,
     add: bool,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
-  del _unsafe_no_write_effect
+  del _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   src_ref, dst_ref, sem, src_sem, device_id = _dma_unflatten(
       tree, args
   )
@@ -770,8 +771,9 @@ def _dma_wait_lowering_rule(
     device_id_type: pallas_primitives.DeviceIdType,
     is_wait_send: bool = False,
     _unsafe_no_write_effect: bool = False,
+    _unsafe_no_recv_sem_write_effect: bool = False,
 ):
-  del _unsafe_no_write_effect
+  del _unsafe_no_write_effect, _unsafe_no_recv_sem_write_effect
   src_ref, dst_ref, sem, src_sem, device_id = _dma_unflatten(tree, args)
   src_aval, dst_aval, sem_aval, src_sem_aval, device_id_aval = _dma_unflatten(
       tree, ctx.avals_in
