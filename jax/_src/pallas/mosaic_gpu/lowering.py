@@ -4661,9 +4661,19 @@ def _delay_lowering(ctx: LoweringRuleContext, nanos):
 
 
 @register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Lane)
-@register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Warpgroup)
 def _reshard_lowering_rule(
     ctx, x, dst_sharding, concrete_mesh, reduction_order
 ):
-  del ctx, dst_sharding, concrete_mesh
+  del ctx, dst_sharding, concrete_mesh, reduction_order
+  return x
+
+
+@register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Warpgroup)
+def _reshard_lowering_rule_wg(
+    ctx, x, dst_sharding, concrete_mesh, reduction_order
+):
+  del dst_sharding, concrete_mesh, reduction_order
+  if not isinstance(x, ir.Value):
+    [x_aval] = ctx.avals_in
+    return _ensure_ir_value(x, x_aval.dtype)
   return x

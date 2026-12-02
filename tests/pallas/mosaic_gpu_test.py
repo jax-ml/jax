@@ -11676,6 +11676,37 @@ class DistributedTest(PallasTest):
       result = sharded_relu(x)
     np.testing.assert_array_equal(result, jnp.maximum(x, 0))
 
+  def test_reshard_scalar_literal(self):
+    mesh = jax.make_mesh(
+        (1, 1),
+        ("x", "y"),
+        axis_types=(sharding.AxisType.Explicit, sharding.AxisType.Explicit),
+    )
+
+    with jax.set_mesh(mesh):
+      s = jax.device_put(np.float32(0), sharding.PartitionSpec())
+
+      @jax.jit
+      @jax.shard_map(
+          in_specs=sharding.PartitionSpec(),
+          out_specs=sharding.PartitionSpec("x", "y"),
+      )
+      def f(s_shard):
+        def kernel(o_ref, o_smem):
+          o_smem[...] = jnp.broadcast_to(lax.full_like(s_shard, 1.0), (64, 64))
+          plgpu.commit_smem()
+          plgpu.copy_smem_to_gmem(o_smem, o_ref)
+          plgpu.wait_smem_to_gmem(0)
+
+        return self.kernel(
+            kernel,
+            out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32),
+            scratch_types=dict(o_smem=plgpu.SMEM((64, 64), jnp.float32)),
+        )()
+
+      result = f(s)
+    np.testing.assert_array_equal(result, np.ones((64, 64), dtype=np.float32))
+
 
 class DistributedWGTest(
     DistributedTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
