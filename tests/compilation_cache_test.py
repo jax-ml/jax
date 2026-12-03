@@ -40,6 +40,7 @@ from jax._src import compilation_cache as cc
 from jax._src import compiler
 from jax._src import config
 from jax._src import distributed
+from jax._src.interpreters import mlir
 from jax._src import monitoring
 from jax._src import path as pathlib
 from jax._src import test_util as jtu
@@ -702,17 +703,20 @@ class CompilationCacheTest(CompilationCacheTestCase):
     # during the call if (and only if) the GIL is released.
     # The default simplified-constants handling hoists closed-over
     # constants into executable arguments, which would leave the constant
-    # out of the serialized executable, so lowering runs with it disabled.
-    # The constant must also be non-uniform: an all-ones array could be
-    # reduced by XLA to a scalar broadcast, leaving Serialize() too short
-    # to observe. np.arange values cannot be folded that way.
+    # out of the serialized executable. Lower with hoisting disabled
+    # explicitly: the LoweringParameters default is frozen at import
+    # time, so the config flag cannot change it afterwards. The constant
+    # must also be non-uniform: an all-ones array could be reduced by
+    # XLA to a scalar broadcast, leaving Serialize() too short to
+    # observe. np.arange values cannot be folded that way.
     # Only the loaded binding is exercised here: it is the one the
     # persistent cache calls, and the unloaded C++ Executable has no
     # Python accessor in the jit flow (Client.compile is its only
     # producer); its binding is fixed with the identical pattern.
     big = np.arange(2 ** 26, dtype=np.float32)
-    with config.use_simplified_jaxpr_constants(False):
-      compiled = jax.jit(lambda x: x + big).lower(0.).compile()
+    compiled = (jax.jit(lambda x: x + big).trace(0.).lower(
+        _private_parameters=mlir.LoweringParameters(
+            hoist_constants_as_args=False)).compile())
     loaded = compiled.runtime_executable()
 
     ticks = []
@@ -732,7 +736,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
     finally:
       stop.set()
       thread.join()
-    self.assertGreater(len(serialized), 0)
+    self.assertGreater(len(serialized), 2 ** 26)
     during = [t for t in ticks if start <= t <= end]
     self.assertGreaterEqual(len(during), 3)
     # Serializing twice must give identical bytes.
