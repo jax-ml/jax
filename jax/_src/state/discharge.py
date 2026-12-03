@@ -701,7 +701,11 @@ def _optimization_barrier_discharge_rule(
 def _addupdate_discharge(x, val, idx, tree):
   from jax._src.numpy import lax_numpy  # pyrefly: ignore[missing-import]
 
-  transforms = list(tree_util.tree_unflatten(tree, idx))
+  # Drop trivial indexers (e.g. [:]) before the multi-indexer check below.
+  transforms = [
+      t for t in tree_util.tree_unflatten(tree, idx)
+      if not (isinstance(t, indexing.NDIndexer) and _is_trivial_indexer(t))
+  ]
   if any(isinstance(t, BitcastTransform) for t in transforms):
     raise NotImplementedError(
         "`addupdate` (`+=`) is not supported on bitcast views. Use explicit"
@@ -744,9 +748,7 @@ def _addupdate_discharge(x, val, idx, tree):
     val = lax_numpy.broadcast_to(val, trailing_reshapes[-1].shape)
     val = lax.reshape(val, indexer.get_indexer_shape())
 
-  if _is_trivial_indexer(indexer):
-    x_updated = x_reshaped + val
-  elif maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
+  if maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
     starts, sizes, squeeze_dims = maybe_slice
     x_old = lax_slicing.dynamic_slice(x_reshaped, starts, sizes)
     val = lax.expand_dims(val, squeeze_dims)
