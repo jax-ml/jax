@@ -17,6 +17,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * Setting configuration option `jax_embedded_constants_max_bytes=-1` now
+    embeds all closed-over constants in the lowered HLO code (disabling hoisting
+    constants as executable arguments). Use this instead of
+    `jax_use_simplified_jaxpr_constants=False`. See {ref}`constants-note` for
+    details.
   * Added configuration option `jax_allowed_constants_max_bytes` to enforce an
     upper limit on the size of closed-over constants in lowered code. Constants
     whose size exceeds this limit raise an error identifying the source
