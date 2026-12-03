@@ -545,6 +545,38 @@ class LayoutInferenceTest(parameterized.TestCase):
     ):
       mgpu.infer_layout(self.module)
 
+  @parameterized.parameters([False, True])
+  def test_expand_shape_raises_if_tiling_rank_exceeds_tileable_rank(
+      self, annotate
+  ):
+    shape, expanded_shape = (64, 64), (2, 32, 64)
+    elt_ty, smem = ir.BF16Type.get(), mgpu.utils.smem()
+
+    with ir.InsertionPoint(self.module.body):
+      ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
+      expanded_ty = ir.MemRefType.get(expanded_shape, elt_ty, memory_space=smem)
+      acc, lhs, rhs = undefs(ir.VectorType.get(shape, elt_ty), ref_ty, ref_ty)
+      if annotate:
+        transforms = transforms_attr(tiling=(8, 32), swizzle=64)
+        rhs = mgpu.dialect.with_transforms(rhs, transforms)
+      else:
+        mgpu.dialect.WGMMAOp(acc, lhs, rhs)
+      # Only the last dimension is tileable after the expansion.
+      memref.ExpandShapeOp(
+          result=expanded_ty,
+          src=rhs,
+          reassociation=[[0, 1], [2]],
+          output_shape=[],
+          static_output_shape=expanded_shape,
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Failed to infer a possible set of layouts: all candidate tilings"
+        r" .* have higher rank than the maximum tileable rank \(1\)\.",
+    ):
+      mgpu.infer_layout(self.module)
+
   def test_infer_vector_concat_layout(self):
     shape1, shape2 = (64, 32), (128, 32)
     layout = mgpu.WGMMA_LAYOUT

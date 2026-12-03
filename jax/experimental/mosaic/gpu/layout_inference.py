@@ -2689,6 +2689,8 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, constraint in divides_per_var.items():
     candidates = candidates_per_var[var]
+    if not candidates:
+      continue
     multiple = constraint.tiling_multiple
     if any(cs.Divides(c, multiple).holds() for c in candidates):
       continue
@@ -2696,6 +2698,34 @@ def _check_unsatisfiable_divisibility_constraints(
     # At this point we know that the contradiction for `var` within the `system`
     # exist. We attempt to fetch the troublesome value site to build a localized
     # error message.
+    candidate_tilings = list(dict.fromkeys(cand.tiling for cand in candidates))
+    if all(len(tiling) > len(multiple) for tiling in candidate_tilings):
+      culprit_op = ctx.op_for_constraint.get(constraint)
+      if culprit_op is None:
+        # `ctx.op_for_constraint` only maps original per-op constraints created
+        # before `saturate_divides_constraints_for_equal_vars`, so propagated or
+        # merged `Divides` constraints are not keys in it (and a merged
+        # `Divides` may originate from multiple ops).
+        # Since  `merge_divides_constraints` truncates to `min(len(d0), len(d1))`
+        # any original `Divides` for equivalent vars defining the same len(multiple)
+        # was responsible for capping the rank of the candidate tiling.
+        equal_vars = cs.compute_transitively_equal_vars(system)
+        equiv_vars = {var, *equal_vars.get(var, ())}
+        culprit_op = next(
+            (
+              op for c, op in ctx.op_for_constraint.items()
+              if isinstance(c, cs.Divides) and c.expr in equiv_vars and len(c.tiling_multiple) == len(multiple)
+            ),
+            var.key.operation,
+        )
+      tilings_str = ", ".join(str(t) for t in candidate_tilings)
+      msg = (
+          "Failed to infer a possible set of layouts: all candidate tilings"
+          f" ({tilings_str}) have higher rank than the maximum tileable rank"
+          f" ({len(multiple)})."
+      )
+      raise _construct_value_error_with_op_stacktrace(msg, culprit_op)
+
     def transfer_ops():
       for vs in [var.key] + ctx.value_sites_for_variable.get(var, []):
         if isinstance(vs, ValueSite) and isinstance(
@@ -2704,10 +2734,7 @@ def _check_unsatisfiable_divisibility_constraints(
           yield vs.operation
 
     for op in transfer_ops():
-      for cand in candidates:
-        # TODO(olechwierowicz): If only len(multiple) < len(tiling) candidates
-        # are present we should raise too.
-        tiling = cand.tiling
+      for tiling in candidate_tilings:
         if len(tiling) > len(multiple):
           continue
         # None of the tiling candidates satisfy the constraint. Here
@@ -2828,7 +2855,7 @@ def diagnose_unsatisfiable_system(
   if not isinstance(saturated_system, cs.Unsatisfiable):
     _check_unsatisfiable_divisibility_constraints(ctx, saturated_system)
 
-  # TODO(bchetioui): add more error diagnostics.
+  # TODO(bchetioui,olechwierowicz): add more error diagnostics.
   raise ValueError(
       "Failed to infer a possible set of layouts. This should only happen if "
       "user-provided layout casts are unsatisfiable. To dump the constraint "
