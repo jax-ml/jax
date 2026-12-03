@@ -48,6 +48,7 @@ from jax._src.pallas.mosaic.interpret.params import InterpretParams
 from jax._src.state import discharge as state_discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
+from jax._src.state import types as state_types
 from jax._src.typing import Array
 from jax._src.util import (
     safe_map,
@@ -1280,6 +1281,108 @@ def semaphore_wait(
   return token
 
 
+@fail_on_exception
+def _dma_wait_batch_dma_wait(
+    token, device_id, local_core_id, sem_id, size, source_info=None
+):
+  size_int = int(size)
+  if size_int < 0:
+    raise ValueError(
+        f'wait_dma_batch byte size must be non-negative, got {size_int}.'
+    )
+  if size_int == 0:
+    return token
+  return dma_wait.__wrapped__(
+      token, device_id, local_core_id, sem_id, size_int, source_info=source_info
+  )
+
+
+@fail_on_exception
+def _dma_wait_batch_semaphore_wait(
+    token, device_id, local_core_id, sem_id, value, source_info=None
+):
+  value_int = int(value)
+  if value_int < 0:
+    raise ValueError(
+        f'wait_dma_batch amount must be non-negative, got {value_int}.'
+    )
+  if value_int == 0:
+    return token
+  return semaphore_wait.__wrapped__(
+      token,
+      device_id,
+      local_core_id,
+      sem_id,
+      value_int,
+      source_info=source_info,
+  )
+
+
+def _resolve_transformed_sem(sem_val: Any) -> Any:
+  if not isinstance(sem_val, state.TransformedRef):
+    return sem_val
+  if sem_val.multiref:
+    transform = sem_val.transforms[0]
+    if not isinstance(transform, state_types.SelectTransform):
+      raise NotImplementedError(
+          f'Unsupported multiref transform in dma_wait_batch: {transform}'
+      )
+    branch_vals = [_resolve_transformed_sem(r) for r in sem_val.ref]
+    return jnp.stack(branch_vals)[transform.idx]
+  return state_discharge.transform_array(sem_val.ref, sem_val.transforms)
+
+
+def _scaled_dma_wait_bytes(
+    num_elems: Any, base_dtype: Any, dst_dtype: Any
+) -> Any:
+  base_bits = jax.dtypes.itemsize_bits(base_dtype)
+  dst_bits = jax.dtypes.itemsize_bits(dst_dtype)
+  # Match DMA.data_size (base_elems * base_dtype.itemsize), which stores
+  # subbyte elements as 1 numpy byte each when base_bits < itemsize * 8.
+  if base_bits == base_dtype.itemsize * 8:
+    if dst_bits >= 8:
+      return num_elems * (dst_bits // 8)
+    return (num_elems * dst_bits) // 8
+  if dst_bits >= base_bits:
+    return num_elems * ((dst_bits // base_bits) * base_dtype.itemsize)
+  return ((num_elems * dst_bits) // base_bits) * base_dtype.itemsize
+
+
+def _transformed_ref_dma_wait_size(ref_val: Any, ref_aval: Any) -> Any:
+  if not isinstance(ref_val, state.TransformedRef):
+    assert isinstance(ref_aval, state.AbstractRef)
+    return math.prod(ref_aval.shape) * ref_aval.dtype.itemsize
+  if ref_val.multiref:
+    transform = ref_val.transforms[0]
+    if not isinstance(transform, state_types.SelectTransform):
+      raise NotImplementedError(
+          f'Unsupported multiref transform in dma_wait_batch: {transform}'
+      )
+    assert isinstance(ref_aval, state.TransformedRef) and ref_aval.multiref
+    branch_sizes = [
+        _transformed_ref_dma_wait_size(rv, ra)
+        for rv, ra in zip(ref_val.ref, ref_aval.ref)
+    ]
+    if branch_sizes and all(
+        isinstance(s, (int, np.integer))
+        and not isinstance(s, bool)
+        and int(s) == int(branch_sizes[0])
+        for s in branch_sizes
+    ):
+      return int(branch_sizes[0])
+    return jnp.stack(
+        [jnp.asarray(s, dtype=jnp.int32) for s in branch_sizes]
+    )[transform.idx]
+  assert isinstance(ref_aval, state.TransformedRef)
+  base_aval = ref_aval.ref
+  assert isinstance(base_aval, state.AbstractRef)
+  transformed_aval = state.transform_type(ref_val.transforms, base_aval)
+  assert isinstance(transformed_aval, state.AbstractRef)
+  return _scaled_dma_wait_bytes(
+      math.prod(transformed_aval.shape), base_aval.dtype, transformed_aval.dtype
+  )
+
+
 _SEMAPHORE = mosaic_core.MemorySpace.SEMAPHORE
 _HBM = mosaic_core.MemorySpace.HBM
 _ANY = pallas_core.MemorySpace.ANY
@@ -1750,6 +1853,45 @@ def _interpret_jaxpr(
             state_discharge.transform_array(dst_sem, dst_sem_transforms),
             math.prod(read_shape) * read_dtype.itemsize,
         )
+        out = []
+
+      elif prim is mosaic_primitives.dma_wait_batch_p:
+        invals = deferred_invals()
+        if eqn.params['has_amount']:
+          *dma_invals, amount = invals
+          _, _, dst_sem, _, _ = mosaic_primitives._dma_unflatten(
+              eqn.params['tree'], dma_invals
+          )
+          token = callback.io_callback(
+              functools.partial(
+                  _dma_wait_batch_semaphore_wait, source_info=eqn.source_info
+              ),
+              TOKEN_SHAPE_DTYPE,
+              token,
+              ctx.device_id,
+              ctx.local_core_id,
+              _resolve_transformed_sem(dst_sem),
+              amount,
+          )
+        else:
+          _, dst, dst_sem, _, _ = mosaic_primitives._dma_unflatten(
+              eqn.params['tree'], invals
+          )
+          _, dst_aval, _, _, _ = mosaic_primitives._dma_unflatten(
+              eqn.params['tree'], [v.aval for v in eqn.invars]
+          )
+          wait_bytes = _transformed_ref_dma_wait_size(dst, dst_aval)
+          token = callback.io_callback(
+              functools.partial(
+                  _dma_wait_batch_dma_wait, source_info=eqn.source_info
+              ),
+              TOKEN_SHAPE_DTYPE,
+              token,
+              ctx.device_id,
+              ctx.local_core_id,
+              _resolve_transformed_sem(dst_sem),
+              wait_bytes,
+          )
         out = []
 
       elif prim is mosaic_primitives.get_barrier_semaphore_p:

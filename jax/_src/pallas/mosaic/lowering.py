@@ -5970,6 +5970,78 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
   )
 
 
+@register_lowering_rule(tpu_primitives.dma_wait_batch_p)
+def _dma_wait_batch_lowering_rule(
+    ctx: LoweringRuleContext,
+    *args,
+    tree,
+    device_id_type: primitives.DeviceIdType,
+    has_amount: bool = False,
+):
+  del device_id_type
+  kernel_type = ctx.lowering_context.kernel_type
+  if has_amount:
+    *dma_args, amount = args
+    *dma_avals, _ = ctx.avals_in
+    *dma_block_shapes, _ = ctx.block_shapes
+    _, _, sem, _, _ = _dma_unflatten(tree, dma_args)
+    _, _, sem_aval, _, _ = _dma_unflatten(tree, dma_avals)
+    _, _, sem_block_shape, _, _ = _dma_unflatten(tree, dma_block_shapes)
+    if (
+        isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace)
+        and sem_aval.memory_space.mesh.core_type != kernel_type
+    ):
+      raise ValueError(
+          "wait_dma_batch can only await semaphores attached to the local"
+          f" core ({kernel_type}), got {sem_aval.memory_space.mesh.core_type}."
+      )
+
+    def _sem_wait_batch(sem_ref) -> list[ir.Value]:
+      tpu.sem_wait(sem_ref, amount)
+      return []
+
+    return lower_with_transformed_refs(
+        _sem_wait_batch,
+        [sem],
+        [sem_aval],
+        [sem_block_shape],
+        kernel_type=kernel_type,
+    )
+
+  src, dst, sem, _, _ = _dma_unflatten(tree, args)
+  src_aval, dst_aval, sem_aval, _, _ = _dma_unflatten(tree, ctx.avals_in)
+  block_shapes = _dma_unflatten(tree, ctx.block_shapes)
+  if (
+      isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace)
+      and sem_aval.memory_space.mesh.core_type != kernel_type
+  ):
+    raise ValueError(
+        "wait_dma_batch can only await semaphores attached to the local core"
+        f" ({kernel_type}), got {sem_aval.memory_space.mesh.core_type}."
+    )
+
+  def _dma_wait_batch(src_ref, dst_ref, sem_ref) -> list[ir.Value]:
+    tpu.wait_dma(
+        source=src_ref,
+        target=dst_ref,
+        source_semaphore=None,
+        target_semaphore=sem_ref,
+        device_id=None,
+        core_id=None,
+        subcore_id=None,
+        wait_target=True,
+    )
+    return []
+
+  return lower_with_transformed_refs(
+      _dma_wait_batch,
+      [src, dst, sem],
+      [src_aval, dst_aval, sem_aval],
+      block_shapes[:3],
+      kernel_type=kernel_type,
+  )
+
+
 def lower_with_transformed_refs(
     f,
     args,

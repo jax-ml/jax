@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Hashable, Mapping, Sequence
 import dataclasses
 import logging
+import math
 from typing import Any
 
 import jax
@@ -920,6 +921,402 @@ def async_remote_copy(
                                            device_id, device_id_type)
   copy_descriptor.start()
   return copy_descriptor
+
+
+@dataclasses.dataclass(frozen=True)
+class DmaWaitBatchEffect(effects.Effect):
+  pass
+
+
+dma_wait_batch_effect = DmaWaitBatchEffect()
+effects.control_flow_allowed_effects.add_type(DmaWaitBatchEffect)
+effects.custom_derivatives_allowed_effects.add_type(DmaWaitBatchEffect)
+pl_core.kernel_local_effects.add_type(DmaWaitBatchEffect)
+
+
+dma_wait_batch_p = jax_core.Primitive("dma_wait_batch")
+dma_wait_batch_p.multiple_results = True
+dma_wait_batch_p.is_high = _dma_is_high
+
+
+def _dma_wait_batch_to_lojax(
+    *args, tree, device_id_type, has_amount: bool = False
+):
+  del args, tree, device_id_type, has_amount
+  raise NotImplementedError("dma_wait_batch not implemented in LoJAX yet.")
+
+
+dma_wait_batch_p.to_lojax = _dma_wait_batch_to_lojax
+
+
+def _unwrap_memory_space(memory_space: Any) -> Any:
+  if isinstance(memory_space, pl_core.CoreMemorySpace):
+    return memory_space.memory_space
+  return memory_space
+
+
+def _is_static_dim(dim: Any) -> bool:
+  return isinstance(dim, (int, jnp.integer)) and not isinstance(dim, bool)
+
+
+def _shapes_compatible_for_wait_dma(
+    src_shape: Sequence[Any], dst_shape: Sequence[Any]
+) -> bool:
+  if len(src_shape) != len(dst_shape):
+    return False
+  return all(
+      (_is_static_dim(s) == _is_static_dim(d))
+      and (not _is_static_dim(s) or int(s) == int(d))
+      for s, d in zip(src_shape, dst_shape)
+  )
+
+
+@dma_wait_batch_p.def_effectful_abstract_eval
+def _dma_wait_batch_abstract_eval(
+    *args, tree, device_id_type, has_amount: bool = False
+):
+  if has_amount:
+    *dma_args, amount_aval = args
+  else:
+    dma_args, amount_aval = args, None
+  src_ref_aval, dst_ref_aval, dst_sem_aval, src_sem_aval, device_id_aval = (
+      _dma_unflatten(tree, dma_args)
+  )
+  for ref_aval in (src_ref_aval, dst_ref_aval):
+    if not isinstance(ref_aval, (state.AbstractRef, state.TransformedRef)):
+      raise ValueError(
+          "wait_dma_batch source/destination arguments must be Refs."
+      )
+    ref_ms = _unwrap_memory_space(ref_aval.memory_space)
+    if (
+        jnp.issubdtype(ref_aval.dtype, pl_core.semaphore_dtype)
+        or ref_ms == tpu_core.MemorySpace.SEMAPHORE
+    ):
+      raise ValueError(
+          "wait_dma_batch source/destination arguments cannot be semaphore"
+          " Refs."
+      )
+    if isinstance(ref_ms, tpu_core.AccMemorySpace):
+      raise ValueError(
+          "wait_dma_batch source/destination arguments cannot be accumulator"
+          " Refs."
+      )
+  if src_sem_aval is not None or device_id_aval is not None:
+    raise ValueError(
+        "wait_dma_batch does not support source semaphores or remote"
+        " device_id."
+    )
+  if not isinstance(dst_sem_aval, (state.AbstractRef, state.TransformedRef)):
+    raise ValueError("Expected the semaphore to be a reference.")
+  sem_ms = _unwrap_memory_space(dst_sem_aval.memory_space)
+  if sem_ms is not None and sem_ms != tpu_core.MemorySpace.SEMAPHORE:
+    raise ValueError(
+        "Expected semaphore reference in SEMAPHORE memory space, got"
+        f" {dst_sem_aval.memory_space}."
+    )
+  if dst_sem_aval.shape:
+    raise ValueError(
+        "Cannot wait on a non-()-shaped semaphore:"
+        f" {dst_sem_aval.shape}"
+    )
+  if amount_aval is not None:
+    if not isinstance(amount_aval, jax_core.ShapedArray):
+      raise ValueError(
+          "wait_dma_batch amount must be a scalar int32 array, got"
+          f" {amount_aval}."
+      )
+    if amount_aval.shape:
+      raise ValueError(
+          "wait_dma_batch amount must be a scalar, got shape"
+          f" {amount_aval.shape}."
+      )
+    if amount_aval.dtype != jnp.dtype("int32"):
+      raise ValueError(
+          f"wait_dma_batch amount must be int32, got {amount_aval.dtype}."
+      )
+    if jnp.issubdtype(dst_sem_aval.dtype, tpu_core.dma_semaphore):
+      raise ValueError(
+          "wait_dma_batch with explicit amount requires a regular or barrier"
+          " semaphore, not a DMA semaphore."
+      )
+    allowed_semaphore_types = {
+        pl_core.semaphore,
+        pl_core.barrier_semaphore,
+        pl_core.SEMAPHORE_INTERPRET_DTYPE,
+    }
+  else:
+    if src_ref_aval.dtype != dst_ref_aval.dtype:
+      raise ValueError(
+          "wait_dma_batch source and destination dtypes must match, got"
+          f" {src_ref_aval.dtype} and {dst_ref_aval.dtype}."
+      )
+    if not _shapes_compatible_for_wait_dma(
+        src_ref_aval.shape, dst_ref_aval.shape
+    ):
+      raise ValueError(
+          "wait_dma_batch source and destination shapes must match, got"
+          f" {src_ref_aval.shape} and {dst_ref_aval.shape}."
+      )
+    allowed_semaphore_types = {
+        tpu_core.dma_semaphore,
+        pl_core.SEMAPHORE_INTERPRET_DTYPE,
+    }
+  if not any(
+      jnp.issubdtype(dst_sem_aval.dtype, t) for t in allowed_semaphore_types
+  ):
+    raise ValueError(
+        "wait_dma_batch requires a DMA semaphore (or a regular/barrier"
+        " semaphore with an explicit int32 amount)."
+    )
+  effs = _get_dma_effects(
+      src_ref_aval,
+      dst_ref_aval,
+      dst_sem_aval,
+      src_sem_aval,
+      device_id_aval,
+      device_id_type,
+      is_wait=True,
+      src_dst_swapped=False,
+  )
+  dst_sem_index = len(_dma_tree_leaves(src_ref_aval)) + len(
+      _dma_tree_leaves(dst_ref_aval)
+  )
+  effs |= _get_ref_effects(dst_sem_aval, state.ReadEffect, dst_sem_index)
+  return [], effs | {dma_wait_batch_effect}
+
+
+def _dma_wait_batch_pp_eqn(
+    eqn: jax_core.JaxprEqn,
+    context: jax_core.JaxprPpContext,
+    settings: jax_core.JaxprPpSettings,
+):
+  del settings
+  invars = eqn.invars
+  tree = eqn.params["tree"]
+  has_amount = eqn.params["has_amount"]
+  dma_invars = invars[:-1] if has_amount else invars
+  _, ref, sem, _, _ = _dma_unflatten(tree, dma_invars)
+  parts = [
+      pp.text("dma_wait_batch"),
+      pp.text(" "),
+      sp.pp_ref_transforms(context, ref),
+      pp.text(" "),
+      sp.pp_ref_transforms(context, sem),
+  ]
+  if has_amount:
+    parts.extend([pp.text(" "), jax_core.pp_var(invars[-1], context)])
+  return pp.concat(parts)
+
+
+jax_core.pp_eqn_rules[dma_wait_batch_p] = _dma_wait_batch_pp_eqn
+
+
+def _transformed_ref_num_elements(ref_val: Any, ref_aval: Any) -> Any:
+  if not isinstance(ref_val, state.TransformedRef):
+    assert isinstance(ref_aval, state.AbstractRef)
+    return math.prod(ref_aval.shape)
+  if ref_val.multiref:
+    transform = ref_val.transforms[0]
+    if not isinstance(transform, state_types.SelectTransform):
+      raise NotImplementedError(
+          f"Unsupported multiref transform in dma_wait_batch: {transform}"
+      )
+    assert isinstance(ref_aval, state.TransformedRef) and ref_aval.multiref
+    branch_sizes = [
+        _transformed_ref_num_elements(rv, ra)
+        for rv, ra in zip(ref_val.ref, ref_aval.ref)
+    ]
+    if branch_sizes and all(
+        _is_static_dim(s) and int(s) == int(branch_sizes[0])
+        for s in branch_sizes
+    ):
+      return int(branch_sizes[0])
+    clamped = [
+        jnp.asarray(
+            jnp.minimum(s, pl_core.SEMAPHORE_MAX_VALUE), dtype=jnp.int32
+        )
+        for s in branch_sizes
+    ]
+    return jnp.stack(clamped)[transform.idx]
+  assert isinstance(ref_aval, state.TransformedRef)
+  transformed_aval = state.transform_type(ref_val.transforms, ref_aval.ref)
+  assert isinstance(transformed_aval, state.AbstractRef)
+  return math.prod(transformed_aval.shape)
+
+
+def _dma_wait_batch_discharge_rule(
+    ctx,
+    *args,
+    tree,
+    device_id_type,
+    has_amount: bool = False,
+):
+  del device_id_type
+  if has_amount:
+    *dma_args, amount = args
+    dma_in_avals = ctx.in_avals[:-1]
+    dma_should_discharge = ctx.should_discharge[:-1]
+    wait_count = amount.astype(pl_core.SEMAPHORE_INTERPRET_DTYPE)
+  else:
+    dma_args = args
+    dma_in_avals = ctx.in_avals
+    dma_should_discharge = ctx.should_discharge
+    wait_count = None
+
+  _, dst_ref_arg, dst_sem_arg, _, _ = _dma_unflatten(tree, dma_args)
+  src_ref_aval, dst_ref_aval, dst_sem_aval, src_sem_aval, device_id_aval = (
+      _dma_unflatten(tree, dma_in_avals)
+  )
+
+  should_discharge_unflattened = _dma_unflatten(tree, dma_should_discharge)
+  if not any(_dma_tree_leaves(should_discharge_unflattened[2])):
+    return (None,) * len(ctx.in_avals), []
+  if isinstance(dst_sem_arg, state.TransformedRef) and dst_sem_arg.multiref:
+    raise NotImplementedError(
+        "Discharging dma_wait_batch with a multiref semaphore is not"
+        " supported."
+    )
+
+  dst_sem, dst_sem_transforms = _get_ref_and_transforms(dst_sem_arg)
+  num_sem_transforms = len(_dma_tree_leaves(dst_sem_aval)) - 1
+  if wait_count is None:
+    num_elems = _transformed_ref_num_elements(dst_ref_arg, dst_ref_aval)
+    copy_size = jnp.minimum(num_elems, pl_core.SEMAPHORE_MAX_VALUE)
+    wait_count = jnp.array(copy_size, dtype=pl_core.SEMAPHORE_INTERPRET_DTYPE)
+  sem_value = primitives._transform_semaphore(
+      dst_sem, dst_sem_transforms, _get_ref(dst_sem_aval)
+  )
+  _, new_sem = state_discharge.transform_swap_array(
+      dst_sem, dst_sem_transforms, sem_value[...] - wait_count
+  )
+  new_vals = (None,) * len(_dma_tree_leaves(src_ref_aval))
+  new_vals += (None,) * len(_dma_tree_leaves(dst_ref_aval))
+  new_vals += (new_sem,)
+  new_vals += (None,) * num_sem_transforms
+  new_vals += (None,) * len(_dma_tree_leaves(src_sem_aval))
+  new_vals += (None,) * len(_dma_tree_leaves(device_id_aval))
+  if has_amount:
+    new_vals += (None,)  # amount
+  assert len(new_vals) == len(ctx.in_avals), (
+      f"{len(new_vals), new_vals} != {len(ctx.in_avals)}"
+  )
+  return new_vals, []
+
+
+state_discharge.register_discharge_rule(dma_wait_batch_p)(
+    _dma_wait_batch_discharge_rule
+)
+
+
+def _canonicalize_wait_amount(amount: int | jax.Array) -> jax.Array:
+  if isinstance(
+      amount, (state.AbstractRef, state.TransformedRef, jax_core.Ref)
+  ) or (
+      isinstance(amount, jax_core.Tracer)
+      and isinstance(amount.aval, state.AbstractRef)
+  ):
+    raise ValueError(
+        "wait_dma_batch amount must be an int32 scalar array or int, not a Ref."
+    )
+  if isinstance(amount, bool):
+    raise ValueError("wait_dma_batch amount must be an int32 scalar, got bool.")
+  max_i32 = int(jnp.iinfo(jnp.int32).max)
+  if isinstance(amount, int):
+    if amount < 0 or amount > max_i32:
+      raise ValueError(
+          f"wait_dma_batch amount must be in [0, {max_i32}], got {amount}."
+      )
+    return jnp.asarray(amount, dtype=jnp.int32)
+  if isinstance(amount, (float, complex)):
+    raise ValueError(
+        "wait_dma_batch amount must be an int32 scalar, got"
+        f" {type(amount).__name__}."
+    )
+  is_concrete = not isinstance(amount, jax_core.Tracer)
+  amount_arr = jnp.asarray(amount)
+  if not jnp.issubdtype(amount_arr.dtype, jnp.integer):
+    raise ValueError(
+        "wait_dma_batch amount must be an int32 scalar, got"
+        f" {amount_arr.dtype}."
+    )
+  if amount_arr.shape:
+    raise ValueError(
+        f"wait_dma_batch amount must be a scalar, got shape {amount_arr.shape}."
+    )
+  if is_concrete and dtypes.is_weakly_typed(amount):
+    val = int(amount.item() if hasattr(amount, "item") else amount)
+    if val < 0 or val > max_i32:
+      raise ValueError(
+          f"wait_dma_batch amount must be in [0, {max_i32}], got {val}."
+      )
+    return jnp.asarray(val, dtype=jnp.int32)
+  if amount_arr.dtype != jnp.dtype("int32"):
+    raise ValueError(
+        f"wait_dma_batch amount must be int32, got {amount_arr.dtype}."
+    )
+  if is_concrete:
+    val = int(amount.item() if hasattr(amount, "item") else amount)
+    if val < 0:
+      raise ValueError(
+          f"wait_dma_batch amount must be non-negative, got {val}."
+      )
+  return amount_arr
+
+
+def wait_dma_batch(
+    src_ref,
+    dst_ref,
+    sem,
+    *,
+    amount: int | jax.Array | None = None,
+) -> None:
+  """Waits in a single hardware wait for a batch of local DMAs or signals.
+
+  When ``sem`` is a DMA semaphore (``amount is None``), waits once for the
+  aggregate byte footprint of ``dst_ref`` across all prior local DMAs enqueued
+  onto ``sem``, lowering to a single Mosaic ``tpu.wait_dma`` operation. When
+  ``sem`` is a regular or barrier semaphore with an explicit ``amount``, lowers
+  to a single ``tpu.sem_wait`` operation while still attaching read/write
+  ordering effects on ``src_ref`` and ``dst_ref``.
+
+  Supported on TensorCore (``CoreType.TC``) and in TPU interpret mode.
+
+  Args:
+    src_ref: Source data ``Ref`` (or transformed ``Ref``) representing the
+      source memory space and layout of the batched transfer. Must match the
+      shape and dtype of ``dst_ref`` when ``amount`` is ``None``. Cannot be a
+      semaphore or accumulator ``Ref``.
+    dst_ref: Destination data ``Ref`` (or transformed ``Ref``) whose byte
+      footprint determines the total DMA wait size when ``amount`` is ``None``.
+      Cannot be a semaphore or accumulator ``Ref``.
+    sem: Scalar (rank-0) local semaphore ``Ref`` (or transformed ``Ref``) in
+      ``SEMAPHORE`` memory space to wait on. Must be a DMA semaphore when
+      ``amount`` is ``None``, or a regular/barrier semaphore when ``amount`` is
+      provided.
+    amount: Optional non-negative scalar ``int32`` wait count for a regular or
+      barrier semaphore. Must be ``None`` when waiting on a DMA semaphore.
+
+  Raises:
+    ValueError: If references, memory spaces, semaphore dtype/rank,
+      shapes/dtypes, or ``amount`` fail validation.
+  """
+  flat_args, tree = _dma_flatten(src_ref, dst_ref, sem, None, None)
+  if amount is not None:
+    amount_arr = _canonicalize_wait_amount(amount)
+    dma_wait_batch_p.bind(
+        *flat_args,
+        amount_arr,
+        tree=tree,
+        device_id_type=primitives.DeviceIdType.MESH,
+        has_amount=True,
+    )
+  else:
+    dma_wait_batch_p.bind(
+        *flat_args,
+        tree=tree,
+        device_id_type=primitives.DeviceIdType.MESH,
+        has_amount=False,
+    )
 
 
 get_barrier_semaphore_p = jax_core.Primitive('get_barrier_semaphore')
