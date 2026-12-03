@@ -1387,16 +1387,6 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   ifrt::Shape ifrt_shape(shape);
   ifrt::MemoryKind ifrt_memory_kind = GetMemoryKind(sharding);
 
-  std::vector<ShardFn> shard_fns;
-  shard_fns.reserve(src_shards.size());
-  for (int i = 0; i < src_shards.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(
-        ShardFn shard,
-        MakeShardFn(src_shards[i], ifrt_client, dst_devices->devices()[i],
-                    ifrt_memory_kind, options));
-    shard_fns.push_back(std::move(shard));
-  }
-
   ifrt::ShardingRef ifrt_sharding;
   ABSL_ASSIGN_OR_RETURN(ifrt_sharding,
                         GetIfrtHloSharding(sharding, ifrt_shape));
@@ -1406,6 +1396,26 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   // cases to reduce the number of host buffers to obtain.
   bool is_fully_replicated = ifrt_sharding->IsFullyReplicated();
 
+  // Only convert once when every shard is the same non-PyArray Python object.
+  bool single_shared_host_buffer =
+      is_fully_replicated && src_shards.size() > 1 &&
+      src_shards[0].type().ptr() != PyArray::type().ptr() &&
+      std::all_of(src_shards.begin() + 1, src_shards.end(),
+                  [first = src_shards[0].ptr()](nb::handle h) {
+                    return h.ptr() == first;
+                  });
+
+  std::vector<ShardFn> shard_fns;
+  int64_t num_shard_fns = single_shared_host_buffer ? 1 : src_shards.size();
+  shard_fns.reserve(num_shard_fns);
+  for (int64_t i = 0; i < num_shard_fns; ++i) {
+    ABSL_ASSIGN_OR_RETURN(
+        ShardFn shard,
+        MakeShardFn(src_shards[i], ifrt_client, dst_devices->devices()[i],
+                    ifrt_memory_kind, options));
+    shard_fns.push_back(std::move(shard));
+  }
+
   nb::gil_scoped_release gil_release;
 
   // Whether to build an IFRT array from host buffers as a single batch. We do
@@ -1413,18 +1423,27 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   bool should_batch = true;
 
   std::vector<Shard> shards;
-  shards.reserve(shard_fns.size());
-  for (int64_t i = 0; i < shard_fns.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[i])());
-    if (shard.is_ifrt_array()) {
-      // If any shard is an IFRT array, we should assemble shards.
-      should_batch = false;
-    }
-    if (dst_devices->devices()[i]->IsAddressable()) {
+  if (single_shared_host_buffer) {
+    if (std::any_of(dst_devices->devices().begin(),
+                    dst_devices->devices().end(),
+                    [](ifrt::Device* d) { return d->IsAddressable(); })) {
+      ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[0])());
       shards.push_back(std::move(shard));
-      if (should_batch && is_fully_replicated) {
-        // We need only one host buffer for a fully-replicated array.
-        break;
+    }
+  } else {
+    shards.reserve(shard_fns.size());
+    for (int64_t i = 0; i < shard_fns.size(); ++i) {
+      ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[i])());
+      if (shard.is_ifrt_array()) {
+        // If any shard is an IFRT array, we should assemble shards.
+        should_batch = false;
+      }
+      if (dst_devices->devices()[i]->IsAddressable()) {
+        shards.push_back(std::move(shard));
+        if (should_batch && is_fully_replicated) {
+          // We need only one host buffer for a fully-replicated array.
+          break;
+        }
       }
     }
   }

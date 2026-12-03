@@ -21,7 +21,9 @@ from absl.testing import parameterized
 import jax
 from jax import numpy as jnp
 from jax._src import config
+from jax._src import core
 from jax._src import test_util as jtu
+from jax._src.interpreters import pxla
 from jax._src.lib import jaxlib_extension_version
 import jax.extend.dtypes as jex_dtypes
 import numpy as np
@@ -500,6 +502,84 @@ class BytesArrayTest(jtu.JaxTestCase):
         futures = [executor.submit(worker, arr) for _ in range(8)]
         for f in futures:
           f.result()
+
+  @parameterized.product(
+      dtype_kind=("bytes", "string", "int32"),
+      asarray=(False, True),
+  )
+  @jtu.run_on_devices("cpu")
+  def test_replicated_put_single_host_buffer_and_validation(
+      self, dtype_kind, asarray
+  ):
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 2:
+      self.skipTest("Need at least 2 CPU devices.")
+    devices = cpu_devices[:2]
+    mesh = jax.sharding.Mesh(np.array(devices), ("x",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    if dtype_kind == "bytes":
+      base = np.array(
+          [[b"\x00\xff", b"a"], [b"\x80\xfe", b"b"]], dtype=self.bytes_dtype
+      )
+    elif dtype_kind == "string":
+      base = np.array(
+          [["aa", "bb"], ["cc", "dd"]], dtype=np.dtypes.StringDType()
+      )
+    else:
+      base = np.arange(4, dtype=np.int32).reshape((2, 2))
+    arr = base[:, ::2]  # non-contiguous slice
+
+    out = (
+        jnp.asarray(arr, device=sharding)
+        if asarray
+        else jax.device_put(arr, sharding)
+    )
+    out.block_until_ready()
+    self.assertEqual(out.dtype, arr.dtype)
+    np.testing.assert_array_equal(jax.device_get(out), arr)
+
+    if dtype_kind == "bytes":
+      empty = np.empty((2, 0), dtype=self.bytes_dtype)
+      out_empty = (
+          jnp.asarray(empty, device=sharding)
+          if asarray
+          else jax.device_put(empty, sharding)
+      )
+      np.testing.assert_array_equal(jax.device_get(out_empty), empty)
+
+    if asarray:
+      return
+    aval = core.shaped_abstractify(arr)
+    # Repeated PyArray shards must still go through per-device handling.
+    arr_jax = jax.device_put(arr, devices[0])
+    out_jax = pxla.batched_device_put(
+        aval, sharding, [arr_jax, arr_jax], devices
+    )
+    np.testing.assert_array_equal(jax.device_get(out_jax), arr)
+
+    # Distinct invalid shards after slot 0 must still fail validation.
+    with self.assertRaises(jax.errors.JaxRuntimeError):
+      pxla.batched_device_put(aval, sharding, [arr, object()], devices)
+    if dtype_kind == "string":
+      empty_str = np.empty((0,), dtype=np.dtypes.StringDType())
+      with self.assertRaises(jax.errors.JaxRuntimeError):
+        pxla.batched_device_put(aval, sharding, [arr, empty_str], devices)
+
+  @jtu.run_on_devices("cpu")
+  def test_replicated_put_python_scalar_handles(self):
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 2:
+      self.skipTest("Need at least 2 CPU devices.")
+    devices = cpu_devices[:2]
+    mesh = jax.sharding.Mesh(np.array(devices), ("x",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    aval = core.ShapedArray((), np.dtype(np.int32), weak_type=True)
+
+    out = pxla.batched_device_put(aval, sharding, [7, 7], devices)
+    self.assertEqual(int(jax.device_get(out)), 7)
+    with self.assertRaises(jax.errors.JaxRuntimeError):
+      pxla.batched_device_put(aval, sharding, [7, 1 << 100], devices)
 
 
 if __name__ == "__main__":
