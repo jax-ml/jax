@@ -140,10 +140,8 @@ xla::PrimitiveType PrimitiveTypeForFfiDataType(ffi::DataType dtype) {
       return F4E2M1FN;
     case ffi::F8E8M0FNU:
       return F8E8M0FNU;
-    // Temporary default until XLA pin includes F8E5M3FNU; will be replaced
-    // with an explicit case soon.
-    default:
-      return PRIMITIVE_TYPE_INVALID;
+    case ffi::F8E5M3FNU:
+      return F8E5M3FNU;
   }
 }
 // Registers a 'fn' as a custom call target.
