@@ -4769,6 +4769,21 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np_op, jnp_op, args_maker)
     self._CompileAndCheck(jnp_op, args_maker)
 
+  @jtu.sample_product(dtype=complex_dtypes)
+  def testViewComplexSpecialValues(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/43133
+    float_dtype = np.finfo(dtype).dtype
+    args_maker = lambda: [np.array(
+        [-0.0, 1.0, 1.0, np.inf, -np.inf, -0.0, np.nan, 0.0],
+        dtype=float_dtype,
+    )]
+
+    np_op = lambda x: np.asarray(x).view(dtype).view(np.uint32)
+    jnp_op = lambda x: jnp.asarray(x).view(dtype).view(np.uint32)
+
+    self._CheckAgainstNumpy(np_op, jnp_op, args_maker)
+    self._CompileAndCheck(jnp_op, args_maker)
+
   # TODO(mattjj): test other ndarray-like method overrides
 
   def testNpMean(self):
