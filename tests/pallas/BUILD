@@ -448,10 +448,10 @@ jax_multiplatform_test(
     ],
     shard_count = {
         "cpu": if_oss(
-            8,
+            16,
             google_value = select({
                 "//tools/cpp:msan_build": 48,  # Too slow under msan.
-                "//conditions:default": 8,
+                "//conditions:default": 16,
             }),
         ),
         "tpu": 8,
