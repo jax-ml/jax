@@ -1404,12 +1404,14 @@ GpuExecutableProtoToThunkyModule(const GpuExecutableProto& gpu_proto,
       }
       std::string thunk_bytes = local_thunk.SerializeAsString();
 
-      std::string kernel_name =
-          local_thunk.has_kernel_thunk()
-              ? local_thunk.kernel_thunk().kernel_name()
-              : (local_thunk.has_custom_kernel_thunk()
-                     ? local_thunk.custom_kernel_thunk().custom_kernel().name()
-                     : "thunk");
+      std::string kernel_name = local_thunk.has_kernel_thunk()
+                                    ? local_thunk.kernel_thunk().kernel_name()
+                                    : (local_thunk.has_custom_kernel_thunk()
+                                           ? local_thunk.custom_kernel_thunk()
+                                                 .custom_kernel()
+                                                 .spec()
+                                                 .name()
+                                           : "thunk");
       mlir::thunky::CallThunkProtoOp::create(
           builder, loc, operands, builder.getStringAttr(kernel_name),
           builder.getStringAttr(thunk_bytes),
