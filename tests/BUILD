@@ -2445,6 +2445,9 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "fused_attention_stablehlo_test",
     srcs = ["fused_attention_stablehlo_test.py"],
+    backend_tags = {
+        "gpu": ["noasan"],  # Times out.
+    },
     enable_backends = ["gpu"],
     shard_count = 4,
     deps = py_deps([
