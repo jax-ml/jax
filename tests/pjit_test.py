@@ -450,8 +450,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     y = jax.device_put(np.arange(16).reshape(16, 1), s1)
     z = jax.device_put(np.arange(16).reshape(2, 2, 4), s1)
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=(s1, s1, s2),
         donate_argnames=('x', 'y', 'z'),
     )

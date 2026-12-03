@@ -105,8 +105,7 @@ def dot(
   rhs = jnp.transpose(rhs) if transpose_rhs else rhs
   return jax.lax.dot(lhs, rhs, preferred_element_type=preferred_element_type)
 
-@partial(
-    jax.jit,
+@jax.jit(
     static_argnames=("group_sizes", "preferred_element_type"),
 )
 def reference_gmm(

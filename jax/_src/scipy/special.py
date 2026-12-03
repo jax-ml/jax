@@ -1105,7 +1105,7 @@ def _gammaincinv(a: Array, y: Array, complement: bool) -> Array:
   return _gammaincinv_impl(a, y, complement)
 
 
-@partial(jit, static_argnums=(2,))
+@jit(static_argnums=(2,))
 def _gammaincinv_impl(a: Array, y: Array, complement: bool) -> Array:
   if complement:
     q = y
@@ -1251,7 +1251,7 @@ def _gammaincinv_wilson_hilferty(a: Array, y: Array, complement: bool,
   return dx_dp, dx_da
 
 
-@partial(jit, static_argnums=(3,))
+@jit(static_argnums=(3,))
 def _gammaincinv_grad_y(a: Array, y: Array, x: Array,
                         complement: bool) -> Array:
   use_exact, use_wh = _gammaincinv_grad_masks(a, x)
@@ -1269,7 +1269,7 @@ def _gammaincinv_grad_y(a: Array, y: Array, x: Array,
   return jnp.where(jnp.isnan(x), x, dx_dy)
 
 
-@partial(jit, static_argnums=(3,))
+@jit(static_argnums=(3,))
 def _gammaincinv_grad_a(a: Array, y: Array, x: Array,
                         complement: bool) -> Array:
   # dx/da is the reparameterization gradient of gamma samples, which
@@ -2170,7 +2170,7 @@ def _log_p_over_q(
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(2,))
-@partial(jit, static_argnums=(2,))
+@jit(static_argnums=(2,))
 def _rel_entr(p: Array, q: Array, kl: bool) -> Array:
   """Shared implementation of rel_entr and kl_div, matching scipy."""
   zero = _lax_const(p, 0.0)
@@ -2208,7 +2208,7 @@ def _rel_entr(p: Array, q: Array, kl: bool) -> Array:
 
 
 @_rel_entr.defjvp
-@partial(jit, static_argnums=(0,))
+@jit(static_argnums=(0,))
 def _rel_entr_jvp(kl: bool, primals, tangents):
   (p, q), (p_dot, q_dot) = primals, tangents
   ans = _rel_entr(p, q, kl)

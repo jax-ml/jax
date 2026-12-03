@@ -302,8 +302,7 @@ def _zero_uninitialized_memory(
 LutFn = Callable[[int, int, int], tuple[int, int, int] | None]
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "preferred_element_type",
         "tiling",
@@ -561,8 +560,7 @@ def gmm(
   return out
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "preferred_element_type",
         "tiling",

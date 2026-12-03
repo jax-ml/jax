@@ -8505,7 +8505,7 @@ class RematTest(jtu.JaxTestCase):
       c = checkpoint_name(x.astype(dtype), 'c')
       return c.astype(jnp.float32) * w
 
-    @partial(jax.jit, static_argnums=0)
+    @jax.jit(static_argnums=0)
     def value_and_cotangent(f, x, w):
       y, f_vjp = jax.vjp(partial(f, x), w)
       return y, *f_vjp(jnp.ones_like(y))

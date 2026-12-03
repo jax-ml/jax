@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import math
 import re
 
@@ -888,12 +887,11 @@ class LayoutTest(jtu.JaxTestCase):
     host_sharding = device_sharding.with_memory_kind('pinned_host')
     host_format = Format(layout=layout, sharding=host_sharding)
 
-    @functools.partial(jax.jit, out_shardings=host_format)
+    @jax.jit(out_shardings=host_format)
     def test_fun(y):
       return with_layout_constraint(y * 2, host_format.layout)
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=Format(layout=Layout.AUTO, sharding=host_format.sharding),
     )
     def outer_fun(y):

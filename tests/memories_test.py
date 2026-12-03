@@ -414,7 +414,7 @@ class DevicePutTest(jtu.JaxTestCase):
       self.skipTest("This test is only for TPU")
     np_inp = np.arange(1)
 
-    @functools.partial(jax.jit)
+    @jax.jit
     def f(x: jax.Array) -> jax.Array:
       return jax.lax.broadcast(x, (1024, 1024, 1024, 1024))
 
@@ -932,8 +932,7 @@ class ComputeOffload(jtu.BufferDonationTestCase):
       out2 = (x ** 2) * (y ** 2)
       return out1, out2
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=(host_sharding, device_sharding),
         donate_argnums=(0),
     )
@@ -1376,8 +1375,7 @@ class ComputeOffload(jtu.BufferDonationTestCase):
     self.assertArraysEqual(out, np.sum(np_inp))
     self._check_mem_kind(executable_kind[0], out.sharding, "device")
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=s,
         out_shardings=out_s.with_memory_kind("pinned_host"),
     )

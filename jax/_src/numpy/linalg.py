@@ -210,8 +210,7 @@ def svd(
 
 
 @export
-@partial(
-    api.jit,
+@api.jit(
     static_argnames=(
         "full_matrices",
         "compute_uv",

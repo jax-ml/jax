@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import contextlib
-import functools
 import io
 import re
 import unittest
@@ -510,7 +509,7 @@ class JaxAotTest(jtu.JaxTestCase):
 
     const = jax.device_put(jnp.arange(512, dtype=np.float32) + 42., sharding)
 
-    @functools.partial(jax.jit, in_shardings=sharding, out_shardings=sharding)
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
     def f(x):
       return const + x
 

@@ -670,7 +670,7 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
     _fusible_matmul = functools.partial(fusible_matmul, impl=impl)
 
-    @functools.partial(jax.jit, **static_kwargs)
+    @jax.jit(**static_kwargs)
     def run_matmul(x, y, op):
       out_ref = jax.new_ref(jax.lax.empty((x.shape[0], y.shape[1]), x.dtype))
 

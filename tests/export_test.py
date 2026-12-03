@@ -1347,8 +1347,7 @@ class JaxExportTest(jtu.JaxTestCase):
     export_devices = jax.devices()[0:nr_devices]
     export_mesh = Mesh(export_devices, axis_names=("x",))
     a = np.arange(16 * 4, dtype=np.float32).reshape((16, 4))
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=(jax.sharding.NamedSharding(export_mesh, P("x", None),),),
         out_shardings=jax.sharding.NamedSharding(export_mesh, P(None, "x")))
     def f_jax(b):  # b: f32[16 // DEVICES, 4]
@@ -1686,8 +1685,7 @@ class JaxExportTest(jtu.JaxTestCase):
     mesh = Mesh(devices, axis_names=("x",))
     a = np.arange(4 * 4, dtype=np.float32).reshape((4, 4))
 
-    @functools.partial(
-      jax.jit,
+    @jax.jit(
       in_shardings=NamedSharding(mesh, P("x", None),),
       out_shardings=NamedSharding(mesh, P("x", None)))
     @functools.partial(
@@ -2138,8 +2136,7 @@ class JaxExportTest(jtu.JaxTestCase):
     export_devices = jax.devices()[0:2]
     export_mesh = Mesh(export_devices, axis_names=("x",))
     a = np.arange(16 * 4, dtype=np.float32).reshape((16, 4))
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=(jax.sharding.NamedSharding(export_mesh, P("x", None),),),
         out_shardings=jax.sharding.NamedSharding(export_mesh, P(None, "x")))
     def f_jax(b):  # b: f32[16 // DEVICES, 4]
@@ -2523,8 +2520,7 @@ class JaxExportTest(jtu.JaxTestCase):
       (jax.sharding.NamedSharding(mesh_weights, P("y2", None),),) * TUPLE_SIZE)
     out_shardings = (
       (jax.sharding.NamedSharding(mesh_inputs, P(None, "x1")),) * TUPLE_SIZE)
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=in_shardings,
         out_shardings=out_shardings)
     def f(inputs, weights):

@@ -130,8 +130,7 @@ def dot(a: ArrayLike, b: ArrayLike, *,
 
 
 @export
-@partial(
-    api.jit,
+@api.jit(
     static_argnames=('precision', 'preferred_element_type', 'out_sharding', 'reduction_order'),
     inline=api.Inline.JAX_EARLY,
 )
