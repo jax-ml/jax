@@ -876,19 +876,15 @@ class DebugInfoTest(jtu.JaxTestCase):
     expected_jaxpr_debug_infos = [
         "traced_for=jit, fun=my_f, arg_names=x,y, result_paths=result",
     ]
-    if config.use_simplified_jaxpr_constants.value:
-      # TODO(necula): remove the conditional
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
-      ])
+    expected_jaxpr_debug_infos.extend([
+        "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
+    ])
+    if config.use_simplified_jaxpr_constants.value and config.embedded_constants_max_bytes.value >= 0:
       expected_lowering_lines = [
           re.compile(r".*func.func public @main\(%arg0: tensor<8xf..> {jax.const = true} loc\(unknown\)"),
           re.compile(r".*func.func public @main\(.*%arg1: tensor<8xf..> loc\(\"x\"\)"),
       ]
     else:
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
-      ])
       expected_lowering_lines = [
           re.compile(r".*func.func public @main\(%arg0: tensor<8xf..> loc\(\"x\"\)\)"),
       ]
@@ -1339,7 +1335,7 @@ class DebugInfoTest(jtu.JaxTestCase):
           "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
       ])
 
-    if config.use_simplified_jaxpr_constants.value:
+    if config.use_simplified_jaxpr_constants.value and config.embedded_constants_max_bytes.value >= 0:
       expected_lowering_lines = [
           re.compile(r".*func.func public @main\(%arg0: tensor<3xf..> {jax.const = true} loc\(unknown\)"),
           re.compile(r".*func.func public @main\(.*, %arg1: tensor<f..> loc\(\"c\"\)"),
