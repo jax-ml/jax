@@ -14,6 +14,7 @@
 
 load(
     "//jaxlib:jax.bzl",
+    "if_oss",
     "jax_generate_backend_suites",
     "jax_multiplatform_test",
     "jax_py_test",
@@ -72,9 +73,8 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",
-            "nomsan",
             "notsan",
-        ],  # Times out.
+        ],
         "gpu": ["noasan"],  # Times out.
         "tpu": [
             "noasan",
@@ -82,7 +82,13 @@ jax_multiplatform_test(
         ],  # Times out.
     },
     shard_count = {
-        "cpu": 2,
+        "cpu": if_oss(
+            2,
+            google_value = select({
+                "//tools/cpp:msan_build": 8,  # Too slow under msan.
+                "//conditions:default": 2,
+            }),
+        ),
         "gpu": 4,
     },
     deps = [
