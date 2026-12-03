@@ -78,6 +78,7 @@ jax.scipy.linalg
    invhilbert
    invpascal
    leslie
+   logm
    lu
    lu_factor
    lu_solve
