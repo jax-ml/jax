@@ -230,7 +230,7 @@ class JaxAotTest(jtu.JaxTestCase):
 
     lowered = jax.jit(my_function).lower(np.full_like(const, 42., dtype=const.dtype))
     stablehlo = lowered.as_text("stablehlo")
-    if config.use_simplified_jaxpr_constants.value:
+    if config.embedded_constants_max_bytes.value >= 0:
       self.assertNotRegex(stablehlo, rf"stablehlo.constant dense.*tensor<{const_size}x")
       self.assertLen(lowered._lowering.const_args, 1)
       self.assertIs(lowered._lowering.const_args[0], const)
@@ -253,7 +253,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertEqual(compiled.in_avals[0][0].shape, inp.shape)
     self.assertLen(compiled.input_shardings[0], 1)
     self.assertLen(compiled.input_formats[0], 1)
-    if config.use_simplified_jaxpr_constants.value:
+    if config.embedded_constants_max_bytes.value >= 0:
       self.assertLen(compiled._params.const_args, 1)
       self.assertIs(compiled._params.const_args[0], const)
     else:
@@ -261,7 +261,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertArraysEqual(compiled(inp), const[0:8] + inp)
     self.assertCacheMisses(lambda: compiled(inp), cpp=0, aot_call=0)
 
-  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", False)
+  @jtu.skip_on_flag("jax_embedded_constants_max_bytes", -1)
   def test_with_small_constants(self):
     const1 = np.ones((4,), dtype=np.int32)  # Will be embedded
     const2 = jnp.ones((16,), dtype=np.int32)
@@ -273,7 +273,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertLen(compiled._params.const_args, 1)
     self.assertIs(compiled._params.const_args[0], const2)
 
-  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", False)
+  @jtu.skip_on_flag("jax_embedded_constants_max_bytes", -1)
   def test_allowed_constants_max_bytes_tiers(self):
     const1 = np.ones((4,), dtype=np.int32)  # 16 bytes
     const2 = jnp.ones((16,), dtype=np.int32)  # 64 bytes
@@ -369,7 +369,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertEqual(compiled.in_avals[0][1].shape, y_dead.shape)
     self.assertLen(compiled.input_shardings[0], 2)
     self.assertLen(compiled.input_formats[0], 2)
-    if config.use_simplified_jaxpr_constants.value:
+    if config.embedded_constants_max_bytes.value >= 0:
       self.assertLen(compiled._params.const_args, 1)
       self.assertIs(compiled._params.const_args[0], const)
     else:
@@ -410,7 +410,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertLen(compiled.in_avals[0], 1)
     self.assertLen(compiled.input_shardings[0], 1)
     self.assertLen(compiled.input_formats[0], 1)
-    if config.use_simplified_jaxpr_constants.value:
+    if config.embedded_constants_max_bytes.value >= 0:
       self.assertLen(compiled._params.const_args, 1)
       self.assertLen(compiled._executable.in_avals, 2)
       expected_dtype = np.int64
@@ -487,7 +487,7 @@ class JaxAotTest(jtu.JaxTestCase):
         serialized, in_tree, out_tree, execution_devices=jax.devices()[:1]
     )
 
-    if hoist_constants and config.use_simplified_jaxpr_constants.value:
+    if hoist_constants and config.embedded_constants_max_bytes.value >= 0:
       self.assertLen(reloaded._params.const_args, 1)
     else:
       self.assertLen(reloaded._params.const_args, 0)
@@ -521,7 +521,7 @@ class JaxAotTest(jtu.JaxTestCase):
     reloaded = deserialize_and_load(
         serialized, in_tree, out_tree, execution_devices=devices)
 
-    if config.use_simplified_jaxpr_constants.value:
+    if config.embedded_constants_max_bytes.value >= 0:
       self.assertLen(reloaded._params.const_args, 1)
     else:
       self.assertLen(reloaded._params.const_args, 0)
