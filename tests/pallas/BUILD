@@ -430,9 +430,6 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "tpu_pallas_test",
     srcs = ["tpu_pallas_test.py"],
-    backend_tags = {
-        "cpu": ["nomsan"],  # Times out under msan even with 24 shards.
-    },
     backend_variant_args = {
         "tpu": if_oss(
             [],
@@ -453,7 +450,7 @@ jax_multiplatform_test(
         "cpu": if_oss(
             8,
             google_value = select({
-                "//tools/cpp:msan_build": 24,  # Too slow under msan.
+                "//tools/cpp:msan_build": 48,  # Too slow under msan.
                 "//conditions:default": 8,
             }),
         ),
