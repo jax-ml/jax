@@ -745,8 +745,45 @@ def _mpmd_map_tpu_lowering(
 ):
   try:
     from jax._src.pallas.mosaic import pallas_call_registration  # pyrefly: ignore[missing-import]
+    from jax._src.pallas.mosaic import core as tpu_core
   except ImportError:
     raise pallas_call._unsupported_lowering_error("tpu")
+
+  # Detect SCS+TEC sflag slot conflict (see https://github.com/jax-ml/jax/issues/43143).
+  # When inside compute_on('tpu_sparsecore'), each tpu_custom_call module independently
+  # allocates sflag slots starting from 0. If a preceding SCS-only kernel claimed slot 0
+  # for a user REGULAR semaphore, a subsequent SCS+TEC kernel's auto-inserted SCS-TEC
+  # completion sync would also claim slot 0, causing a verifier failure in XLA. We detect
+  # this configuration early and raise a clear error rather than a cryptic INTERNAL error.
+  from jax._src import compute_on as _compute_on_mod
+  core_types = {m.core_type for m in meshes if hasattr(m, 'core_type')}
+  _is_scs_tec = (tpu_core.CoreType.SC_SCALAR_SUBCORE in core_types and
+                 tpu_core.CoreType.SC_VECTOR_SUBCORE in core_types)
+  if _is_scs_tec and _compute_on_mod.get_scs_sflag_count() > 0:
+    raise NotImplementedError(
+        "An SCS+TEC kernel in compute_on('tpu_sparsecore') cannot follow a"
+        " kernel that allocates SCS (SC_SCALAR_SUBCORE) semaphore scratch"
+        " outputs in the same compute_on block. This would cause an sflag"
+        " slot conflict in the libtpu compiler. Workaround: place the kernels"
+        " in separate compute_on('tpu_sparsecore') blocks, or avoid using"
+        " SemaphoreType.REGULAR as an out_type for SCS kernels that precede"
+        " SCS+TEC kernels. See https://github.com/jax-ml/jax/issues/43143."
+    )
+
+  # Count how many SCS REGULAR semaphore scratch outputs this kernel produces,
+  # so that subsequent SCS+TEC kernels in the same compute_on block know how
+  # many sflag slots are already taken.
+  _scs_sem_outputs = sum(
+      1 for aval in ctx.avals_out
+      if (isinstance(aval, jax_core.ShapedArray) and
+          isinstance(getattr(aval, 'memory_space', None), pallas_core.CoreMemorySpace) and
+          aval.memory_space.memory_space == tpu_core.MemorySpace.SEMAPHORE and
+          hasattr(aval.memory_space.mesh, 'core_type') and
+          aval.memory_space.mesh.core_type == tpu_core.CoreType.SC_SCALAR_SUBCORE)
+  )
+  if _scs_sem_outputs > 0:
+    _compute_on_mod.increment_scs_sflag_count(_scs_sem_outputs)
+
   num_scratch = len(jaxprs[0].invars) - len(in_nodes) - len(ctx.avals_out)
   return pallas_call_registration.mpmd_map_tpu_lowering_rule(
       ctx,
