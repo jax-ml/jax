@@ -3071,6 +3071,36 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertEqual(out_seq.sharding, exp_seq.sharding)
     self.assertArraysEqual(out_seq, exp_seq)
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_platform_dependent(self, mesh):
+    x = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4), P('x', 'y')
+    )
+
+    @jax.jit
+    def f(a):
+      return lax.platform_dependent(
+          a, tpu=lambda y: y + 1.0, default=lambda y: y + 2.0
+      )
+
+    with mesh.jax_partitioning(False):
+      self.assertNotIn('sdy.manual_computation', f.lower(x).as_text())
+      expected = f(x)
+
+    lowered_text = f.lower(x).as_text()
+    self.assertIn('sdy.manual_computation', lowered_text)
+    out = f(x)
+    self.assertEqual(out.sharding, expected.sharding)
+    self.assertAllClose(out, expected)
+
+    tpu_mlir = f.trace(x).lower(lowering_platforms=('tpu',)).as_text()
+    self.assertIn('sdy.manual_computation', tpu_mlir)
+    self.assertIn('stablehlo.add', tpu_mlir)
+
+    exported = jax.export.export(f, platforms=('cpu', 'tpu'))(x)
+    self.assertIn('sdy.manual_computation', exported.mlir_module())
+    self.assertIn('stablehlo.case', exported.mlir_module())
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

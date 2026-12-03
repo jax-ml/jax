@@ -2476,11 +2476,14 @@ def _while_discharge_rule(ctx, *args,
     raise NotImplementedError("Cond jaxpr has consts. If you see this error, "
                               "please open an issue at "
                               "https://github.com/jax-ml/jax/issues")
-  discharged_cond_jaxpr = state_discharge.discharge_state(
-      cond_jaxpr,
-      should_discharge=[*cond_consts_discharge, *carry_discharge],
-      strip_memory_space=ctx.strip_memory_space,
-  )
+  # Clear ambient xla_metadata on while_p while discharging/re-tracing its
+  # subjaxprs so loop-level attributes do not bleed into cond/body ops.
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    discharged_cond_jaxpr = state_discharge.discharge_state(
+        cond_jaxpr,
+        should_discharge=[*cond_consts_discharge, *carry_discharge],
+        strip_memory_space=ctx.strip_memory_space,
+    )
   if discharged_cond_jaxpr.consts:
     raise NotImplementedError
   # body_jaxpr has the signature (*body_consts, *carry) -> carry.
@@ -2489,11 +2492,12 @@ def _while_discharge_rule(ctx, *args,
   # carries. However this doesn't fit the expected signature for the body_jaxpr.
   # Therefore we need to rewrite the jaxpr to shuffle around the `Ref`s so that
   # they are part of the carry.
-  discharged_body_jaxpr = state_discharge.discharge_state(
-      body_jaxpr,
-      should_discharge=[*body_consts_discharge, *carry_discharge],
-      strip_memory_space=ctx.strip_memory_space,
-  )
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    discharged_body_jaxpr = state_discharge.discharge_state(
+        body_jaxpr,
+        should_discharge=[*body_consts_discharge, *carry_discharge],
+        strip_memory_space=ctx.strip_memory_space,
+    )
   if discharged_body_jaxpr.consts:
     raise NotImplementedError
 
@@ -2511,21 +2515,22 @@ def _while_discharge_rule(ctx, *args,
     carry, body_refs_out = split_list(body_carry_refs, [num_carry])
     return [*body_refs_out, *cond_refs, *carry]
 
-  new_body_jaxpr, _ = pe.trace_to_jaxpr(
-      new_body,
-      ft.flatten_args(
-          *remaining_body_const_avals,
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in body_ref_avals + cond_ref_avals
-          ],
-          *carry_avals,
-      ),
-      debug_info=discharged_body_jaxpr.debug_info)
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    new_body_jaxpr, _ = pe.trace_to_jaxpr(
+        new_body,
+        ft.flatten_args(
+            *remaining_body_const_avals,
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in body_ref_avals + cond_ref_avals
+            ],
+            *carry_avals,
+        ),
+        debug_info=discharged_body_jaxpr.debug_info)
   if new_body_jaxpr.consts: raise NotImplementedError
 
   # Since some `Ref`s that were previously consts are now carries, we need to
@@ -2547,30 +2552,31 @@ def _while_discharge_rule(ctx, *args,
     assert len(refs_out) == len(cond_refs)
     return predicate
 
-  new_cond_jaxpr, _ = pe.trace_to_jaxpr(
-      new_cond,
-      ft.flatten_args(
-          *remaining_cond_const_avals,
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in body_ref_avals
-          ],
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in cond_ref_avals
-          ],
-          *carry_avals,
-      ),
-      debug_info=cond_jaxpr.debug_info.with_unknown_names(),
-  )
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    new_cond_jaxpr, _ = pe.trace_to_jaxpr(
+        new_cond,
+        ft.flatten_args(
+            *remaining_cond_const_avals,
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in body_ref_avals
+            ],
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in cond_ref_avals
+            ],
+            *carry_avals,
+        ),
+        debug_info=cond_jaxpr.debug_info.with_unknown_names(),
+    )
   if new_cond_jaxpr.consts: raise NotImplementedError
 
   out = while_p.bind(*remaining_cond_consts, *remaining_body_consts,
