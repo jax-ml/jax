@@ -76,7 +76,9 @@ two configuration flags: `jax_embedded_constants_max_bytes` and
    exceeds this limit, lowering immediately raises an error identifying the
    first source location where the constant is used.
 2. Otherwise, if the size in bytes of a constant is at most
-   `jax_embedded_constants_max_bytes`, the constant is embedded in the
+   `jax_embedded_constants_max_bytes` (or if
+   `jax_embedded_constants_max_bytes < 0`, e.g. `-1`, which embeds all
+   closed-over constants regardless of size), the constant is embedded in the
    lowered HLO code (if the constant is a `jax.Array`, it is first brought to
    the host). This helps avoid the overhead of passing many small constants as
    arguments. Our experiments indicate that the optimal threshold is around
@@ -193,11 +195,11 @@ of `jax_enable_x64` for lowering and execution.
 Before November 2026, all constants were inlined directly in the HLO code
 as `stablehlo.constant`
 operations. The disadvantages are listed [above](#lowering).
-For a limited time, this behavior can be recovered by setting
-`JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False`, but we plan to remove this option
-in the very near future.
+This behavior can be recovered by setting
+`jax.config.embedded_constants_max_bytes = -1`.
 
-Turning on `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=True` can have visible effects
+Using a positive value for `jax_embedded_constants_max_bytes` (default now is
+1024) can have visible effects
 on the behavior of your code. If your code uses JAX internal functions for
 the lowering and execution paths, you will have to update your code as
 described above in [lowering](#lowering) and
@@ -222,7 +224,8 @@ the lowering.
 
 If your code depends on the compiler constant-folding some closed-over
 constants, you can adjust the `jax_embedded_constants_max_bytes`
-flag to a larger value via `jax.config.update("jax_embedded_constants_max_bytes", ...)`.
+flag to a larger value via `jax.config.update("jax_embedded_constants_max_bytes", ...)`,
+or set it to `-1` to embed all constants.
 
 To enforce that code does not close over large constants (or any constants at
 all), you can set `jax_allowed_constants_max_bytes` to an integer
@@ -232,6 +235,5 @@ all non-scalar constants, or a specific byte budget). Constants exceeding this
 limit will raise a `ValueError` indicating their size, the limit, and the source
 location where they were first used.
 
-As a last resort, you can disable this feature by setting
-`JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False`, but we plan to remove this option
-in the very near future.
+As a last resort, you can recover the previous behavior of embedding all
+constants by setting `jax.config.embedded_constants_max_bytes = -1`.
