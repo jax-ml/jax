@@ -378,8 +378,7 @@ def paged_flash_attention_kernel_inline_seq_dim(
   lax.fori_loop(0, lax.div(length + bk - 1, bk), body, ())
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "pages_per_compute_block",
         "attn_logits_soft_cap",

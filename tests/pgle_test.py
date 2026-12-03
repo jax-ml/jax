@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import partial
 import glob
 import logging
 import math
@@ -61,8 +60,7 @@ class PgleTest(jtu.JaxTestCase):
   def testPGLEProfilerGetFDOProfile(self):
     mesh = jtu.create_mesh((2,), ('x',))
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=NamedSharding(mesh, PartitionSpec('x')),
         out_shardings=NamedSharding(mesh, PartitionSpec('x')),
         compiler_options={
@@ -102,8 +100,7 @@ class PgleTest(jtu.JaxTestCase):
     }
     # TODO(b/37664749): Remove this flag once the bug is fixed.
     compiler_options['xla_gpu_enable_command_buffer'] = ''
-    @partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=NamedSharding(mesh, PartitionSpec('x')),
         out_shardings=NamedSharding(mesh, PartitionSpec('x')),
         compiler_options=compiler_options,
@@ -142,8 +139,7 @@ class PgleTest(jtu.JaxTestCase):
           'xla_gpu_experimental_dump_fdo_profiles': 'True',
       }
       # TODO(b/376647494): Remove this flag once the bug is fixed.
-      @partial(
-          jax.jit,
+      @jax.jit(
           in_shardings=NamedSharding(mesh, PartitionSpec('x')),
           out_shardings=NamedSharding(mesh, PartitionSpec('x')),
           compiler_options=compile_options,
@@ -229,8 +225,7 @@ class PgleTest(jtu.JaxTestCase):
           'xla_gpu_experimental_dump_fdo_profiles': 'True',
       }
       # TODO(b/376647494): Remove this flag once the bug is fixed.
-      @partial(
-          jax.jit,
+      @jax.jit(
           in_shardings=NamedSharding(mesh, PartitionSpec('x')),
           out_shardings=NamedSharding(mesh, PartitionSpec('x')),
           compiler_options=compiler_options,
@@ -326,8 +321,7 @@ class PgleTest(jtu.JaxTestCase):
   def testPassingFDOProfile(self):
     mesh = jtu.create_mesh((2,), ('x',))
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=NamedSharding(mesh, PartitionSpec('x')),
         out_shardings=NamedSharding(mesh, PartitionSpec('x')),
         compiler_options={
@@ -369,8 +363,7 @@ class PgleTest(jtu.JaxTestCase):
     its = 50
     mesh = jtu.create_mesh((2,), ('x',))
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=NamedSharding(mesh, PartitionSpec('x')),
         out_shardings=NamedSharding(mesh, PartitionSpec('x')),
     )
@@ -498,8 +491,7 @@ class PgleTest(jtu.JaxTestCase):
         'xla_gpu_enable_command_buffer': 1,
         'xla_gpu_graph_min_graph_size': 1,
       }
-      @partial(
-          jax.jit,
+      @jax.jit(
           compiler_options=compiler_options,
       )
       def f(x):

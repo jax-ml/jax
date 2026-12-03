@@ -265,8 +265,7 @@ def _attention_reference_custom_fwd(
   return o, (mask, q, k, v, segment_ids, sinks, o, logsumexp)
 
 
-@partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "mask_value",
         "save_residuals",
@@ -372,8 +371,7 @@ def make_attention_reference(
     backward_impl: str = "vanilla",
     **params: Any,
 ) -> Callable:
-  @partial(
-      jax.jit,
+  @jax.jit(
       static_argnames=[
           "mask_value",
           "save_residuals",
@@ -2376,8 +2374,7 @@ def _splash_attention_bwd(
 _splash_attention_custom.defvjp(_splash_attention_fwd, _splash_attention_bwd)
 
 
-@partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "is_mqa",
         "block_sizes",

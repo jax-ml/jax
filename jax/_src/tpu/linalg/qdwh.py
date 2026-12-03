@@ -234,9 +234,7 @@ def _qdwh(x, m, n, max_iterations, eps):
 
 
 # TODO: Add pivoting.
-@functools.partial(
-    api.jit, static_argnames=('is_hermitian', 'max_iterations', 'eps')
-)
+@api.jit(static_argnames=('is_hermitian', 'max_iterations', 'eps'))
 def qdwh(
     x,
     *,
