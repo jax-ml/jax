@@ -649,14 +649,30 @@ class TreeTest(jtu.JaxTestCase):
   @parameterized.parameters(*TREES)
   def testTranspose(self, tree):
     outer_treedef = tree_util.tree_structure(tree)
-    if not outer_treedef.num_leaves:
-      self.skipTest("Skipping empty tree")
     def make_inner(x):
       return [x, x, x]
     inner_treedef = tree_util.tree_structure(make_inner(1))
     nested = tree_util.tree_map(make_inner, tree)
     actual = tree_util.tree_transpose(outer_treedef, inner_treedef, nested)
     self.assertEqual(actual, make_inner(tree))
+
+  def testTransposeEmptyOuter(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42956
+    outer_treedef = tree_util.tree_structure([])
+    inner_treedef = tree_util.tree_structure((0, 0))
+    actual = tree_util.tree_transpose(outer_treedef, inner_treedef, [])
+    self.assertEqual(actual, ([], []))
+    self.assertIsNot(actual[0], actual[1])
+
+    empty_inner = tree_util.tree_structure({})
+    self.assertEqual(
+        tree_util.tree_transpose(outer_treedef, empty_inner, []), {}
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "Cannot infer inner_treedef when outer_treedef has no leaves"
+    ):
+      tree_util.tree_transpose(outer_treedef, None, [])
 
   @parameterized.parameters(*TREES)
   def testTransposeInferInnerTreedef(self, tree):
