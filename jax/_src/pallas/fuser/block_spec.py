@@ -840,14 +840,54 @@ def _maybe_cancel_aliased_read(
     read_window = _static_slice_window(
         starts, operand.aval.shape, eqn.params['slice_sizes']
     )
-  if read_window == aliased.window and _block_transforms_equal(
-      read_bt,
-      aliased.update_bt,
+  if read_window != aliased.window or read_bt.block_shape in (None, _illegal):
+    return None
+  # Scalar-indexed reads squeeze size-1 axes (`Squeezed()`) where the aliased
+  # update carries a size-1 block dim (`Squeezed()`/`Blocked(1)`/`Element(1)`).
+  read_shape = pallas_core._canonicalize_block_shape(read_bt.block_shape)
+  update_shape = pallas_core._canonicalize_block_shape(
+      aliased.update_bt.block_shape
+  )
+  squeezed_mask = tuple(
+      sz == 1
+      and isinstance(read_dim, pallas_core.Squeezed)
+      and update_dim in (
+          pallas_core.Squeezed(),
+          pallas_core.Blocked(1),
+          pallas_core.Element(1),
+      )
+      for read_dim, update_dim, (_, sz) in zip(
+          read_shape, update_shape, aliased.window, strict=True
+      )
+  )
+  if not all(
+      masked or read_dim == update_dim
+      for masked, read_dim, update_dim in zip(
+          squeezed_mask, read_shape, update_shape, strict=True
+      )
+  ):
+    return None
+  read_fn, update_fn = (
+      read_bt.block_index_transform, aliased.update_bt.block_index_transform
+  )
+  if any(squeezed_mask):
+    # On size-1 squeezed axes (`[s, s+1)`), `_check_in_window` forces `g == s`
+    # so `update_fn == 0`, while `read_fn` is `0` (scalar squeeze) or `g - s`
+    # (size-1 slice); zeroing both equates both valid forms.
+    def _mask(fn, *args):
+      return tuple(
+          0 if m else x for m, x in zip(squeezed_mask, fn(*args), strict=True)
+      )
+    read_fn = functools.partial(_mask, read_fn)
+    update_fn = functools.partial(_mask, update_fn)
+  if _compare_index_transforms(
+      read_fn,
+      update_fn,
       block_idxs_avals,
-      scalar_prefetch_avals=scalar_prefetch_avals,
-      strict_mode=True,
+      scalar_prefetch_avals,
       grid_len=grid_len,
       extra_index_maps=extra_index_maps,
+      preselected=True,
   ):
     operand_shape = eqn.invars[0].aval.shape
 
@@ -1683,6 +1723,8 @@ def _squeeze_block_spec(
   del ctx
   if block_transform is None:
     return [None]
+  if block_transform.block_shape is _illegal:
+    return [block_transform]
 
   def new_block_index_transform(*idxs):
     idx = block_transform.block_index_transform(*idxs)
@@ -1701,14 +1743,33 @@ def _squeeze_block_spec(
   )]
 
 
+def _squeeze_to_out_block_shape(ctx: KernelEvalContext, x: jax.Array):
+  """Squeezes size-1 input block axes that are `Squeezed()` on the output."""
+  in_bs, *_ = ctx.in_block_specs
+  (out_bs,) = ctx.out_block_specs
+  assert (
+      in_bs is not pallas_core.no_block_spec
+      and out_bs is not pallas_core.no_block_spec
+      and in_bs.block_shape is not None
+      and out_bs.block_shape is not None
+  )
+  dims = tuple(
+      _ref_block_axis(in_bs.block_shape, d)
+      for d, (ib, ob) in enumerate(
+          zip(in_bs.block_shape, out_bs.block_shape, strict=True)
+      )
+      if not _is_squeezed(ib) and _is_squeezed(ob)
+  )
+  return lax.squeeze(x, dims) if dims else x
+
+
 @register_eval_rule(lax.slice_p)
 def _slice_eval_rule(ctx, x, **params):
   del params
-  out_block_shape = ctx.out_block_specs[0].block_shape
+  x = _squeeze_to_out_block_shape(ctx, x)
+  (out_bs,) = ctx.out_block_specs
   assert len(x.shape) == sum(
-      1
-      for bs in out_block_shape
-      if not (bs is None or isinstance(bs, pallas_core.Squeezed))
+      1 for bs in out_bs.block_shape if not _is_squeezed(bs)
   )
   return x
 
@@ -1909,8 +1970,8 @@ def _dynamic_slice_usage_rule(ctx, used_out: set[Usage], **params):
 
 @register_eval_rule(lax.dynamic_slice_p)
 def _dynamic_slice_eval_rule(ctx, x, *args, **params):
-  del ctx, params
-  return x
+  del args, params
+  return _squeeze_to_out_block_shape(ctx, x)
 
 
 @register_pull_block_spec_rule(lax.dynamic_slice_p)
@@ -2691,24 +2752,27 @@ def _broadcast_in_dim_pull_rule(
     broadcast_dimensions: tuple[int, ...],
     sharding: jax.sharding.Sharding,
 ):
-  del shape, sharding
+  del sharding
 
-  shape = ctx.avals_in[0].shape
-  if not shape:
+  in_shape = ctx.avals_in[0].shape
+  if not in_shape:
     return [None]
   if block_transform.block_shape is None:
     raise NotImplementedError('Unblocked broadcast_in_dim is not supported.')
 
+  # Only genuine broadcasts (1 -> N>1) clamp index/block dim; 1 -> 1 passes
+  # through so unbroadcast size-1 dims keep their block shape and index.
   def new_block_index_transform(*idxs):
     idx = block_transform.block_index_transform(*idxs)
     return tuple(
-        0 if (d == 1) else idx[i]
-        for i, d in zip(broadcast_dimensions, shape, strict=True)
+        0 if (d == 1 and shape[i] != 1) else idx[i]
+        for i, d in zip(broadcast_dimensions, in_shape, strict=True)
     )
 
   new_block_shape = tuple(
-      b if _is_squeezed(b := block_transform.block_shape[i]) or (d != 1) else 1
-      for i, d in zip(broadcast_dimensions, shape, strict=True)
+      1 if (d == 1 and shape[i] != 1 and not _is_squeezed(b)) else b
+      for i, d in zip(broadcast_dimensions, in_shape, strict=True)
+      for b in (block_transform.block_shape[i],)
   )
   return [block_transform.replace(
       block_shape=new_block_shape,
