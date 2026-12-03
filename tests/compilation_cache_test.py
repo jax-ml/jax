@@ -703,11 +703,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
     # The default simplified-constants handling hoists closed-over
     # constants into executable arguments, which would leave the constant
     # out of the serialized executable, so lowering runs with it disabled.
+    # The constant must also be non-uniform: an all-ones array could be
+    # reduced by XLA to a scalar broadcast, leaving Serialize() too short
+    # to observe. np.arange values cannot be folded that way.
     # Only the loaded binding is exercised here: it is the one the
     # persistent cache calls, and the unloaded C++ Executable has no
     # Python accessor in the jit flow (Client.compile is its only
     # producer); its binding is fixed with the identical pattern.
-    big = jnp.ones((2 ** 26,), dtype=jnp.float32)
+    big = np.arange(2 ** 26, dtype=np.float32)
     with config.use_simplified_jaxpr_constants(False):
       compiled = jax.jit(lambda x: x + big).lower(0.).compile()
     loaded = compiled.runtime_executable()
