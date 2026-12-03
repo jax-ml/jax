@@ -667,8 +667,6 @@ def mma(
       a_scale is not None and b_scale is not None
       and isinstance(mma_a_element_type, ir.Float4E2M1FNType)
       and not is_sparse
-      # TODO(allanrenucci): Support A in TMEM if the hardware supports it.
-      and not isinstance(a, TMEMRef)
       # The K decomposition in `_do_mma` assumes 128B swizzle atoms.
       and a_swizzle == b_swizzle == 128
       and b_scale.layout == scales_layout()
@@ -689,8 +687,6 @@ def mma(
       and arch.is_sm107f
       # K=64 is only available for full-M instructions.
       and m == 128
-      # TODO(allanrenucci): Support A in TMEM if the hardware supports it.
-      and not isinstance(a, TMEMRef)
       # A K=64 (64B) step must not cross a swizzle atom of a K-fastest operand.
       # TODO(allanrenucci): Relax this for M/N-fastest operands, whose K
       # dimension is tiled in 8-row atoms regardless of the swizzle.
@@ -777,7 +773,6 @@ def _do_mma(
   num_cta = 2 if collective else 1
   if isinstance(a_desc_or_addr, ir.Value):
     assert a_desc_or_addr.type == i32
-    assert len(supported_instr_ks) == 1
     a_in_tmem = True
     a_transpose = False
     a_addr_base = a_desc_or_addr

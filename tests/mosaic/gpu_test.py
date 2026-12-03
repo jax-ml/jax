@@ -2400,6 +2400,23 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         swizzle=math.gcd(n, 128)
     )
 
+  @parameterized.product(
+      in_jax_dtype=(jnp.float8_e5m2, jnp.float8_e4m3fn),
+      n=(128, 256),
+      rhs_transpose=(False, True),
+  )
+  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose):
+    # On sm_107f, these MMAs use K=64 instructions (see `tcgen05.mma`).
+    self._basic_mma_lhs_tmem_test(
+        m=128,
+        n=n,
+        in_jax_dtype=in_jax_dtype,
+        out_jax_dtype=jnp.float32,
+        lhs_layout=fa.tmem_native_layout(vector_length=4),
+        swizzle=128,
+        rhs_transpose=rhs_transpose,
+    )
+
   def _basic_mma_lhs_tmem_test(
       self,
       m,
@@ -2698,12 +2715,15 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       ),
       block_size=(16, 32),
       k_steps=(1, 2, 3),
+      lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_fp4_k_steps(
-      self, n, scale_jax_dtype, block_size, k_steps
+      self, n, scale_jax_dtype, block_size, k_steps, lhs_in_tmem
   ):
     # On sm_103 and sm_107, these MMAs mix K=96 and K=64 instructions, and each
     # K (256, 512, 768) exercises a different decomposition (see `_do_mma`).
+    if lhs_in_tmem and n > 128 and block_size == 16 and k_steps == 3:
+      self.skipTest("D, A and the scales don't fit in TMEM.")
     self._run_mma_block_scaled(
         m=128,
         n=n,
@@ -2711,7 +2731,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         scale_jax_dtype=scale_jax_dtype,
         block_size=block_size,
         swizzle=128,
-        lhs_in_tmem=False,
+        lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=False,
         k_steps=k_steps,
     )
@@ -3120,21 +3140,24 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       scale_jax_dtype=(jnp.float8_e8m0fnu, jnp.float8_e4m3fn),
       block_size=(16, 32),
       k_steps=(1, 2, 3),
+      lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_collective_fp4_k_steps(
-      self, n, scale_jax_dtype, block_size, k_steps
+      self, n, scale_jax_dtype, block_size, k_steps, lhs_in_tmem
   ):
     # On sm_103, these MMAs mix K=96 and K=64 instructions, and each K (256,
     # 512, 768) exercises a different decomposition. On sm_107f, they only use
     # K=128 instructions (see `_do_mma`).
     if scale_jax_dtype == jnp.float8_e4m3fn and block_size != 16:
       self.skip_unless_sm107f()
+    if lhs_in_tmem and n > 128 and block_size == 16 and k_steps == 3:
+      self.skipTest("D, A and the scales don't fit in TMEM.")
     self._run_mma_block_scaled_collective(
         m=256,
         n=n,
         scale_jax_dtype=scale_jax_dtype,
         block_size=block_size,
-        lhs_in_tmem=False,
+        lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=False,
         k_steps=k_steps,
     )
@@ -3148,8 +3171,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       self, scale_jax_dtype, block_size, lhs_in_tmem
   ):
     self.skip_unless_sm107f()  # 128-lane A scales are only supported on sm_107f.
-    # With k_steps=2, K=512, which uses K=128 instructions when A is in SMEM
-    # (see `_do_mma`).
+    # With k_steps=2, K=512, which uses K=128 instructions (see `_do_mma`).
     self._run_mma_block_scaled_collective(
         m=256,
         n=128,
@@ -3160,14 +3182,15 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         k_steps=2,
     )
 
-  def test_mma_block_scaled_collective_fp8(self):
+  @parameterized.parameters(False, True)
+  def test_mma_block_scaled_collective_fp8(self, lhs_in_tmem):
     # On sm_107f, this uses K=64 instructions (see `tcgen05.mma`).
     self._run_mma_block_scaled_collective(
         m=256,
         n=256,
         scale_jax_dtype=jnp.float8_e8m0fnu,
         block_size=32,
-        lhs_in_tmem=False,
+        lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=False,
         k_steps=2,
         in_jax_dtype=jnp.float8_e4m3fn,

@@ -3411,6 +3411,7 @@ class DialectLoweringTest(MosaicGpuTest):
           (16, ir.Float8E4M3FNType.get),
           (32, ir.Float8E8M0FNUType.get),
       ),
+      a_in_tmem=(False, True),
   )
   def test_tcgen05_mma_instr_k_decomposition(
       self,
@@ -3419,6 +3420,7 @@ class DialectLoweringTest(MosaicGpuTest):
       k_and_num_instrs,
       collective,
       scale_block_and_type,
+      a_in_tmem,
   ):
     if a_scale_128_lane and arch_minor < 7:
       self.skipTest("128-lane A scales are only supported on sm_107f.")
@@ -3444,6 +3446,12 @@ class DialectLoweringTest(MosaicGpuTest):
         return ref
 
       tmem_addr = arith.constant(i32, 0)
+      if a_in_tmem:
+        a = tcgen05.TMEMRef(
+            tmem_addr, (m, k), f4, tcgen05.tmem_default_layout(packing=8)
+        )
+      else:
+        a = tiled_ref((m, k))
       tcgen05.mma(
           tcgen05.TMEMRef(
               tmem_addr,
@@ -3451,7 +3459,7 @@ class DialectLoweringTest(MosaicGpuTest):
               ir.F32Type.get(),
               tcgen05.tmem_default_layout(packing=1),
           ),
-          tiled_ref((m, k)),
+          a,
           mgpu_utils.memref_transpose(tiled_ref((n, k)), (1, 0, 3, 2)),
           a_swizzle=128,
           b_swizzle=128,
@@ -3496,9 +3504,10 @@ class DialectLoweringTest(MosaicGpuTest):
       k=(128, 256, 384),
       collective=(False, True),
       scaled=(False, True),
+      a_in_tmem=(False, True),
   )
   def test_tcgen05_mma_f8_instr_k_decomposition(
-      self, swizzle, k, collective, scaled
+      self, swizzle, k, collective, scaled, a_in_tmem
   ):
     m = n = 128
     n_collective = n * (2 if collective else 1)
@@ -3526,6 +3535,12 @@ class DialectLoweringTest(MosaicGpuTest):
             tcgen05.scales_layout(),
         )
 
+      if a_in_tmem:
+        a = tcgen05.TMEMRef(
+            undefs(i32), (m, k), f8, tcgen05.tmem_default_layout(packing=4)
+        )
+      else:
+        a = tiled_ref((m, k))
       tcgen05.mma(
           tcgen05.TMEMRef(
               undefs(i32),
@@ -3533,7 +3548,7 @@ class DialectLoweringTest(MosaicGpuTest):
               ir.F32Type.get(),
               tcgen05.tmem_default_layout(packing=1),
           ),
-          tiled_ref((m, k)),
+          a,
           mgpu_utils.memref_transpose(tiled_ref((n, k)), (1, 0, 3, 2)),
           a_swizzle=swizzle,
           b_swizzle=swizzle,
