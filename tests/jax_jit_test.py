@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import weakref
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -308,6 +309,89 @@ class JaxJitTest(jtu.JaxTestCase):
     _, leaf = pytree_registry.flatten(0)
     self.assertEqual(sig.dynamic_arg_names, ["b"])
     self.assertEqual(sig.dynamic_arg_treedefs, [leaf, leaf])
+
+  def _make_pjit(self, cache, fun, key):
+    return jaxlib._jax.pjit(
+        "f",
+        fun,
+        lambda *a, **kw: (fun(*a, **kw), None, False),
+        [],
+        [],
+        key,
+        jaxlib.pytree.default_registry(),
+        pxla.cc_shard_arg,
+        cache,
+    )
+
+  @absltest.skipIf(
+      jaxlib.jaxlib_extension_version < 534,
+      "Requires jaxlib_extension_version >= 534",
+  )
+  def testPjitFunctionCacheReentrantClear(self):
+    cache = jaxlib._jax.PjitFunctionCache()
+    f = lambda x: x
+    inserted = [type("Inserted", (), {})()]
+    w = weakref.ref(inserted[0])
+
+    class Key:
+
+      def __del__(self):
+        cache.clear()
+        make_pjit(cache, f, inserted.pop())
+
+    make_pjit = self._make_pjit
+    make_pjit(cache, f, Key())
+    cache.clear()
+    self.assertIsNotNone(w())
+    cache.clear()
+    if not jtu.is_gil_disabled():
+      self.assertIsNone(w())
+
+  @absltest.skipIf(
+      jaxlib.jaxlib_extension_version < 534,
+      "Requires jaxlib_extension_version >= 534",
+  )
+  def testPjitFunctionCacheReentrantKeyEq(self):
+    cache = jaxlib._jax.PjitFunctionCache()
+    f = lambda x: x
+    seen = []
+
+    class KeyA:
+
+      def __hash__(self):
+        return 42
+
+      def __eq__(self, other):
+        cache.clear()
+        return NotImplemented
+
+    class KeyB:
+
+      def __hash__(self):
+        return 42
+
+      def __eq__(self, other):
+        seen.append(type(other))
+        return False
+
+    self._make_pjit(cache, f, KeyA())
+    self._make_pjit(cache, f, KeyB())
+    self.assertEqual(seen, [KeyA])
+
+  @absltest.skipIf(
+      jaxlib.jaxlib_extension_version < 534,
+      "Requires jaxlib_extension_version >= 534",
+  )
+  def testPjitFunctionCacheNonWeakrefableFunction(self):
+    class Callable:
+      __slots__ = ()
+
+      def __call__(self, x):
+        return x
+
+    fn = Callable()
+    jax.jit(fn)
+    jax.jit(fn)
 
 
 if __name__ == "__main__":
