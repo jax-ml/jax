@@ -23,6 +23,8 @@ import os
 import platform
 import re
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from unittest import SkipTest
@@ -690,6 +692,47 @@ class CompilationCacheTest(CompilationCacheTestCase):
         xc.DeviceList(tuple(jax.local_devices(backend=backend))), None)
     self.assertEqual(
         executable.fingerprint, deserialized_executable.fingerprint)
+
+  def test_serialize_releases_gil(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43148:
+    # serialize() used to hold the GIL for the whole Serialize(), so the
+    # persistent compilation cache stalled all other Python threads after
+    # every compile. A large closed-over constant makes Serialize() take
+    # long enough that a 2 ms ticking thread must observe several ticks
+    # during the call if (and only if) the GIL is released.
+    big = jnp.ones((2 ** 26,), dtype=jnp.float32)
+    compiled = jax.jit(lambda x: x + big).lower(0.).compile()
+    loaded = compiled.runtime_executable()
+    unloaded = getattr(compiled._executable, '_unloaded_executable', None)
+
+    def check_serialize_releases_gil(serialize):
+      ticks = []
+      stop = threading.Event()
+
+      def tick():
+        while not stop.is_set():
+          ticks.append(time.monotonic())
+          time.sleep(0.002)
+
+      thread = threading.Thread(target=tick)
+      thread.start()
+      try:
+        start = time.monotonic()
+        serialized = serialize()
+        end = time.monotonic()
+      finally:
+        stop.set()
+        thread.join()
+      self.assertGreater(len(serialized), 0)
+      during = [t for t in ticks if start <= t <= end]
+      self.assertGreaterEqual(len(during), 3)
+      return serialized
+
+    loaded_bytes = check_serialize_releases_gil(loaded.serialize)
+    # Serializing twice must give identical bytes.
+    self.assertEqual(loaded_bytes, loaded.serialize())
+    if unloaded is not None:
+      check_serialize_releases_gil(unloaded.serialize)
 
   def test_persistent_cache_enable_xla_caches(self):
     s = os.sep
