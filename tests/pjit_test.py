@@ -3089,8 +3089,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
       jnp.concatenate([arr, arr2])
 
   def test_closed_over_constant_diff_sharding(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
+    if config.embedded_constants_max_bytes.value < 0:
+      self.skipTest('Requires constant hoisting')
     if jax.device_count() < 2:
       self.skipTest('Requires >=2 devices')
 
@@ -3112,8 +3112,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
 
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_sharded_and_cache_hit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
+    if config.embedded_constants_max_bytes.value < 0:
+      self.skipTest('Requires constant hoisting')
 
     s = P('x')
     const = np.arange(512, dtype=np.float32)
@@ -3146,7 +3146,7 @@ class ArrayPjitTest(jtu.JaxTestCase):
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_recovers_user_sharding_trailing_none(
       self, simplified_constants):
-    with config.use_simplified_jaxpr_constants(simplified_constants):
+    with config.embedded_constants_max_bytes(0 if simplified_constants else -1):
       mesh = jtu.create_mesh((2,), ('x',))
       user_spec = P('x', None, None)
       user_sharding = NamedSharding(mesh, user_spec)
@@ -3677,8 +3677,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
     arr = jnp.arange(8)
     np_const = np.arange(9)  # distinctive shape
     arr_const = jnp.arange(10)  # distinctive shape
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
+    if config.embedded_constants_max_bytes.value < 0 and hoist:
+      self.skipTest("Hoisting works only with embedded_constants_max_bytes != -1")
     self.enterContext(
       config.embedded_constants_max_bytes(0 if hoist else arr_const.nbytes))
 
@@ -3724,8 +3724,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
   )
   def test_lowering_cache_hit_with_closed_over_constants_scan(self, hoist):
     np_inp = np.arange(8)
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
+    if config.embedded_constants_max_bytes.value < 0 and hoist:
+      self.skipTest("Hoisting works only with embedded_constants_max_bytes != -1")
     self.enterContext(
       config.embedded_constants_max_bytes(0 if hoist else np_inp.nbytes))
 
