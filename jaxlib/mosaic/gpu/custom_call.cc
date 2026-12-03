@@ -1619,10 +1619,7 @@ absl::Status MosaicGpuInitialize(
            ++device_rank) {
         if (device_rank == rank.value()) {
           param_to_peers[parameter_offset + device_rank] =
-              se::DeviceAddressBase(
-                  SubtractOffset(device_address.opaque(), offset),
-                  device_address.size() + offset)
-                  .opaque();
+              SubtractOffset(device_address.opaque(), offset);
         } else {
           // Peer address returns the address of XLA allocation on a peer
           // device This address corresponds to the multimem address space.
