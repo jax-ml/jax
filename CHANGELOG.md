@@ -17,6 +17,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * {func}`jax.numpy.fill_diagonal` now supports `wrap=True` for 2D arrays,
+    matching NumPy.
   * Added configuration option `jax_allowed_constants_max_bytes` to enforce an
     upper limit on the size of closed-over constants in lowered code. Constants
     whose size exceeds this limit raise an error identifying the source

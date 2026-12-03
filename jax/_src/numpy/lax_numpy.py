@@ -7228,7 +7228,9 @@ def fill_diagonal(a: ArrayLike, val: ArrayLike, wrap: bool = False, *,
       dimensions must be the same size.
     val: scalar or array with which to fill the diagonal. If an array, it will
       be flattened and repeated to fill the diagonal entries.
-    wrap: Not implemented by JAX. Only the default value of ``False`` is supported.
+    wrap: if True, the diagonal of a tall 2D array "wraps" after ``a.shape[1]``
+      columns, matching :func:`numpy.fill_diagonal`. Has no effect for arrays
+      with ``a.ndim > 2``.
     inplace: must be set to False to indicate that the input is not modified
       in-place, but rather a modified copy is returned.
 
@@ -7268,6 +7270,17 @@ def fill_diagonal(a: ArrayLike, val: ArrayLike, wrap: bool = False, *,
            [0, 1, 0, 0, 0],
            [0, 0, 1, 0, 0]], dtype=int32)
 
+    For tall arrays, ``wrap=True`` continues the diagonal past the leading square
+    slice, skipping one row each time it wraps:
+
+    >>> x = jnp.zeros((5, 3), dtype=int)
+    >>> jnp.fill_diagonal(x, 1, wrap=True, inplace=False)
+    Array([[1, 0, 0],
+           [0, 1, 0],
+           [0, 0, 1],
+           [0, 0, 0],
+           [1, 0, 0]], dtype=int32)
+
     And for square N-dimensional arrays, the N-dimensional diagonal is filled:
 
     >>> y = jnp.zeros((2, 2, 2))
@@ -7280,11 +7293,15 @@ def fill_diagonal(a: ArrayLike, val: ArrayLike, wrap: bool = False, *,
   """
   if inplace:
     raise NotImplementedError("JAX arrays are immutable, must use inplace=False")
-  if wrap:
-    raise NotImplementedError("wrap=True is not implemented, must use wrap=False")
   a, val = util.ensure_arraylike("fill_diagonal", a, val)
   if a.ndim < 2:
     raise ValueError("array must be at least 2-d")
+  if a.ndim == 2 and wrap:
+    # Equivalent to NumPy's `a.flat[::ncols + 1] = val`.
+    step = a.shape[1] + 1
+    n = -(-a.size // step)  # ceil(a.size / step)
+    fill = val if val.ndim == 0 else _tile_to_size(val.ravel(), n)
+    return a.ravel().at[::step].set(fill).reshape(a.shape)
   if a.ndim > 2 and not all(n == a.shape[0] for n in a.shape[1:]):
     raise ValueError("All dimensions of input must be of equal length")
   n = min(a.shape)
