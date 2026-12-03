@@ -76,30 +76,31 @@ UNDOCUMENTED_APIS = {
 # A list of modules to skip entirely, either because they cannot be imported
 # or because they are not expected to be documented.
 MODULES_TO_SKIP = [
-  "jax.ad",
-  "jax.api_util",  # internal tools, not documented.
-  "jax.avals",
-  "jax.cloud_tpu_init",  # deprecated in JAX v0.8.1
-  "jax.collect_profile",  # fails when xprof is not available.
-  "jax.core",  # internal tools, not documented.
-  "jax.example_libraries",  # TODO(jakevdp): un-skip these.
-  "jax.extend.backend",
-  "jax.extend.core",
-  "jax.extend.core.primitives",
-  "jax.extend.ifrt_programs",
-  "jax.extend.mlir",
-  "jax.extend.mlir.dialects",
-  "jax.extend.mlir.ir",
-  "jax.extend.mlir.passmanager",
-  "jax.extend.lowering",
-  "jax.extend.sharding",
-  "jax.extend.source_info_util",
-  "jax.experimental",  # Many non-public submodules.
-  "jax.interpreters",  # internal tools, not documented.
-  "jax.jaxlib", # internal tools, not documented.
-  "jax.lib",  # deprecated in JAX v0.8.0
-  "jax.tools",  # internal tools, not documented.
-  "jax.version",  # no public APIs.
+    'jax.ad',
+    'jax.api_util',  # internal tools, not documented.
+    'jax.avals',
+    'jax.cloud_tpu_init',  # deprecated in JAX v0.8.1
+    'jax.collect_profile',  # fails when xprof is not available.
+    'jax.core',  # internal tools, not documented.
+    'jax.example_libraries',  # TODO(jakevdp): un-skip these.
+    'jax.extend.backend',
+    'jax.extend.core',
+    'jax.extend.core.primitives',
+    'jax.extend.dtypes',
+    'jax.extend.ifrt_programs',
+    'jax.extend.mlir',
+    'jax.extend.mlir.dialects',
+    'jax.extend.mlir.ir',
+    'jax.extend.mlir.passmanager',
+    'jax.extend.lowering',
+    'jax.extend.sharding',
+    'jax.extend.source_info_util',
+    'jax.experimental',  # Many non-public submodules.
+    'jax.interpreters',  # internal tools, not documented.
+    'jax.jaxlib',  # internal tools, not documented.
+    'jax.lib',  # deprecated in JAX v0.8.0
+    'jax.tools',  # internal tools, not documented.
+    'jax.version',  # no public APIs.
 ]
 
 

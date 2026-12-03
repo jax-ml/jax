@@ -2532,7 +2532,9 @@ jax_py_test(
 jax_multiplatform_test(
     name = "string_array_test",
     srcs = ["string_array_test.py"],
-    deps = py_deps([
+    deps = [
+        "//jax/extend",
+    ] + py_deps([
         "absl/testing",
         "numpy",
     ]),

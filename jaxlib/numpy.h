@@ -32,6 +32,7 @@ struct NumpyTypes {
   xla::nb_dtype complex64_dtype;
   xla::nb_dtype complex128_dtype;
   xla::nb_dtype string_dtype;
+  xla::nb_dtype bytes_dtype;
   nanobind::object numpy_generic;
 };
 
