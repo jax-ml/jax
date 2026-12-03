@@ -405,12 +405,10 @@ def mma(
   # K is covered by a sequence of instructions issued in `_do_mma`, while N may
   # be split into multiple instruction groups.
   assert m in (64, 128)
-  # K must be a multiple of the swizzle (for both A and B).
-  required_k_multiple = (
-      8
-      * max(a_swizzle * (1 + is_sparse), b_swizzle)
-      // utils.bitwidth(a_element_type)
-  )
+  # By default, every instruction consumes 32B of A and B along K (twice as
+  # many K elements if sparse).
+  base_instr_k = (1 + is_sparse) * 8 * 32 // utils.bitwidth(a_element_type)
+  required_k_multiple = base_instr_k
   if is_sparse and required_k_multiple < 64:
     # This is a limitation of the implementation below. We could relax it if we
     # ever need to support k=32.
@@ -655,12 +653,8 @@ def mma(
   else:
     a_scale_addr = b_scale_addr = None
     a_scale_m_stride = b_scale_n_stride = None
-  # By default, every instruction consumes 32B of A and B along K (twice as
-  # many K elements if sparse).
   # TODO(allanrenucci): Support larger K values on newer hardware
-  supported_instr_ks = {
-      (1 + is_sparse) * 8 * 32 // utils.bitwidth(mma_a_element_type)
-  }
+  supported_instr_ks = {base_instr_k}
   arch = utils.get_arch()
   # Dense 4-bit block-scaled MMA can issue larger steps than K=64 (32B).
   if (
