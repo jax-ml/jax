@@ -17,12 +17,15 @@
 # NOT depend on `//tests/numerics/verified/untrusted/...`.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//jaxlib:jax.bzl", "jax_visibility")
 
 licenses(["notice"])
 
 package(
     default_applicable_licenses = [],
-    default_visibility = ["//tests/numerics/verified:__subpackages__"],
+    default_visibility = [
+        "//tests/numerics/verified:__subpackages__",
+    ] + jax_visibility("verified_numerics"),
 )
 
 cc_library(
@@ -35,6 +38,7 @@ cc_library(
     name = "lane",
     testonly = True,
     hdrs = ["lane.h"],
+    deps = ["@tsl//tsl/platform:denormal"],
 )
 
 cc_library(
