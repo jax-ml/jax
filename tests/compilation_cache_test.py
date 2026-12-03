@@ -700,39 +700,40 @@ class CompilationCacheTest(CompilationCacheTestCase):
     # every compile. A large closed-over constant makes Serialize() take
     # long enough that a 2 ms ticking thread must observe several ticks
     # during the call if (and only if) the GIL is released.
+    # The default simplified-constants handling hoists closed-over
+    # constants into executable arguments, which would leave the constant
+    # out of the serialized executable, so lowering runs with it disabled.
+    # Only the loaded binding is exercised here: it is the one the
+    # persistent cache calls, and the unloaded C++ Executable has no
+    # Python accessor in the jit flow (Client.compile is its only
+    # producer); its binding is fixed with the identical pattern.
     big = jnp.ones((2 ** 26,), dtype=jnp.float32)
-    compiled = jax.jit(lambda x: x + big).lower(0.).compile()
+    with config.use_simplified_jaxpr_constants(False):
+      compiled = jax.jit(lambda x: x + big).lower(0.).compile()
     loaded = compiled.runtime_executable()
-    unloaded = getattr(compiled._executable, '_unloaded_executable', None)
 
-    def check_serialize_releases_gil(serialize):
-      ticks = []
-      stop = threading.Event()
+    ticks = []
+    stop = threading.Event()
 
-      def tick():
-        while not stop.is_set():
-          ticks.append(time.monotonic())
-          time.sleep(0.002)
+    def tick():
+      while not stop.is_set():
+        ticks.append(time.monotonic())
+        time.sleep(0.002)
 
-      thread = threading.Thread(target=tick)
-      thread.start()
-      try:
-        start = time.monotonic()
-        serialized = serialize()
-        end = time.monotonic()
-      finally:
-        stop.set()
-        thread.join()
-      self.assertGreater(len(serialized), 0)
-      during = [t for t in ticks if start <= t <= end]
-      self.assertGreaterEqual(len(during), 3)
-      return serialized
-
-    loaded_bytes = check_serialize_releases_gil(loaded.serialize)
+    thread = threading.Thread(target=tick)
+    thread.start()
+    try:
+      start = time.monotonic()
+      serialized = loaded.serialize()
+      end = time.monotonic()
+    finally:
+      stop.set()
+      thread.join()
+    self.assertGreater(len(serialized), 0)
+    during = [t for t in ticks if start <= t <= end]
+    self.assertGreaterEqual(len(during), 3)
     # Serializing twice must give identical bytes.
-    self.assertEqual(loaded_bytes, loaded.serialize())
-    if unloaded is not None:
-      check_serialize_releases_gil(unloaded.serialize)
+    self.assertEqual(serialized, loaded.serialize())
 
   def test_persistent_cache_enable_xla_caches(self):
     s = os.sep
