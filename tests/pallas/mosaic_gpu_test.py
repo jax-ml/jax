@@ -2778,6 +2778,67 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jax.random.normal(jax.random.key(10), shape).astype(dtype)
     np.testing.assert_array_equal(kernel(x), x)
 
+  @parameterized.product(
+      op_name=["add", "radd", "sub", "rsub", "mul", "rmul"],
+      dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      vec_size=[2, 4, 8],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_low_precision_alu_fp8(self, op_name, dtype, vec_size):
+    op = {
+        "add": operator.add,
+        "radd": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) + x,
+        "sub": operator.sub,
+        "rsub": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) - x,
+        "mul": operator.mul,
+        "rmul": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) * x,
+    }[op_name]
+    shape = (128 * vec_size,)
+    ty = jax.ShapeDtypeStruct(shape, dtype)
+
+    @self.kernel(out_type=ty)
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = op(x_ref[...], y_ref[...])
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    if vec_size < 4:
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          f"Instruction .* is not supported for vector<{vec_size}x",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    x = jax.lax.bitcast_convert_type(
+        jax.random.randint(k0, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+    y = jax.lax.bitcast_convert_type(
+        jax.random.randint(k1, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(kernel(x, y))
+    ptx_op = op_name.removeprefix("r")
+    ptx_ty = "e4m3x4" if dtype == jnp.float8_e4m3fn else "e5m2x4"
+    expected_instr = f"{ptx_op}.{ptx_ty}.{ptx_ty}" + (
+        f".{ptx_ty}" if ptx_op == "mul" else ""
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), op(x, y).astype(jnp.float32)
+    )
+
   @parameterized.parameters(
           (plgpu.TilingTransform((1, 32)), plgpu.SwizzleTransform(128)),
           (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)),

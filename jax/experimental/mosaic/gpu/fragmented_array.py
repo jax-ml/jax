@@ -1762,7 +1762,14 @@ class FragmentedArray:
 
   def __add__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(addf, other, distributes_over=("add",))
+      return self._pointwise(
+          addf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       is_8bit = utils.bitwidth(self.mlir_dtype) == 8
       if is_8bit:
@@ -1789,7 +1796,14 @@ class FragmentedArray:
 
   def __mul__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(mulf, other, distributes_over=("prod",))
+      return self._pointwise(
+          mulf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("prod",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       return self._pointwise(arith.muli, other, distributes_over=("prod",))
     else:
@@ -1801,7 +1815,14 @@ class FragmentedArray:
   def __sub__(self, other):
     # (a + b) - (c + d) = (a - c) + (b - d)
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(subf, other, distributes_over=("add",))
+      return self._pointwise(
+          subf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       is_8bit = utils.bitwidth(self.mlir_dtype) == 8
       if is_8bit:
@@ -1826,7 +1847,12 @@ class FragmentedArray:
   def __rsub__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
       return self._pointwise(
-          lambda s, o: subf(o, s), other, distributes_over=("add",)
+          lambda s, o: subf(o, s),
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
       )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       is_8bit = utils.bitwidth(self.mlir_dtype) == 8
@@ -5677,15 +5703,62 @@ def plan_tiled_transfer(
       "Failed to synthesize a transfer pattern that avoids bank conflicts"
   )
 
+# Unlike f16/bf16, LLVM IR has no native FP8 type (MLIR lowers f8
+# to i8), making it impossible to lower to F8-specific NVPTX
+# instructions.
+def _fp8_alu(
+    op: Literal["add", "sub", "mul"], a: ir.Value, b: ir.Value
+) -> ir.Value:
+  if (arch := utils.get_arch()) not in (utils.Arch(10, 0), utils.Arch(10, 3)):
+    raise NotImplementedError(
+        "Packed FP8 ALU instructions are only supported on sm_100a and"
+        f" sm_103a, got sm_{arch.major}{arch.minor}"
+    )
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, ir.Float8E4M3FNType):
+    ptx_ty = "e4m3x4"
+  elif isinstance(el_ty, ir.Float8E5M2Type):
+    ptx_ty = "e5m2x4"
+  else:
+    raise TypeError(f"Expected f8E4M3FN or f8E5M2 element type, got {el_ty}")
+  instr = f"{op}.{ptx_ty}.{ptx_ty}" + (f".{ptx_ty}" if op == "mul" else "")
+  return FragmentedArray._lift_fast_packed_instr(instr)(a, b)
+
+
 # We allow contractions, to potentially take advantage of FMA instructions.
 # They can change the results, but the precision should only increase.
 def addf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("add", a, b)
   return arith.addf(a, b, fastmath=arith.FastMathFlags.contract)
 
 def subf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("sub", a, b)
   return arith.subf(a, b, fastmath=arith.FastMathFlags.contract)
 
 def mulf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("mul", a, b)
   return arith.mulf(a, b, fastmath=arith.FastMathFlags.contract)
 
 
