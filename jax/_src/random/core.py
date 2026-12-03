@@ -1370,7 +1370,7 @@ def _normal(
     key: Key, shape, dtype, mode: str = "low", out_sharding=None
 ) -> Array:
   if dtypes.issubdtype(dtype, np.complexfloating):
-    sqrt2 = np.array(np.sqrt(2), dtype)
+    sqrt2 = lax._const(dtype, np.sqrt(2))
 
     key_re, key_im = _split(key)
     real_dtype = np.array(0, dtype).real.dtype
@@ -1392,8 +1392,11 @@ def _normal_real(
 ) -> Array:
   _check_shape("normal", shape)
   if mode == "low":
-    lo = np.nextafter(np.array(-1.0, dtype), np.array(0.0, dtype), dtype=dtype)
-    hi = np.array(1.0, dtype)
+    lo = lax._const(
+        dtype,
+        np.nextafter(np.array(-1.0, dtype), np.array(0.0, dtype), dtype=dtype),
+    )
+    hi = lax._const(dtype, 1.0)
     u = uniform(key, shape, dtype, lo, hi, out_sharding=out_sharding)
     # lax._const fixes datatypes, np.array alone narrow to f32 unintentionally here
     return lax.mul(lax._const(dtype, np.sqrt(2)), lax_special.erf_inv(u))
@@ -1700,8 +1703,8 @@ def _ndtr_and_erf_shifted(
   x_fin = jnp.where(jnp.isfinite(x), x, 0.0)
   xm = x + dx
   rem = dx - ((x_fin + dx) - x_fin)
-  sqrt_2_over_pi = np.array(math.sqrt(2.0 / math.pi), dtype=x.dtype)
-  inv_sqrt2 = np.array(1.0 / math.sqrt(2.0), dtype=x.dtype)
+  sqrt_2_over_pi = lax._const(x, math.sqrt(2.0 / math.pi))
+  inv_sqrt2 = lax._const(x, 1.0 / math.sqrt(2.0))
   corr = rem * sqrt_2_over_pi * jnp.exp(-0.5 * jnp.square(xm))
   return (
       2.0 * ndtr(xm) + corr,
@@ -1727,7 +1730,7 @@ def _truncated_normal(
   lower, upper = _align_params(shape, sample_s, lower, upper)
 
   if mode == "low":
-    sqrt2 = np.array(np.sqrt(2), dtype)
+    sqrt2 = lax._const(dtype, np.sqrt(2))
     a = lax_special.erf(lower / sqrt2)
     b = lax_special.erf(upper / sqrt2)
     u = uniform(key, shape, dtype, minval=a, maxval=b, out_sharding=sample_s)
@@ -1736,8 +1739,8 @@ def _truncated_normal(
     # rounding (or if we chose `a` for `u`) doesn't push us outside of the range.
     return jnp.clip(
         out,
-        lax.nextafter(lax.stop_gradient(lower), np.array(np.inf, dtype=dtype)),
-        lax.nextafter(lax.stop_gradient(upper), np.array(-np.inf, dtype=dtype)))
+        lax.nextafter(lax.stop_gradient(lower), lax._const(dtype, np.inf)),
+        lax.nextafter(lax.stop_gradient(upper), lax._const(dtype, -np.inf)))
 
   lower = lax.stop_gradient(lower)
   upper = lax.stop_gradient(upper)
@@ -1762,8 +1765,8 @@ def _truncated_normal(
         if core.typeof(lower).sharding != bound_s:
           lower = reshard(lower, bound_s)
           upper = reshard(upper, bound_s)
-  min_out = lax.nextafter(lower, np.array(np.inf, dtype=dtype))
-  max_out = lax.nextafter(upper, np.array(-np.inf, dtype=dtype))
+  min_out = lax.nextafter(lower, lax._const(dtype, np.inf))
+  max_out = lax.nextafter(upper, lax._const(dtype, -np.inf))
 
   # Compute in at least float32 so 16-bit dtypes get full 32-bit quantile
   # resolution and avoid underflow/rounding in the tails.
@@ -1799,8 +1802,9 @@ def _truncated_normal(
   neg = s < 0
   step = (0.5 * q_s) * delta_q
 
-  q_l = jnp.clip(jnp.where(neg, qa_l + step, qb_l - step), finfo.tiny, 2.0)
-  q_r = jnp.clip(jnp.where(neg, qa_r - step, qb_r + step), finfo.tiny, 2.0)
+  tiny = lax._const(compute_dtype, finfo.tiny)
+  q_l = jnp.clip(jnp.where(neg, qa_l + step, qb_l - step), tiny, 2.0)
+  q_r = jnp.clip(jnp.where(neg, qa_r - step, qb_r + step), tiny, 2.0)
   q_erf = jnp.minimum(q_l, q_r)
 
   x_end = jnp.where(neg, ea + step, eb - step)
