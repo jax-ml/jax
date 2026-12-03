@@ -82,6 +82,7 @@ limitations under the License.
 #include "jaxlib/traceback.h"
 #include "jaxlib/util.h"
 #include "xla/future.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/exceptions.h"
@@ -113,6 +114,7 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_client.h"
 #include "xla/python/pjrt_ifrt/pjrt_device.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
+#include "xla/python/pjrt_ifrt/xla_sharding.h"
 #include "xla/python/safe_static_init.h"
 #include "xla/python/strides.h"
 #include "xla/python/types.h"
@@ -134,6 +136,118 @@ namespace nb = nanobind;
 
 namespace jax {
 namespace {
+
+bool IsSupportedHloShardingForReshard(const xla::HloSharding& hlo_sharding,
+                                      const ifrt::Shape& shape,
+                                      int64_t num_devices) {
+  if (hlo_sharding.IsTuple() || hlo_sharding.IsManual() ||
+      hlo_sharding.IsUnknown() || hlo_sharding.IsUnreduced() ||
+      hlo_sharding.HasNonReplicatedSubgroup() ||
+      hlo_sharding.IsSingleDevice()) {
+    return false;
+  }
+  if (hlo_sharding.IsTiled()) {
+    if (hlo_sharding.num_devices() != num_devices ||
+        shape.dims().size() != hlo_sharding.TiledDataRank()) {
+      return false;
+    }
+    for (size_t dim = 0; dim < shape.dims().size(); ++dim) {
+      if (shape.dims()[dim] % hlo_sharding.dimension(dim) != 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool AllShardsOnDstDevices(const ifrt::Sharding& src_sharding,
+                           const ifrt::Sharding& dst_sharding,
+                           const ifrt::Shape& shape) {
+  if (src_sharding.memory_kind() != dst_sharding.memory_kind()) {
+    return false;
+  }
+  absl::Span<ifrt::Device* const> src_devices =
+      src_sharding.devices()->AddressableDeviceList()->devices();
+  absl::Span<ifrt::Device* const> dst_devices =
+      dst_sharding.devices()->AddressableDeviceList()->devices();
+  absl::StatusOr<std::vector<ifrt::IndexDomain>> src_domains =
+      src_sharding.IndexDomains(
+          shape, ifrt::SingleDeviceShardSemantics::kAddressableShards);
+  absl::StatusOr<std::vector<ifrt::IndexDomain>> dst_domains =
+      dst_sharding.IndexDomains(
+          shape, ifrt::SingleDeviceShardSemantics::kAddressableShards);
+  if (!src_domains.ok() || !dst_domains.ok()) {
+    return false;
+  }
+  absl::flat_hash_map<const ifrt::Device*, ifrt::IndexDomain> src_map;
+  src_map.reserve(src_devices.size());
+  for (size_t i = 0; i < src_devices.size(); ++i) {
+    src_map.insert_or_assign(src_devices[i], (*src_domains)[i]);
+  }
+  for (size_t i = 0; i < dst_devices.size(); ++i) {
+    auto it = src_map.find(dst_devices[i]);
+    if (it == src_map.end() || it->second != (*dst_domains)[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns the IFRT destination sharding if `py_array` -> `dst_sharding` is
+// eligible for `ifrt::Client::ReshardArrays`, or `std::nullopt` to fall back.
+std::optional<ifrt::ShardingRef> TryGetReshardDstSharding(
+    const PyArray& py_array, const ifrt::Array& ifrt_array,
+    nb::handle dst_sharding) {
+  PyClient* src_py_client = py_array.py_client().get();
+  if (!src_py_client->SupportsReshardArrays() ||
+      !ifrt_array.dtype().bit_size().has_value()) {
+    return std::nullopt;
+  }
+  absl::StatusOr<nb_class_ptr<PyDeviceList>> dst_device_list =
+      GetPyDeviceList(dst_sharding);
+  if (!dst_device_list.ok() ||
+      (*dst_device_list)->py_client().get() != src_py_client) {
+    return std::nullopt;
+  }
+  absl::StatusOr<ifrt::DeviceListRef> dst_devices =
+      (*dst_device_list)->ifrt_device_list();
+  if (!dst_devices.ok() || !(*dst_devices)->IsFullyAddressable()) {
+    return std::nullopt;
+  }
+  const ifrt::Sharding& src_sharding = ifrt_array.sharding();
+  if (const auto* src_hlo =
+          xla::ifrt::dyn_cast<const ifrt::HloSharding>(&src_sharding);
+      src_hlo != nullptr) {
+    if (!IsSupportedHloShardingForReshard(src_hlo->xla_hlo_sharding(),
+                                          ifrt_array.shape(),
+                                          src_hlo->devices()->size())) {
+      return std::nullopt;
+    }
+  } else if (!xla::ifrt::isa<ifrt::SingleDeviceSharding>(&src_sharding)) {
+    return std::nullopt;
+  }
+
+  absl::StatusOr<ifrt::ShardingRef> dst_ifrt_sharding;
+  try {
+    dst_ifrt_sharding = GetIfrtHloSharding(dst_sharding, ifrt_array.shape());
+  } catch (const nb::python_error& e) {
+    if (!e.matches(PyExc_NotImplementedError)) {
+      throw;
+    }
+    return std::nullopt;
+  }
+  if (!dst_ifrt_sharding.ok()) {
+    return std::nullopt;
+  }
+  const auto* dst_hlo =
+      xla::ifrt::dyn_cast<const ifrt::HloSharding>(dst_ifrt_sharding->get());
+  if (dst_hlo == nullptr || !IsSupportedHloShardingForReshard(
+                                dst_hlo->xla_hlo_sharding(), ifrt_array.shape(),
+                                dst_hlo->devices()->size())) {
+    return std::nullopt;
+  }
+  return *std::move(dst_ifrt_sharding);
+}
 
 nb::object& tracer_class = *new nb::object();
 
@@ -1509,6 +1623,219 @@ absl::StatusOr<std::vector<PyArray>> PyArray::BatchedCopyToDeviceWithSharding(
                 py_array.result_status());
   }
   return results;
+}
+
+absl::StatusOr<
+    std::pair<std::vector<PyArray>, std::vector<std::optional<PyArray>>>>
+PyArray::BatchedCopyAndReshardArrays(
+    absl::Span<const PyArray> copy_arrays,
+    absl::Span<const nb_class_ptr<PyDeviceList>> copy_dst_device_lists,
+    absl::Span<const nb::object> copy_dst_shardings,
+    absl::Span<const ifrt::ArrayCopySemantics> copy_semantics,
+    absl::Span<const PyArray> reshard_arrays,
+    absl::Span<const nb::object> reshard_dst_shardings,
+    absl::Span<const ifrt::ArrayCopySemantics> reshard_semantics) {
+  TF_RET_CHECK(copy_arrays.size() == copy_dst_device_lists.size());
+  TF_RET_CHECK(copy_arrays.size() == copy_dst_shardings.size());
+  TF_RET_CHECK(copy_arrays.size() == copy_semantics.size());
+  TF_RET_CHECK(reshard_arrays.size() == reshard_dst_shardings.size());
+  TF_RET_CHECK(reshard_arrays.size() == reshard_semantics.size());
+
+  std::vector<PyArray> copy_results(copy_arrays.size());
+  std::vector<std::optional<PyArray>> reshard_results(reshard_arrays.size());
+
+  struct CopyBatch {
+    std::vector<int> indexes;
+    std::vector<PyArray> arrays;
+    std::vector<nb_class_ptr<PyDeviceList>> device_lists;
+    std::vector<nb::object> shardings;
+    std::vector<ifrt::ArrayCopySemantics> semantics;
+  };
+  struct ReshardBatch {
+    std::vector<int> indexes;
+    std::vector<ifrt::ArrayRef> ifrt_arrays;
+    std::vector<ifrt::ArraySpec> dst_specs;
+  };
+  CopyBatch non_donate_copy;
+  CopyBatch donate_copy;
+  absl::flat_hash_map<PyClient*, ReshardBatch> non_donate_reshard;
+  absl::flat_hash_map<PyClient*, ReshardBatch> donate_reshard;
+
+  PyUserContextScope user_context_scope;
+  {
+    tsl::profiler::TraceMe traceme("BatchedCopyAndReshardArrays create batch");
+    std::vector<const ifrt::Array*> copy_ifrt_ptrs;
+    copy_ifrt_ptrs.reserve(copy_arrays.size());
+    for (const PyArray& py_array : copy_arrays) {
+      ABSL_ASSIGN_OR_RETURN(
+          xla::ifrt::ArrayRef ifrt_array,
+          py_array.GetIfrtArray("BatchedCopyAndReshardArrays()"));
+      copy_ifrt_ptrs.push_back(ifrt_array.get());
+    }
+
+    struct Candidate {
+      int index;
+      ifrt::ArrayRef ifrt_array;
+      ifrt::ShardingRef dst_ifrt_sharding;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(reshard_arrays.size());
+    absl::flat_hash_set<const ifrt::Array*> ineligible_arrays;
+
+    for (int i = 0; i < reshard_arrays.size(); ++i) {
+      ABSL_ASSIGN_OR_RETURN(
+          xla::ifrt::ArrayRef ifrt_array,
+          reshard_arrays[i].GetIfrtArray("BatchedCopyAndReshardArrays()"));
+      std::optional<ifrt::ShardingRef> dst_ifrt_sharding =
+          TryGetReshardDstSharding(reshard_arrays[i], *ifrt_array,
+                                   reshard_dst_shardings[i]);
+      if (!dst_ifrt_sharding.has_value()) {
+        ineligible_arrays.insert(ifrt_array.get());
+        continue;
+      }
+      candidates.push_back(
+          Candidate{i, std::move(ifrt_array), *std::move(dst_ifrt_sharding)});
+    }
+
+    // Keep at most one `kDonateInput` per underlying `ifrt::Array*` across
+    // copies and reshards (skipping any array with an ineligible reshard
+    // sibling that needs the array alive for Python fallback).
+    absl::flat_hash_map<const ifrt::Array*, int> last_donate_copy;
+    for (int i = 0; i < copy_arrays.size(); ++i) {
+      if (copy_semantics[i] == ifrt::ArrayCopySemantics::kDonateInput &&
+          !ineligible_arrays.contains(copy_ifrt_ptrs[i])) {
+        last_donate_copy[copy_ifrt_ptrs[i]] = i;
+      }
+    }
+    absl::flat_hash_map<const ifrt::Array*, size_t> last_donate_reshard;
+    for (size_t pos = 0; pos < candidates.size(); ++pos) {
+      const ifrt::Array* ptr = candidates[pos].ifrt_array.get();
+      if (reshard_semantics[candidates[pos].index] ==
+              ifrt::ArrayCopySemantics::kDonateInput &&
+          !ineligible_arrays.contains(ptr) && !last_donate_copy.contains(ptr)) {
+        last_donate_reshard[ptr] = pos;
+      }
+    }
+    auto is_donated = [&](const ifrt::Array* ptr) {
+      return last_donate_copy.contains(ptr) ||
+             last_donate_reshard.contains(ptr);
+    };
+
+    for (int i = 0; i < copy_arrays.size(); ++i) {
+      const ifrt::Array* ptr = copy_ifrt_ptrs[i];
+      ifrt::ArrayCopySemantics cs = copy_semantics[i];
+      auto it = last_donate_copy.find(ptr);
+      const bool keep_donate = cs == ifrt::ArrayCopySemantics::kDonateInput &&
+                               it != last_donate_copy.end() && it->second == i;
+      if (!keep_donate &&
+          (cs == ifrt::ArrayCopySemantics::kDonateInput ||
+           (cs == ifrt::ArrayCopySemantics::kReuseInput && is_donated(ptr)))) {
+        cs = ifrt::ArrayCopySemantics::kAlwaysCopy;
+      }
+      CopyBatch& target = keep_donate ? donate_copy : non_donate_copy;
+      target.indexes.push_back(i);
+      target.arrays.push_back(copy_arrays[i]);
+      target.device_lists.push_back(copy_dst_device_lists[i]);
+      target.shardings.push_back(copy_dst_shardings[i]);
+      target.semantics.push_back(cs);
+    }
+
+    for (size_t pos = 0; pos < candidates.size(); ++pos) {
+      Candidate& c = candidates[pos];
+      const ifrt::Array* ptr = c.ifrt_array.get();
+      ifrt::ArrayCopySemantics cs = reshard_semantics[c.index];
+      auto it = last_donate_reshard.find(ptr);
+      if (cs == ifrt::ArrayCopySemantics::kReuseInput) {
+        if (!is_donated(ptr) && AllShardsOnDstDevices(c.ifrt_array->sharding(),
+                                                      *c.dst_ifrt_sharding,
+                                                      c.ifrt_array->shape())) {
+          continue;
+        }
+        cs = ifrt::ArrayCopySemantics::kAlwaysCopy;
+      } else if (cs == ifrt::ArrayCopySemantics::kDonateInput &&
+                 (it == last_donate_reshard.end() || it->second != pos)) {
+        cs = ifrt::ArrayCopySemantics::kAlwaysCopy;
+      }
+
+      const PyArray& py_array = reshard_arrays[c.index];
+      const nb::object& dst_sharding = reshard_dst_shardings[c.index];
+      ABSL_RETURN_IF_ERROR(ApplyTransferGuardToDeviceToDevice([&] {
+        return absl::StrCat(
+            "aval=", nb::cast<std::string_view>(nb::repr(py_array.aval())),
+            ", sharding=",
+            nb::cast<std::string_view>(nb::repr(py_array.sharding())),
+            ", dst_sharding=",
+            nb::cast<std::string_view>(nb::repr(dst_sharding)));
+      }));
+
+      PyClient* py_client = py_array.py_client().get();
+      ReshardBatch& batch = (cs == ifrt::ArrayCopySemantics::kDonateInput)
+                                ? donate_reshard[py_client]
+                                : non_donate_reshard[py_client];
+      batch.indexes.push_back(c.index);
+      batch.dst_specs.push_back(
+          ifrt::ArraySpec{c.ifrt_array->dtype(), c.ifrt_array->shape(),
+                          std::move(c.dst_ifrt_sharding)});
+      batch.ifrt_arrays.push_back(std::move(c.ifrt_array));
+    }
+  }
+
+  auto dispatch_copy = [&](const CopyBatch& batch) -> absl::Status {
+    if (batch.arrays.empty()) {
+      return absl::OkStatus();
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<PyArray> outs,
+        BatchedCopyToDeviceWithSharding(batch.arrays, batch.device_lists,
+                                        batch.shardings, batch.semantics));
+    for (int i = 0; i < batch.indexes.size(); ++i) {
+      copy_results[batch.indexes[i]] = std::move(outs[i]);
+    }
+    return absl::OkStatus();
+  };
+
+  std::vector<std::pair<int, ifrt::ArrayRef>> resharded_arrays;
+  resharded_arrays.reserve(reshard_arrays.size());
+  auto dispatch_reshards =
+      [&](absl::flat_hash_map<PyClient*, ReshardBatch>& reshard_batches,
+          ifrt::ArrayCopySemantics cs) -> absl::Status {
+    if (reshard_batches.empty()) {
+      return absl::OkStatus();
+    }
+    GlobalPyRefManager()->CollectGarbage();
+    nb::gil_scoped_release gil_release;
+    tsl::profiler::TraceMe traceme("BatchedCopyAndReshardArrays: reshard");
+    for (auto& [py_client, batch] : reshard_batches) {
+      ABSL_ASSIGN_OR_RETURN(
+          std::vector<ifrt::ArrayRef> outputs,
+          py_client->ifrt_client()->ReshardArrays(
+              absl::MakeSpan(batch.ifrt_arrays), batch.dst_specs, cs));
+      for (int i = 0; i < batch.indexes.size(); ++i) {
+        resharded_arrays.emplace_back(batch.indexes[i], std::move(outputs[i]));
+      }
+    }
+    return absl::OkStatus();
+  };
+
+  // Dispatch all non-donating copies and reshards before donating ones.
+  ABSL_RETURN_IF_ERROR(dispatch_copy(non_donate_copy));
+  ABSL_RETURN_IF_ERROR(dispatch_reshards(
+      non_donate_reshard, ifrt::ArrayCopySemantics::kAlwaysCopy));
+  ABSL_RETURN_IF_ERROR(dispatch_copy(donate_copy));
+  ABSL_RETURN_IF_ERROR(dispatch_reshards(
+      donate_reshard, ifrt::ArrayCopySemantics::kDonateInput));
+
+  tsl::profiler::TraceMe traceme("BatchedCopyAndReshardArrays create results");
+  for (auto& [i, ifrt_array] : resharded_arrays) {
+    const PyArray& py_array = reshard_arrays[i];
+    absl::Span<const int64_t> shape_span = py_array.shape();
+    reshard_results[i] = PyArray(
+        py_array.aval(), py_array.weak_type(), py_array.dtype(),
+        std::vector<int64_t>(shape_span.begin(), shape_span.end()),
+        reshard_dst_shardings[i], py_array.py_client(), std::move(ifrt_array),
+        py_array.committed(), py_array.result_status());
+  }
+  return std::make_pair(std::move(copy_results), std::move(reshard_results));
 }
 
 absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
@@ -3056,6 +3383,22 @@ absl::Status PyArray::Register(nb::module_& m) {
             "batched_copy_array_to_devices_with_sharding");
         return xla::ValueOrThrow(PyArray::BatchedCopyToDeviceWithSharding(
             arrays, dst_device_lists, shardings, array_copy_semantics));
+      });
+  m.attr("batched_copy_and_reshard_arrays") = nb::cpp_function(
+      [](absl::Span<const PyArray> copy_arrays,
+         absl::Span<const nb_class_ptr<PyDeviceList>> copy_dst_device_lists,
+         absl::Span<const nb::object> copy_dst_shardings,
+         absl::Span<const ifrt::ArrayCopySemantics> copy_semantics,
+         absl::Span<const PyArray> reshard_arrays,
+         absl::Span<const nb::object> reshard_dst_shardings,
+         absl::Span<const ifrt::ArrayCopySemantics> reshard_semantics)
+          -> std::pair<std::vector<PyArray>,
+                       std::vector<std::optional<PyArray>>> {
+        tsl::profiler::TraceMe traceme("batched_copy_and_reshard_arrays");
+        return xla::ValueOrThrow(PyArray::BatchedCopyAndReshardArrays(
+            copy_arrays, copy_dst_device_lists, copy_dst_shardings,
+            copy_semantics, reshard_arrays, reshard_dst_shardings,
+            reshard_semantics));
       });
   m.attr("array_result_handler") = nb::cpp_function(
       [](nb::object aval, nb::object sharding,

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <Python.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -127,6 +128,32 @@ PyClient::PyClient(std::shared_ptr<ifrt::Client> ifrt_client)
     : ifrt_client_(std::move(ifrt_client)),
       client_attributes_(ifrt_client_->Attributes()) {
   CHECK(ifrt_client_);
+}
+
+bool PyClient::SupportsReshardArrays() {
+  ReshardArraysSupport state =
+      reshard_arrays_support_.load(std::memory_order_relaxed);
+  if (state == ReshardArraysSupport::kUnknown) {
+    absl::StatusOr<std::vector<ifrt::ArrayRef>> probe;
+    {
+      std::optional<nb::gil_scoped_release> gil_release;
+      if (PyGILState_Check()) {
+        gil_release.emplace();
+      }
+      probe = ifrt_client_->ReshardArrays(
+          {}, {}, ifrt::ArrayCopySemantics::kAlwaysCopy);
+    }
+    if (probe.ok()) {
+      state = ReshardArraysSupport::kSupported;
+      reshard_arrays_support_.store(state, std::memory_order_relaxed);
+    } else if (absl::IsUnimplemented(probe.status())) {
+      state = ReshardArraysSupport::kUnsupported;
+      reshard_arrays_support_.store(state, std::memory_order_relaxed);
+    } else {
+      return false;
+    }
+  }
+  return state == ReshardArraysSupport::kSupported;
 }
 
 /* static */ void PyClient::Initialize(nb_class_ptr<PyClient> client) {
@@ -1027,6 +1054,7 @@ PyType_Slot PyClient::slots_[] = {
             }
             return false;
           })
+      .def_prop_ro("_supports_reshard_arrays", &PyClient::SupportsReshardArrays)
       .def("device_count", &PyClient::device_count)
       .def("local_device_count", &PyClient::addressable_device_count)
       .def("devices", &PyClient::Devices)

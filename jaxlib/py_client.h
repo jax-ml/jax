@@ -19,6 +19,7 @@ limitations under the License.
 #include <Python.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -260,6 +261,11 @@ class PyClient {
 
   std::vector<PyArray> LiveArrays() const;
 
+  // Returns whether `ifrt_client_->ReshardArrays()` is supported by this
+  // client. Lazily probes with an empty span on first call and caches the
+  // result for the lifetime of the client.
+  bool SupportsReshardArrays();
+
   static void Register(nanobind::module_& m);
 
  protected:
@@ -298,6 +304,14 @@ class PyClient {
   absl::flat_hash_map<xla::ifrt::Device*, nb_class_ptr<PyDevice>> devices_;
   absl::flat_hash_map<xla::ifrt::Memory*, nb_class_ptr<PyMemorySpace>>
       memory_spaces_;
+
+  enum class ReshardArraysSupport : uint8_t {
+    kUnknown,
+    kSupported,
+    kUnsupported,
+  };
+  std::atomic<ReshardArraysSupport> reshard_arrays_support_{
+      ReshardArraysSupport::kUnknown};
 };
 
 // Returns the execution stream id set for the current thread.

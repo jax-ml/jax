@@ -313,6 +313,17 @@ class PyArray : public nanobind::object {
       absl::Span<const nanobind::object> dst_shardings,
       absl::Span<const xla::ifrt::ArrayCopySemantics> array_copy_semantics);
 
+  static absl::StatusOr<
+      std::pair<std::vector<PyArray>, std::vector<std::optional<PyArray>>>>
+  BatchedCopyAndReshardArrays(
+      absl::Span<const PyArray> copy_arrays,
+      absl::Span<const nb_class_ptr<PyDeviceList>> copy_dst_device_lists,
+      absl::Span<const nanobind::object> copy_dst_shardings,
+      absl::Span<const xla::ifrt::ArrayCopySemantics> copy_semantics,
+      absl::Span<const PyArray> reshard_arrays,
+      absl::Span<const nanobind::object> reshard_dst_shardings,
+      absl::Span<const xla::ifrt::ArrayCopySemantics> reshard_semantics);
+
   static absl::StatusOr<PyArray> BatchedDevicePut(
       nanobind::object aval, nanobind::object sharding,
       std::vector<nanobind::object> xs,
