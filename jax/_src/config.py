@@ -1489,6 +1489,8 @@ embedded_constants_max_bytes = int_state(
     help=('Maximum size in bytes of a constant that is allowed to be '
           'embedded in the lowered HLO. Constants larger than this '
           'are hoisted as additional arguments to the executable. '
+          'A special value of -1 indicates no limit, embedding all '
+          'closed-over constants. '
           'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
