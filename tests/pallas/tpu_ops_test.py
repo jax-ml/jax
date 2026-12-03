@@ -343,6 +343,50 @@ class OpsTest(ptu.PallasTPUTest):
     expected = expected.at[...].set(jnp.where(get_mask(x), 0.0, -1.0))
     np.testing.assert_array_equal(result, expected)
 
+  @parameterized.parameters(
+      (jnp.int16, (16, 128)),
+      (jnp.uint16, (16, 128)),
+      (jnp.int8, (32, 128)),
+  )
+  def test_shared_and_chain_packed_int_compare(self, cmp_dtype, shape):
+    # Regression test for https://github.com/jax-ml/jax/issues/43072.
+    if not jtu.is_device_tpu_at_least(version=4):
+      self.skipTest("Requires TPUv4+")
+    if not jtu.is_libtpu_at_least("0.0.54"):
+      self.skipTest("Requires libtpu >= 0.0.54")
+
+    is_unsigned = jnp.issubdtype(cmp_dtype, jnp.unsignedinteger)
+    thresh_a = 4 if is_unsigned else 0
+    thresh_b = 10 if is_unsigned else 3
+
+    def kernel(a_ref, b_ref, c_ref, d_ref, e_ref, o_ref):
+      a, b, c, d, e = (
+          a_ref[...],
+          b_ref[...],
+          c_ref[...],
+          d_ref[...],
+          e_ref[...],
+      )
+      first = a > thresh_a
+      mask = first & (b < thresh_b) & (c != 1)
+      o_ref[...] = (
+          jnp.where(mask, d, 0) + jnp.where(mask, e, 0) + jnp.where(first, e, 0)
+      )
+
+    rng = np.random.default_rng(0)
+    low, high = (0, 16) if is_unsigned else (-8, 8)
+    abc = [rng.integers(low, high, shape).astype(cmp_dtype) for _ in range(3)]
+    de = [rng.integers(-8, 8, shape).astype(jnp.int16) for _ in range(2)]
+    got = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(shape, jnp.int16)
+    )(*abc, *de)
+    a, b, c = abc
+    d, e = de
+    first = a > thresh_a
+    mask = first & (b < thresh_b) & (c != 1)
+    want = np.where(mask, d, 0) + np.where(mask, e, 0) + np.where(first, e, 0)
+    self.assertArraysEqual(got, want)
+
   @parameterized.product(dtype=[jnp.float32, jnp.bfloat16, jnp.int16, jnp.int8])
   def test_cast_vector_to_mask(self, dtype):
     if dtype in (jnp.int8, jnp.int16) and jtu.get_tpu_version() < 4:
