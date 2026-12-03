@@ -2911,8 +2911,8 @@ def log10(x: ArrayLike, /) -> Array:
     [-2. -1.  0.  1.  2.  3.]
   """
   x, = promote_args_inexact("log10", x)
-  one_over_log10 = np.array(0.4342944819032518,  # exact value of 1 / log(10)
-                            dtype=dtypes.finfo(x.dtype).dtype)
+  one_over_log10 = lax._const(dtypes.finfo(x.dtype).dtype,
+                              0.4342944819032518)  # exact value of 1 / log(10)
   if dtypes.issubdtype(x.dtype, np.complexfloating):
     r = lax.log(x)
     re = lax.real(r)

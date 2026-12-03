@@ -462,7 +462,7 @@ def _einsum(
     if reduction_order is not None:
       return lax.reduce_sum(x, axes, out_sharding=out_s, reduction_order=reduction_order)
     return lax.reduce(
-        x, np.array(0, x.dtype), lax.add if x.dtype != bool else lax.bitwise_or,
+        x, lax._const(x, 0), lax.add if x.dtype != bool else lax.bitwise_or,
         axes, out_s)
 
   def sum_uniques(operand, names, uniques, out_s=None):

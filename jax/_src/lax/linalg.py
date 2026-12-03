@@ -972,8 +972,8 @@ def _cholesky_update_jax_fn(R, z):
       rh = 1 / lax.sqrt(x ** 2 + y ** 2)
       return x * rh, -y * rh
     one_and_zero = (
-        np.array(1., dtype=x.dtype),
-        np.array(0., dtype=x.dtype),
+        lax._const(x, 1.),
+        lax._const(x, 0.),
     )
     return control_flow.cond(
         y == 0, lambda x, y: one_and_zero, _drotg_nonzero, x, y)

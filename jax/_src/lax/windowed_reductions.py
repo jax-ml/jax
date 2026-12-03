@@ -186,13 +186,19 @@ def _get_monoid_window_reducer(
   if core.is_concrete(x) and aval.shape == ():
     val = core.to_concrete_value(x)
     if monoid_op is lax.add:
-      return val == 0 and _reduce_window_sum
+      return _reduce_window_sum if np.equal(val, 0) else None
     elif monoid_op is lax.max:
-      return (val == lax._get_max_identity(aval.dtype)
-              and _reduce_window_max)
+      return (
+          _reduce_window_max
+          if np.equal(val, lax._get_max_identity(aval.dtype))
+          else None
+      )
     elif monoid_op is lax.min:
-      return (val == lax._get_min_identity(aval.dtype)
-              and _reduce_window_min)
+      return (
+          _reduce_window_min
+          if np.equal(val, lax._get_min_identity(aval.dtype))
+          else None
+      )
   return None
 
 
@@ -928,7 +934,7 @@ def _select_and_gather_add_lowering(
   init = -np.inf if select_prim is lax.ge_p else np.inf
   _, out = reduce_window(
     (operand, tangents),
-    (np.array(init, dtype=operand.dtype), np.array(0, dtype=operand.dtype)),
+    (lax._const(operand, init), lax._const(operand, 0)),
     reducer, window_dimensions, window_strides, padding, base_dilation,
     window_dilation)
   return out

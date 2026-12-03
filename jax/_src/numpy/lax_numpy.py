@@ -7444,7 +7444,7 @@ def diagonal(a: ArrayLike, offset: int = 0, axis1: int = 0,
       def _sum(x, axis):
         return lax.reduce(
             x,
-            np.array(0, x.dtype),
+            lax._const(x, 0),
             lax.add if x.dtype != bool else lax.bitwise_or,
             (axis,),
         )
