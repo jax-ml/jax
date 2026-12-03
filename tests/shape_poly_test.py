@@ -1234,6 +1234,17 @@ class DimExprTest(jtu.JaxTestCase):
       _ = shape_poly.symbolic_shape(
           "a1", constraints=("a1 >= a1 + 1",))
 
+  def test_hessenberg_symbolic_last_dim_error(self):
+    # The error message used to read ``a.shape`` from the MLIR value and
+    # crashed with AttributeError instead of raising the intended ValueError.
+    b, = export.symbolic_shape("b")
+    with self.assertRaisesRegex(
+        ValueError,
+        "hessenberg requires the last dimension of a to be constant, "
+        r"got a.shape of \(b, b\)"):
+      export.export(jax.jit(lax.linalg.hessenberg), platforms=("cpu",))(
+          jax.ShapeDtypeStruct((b, b), jnp.float32))
+
   def test_constraints_unsat_terms(self):
     with self.assertRaisesRegex(ValueError,
                                 "Unsatisfiable constraint"):
