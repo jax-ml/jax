@@ -1492,8 +1492,8 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
   @jtu.sample_product(
     dtype=default_dtypes,
-    a_shape=one_dim_array_shapes,
-    b_shape=one_dim_array_shapes,
+    a_shape=[(0,), *one_dim_array_shapes],
+    b_shape=[(0,), *one_dim_array_shapes],
   )
   def testPolyAdd(self, a_shape, b_shape, dtype):
     rng = jtu.rand_default(self.rng())
@@ -1505,8 +1505,8 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
   @jtu.sample_product(
     dtype=default_dtypes,
-    a_shape=one_dim_array_shapes,
-    b_shape=one_dim_array_shapes,
+    a_shape=[(0,), *one_dim_array_shapes],
+    b_shape=[(0,), *one_dim_array_shapes],
   )
   def testPolySub(self, a_shape, b_shape, dtype):
     rng = jtu.rand_default(self.rng())
