@@ -55,7 +55,7 @@ from jax._src.util import (safe_zip, safe_map, curry, tuple_insert,
                            tuple_delete, cache, HashableWrapper,
                            weakref_lru_cache, partition_list, StrictABCMeta,
                            foreach, weakref_cache_key_types, set_module,
-                           weak_value_interner, immutable)
+                           weak_value_interner, immutable, pprint_bytes)
 import jax._src.pretty_printer as pp
 from jax._src.named_sharding import NamedSharding, get_replicated_axes
 from jax._src import named_sharding as ns
@@ -574,14 +574,36 @@ def is_literalable(x: Any) -> bool:
       return not np.ndim(x)
   return False
 
-def is_hoistable(val: Any) -> bool:
-  return (not isinstance(val, Tracer) and
-          np.ndim(val) > 0 and
-          getattr(val, "nbytes", 4) > config.embedded_constants_max_bytes.value)
+def _find_first_use_loc(jaxpr: Jaxpr, var: Var) -> str | None:
+  for eqn in jaxpr.eqns:
+    if var in eqn.invars:
+      loc = source_info_util.summarize(eqn.source_info)
+      if loc:
+        return loc
+      break
+  if jaxpr.debug_info and jaxpr.debug_info.func_src_info:
+    return jaxpr.debug_info.func_src_info
+  return None
+
+def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
+  if isinstance(val, Tracer) or np.ndim(val) == 0:
+    return False
+  nbytes = getattr(val, "nbytes", 4)
+  max_allowed = config.allowed_constants_max_bytes.value
+  if max_allowed >= 0 and nbytes > max_allowed:
+    loc = _find_first_use_loc(jaxpr, var)
+    loc_msg = f" First used at:\n  {loc}" if loc is not None else ""
+    raise ValueError(
+        f"Constant of size {nbytes} bytes ({pprint_bytes(nbytes)}) exceeds "
+        f"jax_allowed_constants_max_bytes limit of {max_allowed} bytes ({pprint_bytes(max_allowed)})."
+        f"{loc_msg}"
+    )
+  return nbytes > config.embedded_constants_max_bytes.value
 
 @partial(weakref_lru_cache,
          trace_context_in_key=(
              lambda: (config.embedded_constants_max_bytes.value,
+                      config.allowed_constants_max_bytes.value,
                       config.use_simplified_jaxpr_constants.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
   # The non-scalar constants in jaxpr.consts, in the entire Jaxpr,
@@ -593,7 +615,7 @@ def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
 
   for c, var in zip(jaxpr.consts, jaxpr.constvars):
-    if is_hoistable(c):
+    if is_hoistable(c, var, jaxpr):
       consts_by_id[id(c)] = (c, var.aval)
 
   for eqn in jaxpr.eqns:

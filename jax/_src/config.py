@@ -1470,6 +1470,19 @@ use_simplified_jaxpr_constants = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
+allowed_constants_max_bytes = int_state(
+    name='jax_allowed_constants_max_bytes',
+    default=-1,
+    help=('Maximum size in bytes of a constant that is allowed to be '
+          'closed over. Closed-over constants larger than this result in an '
+          'error citing their first use site. Closed-over constants at most '
+          'this size are handled according to jax_embedded_constants_max_bytes.'
+          ' A special value of -1 indicates no limit, allowing constants of '
+          'any size. '
+          'See https://docs.jax.dev/en/latest/internals/constants.html.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
+
 embedded_constants_max_bytes = int_state(
     name='jax_embedded_constants_max_bytes',
     default=1024,

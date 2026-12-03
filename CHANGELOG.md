@@ -17,6 +17,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * Added configuration option `jax_allowed_constants_max_bytes` to enforce an
+    upper limit on the size of closed-over constants in lowered code. Constants
+    whose size exceeds this limit raise an error identifying the source
+    location where the constant is first used. Works in conjunction with
+    `jax_embedded_constants_max_bytes` to partition constants into embedded,
+    hoisted, or disallowed. See {ref}`constants-note` for details.
   * Added {func}`jax.scipy.special.cosm1` to accurately compute `cos(x) - 1`
     for small `x` (and near multiples of `2 * pi`), with forward-, reverse-,
     and higher-order differentiation and `bfloat16`/`float16` support.

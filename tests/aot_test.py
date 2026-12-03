@@ -274,6 +274,82 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertLen(compiled._params.const_args, 1)
     self.assertIs(compiled._params.const_args[0], const2)
 
+  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", False)
+  def test_allowed_constants_max_bytes_tiers(self):
+    const1 = np.ones((4,), dtype=np.int32)  # 16 bytes
+    const2 = jnp.ones((16,), dtype=np.int32)  # 64 bytes
+    const3 = jnp.ones((64,), dtype=np.int32)  # 256 bytes
+
+    @jax.jit
+    def f():
+      return const1 + const2[:4] + const3[:4]
+
+    with config.allowed_constants_max_bytes(-1), config.embedded_constants_max_bytes(32):
+      compiled_unlimited = f.lower().compile()
+      self.assertLen(compiled_unlimited._params.const_args, 2)
+
+    # allowed=256 (all allowed), embedded=32 (const1 embedded, const2 & const3 hoisted)
+    with config.allowed_constants_max_bytes(256), config.embedded_constants_max_bytes(32):
+      compiled = f.lower().compile()
+      self.assertLen(compiled._params.const_args, 2)
+      self.assertIs(compiled._params.const_args[0], const2)
+      self.assertIs(compiled._params.const_args[1], const3)
+
+    # const3 (256 bytes) exceeds allowed limit of 100 bytes -> raises ValueError
+    with config.allowed_constants_max_bytes(100), config.embedded_constants_max_bytes(32):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
+    # allowed < embedded:
+    @jax.jit
+    def g():
+      return const1
+
+    with config.allowed_constants_max_bytes(16), config.embedded_constants_max_bytes(300):
+      compiled_g = g.lower().compile()
+      self.assertLen(compiled_g._params.const_args, 0)
+
+    @jax.jit
+    def h():
+      return const2
+
+    with config.allowed_constants_max_bytes(50), config.embedded_constants_max_bytes(300):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 50 bytes"):
+        h.lower().compile()
+
+    # Dynamic config change on the same jitted function invalidates cache
+    @jax.jit
+    def f_jit():
+      return const3
+
+    with config.allowed_constants_max_bytes(-1):
+      self.assertEqual(f_jit().shape, (64,))
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaises(ValueError):
+        f_jit()
+
+    # Sub-jaxpr where constant is used inside a cond branch
+    @jax.jit
+    def f_inside_cond():
+      return jax.lax.cond(True, lambda: const3, lambda: jnp.zeros_like(const3))
+
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f_inside_cond.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
+    # Sub-jaxpr where earlier sub-jaxpr does not use the constant
+    @jax.jit
+    def f_sub():
+      _ = jax.lax.cond(True, lambda: 1, lambda: 0)
+      return const3
+
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f_sub.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
   def test_with_constants_and_dce(self):
     const = jnp.arange(512.) + 42.  # A distinctive shape and value
 
