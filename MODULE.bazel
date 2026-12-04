@@ -89,12 +89,29 @@ use_repo(
     "dlpack",
     "eigen_archive",
     "gloo",
-    "nanobind",
     "riegeli",
+    "robin_map",
     "shardy",
     "stablehlo",
     "triton",
 )
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "nanobind",
+    build_file = "@xla//third_party/nanobind:nanobind.BUILD",
+    patch_strip = 1,
+    patches = ["//third_party/nanobind:nb_internals_cxx_stdlib.patch"],
+    sha256 = "3b24ad20ce0429b1a501151eeaeff723451b9e9b812887b7f9cb8575fa5e7ec7",
+    strip_prefix = "nanobind-da42c8a5890eff09e672e7cfd953627655aa3e28",
+    urls = [
+        "https://storage.googleapis.com/mirror.tensorflow.org/github.com/wjakob/nanobind/archive/da42c8a5890eff09e672e7cfd953627655aa3e28.tar.gz",
+        "https://github.com/wjakob/nanobind/archive/da42c8a5890eff09e672e7cfd953627655aa3e28.tar.gz",
+    ],
+)
+
+override_repo(third_party, "nanobind")
 
 rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
 use_repo(rocm, "config_rocm_hipcc", "local_config_rocm")
