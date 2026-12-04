@@ -598,7 +598,10 @@ def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
         f"jax_allowed_constants_max_bytes limit of {max_allowed} bytes ({pprint_bytes(max_allowed)})."
         f"{loc_msg}"
     )
-  return nbytes > config.embedded_constants_max_bytes.value
+  max_embedded = config.embedded_constants_max_bytes.value
+  if max_embedded < 0:
+    return False
+  return nbytes > max_embedded
 
 @partial(weakref_lru_cache,
          trace_context_in_key=(
@@ -606,11 +609,12 @@ def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
                       config.allowed_constants_max_bytes.value,
                       config.use_simplified_jaxpr_constants.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
-  # The non-scalar constants in jaxpr.consts, in the entire Jaxpr,
-  # uniquified by id. These will be hoisted as const arguments to the functions
-  # in which they appear.
+  # The non-scalar constants in jaxpr.consts, to be hoisted as const arguments
+  # in the entire Jaxpr, uniquified by id.
   # See https://docs.jax.dev/en/latest/internals/constants.html
-  if not config.use_simplified_jaxpr_constants.value:
+  if (not config.use_simplified_jaxpr_constants.value or
+      (config.embedded_constants_max_bytes.value < 0 and
+       config.allowed_constants_max_bytes.value < 0)):
     return []
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
 
