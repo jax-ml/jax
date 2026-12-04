@@ -256,7 +256,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143], dtype=np.int32)  # another const
     f1 = pmap(lambda x: x - lax.psum(x, "i") + const1[0], axis_name="i")
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value and config.embedded_constants_max_bytes.value >= 0 else 1
     self.assertCacheMisses(lambda: f1(x),
                            lowering=1,
                            compilation_after_persistent_cache_miss=expected_compilations)
@@ -299,7 +299,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143])  # The closed over const can be different
     f1 = jit(lambda x: x * const1[0])
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value and config.embedded_constants_max_bytes.value >= 0 else 1
     self.assertCacheMisses(
         lambda: f1(3), lowering=1,
         compilation_after_persistent_cache_miss=expected_compilations)
