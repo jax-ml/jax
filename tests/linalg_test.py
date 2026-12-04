@@ -2846,6 +2846,26 @@ class LaxLinalgTest(jtu.JaxTestCase):
           np.float32: 1e-3, np.float64: 1e-10, np.complex64: 1e-3,
           np.complex128: 1e-10})
 
+  @parameterized.parameters((1536, 1, False), (2001, 2, False), (2001, 1, True))
+  def test_cuda_tridiagonal_solve_large_float64(self, rows, rhs_count, pivot):
+    if not jtu.is_device_cuda() or not config.enable_x64.value:
+      self.skipTest("Requires CUDA and float64")
+    dl = -np.ones(rows, np.float64)
+    d = np.full(rows, 2, np.float64)
+    du = -np.ones(rows, np.float64)
+    dl[0] = du[-1] = 0
+    if pivot:
+      d[0] = 0
+      du[1] = dl[2] = 0
+    expected = (
+        np.sin(np.linspace(0, 3, rows))[:, None] + np.arange(rhs_count) + 1.5
+    )
+    b = d[:, None] * expected
+    b[1:] += dl[1:, None] * expected[:-1]
+    b[:-1] += du[:-1, None] * expected[1:]
+    result = jax.jit(lax.linalg.tridiagonal_solve)(dl, d, du, b)
+    self.assertAllClose(result, expected, atol=1e-8, rtol=1e-8)
+
   @jtu.sample_product(perturb_singular=[False, True])
   def test_tridiagonal_solve_zero_matrix(self, perturb_singular):
 
