@@ -820,14 +820,14 @@ def _check_and_canonicalize_out_shardings(
     out_layouts_flat = flatten_axis_resources(
         "pjit out_layouts", out_tree, out_layouts, tupled_args=False)
 
+  result_paths = debug_info.safe_result_paths(len(out_avals))
+  # A single root output has no pytree key below the result itself.
+  sharding_paths = ('',) if result_paths == ('result',) else result_paths
   pjit_check_aval_sharding(
-      out_shardings_flat, out_avals,
-      debug_info.safe_result_paths(len(out_avals)),
+      out_shardings_flat, out_avals, sharding_paths,
       "pjit outputs", allow_uneven_sharding=False)
   check_aval_layout_compatibility(
-      out_layouts_flat, out_avals,
-      debug_info.safe_result_paths(len(out_avals)),
-      "jit outputs")
+      out_layouts_flat, out_avals, result_paths, "jit outputs")
   return out_shardings_flat, out_layouts_flat
 
 @dataclass(frozen=True, slots=True)
