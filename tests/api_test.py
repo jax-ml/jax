@@ -6236,10 +6236,7 @@ class APITest(jtu.JaxTestCase):
     #   return jax.lax.cond(True,
     #                       lambda: (c, jnp.sum(c), c),
     #                       lambda: (c, jnp.sum(d), d))
-    # if config.use_simplified_jaxpr_constants.value:
-    #   consts = uniq(find_constants(g()))
-    # else:
-    #   consts = g().consts
+    # consts = uniq(find_constants(g()))
     # self.assertLen(consts, 2)
 
   # TODO(mattjj,dougalm): this test was flakey on CI; figure out how to enable?
@@ -9322,7 +9319,6 @@ class JaxprTest(jtu.JaxTestCase):
     jaxpr = api.make_jaxpr(fun)(jnp.float32(0.))
     self.assertMultiLineStrippedEqual(expected, str(jaxpr))
 
-  @config.use_simplified_jaxpr_constants(True)
   def test_non_scalar_const(self):
     def fun(x):
       return (x, np.zeros(3, dtype=jnp.float32))

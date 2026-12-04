@@ -1255,10 +1255,9 @@ check_static_indices = bool_state(
 
 captured_constants_warn_bytes = int_state(
     name='jax_captured_constants_warn_bytes',
-    default=2 * 10 ** 9,
+    default=-1,
     help=('The number of bytes of parameters that may be captured as constants '
-          'before a warning is issued. Defaults to approximately 2GB. '
-          'Set to -1 to disable issuing a warning.'
+          'before a warning is issued. Set to -1 to disable issuing a warning.'
     )
 )
 
