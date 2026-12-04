@@ -996,40 +996,31 @@ def run_state_reference(f: Callable[..., None]):
   return wrapped
 
 @register_discharge_rule(pjit.jit_p)
-def _pjit_state_discharge_rule(
-    ctx: DischargeContext, *args, jaxpr, in_shardings, out_shardings,
-    in_layouts, out_layouts, **params):
+def _pjit_state_discharge_rule(ctx: DischargeContext, *args, spec):
+  jaxpr = spec.jaxpr
   if not (any(isinstance(e, RefEffect) for e in jaxpr.effects)
           or any(isinstance(a, AbstractRef) for a in jaxpr.in_avals)):
     # Only internal ref effects
     jaxpr_ = discharge_state(jaxpr, strip_memory_space=ctx.strip_memory_space)
-    out = pjit.jit_p.bind(
-        *args,
-        jaxpr=jaxpr_,
-        in_shardings=in_shardings,
-        out_shardings=out_shardings,
-        in_layouts=in_layouts,
-        out_layouts=out_layouts,
-        **params,
-    )
+    out = pjit.jit_p.bind(*args, spec=spec.replace(jaxpr=jaxpr_))
     new_invals = [None] * len(ctx.in_avals)
     return new_invals, out
-  if not all(isinstance(s, sharding_impls.UnspecifiedValue) for s in (*in_shardings, *out_shardings)):
+  if not all(isinstance(s, sharding_impls.UnspecifiedValue)
+             for s in (*spec.in_shardings, *spec.out_shardings)):
     raise NotImplementedError
 
-  if not (all(l is None for l in in_layouts) and
-          all(l is None for l in out_layouts)):
+  if not (all(l is None for l in spec.in_layouts) and
+          all(l is None for l in spec.out_layouts)):
     raise NotImplementedError
 
   discharged_jaxpr = discharge_state(jaxpr, strip_memory_space=ctx.strip_memory_space)
-  new_in_shardings = (sharding_impls.UNSPECIFIED,) * len(discharged_jaxpr.in_avals)
-  new_out_shardings = (sharding_impls.UNSPECIFIED,) * len(discharged_jaxpr.out_avals)
-  new_in_layouts = (None,) * len(discharged_jaxpr.in_avals)
-  new_out_layouts = (None,) * len(discharged_jaxpr.out_avals)
-  out_and_ref_vals = pjit.jit_p.bind(
-      *args, jaxpr=discharged_jaxpr, in_shardings=new_in_shardings,
-      out_shardings=new_out_shardings, in_layouts=new_in_layouts,
-      out_layouts=new_out_layouts, **params)
+  new_spec = spec.replace(
+      jaxpr=discharged_jaxpr,
+      in_shardings=(sharding_impls.UNSPECIFIED,) * len(discharged_jaxpr.in_avals),
+      out_shardings=(sharding_impls.UNSPECIFIED,) * len(discharged_jaxpr.out_avals),
+      in_layouts=(None,) * len(discharged_jaxpr.in_avals),
+      out_layouts=(None,) * len(discharged_jaxpr.out_avals))
+  out_and_ref_vals = pjit.jit_p.bind(*args, spec=new_spec)
   out_vals, ref_vals = split_list(out_and_ref_vals, [len(jaxpr.out_avals)])
   ref_vals_iter = iter(ref_vals)
   new_invals = tuple(next(ref_vals_iter) if isinstance(aval, AbstractRef)

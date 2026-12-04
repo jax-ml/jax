@@ -1511,8 +1511,8 @@ def _interpret_jaxpr(
 
       elif prim is pjit.jit_p:
         invals = deferred_invals()
-        token, out = _interpret(eqn.params['jaxpr'],
-                                *eqn.params['jaxpr'].consts,
+        subjaxpr = eqn.params['spec'].jaxpr
+        token, out = _interpret(subjaxpr, *subjaxpr.consts,
                                 *invals, token=token)
 
       elif prim is primitives.run_scoped_p:

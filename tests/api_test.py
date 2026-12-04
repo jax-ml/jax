@@ -4082,10 +4082,8 @@ class APITest(jtu.JaxTestCase):
     outer_jaxpr, inner_jaxpr = jaxprs
 
     self.assertLen(outer_jaxpr.eqns, 1)
-    prim_name = 'jit'
-    jaxpr_param = 'jaxpr'
-    self.assertEqual(outer_jaxpr.eqns[0].primitive.name, f'{prim_name}')
-    subjaxpr_1 = outer_jaxpr.eqns[0].params[f"{jaxpr_param}"]
+    self.assertEqual(outer_jaxpr.eqns[0].primitive.name, 'jit')
+    subjaxpr_1 = outer_jaxpr.eqns[0].params['spec'].jaxpr
     self.assertEqual(str(subjaxpr_1), str(inner_jaxpr))
     self.assertLen(inner_jaxpr.eqns, 2)
     self.assertEqual(inner_jaxpr.eqns[-2].primitive.name, 'mul')

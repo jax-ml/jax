@@ -54,7 +54,7 @@ from jax._src.lib import _jax
 from jax._src.lib import hlo
 from jax._src.lib import xla_client as xc
 from jax._src.lib.mlir import ir
-from jax._src.sharding_impls import UnspecifiedValue
+from jax._src.sharding_impls import UNSPECIFIED, UnspecifiedValue
 from jax._src.mesh import AbstractMesh
 from jax._src import flattree as ft
 from jax._src.tree_util import tree_unflatten
@@ -392,15 +392,15 @@ class CompiledCallParams(NamedTuple):
 
 
 def _traced_args_info(self):
-  don8_rgn = tuple(i for i, d in enumerate(self._params['donated_invars']) if d)
+  don8_rgn = tuple(i for i, d in enumerate(self._spec.donated_invars) if d)
   arg_avals = self.jaxpr.in_avals[self._num_consts:]
   return make_args_info(self._in_tree, arg_avals, don8_rgn)
 
 def _traced_out_info(self):
   out_shardings = [None if isinstance(s, UnspecifiedValue) else s
-                   for s in self._params['out_shardings']]
+                   for s in self._spec.out_shardings]
   out_layouts = [None if isinstance(l, AutoLayoutSingleton) else l
-                 for l in self._params['out_layouts']]
+                 for l in self._spec.out_layouts]
   out = []
   for a, out_s, out_l in zip(self.jaxpr.out_avals, out_shardings, out_layouts):
     if isinstance(a, core.ShapedArray):
@@ -443,6 +443,137 @@ def _closure_converted_fun(jaxpr, consts_tree, in_tree, out_tree):
   return fun
 
 
+def _keep_where(xs: tuple[Any, ...], keep: Sequence[bool]) -> tuple[Any, ...]:
+  return tuple(x for x, k in zip(xs, keep) if k)
+
+
+def _lojax_expand_spec(
+    spec: JitSpec, lo_jaxpr: core.Jaxpr, in_avals_, out_avals
+) -> JitSpec:
+  # TODO(mattjj): when pmap is deleted, merge with pjit.py BUILD rule
+  from jax._src.named_sharding import NamedSharding  # pyrefly: ignore[missing-import]
+  in_avals, () = in_avals_.unpack()
+  in_lol = in_avals.unpack()
+  out_lol = out_avals.unpack()
+
+  def _lower_sharding(s):
+    if isinstance(s, NamedSharding) and s.spec.unreduced:
+      u_axes = core.order_wrt_mesh(s.mesh, s.spec.unreduced)
+      lo_spec = s.spec.update(
+          partitions=(*u_axes, *s.spec.partitions),
+          unreduced=frozenset(), unreduced_kind=None)
+      return s.update(spec=lo_spec)
+    return s
+
+  def _lower_layout(lay, lo_aval):
+    if (isinstance(lay, Layout) and isinstance(lo_aval, core.ShapedArray) and
+        (k := lo_aval.ndim - len(lay.major_to_minor))):
+      return lay.update(
+          major_to_minor=(*range(k), *(m + k for m in lay.major_to_minor)))
+    return lay
+
+  def expand(lol, stuff, lower_s=False, lower_l=False):
+    return tuple(_lower_sharding(x) if lower_s else
+                 _lower_layout(x, a) if lower_l else x
+                 for l, x in zip(lol, stuff) for a in l)
+
+  return spec.replace(
+      jaxpr=lo_jaxpr,
+      donated_invars=expand(in_lol, spec.donated_invars),
+      in_shardings=expand(in_lol, spec.in_shardings, lower_s=True),
+      in_layouts=expand(in_lol, spec.in_layouts, lower_l=True),
+      out_shardings=expand(out_lol, spec.out_shardings, lower_s=True),
+      out_layouts=expand(out_lol, spec.out_layouts, lower_l=True),
+  )
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class JitSpec(core.HasJaxpr):
+  jaxpr: core.Jaxpr
+  in_shardings: tuple[Any, ...]
+  out_shardings: tuple[Any, ...]
+  in_layouts: tuple[Any, ...]
+  out_layouts: tuple[Any, ...]
+  donated_invars: tuple[bool, ...]
+  ctx_mesh: Any
+  name: str
+  keep_unused: bool
+  inline: Any
+  compiler_options_kvs: tuple[tuple[str, Any], ...]
+
+  def replace(self, **kwargs: Any) -> JitSpec:
+    return dataclasses.replace(self, **kwargs)
+
+  def filter_in(self, keep: Sequence[bool]) -> JitSpec:
+    return self.replace(
+        in_shardings=_keep_where(self.in_shardings, keep),
+        in_layouts=_keep_where(self.in_layouts, keep),
+        donated_invars=_keep_where(self.donated_invars, keep))
+
+  def filter_out(self, keep: Sequence[bool]) -> JitSpec:
+    return self.replace(
+        out_shardings=_keep_where(self.out_shardings, keep),
+        out_layouts=_keep_where(self.out_layouts, keep))
+
+  def pad_in(self, *, pre: int = 0, post: int = 0,
+             sharding: Any = UNSPECIFIED, layout: Any = None,
+             donated: bool = False) -> JitSpec:
+    if not pre and not post:
+      return self
+    return self.replace(
+        in_shardings=((sharding,) * pre + self.in_shardings
+                      + (sharding,) * post),
+        in_layouts=(layout,) * pre + self.in_layouts + (layout,) * post,
+        donated_invars=((donated,) * pre + self.donated_invars
+                        + (donated,) * post))
+
+  def pad_out(self, *, pre: int = 0, post: int = 0,
+              sharding: Any = UNSPECIFIED, layout: Any = None) -> JitSpec:
+    if not pre and not post:
+      return self
+    return self.replace(
+        out_shardings=((sharding,) * pre + self.out_shardings
+                       + (sharding,) * post),
+        out_layouts=(layout,) * pre + self.out_layouts + (layout,) * post)
+
+  def to_lojax(self, in_avals=None):
+    if in_avals is None:
+      in_avals = ft.flatten(([a.lo_ty() for a in self.jaxpr.in_avals], {}))
+    lo_jaxpr, out_avals = pe.lower_jaxpr(self.jaxpr, in_avals)
+    return _lojax_expand_spec(self, lo_jaxpr, in_avals, out_avals), out_avals
+
+  def finalize(self, arg_types) -> FinalizedLoJax:
+    from jax._src.interpreters import pxla  # type: ignore  # pyrefly: ignore[missing-import]
+    from jax._src.pjit import (  # type: ignore  # pyrefly: ignore[missing-import]
+        _resolve_in_layouts, _resolve_in_shardings, _resolve_out_layouts)
+    jaxpr = self.jaxpr
+    in_shardings = _resolve_in_shardings(arg_types, self.in_shardings)
+    in_layouts = _resolve_in_layouts(
+        arg_types, self.in_layouts, in_shardings, jaxpr.in_avals)
+    out_layouts = _resolve_out_layouts(
+        self.out_layouts, self.out_shardings, jaxpr.out_avals)
+
+    all_args_info = pxla.AllArgsInfo(tuple(jaxpr.in_avals), jaxpr._debug_info)
+
+    jaxpr, donated_invars, kept_var_idx = pxla._dce_jaxpr(
+        jaxpr, self.keep_unused, tuple(self.donated_invars))
+    in_shardings = tuple(
+        s for i, s in enumerate(in_shardings) if i in kept_var_idx)
+    in_layouts = tuple(
+        l for i, l in enumerate(in_layouts) if i in kept_var_idx)
+
+    (jaxpr, inout_aliases, mut, in_shardings, in_layouts,
+     donated_invars, out_shardings, out_layouts) = pxla._discharge_refs_jaxpr(
+         jaxpr, in_shardings, in_layouts, donated_invars, self.out_shardings,
+         out_layouts)
+    return FinalizedLoJax(
+        jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
+        donated_invars, kept_var_idx, inout_aliases, mut, all_args_info,
+        self.ctx_mesh, self.name, self.inline, self.compiler_options_kvs)
+
+util.weakref_cache_key_types.add(JitSpec)
+
+
 class Traced(Stage):
   """Traced form of a function specialized to argument types and values.
 
@@ -453,13 +584,13 @@ class Traced(Stage):
   Provides access to both the hijax (high-level) and lojax (low-level)
   representations via `.jaxpr` and `.lojax` properties respectively.
   """
-  __slots__ = ['_meta_tys_flat', '_params', '_in_tree', 'out_tree', '_consts',
+  __slots__ = ['_meta_tys_flat', '_spec', '_in_tree', 'out_tree', '_consts',
                '_fun_sourceinfo', '_lojax', '_closure_converted']
 
-  def __init__(self, meta_tys_flat, params, in_tree, out_tree, consts,
-               fun_sourceinfo):
+  def __init__(self, meta_tys_flat, spec: JitSpec, in_tree, out_tree,
+               consts, fun_sourceinfo):
     self._meta_tys_flat = meta_tys_flat
-    self._params = params
+    self._spec = spec
     self._in_tree = in_tree
     self.out_tree = out_tree
     self._consts = consts
@@ -467,8 +598,8 @@ class Traced(Stage):
     self._lojax = None
     self._closure_converted = None
 
-  jaxpr = property(lambda self: self._params['jaxpr'])
-  fun_name = property(lambda self: self._params['name'])
+  jaxpr = property(lambda self: self._spec.jaxpr)
+  fun_name = property(lambda self: self._spec.name)
   args_info = property(_traced_args_info)  # pyrefly: ignore[bad-override]
   out_info = property(_traced_out_info)
   _num_consts = property(lambda self: len(self._consts))
@@ -525,8 +656,8 @@ class Traced(Stage):
         (eqn := jaxpr.eqns[0]).primitive is core.eval_jaxpr_p and
         list(eqn.invars) == list(jaxpr.invars) and
         list(eqn.outvars) == list(jaxpr.outvars)):
-      traced._params = dict(traced._params, jaxpr=eqn.params['call_jaxpr'])
-    traced._params = dict(traced._params, name=self.fun_name)
+      traced._spec = traced._spec.replace(jaxpr=eqn.params['call_jaxpr'])
+    traced._spec = traced._spec.replace(name=self.fun_name)
     traced._fun_sourceinfo = self._fun_sourceinfo
     return consts, traced
 
@@ -536,16 +667,16 @@ class Traced(Stage):
     axes of its flattened results."""
     in_axes = (None,) * len(self._consts) + tuple(in_axes)
     new_jaxpr, out_axes = batching.batch_jaxpr2(self.jaxpr, axis_data, in_axes)
-    new_params = dict(self._params, jaxpr=new_jaxpr)
-    return Traced(list(new_jaxpr.in_avals), new_params, self._in_tree,
+    new_spec = self._spec.replace(jaxpr=new_jaxpr)
+    return Traced(list(new_jaxpr.in_avals), new_spec, self._in_tree,
                   self.out_tree, self._consts, self._fun_sourceinfo), out_axes
 
   def physicalize(self, ctx) -> Traced:
     new_jaxpr = ctx.physicalize_closed_jaxpr(self.jaxpr)
-    new_params = dict(self._params, jaxpr=new_jaxpr)
+    new_spec = self._spec.replace(jaxpr=new_jaxpr)
     return Traced(
         list(new_jaxpr.in_avals),
-        new_params,
+        new_spec,
         self._in_tree,
         self.out_tree,
         self._consts,
@@ -557,21 +688,18 @@ class Traced(Stage):
     if self._lojax is not None:
       return self._lojax
 
-    if not self.jaxpr.is_high:
+    hi_jaxpr = self.jaxpr
+    if not hi_jaxpr.is_high:
       self._lojax = LoJax(
-          self._meta_tys_flat, self._params, self._in_tree, self.out_tree,
-          (self._in_tree, self.jaxpr.in_avals),
-          (self.out_tree, self.jaxpr.out_avals),
+          self._meta_tys_flat, self._spec, self._in_tree, self.out_tree,
+          (self._in_tree, hi_jaxpr.in_avals),
+          (self.out_tree, hi_jaxpr.out_avals),
           self._consts, self._fun_sourceinfo)
       return self._lojax
 
     # TODO(mattjj): when pmap is deleted, merge with pjit.py BUILD rule
     from jax._src.named_sharding import NamedSharding  # pyrefly: ignore[missing-import]
-    from jax._src.pjit import _lojax_expand_params  # pyrefly: ignore[missing-import]
-    hi_jaxpr = self.jaxpr
-    in_avals = ft.flatten(([a.lo_ty() for a in hi_jaxpr.in_avals], {}))
-    lo_jaxpr, out_avals = pe.lower_jaxpr(hi_jaxpr, in_avals)
-    params = dict(_lojax_expand_params(in_avals, out_avals, **self._params), jaxpr=lo_jaxpr)
+    lo_spec, _ = self._spec.to_lojax()
     if any(a.is_high for a in hi_jaxpr.in_avals):
       in_tree = lojax_pytree(hi_jaxpr.in_avals, self._in_tree)
     else:
@@ -600,7 +728,7 @@ class Traced(Stage):
                    for mty in self._meta_tys_flat
                    for lo_ty in mty.aval.lo_ty()]
     self._lojax = LoJax(
-        lo_meta_tys, params, in_tree, out_tree,
+        lo_meta_tys, lo_spec, in_tree, out_tree,
         (self._in_tree, hi_jaxpr.in_avals),
         (self.out_tree, hi_jaxpr.out_avals),
         self._consts, self._fun_sourceinfo)
@@ -609,28 +737,16 @@ class Traced(Stage):
   def lower(self, *, lowering_platforms: tuple[str, ...] | None = None,
             _private_parameters: mlir.LoweringParameters | None = None):
     """Lower to compiler input, returning a ``Lowered`` instance."""
-    from jax._src.pjit import _pjit_lower  # pyrefly: ignore[missing-import]
     lo = self.lojax
     fin = lo.finalize()
-    if _private_parameters is None:
-      _private_parameters = mlir.LoweringParameters()
     try:
-      ctx_mesh = lo._params['ctx_mesh']
-      if (lowering_platforms is None and isinstance(ctx_mesh, AbstractMesh)
-          and (abd := ctx_mesh.abstract_device) is not None):
-        lowering_platforms = (abd.platform,)
-      lowering = _pjit_lower(
-          fin.jaxpr, fin.in_shardings, fin.out_shardings, fin.in_layouts,
-          fin.out_layouts, fin.donated_invars, ctx_mesh, lo._params['name'],
-          lo._params['inline'], lo._params['compiler_options_kvs'],
-          all_args_info=fin._all_args_info, kept_var_idx=fin.kept_var_idx,
-          inout_aliases=fin.inout_aliases, mut=fin.mut,
+      lowering = fin._lower(
           lowering_platforms=lowering_platforms,
-          lowering_parameters=_private_parameters, pgle_profiler=None)
+          lowering_parameters=_private_parameters)
     except DeviceAssignmentMismatchError as e:
       fails, = e.args
       msg = _device_assignment_mismatch_error(
-          lo._params['name'], fails, lo._meta_tys_flat, 'jit',
+          lo.fun_name, fails, lo._meta_tys_flat, 'jit',
           lo.jaxpr.debug_info.safe_arg_names(len(lo.jaxpr.in_avals)))
       raise ValueError(msg) from None
     return Lowered(lowering, lo.args_info, lo.out_tree,
@@ -654,17 +770,43 @@ class FinalizedLoJax:
   inout_aliases: tuple[int | None, ...] | None
   mut: Any  # pxla.MutationData | None
   _all_args_info: Any  # pxla.AllArgsInfo
+  _ctx_mesh: Any
+  _name: str
+  _inline: Any
+  _compiler_options_kvs: tuple[tuple[str, Any], ...]
+
+  def _lower(self, *, lowering_platforms: tuple[str, ...] | None = None,
+             lowering_parameters: mlir.LoweringParameters | None = None,
+             pgle_profiler: Any = None,
+             extra_compiler_options: tuple[tuple[str, Any], ...] = ()):
+    from jax._src.pjit import _pjit_lower  # pyrefly: ignore[missing-import]
+    if lowering_parameters is None:
+      lowering_parameters = mlir.LoweringParameters()
+    ctx_mesh = self._ctx_mesh
+    if (lowering_platforms is None and isinstance(ctx_mesh, AbstractMesh)
+        and (abd := ctx_mesh.abstract_device) is not None):
+      lowering_platforms = (abd.platform,)
+    compiler_options_kvs = self._compiler_options_kvs + extra_compiler_options
+    return _pjit_lower(
+        self.jaxpr, self.in_shardings, self.out_shardings, self.in_layouts,
+        self.out_layouts, self.donated_invars, ctx_mesh, self._name,
+        self._inline, compiler_options_kvs,
+        all_args_info=self._all_args_info, kept_var_idx=self.kept_var_idx,
+        inout_aliases=self.inout_aliases, mut=self.mut,
+        lowering_platforms=lowering_platforms,
+        lowering_parameters=lowering_parameters,
+        pgle_profiler=pgle_profiler)
 
 
 class LoJax:
-  __slots__ = ['_meta_tys_flat', '_params', '_in_tree', 'out_tree',
+  __slots__ = ['_meta_tys_flat', '_spec', '_in_tree', 'out_tree',
                '_consts', '_fun_sourceinfo', '_in_types', '_out_types',
                '_finalized']
 
-  def __init__(self, meta_tys_flat, params, in_tree, out_tree, in_types, out_types,
-               consts, fun_sourceinfo):
+  def __init__(self, meta_tys_flat, spec: JitSpec, in_tree, out_tree,
+               in_types, out_types, consts, fun_sourceinfo):
     self._meta_tys_flat = meta_tys_flat
-    self._params = params
+    self._spec = spec
     self._in_tree = in_tree
     self.out_tree = out_tree
     self._consts = consts
@@ -673,20 +815,15 @@ class LoJax:
     self._out_types = out_types
     self._finalized: FinalizedLoJax | None = None
 
-  jaxpr = property(lambda self: self._params['jaxpr'])
-  fun_name = property(lambda self: self._params['name'])
+  jaxpr = property(lambda self: self._spec.jaxpr)
+  fun_name = property(lambda self: self._spec.name)
   args_info = property(_traced_args_info)
   out_info = property(_traced_out_info)
   _num_consts = property(lambda self: len(self._consts))
 
   def finalize(self) -> FinalizedLoJax:
     if self._finalized is None:
-      from jax._src.pjit import _finalize_lojax  # pyrefly: ignore[missing-import]
-      p = self._params
-      self._finalized = _finalize_lojax(
-          self._meta_tys_flat, p['jaxpr'], p['in_shardings'],
-          p['out_shardings'], p['in_layouts'], p['out_layouts'],
-          p['donated_invars'], p['keep_unused'])
+      self._finalized = self._spec.finalize(self._meta_tys_flat)
     return self._finalized
 
 

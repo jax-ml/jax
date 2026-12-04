@@ -300,11 +300,10 @@ def _while_resource_estimator(
 def _pjit_resource_estimator(
     ctx: ResourceEstimatorContext,
     *args,
-    jaxpr: jax_core.Jaxpr,
-    **params,
+    spec,
 ) -> Resources:
-  del args, params  # Unused.
-  return _estimate_resources(ctx, jaxpr)
+  del args  # Unused.
+  return _estimate_resources(ctx, spec.jaxpr)
 
 
 @_register_resource_estimator(pe.eval_jaxpr_p)
@@ -2178,7 +2177,8 @@ def _swap_lowering_rule_wg(
 @register_lowering_rule(pjit.jit_p, mgpu.LoweringSemantics.Warpgroup)
 @register_lowering_rule(pjit.jit_p, *gpu_core.LANExWARP_SEMANTICS)
 @register_lowering_rule(pjit.jit_p, *gpu_core.WGxWARP_SEMANTICS)
-def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, jaxpr, **kwargs):
+def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, spec):
+  jaxpr = spec.jaxpr
   if jaxpr.consts:
     raise NotImplementedError
   return lower_jaxpr_to_mosaic_gpu(

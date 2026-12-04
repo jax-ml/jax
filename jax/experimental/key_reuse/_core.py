@@ -223,7 +223,7 @@ def key_reuse_signature_from_eqn(eqn: core.JaxprEqn) -> KeyReuseSignature:
 
 def key_reuse_signature_from_primitive(prim, *args, **params):
   if prim == pjit.jit_p:
-    return jaxpr_type_signature(params['jaxpr'])
+    return jaxpr_type_signature(params['spec'].jaxpr)
   if prim not in key_reuse_signatures:
     # TODO(jakevdp) should we generate an unknown signature here?
     raise RuntimeError(f"Internal: no key reuse rule for primitive {prim}")
@@ -466,7 +466,7 @@ key_reuse_signatures[lax.concatenate_p] = _concatenate_signature
 
 @dynamic_key_reuse_signature
 def _pjit_key_type_signature(eqn):
-  return jaxpr_type_signature(eqn.params['jaxpr'])
+  return jaxpr_type_signature(eqn.params['spec'].jaxpr)
 
 key_reuse_signatures[pjit.jit_p] = _pjit_key_type_signature
 
@@ -594,7 +594,7 @@ def call_impl_with_key_reuse_checks(prim: core.Primitive, raw_impl: Callable[...
     return raw_impl(*args, **kwargs)
   signature = key_reuse_signature_from_primitive(prim, *args, **kwargs)
   funcname = "jit-compiled function" if prim == pjit.jit_p else str(prim)
-  consts = kwargs['jaxpr'].consts if prim == pjit.jit_p else []
+  consts = kwargs['spec'].jaxpr.consts if prim == pjit.jit_p else []
   signature.check_signature(*args, *consts, funcname=funcname)
   result = raw_impl(*args, **kwargs)
   signature.update_consumption([*args, *consts], result if prim.multiple_results else [result])

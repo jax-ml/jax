@@ -202,6 +202,14 @@ def _roofline_interpreter(
           pin_lhs_in_vmem=pin_lhs_in_vmem,
           pin_rhs_in_vmem=pin_rhs_in_vmem,
         )
+      elif "spec" in eqn.params:
+        result += _roofline_interpreter(
+          util.wrap_name(eqn.primitive.name, f_name),
+          eqn.params["spec"].jaxpr,
+          mesh,
+          pin_lhs_in_vmem=pin_lhs_in_vmem,
+          pin_rhs_in_vmem=pin_rhs_in_vmem,
+        )
       elif "call_jaxpr" in eqn.params:
         # Used for custom_jvp_call_p. Recursively calculates roofline result for
         # all primitives in the custom function.

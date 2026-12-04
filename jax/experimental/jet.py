@@ -70,7 +70,6 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import linear_util as lu
 from jax._src import pjit
-from jax._src import sharding_impls
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax import lax as lax_internal
 from jax._src.util import unzip2, weakref_lru_cache, safe_zip
@@ -862,29 +861,18 @@ def _jet_jaxpr(
   return jaxpr_jet.with_consts(consts), out_tree_def
 
 
-def _pjit_jet_rule(primals_in, series_in, **params):
+def _pjit_jet_rule(primals_in, series_in, *, spec):
   primals_and_series, in_tree_def = tree_flatten((primals_in, series_in))
   order = len(series_in[0])
   primals_and_series_avals = tuple(core.shaped_abstractify(x) for x in primals_and_series)
-  jaxpr_jet, out_tree_def = _jet_jaxpr(params['jaxpr'], order,
+  jaxpr_jet, out_tree_def = _jet_jaxpr(spec.jaxpr, order,
                                        primals_and_series_avals, in_tree_def)
-  num_series_in = len(primals_in) * order
-  num_series_out = len(params['out_shardings']) * order
-  new_params = {
-      **params,
-      'jaxpr': jaxpr_jet,
-      'in_shardings': (
-          params['in_shardings'] + (sharding_impls.UNSPECIFIED,) * num_series_in
-      ),
-      'out_shardings': (
-          params['out_shardings']
-          + (sharding_impls.UNSPECIFIED,) * num_series_out
-      ),
-      'in_layouts': params['in_layouts'] + (None,) * num_series_in,
-      'out_layouts': params['out_layouts'] + (None,) * num_series_out,
-      'donated_invars': params['donated_invars'] + (False,) * num_series_in,
-  }
-  result = pjit.jit_p.bind(*primals_and_series, **new_params)
+  new_spec = (
+      spec.pad_in(post=len(primals_in) * order)
+      .pad_out(post=len(spec.out_shardings) * order)
+      .replace(jaxpr=jaxpr_jet)
+  )
+  result = pjit.jit_p.bind(*primals_and_series, spec=new_spec)
   return tree_unflatten(out_tree_def(), result)
 
 jet_rules[pjit.jit_p] = _pjit_jet_rule

@@ -110,9 +110,8 @@ class NameStackTest(jtu.JaxTestCase):
 
     jaxpr = jax.make_jaxpr(f)(2)
     self.assertEqual(str(jaxpr.eqns[0].source_info.name_stack), 'foo')
-    jaxpr_param = 'jaxpr'
     self.assertEqual(
-        str(jaxpr.eqns[0].params[jaxpr_param].eqns[0].source_info.name_stack),
+        str(jaxpr.eqns[0].params['spec'].jaxpr.eqns[0].source_info.name_stack),
         'bar')
 
     hlo_text = _get_hlo(f)(2)
@@ -126,7 +125,7 @@ class NameStackTest(jtu.JaxTestCase):
         return x + 1
     jaxpr = jax.make_jaxpr(f)(jnp.ones(1))
     self.assertEqual(str(jaxpr.eqns[0].source_info.name_stack), 'foo')
-    self.assertEqual(str(jaxpr.eqns[0].params['jaxpr'].eqns[0].params['jaxpr'].eqns[1].source_info.name_stack), 'bar')
+    self.assertEqual(str(jaxpr.eqns[0].params['spec'].jaxpr.eqns[0].params['jaxpr'].eqns[1].source_info.name_stack), 'bar')
 
 
 class NameStackTransformationTest(jtu.JaxTestCase):
@@ -160,10 +159,9 @@ class NameStackTransformationTest(jtu.JaxTestCase):
       return _f(x)
 
     jaxpr = jax.make_jaxpr(f)(jnp.ones(2))
-    jaxpr_param = 'jaxpr'
     self.assertEqual(str(jaxpr.eqns[0].source_info.name_stack), 'foo/vmap()')
     self.assertEqual(
-        str(jaxpr.eqns[0].params[jaxpr_param].eqns[0].source_info.name_stack),
+        str(jaxpr.eqns[0].params['spec'].jaxpr.eqns[0].source_info.name_stack),
         'bar')
 
     hlo_text = _get_hlo(f)(jnp.ones(2))
@@ -188,10 +186,9 @@ class NameStackTransformationTest(jtu.JaxTestCase):
           return jnp.square(x)
     g = jax.named_scope('foo')(lambda x, t: jax.jvp(f, (x,), (t,)))
     jaxpr = jax.make_jaxpr(g)(1., 1.)
-    jaxpr_param = 'jaxpr'
     self.assertEqual(str(jaxpr.eqns[0].source_info.name_stack), 'foo/jvp()')
     self.assertEqual(
-        str(jaxpr.eqns[0].params[jaxpr_param].eqns[0].source_info.name_stack),
+        str(jaxpr.eqns[0].params['spec'].jaxpr.eqns[0].source_info.name_stack),
         'bar/baz')
 
     hlo_text = _get_hlo(g)(1., 1.)
@@ -224,16 +221,15 @@ class NameStackTransformationTest(jtu.JaxTestCase):
         # return jnp.sin(x)
         return jax.lax.sin(x)
     jaxpr = jax.make_jaxpr(f)(1.)
-    jaxpr_param = 'jaxpr'
 
     self.assertEqual(str(jaxpr.eqns[0].source_info.name_stack), 'jvp(foo)')
     self.assertEqual(str(jaxpr.eqns[1].source_info.name_stack), 'transpose(jvp(foo))')
     self.assertEqual(str(
-      jaxpr.eqns[0].params[jaxpr_param].eqns[0].source_info.name_stack), 'bar')
+      jaxpr.eqns[0].params['spec'].jaxpr.eqns[0].source_info.name_stack), 'bar')
     self.assertEqual(str(
-      jaxpr.eqns[0].params[jaxpr_param].eqns[1].source_info.name_stack), 'bar')
+      jaxpr.eqns[0].params['spec'].jaxpr.eqns[1].source_info.name_stack), 'bar')
     self.assertEqual(str(
-      jaxpr.eqns[1].params[jaxpr_param].eqns[0].source_info.name_stack), 'bar')
+      jaxpr.eqns[1].params['spec'].jaxpr.eqns[0].source_info.name_stack), 'bar')
 
     hlo_text = _get_hlo(f)(1.)
     self.assertIn('jvp(foo)/jit(f)', hlo_text)
@@ -438,8 +434,7 @@ class NameStackControlFlowTest(jtu.JaxTestCase):
     f_ = lambda x: jax.jit(f)(x, True)
     g = lambda x, t: jax.jvp(f_, (x,), (t,))
     jaxpr = jax.make_jaxpr(g)(jnp.arange(2.), jnp.ones(2))
-    jaxpr_param = 'jaxpr'
-    call_jaxpr = jaxpr.eqns[0].params[jaxpr_param]
+    call_jaxpr = jaxpr.eqns[0].params['spec'].jaxpr
     self.assertEqual(str(call_jaxpr.eqns[1].source_info.name_stack), 'foo')
     self.assertEqual(str(
       call_jaxpr.eqns[1].params['branches'][0].eqns[0].source_info.name_stack),
@@ -467,9 +462,8 @@ class NameStackControlFlowTest(jtu.JaxTestCase):
     f_ = lambda x: jax.jit(f)(x, True)
     g = jax.vmap(lambda x, t: jax.jvp(f_, (x,), (t,)))
     jaxpr = jax.make_jaxpr(g)(jnp.arange(2.), jnp.ones(2))
-    jaxpr_param = 'jaxpr'
 
-    call_jaxpr = jaxpr.eqns[0].params[jaxpr_param]
+    call_jaxpr = jaxpr.eqns[0].params['spec'].jaxpr
     self.assertEqual(str(
       call_jaxpr.eqns[1].params['branches'][0].eqns[0].source_info.name_stack),
       'false')

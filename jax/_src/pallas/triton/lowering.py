@@ -2716,7 +2716,8 @@ triton_lowering_rules[lax.argmin_p] = functools.partial(
 
 
 @register_lowering(pjit.jit_p)
-def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, jaxpr, **_):
+def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, spec):
+  jaxpr = spec.jaxpr
   if jaxpr.consts:
     raise NotImplementedError
   return lower_jaxpr_to_triton_ir(
