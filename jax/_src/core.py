@@ -2548,7 +2548,7 @@ class ShapedArray(AbstractValue):
         self.shape, dtype, self.weak_type, sharding, ct_mat, self.memory_space,
         self.layout)
 
-  def _len(self, ignored_tracer):
+  def _len(self, ignored_tracer, /):
     try:
       return self.shape[0]
     except IndexError as err:

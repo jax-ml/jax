@@ -313,7 +313,8 @@ def _swap_abstract_eval(*avals_flat, args_tree, **_):
   expected_output_dtype = transformed_ref.dtype
   if expected_output_shape != val.shape:
     raise ValueError(
-        f"Invalid shape for `swap`. Ref shape: {ref.shape}. "
+        f"Invalid shape for `swap`. Ref: {ref}. "
+        f"Expected shape: {expected_output_shape}. "
         f"Value shape: {val.shape}. Transforms: {transforms}. "
     )
   if expected_output_dtype != val.dtype:
