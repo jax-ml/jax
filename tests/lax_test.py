@@ -5811,10 +5811,9 @@ class CompositeTest(jtu.JaxTestCase):
     self.assertAllClose(my_consts(x, scale=scale), jnp.round(x / scale))
 
     mlir_module = jax.jit(partial(my_consts, scale=scale)).lower(x).as_text()
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertIn(
-          "@main(%arg0: tensor<3xf32> {jax.const = true}, %arg1: tensor<3xf32>)", mlir_module
-      )
+    self.assertIn(
+        "@main(%arg0: tensor<3xf32> {jax.const = true}, %arg1: tensor<3xf32>)", mlir_module
+    )
     self.assertIn(
         "@my.consts(%arg0: tensor<3xf32>, %arg1: tensor<3xf32>) -> tensor<3xf32>", mlir_module
     )

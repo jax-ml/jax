@@ -43,6 +43,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     incomplete beta function in its last argument, with gradients with respect
     to that argument only, like {func}`jax.scipy.special.betainc`.
 * Breaking changes
+  * Removed the `jax_use_simplified_jaxpr_constants` configuration option (and
+    `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS` environment variable). To embed all
+    closed-over constants instead of hoisting them as executable arguments
+    (formerly `jax_use_simplified_jaxpr_constants=False`), set
+    `jax_embedded_constants_max_bytes=-1`. See {ref}`constants-note` for
+    details.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
 * Changes

@@ -733,7 +733,7 @@ class LoweringParameters:
   # See https://docs.jax.dev/en/latest/internals/constants.html
   # TODO(necula): perhaps we can use `for_export` instead of this additional
   # field.
-  hoist_constants_as_args: bool = config.use_simplified_jaxpr_constants.value
+  hoist_constants_as_args: bool = True
 
 
 def _code_to_filename(code: types.CodeType) -> str | None:
@@ -1826,8 +1826,6 @@ def lower_jaxpr_to_fun(
     MLIR func op
   """
   util.test_event("lower_jaxpr_to_fun", name)
-  if not config.use_simplified_jaxpr_constants.value:
-    check_jaxpr_constants(jaxpr)
 
   # The first dimension variable may be the platform index
   num_dim_vars = len(ctx.shape_poly_state.dim_vars)
@@ -2284,8 +2282,7 @@ def jaxpr_subcomp(
   foreach(write, jaxpr.constvars, consts_for_constvars)
   foreach(write, jaxpr.invars, args)
   outer_traceback = outer_traceback or xc.Traceback()
-  should_log_constants = (config.use_simplified_jaxpr_constants.value and
-                          config.captured_constants_warn_bytes.value >= 0)
+  should_log_constants = config.captured_constants_warn_bytes.value >= 0
   if should_log_constants:
     for c, var in zip(jaxpr.consts, jaxpr.constvars):
       eqn = next((e for e in jaxpr.eqns if var in e.invars), None)

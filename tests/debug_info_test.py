@@ -1336,11 +1336,8 @@ class DebugInfoTest(jtu.JaxTestCase):
         "traced_for=checkpoint / remat, fun=to_remat, arg_names=None, result_paths=None",
         "traced_for=scan, fun=f, arg_names=None, result_paths=None",
         "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
+        "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
     ]
-    if config.use_simplified_jaxpr_constants.value:
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
-      ])
 
     expected_lowering_lines = [
         re.compile(r".*func.func public @main\(%arg0: tensor<3xf..> {jax.const = true} loc\(unknown\)"),
@@ -1965,15 +1962,8 @@ class DebugInfoTest(jtu.JaxTestCase):
 
     expected_jaxpr_debug_infos = [
         "traced_for=jit, fun=my_consts, arg_names=x, result_paths=result",
-    ]
-    if config.use_simplified_jaxpr_constants.value:
-      expected_jaxpr_debug_infos += [
         "traced_for=composite, fun=my_consts, arg_names=x, result_paths=result",
-      ]
-    else:
-      expected_jaxpr_debug_infos += [
-          "traced_for=composite, fun=my_consts, arg_names=,x, result_paths=result",
-      ]
+    ]
     self._check_tracers_and_jaxprs(
         jax.jit(my_consts), x,
         tracer_spy=tracer_spy,
