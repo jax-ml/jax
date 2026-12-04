@@ -102,6 +102,38 @@ documented, but if you're familiar with C++ and curious about what types of
 optimizations the XLA compiler makes, you can see them in the source code:
 `algebraic_simplifier.cc`_.
 
+Why can gradients through a broadcast lose precision?
+-----------------------------------------------------
+
+Reverse-mode differentiation sums the contributions to each broadcast
+input. When the broadcast output has dtype ``bfloat16``, this implicit
+reduction can use a ``bfloat16`` accumulator. Setting ``dtype=jnp.float32``
+on the loss sum only controls that explicit sum.
+
+To request a ``float32`` accumulator for the broadcast gradient, cast
+the input before broadcasting and cast the broadcast result back before
+using it in the rest of the computation. The backward pass reverses
+those casts: the contributions are converted to ``float32`` before
+summing, and the resulting gradient has the original input dtype.
+
+.. code-block:: python
+
+   import jax
+   import jax.numpy as jnp
+
+   def loss(weight, features):
+       weight_broadcast = jnp.broadcast_to(
+           weight.astype(jnp.float32), features.shape
+       ).astype(weight.dtype)
+       return jnp.sum(weight_broadcast * features, dtype=jnp.float32)
+
+   # Pass low-precision arrays to this function.
+   grad_weight = jax.grad(loss, argnums=0)
+
+The example widens the broadcast reduction. The product and the returned
+gradient still use ``bfloat16``.
+
+
 .. _faq-slow-compile:
 
 ``jit`` decorated function is very slow to compile
