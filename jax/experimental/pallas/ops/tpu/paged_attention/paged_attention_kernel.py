@@ -246,14 +246,6 @@ def paged_flash_attention_kernel(
       async_copy_k.start()
       async_copy_v.start()
 
-    if not program_ids:
-
-      @pl.when(i == 0)
-      def init():
-        m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
-        l_ref[...] = jnp.zeros_like(l_ref)
-        o_ref[...] = jnp.zeros_like(o_ref)
-
     @pl.when(next_b < batch_size)
     def prefetch_next_block():
       next_buffer_index = jnp.where(buffer_index == 0, 1, 0)
@@ -298,6 +290,14 @@ def paged_flash_attention_kernel(
   if program_ids:
     flash_attention()
   else:
+    # Initialize output buffers even for zero-length sequences.
+
+    @pl.when(i == 0)
+    def init():
+      m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+      l_ref[...] = jnp.zeros_like(l_ref)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
     pl.when(i * bk < length)(flash_attention)
 
 
