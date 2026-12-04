@@ -534,6 +534,7 @@ cc_library(
         "@xla//xla/backends/gpu/runtime:command_buffer_requests",
         "@xla//xla/ffi",
         "@xla//xla/ffi:ffi_api",
+        "@xla//xla/ffi:kernel_registry_ffi",
         "@xla//xla/ffi:record_ffi",
         "@xla//xla/ffi:type_registry",
         "@xla//xla/ffi/api:c_api",
