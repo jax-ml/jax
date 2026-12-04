@@ -1288,6 +1288,272 @@ class OpsTest(ptu.PallasTPUTest):
     ):
       self.pallas_call(kernel, out_shape=out_shape)(lhs, rhs)
 
+  @parameterized.parameters(
+      lax.DotAlgorithmPreset.DEFAULT,
+      lax.DotAlgorithmPreset.BF16_BF16_F32,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+      "BF16_BF16_F32_X3",
+  )
+  def test_dot_algorithm_preset_f32(self, precision):
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(k0, (128, 128), dtype=jnp.float32)
+    rhs = jax.random.normal(k1, (128, 128), dtype=jnp.float32)
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = jnp.dot(
+          lhs_ref[...],
+          rhs_ref[...],
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+
+    out = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    )(lhs, rhs)
+    expected = jnp.dot(
+        lhs, rhs, precision=precision, preferred_element_type=jnp.float32
+    )
+    np.testing.assert_allclose(out, expected, atol=5e-4, rtol=1e-4)
+
+    # Confirm 1-pass vs 3-pass vs 6-pass precision tiers against X6 reference.
+    ref_x6 = jnp.dot(
+        lhs,
+        rhs,
+        precision=lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+        preferred_element_type=jnp.float32,
+    )
+    max_err = float(jnp.max(jnp.abs(out - ref_x6)))
+    if precision == lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
+      self.assertLess(max_err, 5e-5)
+    elif precision in (
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+        "BF16_BF16_F32_X3",
+    ):
+      self.assertLess(max_err, 5e-3)
+      self.assertGreater(max_err, 5e-5)
+    else:
+      self.assertGreater(max_err, 5e-3)
+
+  def test_dot_algorithm_preset_default_matmul_precision(self):
+    k0, k1 = jax.random.split(jax.random.key(1))
+    lhs = jax.random.normal(k0, (128, 128), dtype=jnp.float32)
+    rhs = jax.random.normal(k1, (128, 128), dtype=jnp.float32)
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = jnp.dot(lhs_ref[...], rhs_ref[...])
+
+    with jax.default_matmul_precision("BF16_BF16_F32_X6"):
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct((128, 128), jnp.float32)
+      )(lhs, rhs)
+      expected = jnp.dot(lhs, rhs)
+    np.testing.assert_allclose(out, expected, atol=5e-5, rtol=1e-5)
+
+  @parameterized.parameters(
+      # bf16 @ bf16: multi-pass clamps to 1-pass; bf16/None out accumulates f32.
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.DEFAULT, jnp.float32),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.bfloat16),
+      (jnp.bfloat16, jnp.bfloat16, lax.DotAlgorithmPreset.BF16_BF16_F32, None),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.bfloat16),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.float32),
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, None),
+      (jnp.bfloat16, jnp.bfloat16, lax.Precision.HIGH, jnp.float32),
+      (jnp.bfloat16, jnp.bfloat16, lax.Precision.HIGHEST, jnp.bfloat16),
+      # Mixed f32/bf16: multi-pass upcasts bf16 operand to f32.
+      (jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (jnp.bfloat16, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (jnp.bfloat16, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.float32),
+      (jnp.bfloat16, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.float32),
+      (jnp.float32, jnp.bfloat16, lax.Precision.HIGH, jnp.float32),
+      (jnp.bfloat16, jnp.float32, lax.Precision.HIGHEST, jnp.float32),
+  )
+  def test_dot_algorithm_preset_dtypes(
+      self, lhs_dtype, rhs_dtype, precision, preferred_element_type
+  ):
+    k0, k1 = jax.random.split(jax.random.key(2))
+    lhs = jax.random.normal(k0, (128, 128), dtype=lhs_dtype)
+    rhs = jax.random.normal(k1, (128, 128), dtype=rhs_dtype)
+    out_dtype = preferred_element_type or jnp.promote_types(
+        lhs_dtype, rhs_dtype
+    )
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = lax.dot_general(
+          lhs_ref[...],
+          rhs_ref[...],
+          (((1,), (0,)), ((), ())),
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+      )
+
+    with jax.numpy_dtype_promotion("standard"):
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct((128, 128), out_dtype)
+      )(lhs, rhs)
+      expected = lax.dot_general(
+          lhs,
+          rhs,
+          (((1,), (0,)), ((), ())),
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+      )
+    self.assertEqual(out.dtype, out_dtype)
+    atol, rtol = (2e-1, 2e-2) if out_dtype == jnp.bfloat16 else (5e-4, 1e-4)
+    np.testing.assert_allclose(
+        out.astype(jnp.float32),
+        expected.astype(jnp.float32),
+        atol=atol,
+        rtol=rtol,
+    )
+
+  @parameterized.parameters(
+      # VPU fast path (bf16 @ bf16): f32/bf16 out, broadcast & non-broadcast.
+      (128, jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (128, jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.bfloat16),
+      (128, jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.float32),
+      (1, jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.DEFAULT, jnp.bfloat16),
+      # Mixed f32/bf16 & f32@f32: bypass VPU fast path to honor preset on MXU.
+      (128, jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (128, jnp.bfloat16, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.bfloat16),
+      (128, jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (128, jnp.bfloat16, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.float32),
+      (128, jnp.float32, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.float32),
+      (128, jnp.float32, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (128, jnp.float32, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, jnp.bfloat16),
+  )
+  def test_dot_algorithm_preset_matvec(
+      self, m, lhs_dtype, rhs_dtype, precision, preferred_element_type
+  ):
+    k0, k1 = jax.random.split(jax.random.key(5))
+    lhs = jax.random.normal(k0, (m, 128), dtype=lhs_dtype)
+    rhs = jax.random.normal(k1, (1, 128), dtype=rhs_dtype)
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = lax.dot_general(
+          lhs_ref[...],
+          rhs_ref[...],
+          (((1,), (1,)), ((), ())),
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+      )
+
+    with jax.numpy_dtype_promotion("standard"):
+      out = self.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, 1), preferred_element_type),
+      )(lhs, rhs)
+      expected = lax.dot_general(
+          lhs,
+          rhs,
+          (((1,), (1,)), ((), ())),
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+      )
+    self.assertEqual(out.dtype, preferred_element_type)
+    if preferred_element_type == jnp.bfloat16:
+      atol, rtol = 2e-1, 2e-2
+    elif precision == lax.DotAlgorithmPreset.BF16_BF16_F32:
+      # 1-pass MXU vs XLA VPU matvec differ in f32->bf16 rounding mode.
+      atol, rtol = 1e-1, 1e-2
+    else:
+      atol, rtol = 5e-4, 1e-4
+    np.testing.assert_allclose(
+        out.astype(jnp.float32),
+        expected.astype(jnp.float32),
+        atol=atol,
+        rtol=rtol,
+    )
+
+  @parameterized.parameters(
+      (lax.DotAlgorithmPreset.TF32_TF32_F32,),
+      (lax.DotAlgorithmPreset.TF32_TF32_F32_X3,),
+      (lax.DotAlgorithmPreset.F32_F32_F32,),
+      (lax.DotAlgorithmPreset.F16_F16_F32,),
+      (lax.DotAlgorithmPreset.BF16_BF16_F32_X9,),
+      (lax.DotAlgorithmPreset.ANY_F8_ANY_F8_F32,),
+      (
+          lax.DotAlgorithm(
+              jnp.bfloat16, jnp.bfloat16, jnp.float32, 1, 1, 1, False
+          ),
+      ),
+      # Unsupported preset on matvec shape must fail before VPU fast path.
+      (
+          lax.DotAlgorithmPreset.TF32_TF32_F32,
+          jnp.bfloat16,
+          (1, 1024),
+          (1, 1024),
+          (((1,), (1,)), ((), ())),
+          (1, 1),
+          "Unsupported dot precision",
+      ),
+      (
+          lax.DotAlgorithmPreset.BF16_BF16_F32,
+          jnp.int8,
+          (128, 128),
+          (128, 128),
+          (((1,), (0,)), ((), ())),
+          (128, 128),
+          "requires bfloat16 or float32 inputs",
+      ),
+  )
+  def test_dot_algorithm_preset_unsupported_raises(
+      self,
+      precision,
+      dtype=jnp.float32,
+      lhs_shape=(128, 128),
+      rhs_shape=(128, 128),
+      dims=(((1,), (0,)), ((), ())),
+      out_shape=(128, 128),
+      error_regex="Unsupported dot precision",
+  ):
+    if dtype == jnp.int8 and not jtu.is_device_tpu_at_least(5):
+      self.skipTest("int8 dot requires TPUv5+")
+    lhs = jnp.zeros(lhs_shape, dtype=dtype)
+    rhs = jnp.zeros(rhs_shape, dtype=dtype)
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = lax.dot_general(
+          lhs_ref[...],
+          rhs_ref[...],
+          dims,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+
+    with self.assertRaisesRegex(NotImplementedError, error_regex):
+      self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(out_shape, jnp.float32)
+      )(lhs, rhs)
+
   @parameterized.product(
       dtype=[jnp.int32, jnp.int16, jnp.int8],
       shapes_axis_and_out=[
