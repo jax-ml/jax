@@ -890,6 +890,48 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
           a_dbg, b_dbg, c_dbg, x_dbg, log_gamma_ratio, sgn_gamma_ratio
       )
 
+  @parameterized.parameters(
+      (np.float16, 4000.0, 2.0, 1e-4),
+      (np.float32, 1e8, 2e8, 1e-4),
+      (np.float32, np.inf, 2.0, 1e-4),
+  )
+  def testHyp2f1LargeATerminates(self, dtype, a, c, x):
+    # The terminating-series branch is evaluated for every input, so its loop
+    # must not use a floating-point counter: once |a| exceeds the largest
+    # integer the dtype counts exactly, `i + 1 == i` and the loop never ends.
+    args = [np.array(v, dtype=dtype) for v in (a, 1.0, c, x)]
+    out = lsp_special.hyp2f1(*args)
+    self.assertEqual(out.dtype, dtype)
+    self.assertAllClose(jax.jit(lsp_special.hyp2f1)(*args), out)
+
+  @parameterized.parameters(
+      (np.float16, 4000, 1e-4, 5e-3),
+      (np.float32, 40000, 1e-5, 1e-4),
+  )
+  def testHyp2f1TerminatingLargeA(self, dtype, n, x, rtol):
+    # a = -n selects the terminating series itself. Past 2048 a float16 loop
+    # counter stops advancing, so the float16 case never returned before.
+    # 2F1(-n, 1; 2; x) = (1 - (1 - x)**(n + 1)) / ((n + 1) * x).
+    args = [np.array(v, dtype=dtype) for v in (-n, 1.0, 2.0, x)]
+    x64 = np.float64(args[3])
+    expected = (1 - (1 - x64) ** (n + 1)) / ((n + 1) * x64)
+    for fn in (lsp_special.hyp2f1, jax.jit(lsp_special.hyp2f1)):
+      self.assertAllClose(fn(*args), np.array(expected, dtype=dtype),
+                          rtol=rtol, atol=0)
+
+  def testHyp2f1TerminatingNearNegativeInteger(self):
+    # a is within the integer tolerance of -1, so the series has two terms;
+    # truncating |a| to an int instead of rounding it would drop the second.
+    args = [np.array(v, dtype=np.float32) for v in (-1.0 + 1e-6, 1.0, 2.0, 0.5)]
+    self.assertAllClose(lsp_special.hyp2f1(*args), np.float32(0.75), rtol=1e-5)
+
+  def testHyp2f1TerminatingTooLongIsNan(self):
+    # A terminating series longer than int32 can count is not computed. Its
+    # trip count must not wrap around to zero terms and return 1.0 instead
+    # (the exact value is ~0.9985).
+    args = [np.array(v, dtype=np.float32) for v in (-3e9, 1.0, 2.0, 1e-12)]
+    self.assertTrue(np.isnan(lsp_special.hyp2f1(*args)))
+
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp2f1ParameterDerivatives(self, dtype):
     a = np.array([0.15, 5.0], dtype=dtype)
