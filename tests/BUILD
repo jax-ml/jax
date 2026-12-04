@@ -192,6 +192,14 @@ jax_py_test(
 )
 
 jax_multiplatform_test(
+    name = "async_dus_test",
+    srcs = ["async_dus_test.py"],
+    deps = ["//jax/experimental:overlap"] + py_deps([
+        "absl/testing",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "batching_test",
     srcs = ["batching_test.py"],
     backend_tags = {
