@@ -240,9 +240,11 @@ def polyfit(x: ArrayLike, y: ArrayLike, deg: int, rcond: float | None = None,
     raise TypeError("expected non-empty vector for x")
   if y_arr.ndim < 1 or y_arr.ndim > 2:
     raise TypeError("expected 1D or 2D array for y")
-  if x_arr.shape[0] != y_arr.shape[0]:
+   if x_arr.shape[0] != y_arr.shape[0]:
     raise TypeError("expected x and y to have same length")
 
+  x_arr, = promote_dtypes_inexact(x_arr)
+  y_arr, = promote_dtypes_inexact(y_arr)
   if rcond is None:
     rcond = len(x_arr) * float(finfo(x_arr.dtype).eps)
   rcond = core.concrete_or_error(float, rcond, "rcond must be float")
