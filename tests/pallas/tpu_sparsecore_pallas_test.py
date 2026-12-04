@@ -17,6 +17,7 @@ import collections
 from collections.abc import Mapping, Sequence
 import functools
 import itertools
+import json
 import math
 from unittest import mock
 
@@ -28,6 +29,7 @@ import jax
 from jax import lax
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
+from jax._src.lib.mlir import ir
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic import sc_core
@@ -4057,6 +4059,44 @@ class LoweringCacheTest(jtu.JaxTestCase):
       jax.jit(lambda: (k_false(), k_true())).trace().lower(
           lowering_platforms=("tpu",)
       )
+
+  @parameterized.parameters(SCV, SCS)
+  def test_backend_config_omits_device_type(self, core_type):
+    if core_type == SCV:
+      mesh = plsc.VectorSubcoreMesh(
+          core_axis_name="core",
+          subcore_axis_name="subcore",
+          num_cores=1,
+          num_subcores=1,
+      )
+    else:
+      mesh = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=1)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8,), jnp.float32),
+        mesh=mesh,
+    )
+    def kernel(o_hbm_ref):
+      del o_hbm_ref
+
+    lowered = jax.jit(kernel).trace().lower(lowering_platforms=("tpu",))
+    configs = []
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+      if (
+          op.name == "stablehlo.custom_call"
+          and ir.StringAttr(op.attributes["call_target_name"]).value
+          == "tpu_custom_call"
+      ):
+        configs.append(
+            json.loads(ir.StringAttr(op.attributes["backend_config"]).value)
+        )
+      return ir.WalkResult.ADVANCE
+
+    lowered.compiler_ir().operation.walk(visit)
+    self.assertLen(configs, 1)
+    self.assertIn("sparse_core_config", configs[0])
+    self.assertNotIn("device_type", configs[0])
 
 
 if __name__ == "__main__":
