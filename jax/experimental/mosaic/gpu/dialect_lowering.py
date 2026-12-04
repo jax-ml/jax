@@ -2816,7 +2816,7 @@ def _for_op_lowering_rule(
   return _unflatten_ir_values(new_for_op.results, args_template)
 
 
-@_register_lowering(scf.WhileOp)
+@_register_lowering(scf.WhileOp, support_warp_semantics=True)
 def _while_op_lowering_rule(
     ctx: LoweringContext, while_op: scf.WhileOp
 ) -> MlirLoweringRuleResult:

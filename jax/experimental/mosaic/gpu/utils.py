@@ -1359,21 +1359,29 @@ class BarrierRef:
       raise ValueError("Can only await on CTA-local barriers")
     i32 = ir.IntegerType.get_signless(32)
     parity = arith.extui(i32, parity)
-    if get_arch() < HOPPER:
-      # TODO(apaszke): consider using a single lane + barrier for waiting
-      i1 = ir.IntegerType.get_signless(1)
-      while_op = scf.WhileOp([], [])
-      before_block = while_op.before.blocks.append()
-      with ir.InsertionPoint.at_block_begin(before_block):
+    # TODO(apaszke): consider using a single lane + barrier for waiting
+    i1 = ir.IntegerType.get_signless(1)
+    while_op = scf.WhileOp([], [])
+    before_block = while_op.before.blocks.append()
+    with ir.InsertionPoint.at_block_begin(before_block):
+      if get_arch() < HOPPER:
         wait_complete = nvvm.mbarrier_test_wait(self.get_ptr(), parity)
-        wait_incomplete = arith.xori(wait_complete, c(1, i1))
-        scf.condition(wait_incomplete, [])
-      after_block = while_op.after.blocks.append()
-      with ir.InsertionPoint.at_block_begin(after_block):
-        scf.yield_([])
-    else:
-      ticks = arith.constant(i32, 10000000)
-      nvvm.mbarrier_try_wait_parity(self.get_ptr(), parity, ticks)
+      else:
+        ticks = arith.constant(i32, 10000000)
+        wait_complete = inline_ptx(
+            "mbarrier.try_wait.parity.shared::cta.b64 $0, [$1], $2, $3;",
+            self.get_ptr(),
+            parity,
+            ticks,
+            result_types=i1,
+            has_side_effects=True,
+            convergent=True,
+        )
+      wait_incomplete = arith.xori(wait_complete, c(1, i1))
+      scf.condition(wait_incomplete, [])
+    after_block = while_op.after.blocks.append()
+    with ir.InsertionPoint.at_block_begin(after_block):
+      scf.yield_([])
     if orders_tensor_core:
       nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.AFTER_THREAD_SYNC)
 
