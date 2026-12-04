@@ -1,0 +1,25 @@
+diff --git a/src/nb_internals.cpp b/src/nb_internals.cpp
+--- a/src/nb_internals.cpp
++++ b/src/nb_internals.cpp
+@@ -1123,9 +1123,20 @@
+     }
+ 
+     // Backend binaries in one process share the state of a domain exactly
+-    // when their keys match
++    // when their keys match. Include the address of std::nothrow (an
++    // out-of-line object in libc++/libstdc++, already used by nanobind) to
++    // isolate binaries linking distinct C++ standard library instances, such
++    // as static or privately bundled copies. Skipped under MSVC /MD, where
++    // std::nothrow is per-DLL despite a shared CRT.
++#if defined(_MSC_VER) && defined(_DLL)
+     PyObject *key = PyUnicode_FromFormat("__nb_internals_%s_%s__",
+                                          NB_INTERNALS_KEY, domain);
++#else
++    PyObject *key = PyUnicode_FromFormat("__nb_internals_%s_%p_%s__",
++                                         NB_INTERNALS_KEY,
++                                         (const void *) &std::nothrow,
++                                         domain);
++#endif
+     if (!key)
+         return nullptr;
+ 

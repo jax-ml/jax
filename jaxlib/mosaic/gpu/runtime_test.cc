@@ -19,13 +19,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "jaxlib/mosaic/gpu/launch_config.h"
 
-extern "C" void mosaic_gpu_build_kernel_spec(
-    mosaic::gpu::MosaicKernelSpec* cfg, uint32_t grid_x, uint32_t grid_y,
-    uint32_t grid_z, uint32_t cluster_x, uint32_t cluster_y, uint32_t cluster_z,
-    uint32_t block_x, uint32_t block_y, uint32_t block_z, uint32_t smem_bytes,
-    int32_t uses_pdl, int32_t num_args, void** arg_ptrs,
-    const int32_t* arg_bytes);
-
 namespace mosaic::gpu {
 namespace {
 

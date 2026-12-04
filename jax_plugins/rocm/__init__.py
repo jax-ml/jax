@@ -18,6 +18,7 @@ import logging
 import pathlib
 
 from jax._src import hardware_utils
+from jax._src.lib import ffi as ffi_lib
 from jax._src.lib import xla_client
 import jax._src.xla_bridge as xb
 
@@ -106,6 +107,11 @@ def initialize():
           _name, _value, platform='ROCM'
       )
     for _name, _value in rocm_plugin_extension.ffi_handlers().items():
+      xla_client.register_custom_call_target(
+          _name, _value, platform='ROCM', api_version=1
+      )
+    # Buffer callback handlers live in _jax alongside Buffer/ExecutionContext.
+    for _name, _value in ffi_lib.buffer_callback_handlers('ROCM').items():
       xla_client.register_custom_call_target(
           _name, _value, platform='ROCM', api_version=1
       )

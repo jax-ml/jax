@@ -65,10 +65,6 @@ nb::dict FfiHandlers() {
       EncapsulateFfiHandler(cuda::kXlaFfiPythonGpuCallback);
   dict["xla_ffi_python_gpu_callback"] = gpu_callback_dict;
   dict["xla_ffi_partitioned_python_gpu_callback"] = gpu_callback_dict;
-  dict["xla_buffer_python_gpu_callback"] =
-      EncapsulateFfiHandler(cuda::kXlaBufferPythonGpuCallback);
-  dict["xla_buffer_python_gpu_callback_cmd_buffer"] =
-      EncapsulateFfiHandler(cuda::kXlaBufferPythonGpuCallbackCmdBuffer);
   dict["dce_sink"] =
       EncapsulateFfiHandler(cuda::dce_sink_gpu_ffi);
   return dict;
