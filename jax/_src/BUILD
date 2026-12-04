@@ -509,6 +509,7 @@ py_library_providing_imports_info(
         ":typing",
         ":util",
         ":xla_bridge",
+        ":xla_metadata",
         "//jax/_src/lib",
     ] + py_deps("numpy"),
 )

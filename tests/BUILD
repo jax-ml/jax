@@ -2711,3 +2711,16 @@ jax_multiplatform_test(
         "absl/testing",
     ]),
 )
+
+jax_multiplatform_test(
+    name = "lax_nd_loop_test",
+    srcs = ["lax_nd_loop_test.py"],
+    enable_backends = [
+        "cpu",
+        "tpu",
+    ],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
