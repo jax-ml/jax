@@ -3039,6 +3039,62 @@ class LaxTest(jtu.JaxTestCase):
     self.assertEqual((0, 3, 2), out.shape)
 
   @jtu.sample_product(
+      [
+          dict(
+              shape=shape,
+              window_dimensions=window_dimensions,
+              window_dilation=window_dilation,
+          )
+          for shape, window_dimensions, window_dilation in [
+              ((), (), None),
+              ((5,), (2,), None),
+              ((5,), (2,), (3,)),
+              ((4, 5), (2, 3), None),
+              ((4, 5), (2, 2), (1, 2)),
+          ]
+      ],
+      padding=['VALID', 'SAME', 'SAME_LOWER'],
+  )
+  def testReduceWindowDefaultStrides(
+      self, shape, window_dimensions, window_dilation, padding
+  ):
+    rng = jtu.rand_small(self.rng())
+    init_val = np.asarray(0, dtype=np.float32)
+
+    def fun_default(operand, init_val):
+      return lax.reduce_window(
+          operand,
+          init_val,
+          lax.add,
+          window_dimensions,
+          padding=padding,
+          window_dilation=window_dilation,
+      )
+
+    def fun_explicit(operand, init_val):
+      return lax.reduce_window(
+          operand,
+          init_val,
+          lax.add,
+          window_dimensions,
+          window_strides=(1,) * len(window_dimensions),
+          padding=padding,
+          window_dilation=window_dilation,
+      )
+
+    operand = rng(shape, np.float32)
+    self.assertAllClose(
+        fun_default(operand, init_val), fun_explicit(operand, init_val)
+    )
+    self._CompileAndCheck(
+        fun_default, lambda: [rng(shape, np.float32), init_val]
+    )
+    # Separately test concrete init_val to cover the monoid reducer path.
+    self._CompileAndCheck(
+        lambda x: fun_default(x, init_val), lambda: [rng(shape, np.float32)]
+    )
+
+  @jtu.sample_product(
     [dict(op=op, np_op=np_op) for op, np_op in [
       (lax.cumsum, np.cumsum),
       (lax.cumprod, np.cumprod),
