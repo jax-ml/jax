@@ -3498,8 +3498,6 @@ class APITest(jtu.JaxTestCase):
     self.assertIn("stablehlo.sine", stablehlo)
 
   def test_constants_not_in_lowering_jit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3524,8 +3522,6 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(g, jnp.cos(jnp.sin(1.)) * jnp.cos(1.), check_dtypes=False)
 
   def test_constants_not_in_lowering_scan(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3546,8 +3542,6 @@ class APITest(jtu.JaxTestCase):
           f"stablehlo.constant dense.*tensor<{const_size}x")
 
   def test_constants_not_in_lowering_cond(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
