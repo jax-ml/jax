@@ -66,13 +66,13 @@ def custom_root(f: Callable,
 
     tangent_solve: function to solve the tangent system. Should take two
       positional arguments, a linear function ``g`` (the function ``f``
-      linearized at its root) and a tree of array(s) ``y`` with the same
-      structure as initial_guess, and return a solution ``x`` such that
-      ``g(x)=y``:
+      linearized at its root) and a right-hand side ``y`` in the tangent
+      space of the output of ``f``. It should return a solution ``x`` in the
+      tangent space of the root such that ``g(x)=y``:
 
-      - For scalar ``y``, use ``lambda g, y: y / g(1.0)``.
-      - For vector ``y``, you could use a linear solve with the Jacobian, if
-        dimensionality of ``y`` is not too large:
+      - For a scalar root and scalar ``y``, use ``lambda g, y: y / g(1.0)``.
+      - For a vector root with the same shape as ``y``, if the dimensionality
+        is not too large, use a linear solve with the Jacobian:
         ``lambda g, y: np.linalg.solve(jacobian(g)(y), y)``.
     has_aux: bool indicating whether the ``solve`` function returns
       auxiliary data like solver diagnostics as a second argument.
@@ -93,12 +93,15 @@ def custom_root(f: Callable,
 
   # Capture tangent_solve's environment without constructing the derivative of f.
   tangent_avals = tree_map(lambda a: a.to_tangent_aval(), guess_avals)
+  residual_tangent_avals = tree_map(lambda a: a.to_tangent_aval(),
+                                   f_traced.out_avals)
   f_jvp = _RootLinearMap(
       f, (tree_map(core.typeof, f_consts), guess_avals, tangent_avals),
-      tree_map(lambda a: a.to_tangent_aval(), f_traced.out_avals), f_traced.effects)
+      residual_tangent_avals, f_traced.effects)
   def linearize_and_solve(x, b):
     return tangent_solve(partial(f_jvp, f_consts, x), b)
-  tangent_traced = api.jit(linearize_and_solve).trace(guess_avals, tangent_avals)
+  tangent_traced = api.jit(linearize_and_solve).trace(
+      guess_avals, residual_tangent_avals)
   _check_tree("tangent_solve", "x", tangent_traced.out_tree, guess_tree, False)
   tangent_consts, tangent = tangent_traced.closure_convert()
 
