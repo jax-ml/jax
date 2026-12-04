@@ -2548,6 +2548,22 @@ def _binary_op_lowering_rule(ctx: LoweringRuleContext, x, y, *, impl, out_dtype=
   return impl(x, y)
 
 
+def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  def impl(x, y):
+    if out_dtype is not None:
+      out_el_ty = mgpu_utils.dtype_to_ir_type(out_dtype)
+      if fa._is_qmul4(x.mlir_dtype, y.mlir_dtype, out_el_ty):
+        return x._pointwise(
+            partial(fa.mulf, out_el_ty=out_el_ty),
+            y,
+            restrict_bitwidth=False,
+            distributes_over=("prod",),
+        )
+    return x * y
+
+  return _binary_op_lowering_rule(ctx, x, y, impl=impl)
+
+
 def _div(x, y):
   return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
 
@@ -2556,7 +2572,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
   mosaic_lowering_rules[semantics].update({
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
-    lax.mul_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x * y),
+    lax.mul_p: _mul_lowering_rule,
     lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),

@@ -2839,6 +2839,71 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         out.astype(jnp.float32), op(x, y).astype(jnp.float32)
     )
 
+  @parameterized.product(
+      operand_dtypes=[
+          (jnp.float4_e2m1fn, jnp.float8_e4m3fn),
+          (jnp.float4_e2m1fn, jnp.float8_e5m2),
+          (jnp.float4_e2m1fn, jnp.float8_e8m0fnu),
+          (jnp.float8_e5m2, jnp.float4_e2m1fn),
+          (jnp.float8_e4m3fn, jnp.float8_e5m2),
+      ],
+      out_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      scalar_rhs=[False, True],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_qmul4(self, operand_dtypes, out_dtype, scalar_rhs):
+    self.skip_if_wg_semantics()
+    a_dtype, b_dtype = operand_dtypes
+    vec_size = 8
+    shape = (128 * vec_size,)
+    a_ty = jax.ShapeDtypeStruct(shape, a_dtype)
+    b_ty = jax.ShapeDtypeStruct(shape, b_dtype)
+    out_ty = jax.ShapeDtypeStruct(shape, out_dtype)
+
+    @self.kernel(out_type=out_ty)
+    def kernel(a_ref, b_ref, o_ref):
+      b = jnp.asarray(2.0, dtype=b_dtype) if scalar_rhs else b_ref[...]
+      o_ref[...] = jax.lax.mul(a_ref[...], b, out_dtype=out_dtype)
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        jax.jit(kernel).lower(a_ty, b_ty)
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lo_a = 0.5 if a_dtype == jnp.float8_e8m0fnu else -6.0
+    lo_b = 0.5 if b_dtype == jnp.float8_e8m0fnu else -6.0
+    a = jax.random.uniform(k0, shape, minval=lo_a, maxval=6.0).astype(a_dtype)
+    b = jax.random.uniform(k1, shape, minval=lo_b, maxval=6.0).astype(b_dtype)
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(kernel(a, b))
+
+    ptx_names = {
+        jnp.float4_e2m1fn: "e2m1x4",
+        jnp.float8_e4m3fn: "e4m3x4",
+        jnp.float8_e5m2: "e5m2x4",
+        jnp.float8_e8m0fnu: "ue8m0x4",
+    }
+    expected_instr = (
+        f"mul.{ptx_names[out_dtype]}."
+        f"{ptx_names[a_dtype]}.{ptx_names[b_dtype]}"
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+
+    rhs = jnp.asarray(2.0, dtype=b_dtype) if scalar_rhs else b
+    expected = (a.astype(jnp.float32) * rhs.astype(jnp.float32)).astype(out_dtype)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), expected.astype(jnp.float32)
+    )
+
   @parameterized.parameters(
           (plgpu.TilingTransform((1, 32)), plgpu.SwizzleTransform(128)),
           (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)),
