@@ -4372,6 +4372,49 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     )
     np.testing.assert_allclose(z, ref, atol=1e-4, rtol=1e-5)
 
+  @parameterized.parameters((False,), (True,))
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_commit_arrive_non_collective_hoists_barrier_address(
+      self, use_predicate
+  ):
+    index = ir.IndexType.get()
+
+    def kernel(ctx, n_ref, out, barriers):
+      del ctx, out
+      bound = arith.index_cast(index, memref.load(n_ref, [c(0, index)]))
+      # Use barriers[1] at a non-zero static SMEM offset inside a dynamic loop.
+      # Lowering via the LLVM intrinsic folds it into [dynamic_smem+8], causing
+      # ptxas to rematerialize SR_CgaCtaId in vector registers (S2R + R2UR) at
+      # the divergent commit site instead of hoisting it into UR in the prologue.
+      barrier = barriers[1]
+      pred = single_thread_predicate()
+
+      @fori(bound, ())
+      def _body(i, _):
+        del i
+        if use_predicate:
+          tcgen05.commit_arrive(barrier, collective=False, predicate=pred)
+        else:
+          with when(pred):
+            tcgen05.commit_arrive(barrier, collective=False)
+        barrier.wait(orders_tensor_core=True)
+        warpgroup_barrier()
+        return ()
+
+    n_iters = jnp.array([2], dtype=jnp.int32)
+    out_shape = jax.ShapeDtypeStruct((128,), jnp.int32)
+    scratch_shape = mgpu.Barrier(1, num_barriers=2, orders_tensor_core=True)
+    with jtu.set_env(MOSAIC_GPU_DUMP_SASS="1"), self.capture_stdout() as get_sass:
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), n_iters, out_shape, scratch_shape
+      )(n_iters).block_until_ready()
+    sass = get_sass()
+    utcbar_regs = re.findall(r"\bUTCBAR\s+\[(UR\d+)\]", sass)
+    self.assertNotEmpty(utcbar_regs, msg=sass)
+    self.assertNotRegex(sass, r"\bS2R\b.*\bSR_CgaCtaId\b")
+    for reg in set(utcbar_regs):
+      self.assertNotRegex(sass, rf"\bR2UR(?:\.\w+)?\s+{reg}\b")
+
   @parameterized.product(
       in_jax_dtype=(jnp.float16,),
       out_jax_dtype=(jnp.float32,),
