@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable
 import dataclasses
 import functools
@@ -85,7 +86,7 @@ class prng_key(extended):
 class ExtendedDType:
   """Abstract Base Class for extended dtypes"""
   @property
-  def type(self) -> type:
+  def type(self) -> builtins.type:
       raise NotImplementedError
 
   _rules: Any = None

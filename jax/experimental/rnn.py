@@ -463,8 +463,8 @@ def _rnn_fwd_gpu_lowering(
     bidirectional: bool, cudnn_allow_tf32: bool):
   return ffi.ffi_lowering(f"{platform}dnn_rnn_ffi_v2")(
       ctx, input, h_0, c_0, weights, seq_lengths, dropout=np.float32(dropout),
-      bidirectional=bool(bidirectional),
-      cudnn_allow_tf32=bool(cudnn_allow_tf32))
+      bidirectional=bidirectional,
+      cudnn_allow_tf32=cudnn_allow_tf32)
 
 
 rnn_fwd_p = core.Primitive('rnn_fwd')
@@ -530,8 +530,8 @@ def _rnn_bwd_gpu_lowering(
       operand_output_aliases={9: 3},
   )(
       ctx, dy, dhn, dcn, x, h0, c0, w, y, reserve_space, zeroed_dw,
-      seq_lengths, dropout=np.float32(dropout), bidirectional=bool(bidirectional),
-      cudnn_allow_tf32=bool(cudnn_allow_tf32))
+      seq_lengths, dropout=np.float32(dropout), bidirectional=bidirectional,
+      cudnn_allow_tf32=cudnn_allow_tf32)
 
 
 rnn_bwd_p = core.Primitive('rnn_bwd')

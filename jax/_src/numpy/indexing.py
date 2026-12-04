@@ -127,7 +127,9 @@ def _as_slice(idx: slice | indexing.Slice) -> slice:
     assert isinstance(idx.start, (int, np.integer))
     assert isinstance(idx.size, (int, np.integer))
     assert isinstance(idx.stride, (int, np.integer))
-    start, size, stride = int(idx.start), int(idx.size), int(idx.stride)
+    start = operator.index(idx.start)
+    size = operator.index(idx.size)
+    stride = operator.index(idx.stride)
     return slice(start, start + size, stride)
   raise RuntimeError(f"Internal: expected slice or Slice, got {type(idx)}")
 

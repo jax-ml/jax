@@ -1867,7 +1867,7 @@ def _concatenate_lowering_rule(ctx: LoweringRuleContext, *args, dimension):
   ret_type = get_join_type(ir.RankedTensorType(rhs.type))
   return tt_dialect.join(ret_type, lhs, rhs)
 
-@register_lowering(jax._src.lax.lax.stack_p)
+@register_lowering(lax_internal.stack_p)
 def _stack_lowering_rule(ctx: LoweringRuleContext, *args, axis):
   if len(args) != 2:
     raise NotImplementedError("Only 2-argument stack is supported in Triton.")
@@ -1887,7 +1887,7 @@ def _stack_lowering_rule(ctx: LoweringRuleContext, *args, axis):
   return tt_dialect.join(ret_type, x, y)
 
 
-@register_lowering(jax._src.lax.lax.unstack_p)
+@register_lowering(lax_internal.unstack_p)
 def _unstack_lowering_rule(ctx: LoweringRuleContext, x, *, axis):
   [x_aval] = ctx.avals_in
   if x_aval.shape[axis] != 2:

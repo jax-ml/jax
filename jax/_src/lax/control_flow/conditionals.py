@@ -719,6 +719,7 @@ def _cond_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   branches_staged_: list[core.Jaxpr] = []
   branch_res_avals: list[list[core.AbstractValue]] = []
   num_known_outs = len(unks_out) - sum(unks_out)
+  inst_out: list[bool] = [True] * len(eqn.outvars)
   for jaxpr in branches:
     jaxpr_known, jaxpr_staged, _, inst_out, num_res = \
         pe.partial_eval_jaxpr_custom(

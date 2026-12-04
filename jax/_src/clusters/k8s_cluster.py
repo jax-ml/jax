@@ -72,7 +72,7 @@ class K8sCluster(clusters.ClusterEnv):
     if 'KUBERNETES_SERVICE_HOST' in os.environ:
       try:
         import kubernetes as k8s  # pyrefly: ignore[missing-import]
-      except (ImportError, ModuleNotFoundError):
+      except ImportError:
         warnings.warn(
           '\n'.join([
             textwrap.fill(

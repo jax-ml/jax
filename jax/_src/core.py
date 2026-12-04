@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import builtins
 from collections import Counter, defaultdict, deque, namedtuple
 from collections.abc import (Callable, Collection, Hashable, Iterable, Iterator,
                              Sequence, MutableSet, MutableMapping)
@@ -2858,7 +2859,7 @@ class bint(dtypes.ExtendedDType):
   bound: int
 
   @property
-  def type(self) -> type:
+  def type(self) -> builtins.type:
     return dtypes.extended
 
   @property

@@ -2202,7 +2202,7 @@ class numpy_with_mpmath:
     elif isinstance(exact, ctx.mpf):
       return worker(ctx, scale, exact, reference, value)
     else:
-      assert 0  # unreachable
+      assert False  # unreachable
 
 
 

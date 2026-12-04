@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 import contextlib
 
 from jax._src.lib import _jax
@@ -40,7 +40,7 @@ if jaxlib_extension_version >= 533:
 @contextlib.contextmanager
 def execution_options(
     *, custom_options: Mapping[str, CustomOptionValue] | None = None,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
   """Context manager that sets per-execution options for the runtime.
 
   Every computation dispatched from the current thread within this context

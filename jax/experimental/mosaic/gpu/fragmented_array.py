@@ -28,6 +28,7 @@ import jax
 import jax.experimental.mosaic.gpu as mgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith
+from jaxlib.mlir.dialects.arith import RoundingMode
 from jaxlib.mlir.dialects import gpu
 from jaxlib.mlir.dialects import llvm
 from jaxlib.mlir.dialects import math as mlir_math
@@ -284,7 +285,7 @@ class Rounding(enum.Enum):
         return "rz"
 
   @property
-  def arith(self) -> arith.RoundingMode:
+  def arith(self) -> RoundingMode:
     match self:
       case Rounding.TO_NEAREST_EVEN:
         return arith.RoundingMode.to_nearest_even
