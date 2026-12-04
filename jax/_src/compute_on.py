@@ -16,6 +16,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Sequence
 import json
+import threading
 
 from jax._src import config
 from jax._src.lib import _jax
@@ -36,6 +37,36 @@ from jax._src.lib.mlir import ir
 config_ext = _jax.config
 map, unsafe_map = safe_map, map
 zip, unsafe_zip = safe_zip, zip
+
+# Tracks the number of SCS (SC_SCALAR_SUBCORE) semaphore scratch slots allocated
+# so far within the current compute_on('tpu_sparsecore') block.  Used to detect
+# conflicts where a subsequent SCS+TEC kernel would auto-assign the same sflag
+# slot already claimed by a preceding SCS kernel's user semaphore.
+_scs_sflag_count_tl = threading.local()
+
+
+def get_scs_sflag_count() -> int:
+  return getattr(_scs_sflag_count_tl, 'value', 0)
+
+
+def increment_scs_sflag_count(n: int) -> None:
+  _scs_sflag_count_tl.value = get_scs_sflag_count() + n
+
+
+@contextmanager
+def _reset_scs_sflag_count():
+  prev = getattr(_scs_sflag_count_tl, 'value', None)
+  _scs_sflag_count_tl.value = 0
+  try:
+    yield
+  finally:
+    if prev is None:
+      try:
+        del _scs_sflag_count_tl.value
+      except AttributeError:
+        pass
+    else:
+      _scs_sflag_count_tl.value = prev
 
 
 @contextmanager
@@ -160,9 +191,17 @@ def _compute_on_lowering(ctx, *args, jaxpr, compute_type, out_memory_spaces,
       for c, aval in const_args_and_avals]
   in_avals = (*const_avals, *ctx.avals_in)
   out_avals = [a.inner_aval if is_async else a for a in ctx.avals_out]
-  func_op, output_types, effects = mlir.lower_called_computation(
-      "compute_on", jaxpr, ctx.module_context, len(const_args), in_avals,
-      out_avals, ctx.tokens_in)
+  # Reset SCS sflag slot counter for tpu_sparsecore blocks so that the mpmd_map
+  # lowering rule can track slots across kernels and detect conflicts.
+  _sflag_ctx = (
+      _reset_scs_sflag_count()
+      if compute_type == 'tpu_sparsecore'
+      else contextmanager(lambda: (yield))()
+  )
+  with _sflag_ctx:
+    func_op, output_types, effects = mlir.lower_called_computation(
+        "compute_on", jaxpr, ctx.module_context, len(const_args), in_avals,
+        out_avals, ctx.tokens_in)
 
   symbol_name = func_op.name.value
   flat_output_types, treedef = mlir.ir_tree_registry.flatten(output_types)
