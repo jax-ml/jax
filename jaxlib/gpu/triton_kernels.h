@@ -71,12 +71,18 @@ struct TritonKernelInstantiateResult {
 
   jax_triton::TritonCustomCallStateProto proto;
   std::atomic<KernelCall*> cached_kernel_call{nullptr};
+  // Owns the fallback KernelCall created when Record runs before Execute
+  // autotunes, so `cached_kernel_call` stays pinned locally without touching
+  // the process-global cache. Written at most once by the thread that wins the
+  // `cached_kernel_call` CAS.
+  std::unique_ptr<KernelCall> owned_fallback_call;
   // Registered handle of `cached_kernel_call`.
   std::atomic<const XLA_FFI_Kernel*> registered_kernel{nullptr};
   // One entry per autotuning candidate in `proto`, empty otherwise.
   std::vector<Candidate> candidates;
 
   TritonKernelInstantiateResult() { proto.set_version(2); }
+  ~TritonKernelInstantiateResult();
 
   absl::Status InitCandidates();
 
