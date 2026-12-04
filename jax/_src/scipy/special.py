@@ -45,7 +45,9 @@ from jax._src.lax.erf import (
     ndtri_exp_core,
 )
 from jax._src.lax.lax import AccuracyMode, _const as _lax_const
-from jax._src.lax.special import random_gamma_grad
+from jax._src.lax.special import (
+    _up_and_broadcast, igamma_grad_a, log_igamma_impl, random_gamma_grad,
+    regularized_incomplete_beta_impl)
 from jax._src.numpy import einsum as jnp_einsum
 from jax._src.numpy import lax_numpy
 from jax._src.numpy import vectorize as jnp_vectorize
@@ -562,6 +564,68 @@ def gammaincc(a: ArrayLike, x: ArrayLike) -> Array:
   """
   a, x = promote_args_inexact("gammaincc", a, x)
   return lax.igammac(a, x)
+
+
+@partial(custom_derivatives.custom_jvp, nondiff_argnums=(2,))
+def _log_gammainc(a: Array, x: Array, complement: bool) -> Array:
+  """log(gammainc(a, x)), or log(gammaincc(a, x)) if complement is True.
+
+  Unlike lax.log(gammainc(a, x)), this does not underflow to -inf in the tails.
+  ``a`` and ``x`` must have the same floating point dtype.
+  """
+  return _log_gammainc_impl(a, x, complement)
+
+
+@partial(jit, static_argnums=(2,))
+def _log_gammainc_impl(a: Array, x: Array, complement: bool) -> Array:
+  return _up_and_broadcast(partial(log_igamma_impl, complement=complement))(
+      a, x)
+
+
+@partial(_log_gammainc.defjvp, symbolic_zeros=True)
+def _log_gammainc_jvp(complement, primals, tangents):
+  (a, x), (a_dot, x_dot) = primals, tangents
+  out = _log_gammainc(a, x, complement)
+  out_dot = jnp.zeros_like(out)
+  sign = -1 if complement else 1
+  if type(x_dot) is not custom_derivatives.SymbolicZero:
+    # d/dx gammainc(a, x) is the pdf of the gamma distribution. Dividing by
+    # gammainc in log space keeps this finite in the tails.
+    log_pdf = xlogy(a - 1, x) - x - gammaln(a)
+    out_dot = out_dot + sign * jnp.exp(log_pdf - out) * x_dot
+  if type(a_dot) is not custom_derivatives.SymbolicZero:
+    grad_a = igamma_grad_a(*jnp.broadcast_arrays(a, x))
+    out_dot = out_dot + sign * grad_a / jnp.exp(out) * a_dot
+  return out, out_dot
+
+
+@custom_derivatives.custom_jvp
+def _log_betainc(a: Array, b: Array, x: Array) -> Array:
+  """log(betainc(a, b, x)), without underflow to -inf in the lower tail.
+
+  ``a``, ``b`` and ``x`` must have the same floating point dtype.
+  """
+  return _log_betainc_impl(a, b, x)
+
+
+@jit
+def _log_betainc_impl(a: Array, b: Array, x: Array) -> Array:
+  return _up_and_broadcast(
+      partial(regularized_incomplete_beta_impl, log_output=True))(a, b, x)
+
+
+@partial(_log_betainc.defjvp, symbolic_zeros=True)
+def _log_betainc_jvp(primals, tangents):
+  (a, b, x), (a_dot, b_dot, x_dot) = primals, tangents
+  if (type(a_dot) is not custom_derivatives.SymbolicZero or
+      type(b_dot) is not custom_derivatives.SymbolicZero):
+    raise ValueError("Betainc gradient with respect to a and b not supported.")
+  out = _log_betainc(a, b, x)
+  out_dot = jnp.zeros_like(out)
+  if type(x_dot) is not custom_derivatives.SymbolicZero:
+    log_pdf = xlogy(a - 1, x) + xlog1py(b - 1, -x) - betaln(a, b)
+    out_dot = out_dot + jnp.exp(log_pdf - out) * x_dot
+  return out, out_dot
 
 
 def gammaincinv(a: ArrayLike, y: ArrayLike) -> Array:

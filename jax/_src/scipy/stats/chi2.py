@@ -18,7 +18,7 @@ from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
-from jax._src.scipy.special import gammainc, gammaincc, xlogy
+from jax._src.scipy.special import gammainc, gammaincc, xlogy, _log_gammainc
 from jax._src.typing import Array, ArrayLike
 
 
@@ -184,7 +184,17 @@ def logcdf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1
     - :func:`jax.scipy.stats.chi2.logpdf`
     - :func:`jax.scipy.stats.chi2.logsf`
   """
-  return lax.log(cdf(x, df, loc, scale))
+  x, df, loc, scale = promote_args_inexact("chi2.logcdf", x, df, loc, scale)
+  two = _lax_const(scale, 2)
+  y = lax.clamp(
+    _lax_const(x, 0),
+    lax.div(
+      lax.sub(x, loc),
+      lax.mul(scale, two),
+    ),
+    _lax_const(x, np.inf),
+  )
+  return _log_gammainc(lax.div(df, two), y, False)
 
 
 def sf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
@@ -264,4 +274,14 @@ def logsf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1)
     - :func:`jax.scipy.stats.chi2.logcdf`
     - :func:`jax.scipy.stats.chi2.logpdf`
   """
-  return lax.log(sf(x, df, loc, scale))
+  x, df, loc, scale = promote_args_inexact("chi2.logsf", x, df, loc, scale)
+  two = _lax_const(scale, 2)
+  y = lax.clamp(
+    _lax_const(x, 0),
+    lax.div(
+      lax.sub(x, loc),
+      lax.mul(scale, two),
+    ),
+    _lax_const(x, np.inf),
+  )
+  return _log_gammainc(lax.div(df, two), y, True)
