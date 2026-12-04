@@ -38,7 +38,8 @@ from jax._src.lax.erf import (
 )
 from jax._src.lax.lax import (AccuracyMode, Tolerance, add, bitwise_and,
                               bitwise_not, bitwise_or, broadcast_in_dim,
-                              broadcast_shapes, convert_element_type, div, eq,
+                              broadcast_shapes, broadcast_shardings,
+                              convert_element_type, div, eq,
                               exp, full_like, ge, gt, le, log, log1p, lt, mul,
                               ne, neg, reciprocal, reduce, select, sign,
                               standard_naryop, standard_unop, sub,
@@ -69,7 +70,9 @@ for _platform, _plugin_math in (('CUDA', cuda_math), ('ROCM', hip_math)):
 def _up_and_broadcast(doit):
   def up_and_broadcast(*args):
     broadcasted_shape = broadcast_shapes(*(a.shape for a in args))
-    args = [broadcast_in_dim(a, broadcasted_shape, list(range(a.ndim))) for a in args]
+    out_sharding = broadcast_shardings(*(core.typeof(a) for a in args))
+    args = [broadcast_in_dim(a, broadcasted_shape, list(range(a.ndim)),
+                             out_sharding=out_sharding) for a in args]
 
     a_dtype = args[0].dtype
     needs_upcast = a_dtype == dtypes.bfloat16 or a_dtype == np.float16
@@ -264,7 +267,7 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
 
   partial_denominator = nth_partial_denominator(0, *inputs)
   h = select(lt(abs(partial_denominator), small),
-             broadcast_in_dim(small, partial_denominator.shape, ()),
+             full_like(partial_denominator, small),
              partial_denominator)
   state = {
       "iteration": 1,
@@ -286,7 +289,8 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     here: http://dlmf.nist.gov/8.17.E23 Note that there is a special
     case: the partial numerator for the first iteration is one.
     """
-    iteration_bcast = broadcast_in_dim(iteration, shape, [])
+    iteration_bcast = broadcast_in_dim(
+        iteration, shape, [], out_sharding=core.typeof(a).sharding)
     iteration_is_even = eq(iteration_bcast % full_like(iteration_bcast, 2),
                            full_like(iteration_bcast, 0))
     iteration_is_one = eq(iteration_bcast, full_like(iteration_bcast, 1))
@@ -310,7 +314,8 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     return select(iteration_is_one, one_numerator, numerator)
 
   def nth_partial_betainc_denominator(iteration, a, b, x):
-    iteration_bcast = broadcast_in_dim(iteration, shape, [])
+    iteration_bcast = broadcast_in_dim(
+        iteration, shape, [], out_sharding=core.typeof(a).sharding)
     return select(eq(iteration_bcast, full_like(iteration_bcast, 0)),
                   full_like(x, 0), full_like(x, 1))
 

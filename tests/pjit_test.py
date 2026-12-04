@@ -14355,6 +14355,33 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         self.assertEqual(s_out.sharding, NamedSharding(mesh, P(None)))
         self.assertEqual(d_out.sharding, NamedSharding(mesh, P(None)))
 
+  @parameterized.parameters(np.float32, jnp.bfloat16)
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_special_explicit_sharding(self, dtype, mesh):
+    s_xy = NamedSharding(mesh, P('x', 'y'))
+    s_x = NamedSharding(mesh, P('x', None))
+    s_y = NamedSharding(mesh, P(None, 'y'))
+
+    a = jax.device_put(np.linspace(0.5, 4.0, 4).reshape(4, 1).astype(dtype), s_x)
+    b = jax.device_put(np.array(2.5, dtype=dtype), NamedSharding(mesh, P()))
+    x = jax.device_put(np.linspace(0.1, 0.9, 4).reshape(1, 4).astype(dtype), s_y)
+
+    out = jax.jit(lax.betainc)(a, b, x)
+    self.assertEqual(out.sharding, s_xy)
+    self.assertAllClose(
+        out,
+        jax.jit(lax.betainc)(reshard(a, P()), reshard(b, P()), reshard(x, P())),
+    )
+
+    for fn in (lax.igamma, lax.igammac):
+      out = jax.jit(fn)(a, x)
+      self.assertEqual(out.sharding, s_xy)
+      self.assertAllClose(out, jax.jit(fn)(reshard(a, P()), reshard(x, P())))
+
+      da, dx = jax.jit(jax.grad(lambda a, x: fn(a, x).sum(), (0, 1)))(a, x)
+      self.assertEqual(da.sharding, s_x)
+      self.assertEqual(dx.sharding, s_y)
+
 
 @jtu.pytest_mark_if_available('multiaccelerator')
 class PJitErrorTest(jtu.JaxTestCase):
