@@ -544,7 +544,7 @@ def detrend(data: ArrayLike, axis: int = -1, type: str = 'linear',
       Npts = bp_arr[m + 1] - bp_arr[m]
       A = jnp.vstack([
         jnp.ones(Npts, dtype=data_arr.dtype),
-        jnp.arange(1, Npts + 1, dtype=data_arr.dtype) / Npts.astype(data_arr.dtype)
+        jnp.arange(1, Npts + 1, dtype=data_arr.dtype) / jnp.asarray(Npts, dtype=data_arr.dtype)
       ]).T
       sl = slice(bp_arr[m], bp_arr[m + 1])
       coef, *_ = linalg.lstsq(A, data_arr[sl])
