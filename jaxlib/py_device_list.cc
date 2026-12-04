@@ -345,25 +345,29 @@ bool PyDeviceList::IsFullyAddressable() {
 }
 
 const std::set<int>& PyDeviceList::ProcessIndices() {
-  if (!process_indices_.has_value()) {
-    process_indices_ = std::set<int>{};
-    switch (device_list_.index()) {
-      case 0: {
-        for (const xla::ifrt::Device* device :
-             std::get<0>(device_list_)->devices()) {
-          process_indices_->insert(device->ProcessIndex());
-        }
-        break;
+  if (process_indices_.has_value()) {
+    return *process_indices_;
+  }
+  std::set<int> process_indices;
+  switch (device_list_.index()) {
+    case 0: {
+      for (const xla::ifrt::Device* device :
+           std::get<0>(device_list_)->devices()) {
+        process_indices.insert(device->ProcessIndex());
       }
-      case 1: {
-        for (nb::handle device : std::get<1>(device_list_)) {
-          process_indices_->insert(nb::cast<int>(device.attr("process_index")));
-        }
-        break;
-      }
-      default:
-        throw nb::value_error("Unrecognized DeviceList type");
+      break;
     }
+    case 1: {
+      for (nb::handle device : std::get<1>(device_list_)) {
+        process_indices.insert(nb::cast<int>(device.attr("process_index")));
+      }
+      break;
+    }
+    default:
+      throw nb::value_error("Unrecognized DeviceList type");
+  }
+  if (!process_indices_.has_value()) {
+    process_indices_ = std::move(process_indices);
   }
   return *process_indices_;
 }
