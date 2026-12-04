@@ -1,0 +1,1 @@
+Non-destructive gate probe for authorized security testing on 2026-12-04. This file only tests whether pull_request workflows run or await approval; it changes no code. The PR will be closed and deleted after verification.
