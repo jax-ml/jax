@@ -606,15 +606,13 @@ def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
 @partial(weakref_lru_cache,
          trace_context_in_key=(
              lambda: (config.embedded_constants_max_bytes.value,
-                      config.allowed_constants_max_bytes.value,
-                      config.use_simplified_jaxpr_constants.value)))
+                      config.allowed_constants_max_bytes.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
   # The non-scalar constants in jaxpr.consts, to be hoisted as const arguments
   # in the entire Jaxpr, uniquified by id.
   # See https://docs.jax.dev/en/latest/internals/constants.html
-  if (not config.use_simplified_jaxpr_constants.value or
-      (config.embedded_constants_max_bytes.value < 0 and
-       config.allowed_constants_max_bytes.value < 0)):
+  if (config.embedded_constants_max_bytes.value < 0 and
+      config.allowed_constants_max_bytes.value < 0):
     return []
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
 

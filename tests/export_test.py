@@ -754,19 +754,18 @@ class JaxExportTest(jtu.JaxTestCase):
     self.assertAllClose(res, a + a)
     self.assertEqual(context,
                      dict(for_export=False,
-                          hoist_constants_as_args=config.use_simplified_jaxpr_constants.value,
+                          hoist_constants_as_args=True,
                           export_ignore_forward_compatibility=False))
 
     res = f(a)  # Works with JIT
     self.assertAllClose(res, a + a)
     self.assertEqual(context,
                      dict(for_export=False,
-                          hoist_constants_as_args=config.use_simplified_jaxpr_constants.value,
+                          hoist_constants_as_args=True,
                           export_ignore_forward_compatibility=False))
     context.clear()
-    if config.use_simplified_jaxpr_constants.value:
-      f.lower(a)  # Works with most AOT
-      self.assertEqual(context, {})  # hit the cache
+    f.lower(a)  # Works with most AOT
+    self.assertEqual(context, {})  # hit the cache
     _ = export.export(f)(a)
     self.assertEqual(context,
                      dict(for_export=True,

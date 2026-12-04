@@ -2798,13 +2798,8 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     x = jnp.asarray(rng.randn(32, 2, 32).astype('float32'))
     _, vjp_fun = jax.vjp(cumprod, x)
 
-    # TODO(mattjj): should we re-enable this check? The constants are now
-    # inlined in the Jaxprs, not easy to find them.
-    # ==> Yes, we don't want to change autodiff const behavior. We must make
-    # these tessts pass under use_simplified_jaxpr_constants.
-    if not config.use_simplified_jaxpr_constants.value:
-      ext_res, = vjp_fun.args_res
-      self.assertIs(ext_res, x)
+    ext_res, = vjp_fun.args_res
+    self.assertIs(ext_res, x)
 
     if remat is not None:
       # TODO(mattjj): make the numpy.ndarray test pass w/ remat
@@ -2812,9 +2807,8 @@ class LaxControlFlowTest(jtu.JaxTestCase):
 
     x = rng.randn(32, 2, 32).astype('float32')  # numpy.ndarray, not Array
     _, vjp_fun = jax.vjp(cumprod, x)
-    if not config.use_simplified_jaxpr_constants.value:
-      ext_res, *_ = vjp_fun.opaque_residuals
-      self.assertIsInstance(ext_res, jax.Array)
+    ext_res, *_ = vjp_fun.opaque_residuals
+    self.assertIsInstance(ext_res, jax.Array)
 
   def test_scan_vmap_collectives(self):
     def scan_f(state, x):

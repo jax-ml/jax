@@ -1459,17 +1459,6 @@ use_direct_linearize = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
-use_simplified_jaxpr_constants = bool_state(
-    name='jax_use_simplified_jaxpr_constants',
-    default=True,
-    help=('Enable a simplification of the handling of closed-over constants '
-          'in Jaxpr. The value `True` enables the new behavior. '
-          'This flag will exist only briefly, while we transition '
-          'users. See https://docs.jax.dev/en/latest/internals/constants.html.'
-          'DO NOT RELY ON THIS FLAG.'),
-    include_in_jit_key=True,
-    include_in_trace_context=True)
-
 allowed_constants_max_bytes = int_state(
     name='jax_allowed_constants_max_bytes',
     default=-1,
