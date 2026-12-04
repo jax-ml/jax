@@ -4622,12 +4622,15 @@ def hyp1f1(a: ArrayLike, b: ArrayLike, x: ArrayLike) -> Array:
   return _hyp1f1(a, b, x)
 
 
-def _hyp2f1_terminal(a, b, c, x):
+def _hyp2f1_terminal(a, b, c, x, enabled=True):
   """
   The Taylor series representation of the 2F1 hypergeometric function
   terminates when either a or b is a non-positive integer. See Eq. 4.1 and
   Taylor Series Method (a) from PEARSON, OLVER & PORTER 2014
   https://doi.org/10.48550/arXiv.1407.7786
+
+  ``enabled`` says whether this branch is the one actually selected. The caller
+  evaluates every branch, so the loop runs zero iterations when it is False.
   """
   # Ensure that between a and b, the negative integer parameter with the greater
   # absolute value - that still has a magnitude less than the absolute value of
@@ -4657,6 +4660,9 @@ def _hyp2f1_terminal(a, b, c, x):
 
   def body(i, state):
     serie, term = state
+    # The loop index is an integer: a floating-point index stops advancing
+    # once it exceeds the largest integer the dtype counts exactly.
+    i = i.astype(x.dtype)
 
     term *= -(a - i + 1) / (c + i - 1) * (b + i - 1) / i * x
     serie += term
@@ -4665,10 +4671,17 @@ def _hyp2f1_terminal(a, b, c, x):
 
   init = (jnp.array(1, dtype=x.dtype), jnp.array(1, dtype=x.dtype))
 
-  return lax.fori_loop(jnp.array(1, dtype=a.dtype),
-                       a + 1,
-                       body,
-                       init)[0]
+  # The trip count must fit in int32 with room for the +1 below; a longer
+  # series is not computed (NaN) rather than wrapping around to zero terms.
+  # The comparison is False for a NaN or infinite a as well. It is done in
+  # float32, which holds 2**31 exactly and every float16/bfloat16 value.
+  fits = a.astype(np.float32) < 2.0 ** 31
+  upper = jnp.where(enabled & fits, jnp.round(a), 0).astype(jnp.int32)
+  serie = lax.fori_loop(jnp.array(1, dtype=jnp.int32),
+                        upper + 1,
+                        body,
+                        init)[0]
+  return jnp.where(enabled & ~fits, np.nan, serie)
 
 
 def _hyp2f1_serie(a, b, c, x):
@@ -4700,13 +4713,17 @@ def _hyp2f1_serie(a, b, c, x):
   return lax.while_loop(cond, body, init)[0]
 
 
-def _hyp2f1_terminal_or_serie(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio):
+def _hyp2f1_terminal_or_serie(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
+                              enabled=True):
   """
   Check for recurrence relations along with whether or not the series
   terminates. True recursion is not possible; however, the recurrence
   relation may still be approximated.
   See 4.6.1. Recurrence Relations from PEARSON, OLVER & PORTER 2014
   https://doi.org/10.48550/arXiv.1407.7786
+
+  ``enabled`` says whether the caller actually uses this result; when it is
+  False the finite loops of the selected branch run zero iterations.
   """
   eps = dtypes.finfo(x.dtype).eps * 50
 
@@ -4728,15 +4745,22 @@ def _hyp2f1_terminal_or_serie(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio):
   return lax.select_n(index,
                       _hyp2f1_serie(a, b, c, x),
                       _hyp2f1_digamma_transform(
-                          a, b, c, x, log_gamma_ratio, sgn_gamma_ratio
+                          a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
+                          enabled=enabled & (index == 1)
                       ),
-                      _hyp2f1_terminal(a, b, c, x))
+                      _hyp2f1_terminal(a, b, c, x,
+                                       enabled=enabled & (index == 2)))
 
 
-def _hyp2f1_digamma_transform(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio):
+def _hyp2f1_digamma_transform(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
+                              enabled=True):
   """
   Digamma transformation of the 2F1 hypergeometric function.
   See AMS55 #15.3.10, #15.3.11, #15.3.12
+
+  ``enabled`` says whether this branch is the one actually selected. The caller
+  evaluates every branch, so the finite sum runs zero iterations when it is
+  False (its length is |round(c - a - b)|, about 2**31 for an infinite ``a``).
   """
   rtol = dtypes.finfo(x.dtype).eps
 
@@ -4779,7 +4803,8 @@ def _hyp2f1_digamma_transform(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio):
     return t_next, p, y1, log_poch_ab, sgn_poch_ab, log_fact_e, harm_e
 
   _, _, y1, log_poch_ab, sgn_poch_ab, log_fact_e, harm_e = lax.fori_loop(
-      0, ard, for_body, (zero, one, zero, zero, one, zero, zero)
+      0, jnp.where(enabled, ard, 0), for_body,
+      (zero, one, zero, zero, one, zero, zero)
   )
 
   def _digamma_and_next(z):
@@ -4961,7 +4986,8 @@ def _hyp2f1(a: Array, b: Array, c: Array, x: Array) -> Array:
   log_gamma_ratio = lax.lgamma(c) - lax.lgamma(ga_arg) - lax.lgamma(gb_arg)
   sgn_gamma_ratio = gammasgn(c) * gammasgn(ga_arg) * gammasgn(gb_arg)
   term_or_serie = _hyp2f1_terminal_or_serie(
-      a_eff, b_eff, c, x, log_gamma_ratio, sgn_gamma_ratio
+      a_eff, b_eff, c, x, log_gamma_ratio, sgn_gamma_ratio,
+      enabled=(index == 2) | (index == 6)
   )
   gauss_val = (
       sgn_gamma_ratio * gammasgn(d) * lax.exp(log_gamma_ratio + lax.lgamma(d))
