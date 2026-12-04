@@ -544,12 +544,12 @@ def _lower_mosaic_module_to_asm(
     )
 
 
-def _get_device_type(module: ir.Module) -> str | None:
-  """Determines the device type based on the core_type annotations."""
+def _get_core_types(module: ir.Module) -> tuple[bool, bool]:
+  """Returns `(has_tensorcore_func, has_sparsecore_func)`."""
   sparsecore_func_found = False
   tensorcore_func_found = False
 
-  def assign_device_type_based_on_core_type(op: ir.Operation) -> ir.WalkResult:
+  def check_core_type(op: ir.Operation) -> ir.WalkResult:
     nonlocal sparsecore_func_found
     nonlocal tensorcore_func_found
     if op.name == "func.func":
@@ -560,8 +560,6 @@ def _get_device_type(module: ir.Module) -> str | None:
             for c in ["sc_scalar_subcore", "sc_vector_subcore"]
         ]:
           sparsecore_func_found = True
-          if tensorcore_func_found:
-            return ir.WalkResult.INTERRUPT
           return ir.WalkResult.SKIP
         if str(core_type) == "#tpu.core_type<tc>":
           tensorcore_func_found = True
@@ -569,17 +567,14 @@ def _get_device_type(module: ir.Module) -> str | None:
         raise ValueError(f"Unknown core type: {core_type}")
     return ir.WalkResult.ADVANCE
 
-  module.operation.walk(
-      assign_device_type_based_on_core_type, walk_order=ir.WalkOrder.PRE_ORDER
-  )
-  if tensorcore_func_found and sparsecore_func_found:
-    raise ValueError(
-        "A single Mosaic kernel cannot contain both TensorCore and SparseCore"
-        " functions."
-    )
-  if sparsecore_func_found:
-    return "sparsecore"
-  return None
+  module.operation.walk(check_core_type, walk_order=ir.WalkOrder.PRE_ORDER)
+  return tensorcore_func_found, sparsecore_func_found
+
+
+def _get_device_type(module: ir.Module) -> str | None:
+  """Determines the device type based on the core_type annotations."""
+  _, sparsecore_func_found = _get_core_types(module)
+  return "sparsecore" if sparsecore_func_found else None
 
 
 def _get_active_core_count(module: ir.Module) -> int | None:
@@ -629,6 +624,11 @@ def _get_active_core_count(module: ir.Module) -> int | None:
 
   for op in module.body.operations:
     if op.operation.name != "func.func":
+      continue
+    if (
+        "tpu.core_type" in op.attributes
+        and str(op.attributes["tpu.core_type"]) == "#tpu.core_type<tc>"
+    ):
       continue
 
     if (
@@ -681,10 +681,11 @@ def _lower_to_custom_call_config(
     opt_level: OptLevel | None = None,
     ctx: mlir.LoweringRuleContext | None = None,
 ) -> CustomCallBackendConfig:
-  device_type = _get_device_type(module)
+  has_tc_func, has_sc_func = _get_core_types(module)
+  device_type = "sparsecore" if has_sc_func else None
   needs_hlo_passes = config.jax_mosaic_allow_hlo.value
   # TC kernels always require layout passes.
-  needs_layout_passes = needs_layout_passes or not device_type
+  needs_layout_passes = needs_layout_passes or not device_type or has_tc_func
   unzip_debug_locations = (
       config.jax_mosaic_unzip_debug_locations.value
       and (ctx is None or not ctx.is_forward_compat())

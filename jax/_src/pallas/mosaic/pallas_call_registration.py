@@ -665,9 +665,6 @@ def mpmd_map_tpu_lowering_rule(
         "mpmd_map does not support dimension_semantics= in compiler_params="
     )
 
-  mpmd_meshes_map = {
-      mesh.core_type: mesh for mesh in [*meshes, *external_meshes]
-  }
   jax_mesh = None
   axis_context = ctx.module_context.axis_context
   if axis_context is not None:
@@ -710,11 +707,10 @@ def mpmd_map_tpu_lowering_rule(
 
       match kernel_type := mesh.core_type:
         case tpu_core.CoreType.TC:
-          if mpmd_meshes_map is not None and mpmd_meshes_map.keys() != {
-              tpu_core.CoreType.TC
-          }:
+          if num_scratch > 0 and len({m.core_type for m in meshes}) > 1:
             raise NotImplementedError(
-                "mpmd_map does not support TC kernels yet."
+                "scratch_types are not supported for MPMD kernels combining"
+                " TensorCore and SparseCore."
             )
           if mesh.num_cores > 1:
             actual_invars = (
