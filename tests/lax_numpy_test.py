@@ -899,6 +899,53 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         atol=tol, rtol=tol, check_dtypes=False)
 
   @jtu.sample_product(
+    x_dtype=[
+      dt for dt in int_dtypes + unsigned_dtypes + bool_dtypes
+      if dt != np.uint64
+    ],
+    y_dtype=[
+      dt for dt in int_dtypes + unsigned_dtypes + float_dtypes
+      if dt not in [jnp.float16, jnp.bfloat16, np.uint64]
+    ],
+    deg=[1, 2],
+    full=[False, True],
+  )
+  @jax.default_matmul_precision("float32")
+  @jax.numpy_dtype_promotion("standard")
+  def testPolyfitIntegerInputs(self, x_dtype, y_dtype, deg, full):
+    x_vals = (
+      [0, 1, 2, 3, 4]
+      if x_dtype != np.bool_
+      else [False, True, False, True, True]
+    )
+    x = np.array(x_vals, dtype=x_dtype)
+    y = np.array([1, 3, 5, 7, 9], dtype=y_dtype)
+    args_maker = lambda: [x, y]
+    jnp_fun = lambda x, y: jnp.polyfit(x, y, deg=deg, full=full)
+    np_fun = jtu.ignore_warning(
+      message="Polyfit may be poorly conditioned*"
+    )(lambda x, y: np.polyfit(x, y, deg=deg, full=full))
+    tol = 1e-3
+    self._CompileAndCheck(
+      jnp_fun, args_maker, check_dtypes=False, atol=tol, rtol=tol
+    )
+    np_out = np_fun(*args_maker())
+    jnp_out = jnp_fun(*args_maker())
+    if not full:
+      self.assertAllClose(np_out, jnp_out, atol=tol, rtol=tol, check_dtypes=False)
+    else:
+      np_p, _, nrank, nsingular_values, nrcond = np_out
+      jp_p, _, jrank, jsingular_values, jrcond = jnp_out
+      self.assertAllClose(
+        (np_p, nrank, nsingular_values),
+        (jp_p, jrank, jsingular_values),
+        atol=tol,
+        rtol=tol,
+        check_dtypes=False,
+      )
+      self.assertGreater(jrcond, 0)
+
+  @jtu.sample_product(
     [dict(a_min=a_min, a_max=a_max)
       for a_min, a_max in [(-1, None), (None, 1), (-0.9, 1),
                            (-np.ones(1), None),
