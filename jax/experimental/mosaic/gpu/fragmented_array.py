@@ -2365,16 +2365,20 @@ class FragmentedArray:
 
   @staticmethod
   def _lift_fast_packed_instr(
-      packed_instr: str, single_instr: str | None = None,
+      packed_instr: str,
+      single_instr: str | None = None,
+      out_el_ty: ir.Type | None = None,
   ) -> Callable[..., ir.Value]:
     def fast_instr(*args):
-      arg_ty = original_arg_ty = args[0].type
-      assert all(a.type == arg_ty for a in args)
-      if not isinstance(arg_ty, ir.VectorType):
-        args = [vector.broadcast(ir.VectorType.get((1,), arg_ty), a) for a in args]
+      is_vec = isinstance(args[0].type, ir.VectorType)
+      if not is_vec:
+        args = [vector.broadcast(ir.VectorType.get((1,), a.type), a) for a in args]
       arg_ty = ir.VectorType(args[0].type)
+      assert all(ir.VectorType(a.type).shape == arg_ty.shape for a in args)
       [vec_len] = arg_ty.shape
-      vec_bitwidth = vec_len * utils.bitwidth(arg_ty.element_type)
+      res_el_ty = arg_ty.element_type if out_el_ty is None else out_el_ty
+      res_ty = ir.VectorType.get((vec_len,), res_el_ty) if is_vec else res_el_ty
+      vec_bitwidth = vec_len * utils.bitwidth(res_el_ty)
       if (vec_len == 1 and single_instr is not None) or (
           vec_bitwidth == 32 and vec_len != 1
       ):
@@ -2382,9 +2386,18 @@ class FragmentedArray:
           raise NotImplementedError(vec_bitwidth)
         instr = single_instr if vec_len == 1 else packed_instr
         ptx = f"{instr} {", ".join(f"${i}" for i in range(len(args) + 1))};"
-        return utils.inline_ptx(ptx, *args, result_types=original_arg_ty)
+        # Bitcast to signless integers because llvm.inline_asm requires
+        # LLVM-compatible types and does not support f8/f4 vectors directly.
+        int_args = (
+            utils.bitcast(a, ir.IntegerType.get_signless(utils.bitwidth(a.type)))
+            for a in args
+        )
+        res = utils.inline_ptx(
+            ptx, *int_args, result_types=ir.IntegerType.get_signless(vec_bitwidth)
+        )
+        return utils.bitcast(res, res_ty)
       elif vec_bitwidth > 32:
-        slice_len = 32 // utils.bitwidth(arg_ty.element_type)
+        slice_len = 32 // utils.bitwidth(res_el_ty)
         offset = 0
         slices = []
         while offset < vec_len:
@@ -5703,30 +5716,59 @@ def plan_tiled_transfer(
       "Failed to synthesize a transfer pattern that avoids bank conflicts"
   )
 
+def _qmul4_ptx_type(el_ty: ir.Type) -> str | None:
+  for ty, ptx in (
+      (ir.Float8E4M3FNType, "e4m3x4"),
+      (ir.Float8E5M2Type, "e5m2x4"),
+      (ir.Float8E8M0FNUType, "ue8m0x4"),
+      (ir.Float4E2M1FNType, "e2m1x4"),
+  ):
+    if isinstance(el_ty, ty):
+      return ptx
+  return None
+
+
+def _is_qmul4(a_ty: ir.Type, b_ty: ir.Type, out_ty: ir.Type) -> bool:
+  return (
+      isinstance(out_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type))
+      and _qmul4_ptx_type(a_ty) is not None
+      and _qmul4_ptx_type(b_ty) is not None
+  )
+
+
+def _el_type(v: ir.Value) -> ir.Type:
+  return ir.VectorType(v.type).element_type if isinstance(v.type, ir.VectorType) else v.type
+
+
 # Unlike f16/bf16, LLVM IR has no native FP8 type (MLIR lowers f8
 # to i8), making it impossible to lower to F8-specific NVPTX
 # instructions.
 def _fp8_alu(
-    op: Literal["add", "sub", "mul"], a: ir.Value, b: ir.Value
+    op: Literal["add", "sub", "mul"],
+    a: ir.Value,
+    b: ir.Value,
+    out_el_ty: ir.Type | None = None,
 ) -> ir.Value:
   if (arch := utils.get_arch()) not in (utils.Arch(10, 0), utils.Arch(10, 3)):
     raise NotImplementedError(
         "Packed FP8 ALU instructions are only supported on sm_100a and"
         f" sm_103a, got sm_{arch.major}{arch.minor}"
     )
-  el_ty = (
-      ir.VectorType(a.type).element_type
-      if isinstance(a.type, ir.VectorType)
-      else a.type
-  )
-  if isinstance(el_ty, ir.Float8E4M3FNType):
-    ptx_ty = "e4m3x4"
-  elif isinstance(el_ty, ir.Float8E5M2Type):
-    ptx_ty = "e5m2x4"
+  a_ty, b_ty = _el_type(a), _el_type(b)
+  out_ty = a_ty if out_el_ty is None else out_el_ty
+  if not _is_qmul4(a_ty, b_ty, out_ty) or (
+      op != "mul" and not (a_ty == b_ty == out_ty)
+  ):
+    raise TypeError(
+        f"Unsupported element types for packed FP8 {op}: {a_ty}, {b_ty} ->"
+        f" {out_ty}"
+    )
+  dst_ptx, a_ptx, b_ptx = map(_qmul4_ptx_type, (out_ty, a_ty, b_ty))
+  if op == "mul":
+    instr = f"mul.{dst_ptx}.{a_ptx}.{b_ptx}"
   else:
-    raise TypeError(f"Expected f8E4M3FN or f8E5M2 element type, got {el_ty}")
-  instr = f"{op}.{ptx_ty}.{ptx_ty}" + (f".{ptx_ty}" if op == "mul" else "")
-  return FragmentedArray._lift_fast_packed_instr(instr)(a, b)
+    instr = f"{op}.{dst_ptx}.{a_ptx}"
+  return FragmentedArray._lift_fast_packed_instr(instr, out_el_ty=out_ty)(a, b)
 
 
 # We allow contractions, to potentially take advantage of FMA instructions.
@@ -5751,14 +5793,15 @@ def subf(a: ir.Value, b: ir.Value):
     return _fp8_alu("sub", a, b)
   return arith.subf(a, b, fastmath=arith.FastMathFlags.contract)
 
-def mulf(a: ir.Value, b: ir.Value):
-  el_ty = (
-      ir.VectorType(a.type).element_type
-      if isinstance(a.type, ir.VectorType)
-      else a.type
-  )
-  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
-    return _fp8_alu("mul", a, b)
+def mulf(a: ir.Value, b: ir.Value, out_el_ty: ir.Type | None = None):
+  a_ty, b_ty = _el_type(a), _el_type(b)
+  out_ty = a_ty if out_el_ty is None else out_el_ty
+  if _is_qmul4(a_ty, b_ty, out_ty):
+    return _fp8_alu("mul", a, b, out_el_ty=out_ty)
+  if out_ty != a_ty or a_ty != b_ty:
+    raise NotImplementedError(
+        f"Mixed-dtype mulf is not supported for {a_ty}, {b_ty} -> {out_ty}"
+    )
   return arith.mulf(a, b, fastmath=arith.FastMathFlags.contract)
 
 
