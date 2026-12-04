@@ -146,7 +146,10 @@ def get_scalar_listeners() -> list[ScalarListenerWithMetadata]:
 
 def clear_event_listeners():
   """Clear event listeners."""
-  global _event_listeners, _event_duration_secs_listeners, _event_time_span_listeners
+  global _event_listeners
+  global _event_duration_secs_listeners
+  global _event_time_span_listeners
+  global _scalar_listeners
   _event_listeners = []
   _event_duration_secs_listeners = []
   _event_time_span_listeners = []
