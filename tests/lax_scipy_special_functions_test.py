@@ -560,15 +560,22 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     dtype = jnp.zeros(0).dtype  # default float dtype.
     finfo = jnp.finfo(dtype)
     big = finfo.max / 4  # p * log(p) overflows for p this large.
+    # Include (3 * big, 2 * big) so p + q = 1.25 * finfo.max > finfo.max inside
+    # the 0.5 < p / q < 2 near-one branch (catches p + q overflow and TPU FTZ).
     args_maker = lambda: [
-        np.array([2 ** 20 * (1 + finfo.eps), big, big], dtype=dtype),
-        np.array([2 ** 20, big, big / 2], dtype=dtype),
+        np.array([2 ** 20 * (1 + finfo.eps), big, big, 3 * big], dtype=dtype),
+        np.array([2 ** 20, big, big / 2, 2 * big], dtype=dtype),
     ]
     if op == "rel_entr":
       expected_fn = osp_special.rel_entr
     else:
       expected_fn = lambda p, q: np.array(
-          [0.5 * 2 ** 20 * finfo.eps ** 2, 0.0, big * (np.log(2.0) - 0.5)],
+          [
+              0.5 * 2 ** 20 * finfo.eps ** 2,
+              0.0,
+              big * (np.log(2.0) - 0.5),
+              big * (3.0 * np.log(1.5) - 1.0),
+          ],
           dtype=dtype,
       )
     lax_op = getattr(lsp_special, op)
@@ -592,6 +599,48 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
           else np.float64(7.972806512934917e15)
       )
       self.assertAllClose(lax_op(p64, q64), expected64, atol=0, rtol=1e-15)
+
+      if op == "kl_div":
+        # Verify full float64 precision across the entire near-one regime
+        # (including near |u| = 0.049 where a 5-term Taylor series loses ~8
+        # digits, and near the 0.5 and 2.0 branch boundaries).
+        q_vals = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+        p_vals = np.array(
+            [1.049, 0.951, 1.3, 0.7, 1.999, 0.501], dtype=np.float64
+        )
+        expected = np.array(
+            [
+                0.0011813585554539658,
+                0.0012206031686538463,
+                0.04107354380773838,
+                0.050327539242887354,
+                0.38560146398100786,
+                0.1527342618734666,
+            ],
+            dtype=np.float64,
+        )
+        self.assertAllClose(
+            lax_op(p_vals, q_vals), expected, atol=0, rtol=1e-15
+        )
+    if op == "kl_div":
+      # Verify non-negativity and accuracy in bfloat16/float16 near 0.5 < p/q < 2,
+      # including p + q > finfo.max.
+      for low_dtype in (jnp.bfloat16, jnp.float16):
+        low_big = float(jnp.finfo(low_dtype).max) / 4.0
+        q_low = jnp.array(
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0 * low_big], dtype=low_dtype
+        )
+        p_low = jnp.array(
+            [1.06, 0.94, 1.008, 0.992, 1.99, 0.51, 3.0 * low_big],
+            dtype=low_dtype,
+        )
+        vals = jax.jit(lax_op)(p_low, q_low)
+        self.assertTrue(bool(jnp.all(vals >= 0)))
+        ref = osp_special.kl_div(
+            np.asarray(p_low, dtype=np.float64),
+            np.asarray(q_low, dtype=np.float64),
+        ).astype(low_dtype)
+        self.assertAllClose(vals, ref, atol=0, rtol=2e-2)
 
   @jtu.sample_product(
       op=["rel_entr", "kl_div"],

@@ -2135,7 +2135,7 @@ def rel_entr(
 
 
 def _log_p_over_q(
-    safe_p: Array, safe_q: Array
+    safe_p: Array, safe_q: Array, *, use_log1p: bool = True
 ) -> tuple[Array, Array, Array, Array, Array]:
   # Following scipy: compute log(p/q) via log1p((p - q) / q) when 0.5 < p/q < 2
   # to avoid cancellation near 1, log(p/q) when tiny < p/q < inf, and
@@ -2151,22 +2151,74 @@ def _log_p_over_q(
   )
   near_one_p = jnp.where(near_one, safe_p, 1)
   near_one_q = jnp.where(near_one, safe_q, 1)
-  near_one_delta = lax.sub(near_one_p, near_one_q)
-  safe_rel_diff = lax.div(near_one_delta, near_one_q)
   safe_ratio = jnp.where(normal_ratio, ratio, 1)
   log_p_over_q = jnp.where(
-      near_one,
-      lax.log1p(safe_rel_diff, accuracy=AccuracyMode.HIGHEST),
-      jnp.where(
-          normal_ratio,
-          lax.log(safe_ratio, accuracy=AccuracyMode.HIGHEST),
-          lax.sub(
-              lax.log(safe_p, accuracy=AccuracyMode.HIGHEST),
-              lax.log(safe_q, accuracy=AccuracyMode.HIGHEST),
-          ),
+      normal_ratio,
+      lax.log(safe_ratio, accuracy=AccuracyMode.HIGHEST),
+      lax.sub(
+          lax.log(safe_p, accuracy=AccuracyMode.HIGHEST),
+          lax.log(safe_q, accuracy=AccuracyMode.HIGHEST),
       ),
   )
-  return log_p_over_q, ratio, near_one, near_one_delta, safe_rel_diff
+  if use_log1p:
+    safe_rel_diff = lax.div(lax.sub(near_one_p, near_one_q), near_one_q)
+    log_p_over_q = jnp.where(
+        near_one,
+        lax.log1p(safe_rel_diff, accuracy=AccuracyMode.HIGHEST),
+        log_p_over_q,
+    )
+  return log_p_over_q, ratio, near_one, near_one_p, near_one_q
+
+
+# Sollya `fpminimax` polynomial coefficients for
+# Q(x) = (atanh(sqrt(x)) - sqrt(x)) / (x * sqrt(x)) on x = s^2 in [0, 1/9]
+# (|s| <= 1/3), in ascending degree order for `lax.polynomial`. Each degree is
+# the smallest whose relative error reaches the 1/3-ULP constant-term rounding
+# floor (<= 2^-b for a b-bit significand, < 0.012 ULP in 1 + (1 + s)*s*Q(s^2)).
+#
+# Generated with Sollya 8.0:
+#   prec = 350!;
+#   display = hexadecimal!;
+#   Q = (atanh(sqrt(x)) - sqrt(x)) / (x * sqrt(x));
+#   /* x = 0 is a removable 0/0, so stop just short of it. */
+#   I = [1b-120; 1/9];
+#   p_bf16 = fpminimax(Q, 2, [|8, 8, 8|], I, floating, relative);
+#   p_f16 = fpminimax(Q, 2, [|HP...|], I, floating, relative);
+#   p_f32 = fpminimax(Q, 4, [|SG...|], I, floating, relative);
+#   p_f64 = fpminimax(Q, 10, [|D...|], I, floating, relative);
+_KL_DIV_Q_BF16 = (
+    float.fromhex("0x1.56p-2"),
+    float.fromhex("0x1.68p-3"),
+    float.fromhex("0x1.54p-2"),
+)
+
+_KL_DIV_Q_F16 = (
+    float.fromhex("0x1.554p-2"),
+    float.fromhex("0x1.9e4p-3"),
+    float.fromhex("0x1.2p-3"),
+)
+
+_KL_DIV_Q_F32 = (
+    float.fromhex("0x1.555556p-2"),
+    float.fromhex("0x1.999866p-3"),
+    float.fromhex("0x1.24d764p-3"),
+    float.fromhex("0x1.bb3304p-4"),
+    float.fromhex("0x1.e116a4p-4"),
+)
+
+_KL_DIV_Q_F64 = (
+    float.fromhex("0x1.5555555555555p-2"),
+    float.fromhex("0x1.9999999999b17p-3"),
+    float.fromhex("0x1.249249248395bp-3"),
+    float.fromhex("0x1.c71c71ce663dap-4"),
+    float.fromhex("0x1.745d1698e8599p-4"),
+    float.fromhex("0x1.3b13a946cc7b7p-4"),
+    float.fromhex("0x1.11146441c4c89p-4"),
+    float.fromhex("0x1.e137174b4d149p-5"),
+    float.fromhex("0x1.b812f1428ba2bp-5"),
+    float.fromhex("0x1.4379d208b57b9p-5"),
+    float.fromhex("0x1.31df5b31aad14p-4"),
+)
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(2,))
@@ -2180,19 +2232,49 @@ def _rel_entr(p: Array, q: Array, kl: bool) -> Array:
 
   safe_p = jnp.where(both_gt_zero_mask, p, 1)
   safe_q = jnp.where(both_gt_zero_mask, q, 1)
-  log_p_over_q, _, near_one, near_one_delta, u = _log_p_over_q(safe_p, safe_q)
+  log_p_over_q, _, near_one, near_one_p, near_one_q = _log_p_over_q(
+      safe_p, safe_q, use_log1p=not kl
+  )
   log_val = lax.mul(safe_p, log_p_over_q)
   if kl:
-    # For |u| = |(p - q) / q| < 0.05, evaluate the Taylor series
-    # p * log(1 + u) - (p - q) = (p - q) * u * (1/2 - u/6 + u^2/12 - u^3/20 + u^4/30 - ...)
-    # directly to avoid catastrophic cancellation and negative values near p ≈ q.
-    poly = lax.polynomial(u, [1 / 2, -1 / 6, 1 / 12, -1 / 20, 1 / 30])
-    series_val = lax.mul(lax.mul(near_one_delta, u), poly)
-    small_u = lax.bitwise_and(
-        near_one, lax.lt(lax.abs(u), _lax_const(p, 0.05))
+    # For 0.5 < p / q < 2 (|s| < 1/3 where s = (p - q) / (p + q)),
+    # use the exact identity log(p / q) = 2 * atanh(s) to write:
+    #   p * log(p / q) - (p - q) = (p - q) * s * (1 + (1 + s) * s * Q(s^2))
+    # where Q(x) = (atanh(sqrt(x)) - sqrt(x)) / (x * sqrt(x)) is approximated
+    # on [0, 1/9] with per-dtype Sollya fpminimax polynomials. Since
+    # (p - q) * s >= 0 and (1 + s) * s * Q(s^2) > -0.08 on |s| < 1/3, this
+    # avoids catastrophic cancellation and negative values across all
+    # floating-point precisions, including bfloat16/float16 near the boundary
+    # and full float64 precision.
+    # Scale large near-one inputs by an exact power of 2 before forming
+    # sp + sq so s = (sp - sq) / (sp + sq) neither overflows finfo.max nor
+    # triggers TPU vrcp.f32 subnormal FTZ when p + q > 2^126.
+    finfo = dtypes.finfo(p.dtype)
+    scale = jnp.where(
+        lax.gt(near_one_q, _lax_const(p, finfo.max / 16)),
+        _lax_const(p, 0.0625),
+        _lax_const(p, 1.0),
     )
+    sp = lax.mul(near_one_p, scale)
+    sq = lax.mul(near_one_q, scale)
+    s = lax.div(lax.sub(sp, sq), lax.add(sp, sq))
+    z = lax.mul(s, s)
+    nmant = finfo.nmant
+    if nmant <= 7:
+      coeffs = _KL_DIV_Q_BF16
+    elif nmant <= 10:
+      coeffs = _KL_DIV_Q_F16
+    elif nmant <= 23:
+      coeffs = _KL_DIV_Q_F32
+    else:
+      coeffs = _KL_DIV_Q_F64
+    q_poly = lax.polynomial(z, coeffs, unroll=len(coeffs))
+    one_plus_s = lax.add(_lax_const(p, 1.0), s)
+    factor = lax.fmuladd(lax.mul(one_plus_s, s), q_poly, _lax_const(p, 1.0))
+    near_one_delta = lax.sub(near_one_p, near_one_q)
+    series_val = lax.mul(near_one_delta, lax.mul(s, factor))
     pos_val = jnp.where(
-        small_u, series_val, lax.sub(log_val, lax.sub(safe_p, safe_q))
+        near_one, series_val, lax.sub(log_val, lax.sub(safe_p, safe_q))
     )
   else:
     pos_val = log_val
