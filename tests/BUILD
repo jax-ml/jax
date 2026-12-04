@@ -1697,7 +1697,10 @@ jax_multiplatform_test(
     name = "scipy_stats_test",
     srcs = ["scipy_stats_test.py"],
     backend_tags = {
-        "cpu": ["nomsan"],  # Times out
+        "cpu": [
+            "cpu:4",
+            "nomsan",  # Times out
+        ],
         "tpu": ["nomsan"],  # Times out
     },
     # Use fewer cases to prevent timeouts.
