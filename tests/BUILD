@@ -1156,7 +1156,10 @@ jax_multiplatform_test(
     name = "lax_vmap_op_test",
     srcs = ["lax_vmap_op_test.py"],
     backend_tags = {
-        "cpu": ["noasan"],
+        "cpu": [
+            "noasan",
+            "notsan",  # Times out under tsan.
+        ],
         "gpu": ["noasan"],  # Times out.
     },
     shard_count = {
@@ -1645,6 +1648,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Test times out under asan.
+            "notsan",  # Test times out under tsan.
         ],
         # TPU test times out under asan/msan/tsan (b/260710050)
         "tpu": [
