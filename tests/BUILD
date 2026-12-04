@@ -308,6 +308,15 @@ jax_py_test(
 )
 
 jax_multiplatform_test(
+    name = "double_word_test",
+    srcs = ["double_word_test.py"],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "dtypes_test",
     srcs = ["dtypes_test.py"],
     deps = py_deps([
