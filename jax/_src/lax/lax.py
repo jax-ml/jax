@@ -8077,6 +8077,12 @@ def _ragged_dot_general_sharding_rule(
       'All argument meshes must be the same or unspecified, but got'
       f' lhs mesh = {lhs.sharding.mesh}, rhs mesh = {rhs.sharding.mesh},'
       f' group_sizes mesh = {group_sizes.sharding.mesh}')
+
+  if not mesh_set:
+    if out_sharding is not None:
+      return out_sharding
+    return core.get_cur_mesh_sharding()
+
   (lc, rc), _ = ragged_dot_dimension_numbers.dot_dimension_numbers
   contract_axes = flatten_spec_no_none(
       tuple(lhs.sharding.spec.partitions[i] for i in lc)
