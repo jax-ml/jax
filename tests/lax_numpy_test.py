@@ -898,6 +898,11 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         (jp_p, jrank, jsingular_values, jrcond),
         atol=tol, rtol=tol, check_dtypes=False)
 
+  def testPolyfitIntegerCoordinates(self):
+    x = jnp.arange(5, dtype=jnp.int32)
+    self.assertAllClose(jnp.polyfit(x, 2 * x + 1, 1), np.array([2., 1.]),
+                        atol=1e-4, check_dtypes=False)
+
   @jtu.sample_product(
     [dict(a_min=a_min, a_max=a_max)
       for a_min, a_max in [(-1, None), (None, 1), (-0.9, 1),

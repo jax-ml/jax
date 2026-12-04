@@ -83,6 +83,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     {func}`jax.scipy.signal.welch` passing transposed segments to a callable
     `detrend`, which produced incorrect results; segments are now passed in the
     same layout as in SciPy ({jax-issue}`#42599`).
+  * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
+    default `rcond` ({jax-issue}`#43102`).
 
 ## JAX 0.12.1 (November 18, 2026)
 
