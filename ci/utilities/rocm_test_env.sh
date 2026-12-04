@@ -51,6 +51,36 @@ else
 fi
 
 export num_processes=$((gpu_count * workers_per_gpu))
+
+# Cap the workers by host memory: a pytest worker can peak at ~7 GiB of host
+# RAM, and too many of them exhaust RAM and swap on hosts with little memory per
+# GPU. Inside a container /proc/meminfo reports the whole host, so use the
+# container's cgroup memory limit when it sets one. The default budget keeps
+# 16 workers both on a 125 GiB host and in a 120 GiB pod.
+# JAXCI_ROCM_MEM_PER_WORKER_MIB overrides the budget; 0 disables the cap.
+mem_per_worker_mib=${JAXCI_ROCM_MEM_PER_WORKER_MIB:-7680}
+if [[ ! "$mem_per_worker_mib" =~ ^(0|[1-9][0-9]{0,6})$ ]]; then
+  echo "JAXCI_ROCM_MEM_PER_WORKER_MIB=$mem_per_worker_mib must be a whole number of MiB from 0 to 9999999" >&2
+  unset mem_per_worker_mib
+  return 1
+fi
+mem_kib=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+[[ "$mem_kib" =~ ^[1-9][0-9]{0,15}$ ]] || mem_kib=""
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+  limit=$(cat "$f" 2>/dev/null || true)
+  # Skips "max" and the 19-digit value cgroup v1 reports when there is no limit.
+  if [[ "$limit" =~ ^[1-9][0-9]{0,17}$ ]] &&
+      { [[ -z "$mem_kib" ]] || (( limit / 1024 < mem_kib )); }; then
+    mem_kib=$((limit / 1024))
+  fi
+done
+if [[ -n "$mem_kib" ]] && (( mem_per_worker_mib > 0 )); then
+  max_by_mem=$((mem_kib / 1024 / mem_per_worker_mib))
+  (( max_by_mem >= 1 )) || max_by_mem=1
+  (( num_processes <= max_by_mem )) || num_processes=$max_by_mem
+  echo "Memory: $((mem_kib / 1048576)) GiB, memory cap: $max_by_mem"
+fi
+unset mem_per_worker_mib mem_kib f limit max_by_mem
 echo "Partition mode: $partition_mode, processes: $num_processes"
 
 export JAX_ENABLE_ROCM_XDIST="$gpu_count"
