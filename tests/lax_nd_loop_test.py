@@ -116,7 +116,7 @@ def _copy_with(params):
 def _can_run_tpu_pipeline() -> bool:
   return not (
       jtu.test_device_matches(["tpu"])
-      and (not jtu.is_device_tpu_at_least(4) or jtu.is_device_tpu(4, " lite"))
+      and (not jtu.is_device_tpu_at_least(5) or jtu.is_device_tpu(5, "p"))
   )
 
 
