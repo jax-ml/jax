@@ -2984,29 +2984,6 @@ def _tridiagonal_solve_gpu_lowering(ctx, dl, d, du, b, *, target_name_prefix,
   if m <= 2 or target_name_prefix == "oneapi":
     return mlir.lower_fun(_tridiagonal_solve_jax, multiple_results=False)(
         ctx, dl, d, du, b, perturb_singular=perturb_singular)
-
-  b_aval = ctx.avals_in[-1]
-  batch_size = math.prod(b_aval.shape[:-2])
-  if (target_name_prefix == 'cu' and b_aval.dtype == np.float64
-      and 1536 <= m < 2048
-      and (b_aval.shape[-1] != 1 or batch_size == 1)):
-    # cuSPARSE's pivoting double-precision solver can produce incorrect results
-    # at these sizes (jax-ml/jax#42986). Decouple an identity block to reach a
-    # working size without switching to the non-pivoting strided-batch routine.
-    def padded_solve(dl, d, du, b):
-      padding = 2048 - m
-      diagonal_pad = [(0, 0, 0)] * (d.ndim - 1) + [(0, padding, 0)]
-      upper_pad = diagonal_pad[:-1] + [(0, padding + 1, 0)]
-      zero = np.float64(0)
-      dl = lax.pad(dl, zero, diagonal_pad)
-      d = lax.pad(d, np.float64(1), diagonal_pad)
-      du = lax.pad(du[..., :-1], zero, upper_pad)
-      b = lax.pad(b, zero, diagonal_pad + [(0, 0, 0)])
-      return tridiagonal_solve(dl, d, du, b)[..., :m, :]
-
-    return mlir.lower_fun(padded_solve, multiple_results=False)(
-        ctx, dl, d, du, b)
-
   target_name = f"{target_name_prefix}sparse_gtsv2_ffi"
   rule = _linalg_ffi_lowering(target_name, operand_output_aliases={3: 0})
   return rule(ctx, dl, d, du, b)
