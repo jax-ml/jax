@@ -17,9 +17,11 @@ from __future__ import annotations
 from functools import partial
 from typing import overload, Literal
 
+from jax._src import ad_util
 from jax._src import api
 from jax._src import config
 from jax._src import custom_derivatives
+from jax._src import dtypes
 from jax._src.lax import lax
 from jax._src import numpy as jnp
 from jax._src.numpy import reductions
@@ -117,21 +119,63 @@ def _logsumexp_impl(
     return_sign: bool = False,
     where: ArrayLike | None = None,
 ) -> Array | tuple[Array, Array]:
+  return _logsumexp(a, axis, b, keepdims, return_sign, where)
+
+
+@custom_derivatives.custom_jvp
+def _logsumexp_weighted_exp(exp_a, a, b):
+  del a
+  return lax.mul(exp_a, b)
+
+
+@_logsumexp_weighted_exp.defjvp
+def _logsumexp_weighted_exp_jvp(primals, tangents):
+  exp_a, _, b = primals
+  _, a_dot, b_dot = tangents
+  # Guarding exp_a changes the coefficient of b_dot. The logit derivative
+  # still follows the original mask, so it need not transpose those guards.
+  a_dot = jnp.where(b != 0, a_dot, 0)
+  a_term = lax.mul(lax.mul(exp_a, a_dot), b)
+  b_term = lax.mul(exp_a, b_dot)
+  return lax.mul(exp_a, b), lax.add(a_term, b_term)
+
+
+def _logsumexp(a, axis, b, keepdims, return_sign, where, *, weight_jvp=False):
   if where is not None:
     a = jnp.where(where, a, 0)
   if b is not None:
     a_arr, b_arr = promote_args_inexact("logsumexp", a, b)
-    a_arr = jnp.where(b_arr != 0, a_arr, -np.inf)
+    nonzero = b_arr != 0
+    a_for_max = jnp.where(nonzero, a_arr, -np.inf)
   else:
     a_arr, = promote_args_inexact("logsumexp", a)
-    b_arr = a_arr  # for type checking
-  pos_dims, dims = _reduction_dims(a_arr, axis)
-  amax = reductions.max(a_arr.real, axis=dims, keepdims=keepdims, where=where, initial=-np.inf)
+    a_for_max = b_arr = a_arr
+    nonzero = True
+  pos_dims, dims = _reduction_dims(a_for_max, axis)
+  amax = reductions.max(a_for_max.real, axis=dims, keepdims=keepdims, where=where, initial=-np.inf)
   amax = lax.stop_gradient(lax.select(ufuncs.isfinite(amax), amax, lax.full_like(amax, 0)))
   amax_with_dims = amax if keepdims else lax.expand_dims(amax, pos_dims)
 
-  exp_a = lax.exp(lax.sub(a_arr, amax_with_dims.astype(a_arr.dtype)))
-  if b is not None:
+  center = amax_with_dims.astype(a_arr.dtype)
+  restore = (weight_jvp and b is not None
+             and not dtypes.issubdtype(a_arr.dtype, np.complexfloating))
+  if restore:
+    # A zero weight masks the maximum, but its tangent still sees exp(a - center).
+    # Keep nonfinite and overflowing zero-weight terms out of the product.
+    finite = ufuncs.isfinite(a_arr)
+    shifted = lax.sub(jnp.where(nonzero | finite, a_arr, center), center)
+    max_value = a_arr.dtype.type(dtypes.finfo(a_arr.dtype).max)
+    log_max = np.log(float(max_value))
+    limit = a_arr.dtype.type(log_max)
+    if float(limit) < log_max:
+      limit = np.nextafter(limit, max_value)
+    shifted = jnp.where(nonzero | (finite & (shifted < limit)), shifted, -np.inf)
+  else:
+    shifted = lax.sub(a_for_max, center)
+  exp_a = lax.exp(shifted)
+  if restore:
+    exp_a = _logsumexp_weighted_exp(exp_a, a_arr, b_arr)
+  elif b is not None:
     exp_a = lax.mul(exp_a, b_arr)
   sumexp = exp_a.sum(axis=dims, keepdims=keepdims, where=where)
   sign = lax.sign(sumexp)
@@ -147,10 +191,12 @@ def _logsumexp_impl(
   return out
 
 
-@_logsumexp_impl.defjvp
+@partial(_logsumexp_impl.defjvp, symbolic_zeros=True)
 def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
   a, b, where = primals
   a_dot, b_dot, _ = tangents
+  if isinstance(a_dot, ad_util.SymbolicZero):
+    a_dot = ad_util.zeros_like_aval(a_dot.aval)
   if b is None and not np.issubdtype(jnp.asarray(a).dtype, np.complexfloating):
     primal_out = _logsumexp_impl(a, axis, b, keepdims, return_sign, where)
     s = softmax(a, axis=axis, where=where)
@@ -165,8 +211,11 @@ def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
     )
     return api.jvp(f, (a,), (a_dot,))
   else:
-    f = lambda a_, b_: _logsumexp_impl.fun(
-        a_, axis, b_, keepdims, return_sign, where
+    weight_jvp = not isinstance(b_dot, ad_util.SymbolicZero)
+    if not weight_jvp:
+      b_dot = ad_util.zeros_like_aval(b_dot.aval)
+    f = lambda a_, b_: _logsumexp(
+        a_, axis, b_, keepdims, return_sign, where, weight_jvp=weight_jvp
     )
     return api.jvp(f, (a, b), (a_dot, b_dot))
 
