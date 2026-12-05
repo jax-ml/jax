@@ -746,8 +746,8 @@ class PallasCallTest(ptu.PallasTPUTest):
       ("bfloat16", jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
   )
   def test_dot_precision(self, dtype, precision):
-    if not jtu.test_device_matches(["gpu"]):
-      self.skipTest("`DotAlgorithmPreset` only supported on GPU.")
+    if not jtu.test_device_matches(["gpu", "tpu"]):
+      self.skipTest("`DotAlgorithmPreset` only supported on GPU and TPU.")
 
     @functools.partial(
         self.pallas_call,
@@ -764,6 +764,27 @@ class PallasCallTest(ptu.PallasTPUTest):
     key0, key1 = random.split(random.key(0))
     x = random.normal(key0, (32, 16), dtype=dtype)
     y = random.normal(key1, (16, 64), dtype=dtype)
+
+    tpu_supported_precisions = (
+        None,
+        jax.lax.Precision.DEFAULT,
+        jax.lax.Precision.HIGH,
+        jax.lax.Precision.HIGHEST,
+        jax.lax.DotAlgorithmPreset.DEFAULT,
+        jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
+        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+        jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+    )
+    if (
+        jtu.test_device_matches(["tpu"])
+        and precision not in tpu_supported_precisions
+    ):
+      if self.INTERPRET:
+        self.skipTest(f"`{precision}` is not supported on TPU.")
+      with self.assertRaises(NotImplementedError):
+        dot_kernel(x, y)
+      return
+
     expected = jnp.dot(
         x,
         y,

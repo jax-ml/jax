@@ -1288,6 +1288,147 @@ class OpsTest(ptu.PallasTPUTest):
     ):
       self.pallas_call(kernel, out_shape=out_shape)(lhs, rhs)
 
+  def test_dot_algorithm_f32_accuracy(self):
+    lhs = jnp.full((16, 128), 1.0 + 1e-3 + 1e-5, dtype=jnp.float32)
+    rhs = jnp.full((128, 128), 1.0 + 1e-3 + 1e-5, dtype=jnp.float32)
+    ref = np.matmul(np.asarray(lhs, np.float64), np.asarray(rhs, np.float64))
+
+    def max_err(precision):
+      def kernel(x_ref, y_ref, o_ref):
+        o_ref[...] = jnp.dot(
+            x_ref[...], y_ref[...],
+            precision=precision, preferred_element_type=jnp.float32,
+        )
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32)
+      )(lhs, rhs)
+      return float(np.max(np.abs(np.asarray(out, np.float64) - ref)))
+
+    self.assertGreater(max_err(lax.DotAlgorithmPreset.DEFAULT), 1e-1)
+    self.assertGreater(max_err(lax.DotAlgorithmPreset.BF16_BF16_F32), 1e-1)
+    self.assertLess(max_err(lax.DotAlgorithmPreset.BF16_BF16_F32_X3), 1e-2)
+    self.assertLess(max_err(lax.DotAlgorithmPreset.BF16_BF16_F32_X6), 1e-4)
+
+  @parameterized.parameters(
+      lax.Precision.HIGH,
+      lax.Precision.HIGHEST,
+      lax.DotAlgorithmPreset.DEFAULT,
+      lax.DotAlgorithmPreset.BF16_BF16_F32,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+  )
+  def test_dot_algorithm_bf16_clamping(self, precision):
+    lhs = jnp.asarray(rand((64, 128), jnp.bfloat16, seed=1))
+    rhs = jnp.asarray(rand((128, 128), jnp.bfloat16, seed=2))
+
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = jnp.dot(
+          x_ref[...], y_ref[...],
+          precision=precision, preferred_element_type=jnp.float32,
+      )
+
+    result = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    )(lhs, rhs)
+    expected = jnp.dot(
+        lhs, rhs, precision=precision, preferred_element_type=jnp.float32
+    )
+    np.testing.assert_allclose(result, expected, atol=1e-4, rtol=1e-4)
+
+  def test_dot_algorithm_matvec(self):
+    dim_nums = (((1,), (1,)), ((), ()))
+
+    def run_matvec(lhs, rhs, precision):
+      def kernel(x_ref, y_ref, o_ref):
+        o_ref[...] = lax.dot_general(
+            x_ref[...], y_ref[...], dim_nums,
+            precision=precision, preferred_element_type=jnp.float32,
+        )
+      return self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct((lhs.shape[0], 1), jnp.float32)
+      )(lhs, rhs)
+
+    lhs_f32 = jnp.full((8, 256), 1.0 + 1e-3 + 1e-5, dtype=jnp.float32)
+    rhs_f32 = jnp.full((1, 256), 1.0 + 1e-3 + 1e-5, dtype=jnp.float32)
+    ref_f64 = np.matmul(
+        np.asarray(lhs_f32, np.float64), np.asarray(rhs_f32, np.float64).T
+    )
+    err_x3 = np.max(np.abs(
+        np.asarray(run_matvec(
+            lhs_f32, rhs_f32, lax.DotAlgorithmPreset.BF16_BF16_F32_X3
+        ), np.float64) - ref_f64
+    ))
+    err_x6 = np.max(np.abs(
+        np.asarray(run_matvec(
+            lhs_f32, rhs_f32, lax.DotAlgorithmPreset.BF16_BF16_F32_X6
+        ), np.float64) - ref_f64
+    ))
+    self.assertLess(err_x3, 1e-2)
+    self.assertLess(err_x6, 1e-4)
+
+    lhs_bf16 = jnp.asarray(rand((1, 256), jnp.bfloat16, seed=3))
+    rhs_bf16 = jnp.asarray(rand((1, 256), jnp.bfloat16, seed=4))
+    for precision in (
+        lax.DotAlgorithmPreset.BF16_BF16_F32,
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+    ):
+      result = run_matvec(lhs_bf16, rhs_bf16, precision)
+      expected = lax.dot_general(
+          lhs_bf16, rhs_bf16, dim_nums,
+          precision=precision, preferred_element_type=jnp.float32,
+      )
+      np.testing.assert_allclose(result, expected, atol=1e-4, rtol=1e-4)
+
+  @parameterized.parameters(
+      (lax.DotAlgorithmPreset.TF32_TF32_F32, False),
+      (lax.DotAlgorithmPreset.TF32_TF32_F32_X3, False),
+      (lax.DotAlgorithmPreset.F32_F32_F32, False),
+      (lax.DotAlgorithmPreset.F16_F16_F16, False),
+      (lax.DotAlgorithmPreset.F16_F16_F32, False),
+      (lax.DotAlgorithmPreset.BF16_BF16_BF16, False),
+      (lax.DotAlgorithmPreset.BF16_BF16_F32_X9, False),
+      (lax.DotAlgorithmPreset.ANY_F8_ANY_F8_F32, False),
+      (
+          lax.DotAlgorithm(
+              jnp.bfloat16, jnp.bfloat16, jnp.float32, 1, 1, 3, False
+          ),
+          False,
+      ),
+      (lax.DotAlgorithmPreset.TF32_TF32_F32_X3, True),
+      (
+          lax.DotAlgorithm(
+              jnp.bfloat16, jnp.bfloat16, jnp.float32, 1, 1, 3, False
+          ),
+          True,
+      ),
+  )
+  def test_dot_algorithm_unsupported_raises(self, precision, matvec):
+    if self.INTERPRET:
+      self.skipTest("TPU lowering error check only applies in compiled mode.")
+
+    if matvec:
+      lhs = jnp.zeros((1, 256), dtype=jnp.bfloat16)
+      rhs = jnp.zeros((1, 256), dtype=jnp.bfloat16)
+      dim_nums, out_shape = (((1,), (1,)), ((), ())), (1, 1)
+    else:
+      lhs = jnp.zeros((16, 128), dtype=jnp.float32)
+      rhs = jnp.zeros((128, 128), dtype=jnp.float32)
+      dim_nums, out_shape = (((1,), (0,)), ((), ())), (16, 128)
+
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = lax.dot_general(
+          x_ref[...], y_ref[...], dim_nums,
+          precision=precision, preferred_element_type=jnp.float32,
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Unsupported dot algorithm"
+    ):
+      self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct(out_shape, jnp.float32)
+      )(lhs, rhs)
+
   @parameterized.product(
       dtype=[jnp.int32, jnp.int16, jnp.int8],
       shapes_axis_and_out=[
