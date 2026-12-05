@@ -2311,6 +2311,9 @@ def unstack(x: ArrayLike, axis: int = 0) -> tuple[Array, ...]:
   """
   arr = asarray(x)
   axis = canonicalize_axis(axis, arr.ndim)
+  if not core.is_constant_dim(arr.shape[axis]):
+    raise ValueError("unstack requires a constant size along the unstacked "
+                     f"axis, got shape {arr.shape} and axis {axis}.")
   return tuple(unstack_p.bind(arr, axis=axis))
 
 
