@@ -1492,7 +1492,16 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
       tol[np.int32] = tol[np.float32] = 1e-1
     tol = jtu.tolerance(dtype, tol)
     args_maker = lambda: [rng(a_shape * rank, dtype)]
-    self._CheckAgainstNumpy(np.poly, jnp.poly, args_maker, check_dtypes=False, tol=tol)
+    np_fun, jnp_fun = np.poly, jnp.poly
+    if rank == 2:
+      # Coefficients built from eigenvalues span many orders of magnitude and the
+      # small ones come from cancellation, so their error scales with the largest
+      # coefficient. Compare relative to it, which allows a tighter tolerance.
+      tol = min(tol, 1e-4)
+      scale = lambda a: float(np.abs(np.poly(a)).max())
+      np_fun = lambda a: np.poly(a) / scale(a)
+      jnp_fun = lambda a: jnp.poly(a) / scale(a)
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, check_dtypes=False, tol=tol)
     self._CompileAndCheck(jnp.poly, args_maker, check_dtypes=True, rtol=tol, atol=tol)
 
   def testPolyHighDynamicRange(self):
