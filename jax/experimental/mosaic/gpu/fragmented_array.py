@@ -51,6 +51,26 @@ SMEM_BANKS = 32
 SMEM_BANK_BYTES = 4
 c = utils.c
 
+# `cvt` with `.s2f6x2` is architecture-accelerated (`a`-suffix) specific
+# (LLVM NVPTX `hasS2F6X2ConversionSupport`). Base `sm_XY` and family `sm_XYf`
+# targets reject `.s2f6x2` even when PTX ISA >= 9.1. Mosaic GPU's
+# `GetSmVersion` selects the `a`-suffixed target for these compute capabilities
+# (`sm_107a` requires PTX ISA >= 9.4 / CUDA 13.4+).
+_S2F6X2_MIN_PTX_ISA_BY_ARCH: dict[utils.Arch, int] = {
+    utils.Arch(10, 0): 91,  # sm_100a
+    utils.Arch(10, 3): 91,  # sm_103a
+    utils.Arch(10, 7): 94,  # sm_107a (PTX ISA 9.4+)
+    utils.Arch(11, 0): 91,  # sm_110a
+    utils.Arch(12, 0): 91,  # sm_120a
+    utils.Arch(12, 1): 91,  # sm_121a
+}
+
+
+def _supports_s2f6x2_cvt(arch: utils.Arch, ptx_isa_version: int) -> bool:
+  """Returns whether `cvt...bf16x2.s2f6x2` is valid for `arch` and PTX ISA."""
+  min_ptx_isa = _S2F6X2_MIN_PTX_ISA_BY_ARCH.get(arch)
+  return min_ptx_isa is not None and ptx_isa_version >= min_ptx_isa
+
 
 ReductionKind = nvvm.ReductionKind
 
@@ -2710,6 +2730,7 @@ class FragmentedArray:
           _registers=new_registers, _layout=self.layout, _is_signed=None
       )
     if cur_dtype == i4 and self.is_signed and new_dtype == bf16 and vector_len % 2 == 0:
+      use_s2f6x2 = _supports_s2f6x2_cvt(utils.get_arch(), ptx_isa_version)
       new_registers = np.empty_like(self.registers)
       out_vec_ty = ir.VectorType.get((vector_len,), new_dtype)
       # We use packed_registers for consistency, even though the packing is not
@@ -2723,7 +2744,7 @@ class FragmentedArray:
           bf16x2 = ir.VectorType.get((2,), bf16)
 
           # `cvt` with `.s2f6x2` instruction type introduced in PTX ISA v9.1
-          if utils.get_arch() >= utils.BLACKWELL and ptx_isa_version >= 91:
+          if use_s2f6x2:
             ptx = f"""
             {{
                 .reg .b32 evens, odds, lo, hi;
@@ -2870,15 +2891,45 @@ class FragmentedArray:
         and new_dtype == bf16
         and (vector_len == 2 or vector_len % 4 == 0)
     ):
+      use_s2f6x2 = _supports_s2f6x2_cvt(utils.get_arch(), ptx_isa_version)
       new_registers = np.empty_like(self.registers)
-      def upcast_i8_to_bf16(reg, high):
+
+      def upcast_i8x2_to_bf16_s2f6x2(reg_16: ir.Value):
+        # `cvt` with `.s2f6x2` instruction type introduced in PTX ISA v9.1.
+        # Interpreting each signed int8 `x` as `s2f6` (`x * 2^-6`) and scaling
+        # by `ue8m0` `0x85` (`2^(133 - 127) = 2^6`) recovers `x` bit-exactly in
+        # bf16 for all 256 int8 values.
+        ptx = """
+        {
+            .reg .b16 scale;
+            mov.b16 scale, 0x8585;
+            cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $0, $1, scale;
+        }
+        """
+        return utils.inline_ptx(ptx, reg_16, result_types=i32)
+
+      def upcast_i8x4_to_bf16_s2f6x2(reg_32: ir.Value):
+        # Same `s2f6x2` conversion as above, unpacking both 16-bit pairs once
+        # and sharing the `ue8m0` scale register.
+        ptx = """
+        {
+            .reg .b16 lo, hi, scale;
+            mov.b32 {lo, hi}, $2;
+            mov.b16 scale, 0x8585;
+            cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $0, lo, scale;
+            cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $1, hi, scale;
+        }
+        """
+        return utils.inline_ptx(ptx, reg_32, result_types=(i32, i32))
+
+      def upcast_i8_to_bf16_fallback(reg_32: ir.Value, high: bool):
         # We first embed the s8 into a bf16 with the exponent equal to
         # bias + mantissa bits. Then, we zero the msb that didn't fit into the
         # mantissa, zero out all bits other than msb, and subtract the last
-        # two values from each other. This takes advantage of the fact that the
-        # lsb of the exponent (msb of the second byte) is zero, which allows us
-        # to losslesly pack the msb there. When 1, it doubles the value of s2,
-        # making the result negative.
+        # two values from each other. This takes advantage of the fact that
+        # the lsb of the exponent (msb of the second byte) is zero, which
+        # allows us to losslessly pack the msb there. When 1, it doubles the
+        # value of s2, making the result negative.
         ptx = f"""
         {{
             .reg .b32 s<3>;
@@ -2888,15 +2939,23 @@ class FragmentedArray:
             sub.bf16x2 $0, s1, s2;
         }}
         """
-        return utils.inline_ptx(ptx, reg, result_types=i32)
+        return utils.inline_ptx(ptx, reg_32, result_types=i32)
 
       empty_vec_32 = llvm.mlir_undef(ir.VectorType.get((vector_len // 2,), i32))
-      pad_vec_16 = llvm.mlir_undef(ir.VectorType.get((1,), i16))
+      pad_vec_16 = (
+          llvm.mlir_undef(ir.VectorType.get((1,), i16))
+          if vector_len == 2 and not use_s2f6x2
+          else None
+      )
       for idx, reg in np.ndenumerate(self.registers):
         if vector_len == 2:
-          reg_16 = vector.bitcast(ir.VectorType.get((1,), i16), reg)
-          reg_32 = utils.vector_concat([reg_16, pad_vec_16])
-          new_reg_32 = upcast_i8_to_bf16(reg_32, high=False)
+          if use_s2f6x2:
+            new_reg_32 = upcast_i8x2_to_bf16_s2f6x2(utils.bitcast(reg, i16))
+          else:
+            assert pad_vec_16 is not None
+            reg_16 = vector.bitcast(ir.VectorType.get((1,), i16), reg)
+            reg_32 = utils.vector_concat([reg_16, pad_vec_16])
+            new_reg_32 = upcast_i8_to_bf16_fallback(reg_32, high=False)
           new_vec_32 = llvm.insertelement(empty_vec_32, new_reg_32, c(0, i32))
         else:
           assert vector_len % 4 == 0
@@ -2904,8 +2963,11 @@ class FragmentedArray:
           new_vec_32 = empty_vec_32
           for i in range(vector_len // 4):
             reg_32 = vector.extract(vec_32, [], [i])
-            low = upcast_i8_to_bf16(reg_32, high=False)
-            high = upcast_i8_to_bf16(reg_32, high=True)
+            if use_s2f6x2:
+              low, high = upcast_i8x4_to_bf16_s2f6x2(reg_32)
+            else:
+              low = upcast_i8_to_bf16_fallback(reg_32, high=False)
+              high = upcast_i8_to_bf16_fallback(reg_32, high=True)
             new_vec_32 = llvm.insertelement(new_vec_32, low, c(2 * i, i32))
             new_vec_32 = llvm.insertelement(new_vec_32, high, c(2 * i + 1, i32))
         new_registers[idx] = vector.bitcast(

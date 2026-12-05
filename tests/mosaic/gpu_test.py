@@ -8223,25 +8223,72 @@ class FragmentedArrayTest(TestCase, jtu.CudaArchSpecificTest):
 
     np.testing.assert_array_equal(result, x)
 
-  @parameterized.parameters(2, 4)
-  def test_fast_i8_convert(self, reg_length):
+  def _run_i8_to_bf16_convert_and_dump_ptx(self, np_dtype, reg_length):
+    is_signed = np.issubdtype(np_dtype, np.signedinteger)
     jax_dtype_to = jnp.dtype(jnp.bfloat16)
-    jax_dtype_from = jnp.dtype(jnp.int8)
     mlir_dtype_to = utils.dtype_to_ir_type(jax_dtype_to)
+
     def kernel(ctx, inp, out, smem):
       del ctx, smem
-      arr = mgpu.FragmentedArray.load_strided(inp, is_signed=True)
+      arr = mgpu.FragmentedArray.load_strided(
+          inp, is_signed=is_signed, vec_size=reg_length
+      )
       assert ir.VectorType(arr.registers.flat[0].type).shape == [reg_length]
       arr.astype(mlir_dtype_to).store_untiled(out, optimized=False)
 
-    x = jnp.arange(-128, 128, dtype=jax_dtype_from)
-    x = jnp.tile(x, reg_length // 2)
+    # Test all 256 8-bit integer values across every lane of the packed
+    # register.
+    iinfo = np.iinfo(np_dtype)
+    all_vals = np.arange(iinfo.min, iinfo.max + 1, dtype=np_dtype)
+    x = jnp.asarray(
+        np.concatenate([np.roll(all_vals, shift) for shift in range(reg_length)])
+    )
     reference = x.astype(jax_dtype_to)
 
-    result = mgpu.as_gpu_kernel(
-        kernel, (1, 1, 1), (128, 1, 1), x, reference, None,
-    )(x)
-    np.testing.assert_array_equal(result, reference)
+    with tempfile.TemporaryDirectory() as dump_dir:
+      with jtu.set_env(MOSAIC_GPU_DUMP_TO=dump_dir):
+        result = mgpu.as_gpu_kernel(
+            kernel, (1, 1, 1), (128, 1, 1), x, reference, None,
+        )(x)
+        jax.block_until_ready(result)
+
+      np.testing.assert_array_equal(
+          result.view(jnp.uint16), reference.view(jnp.uint16)
+      )
+      ptx_files = [f for f in os.listdir(dump_dir) if f.endswith(".ptx")]
+      self.assertLen(ptx_files, 1)
+      with open(os.path.join(dump_dir, ptx_files[0])) as f:
+        return f.read()
+
+  @parameterized.parameters(1, 2, 4, 8)
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_fast_i8_convert(self, reg_length):
+    ptx_str = self._run_i8_to_bf16_convert_and_dump_ptx(np.int8, reg_length)
+    if reg_length == 1:
+      self.assertNotIn("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2", ptx_str)
+      self.assertNotIn("sub.bf16x2", ptx_str)
+      return
+
+    ptx_isa_version = (
+        mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version()
+        if mosaic_gpu_lib is not None
+        else 0
+    )
+    if fa._supports_s2f6x2_cvt(utils.get_arch(), ptx_isa_version):
+      self.assertEqual(
+          ptx_str.count("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2"), reg_length
+      )
+      self.assertNotIn("sub.bf16x2", ptx_str)
+    else:
+      self.assertEqual(ptx_str.count("sub.bf16x2"), reg_length)
+      self.assertNotIn("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2", ptx_str)
+
+  @parameterized.parameters(2, 4, 8)
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_uint8_to_bf16_convert(self, reg_length):
+    ptx_str = self._run_i8_to_bf16_convert_and_dump_ptx(np.uint8, reg_length)
+    self.assertNotIn("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2", ptx_str)
+    self.assertNotIn("sub.bf16x2", ptx_str)
 
   @parameterized.parameters(
       ([64 * 4], mgpu.WGMMA_ROW_LAYOUT),
