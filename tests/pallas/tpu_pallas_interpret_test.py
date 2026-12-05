@@ -22,16 +22,27 @@ from collections.abc import Callable
 import dataclasses
 import functools
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import config
+from jax._src import core as jax_core
+from jax._src import effects
+from jax._src import state
 from jax._src import test_util as jtu
+from jax._src.interpreters import partial_eval as pe
+from jax._src.pallas import core as pl_core
+from jax._src.pallas.mosaic import core as tpu_core
+from jax._src.pallas.mosaic import lowering as mosaic_lowering
+from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
+from jax._src.state import discharge as state_discharge
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.pallas import tpu as public_pltpu
 import jax.numpy as jnp
 import numpy as np
 
@@ -2132,6 +2143,1137 @@ class InterpretTest(jtu.JaxTestCase):
               out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
               interpret=interpret,
           )(x)
+
+
+@jtu.thread_unsafe_test_class()
+class WaitDmaBatchTest(jtu.JaxTestCase):
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.test_device_matches(['cpu']):
+      self.skipTest('CPU-only test')
+
+  def _lower_to_mosaic_asm(self, fn, *example_args) -> str:
+    captured: list[str] = []
+    orig_lower = mosaic_lowering.lower_jaxpr_to_pipelined_module
+
+    def _capture(*args, **kwargs):
+      mod = orig_lower(*args, **kwargs)
+      self.assertTrue(mod.operation.verify())
+      captured.append(mod.operation.get_asm())
+      return mod
+
+    with (
+        jax.enable_x64(False),
+        mock.patch.object(
+            mosaic_lowering,
+            'lower_jaxpr_to_pipelined_module',
+            side_effect=_capture,
+        ),
+    ):
+      jax.export.export(jax.jit(fn), platforms=['tpu'])(*example_args)
+    self.assertLen(captured, 1)
+    return captured[0]
+
+  def test_public_exports(self):
+    self.assertIs(public_pltpu.wait_dma_batch, pltpu.wait_dma_batch)
+    self.assertIs(
+        public_pltpu.wait_dma_batch, mosaic_primitives.wait_dma_batch
+    )
+
+  def test_effect_registrations(self):
+    eff_cls = mosaic_primitives.DmaWaitBatchEffect
+    self.assertEqual(eff_cls(), mosaic_primitives.dma_wait_batch_effect)
+    self.assertEqual(
+        hash(eff_cls()), hash(mosaic_primitives.dma_wait_batch_effect)
+    )
+    self.assertEqual(
+        repr(mosaic_primitives.dma_wait_batch_effect), 'DmaWaitBatchEffect()'
+    )
+    self.assertTrue(effects.control_flow_allowed_effects.contains(eff_cls()))
+    self.assertTrue(
+        effects.custom_derivatives_allowed_effects.contains(eff_cls())
+    )
+    self.assertTrue(pl_core.kernel_local_effects.contains(eff_cls()))
+
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    dma_sem_aval = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+    reg_sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+    for fn, avals in (
+        (lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem),
+         (src_aval, dst_aval, dma_sem_aval)),
+        (lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=2),
+         (src_aval, dst_aval, reg_sem_aval)),
+    ):
+      jaxpr = jax.make_jaxpr(fn)(*avals).jaxpr
+      s_var, d_var, sem_var = jaxpr.invars
+      self.assertEqual(
+          jaxpr.effects,
+          {
+              state.ReadEffect(s_var),
+              state.WriteEffect(d_var),
+              state.ReadEffect(sem_var),
+              state.WriteEffect(sem_var),
+              mosaic_primitives.dma_wait_batch_effect,
+          },
+      )
+
+  def test_interpret_multi_dma_batch_and_transformed_refs(self):
+    def kernel(x_hbm, o_hbm, vmem_buf, dma_sem):
+      for r in range(4):
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(r * 2, 2), :],
+            vmem_buf.at[pl.ds(r * 2, 2), :],
+            dma_sem.at[0],
+        ).start()
+      pltpu.wait_dma_batch(
+          x_hbm.at[pl.ds(0, 8), :],
+          vmem_buf.at[pl.ds(0, 8), :],
+          dma_sem.at[0],
+      )
+      pltpu.make_async_copy(vmem_buf, o_hbm, dma_sem.at[1]).start()
+      pltpu.wait_dma_batch(vmem_buf, o_hbm, dma_sem.at[1])
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(x)
+    np.testing.assert_array_equal(out, x)
+
+  def test_interpret_same_ref_bitcast_reshape_and_dynamic_slice(self):
+    def kernel(x_hbm, n_rows_ref, o_hbm, vmem_buf, dma_sem):
+      n_rows = n_rows_ref[0]
+      for r in range(2):
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(r * 4, 4), :],
+            vmem_buf.at[pl.ds(r * 4, 4), :],
+            dma_sem,
+        ).start()
+      flat_u32 = vmem_buf.bitcast(jnp.uint32).reshape((-1, 128))
+      wait_slice = flat_u32.at[pl.ds(0, n_rows), :]
+      pltpu.wait_dma_batch(wait_slice, wait_slice, dma_sem)
+      pltpu.make_async_copy(vmem_buf, o_hbm, dma_sem).start()
+      pltpu.wait_dma_batch(vmem_buf, o_hbm, dma_sem)
+
+    x = jnp.arange(8 * 128, dtype=jnp.bfloat16).reshape(8, 128)
+    # 8 rows of bfloat16 (2 bytes) == 4 rows of uint32 (4 bytes).
+    n_rows = jnp.array([4], dtype=jnp.int32)
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.bfloat16),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(x, n_rows)
+    np.testing.assert_array_equal(out, x)
+
+  def test_interpret_explicit_amount_and_control_flow(self):
+    def kernel(x_hbm, count_ref, o_hbm, vmem_buf, reg_sem, dma_sem):
+      def _sig_body(_, __):
+        pl.semaphore_signal(reg_sem, 1)
+
+      jax.lax.fori_loop(0, count_ref[0], _sig_body, None)
+      pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sem, amount=count_ref[0])
+      # Zero-count wait should be a no-op when semaphore is at 0.
+      pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sem, amount=0)
+
+      def _copy_branch():
+        pltpu.make_async_copy(x_hbm, vmem_buf, dma_sem).start()
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, dma_sem)
+
+      jax.lax.cond(count_ref[0] > 0, _copy_branch, lambda: None)
+      pltpu.sync_copy(vmem_buf, o_hbm)
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    count = jnp.array([3], dtype=jnp.int32)
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.float32),
+            pltpu.SemaphoreType.REGULAR(()),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(x, count)
+    np.testing.assert_array_equal(out, x)
+
+  def test_lowering_emits_wait_dma_and_sem_wait_in_order(self):
+    def f(x):
+      def kernel(x_hbm, o_hbm, vmem_buf, dma_sems, reg_sem):
+        for r in range(2):
+          pltpu.make_async_copy(
+              x_hbm.at[pl.ds(r * 8, 8), :],
+              vmem_buf.at[pl.ds(r * 8, 8), :],
+              dma_sems.at[0],
+          ).start()
+        pltpu.wait_dma_batch(
+            x_hbm.at[pl.ds(0, 16), :],
+            vmem_buf.at[pl.ds(0, 16), :],
+            dma_sems.at[0],
+        )
+        pl.semaphore_signal(reg_sem, 2)
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sem, amount=2)
+        pltpu.make_async_copy(vmem_buf, o_hbm, dma_sems.at[1]).start()
+        pltpu.wait_dma_batch(vmem_buf, o_hbm, dma_sems.at[1])
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((16, 128), jnp.float32),
+              pltpu.SemaphoreType.DMA((2,)),
+              pltpu.SemaphoreType.REGULAR(()),
+          ],
+      )(x)
+
+    asm = self._lower_to_mosaic_asm(
+        f, jax.ShapeDtypeStruct((16, 128), jnp.float32)
+    )
+    self.assertNotIn('tpu.wait_dma2', asm)
+    self.assertEqual(asm.count('tpu.wait_dma '), 2)
+    self.assertEqual(asm.count('tpu.sem_wait '), 1)
+    first_wait = asm.index('tpu.wait_dma ')
+    sem_wait = asm.index('tpu.sem_wait ')
+    second_wait = asm.index('tpu.wait_dma ', first_wait + 1)
+    self.assertLess(first_wait, sem_wait)
+    self.assertLess(sem_wait, second_wait)
+    self.assertIn('wait_target = true', asm)
+
+  def test_lowering_bitcast_reshape_and_barrier_semaphore(self):
+    def f(x):
+      def kernel(x_hbm, o_hbm, vmem_buf, dma_sem, bar_sem):
+        pltpu.make_async_copy(x_hbm, vmem_buf, dma_sem).start()
+        flat_u32 = vmem_buf.bitcast(jnp.uint32).reshape((-1, 128))
+        wait_slice = flat_u32.at[pl.ds(0, 4), :]
+        pltpu.wait_dma_batch(wait_slice, wait_slice, dma_sem)
+        pl.semaphore_signal(bar_sem, 1)
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, bar_sem, amount=1)
+        pltpu.make_async_copy(vmem_buf, o_hbm, dma_sem).start()
+        pltpu.wait_dma_batch(vmem_buf, o_hbm, dma_sem)
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.bfloat16),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), jnp.bfloat16),
+              pltpu.SemaphoreType.DMA(()),
+              pltpu.SemaphoreType.BARRIER(()),
+          ],
+      )(x)
+
+    asm = self._lower_to_mosaic_asm(
+        f, jax.ShapeDtypeStruct((8, 128), jnp.bfloat16)
+    )
+    self.assertNotIn('tpu.wait_dma2', asm)
+    self.assertEqual(asm.count('tpu.wait_dma '), 2)
+    self.assertEqual(asm.count('tpu.sem_wait '), 1)
+
+  def test_lowering_control_flow_and_dce_preserves_wait_dma_batch(self):
+    def f(x):
+      def kernel(x_hbm, o_hbm, vmem_buf, dma_sem):
+        def _body(_, __):
+          pltpu.make_async_copy(x_hbm, vmem_buf, dma_sem).start()
+          pltpu.wait_dma_batch(x_hbm, vmem_buf, dma_sem)
+
+        jax.lax.fori_loop(0, 2, _body, None)
+        pltpu.make_async_copy(vmem_buf, o_hbm, dma_sem).start()
+        pltpu.wait_dma_batch(vmem_buf, o_hbm, dma_sem)
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.SemaphoreType.DMA(()),
+          ],
+      )(x)
+
+    asm = self._lower_to_mosaic_asm(
+        f, jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    )
+    self.assertNotIn('tpu.wait_dma2', asm)
+    self.assertEqual(asm.count('tpu.wait_dma '), 2)
+
+    # Verify DCE preserves dma_wait_batch_p (directly and inside run_scoped).
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    sem_aval = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+
+    def _trace_fn(src_ref, dst_ref, sem_ref):
+      pltpu.wait_dma_batch(src_ref, dst_ref, sem_ref)
+
+    closed_jaxpr = jax.make_jaxpr(_trace_fn)(src_aval, dst_aval, sem_aval)
+    dce_jaxpr, _ = pe.dce_jaxpr(closed_jaxpr.jaxpr, [])
+    self.assertTrue(
+        any(
+            eqn.primitive is mosaic_primitives.dma_wait_batch_p
+            for eqn in dce_jaxpr.eqns
+        )
+    )
+
+    def _scoped_fn():
+      def _inner(buf_ref, dma_sem):
+        pltpu.wait_dma_batch(buf_ref, buf_ref, dma_sem)
+
+      pl.run_scoped(
+          _inner,
+          pltpu.VMEM((8, 128), jnp.float32),
+          pltpu.SemaphoreType.DMA(()),
+      )
+
+    scoped_jaxpr = jax.make_jaxpr(_scoped_fn)()
+    dce_scoped, _ = pe.dce_jaxpr(scoped_jaxpr.jaxpr, [])
+    self.assertNotEmpty(dce_scoped.eqns)
+
+  def test_pp_eqn_and_state_discharge(self):
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((4, 8), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((4, 8), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    dma_sem_aval = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+    reg_sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+
+    dma_jaxpr = jax.make_jaxpr(
+        lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem)
+    )(src_aval, dst_aval, dma_sem_aval)
+    self.assertIn('dma_wait_batch', str(dma_jaxpr))
+
+    amt_jaxpr = jax.make_jaxpr(
+        lambda s, d, sem, n: pltpu.wait_dma_batch(s, d, sem, amount=n)
+    )(
+        src_aval,
+        dst_aval,
+        reg_sem_aval,
+        jax_core.ShapedArray((), jnp.int32),
+    )
+    self.assertIn('dma_wait_batch', str(amt_jaxpr))
+
+    # Full state discharge on DMA wait decrements sem by dst element count.
+    interp_sem_aval = state.AbstractRef(
+        jax_core.ShapedArray((), pl_core.SEMAPHORE_INTERPRET_DTYPE),
+        tpu_core.MemorySpace.SEMAPHORE,
+    )
+    dma_interp_jaxpr = jax.make_jaxpr(
+        lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem)
+    )(src_aval, dst_aval, interp_sem_aval)
+    discharged_dma = state_discharge.discharge_state(
+        dma_interp_jaxpr.jaxpr, should_discharge=True, strip_memory_space=True
+    )
+    zeros = jnp.zeros((4, 8), dtype=jnp.float32)
+    sem_init = jnp.array(40, dtype=pl_core.SEMAPHORE_INTERPRET_DTYPE)
+    _, _, sem_after = jax_core.eval_jaxpr(
+        discharged_dma, discharged_dma.consts, zeros, zeros, sem_init
+    )
+    self.assertEqual(int(sem_after), 8)
+
+    # Full state discharge with explicit amount decrements semaphore by amount.
+    amt_interp_jaxpr = jax.make_jaxpr(
+        lambda s, d, sem, n: pltpu.wait_dma_batch(s, d, sem, amount=n)
+    )(
+        src_aval,
+        dst_aval,
+        interp_sem_aval,
+        jax_core.ShapedArray((), jnp.int32),
+    )
+    discharged_amt = state_discharge.discharge_state(
+        amt_interp_jaxpr.jaxpr,
+        should_discharge=[True, True, True, False],
+        strip_memory_space=True,
+    )
+    _, _, sem_after_amt = jax_core.eval_jaxpr(
+        discharged_amt,
+        discharged_amt.consts,
+        zeros,
+        zeros,
+        jnp.array(10, dtype=pl_core.SEMAPHORE_INTERPRET_DTYPE),
+        jnp.int32(7),
+    )
+    self.assertEqual(int(sem_after_amt), 3)
+
+    # Partial discharge with should_discharge=False on semaphore succeeds.
+    partial_discharged = state_discharge.discharge_state(
+        dma_interp_jaxpr.jaxpr,
+        should_discharge=[True, True, False],
+        strip_memory_space=True,
+    )
+    self.assertEmpty(partial_discharged.eqns)
+
+  def test_to_lojax_raises_not_implemented(self):
+    with self.assertRaisesRegex(NotImplementedError, 'LoJAX'):
+      mosaic_primitives.dma_wait_batch_p.to_lojax(
+          tree=None,
+          device_id_type=None,
+          has_amount=False,
+      )
+
+  def test_validation_errors(self):
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    bad_shape_aval = state.AbstractRef(
+        jax_core.ShapedArray((4, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    bad_rank_aval = state.AbstractRef(
+        jax_core.ShapedArray((1, 8, 128), jnp.float32),
+        tpu_core.MemorySpace.VMEM,
+    )
+    bad_dtype_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.bfloat16), tpu_core.MemorySpace.VMEM
+    )
+    dma_sem_aval = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+    vec_dma_sem_aval = pltpu.SemaphoreType.DMA((2,)).get_ref_aval()
+    reg_sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+    bar_sem_aval = pltpu.SemaphoreType.BARRIER(()).get_ref_aval()
+    arr_aval = jax_core.ShapedArray((8, 128), jnp.float32)
+
+    # Python int amount works even with x64 enabled, and barrier sem works.
+    with jax.enable_x64(True):
+      jax.make_jaxpr(
+          lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=2)
+      )(src_aval, dst_aval, bar_sem_aval)
+      with self.assertRaisesRegex(ValueError, 'must be int32'):
+        jax.make_jaxpr(
+            lambda s, d, sem, a: pltpu.wait_dma_batch(s, d, sem, amount=a)
+        )(src_aval, dst_aval, reg_sem_aval, jax_core.ShapedArray((), jnp.int64))
+
+    with self.assertRaisesRegex(ValueError, 'must be Refs'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(arr_aval, dst_aval, dma_sem_aval)
+    with self.assertRaisesRegex(ValueError, 'must be Refs'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, arr_aval, dma_sem_aval)
+    with self.assertRaisesRegex(ValueError, 'semaphore to be a reference'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, dst_aval, arr_aval)
+    with self.assertRaisesRegex(ValueError, r'non-\(\)-shaped semaphore'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, dst_aval, vec_dma_sem_aval)
+    with self.assertRaisesRegex(ValueError, 'shapes must match'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(
+          src_aval, bad_shape_aval, dma_sem_aval
+      )
+    with self.assertRaisesRegex(ValueError, 'shapes must match'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(
+          src_aval, bad_rank_aval, dma_sem_aval
+      )
+    with self.assertRaisesRegex(ValueError, 'shapes must match'):
+      jax.make_jaxpr(
+          lambda s, d, sem, n: pltpu.wait_dma_batch(
+              s.at[pl.ds(0, n), :], d, sem
+          )
+      )(src_aval, dst_aval, dma_sem_aval, jax_core.ShapedArray((), jnp.int32))
+    with self.assertRaisesRegex(ValueError, 'dtypes must match'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(
+          src_aval, bad_dtype_aval, dma_sem_aval
+      )
+    with self.assertRaisesRegex(ValueError, 'requires a DMA semaphore'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, dst_aval, reg_sem_aval)
+    with self.assertRaisesRegex(ValueError, 'requires a regular or barrier'):
+      jax.make_jaxpr(
+          lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=2)
+      )(src_aval, dst_aval, dma_sem_aval)
+    for bad_amount in (True, 1.5, -1, 2**31):
+      with self.assertRaises(ValueError):
+        jax.make_jaxpr(
+            lambda s, d, sem, a=bad_amount: pltpu.wait_dma_batch(
+                s, d, sem, amount=a
+            )
+        )(src_aval, dst_aval, reg_sem_aval)
+    for bad_aval in (
+        jax_core.ShapedArray((2,), jnp.int32),
+        jax_core.ShapedArray((), jnp.float32),
+        jax_core.ShapedArray((), jnp.bool_),
+        jax_core.ShapedArray((), jnp.int16),
+    ):
+      with self.assertRaises(ValueError):
+        jax.make_jaxpr(
+            lambda s, d, sem, a: pltpu.wait_dma_batch(s, d, sem, amount=a)
+        )(src_aval, dst_aval, reg_sem_aval, bad_aval)
+
+    # Direct primitive bind with unsupported src_sem or device_id is rejected.
+    with self.assertRaisesRegex(
+        ValueError, 'source semaphores or remote device_id'
+    ):
+      def _bad_bind(s, d, sem, dev):
+        flat_args, tree = mosaic_primitives._dma_flatten(s, d, sem, None, dev)
+        mosaic_primitives.dma_wait_batch_p.bind(
+            *flat_args,
+            tree=tree,
+            device_id_type=mosaic_primitives.primitives.DeviceIdType.MESH,
+            has_amount=False,
+        )
+
+      jax.make_jaxpr(_bad_bind)(
+          src_aval, dst_aval, dma_sem_aval, jax_core.ShapedArray((), jnp.int32)
+      )
+
+  def test_validation_memory_space_ref_amount_and_weak_x64(self):
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    dma_sem_aval = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+    reg_sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+    bar_sem_aval = pltpu.SemaphoreType.BARRIER(()).get_ref_aval()
+    acc_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32),
+        tpu_core.AccMemorySpace(mxu_id=0),
+    )
+
+    # Scalar int16 data Refs (same dtype as SEMAPHORE_INTERPRET_DTYPE) must be
+    # rejected as semaphores when not in SEMAPHORE memory space.
+    for ms in (
+        tpu_core.MemorySpace.VMEM,
+        tpu_core.MemorySpace.SMEM,
+        tpu_core.MemorySpace.HBM,
+        pl_core.MemorySpace.ANY,
+    ):
+      i16_data_ref = state.AbstractRef(
+          jax_core.ShapedArray((), pl_core.SEMAPHORE_INTERPRET_DTYPE), ms
+      )
+      with self.assertRaisesRegex(ValueError, 'SEMAPHORE memory space'):
+        jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, dst_aval, i16_data_ref)
+      with self.assertRaisesRegex(ValueError, 'SEMAPHORE memory space'):
+        jax.make_jaxpr(
+            lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=1)
+        )(src_aval, dst_aval, i16_data_ref)
+
+    # Semaphore Refs and accumulator Refs cannot be passed as src_ref/dst_ref.
+    for bad_data_ref in (dma_sem_aval, reg_sem_aval, bar_sem_aval):
+      other_dma_sem = pltpu.SemaphoreType.DMA(()).get_ref_aval()
+      other_reg_sem = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+      with self.assertRaisesRegex(ValueError, 'cannot be semaphore Refs'):
+        jax.make_jaxpr(lambda s, sem: pltpu.wait_dma_batch(s, s, sem))(
+            bad_data_ref, other_dma_sem
+        )
+      with self.assertRaisesRegex(ValueError, 'cannot be semaphore Refs'):
+        jax.make_jaxpr(
+            lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=1)
+        )(bad_data_ref, dst_aval, other_reg_sem)
+      with self.assertRaisesRegex(ValueError, 'cannot be semaphore Refs'):
+        jax.make_jaxpr(
+            lambda s, d, sem: pltpu.wait_dma_batch(s, d, sem, amount=1)
+        )(src_aval, bad_data_ref, other_reg_sem)
+
+    with self.assertRaisesRegex(ValueError, 'cannot be accumulator Refs'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(acc_aval, dst_aval, dma_sem_aval)
+    with self.assertRaisesRegex(ValueError, 'cannot be accumulator Refs'):
+      jax.make_jaxpr(pltpu.wait_dma_batch)(src_aval, acc_aval, dma_sem_aval)
+
+    # Scalar int32 Ref passed as amount must fail with ValueError (frontend and
+    # direct primitive bind).
+    i32_ref_aval = state.AbstractRef(
+        jax_core.ShapedArray((), jnp.int32), tpu_core.MemorySpace.SMEM
+    )
+    i32_vec_ref_aval = state.AbstractRef(
+        jax_core.ShapedArray((2,), jnp.int32), tpu_core.MemorySpace.SMEM
+    )
+    with self.assertRaisesRegex(ValueError, 'not a Ref'):
+      jax.make_jaxpr(
+          lambda s, d, sem, r: pltpu.wait_dma_batch(s, d, sem, amount=r)
+      )(src_aval, dst_aval, reg_sem_aval, i32_ref_aval)
+    with self.assertRaisesRegex(ValueError, 'not a Ref'):
+      jax.make_jaxpr(
+          lambda s, d, sem, r: pltpu.wait_dma_batch(s, d, sem, amount=r.at[0])
+      )(src_aval, dst_aval, reg_sem_aval, i32_vec_ref_aval)
+    with self.assertRaisesRegex(ValueError, 'scalar int32 array'):
+      def _bad_ref_amount_bind(s, d, sem, r):
+        flat_args, tree = mosaic_primitives._dma_flatten(s, d, sem, None, None)
+        mosaic_primitives.dma_wait_batch_p.bind(
+            *flat_args,
+            r,
+            tree=tree,
+            device_id_type=mosaic_primitives.primitives.DeviceIdType.MESH,
+            has_amount=True,
+        )
+
+      jax.make_jaxpr(_bad_ref_amount_bind)(
+          src_aval, dst_aval, reg_sem_aval, i32_ref_aval
+      )
+
+    # Concrete negative int32 scalars/arrays are rejected; zero is accepted.
+    for good_zero in (0, np.int32(0), jnp.int32(0)):
+      jax.make_jaxpr(
+          lambda s, d, sem, a=good_zero: pltpu.wait_dma_batch(
+              s, d, sem, amount=a
+          )
+      )(src_aval, dst_aval, reg_sem_aval)
+    for bad_neg in (
+        np.int32(-1),
+        np.array(-1, dtype=np.int32),
+        jnp.int32(-1),
+    ):
+      with self.assertRaisesRegex(ValueError, 'non-negative'):
+        jax.make_jaxpr(
+            lambda s, d, sem, a=bad_neg: pltpu.wait_dma_batch(
+                s, d, sem, amount=a
+            )
+        )(src_aval, dst_aval, reg_sem_aval)
+
+    # Under x64=True, concrete weak-typed integer scalars are canonicalized to
+    # int32 (with bounds checks), while explicit/traced int64 are rejected.
+    with jax.enable_x64(True):
+      for weak_ok in (jnp.asarray(0), jnp.asarray(1)):
+        jax.make_jaxpr(
+            lambda s, d, sem, a=weak_ok: pltpu.wait_dma_batch(
+                s, d, sem, amount=a
+            )
+        )(src_aval, dst_aval, reg_sem_aval)
+      for weak_bad in (jnp.asarray(-1), jnp.asarray(2**31)):
+        with self.assertRaisesRegex(ValueError, 'must be in'):
+          jax.make_jaxpr(
+              lambda s, d, sem, a=weak_bad: pltpu.wait_dma_batch(
+                  s, d, sem, amount=a
+              )
+          )(src_aval, dst_aval, reg_sem_aval)
+      for explicit_i64 in (np.int64(1), jnp.int64(1)):
+        with self.assertRaisesRegex(ValueError, 'must be int32'):
+          jax.make_jaxpr(
+              lambda s, d, sem, a=explicit_i64: pltpu.wait_dma_batch(
+                  s, d, sem, amount=a
+              )
+          )(src_aval, dst_aval, reg_sem_aval)
+      with self.assertRaisesRegex(ValueError, 'must be int32'):
+        jax.make_jaxpr(
+            lambda s, d, sem, a: pltpu.wait_dma_batch(s, d, sem, amount=a)
+        )(
+            src_aval,
+            dst_aval,
+            reg_sem_aval,
+            jax_core.ShapedArray((), jnp.int64, weak_type=True),
+        )
+
+    # Static numpy integer dims match Python int dims.
+    self.assertTrue(
+        mosaic_primitives._shapes_compatible_for_wait_dma(
+            (np.int64(8), 128), (8, np.int32(128))
+        )
+    )
+    self.assertFalse(
+        mosaic_primitives._shapes_compatible_for_wait_dma(
+            (np.int64(4), 128), (8, 128)
+        )
+    )
+
+  def test_pp_eqn_and_state_discharge_indexed_dynamic_and_multiref(self):
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 16), jnp.bfloat16), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 16), jnp.bfloat16), tpu_core.MemorySpace.VMEM
+    )
+    sem1d_aval = state.AbstractRef(
+        jax_core.ShapedArray((4,), pl_core.SEMAPHORE_INTERPRET_DTYPE),
+        tpu_core.MemorySpace.SEMAPHORE,
+    )
+    sem2d_aval = state.AbstractRef(
+        jax_core.ShapedArray((2, 3), pl_core.SEMAPHORE_INTERPRET_DTYPE),
+        tpu_core.MemorySpace.SEMAPHORE,
+    )
+    i32_aval = jax_core.ShapedArray((), jnp.int32)
+
+    # Pretty-printer with TransformedRefs, dynamic indices, and literal amount.
+    pp_lit_0 = str(
+        jax.make_jaxpr(
+            lambda s, d, sems, i: pltpu.wait_dma_batch(
+                s, d.bitcast(jnp.uint32).reshape((-1, 16)), sems.at[i], amount=0
+            )
+        )(src_aval, dst_aval, sem1d_aval, i32_aval)
+    )
+    self.assertIn('dma_wait_batch', pp_lit_0)
+    self.assertIn('0:i32[]', pp_lit_0)
+
+    pp_sel = str(
+        jax.make_jaxpr(
+            lambda s, d, sems, i: pltpu.wait_dma_batch(
+                s, d, pl.select_ref(i, sems.at[0], sems.at[1]), amount=2
+            )
+        )(src_aval, dst_aval, sem1d_aval, i32_aval)
+    )
+    self.assertIn('dma_wait_batch', pp_sel)
+    self.assertIn('select(', pp_sel)
+
+    # Dynamic 1D indexed semaphore + dynamic pl.ds + bitcast/reshape discharge.
+    dyn_jaxpr = jax.make_jaxpr(
+        lambda s, d, sems, slot, n: pltpu.wait_dma_batch(
+            d.bitcast(jnp.uint32).reshape((-1, 16)).at[pl.ds(0, n), :],
+            d.bitcast(jnp.uint32).reshape((-1, 16)).at[pl.ds(0, n), :],
+            sems.at[slot],
+        )
+    )(src_aval, dst_aval, sem1d_aval, i32_aval, i32_aval).jaxpr
+    discharged_dyn = state_discharge.discharge_state(
+        dyn_jaxpr,
+        should_discharge=[True, True, True, False, False],
+        strip_memory_space=True,
+    )
+    zeros = jnp.zeros((8, 16), dtype=jnp.bfloat16)
+    sem1d_init = jnp.array(
+        [100, 100, 100, 100], dtype=pl_core.SEMAPHORE_INTERPRET_DTYPE
+    )
+    _, _, sem1d_after = jax_core.eval_jaxpr(
+        discharged_dyn,
+        discharged_dyn.consts,
+        zeros,
+        zeros,
+        sem1d_init,
+        jnp.int32(2),
+        jnp.int32(3),
+    )
+    # 3 * 16 = 48 uint32 elements subtracted only from slot 2.
+    np.testing.assert_array_equal(
+        sem1d_after, np.array([100, 100, 52, 100], dtype=np.int16)
+    )
+
+    # Dynamic 2D indexed semaphore with explicit amount discharge.
+    sem2d_jaxpr = jax.make_jaxpr(
+        lambda s, d, sems, r, c, amt: pltpu.wait_dma_batch(
+            s, d, sems.at[r, c], amount=amt
+        )
+    )(src_aval, dst_aval, sem2d_aval, i32_aval, i32_aval, i32_aval).jaxpr
+    discharged_2d = state_discharge.discharge_state(
+        sem2d_jaxpr,
+        should_discharge=[True, True, True, False, False, False],
+        strip_memory_space=True,
+    )
+    sem2d_init = jnp.full((2, 3), 20, dtype=pl_core.SEMAPHORE_INTERPRET_DTYPE)
+    _, _, sem2d_after = jax_core.eval_jaxpr(
+        discharged_2d,
+        discharged_2d.consts,
+        zeros,
+        zeros,
+        sem2d_init,
+        jnp.int32(1),
+        jnp.int32(2),
+        jnp.int32(9),
+    )
+    expected_2d = np.full((2, 3), 20, dtype=np.int16)
+    expected_2d[1, 2] = 11
+    np.testing.assert_array_equal(sem2d_after, expected_2d)
+
+    # Partial discharge of semaphore ONLY ([False, False, True, False, False])
+    # must NOT emit a spurious ref_get / ReadEffect on undischarged dst_ref.
+    sem_only_discharged = state_discharge.discharge_state(
+        dyn_jaxpr,
+        should_discharge=[False, False, True, False, False],
+        strip_memory_space=True,
+    )
+    self.assertEmpty(sem_only_discharged.effects)
+    self.assertIsInstance(sem_only_discharged.invars[1].aval, state.AbstractRef)
+
+    # Discharge with multiref dst_ref (dynamic branch slice sizes).
+    dst2_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 16), jnp.bfloat16), tpu_core.MemorySpace.VMEM
+    )
+    sel_dst_jaxpr = jax.make_jaxpr(
+        lambda s, d0, d1, sems, sel, n0, n1: pltpu.wait_dma_batch(
+            pl.select_ref(
+                sel, d0.at[pl.ds(0, n0), :], d1.at[pl.ds(0, n1), :]
+            ),
+            pl.select_ref(
+                sel, d0.at[pl.ds(0, n0), :], d1.at[pl.ds(0, n1), :]
+            ),
+            sems.at[0],
+        )
+    )(
+        src_aval, dst_aval, dst2_aval, sem1d_aval, i32_aval, i32_aval, i32_aval
+    ).jaxpr
+    discharged_sel_dst = state_discharge.discharge_state(
+        sel_dst_jaxpr,
+        should_discharge=[True, True, True, True, False, False, False],
+        strip_memory_space=True,
+    )
+    _, _, _, sem_sel_after = jax_core.eval_jaxpr(
+        discharged_sel_dst,
+        discharged_sel_dst.consts,
+        zeros,
+        zeros,
+        zeros,
+        sem1d_init,
+        jnp.int32(1),
+        jnp.int32(2),
+        jnp.int32(5),
+    )
+    # Branch 1 selected: 5 * 16 = 80 elements subtracted from slot 0.
+    np.testing.assert_array_equal(
+        sem_sel_after, np.array([20, 100, 100, 100], dtype=np.int16)
+    )
+
+    # Multiref semaphore: should_discharge=False on semaphore succeeds cleanly;
+    # should_discharge=True on semaphore raises NotImplementedError.
+    sel_sem_jaxpr = jax.make_jaxpr(
+        lambda s, d, sems, sel: pltpu.wait_dma_batch(
+            s, d, pl.select_ref(sel, sems.at[0], sems.at[1])
+        )
+    )(src_aval, dst_aval, sem1d_aval, i32_aval).jaxpr
+    partial_sel_sem = state_discharge.discharge_state(
+        sel_sem_jaxpr,
+        should_discharge=[True, True, False, False],
+        strip_memory_space=True,
+    )
+    self.assertEmpty(partial_sel_sem.eqns)
+    with self.assertRaisesRegex(NotImplementedError, 'multiref semaphore'):
+      state_discharge.discharge_state(
+          sel_sem_jaxpr,
+          should_discharge=[True, True, True, False],
+          strip_memory_space=True,
+      )
+
+  @parameterized.parameters('on_wait', 'eager')
+  def test_interpret_dynamic_sem_select_ref_and_races(self, dma_mode):
+    def kernel(
+        x_hbm, meta_ref, o_hbm, vmem0, vmem1, dma_sems, reg_sems2d
+    ):
+      slot = meta_ref[0]
+      n0 = meta_ref[1]
+      n1 = meta_ref[2]
+      amt = meta_ref[3]
+
+      # Zero-row dynamic slice wait and zero-count wait on fresh unsignaled
+      # semaphores must both be safe no-ops even with detect_races=True.
+      zero_slice = vmem0.at[pl.ds(0, meta_ref[4]), :]
+      pltpu.wait_dma_batch(zero_slice, zero_slice, dma_sems.at[slot])
+      pltpu.wait_dma_batch(x_hbm, vmem0, reg_sems2d.at[0, 0], amount=0)
+
+      # Start two 4-row DMAs onto dynamically indexed semaphore slot 1.
+      def _scan_body(carry, idx):
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(idx * 4, 4), :],
+            vmem1.at[pl.ds(idx * 4, 4), :],
+            dma_sems.at[slot],
+        ).start()
+        return carry, None
+
+      jax.lax.scan(_scan_body, None, jnp.arange(2, dtype=jnp.int32))
+
+      # Wait using multiref dst (dynamic branch sizes) + multiref semaphore.
+      sel_dst = pl.select_ref(
+          slot, vmem0.at[pl.ds(0, n0), :], vmem1.at[pl.ds(0, n1), :]
+      )
+      sel_dma_sem = pl.select_ref(slot, dma_sems.at[0], dma_sems.at[1])
+      pltpu.wait_dma_batch(sel_dst, sel_dst, sel_dma_sem)
+
+      # Signal and wait on dynamic 2D regular semaphore + select_ref via
+      # while_loop and pl.when.
+      def _cond(i):
+        return i < amt
+
+      def _body(i):
+        pl.semaphore_signal(reg_sems2d.at[slot, 1], 1)
+        return i + 1
+
+      jax.lax.while_loop(_cond, _body, jnp.int32(0))
+      sel_reg_sem = pl.select_ref(
+          slot, reg_sems2d.at[0, 1], reg_sems2d.at[1, 1]
+      )
+      @pl.when(amt > 0)
+      def _wait_reg():
+        pltpu.wait_dma_batch(x_hbm, vmem1, sel_reg_sem, amount=amt)
+
+      pltpu.make_async_copy(vmem1, o_hbm, dma_sems.at[0]).start()
+      pltpu.wait_dma_batch(vmem1, o_hbm, dma_sems.at[0])
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    meta = jnp.array([1, 2, 8, 3, 0], dtype=jnp.int32)
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.float32),
+            pltpu.VMEM((8, 128), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.REGULAR((2, 2)),
+        ],
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode=dma_mode, detect_races=True
+        ),
+    )(x, meta)
+    np.testing.assert_array_equal(out, x)
+
+  def test_interpret_subbyte_dtypes_and_bitcast_scaling(self):
+    # Direct unit checks on _scaled_dma_wait_bytes across subbyte & byte dtypes.
+    scale = mosaic_interpret._scaled_dma_wait_bytes
+    self.assertEqual(scale(1024, jnp.dtype(jnp.int4), jnp.dtype(jnp.int4)),
+                     1024)
+    self.assertEqual(scale(128, jnp.dtype(jnp.int4), jnp.dtype(jnp.uint32)),
+                     1024)
+    self.assertEqual(scale(1024, jnp.dtype(jnp.uint32), jnp.dtype(jnp.int4)),
+                     512)
+    self.assertEqual(scale(512, jnp.dtype(jnp.int4), jnp.dtype(jnp.int8)),
+                     1024)
+    self.assertEqual(scale(1024, jnp.dtype(jnp.uint4), jnp.dtype(jnp.uint4)),
+                     1024)
+    self.assertEqual(
+        scale(128, jnp.dtype(jnp.float4_e2m1fn), jnp.dtype(jnp.uint32)), 1024
+    )
+    self.assertEqual(scale(1024, jnp.dtype(jnp.bool_), jnp.dtype(jnp.bool_)),
+                     1024)
+    self.assertEqual(scale(512, jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.uint32)),
+                     2048)
+
+    # End-to-end interpret: int4 DMA waited via bitcast(uint32), and uint32 DMA
+    # waited via bitcast(int4).
+    def kernel_i4(x_hbm, o_hbm, vmem_i4, dma_sem):
+      pltpu.make_async_copy(x_hbm, vmem_i4, dma_sem).start()
+      u32_view = vmem_i4.bitcast(jnp.uint32)
+      pltpu.wait_dma_batch(u32_view, u32_view, dma_sem)
+      pltpu.make_async_copy(vmem_i4, o_hbm, dma_sem).start()
+      pltpu.wait_dma_batch(vmem_i4, o_hbm, dma_sem)
+
+    x_i4 = (jnp.arange(8 * 128, dtype=jnp.int32) % 7).astype(jnp.int4).reshape(
+        8, 128
+    )
+    out_i4 = pl.pallas_call(
+        kernel_i4,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int4),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.int4),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(x_i4)
+    np.testing.assert_array_equal(out_i4, x_i4)
+
+    def kernel_u32_to_i4(x_hbm, o_hbm, vmem_u32, dma_sem):
+      pltpu.make_async_copy(x_hbm, vmem_u32, dma_sem).start()
+      i4_view = vmem_u32.bitcast(jnp.int4)
+      pltpu.wait_dma_batch(i4_view, i4_view, dma_sem)
+      pltpu.make_async_copy(vmem_u32, o_hbm, dma_sem).start()
+      pltpu.wait_dma_batch(vmem_u32, o_hbm, dma_sem)
+
+    x_u32 = jnp.arange(8 * 128, dtype=jnp.uint32).reshape(8, 128)
+    out_u32 = pl.pallas_call(
+        kernel_u32_to_i4,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.uint32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((8, 128), jnp.uint32),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(x_u32)
+    np.testing.assert_array_equal(out_u32, x_u32)
+
+  def test_interpret_negative_runtime_amount_and_size_raise(self):
+    def bad_amount_kernel(x_hbm, cnt_ref, o_hbm, vmem_buf, reg_sem):
+      pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sem, amount=cnt_ref[0])
+      pltpu.sync_copy(x_hbm, o_hbm)
+
+    x = jnp.zeros((8, 128), dtype=jnp.float32)
+    with self.assertRaisesRegex(Exception, 'non-negative'):
+      pl.pallas_call(
+          bad_amount_kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[
+              pl.BlockSpec(memory_space=pltpu.HBM),
+              pl.BlockSpec(memory_space=pltpu.SMEM),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.SemaphoreType.REGULAR(()),
+          ],
+          interpret=pltpu.InterpretParams(),
+      )(x, jnp.array([-1], dtype=jnp.int32))
+
+    def bad_size_kernel(x_hbm, rows_ref, o_hbm, vmem_buf, dma_sem):
+      bad_slice = vmem_buf.at[pl.ds(0, rows_ref[0]), :]
+      pltpu.wait_dma_batch(bad_slice, bad_slice, dma_sem)
+      pltpu.sync_copy(x_hbm, o_hbm)
+
+    with self.assertRaisesRegex(Exception, 'non-negative'):
+      pl.pallas_call(
+          bad_size_kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[
+              pl.BlockSpec(memory_space=pltpu.HBM),
+              pl.BlockSpec(memory_space=pltpu.SMEM),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.SemaphoreType.DMA(()),
+          ],
+          interpret=pltpu.InterpretParams(),
+      )(x, jnp.array([-1], dtype=jnp.int32))
+
+  def test_lowering_dynamic_sem_select_ref_cache_and_errors(self):
+    def f(x, meta):
+      def kernel(x_hbm, meta_ref, o_hbm, vmem_buf, dma_sems, reg_sems):
+        slot = meta_ref[0]
+        amt = meta_ref[1]
+        pltpu.make_async_copy(x_hbm, vmem_buf, dma_sems.at[slot]).start()
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, dma_sems.at[slot])
+        # Second identical call exercises lowering cache hit.
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, dma_sems.at[slot])
+        # Dynamic indexed semaphore with static 0 and dynamic amount.
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sems.at[0], amount=0)
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, reg_sems.at[slot], amount=amt)
+        # Multiref semaphore via pl.select_ref for both wait_dma and sem_wait.
+        sel_dma = pl.select_ref(slot, dma_sems.at[0], dma_sems.at[1])
+        sel_reg = pl.select_ref(slot, reg_sems.at[0], reg_sems.at[1])
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, sel_dma)
+        pltpu.wait_dma_batch(x_hbm, vmem_buf, sel_reg, amount=amt)
+        # Nested @jax.jit helper + pl.when.
+        @jax.jit
+        def _helper(s, d, sem):
+          pltpu.wait_dma_batch(s, d, sem)
+
+        @pl.when(amt > 0)
+        def _guarded():
+          _helper(vmem_buf, o_hbm, dma_sems.at[0])
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[
+              pl.BlockSpec(memory_space=pltpu.HBM),
+              pl.BlockSpec(memory_space=pltpu.SMEM),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.SemaphoreType.DMA((2,)),
+              pltpu.SemaphoreType.REGULAR((2,)),
+          ],
+      )(x, meta)
+
+    asm = self._lower_to_mosaic_asm(
+        f,
+        jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+    )
+    self.assertNotIn('tpu.wait_dma2', asm)
+    self.assertGreaterEqual(asm.count('tpu.wait_dma '), 4)
+    self.assertGreaterEqual(asm.count('tpu.sem_wait '), 4)
+
+    # Cross-core CoreMemorySpace semaphore fails with a clear ValueError.
+    sc_mesh = mock.Mock()
+    sc_mesh.core_type = tpu_core.CoreType.SC_VECTOR_SUBCORE
+    sc_mesh.supported_memory_spaces = {tpu_core.MemorySpace.SEMAPHORE}
+    sc_sem_aval = state.AbstractRef(
+        jax_core.ShapedArray((), tpu_core.DMASemaphore()),
+        pl_core.CoreMemorySpace(tpu_core.MemorySpace.SEMAPHORE, sc_mesh),
+    )
+    src_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.HBM
+    )
+    dst_aval = state.AbstractRef(
+        jax_core.ShapedArray((8, 128), jnp.float32), tpu_core.MemorySpace.VMEM
+    )
+    flat_avals, tree = mosaic_primitives._dma_flatten(
+        src_aval, dst_aval, sc_sem_aval, None, None
+    )
+    fake_ctx = mock.Mock()
+    fake_ctx.lowering_context.kernel_type = tpu_core.CoreType.TC
+    fake_ctx.avals_in = flat_avals
+    fake_ctx.block_shapes = [(8, 128), (8, 128), ()]
+    with self.assertRaisesRegex(ValueError, 'attached to the local core'):
+      mosaic_lowering._dma_wait_batch_lowering_rule(
+          fake_ctx,
+          None,
+          None,
+          None,
+          tree=tree,
+          device_id_type=mosaic_primitives.primitives.DeviceIdType.MESH,
+          has_amount=False,
+      )
+    fake_ctx_amt = mock.Mock()
+    fake_ctx_amt.lowering_context.kernel_type = tpu_core.CoreType.TC
+    fake_ctx_amt.avals_in = [*flat_avals, jax_core.ShapedArray((), jnp.int32)]
+    fake_ctx_amt.block_shapes = [(8, 128), (8, 128), (), ()]
+    with self.assertRaisesRegex(ValueError, 'attached to the local core'):
+      mosaic_lowering._dma_wait_batch_lowering_rule(
+          fake_ctx_amt,
+          None,
+          None,
+          None,
+          None,
+          tree=tree,
+          device_id_type=mosaic_primitives.primitives.DeviceIdType.MESH,
+          has_amount=True,
+      )
+
+    # Subbyte int4 bitcast(uint32) lowers cleanly to verified tpu.wait_dma.
+    def f_i4(x_i4):
+      def kernel(x_hbm, o_hbm, vmem_i4, dma_sem):
+        pltpu.make_async_copy(x_hbm, vmem_i4, dma_sem).start()
+        u32_view = vmem_i4.bitcast(jnp.uint32)
+        pltpu.wait_dma_batch(u32_view, u32_view, dma_sem)
+        pltpu.make_async_copy(vmem_i4, o_hbm, dma_sem).start()
+        pltpu.wait_dma_batch(vmem_i4, o_hbm, dma_sem)
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((64, 128), jnp.int4),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          scratch_shapes=[
+              pltpu.VMEM((64, 128), jnp.int4),
+              pltpu.SemaphoreType.DMA(()),
+          ],
+      )(x_i4)
+
+    asm_i4 = self._lower_to_mosaic_asm(
+        f_i4, jax.ShapeDtypeStruct((64, 128), jnp.int4)
+    )
+    self.assertEqual(asm_i4.count('tpu.wait_dma '), 2)
+
+    # SparseCore lowering has no rule registered (fails cleanly).
+    self.assertNotIn(
+        mosaic_primitives.dma_wait_batch_p,
+        mosaic_lowering.lowering_rules[tpu_core.CoreType.SC_VECTOR_SUBCORE],
+    )
+    self.assertNotIn(
+        mosaic_primitives.dma_wait_batch_p,
+        mosaic_lowering.lowering_rules[tpu_core.CoreType.SC_SCALAR_SUBCORE],
+    )
 
 
 if __name__ == '__main__':

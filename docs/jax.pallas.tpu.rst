@@ -56,6 +56,7 @@ Communication
    make_async_copy
    make_async_remote_copy
    sync_copy
+   wait_dma_batch
 
 Matrix multiplication
 ---------------------
