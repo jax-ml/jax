@@ -40,7 +40,7 @@ from jax._src.hijax import HiPrim, call_hi_primitive_p, Static
 from jax._src.lax import lax as lax_internal
 from jax._src.lax import convolution as lax_convolution
 from jax._src.state import discharge
-from jax._src.state.types import AbstractRef
+from jax._src.state.types import AbstractRef, AccumEffect, WriteEffect
 from jax._src.traceback_util import api_boundary
 from jax._src import flattree as ft
 from jax._src.tree_util import (
@@ -1072,6 +1072,16 @@ class RematTraced(HiPrim):
       raise NotImplementedError(
           'Effects not supported in partial-eval of `checkpoint`/`remat`: '
           f'{disallowed}')
+    ref_write_effects = {
+        e for e in self.jaxpr.effects
+        if isinstance(e, (WriteEffect, AccumEffect)) and
+        (not isinstance(e.input.aval, AbstractRef) or
+         e.input.aval.kind != 'no_grad_no_remat')}
+    if ref_write_effects:
+      raise NotImplementedError(
+          'Mutating input or closed-over `Ref`s (without '
+          "`kind='no_grad_no_remat'`) is not supported in AD of "
+          f'`checkpoint`/`remat` under `jax_remat3`: {ref_write_effects}')
 
   @source_info_util.extend_name_stack('checkpoint')
   def expand(self, *args):

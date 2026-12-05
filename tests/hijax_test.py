@@ -4197,6 +4197,102 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
     self.assertAllClose(g_node.x, jnp.sum(ys, axis=0))
     self.assertAllClose(g_ys, jnp.broadcast_to(node.x, ys.shape))
 
+  def test_remat_external_ref_ad_not_implemented(self):
+    # WriteEffect with auxiliary output (closed-over Ref).
+    def write_with_aux(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      @jax.remat
+      def block(y):
+        ref[...] = jnp.sin(y)
+        return y + 2
+      z = block(x)
+      return jax.freeze(ref), z
+
+    for fn in [jax.value_and_grad(write_with_aux, has_aux=True),
+               jax.jit(jax.value_and_grad(write_with_aux, has_aux=True))]:
+      with self.assertRaisesRegex(NotImplementedError, 'jax_remat3'):
+        fn(5.0)
+
+    # WriteEffect with no return value.
+    def write_only(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      @jax.remat
+      def block(y):
+        ref[...] = jnp.sin(y)
+      block(x)
+      return jax.freeze(ref)
+
+    for fn in [jax.value_and_grad(write_only),
+               jax.jit(jax.value_and_grad(write_only))]:
+      with self.assertRaisesRegex(NotImplementedError, 'jax_remat3'):
+        fn(5.0)
+
+    # AccumEffect.
+    def addupdate_only(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      @jax.remat
+      def block(y):
+        ref.addupdate(jnp.sin(y))
+      block(x)
+      return jax.freeze(ref)
+
+    with self.assertRaisesRegex(NotImplementedError, 'AccumEffect'):
+      jax.grad(addupdate_only)(5.0)
+
+    # ReadEffect + WriteEffect (read-modify-write on input Ref), under both
+    # vjp and linearize.
+    @jax.remat
+    def step(ref, x):
+      ref[...] = jnp.sin(ref[...] * x)
+
+    with self.assertRaisesRegex(NotImplementedError, 'jax_remat3'):
+      jax.vjp(step, jax.new_ref(jnp.float32(1.2)), jnp.float32(0.7))
+    with self.assertRaisesRegex(NotImplementedError, 'jax_remat3'):
+      jax.linearize(step, jax.new_ref(jnp.float32(1.2)), jnp.float32(0.7))
+
+    # Policy everything_saveable is also guarded.
+    def write_saveable(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      @partial(jax.remat, policy=jax.checkpoint_policies.everything_saveable)
+      def block(y):
+        ref[...] = jnp.sin(y)
+      block(x)
+      return jax.freeze(ref)
+
+    with self.assertRaisesRegex(NotImplementedError, 'jax_remat3'):
+      jax.grad(write_saveable)(5.0)
+
+  def test_remat_ref_supported_cases(self):
+    # kind='no_grad_no_remat' external Ref stays supported.
+    x_ref = jax.new_ref(1.0, kind='no_grad_no_remat')
+    @jax.remat
+    def f(y):
+      out = y * x_ref[...]
+      x_ref[...] += 1.0
+      return out
+    g = jax.grad(f)(2.0)
+    self.assertAllClose(x_ref[...], 2.0)
+    self.assertAllClose(g, 1.0)
+
+    # Internal Ref created inside remat stays supported.
+    @jax.remat
+    def internal_rmw(x):
+      ref = jax.new_ref(x)
+      ref[...] = jnp.sin(ref[...])
+      return jax.freeze(ref)
+    val, grad = jax.value_and_grad(internal_rmw)(1.2)
+    self.assertAllClose((val, grad), (jnp.sin(1.2), jnp.cos(1.2)))
+
+    # Non-AD execution with an external Ref stays supported.
+    def non_ad(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      @jax.remat
+      def block(y):
+        ref[...] = jnp.sin(y)
+      block(x)
+      return jax.freeze(ref)
+    self.assertAllClose(jax.jit(non_ad)(1.2), jnp.sin(1.2))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
