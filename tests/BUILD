@@ -1243,6 +1243,7 @@ jax_multiplatform_test(
             "notsan",  # Times out.
         ],
         "cpu": [
+            "cpu:4",
             "noasan",
             "nomsan",
             "notsan",  # Times out.
