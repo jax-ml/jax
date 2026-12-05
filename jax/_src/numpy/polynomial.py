@@ -381,7 +381,11 @@ def poly(seq_of_zeros: ArrayLike) -> Array:
 
   a = ones((1,), dtype=dt)
   for k in range(len(seq_of_zeros_arr)):
-    a = convolve(a, array([1, -seq_of_zeros_arr[k]], dtype=dt), mode='full')
+    # Multiply directly by (x - r) instead of calling convolve(), which lowers
+    # to cuDNN convolutions on GPU where autotuning can pick an FFT engine and
+    # leak O(max(|a|) * eps) roundoff into small leading coefficients.
+    ra = seq_of_zeros_arr[k] * a
+    a = concatenate((a[:1], a[1:] - ra[:-1], -ra[-1:]))
 
   return a
 

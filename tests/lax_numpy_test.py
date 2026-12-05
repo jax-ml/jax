@@ -1495,6 +1495,15 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np.poly, jnp.poly, args_maker, check_dtypes=False, tol=tol)
     self._CompileAndCheck(jnp.poly, args_maker, check_dtypes=True, rtol=tol, atol=tol)
 
+  def testPolyHighDynamicRange(self):
+    # Regression test: avoid cuDNN FFT convolution roundoff leaking from large
+    # trailing coefficients (~1e10) into small leading coefficients (a[0] = 1).
+    roots = np.array([10.0 + 1.0j, 10.0 - 1.0j] * 5, dtype=np.complex64)
+    actual = jnp.poly(roots)
+    expected = np.poly(roots)
+    self.assertEqual(actual[0], 1.0 + 0.0j)
+    self.assertAllClose(actual, expected, check_dtypes=False, rtol=1e-5, atol=1e-5)
+
   @jtu.sample_product(
     dtype=default_dtypes,
     a_shape=[(0,), *one_dim_array_shapes],
