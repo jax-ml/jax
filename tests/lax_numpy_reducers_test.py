@@ -953,6 +953,15 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
                             tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, rtol=tol)
 
+  @jtu.sample_product(
+    op=["quantile", "nanquantile"],
+    q=[0, 1, np.array([0, 1], dtype=np.int32), True],
+  )
+  def testQuantileIntegerQ(self, op, q):
+    a = jnp.arange(20, dtype=jnp.float32).reshape(5, 4)
+    with self.assertRaisesRegex(TypeError, "q to be a floating-point value"):
+      getattr(jnp, op)(a, q, axis=0)
+
   @unittest.skipIf(not config.enable_x64.value, "test requires X64")
   @jtu.run_on_devices("cpu")  # test is for CPU float64 precision
   def testPercentilePrecision(self):
