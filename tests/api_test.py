@@ -65,7 +65,7 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
-from jax._src.lib import jaxlib_extension_version
+from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -1592,6 +1592,27 @@ class JitTest(jtu.BufferDonationTestCase):
     for _ in range(3):
       _ = f(x)
     self.assertEqual(f._cache_size(), 1)
+
+  @jtu.sample_product(dtype=jtu.dtypes.numeric)
+  @unittest.skipIf(
+      xla_version < 96,
+      "Requires xla_version >= 96",
+  )
+  def test_jit_non_native_byte_order(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42712
+    native = np.array([1, 3], dtype=dtype)
+    swapped = native.astype(native.dtype.newbyteorder('S'))
+
+    f_cold = jit(lambda x: x)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_cold(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
+    f_warm = jit(lambda x: x)
+    _ = f_warm(native)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_warm(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
 
   def test_jit_nan_times_zero(self):
     # https://github.com/jax-ml/jax/issues/4780
