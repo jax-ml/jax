@@ -2505,6 +2505,23 @@ jax_py_test(
 )
 
 jax_multiplatform_test(
+    name = "xla_debug_log_test",
+    srcs = ["xla_debug_log_test.py"],
+    disable_configs = [
+        "tpu_v2",
+        "tpu_v3",
+        "tpu_v3_x4",
+        "tpu_v3_x4_compilation_cache",
+    ],
+    enable_backends = ["tpu"],
+    tags = ["multiaccelerator"],
+    deps = ["//jax/_src:xla_debug_log"] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "xla_metadata_test",
     srcs = ["xla_metadata_test.py"],
     deps = ["//jax/experimental:xla_metadata"] + py_deps("absl/testing"),
