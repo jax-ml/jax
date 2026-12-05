@@ -1749,7 +1749,10 @@ def _handle_transforms[T: (ir.Value, tcgen05.TMEMRef)](
 ) -> tuple[T, state_types.AbstractRef, Sequence[state_types.Transform]]:
   scratch_transforms = ctx.module_ctx.scratch_transforms.get(ref, ())
   if isinstance(scratch_transforms, dict):
-    assert isinstance(transforms[0], gpu_core.ExtractAliasedRef)
+    if not transforms or not isinstance(
+        transforms[0], gpu_core.ExtractAliasedRef
+    ):
+      raise ValueError("RefUnion must be unpacked before use.")
     scratch_transforms = scratch_transforms[transforms[0]]
 
   # Before we handle other transforms, we resolve any possible leading

@@ -4141,21 +4141,39 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     expected = x.astype(large_ty)
     np.testing.assert_array_equal(kernel(x), expected)
 
-  def test_assigning_to_ref_union_raises(self):
+  def test_ref_union_invalid_leaves_raises(self):
+    ref = plgpu.SMEM((128,), jnp.float32)
+    for bad_args in (
+        (plgpu.RefUnion(ref), ref),
+        (plgpu.Barrier(),),
+        (plgpu.SemaphoreType.REGULAR((1,)),),
+    ):
+      with self.assertRaisesRegex(TypeError, "GPUMemoryRefs"):
+        plgpu.RefUnion(*bad_args)
+
+  @parameterized.parameters(
+      ("assign", "can't be assigned to"),
+      ("getitem_ellipsis", "unpack the union"),
+      ("store", "RefUnion must be unpacked"),
+  )
+  def test_unpacked_ref_union_raises(self, op, error_regex):
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct([128], jnp.float32),
-        in_specs=[pl.BlockSpec((128,))],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
         scratch_shapes=[plgpu.RefUnion(plgpu.SMEM((128,), jnp.float32))],
     )
-    def kernel(x_ref, o_ref128, aliased_ref):
-      aliased_ref[...] = x_ref[...] + 1
-      plgpu.commit_smem()
-      plgpu.copy_smem_to_gmem(aliased_ref, o_ref128)
+    def kernel(o_ref, aliased_ref):
+      del o_ref
+      if op == "assign":
+        aliased_ref[...] = jnp.zeros((128,), jnp.float32)
+      elif op == "getitem_ellipsis":
+        _ = aliased_ref[...]
+      elif op == "store":
+        plgpu.store(aliased_ref, jnp.zeros((128,), jnp.float32))
 
-    with self.assertRaisesRegex(ValueError, "can't be assigned to"):
-      kernel(jnp.arange(128).astype(jnp.float32))
+    with self.assertRaisesRegex(ValueError, error_regex):
+      kernel()
 
   def test_loading_from_ref_union_works(self):
     @functools.partial(
@@ -7116,6 +7134,29 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         jax.random.key(0), shape=(128, 512), dtype=jnp.float16)
     expected = jnp.concatenate([x[:, 0:256] + 1, x[:, 256:512] + 2], axis=1)
     np.testing.assert_array_equal(kernel(x), expected)
+
+  def test_tmem_ref_union_collective_validation(self):
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32),
+        cluster=(2,),
+        cluster_names=("x",),
+        scratch_types=dict(
+            acc_union=plgpu.RefUnion(
+                plgpu.TMEM((128, 128), jnp.float32, collective=False)
+            ),
+            a_smem=plgpu.SMEM((128, 64), jnp.float16),
+            b_smem=plgpu.SMEM((64, 64), jnp.float16),
+        ),
+    )
+    def kernel(o_ref, acc_union, a_smem, b_smem):
+      del o_ref
+      [acc_ref] = acc_union
+      plgpu.tcgen05_mma(acc_ref, a_smem, b_smem, collective_axis="x")
+
+    with self.assertRaisesRegex(
+        ValueError, "Accumulator Ref must be collective"
+    ):
+      kernel()
 
   @parameterized.parameters(
       plgpu.Layout.TCGEN05, plgpu.Layout.TCGEN05_TMEM_NATIVE

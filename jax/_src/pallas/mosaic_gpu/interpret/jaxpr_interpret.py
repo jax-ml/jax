@@ -212,8 +212,11 @@ def resolve_ref(
   """
   if not isinstance(aval, mosaic_gpu_core.AbstractRefUnion):
     return allocation_key_as_array, transforms
+  if not transforms or not isinstance(
+      transforms[0], mosaic_gpu_core.ExtractAliasedRef
+  ):
+    raise ValueError("RefUnion must be unpacked before use.")
   extract, *rest = transforms
-  assert isinstance(extract, mosaic_gpu_core.ExtractAliasedRef), transforms
   slot = [m.transforms[0] for m in union_members(aval)].index(extract)
   return allocation_key_as_array[slot], tuple(rest)
 

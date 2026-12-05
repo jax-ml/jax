@@ -2773,7 +2773,21 @@ def _tcgen05_mma_abstract_eval(acc, a, b, accumulate,
                                arrive,
                                scaled,
                                sparse):
-  del accumulate, acc_transforms_tree, a_transforms_tree, b_transforms_tree, barrier_transforms_tree
+  del accumulate, b_transforms_tree, barrier_transforms_tree
+
+  transforms_offset = int(arrive) + (2 if scaled else 0) + int(sparse)
+  acc_transforms_leaves, a_transforms_leaves, _ = util.split_list(
+      barrier_scales_and_transforms_leaves[transforms_offset:],
+      [acc_transforms_tree.num_leaves, a_transforms_tree.num_leaves],
+  )
+  acc = state.transform_type(
+      acc_transforms_tree.unflatten(acc_transforms_leaves), acc
+  )
+  a = state.transform_type(
+      a_transforms_tree.unflatten(a_transforms_leaves), a
+  )
+  assert isinstance(acc, state_types.AbstractRef)
+  assert isinstance(a, state_types.AbstractRef)
 
   if acc.memory_space != gpu_core.TMEM:
     raise ValueError("Accumulator must be a TMEM Ref.")

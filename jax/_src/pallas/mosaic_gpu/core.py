@@ -625,6 +625,11 @@ class AbstractRefUnion(state.AbstractRef):
     return iter(flatten_ref_union(tracer))
 
   def _getitem(self, tracer, idx):
+    if not isinstance(idx, (int, slice)):
+      raise ValueError(
+          "Ref unions only support integer or slice indexing; unpack the union"
+          " first."
+      )
     return flatten_ref_union(tracer)[idx]
 
   def _setitem(self, tracer, idx, value):
@@ -696,6 +701,9 @@ class RefUnion:
     ref_leaves = jax.tree.leaves(refs)
     if not ref_leaves:
       raise ValueError("RefUnion must contain at least one ref.")
+    for ref in ref_leaves:
+      if not isinstance(ref, GPUMemoryRef):
+        raise TypeError(f"RefUnion leaves must be GPUMemoryRefs, got {ref!r}.")
     memory_space = ref_leaves[0].memory_space
     if any(ref.memory_space != memory_space for ref in ref_leaves):
       raise ValueError(
