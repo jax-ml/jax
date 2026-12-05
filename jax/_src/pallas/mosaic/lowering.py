@@ -4812,6 +4812,80 @@ def _clamp_lowering_rule(ctx: LoweringRuleContext, min, operand, max):
   return lower_fun(_clamp)(ctx, min, operand, max)
 
 
+def _is_bool_value(val: ir.Value) -> bool:
+  """Returns whether a value is a boolean scalar or vector."""
+  if not isinstance(val, ir.Value):
+    return False
+  val_type = val.type
+  if isinstance(val_type, ir.IntegerType):
+    return val_type.width == 1
+  if isinstance(val_type, ir.VectorType):
+    element_type = val_type.element_type
+    return (
+        isinstance(element_type, ir.IntegerType)
+        and element_type.width == 1
+    )
+  return False
+
+
+def _bool_carry_to_int(val: ir.Value) -> ir.Value:
+  """Converts a boolean loop-carried value to int32."""
+  int32_type = ir.IntegerType.get_signless(32)
+  if isinstance(val.type, ir.VectorType):
+    int_type = ir.VectorType.get(val.type.shape, int32_type)
+  else:
+    int_type = int32_type
+  return arith.extui(int_type, val)
+
+
+def _int_carry_to_bool(val: ir.Value) -> ir.Value:
+  """Converts an int32 loop-carried value back to a boolean value."""
+  int_type = val.type
+  bool_type = ir.IntegerType.get_signless(1)
+  if isinstance(int_type, ir.VectorType):
+    bool_type = ir.VectorType.get(int_type.shape, bool_type)
+  const_zero = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
+  if isinstance(int_type, ir.VectorType):
+    zeros = arith.constant(
+        int_type, ir.DenseElementsAttr.get_splat(int_type, const_zero)
+    )
+  else:
+    zeros = arith.constant(int_type, const_zero)
+  return arith.cmpi(arith.CmpIPredicate.ne, val, zeros)
+
+
+def _bool_loop_carry_mask(vals: Sequence[ir.Value]) -> list[bool]:
+  """Marks the boolean values in a list of loop-carried values."""
+  return [_is_bool_value(val) for val in vals]
+
+
+def _loop_carries_to_int(
+    vals: Sequence[ir.Value], is_bool: Sequence[bool]
+) -> list[ir.Value]:
+  """Carries boolean loop-carried values as int32 through a loop.
+
+  Mosaic cannot legalize a boolean value carried through scf.for or
+  scf.while: the loop's structural type conversion unrolls a carried mask
+  as a vector of 1-bit elements instead of keeping its 32-bit mask layout,
+  so the types in the loop body no longer agree. Carrying the value as
+  int32 (the type booleans already use in memrefs) avoids this.
+  """
+  return [
+      _bool_carry_to_int(val) if b else val
+      for val, b in zip(vals, is_bool)
+  ]
+
+
+def _loop_carries_to_bool(
+    vals: Sequence[ir.Value], is_bool: Sequence[bool]
+) -> list[ir.Value]:
+  """Converts int32 loop-carried values back to boolean values."""
+  return [
+      _int_carry_to_bool(val) if b else val
+      for val, b in zip(vals, is_bool)
+  ]
+
+
 def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
                              jaxpr: jax_core.Jaxpr, start: int | ir.Value,
                              num_steps: int | ir.Value, consts, *args,
@@ -4955,6 +5029,8 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
 
   if has_main:
     step_val = ir_constant(unroll, mlir_type=_dtype_to_ir_type(jnp.int32))
+    is_bool_carry = _bool_loop_carry_mask(args)
+    args = _loop_carries_to_int(args, is_bool_carry)
     main_for_op = scf.ForOp(lbd, main_ubd, step_val, args)
     if unroll_attr is not None:
       main_for_op.attributes["tpu.late_unroll"] = unroll_attr
@@ -4962,7 +5038,7 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
       iv = main_for_op.induction_variable
       inner_args = main_for_op.inner_iter_args
 
-      loop_args = inner_args
+      loop_args = _loop_carries_to_bool(inner_args, is_bool_carry)
       for step_idx in range(unroll):
         if step_idx == 0:
           actual_i = iv
@@ -4972,8 +5048,8 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
               ir_constant(step_idx, mlir_type=_dtype_to_ir_type(jnp.int32)),
           )
         loop_args = _run_body(actual_i, loop_args)
-      scf.yield_(loop_args)
-    args = main_for_op.results
+      scf.yield_(_loop_carries_to_int(loop_args, is_bool_carry))
+    args = _loop_carries_to_bool(main_for_op.results, is_bool_carry)
 
   if has_static_remainder:
     for i in range(remainder):
@@ -4987,13 +5063,17 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
 
   elif has_dynamic_remainder:
     one_val = ir_constant(1, mlir_type=_dtype_to_ir_type(jnp.int32))
+    is_bool_carry = _bool_loop_carry_mask(args)
+    args = _loop_carries_to_int(args, is_bool_carry)
     rem_for_op = scf.ForOp(main_ubd, ubd, one_val, args)
     with ir.InsertionPoint(rem_for_op.body):
       iv = rem_for_op.induction_variable
       inner_args = rem_for_op.inner_iter_args
-      inner_out = _run_body(iv, inner_args)
-      scf.yield_(inner_out)
-    args = rem_for_op.results
+      inner_out = _run_body(
+          iv, _loop_carries_to_bool(inner_args, is_bool_carry)
+      )
+      scf.yield_(_loop_carries_to_int(inner_out, is_bool_carry))
+    args = _loop_carries_to_bool(rem_for_op.results, is_bool_carry)
 
   return args
 
@@ -5112,12 +5192,17 @@ def _while_lowering_rule(
   cond_const_block_shapes, body_const_block_shapes, carry_block_shapes = (
       split_list(ctx.block_shapes, [cond_nconsts, body_nconsts])
   )
+  is_bool_carry = _bool_loop_carry_mask(carry)
+  carry = _loop_carries_to_int(carry, is_bool_carry)
   carry_types = [a.type for a in carry]
   while_op = scf.WhileOp(carry_types, carry)
 
   before_block = while_op.before.blocks.append(*carry_types)
   with ir.InsertionPoint.at_block_begin(before_block):
-    cond_args = [*cond_consts, *before_block.arguments]
+    cond_args = [
+        *cond_consts,
+        *_loop_carries_to_bool(before_block.arguments, is_bool_carry),
+    ]
     [cond] = jaxpr_subcomp(
         ctx.lowering_context.replace(
             block_shapes=[*cond_const_block_shapes, *carry_block_shapes]
@@ -5129,7 +5214,10 @@ def _while_lowering_rule(
 
   after_block = while_op.after.blocks.append(*carry_types)
   with ir.InsertionPoint.at_block_begin(after_block):
-    body_args = [*body_consts, *after_block.arguments]
+    body_args = [
+        *body_consts,
+        *_loop_carries_to_bool(after_block.arguments, is_bool_carry),
+    ]
     loop_out = jaxpr_subcomp(
         ctx.lowering_context.replace(
             block_shapes=[*body_const_block_shapes, *carry_block_shapes],
@@ -5138,8 +5226,8 @@ def _while_lowering_rule(
         *body_args,
     )
     if loop_out:
-      scf.yield_(loop_out)
-  return list(while_op.results)
+      scf.yield_(_loop_carries_to_int(loop_out, is_bool_carry))
+  return _loop_carries_to_bool(while_op.results, is_bool_carry)
 
 
 @register_lowering_rule(lax.cond_p, kernel_types=[*tpu_core.CoreType])
