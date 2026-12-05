@@ -174,6 +174,57 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker)
     self._CompileAndCheck(lax_fun, args_maker)
 
+  def testLogSumExpZeroWeightJacobian(self):
+    # Regression for https://github.com/jax-ml/jax/issues/22398.
+    a = jnp.zeros(2)
+    b = jnp.array([1., 0.])
+    fun = lambda b: lsp_special.logsumexp(a, axis=0, b=b)
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jac(fun)(b), jnp.ones_like(b))
+      self.assertAllClose(jax.jit(jac(fun))(b), jnp.ones_like(b))
+
+  @jtu.sample_product(keepdims=[False, True], negative=[False, True])
+  @jax.numpy_rank_promotion('allow')
+  def testLogSumExpZeroWeightMask(self, keepdims, negative):
+    a = jnp.log(jnp.array([1., 2., 3.]))
+    b = jnp.array([[2., 0., 1.], [1., 0., 1.]])
+    if negative:
+      b = -b
+    mask = jnp.array([[True, True, False], [True, True, True]])
+
+    def fun(a, b):
+      return lsp_special.logsumexp(a, axis=1, b=b, where=mask,
+                                   keepdims=keepdims, return_sign=True)[0]
+
+    def reference(a, b):
+      total = jnp.where(mask, b * jnp.exp(a), 0).sum(1, keepdims=keepdims)
+      return jnp.log(jnp.abs(total))
+
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jax.jit(jac(fun, argnums=(0, 1)))(a, b),
+                          jac(reference, argnums=(0, 1))(a, b))
+
+  def testLogSumExpZeroWeightNonfinite(self):
+    a = jnp.array([0., jnp.inf, jnp.nan, 1000.])
+    b = jnp.array([2., 0., 0., 0.])
+    fun = lambda a, b: lsp_special.logsumexp(a, b=b)
+    self.assertAllClose(fun(a, b), jnp.log(b[0]))
+    for jac in (jax.jacfwd, jax.jacrev):
+      with jax.debug_infs(True), jax.debug_nans(True):
+        da, db = jax.jit(jac(fun, argnums=(0, 1)))(a, b)
+      self.assertAllClose(da, jnp.array([1., 0., 0., 0.]))
+      self.assertAllClose(db, jnp.array([0.5, 0., 0., 0.]))
+    self.assertTrue(jnp.isnan(fun(jnp.array([0., jnp.nan]), jnp.ones(2))))
+
+  def testLogSumExpZeroWeightBfloat16(self):
+    dtype = jnp.bfloat16
+    a = jnp.array([0., 88.5, 89.], dtype=dtype)
+    b = jnp.array([1., 0., 0.], dtype=dtype)
+    fun = lambda b: lsp_special.logsumexp(a, b=b)
+    expected = jnp.stack([jnp.ones_like(a[0]), jnp.exp(a[1]), jnp.zeros_like(a[0])])
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jax.jit(jac(fun))(b), expected)
+
   def testLogSumExpOnes(self):
     # Regression test for https://github.com/jax-ml/jax/issues/7390
     args_maker = lambda: [np.ones(4, dtype='float32')]
