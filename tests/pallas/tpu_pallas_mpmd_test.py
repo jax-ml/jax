@@ -32,6 +32,7 @@ from jax._src.lib.mlir import ir
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.state import primitives as state_primitives
 from jax.experimental import pallas as pl
+from jax.experimental import topologies
 from jax.experimental.pallas import fuser
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
@@ -576,6 +577,34 @@ class MpmdTest(PallasSCTest):
     x = jnp.arange(4 * 8 * 128, dtype=jnp.int32).reshape((4, 8, 128))
     out = f(x, 1)
     np.testing.assert_array_equal(out[0], x[1])
+
+  def test_kernel_read_only_pinned_ref(self):
+    # https://github.com/jax-ml/jax/issues/43192
+    device = topologies.get_topology_desc(
+        platform="tpu", topology_name="tpu7x:2x2x1"
+    ).devices[0]
+    mesh = jax.sharding.Mesh([device], ("d",))
+    x = jax.ShapeDtypeStruct(
+        (8, 128),
+        jnp.int32,
+        sharding=jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec()
+        ),
+    )
+    copy = pl.kernel(
+        lambda src, dst: pltpu.sync_copy(src, dst),
+        out_type=(),
+        mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
+    )
+
+    def f(a, b):
+      src = jax.new_ref(a, pin=True)
+      dst = jax.new_ref(b, pin=True)
+      copy(src, dst)
+      return jax.freeze(src), jax.freeze(dst)
+
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+      jax.jit(f).lower(x, x).compile()
 
   @parameterized.product(use_tc_tiling=[False, True],
                          scratch_structure=[tuple, dict])
