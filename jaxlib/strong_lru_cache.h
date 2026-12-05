@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef JAXLIB_STRONG_LRU_CACHE_H_
 #define JAXLIB_STRONG_LRU_CACHE_H_
 
+#include <Python.h>
+
 #include <cstddef>
 #include <optional>
 #include <utility>
@@ -28,14 +30,57 @@ limitations under the License.
 
 namespace jax {
 
-// StrongKeyView is used for heterogeneous lookup in Call to avoid copies on
-// hits. It uses value comparison for context and args, which may release the
-// GIL.
+// Returns true if `a` and `b` are pointer-identical, or if both are exact
+// Python tuples of the same length with pointer-identical elements.
+// Sound because PyObject_RichCompareBool(x, x, Py_EQ) is always true; avoids
+// Python __eq__ and refcount churn on freshly built tuples.
+inline bool FastObjectPointerEqual(PyObject* a, PyObject* b) {
+  if (a == b) return true;
+  if (PyTuple_CheckExact(a) && PyTuple_CheckExact(b)) {
+    Py_ssize_t n = PyTuple_GET_SIZE(a);
+    if (n != PyTuple_GET_SIZE(b)) return false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      if (PyTuple_GET_ITEM(a, i) != PyTuple_GET_ITEM(b, i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// StrongKeyView is a borrowed heterogeneous lookup key (referenced PyObjects
+// must outlive the lookup); value comparison may release locks.
 struct StrongKeyView {
-  nanobind::object context;
-  absl::Span<nanobind::object const> kwnames;
-  absl::Span<nanobind::object const> args;
+  PyObject* context;
+  absl::Span<PyObject* const> kwnames;
+  absl::Span<PyObject* const> args;
   const PyTreeDef* treedef;
+  size_t cached_hash;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const StrongKeyView& key) {
+    h = H::combine(std::move(h), nanobind::hash(nanobind::handle(key.context)));
+    for (PyObject* kwname : key.kwnames) {
+      h = H::combine(std::move(h), kwname);
+    }
+    for (PyObject* arg : key.args) {
+      h = H::combine(std::move(h), nanobind::hash(nanobind::handle(arg)));
+    }
+    if (key.treedef) {
+      h = H::combine(std::move(h), *key.treedef);
+    }
+    return h;
+  }
+};
+
+// FastStrongKeyView matches strictly by hash, null treedef, and pointer
+// identity; it never calls Python __eq__ or Py_DECREF, so it cannot release
+// locks or mutate the map.
+struct FastStrongKeyView {
+  PyObject* context;
+  absl::Span<PyObject* const> kwnames;
+  absl::Span<PyObject* const> args;
   size_t cached_hash;
 };
 
@@ -85,23 +130,27 @@ class StrongKey {
   }
 
   struct SafeEqual {
-    // It is important that we take the keys by value not by reference because
-    // equal() may release locks, and per the contract of our hash map this may
-    // invalidate references.
-    bool operator()(StrongKey a, StrongKey b) const { return a == b; }
-    bool operator()(StrongKey a, const PointerStrongKey& b) const;
-    bool operator()(StrongKey a, const StrongKeyView& b) const;
+    // Takes keys by const reference for the identity fast path; copies `a`
+    // before Python __eq__ / PyTreeDef::operator==, which may release locks and
+    // invalidate references into map slots.
+    bool operator()(const StrongKey& a, const StrongKey& b) const;
+    bool operator()(const StrongKey& a, const PointerStrongKey& b) const;
+    bool operator()(const StrongKey& a, const StrongKeyView& b) const;
+    bool operator()(const StrongKey& a, const FastStrongKeyView& b) const;
   };
 
   struct CachedHash {
-    size_t operator()(StrongKey key) const { return key.cached_hash_; }
+    size_t operator()(const StrongKey& key) const { return key.cached_hash_; }
     size_t operator()(const PointerStrongKey& key) const;
     size_t operator()(const StrongKeyView& key) const {
       return key.cached_hash;
     }
+    size_t operator()(const FastStrongKeyView& key) const {
+      return key.cached_hash;
+    }
   };
 
-  nanobind::object context() const { return context_; }
+  const nanobind::object& context() const { return context_; }
   absl::Span<const nanobind::object> kwnames() const { return kwnames_; }
   absl::Span<const nanobind::object> args_span() const { return args_; }
   const PyTreeDef* treedef() const { return treedef_ ? &*treedef_ : nullptr; }

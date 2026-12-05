@@ -355,6 +355,7 @@ py_test(
     name = "weakref_lru_cache_test",
     srcs = ["weakref_lru_cache_test.py"],
     deps = [
+        ":_jax",
         ":weakref_lru_cache",
         ":xla_client",
     ] + py_deps([

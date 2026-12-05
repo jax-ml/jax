@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import gc
+import itertools
 import random
 import threading
 import time
@@ -21,6 +22,7 @@ import weakref
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from jax.jaxlib import _jax
 from jax.jaxlib import weakref_lru_cache
 
 
@@ -30,6 +32,68 @@ def _dummy_context_fn():
 
 def _dummy_target_fn(x):
   return x * 2
+
+
+def _counter():
+  it = itertools.count(1)
+  return lambda *_, **__: next(it)
+
+
+class _WRKey:
+  pass
+
+
+class _EqKey:
+  """Weakrefable key with configurable hash and equality."""
+
+  def __init__(self, val=0, *, h=None, eq=None):
+    self.val, self._h, self._eq = val, h, eq
+
+  def __hash__(self):
+    return hash(self.val) if self._h is None else self._h
+
+  def __eq__(self, other):
+    if self._eq is not None:
+      return self._eq(self, other)
+    return isinstance(other, _EqKey) and self.val == other.val
+
+
+class _WeakEqKey(_EqKey):
+  pass
+
+
+def _raise_eq(*_):
+  raise RuntimeError("eq failed")
+
+
+class _SlotEqCallable:
+  __slots__ = ()
+
+  def __hash__(self):
+    return 42
+
+  def __eq__(self, other):
+    return True
+
+  def __call__(self):
+    return None
+
+
+class _WeakEqCallable(_SlotEqCallable):
+  pass
+
+
+def _multi_cache(fn, weak_types):
+  reg = _jax.pytree.PyTreeRegistry(
+      enable_none=False,
+      enable_tuple=True,
+      enable_namedtuple=False,
+      enable_list=False,
+      enable_dict=True,
+  )
+  return weakref_lru_cache.multi_weakref_lru_cache(
+      lambda: None, fn, registry=reg, weak_types=set(weak_types)
+  )
 
 
 class WeakrefLRUCacheTest(parameterized.TestCase):
@@ -715,6 +779,161 @@ class WeakrefLRUCacheTest(parameterized.TestCase):
       if not released:
         release.release()
       t_slow.join()
+
+  def testNonWeakrefableKeyRejection(self):
+    # Cached weakrefable callable must not let non-weakrefable callable hit.
+    wc = _WeakEqCallable()
+    c1 = weakref_lru_cache.weakref_lru_cache(lambda: None, lambda x: 1, 2048)
+    self.assertEqual(c1(wc), 1)
+    with self.assertRaises(TypeError):
+      c1(_SlotEqCallable())
+    mc = _multi_cache(_counter(), weak_types=[])
+    self.assertEqual((mc(wc, 1), mc(wc, 1)), (1, 1))
+    for args in [
+        (_SlotEqCallable(), 1),
+        ((1, _SlotEqCallable()),),
+        ({"f": _SlotEqCallable()},),
+    ]:
+      with self.assertRaisesRegex(TypeError, "cannot create weak reference"):
+        mc(*args)
+    i = mc.cache_info()
+    self.assertEqual((i.hits, i.misses, i.currsize), (1, 1, 1))
+
+  def testTupleAndSubclassFastPath(self):
+    class UnequalTuple(tuple):
+      __eq__ = lambda self, other: False  # pylint: disable=unnecessary-lambda-assignment
+      __hash__ = tuple.__hash__
+
+    ctx_elem, wk, elem = object(), _WRKey(), object()
+    cache = weakref_lru_cache.weakref_lru_cache(
+        lambda: (ctx_elem, True, 7), _counter(), 4
+    )
+    dyn_kw = "".join(["k", "w"])
+    sub = UnequalTuple((elem, 1))
+    got = [cache(wk, (elem, 1)), cache(wk, (elem, 1))]
+    got += [cache(wk, (elem, 1), kw=2), cache(wk, (elem, 1), **{dyn_kw: 2})]
+    got += [cache(wk, (_EqKey(3),)), cache(wk, (_EqKey(3),))]
+    got += [cache(wk, sub), cache(wk, sub), cache(wk, UnequalTuple((elem, 1)))]
+    self.assertEqual(got, [1, 1, 2, 2, 3, 3, 4, 4, 5])
+    self.assertEqual(cache.cache_info().hits, 4)
+
+  def testFailedCallAndReentrantWeakKeyEqClear(self):
+    wk = _WRKey()
+    for make in (
+        lambda fn: weakref_lru_cache.weakref_lru_cache(lambda: None, fn, 16),
+        lambda fn: _multi_cache(fn, weak_types=[_WRKey]),
+    ):
+      fail = True
+
+      def fn(w, x, f=lambda: fail):
+        del w
+        if f():
+          raise RuntimeError("boom")
+        return x + 1
+
+      cache = make(fn)
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        cache(wk, 10)
+      fail = False
+      self.assertEqual(cache(wk, 10), 11)
+
+    rc = weakref_lru_cache.weakref_lru_cache(lambda: None, lambda w, x: x, 16)
+    ceq = lambda *_: (rc.cache_clear(), False)[1]
+    k1, k2 = _EqKey(h=99, eq=ceq), _EqKey(h=99, eq=ceq)
+    self.assertEqual((rc(k1, 1), rc(k2, 2)), (1, 2))
+
+  def testIdenticalWeakKeySkipsEqOnFastAndSlowPaths(self):
+    cache = weakref_lru_cache.weakref_lru_cache(lambda: None, _counter(), 16)
+    k1 = _EqKey(h=42, eq=_raise_eq)
+    got = [cache(k1, 1), cache(k1, 1), cache(k1, 2)]
+    got += [cache(k1, _EqKey(3)), cache(k1, _EqKey(3))]
+    self.assertEqual(got, [1, 1, 2, 3, 3])
+    info = cache.cache_info()
+    self.assertEqual((info.hits, info.misses), (2, 3))
+    with self.assertRaisesRegex(
+        ValueError, r"(?s)should be comparable using __eq__.*eq failed"
+    ):
+      cache(_EqKey(h=42, eq=_raise_eq), 1)
+    mc = weakref_lru_cache.weakref_lru_cache(
+        lambda: None, _counter(), 16, num_weakrefs=2
+    )
+    nr1, nr2 = _EqKey(h=77, eq=lambda *_: False), _EqKey(
+        h=77, eq=lambda *_: False
+    )
+    self.assertEqual((mc(nr1, nr2, 1), mc(nr1, nr2, 1)), (1, 1))
+    self.assertEqual((mc.cache_info().hits, mc.cache_info().misses), (1, 1))
+
+  @parameterized.parameters(1, 2)
+  def testFastWeakKeyViewSafeEqualBrcReentrancy(self, num_weakrefs):
+    box = []
+    t = threading.Thread(target=lambda: box.append(_WRKey()))
+    t.start()
+    t.join()
+    wargs = lambda last: (box[0],) * (num_weakrefs - 1) + (last,)
+    mk = lambda: _EqKey(h=0, eq=lambda a, b: a is b)
+    pinned = [mk() for _ in range(32)]
+    for on_del_kind, probe_kind in itertools.product(
+        ("clear", "rehash", "evict"), ("miss", "hit")
+    ):
+      with self.subTest(on_del=on_del_kind, probe=probe_kind):
+        cache = weakref_lru_cache.weakref_lru_cache(
+            lambda: None, lambda *a: a[-1], 2048, num_weakrefs=num_weakrefs
+        )
+        victims, keeper, miss_key = [mk()], mk(), mk()
+        self.assertEqual(cache(*wargs(victims[0]), 2), 2)
+        self.assertEqual(cache(*wargs(keeper), 0), 0)
+        on_del = {
+            "clear": cache.cache_clear,
+            "rehash": lambda c=cache: [
+                c(*wargs(k), i + 100) for i, k in enumerate(pinned)
+            ],
+            "evict": victims.clear,
+        }[on_del_kind]
+        target, exp = (miss_key, 1) if probe_kind == "miss" else (keeper, 0)
+        out = []
+        self._run_with_brc_hook(
+            on_del,
+            lambda c=cache, a=wargs(target), v=exp, o=out: o.append(c(*a, v)),
+        )
+        self.assertEqual(out, [exp])
+        self.assertEqual(cache(*wargs(miss_key), 1), 1)
+        self.assertEqual(cache(*wargs(keeper), 0), 0)
+        gc.collect()
+        self.assertLessEqual(cache.cache_info().currsize, 3 + len(pinned))
+
+  def testMultiWeakrefLRUCacheFastPath(self):
+    # Identical weak-typed leaves skip __eq__; strong leaves compare by value.
+    mc1 = _multi_cache(_counter(), weak_types=[_WeakEqKey])
+    k = _WeakEqKey(h=42, eq=_raise_eq)
+    got1 = [mc1(k, 1), mc1(k, 1), mc1((k, 1), {"a": k, "b": 2})]
+    got1 += [
+        mc1((k, 1), {"a": k, "b": 2}),
+        mc1(k, _EqKey(3)),
+        mc1(k, _EqKey(3)),
+    ]
+    got1 += [mc1(k, x=_EqKey(4)), mc1(k, x=_EqKey(4))]
+    self.assertEqual(got1, [1, 1, 2, 2, 3, 3, 4, 4])
+    self.assertEqual((mc1.cache_info().hits, mc1.cache_info().misses), (4, 4))
+
+    # Hash-colliding strong leaves, different treedefs, kwnames, and arity.
+    mc2 = _multi_cache(_counter(), weak_types=[_WRKey])
+    wk, cv = _WRKey(), lambda v: _EqKey(v, h=7)
+    got2 = [mc2(wk, cv(1)), mc2(wk, cv(2)), mc2(wk, cv(1)), mc2(wk, cv(2))]
+    got2 += [mc2(wk, (cv(1),)), mc2(wk, {"a": cv(1)}), mc2(wk, a=cv(1))]
+    got2 += [mc2(wk, b=cv(1)), mc2(wk, cv(1), cv(1)), mc2(wk, (cv(1),))]
+    got2.append(mc2(wk, a=cv(1)))
+    self.assertEqual(got2, [1, 2, 1, 2, 3, 4, 5, 6, 7, 3, 5])
+    self.assertEqual((mc2.cache_info().hits, mc2.cache_info().misses), (4, 7))
+
+  @parameterized.parameters(False, True)
+  def testMultiWeakrefLRUCacheReentrantStrongKeyEqClear(self, eq_result):
+    cache = _multi_cache(_counter(), weak_types=[_WRKey])
+    wk = _WRKey()
+    rk = lambda: _EqKey(h=99, eq=lambda *_: (cache.cache_clear(), eq_result)[1])
+    got = [cache(wk, rk()), cache(wk, rk())]
+    got += [cache(wk, (rk(),)), cache(wk, (rk(),))]
+    self.assertEqual(got, [1, 2, 3, 4])
+    self.assertLessEqual(cache.cache_info().currsize, 1)
 
 
 class WeakKeyWeakValueCacheTest(absltest.TestCase):

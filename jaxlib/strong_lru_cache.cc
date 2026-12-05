@@ -167,12 +167,19 @@ class StrongLRUCache {
 
 // StrongKey implementation
 StrongKey::StrongKey(const StrongKeyView& lkey)
-    : context_(lkey.context),
-      kwnames_(lkey.kwnames.begin(), lkey.kwnames.end()),
-      args_(lkey.args.begin(), lkey.args.end()),
+    : context_(nb::borrow<nb::object>(lkey.context)),
       treedef_(lkey.treedef ? std::optional<PyTreeDef>(*lkey.treedef)
                             : std::nullopt),
-      cached_hash_(lkey.cached_hash) {}
+      cached_hash_(lkey.cached_hash) {
+  kwnames_.reserve(lkey.kwnames.size());
+  for (PyObject* kwname : lkey.kwnames) {
+    kwnames_.push_back(nb::borrow<nb::object>(kwname));
+  }
+  args_.reserve(lkey.args.size());
+  for (PyObject* arg : lkey.args) {
+    args_.push_back(nb::borrow<nb::object>(arg));
+  }
+}
 
 namespace {
 
@@ -198,7 +205,10 @@ bool StrongKey::operator==(const StrongKey& other) const {
   // comparing the keys.
   if (cached_hash_ != other.cached_hash_) return false;
   if (treedef_ != other.treedef_) return false;
-  if (!SafeObjectEqual(context_, other.context_)) return false;
+  if (!FastObjectPointerEqual(context_.ptr(), other.context_.ptr()) &&
+      !SafeObjectEqual(context_, other.context_)) {
+    return false;
+  }
 
   if (kwnames_.size() != other.kwnames_.size()) return false;
   for (size_t i = 0; i < kwnames_.size(); ++i) {
@@ -207,7 +217,10 @@ bool StrongKey::operator==(const StrongKey& other) const {
 
   if (args_.size() != other.args_.size()) return false;
   for (size_t i = 0; i < args_.size(); ++i) {
-    if (!SafeObjectEqual(args_[i], other.args_[i])) return false;
+    if (!FastObjectPointerEqual(args_[i].ptr(), other.args_[i].ptr()) &&
+        !SafeObjectEqual(args_[i], other.args_[i])) {
+      return false;
+    }
   }
   return true;
 }
@@ -247,28 +260,96 @@ int StrongKey::tp_traverse(visitproc visit, void* arg) const {
   return 0;
 }
 
-bool StrongKey::SafeEqual::operator()(StrongKey a,
-                                      const StrongKeyView& b) const {
-  if (a.cached_hash() != b.cached_hash) return false;
-  if (a.treedef_.has_value() != (b.treedef != nullptr)) return false;
-  if (a.treedef_ && !(*a.treedef_ == *b.treedef)) return false;
-  if (!SafeObjectEqual(a.context_, b.context)) return false;
-  if (a.kwnames_.size() != b.kwnames.size()) return false;
+bool StrongKey::SafeEqual::operator()(const StrongKey& a,
+                                      const StrongKey& b) const {
+  if (a.cached_hash_ != b.cached_hash_) return false;
+  if (a.treedef_.has_value() != b.treedef_.has_value()) return false;
+  if (a.kwnames_.size() != b.kwnames_.size()) return false;
+  if (a.args_.size() != b.args_.size()) return false;
   for (size_t i = 0; i < a.kwnames_.size(); ++i) {
-    if (a.kwnames_[i].ptr() != b.kwnames[i].ptr()) return false;
+    if (a.kwnames_[i].ptr() != b.kwnames_[i].ptr()) return false;
   }
+  if (!a.treedef_.has_value() &&
+      FastObjectPointerEqual(a.context_.ptr(), b.context_.ptr())) {
+    bool all_identical = true;
+    for (size_t i = 0; i < a.args_.size(); ++i) {
+      if (!FastObjectPointerEqual(a.args_[i].ptr(), b.args_[i].ptr())) {
+        all_identical = false;
+        break;
+      }
+    }
+    if (all_identical) return true;
+  }
+  StrongKey a_copy = a;
+  StrongKey b_copy = b;
+  return a_copy == b_copy;
+}
+
+bool StrongKey::SafeEqual::operator()(const StrongKey& a,
+                                      const StrongKeyView& b) const {
+  if (a.cached_hash_ != b.cached_hash) return false;
+  if (a.treedef_.has_value() != (b.treedef != nullptr)) return false;
+  if (a.kwnames_.size() != b.kwnames.size()) return false;
   if (a.args_.size() != b.args.size()) return false;
-  for (size_t i = 0; i < a.args_.size(); ++i) {
-    if (!SafeObjectEqual(a.args_[i], b.args[i])) return false;
+  for (size_t i = 0; i < a.kwnames_.size(); ++i) {
+    if (a.kwnames_[i].ptr() != b.kwnames[i]) return false;
+  }
+
+  // Fast path: check pointer / shallow-tuple identity without copying StrongKey
+  // or calling Python __eq__ / PyTreeDef::operator== (which may release locks
+  // and invalidate `a`).
+  bool context_identical = FastObjectPointerEqual(a.context_.ptr(), b.context);
+  size_t first_diff_arg = a.args_.size();
+  if (context_identical) {
+    for (size_t i = 0; i < a.args_.size(); ++i) {
+      if (!FastObjectPointerEqual(a.args_[i].ptr(), b.args[i])) {
+        first_diff_arg = i;
+        break;
+      }
+    }
+    if (first_diff_arg == a.args_.size() && !a.treedef_.has_value()) {
+      return true;
+    }
+  }
+
+  // Slow path: copy `a` by value before invoking PyTreeDef::operator== or
+  // Python __eq__, which may release locks and mutate the map.
+  StrongKey a_copy = a;
+  if (a_copy.treedef_ && !(*a_copy.treedef_ == *b.treedef)) return false;
+  if (!context_identical &&
+      !SafeObjectEqual(a_copy.context_, nb::handle(b.context))) {
+    return false;
+  }
+  for (size_t i = context_identical ? first_diff_arg : 0;
+       i < a_copy.args_.size(); ++i) {
+    if (!FastObjectPointerEqual(a_copy.args_[i].ptr(), b.args[i]) &&
+        !SafeObjectEqual(a_copy.args_[i], nb::handle(b.args[i]))) {
+      return false;
+    }
   }
   return true;
 }
 
-bool StrongKey::SafeEqual::operator()(StrongKey a,
+bool StrongKey::SafeEqual::operator()(const StrongKey& a,
+                                      const FastStrongKeyView& b) const {
+  if (a.cached_hash_ != b.cached_hash) return false;
+  if (a.treedef_.has_value()) return false;
+  if (a.kwnames_.size() != b.kwnames.size()) return false;
+  if (a.args_.size() != b.args.size()) return false;
+  for (size_t i = 0; i < a.kwnames_.size(); ++i) {
+    if (a.kwnames_[i].ptr() != b.kwnames[i]) return false;
+  }
+  if (!FastObjectPointerEqual(a.context_.ptr(), b.context)) return false;
+  for (size_t i = 0; i < a.args_.size(); ++i) {
+    if (!FastObjectPointerEqual(a.args_[i].ptr(), b.args[i])) return false;
+  }
+  return true;
+}
+
+bool StrongKey::SafeEqual::operator()(const StrongKey& a,
                                       const PointerStrongKey& b) const {
-  if (a.cached_hash() != b.cached_hash) return false;
+  if (a.cached_hash_ != b.cached_hash) return false;
   if (a.treedef_.has_value() != (b.treedef != nullptr)) return false;
-  if (a.treedef_ && !(*a.treedef_ == *b.treedef)) return false;
   if (a.context_.ptr() != b.context.ptr()) return false;
   if (a.kwnames_.size() != b.kwnames.size()) return false;
   for (size_t i = 0; i < a.kwnames_.size(); ++i) {
@@ -277,6 +358,10 @@ bool StrongKey::SafeEqual::operator()(StrongKey a,
   if (a.args_.size() != b.args.size()) return false;
   for (size_t i = 0; i < a.args_.size(); ++i) {
     if (a.args_[i].ptr() != b.args[i].ptr()) return false;
+  }
+  if (a.treedef_) {
+    StrongKey a_copy = a;
+    if (!(*a_copy.treedef_ == *b.treedef)) return false;
   }
   return true;
 }

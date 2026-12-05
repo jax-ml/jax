@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -44,6 +45,7 @@ limitations under the License.
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/nb_class_ptr.h"
+#include "jaxlib/py_compat.h"
 #include "jaxlib/pytree.h"
 #include "jaxlib/reentrant_hash_map.h"
 #include "jaxlib/strong_lru_cache.h"
@@ -105,6 +107,24 @@ struct PointerWeakKey {
   size_t cached_hash;
 };
 
+// FastWeakKeyView is a borrowed view of weakref target objects used for
+// zero-allocation, pointer-identity-only lookups on cache hits; it never
+// invokes Python __eq__ (matching dict/StrongKey identity semantics). Other
+// lookups fall back to CallSlow and WeakKey::SafeEqual.
+struct FastWeakKeyView {
+  absl::Span<PyObject* const> objs;
+  size_t cached_hash;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const FastWeakKeyView& key) {
+    // In CPython, hash(weakref.ref(x)) == PyObject_Hash(x) for live x.
+    for (PyObject* obj : key.objs) {
+      h = H::combine(std::move(h), nb::hash(nb::handle(obj)));
+    }
+    return h;
+  }
+};
+
 // WeakKey is the key to the first level of the table.
 struct WeakKey {
   static WeakKey Make(absl::Span<PyObject* const> weakref_args,
@@ -138,22 +158,41 @@ struct WeakKey {
   size_t cached_hash;
 
   struct SafeEqual {
-    // It is important that we take the keys by value not by reference because
-    // equal() may release locks, and per the contract of our hash map this may
-    // invalidate references.
-    bool operator()(WeakKey a, WeakKey b) const {
+    // Takes `a` by const reference to avoid copying WeakKey on hash/size
+    // mismatches and pointer-identity hits. Copies `a` (or pins its referents)
+    // before invoking Python __eq__, which may release locks and invalidate
+    // references into map slots.
+    bool operator()(const WeakKey& a, const WeakKey& b) const {
       if (a.cached_hash != b.cached_hash) return false;
       if (a.refs.size() != b.refs.size()) {
         return false;
       }
+      bool all_identical = true;
       for (size_t i = 0; i < a.refs.size(); ++i) {
+        if (a.refs[i].ptr() != b.refs[i].ptr()) {
+          all_identical = false;
+          break;
+        }
+      }
+      if (all_identical) return true;
+
+      WeakKey a_copy = a;
+      WeakKey b_copy = b;
+      for (size_t i = 0; i < a_copy.refs.size(); ++i) {
+        // Identical live referents match without __eq__, as in
+        // FastWeakKeyView; dead referents use weakref_richcompare.
+        {
+          nb::object a_ref = WeakrefGetRef(a_copy.refs[i]);
+          nb::object b_ref = WeakrefGetRef(b_copy.refs[i]);
+          if (a_ref.is_valid() && a_ref.ptr() == b_ref.ptr()) continue;
+        }
         try {
-          if (!a.refs[i].equal(b.refs[i])) {
+          if (!a_copy.refs[i].equal(b_copy.refs[i])) {
             return false;
           }
         } catch (const nb::python_error& e) {
-          nb::object a_obj = a.refs[i]();
-          nb::object b_obj = b.refs[i]();
+          nb::object a_obj = a_copy.refs[i]();
+          nb::object b_obj = b_copy.refs[i]();
           throw std::invalid_argument(absl::StrCat(
               "WeakrefLRUCache keys should be comparable using __eq__. "
               "The following error was raised when comparing two objects of "
@@ -164,13 +203,38 @@ struct WeakKey {
       }
       return true;
     }
-    bool operator()(WeakKey a, PointerWeakKey b) const {
+    bool operator()(const WeakKey& a, const PointerWeakKey& b) const {
       if (a.cached_hash != b.cached_hash) return false;
       if (a.refs.size() != b.refs.size()) {
         return false;
       }
       for (size_t i = 0; i < a.refs.size(); ++i) {
         if (a.refs[i].ptr() != b.refs[i].ptr()) {
+          return false;
+        }
+      }
+      return true;
+    }
+    bool operator()(const WeakKey& a, const FastWeakKeyView& b) const {
+      if (a.cached_hash != b.cached_hash) return false;
+      if (a.refs.size() != b.objs.size()) {
+        return false;
+      }
+      // Match by referent pointer identity without invoking Python __eq__.
+      // Keep retrieved referent strong references alive in `a_objs` until we
+      // finish reading `a` (under Py_GIL_DISABLED, Py_DECREF can drain BRC
+      // queues and mutate `entries_`, invalidating `a`). `WeakrefGetRef` itself
+      // never detaches or suspends critical sections.
+      absl::InlinedVector<nb::object, 1> a_objs;
+      a_objs.reserve(a.refs.size());
+      for (size_t i = 0; i < a.refs.size(); ++i) {
+        nb::object a_obj = WeakrefGetRef(a.refs[i]);
+        if (!a_obj.is_valid()) {
+          return false;
+        }
+        PyObject* raw = a_obj.ptr();
+        a_objs.push_back(std::move(a_obj));
+        if (raw != b.objs[i]) {
           return false;
         }
       }
@@ -187,8 +251,13 @@ struct WeakKey {
   }
 
   struct CachedHash {
-    size_t operator()(WeakKey key) const { return key.cached_hash; }
-    size_t operator()(PointerWeakKey key) const { return key.cached_hash; }
+    size_t operator()(const WeakKey& key) const { return key.cached_hash; }
+    size_t operator()(const PointerWeakKey& key) const {
+      return key.cached_hash;
+    }
+    size_t operator()(const FastWeakKeyView& key) const {
+      return key.cached_hash;
+    }
   };
 };
 
@@ -308,8 +377,18 @@ class WeakrefLRUCacheBase {
 
   // Helper used by VectorCall.
   PyObject* Call(PyObject* self_obj, absl::Span<PyObject* const> args,
-                 Py_ssize_t nargsf, PyObject* kwnames, WeakKey wrcache_key,
-                 const StrongKey& key);
+                 Py_ssize_t nargsf, PyObject* kwnames,
+                 absl::Span<PyObject* const> weakref_args, PyObject* context,
+                 absl::Span<PyObject* const> sorted_kwnames,
+                 absl::Span<PyObject* const> strong_args,
+                 const PyTreeDef* treedef);
+
+  // Slow path for cache misses, in-flight entries, and failed entries.
+  ABSL_ATTRIBUTE_NOINLINE PyObject* CallSlow(
+      PyObject* self_obj, absl::Span<PyObject* const> args, Py_ssize_t nargsf,
+      PyObject* kwnames, absl::Span<PyObject* const> weakref_args,
+      const StrongKeyView& strong_view,
+      std::shared_ptr<CacheEntry> existing_entry);
 
   // Evict all references to `dying_weakref_ptr` from the cache.
   void EvictWeakref(PyObject* dying_weakref_ptr);
@@ -379,6 +458,9 @@ void WeakrefLRUCacheBase::RemoveEntryFromReverseIndex(CacheEntry* entry,
 }
 
 void WeakrefLRUCacheBase::MoveToFront(CacheEntry* node) {
+  if (lru_head_.next == node) {
+    return;
+  }
   if (node->IsLinked()) {
     node->Unlink();
   }
@@ -527,14 +609,86 @@ void WeakrefLRUCacheBase::EvictWeakref(PyObject* dying_weakref_ptr) {
   }
 }
 
-PyObject* WeakrefLRUCacheBase::Call(PyObject* self_obj,
-                                    absl::Span<PyObject* const> args,
-                                    Py_ssize_t nargsf, PyObject* kwnames,
-                                    WeakKey wrcache_key, const StrongKey& key) {
+PyObject* WeakrefLRUCacheBase::Call(
+    PyObject* self_obj, absl::Span<PyObject* const> args, Py_ssize_t nargsf,
+    PyObject* kwnames, absl::Span<PyObject* const> weakref_args,
+    PyObject* context, absl::Span<PyObject* const> sorted_kwnames,
+    absl::Span<PyObject* const> strong_args, const PyTreeDef* treedef) {
+  for (PyObject* arg : weakref_args) {
+    if (!PyType_SUPPORTS_WEAKREFS(Py_TYPE(arg))) [[unlikely]] {
+      PyErr_Format(PyExc_TypeError,
+                   "cannot create weak reference to '%s' object",
+                   Py_TYPE(arg)->tp_name);
+      return nullptr;
+    }
+  }
+
+  FastWeakKeyView wr_view{weakref_args, 0};
+  wr_view.cached_hash = absl::HashOf(wr_view);
+
+  StrongKeyView strong_view{context, sorted_kwnames, strong_args, treedef, 0};
+  strong_view.cached_hash = absl::HashOf(strong_view);
+
+  std::shared_ptr<CacheEntry> existing_entry;
+  {
+    nb::ft_object_guard lock(self_obj);
+    auto it_weak = entries_.find(wr_view);
+    if (it_weak != entries_.end()) {
+      auto handle_hit =
+          [&](const std::shared_ptr<CacheEntry>& hit) -> PyObject* {
+        CacheEntry* raw_entry = hit.get();
+        if (raw_entry->IsLinked()) {
+          MoveToFront(raw_entry);
+        } else {
+          PushFront(raw_entry);
+        }
+        ++total_queries_;
+        if (raw_entry->completed.HasBeenNotified() &&
+            raw_entry->result.is_valid()) {
+          return raw_entry->result.inc_ref().ptr();
+        }
+        existing_entry = hit;
+        return nullptr;
+      };
+
+      Cache* raw_cache = it_weak->second.get();
+      if (treedef == nullptr) {
+        // Fast no-reentrancy probe: never pins Cache or calls Python __eq__.
+        FastStrongKeyView fast_strong_view{context, sorted_kwnames, strong_args,
+                                           strong_view.cached_hash};
+        auto it_strong = raw_cache->find(fast_strong_view);
+        if (it_strong != raw_cache->end()) {
+          if (PyObject* res = handle_hit(it_strong->second)) {
+            return res;
+          }
+        }
+      } else {
+        // MultiWeakrefLRUCache: pin Cache while probing with PyTreeDef
+        // equality (colliding misses may rerun __eq__ in CallSlow).
+        std::shared_ptr<Cache> hit_cache = it_weak->second;
+        auto it_strong = hit_cache->find(strong_view);
+        if (it_strong != hit_cache->end()) {
+          if (PyObject* res = handle_hit(it_strong->second)) {
+            return res;
+          }
+        }
+      }
+    }
+  }
+
+  return CallSlow(self_obj, args, nargsf, kwnames, weakref_args, strong_view,
+                  std::move(existing_entry));
+}
+
+PyObject* WeakrefLRUCacheBase::CallSlow(
+    PyObject* self_obj, absl::Span<PyObject* const> args, Py_ssize_t nargsf,
+    PyObject* kwnames, absl::Span<PyObject* const> weakref_args,
+    const StrongKeyView& strong_view,
+    std::shared_ptr<CacheEntry> existing_entry) {
   Py_ssize_t num_pos_args = PyVectorcall_NARGS(nargsf);
 
   bool inserted = false;
-  std::shared_ptr<CacheEntry> entry;
+  std::shared_ptr<CacheEntry> entry = std::move(existing_entry);
   std::shared_ptr<Cache> cache_ptr;
   std::vector<nb::object> miss_keys;
   nb::object explainer;
@@ -560,7 +714,13 @@ PyObject* WeakrefLRUCacheBase::Call(PyObject* self_obj,
     }
   };
 
-  {
+  if (!entry) {
+    // Allocate owning keys outside the cache lock so weakref allocation / GC
+    // cannot suspend or reenter the lock, and drop any unused temporary weakref
+    // only after releasing the lock.
+    WeakKey wrcache_key = WeakKey::Make(weakref_args, weakref_callback_);
+    std::optional<WeakKey> discarded_wr_key;
+
     nb::ft_object_guard lock(self_obj);
     ++total_queries_;
 
@@ -571,6 +731,7 @@ PyObject* WeakrefLRUCacheBase::Call(PyObject* self_obj,
     if (weak_inserted) {
       it_weak->second = std::make_shared<Cache>();
     } else {
+      discarded_wr_key.emplace(std::move(wrcache_key));
       wrcache_key = it_weak->first;
     }
     // We need to make sure the Cache remains alive as long as this code
@@ -579,18 +740,13 @@ PyObject* WeakrefLRUCacheBase::Call(PyObject* self_obj,
     cache_ptr = it_weak->second;
     Cache& cache = *cache_ptr;
 
-    StrongKeyView lkey{.context = key.context(),
-                       .kwnames = key.kwnames(),
-                       .args = key.args_span(),
-                       .treedef = key.treedef(),
-                       .cached_hash = key.cached_hash()};
     // NOTE: cache.try_emplace may release the lock and may throw exceptions.
-    auto [it_strong, strong_inserted] = cache.try_emplace(lkey, nullptr);
+    auto [it_strong, strong_inserted] = cache.try_emplace(strong_view, nullptr);
 
     if (strong_inserted) {
       inserted = true;
       ++misses_;
-      entry = std::make_shared<CacheEntry>(this, wrcache_key, key);
+      entry = std::make_shared<CacheEntry>(this, wrcache_key, it_strong->first);
       it_strong->second = entry;
       PushFront(entry.get());
 
@@ -658,7 +814,7 @@ PyObject* WeakrefLRUCacheBase::Call(PyObject* self_obj,
       entry->result = result;
     } else {
       if (entry->thread_id == std::this_thread::get_id()) {
-        nb::object repr_obj = WeakrefKeyToPython(wrcache_key.refs);
+        nb::object repr_obj = WeakrefKeyToPython(entry->wr_key.refs);
         auto error_string = absl::StrCat(
             "Recursively calling ", nb::cast<std::string>(nb::repr(repr_obj)));
         PyErr_SetString(PyExc_RecursionError, error_string.c_str());
@@ -841,32 +997,38 @@ PyObject* WeakrefLRUCache::VectorCall(PyObject* self_obj, PyObject* const* args,
       return nullptr;
     }
 
-    nb::object context = self->cache_context_fn_();
+    PyObject* raw_context = PyObject_CallNoArgs(self->cache_context_fn_.ptr());
+    if (!raw_context) {
+      return nullptr;
+    }
+    nb::object context = nb::steal<nb::object>(raw_context);
 
     Py_ssize_t num_kwargs = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
     size_t num_args = num_pos_args + num_kwargs;
     absl::Span<PyObject* const> args_span = absl::MakeConstSpan(args, num_args);
+    absl::Span<PyObject* const> weakref_args =
+        args_span.subspan(0, self->num_weak_keys());
 
-    WeakKey wrcache_key = WeakKey::Make(
-        args_span.subspan(0, self->num_weak_keys()), self->weakref_callback_);
+    absl::Span<PyObject* const> strong_kwnames;
+    absl::Span<PyObject* const> strong_args;
+    absl::InlinedVector<PyObject*, 2> sorted_kwname_ptrs;
+    absl::InlinedVector<PyObject*, 4> strong_arg_ptrs;
+    absl::InlinedVector<nb::object, 2> interned_kwnames;
 
-    absl::InlinedVector<nb::object, 2> sorted_kwnames;
-    absl::InlinedVector<nb::object, 4> strong_args;
-
-    strong_args.reserve(num_args);
-    for (Py_ssize_t i = self->num_weak_keys(); i < num_pos_args; ++i) {
-      strong_args.push_back(nb::borrow<nb::object>(args[i]));
-    }
-
-    if (num_kwargs > 0) {
+    if (num_kwargs == 0) {
+      strong_args = args_span.subspan(self->num_weak_keys());
+    } else {
       // Intern the keyword argument names, then sort them by interned pointer
       // order.
       absl::InlinedVector<std::pair<PyObject*, PyObject*>, 4> sorted;
       sorted.reserve(num_kwargs);
       for (Py_ssize_t i = 0; i < num_kwargs; ++i) {
         PyObject* p = PyTuple_GET_ITEM(kwnames, i);
-        Py_INCREF(p);
-        PyUnicode_InternInPlace(&p);
+        if (!PyUnicode_CHECK_INTERNED(p)) [[unlikely]] {
+          Py_INCREF(p);
+          PyUnicode_InternInPlace(&p);
+          interned_kwnames.push_back(nb::steal<nb::object>(p));
+        }
         sorted.push_back({p, args[num_pos_args + i]});
       }
       absl::c_sort(sorted, [](const std::pair<PyObject*, PyObject*>& a,
@@ -874,17 +1036,22 @@ PyObject* WeakrefLRUCache::VectorCall(PyObject* self_obj, PyObject* const* args,
         return a.first < b.first;
       });
 
-      sorted_kwnames.reserve(num_kwargs);
-      for (auto& info : sorted) {
-        sorted_kwnames.push_back(nb::steal<nb::object>(info.first));
-        strong_args.push_back(nb::borrow<nb::object>(info.second));
+      sorted_kwname_ptrs.reserve(num_kwargs);
+      strong_arg_ptrs.reserve(num_args - self->num_weak_keys());
+      for (Py_ssize_t i = self->num_weak_keys(); i < num_pos_args; ++i) {
+        strong_arg_ptrs.push_back(args[i]);
       }
+      for (const auto& info : sorted) {
+        sorted_kwname_ptrs.push_back(info.first);
+        strong_arg_ptrs.push_back(info.second);
+      }
+      strong_kwnames = sorted_kwname_ptrs;
+      strong_args = strong_arg_ptrs;
     }
 
-    StrongKey key(std::move(context), std::move(sorted_kwnames),
-                  std::move(strong_args));
-    return self->Call(self_obj, args_span, nargsf, kwnames,
-                      std::move(wrcache_key), key);
+    return self->Call(self_obj, args_span, nargsf, kwnames, weakref_args,
+                      context.ptr(), strong_kwnames, strong_args,
+                      /*treedef=*/nullptr);
   } catch (nb::python_error& e) {
     e.restore();
     return nullptr;
@@ -997,7 +1164,11 @@ PyObject* MultiWeakrefLRUCache::VectorCall(PyObject* self_obj,
     size_t num_args = num_pos_args + num_kwargs;
     absl::Span<PyObject* const> args_span = absl::MakeConstSpan(args, num_args);
 
-    nb::object context = self->cache_context_fn_();
+    PyObject* raw_context = PyObject_CallNoArgs(self->cache_context_fn_.ptr());
+    if (!raw_context) {
+      return nullptr;
+    }
+    nb::object context = nb::steal<nb::object>(raw_context);
 
     absl::InlinedVector<nb::object, 4> weak_leaves;
     absl::InlinedVector<nb::object, 2> sorted_kwnames;
@@ -1054,12 +1225,24 @@ PyObject* MultiWeakrefLRUCache::VectorCall(PyObject* self_obj,
       }
     }
 
-    WeakKey wrcache_key = WeakKey::Make(weak_leaves, self->weakref_callback_);
-    StrongKey key(context, std::move(sorted_kwnames), std::move(strong_args),
-                  std::move(combined_def));
+    absl::InlinedVector<PyObject*, 4> weak_ptrs;
+    weak_ptrs.reserve(weak_leaves.size());
+    for (const nb::object& leaf : weak_leaves) {
+      weak_ptrs.push_back(leaf.ptr());
+    }
+    absl::InlinedVector<PyObject*, 2> kwname_ptrs;
+    kwname_ptrs.reserve(sorted_kwnames.size());
+    for (const nb::object& name : sorted_kwnames) {
+      kwname_ptrs.push_back(name.ptr());
+    }
+    absl::InlinedVector<PyObject*, 4> strong_ptrs;
+    strong_ptrs.reserve(strong_args.size());
+    for (const nb::object& arg : strong_args) {
+      strong_ptrs.push_back(arg.ptr());
+    }
 
-    return self->Call(self_obj, args_span, nargsf, kwnames,
-                      std::move(wrcache_key), key);
+    return self->Call(self_obj, args_span, nargsf, kwnames, weak_ptrs,
+                      context.ptr(), kwname_ptrs, strong_ptrs, &combined_def);
   } catch (nb::python_error& e) {
     e.restore();
     return nullptr;
