@@ -8064,6 +8064,63 @@ class TPUPallasCacheKeyTest(ptu.PallasTPUTest):
       # smaller than the printed location strings due to DAG sharing.
       self.assertLess(len(debug_bytes), len(locs_str))
 
+  def test_sfence_lowering_and_execution(self):
+    def kernel(x_ref, smem_ref, y_ref):
+      smem_ref[0] = smem_ref[0] + 1
+      pltpu.sfence()
+      y_ref[...] = x_ref[...] + smem_ref[0]
+
+    x = jnp.ones((8, 128), dtype=jnp.int32)
+    s = jnp.array([3], dtype=jnp.int32)
+    fn = jax.jit(
+        pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=[
+                    pl.BlockSpec((8, 128), lambda: (0, 0)),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                ],
+                out_specs=pl.BlockSpec((8, 128), lambda: (0, 0)),
+            ),
+            interpret=jtu.test_device_matches(['cpu']),
+        )
+    )
+    if jtu.test_device_matches(['tpu']):
+      lowered = fn.lower(x, s)
+      custom_call_config = None
+
+      def _find_custom_call_config(op: ir.Operation) -> ir.WalkResult:
+        nonlocal custom_call_config
+        if (
+            op.operation.name == 'stablehlo.custom_call'
+            and 'call_target_name' in op.attributes
+            and ir.StringAttr(op.attributes['call_target_name']).value
+            == 'tpu_custom_call'
+        ):
+          custom_call_config = json.loads(
+              ir.StringAttr(op.attributes['backend_config']).value
+          )['custom_call_config']
+          return ir.WalkResult.INTERRUPT
+        return ir.WalkResult.ADVANCE
+
+      lowered.compiler_ir().operation.walk(_find_custom_call_config)
+      self.assertIsNotNone(custom_call_config)
+      body_bytes = base64.b64decode(custom_call_config['body'])
+      with ir.Context() as ctx:
+        tpu.register_dialect(ctx)
+        ctx.allow_unregistered_dialects = True
+        kernel_module = ir.Module.parse(body_bytes, context=ctx)
+        module_text = str(kernel_module)
+        self.assertIn('tpu.region', module_text)
+        self.assertIn('tpu.enqueue_dma', module_text)
+        self.assertIn('tpu.wait_dma2', module_text)
+
+    if jtu.test_device_matches(['cpu']) or jtu.is_device_tpu_at_least(4):
+      out = fn(x, s)
+      np.testing.assert_array_equal(out, jnp.full((8, 128), 5, dtype=jnp.int32))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

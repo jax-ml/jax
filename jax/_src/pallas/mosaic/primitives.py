@@ -1364,6 +1364,44 @@ def _trace_value_abstract_eval(value, *, label):
   return [], {trace_effect}
 
 
+class ScalarFenceEffect(effects.Effect):
+  __str__ = lambda self: "ScalarFence"
+
+
+scalar_fence_effect = ScalarFenceEffect()
+effects.control_flow_allowed_effects.add_type(ScalarFenceEffect)
+pl_core.kernel_local_effects.add_type(ScalarFenceEffect)
+effects.lowerable_effects.add_type(ScalarFenceEffect)
+
+sfence_p = jax_core.Primitive("sfence")
+sfence_p.multiple_results = True
+
+
+def sfence() -> None:
+  """Emits a TensorCore scalar memory fence (`sfence`)."""
+  sfence_p.bind()
+
+
+@sfence_p.def_impl
+def _sfence_impl():
+  return []
+
+
+@sfence_p.def_effectful_abstract_eval
+def _sfence_abstract_eval():
+  return [], {scalar_fence_effect}
+
+
+def _sfence_batch_rule(args, dims):
+  del args, dims
+  sfence_p.bind()
+  return [], ()
+
+
+batching.primitive_batchers[sfence_p] = _sfence_batch_rule
+mlir.register_lowering(sfence_p, lambda ctx, *args, **kw: [])
+
+
 class MXUEffect(effects.Effect):
   __str__ = lambda self: "MXU"
 mxu_effect = MXUEffect()

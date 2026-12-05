@@ -124,6 +124,7 @@ Miscellaneous
    is_tpu_device
    request_p_state
    run_on_first_core
+   sfence
    touch
    trace_value
    with_memory_space_constraint
