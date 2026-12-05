@@ -6577,6 +6577,23 @@ class MosaicLoweringForLoopTest(jtu.JaxTestCase):
     x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
     jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
 
+  @parameterized.named_parameters(
+      ('identity_body', lambda carry: carry, 0),
+      ('no_carries', lambda carry: carry, ()),
+  )
+  def test_while_loop_without_changing_carry_lowers(self, body, init):
+    # https://github.com/jax-ml/jax/issues/43077
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+        scratch_types=[pltpu.SMEM((1,), jnp.int32)],
+    )
+    def kernel(o_ref, flag_ref):
+      flag_ref[0] = 0
+      lax.while_loop(lambda _: flag_ref[0] < 1, body, init)
+
+    jax.jit(kernel).trace().lower(lowering_platforms=('tpu',))
+
 
 class PallasKernelMetadataTest(ptu.PallasTPUTest):
 
