@@ -117,6 +117,29 @@ class CustomRootTest(jtu.JaxTestCase):
         results, 5.0**1.5, check_dtypes=False, rtol={np.float64: 1e-7})
 
   @jtu.skip_on_flag("jax_skip_slow_tests", True)
+  def test_custom_root_scalar_residual_vector_root(self):
+    def first_coordinate(radius):
+      def residual(point):
+        return jnp.sum(point**2) - radius**2
+
+      def solve(f, guess):
+        return jnp.stack([radius, jnp.zeros_like(radius)])
+
+      def tangent_solve(g, y):
+        normal = jax.jacrev(g)(jnp.zeros(2, dtype=y.dtype))
+        return y * normal / jnp.sum(normal**2)
+
+      guesses = jnp.array([[1., 0.]])
+      roots = jax.vmap(
+          lambda guess: lax.custom_root(residual, guess, solve, tangent_solve)
+      )(guesses)
+      return roots[0, 0]
+
+    grad = jax.grad(first_coordinate)
+    self.assertAllClose(grad(1.), jnp.array(1.))
+    radii = jnp.array([0.9, 1., 1.1])
+    self.assertAllClose(jax.jit(jax.vmap(grad))(radii), jnp.ones_like(radii))
+
   def test_custom_root_vector_with_solve_closure(self):
 
     def vector_solve(f, y):
