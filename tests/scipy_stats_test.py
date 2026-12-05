@@ -2166,6 +2166,49 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
                               tol=5e-4)
       self._CompileAndCheck(lax_fun, args_maker)
 
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testGammaChi2BetaLogCdfLogSfTails(self, dtype):
+    # logcdf and logsf in the tails, where cdf and sf underflow (or round to 1).
+    # The expected values were computed with mpmath.
+    cases = [
+        ("gamma", "logcdf", (2.**-100, 5.), -351.3610820227547),
+        ("gamma", "logcdf", (2.**-64, .5), -22.059927540283005),
+        ("gamma", "logsf", (2.**-64, .5), -2.6272124779497673e-10),
+        ("gamma", "logsf", (100., 2.), -95.384879483158741),
+        ("gamma", "logsf", (300., .5), -303.42591595890315),
+        ("gamma", "logsf", (250., 30.), -161.01196174336086),
+        ("gamma", "logsf", (201., 2., 1., 2.), -95.384879483158741),
+        ("chi2", "logcdf", (2.**-64, 4.), -90.802280653352836),
+        ("chi2", "logsf", (300., 3.), -147.3705832905431),
+        ("chi2", "logsf", (400., 10.), -181.96468470744781),
+        ("beta", "logcdf", (2.**-100, 5., 2.), -344.7818308107446),
+        ("beta", "logcdf", (2.**-40, 10., 3.), -273.06921748195335),
+        ("beta", "logsf", (1 - 2.**-20, 2., 50.), -689.21535586219624),
+        ("beta", "logsf", (1 - 2.**-10, 20., 30.), -177.39449523759337),
+    ]
+    if dtype == np.float64:
+      cases += [
+          ("gamma", "logcdf", (2.**-664, 5.), -2306.0361312018005),
+          ("gamma", "logcdf", (100., 2.), -3.7572767357810443e-42),
+          ("gamma", "logsf", (1000., 2.), -993.09124522068478),
+          ("chi2", "logsf", (3000., 3.), -1496.2222744019927),
+          ("beta", "logcdf", (2.**-332, 5., 2.), -1148.8325602602812),
+          ("beta", "logsf", (1 - 2.**-40, 2., 50.), -1382.3625354871672),
+      ]
+    tol = {np.float32: 1e-5, np.float64: 1e-12}
+    grad_tol = {np.float32: 1e-3, np.float64: 1e-10}
+    for dist, fun, args, expected in cases:
+      with self.subTest(dist=dist, fun=fun, args=args):
+        lax_fun = getattr(getattr(lsp_stats, dist), fun)
+        self.assertAllClose(lax_fun(*(dtype(arg) for arg in args)),
+                            dtype(expected), atol=0, rtol=tol)
+        # d/dx logcdf = pdf / cdf and d/dx logsf = -pdf / sf.
+        logpdf = getattr(osp_stats, dist).logpdf(*args)
+        sign = 1 if fun == "logcdf" else -1
+        self.assertAllClose(jax.grad(lax_fun)(*(dtype(arg) for arg in args)),
+                            dtype(sign * np.exp(logpdf - expected)),
+                            atol=0, rtol=grad_tol)
+
   @genNamedParametersNArgs(5)
   def testBetaBinomLogPmf(self, shapes, dtypes):
     rng = jtu.rand_positive(self.rng())
