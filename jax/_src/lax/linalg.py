@@ -1424,7 +1424,7 @@ def _hessenberg_cpu_lowering(ctx, a):
   n = a_aval.shape[-1]
   if not core.is_constant_dim(n):
     raise ValueError("hessenberg requires the last dimension of a to be "
-                     f"constant, got a.shape of {a.shape}.")
+                     f"constant, got a.shape of {a_aval.shape}.")
   target_name = lapack.prepare_lapack_call("gehrd_ffi", a_aval.dtype)
   avals_out = [*ctx.avals_out, ShapedArray(batch_dims, np.int32)]
   rule = _linalg_ffi_lowering(target_name, avals_out=avals_out,
