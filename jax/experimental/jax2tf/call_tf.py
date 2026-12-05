@@ -29,6 +29,7 @@ from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import logging
+import re
 from typing import cast, Any
 
 import jax
@@ -37,6 +38,7 @@ from jax import dtypes
 from jax import numpy as jnp
 from jax import tree_util
 from jax._src import ad_util
+from jax._src import config
 from jax._src import core
 from jax._src import effects
 from jax._src import literals
@@ -64,6 +66,31 @@ TfVal = jax2tf_internal.TfVal
 # and CPU at the moment, and only for Array). For CPU we don't need
 # DLPack, if we are careful.
 _DLPACK_PLATFORMS = ("gpu",)
+
+# Matches TF's process-global `ops.uid()` counter after known TF function kinds
+# (`control_flow_util_v2`: `cond`/`body`/`true`/`false`/`branch{b}`/`grad`,
+# `convert_to_constants`: `frozen`, `saved_model`: `load`). Replacing these in
+# place keeps scope digits (e.g. `layer_1`) and suffix digits (`const_0`).
+_KNOWN_COUNTER_RE = re.compile(
+    r"((?:^|_)(?:cond|body|true|false|branch\d+|grad|frozen|load)_)\d+"
+)
+# Fallback for other TF `ops.uid()` function names (e.g. nested `@tf.function`
+# `__inference_<fn>_<uid>`, `CustomGradient-<uid>`): strip every `_<digits>` or
+# `-<digits>` run and append `__<index>__`.
+_FALLBACK_DIGITS_RE = re.compile(r"[_-]\d+")
+# Prefixes of nested `@tf.function` names (`concrete_function`), whose user
+# function name is arbitrary and so may look like a known kind.
+_TF_FUNCTION_PREFIXES = ("__inference_", "__forward_", "__backward_")
+
+# The attributes of ops in the `func` and `stablehlo` dialects that can
+# reference a function: single `FlatSymbolRefAttr` (`func.call`'s `callee`,
+# `stablehlo.composite`'s `decomposition`) and `ArrayAttr` of
+# `FlatSymbolRefAttr` (`stablehlo.custom_call`'s `called_computations`).
+_SINGLE_REF_ATTRS = ("callee", "decomposition")
+_CALLED_COMPUTATIONS_ATTR = "called_computations"
+_SYM_NAME_ATTR = "sym_name"
+_MAIN_FUNC_NAME = "main"
+_FALLBACK_STEM = "fn"
 
 class UnspecifiedOutputShapeDtype:
   pass
@@ -511,6 +538,150 @@ def _mlir_type_to_numpy_dtype(type: ir.Type) -> np.dtype:
     raise TypeError(f"Unsupported MLIR type for NumPy conversion: {type}")
 
 
+def _strip_digit_runs(name: str, index: int) -> str | None:
+  """Returns `name` without `_<digits>` / `-<digits>` runs, plus `__<index>__`.
+
+  Args:
+    name: The function name.
+    index: The function's unique index, appended as `__<index>__`.
+
+  Returns:
+    The new name, or None if `name` has no such digit run.
+  """
+  if _FALLBACK_DIGITS_RE.search(name) is None:
+    return None
+
+  stem = _FALLBACK_DIGITS_RE.sub("", name) or _FALLBACK_STEM
+  return f"{stem}__{index}__"
+
+
+def canonicalize_symbol_name(name: str, index: int) -> str | None:
+  """Returns a name for TF function `name` without TF's `ops.uid()` counter.
+
+  This is a pure string function, so its output depends only on `name` with
+  the counter values removed, and on `index`.
+
+  - Known TF counter kinds (`cond`, `body`, `true`, `false`, `branch<b>`,
+    `grad`, `frozen`, `load`, preceded by `_` or at the start): every counter
+    is replaced in place by `__<index>__`, keeping the other digits, e.g.
+    `layer_1_while_cond_1686285_const_0__.315` ->
+    `layer_1_while_cond___0___const_0__.315`.
+  - Other names with a `_<digits>` or `-<digits>` run, and every
+    `__inference_` / `__forward_` / `__backward_` name: all such runs are
+    stripped and `__<index>__` is appended, e.g. `__inference_f_230` ->
+    `__inference_f__0__`.
+  - `main` and names without a digit run after `_` or `-` (e.g.
+    `cond_wrapper.4`): returns None, the name is kept.
+
+  A digit run of a scope that looks like a counter (e.g. the `1` in
+  `cond_1_true_42`) is also replaced. That keeps the name deterministic and
+  unique, only less readable.
+
+  Args:
+    name: The symbol name of a function in the StableHLO of a TF function.
+    index: The function's index among the renamed functions of its module.
+      Distinct functions must get distinct indices, which makes the returned
+      names unique.
+
+  Returns:
+    The new name, or None to keep `name`.
+
+  Raises:
+    ValueError: If `index` is negative.
+  """
+  if index < 0:
+    raise ValueError(f"index must be non-negative, got {index}")
+
+  if name == _MAIN_FUNC_NAME:
+    return None
+
+  if name.startswith(_TF_FUNCTION_PREFIXES):
+    return _strip_digit_runs(name, index)
+
+  if _KNOWN_COUNTER_RE.search(name) is None:
+    return _strip_digit_runs(name, index)
+
+  # Replace all matches so compound names (e.g. `while_body_10_grad_12`) lose
+  # every counter.
+  return _KNOWN_COUNTER_RE.sub(rf"\g<1>__{index}__", name)
+
+
+def _canonicalize_symbol_names(module: ir.Module) -> None:
+  """Renames the non-`main` functions of `module` deterministically.
+
+  TF names generated functions with a process-global counter (e.g.
+  `while_cond_1686285`, from `ops.uid()`), and these names survive the
+  HLO -> StableHLO conversion. The counter depends on how many TF functions
+  the process traced before, so the same TF function lowers to different
+  symbol names in different processes, which changes the JAX persistent
+  compilation cache key. Each function is renamed by
+  `canonicalize_symbol_name`, with its position among the renamed functions
+  as the index, so the names depend only on the module itself. Original names
+  are logged at debug level. If the new names would collide, the module is
+  left unchanged.
+
+  Args:
+    module: The module to rename in place. It must contain a `main` function.
+  """
+  names = [
+      cast(func_dialect.FuncOp, op).sym_name.value
+      for op in module.body.operations
+  ]
+  renamings: dict[str, str] = {}
+  for name in names:
+    new_name = canonicalize_symbol_name(name, len(renamings))
+    if new_name is None:
+      continue
+    renamings[name] = new_name
+  if not renamings:
+    return
+  final_names = [renamings.get(name, name) for name in names]
+  if len(set(final_names)) < len(final_names):
+    logger.warning(
+        "call_tf did not canonicalize TF function names, since the new names"
+        " collide: %s",
+        renamings,
+    )
+    return
+  logger.debug("call_tf renamed TF functions: %s", renamings)
+
+  def rename_ref(attr: ir.Attribute) -> ir.Attribute:
+    if isinstance(attr, ir.FlatSymbolRefAttr):
+      new_name = renamings.get(attr.value)
+    else:
+      new_name = None
+    if new_name is None:
+      return attr
+    return ir.FlatSymbolRefAttr.get(new_name)
+
+  # One walk over the module renames all uses: renaming one symbol at a time
+  # with `SymbolTable.replace_all_symbol_uses` walks the module once per
+  # symbol, which is quadratic in the number of functions.
+  def rename_uses(op: ir.Operation) -> ir.WalkResult:
+    # Only read the attributes that can hold function references: reading
+    # other attributes downcasts them, which fails for e.g. complex constants.
+    for attr_name in _SINGLE_REF_ATTRS:
+      if attr_name in op.attributes:
+        op.attributes[attr_name] = rename_ref(op.attributes[attr_name])
+    if _CALLED_COMPUTATIONS_ATTR in op.attributes:
+      called = ir.ArrayAttr(op.attributes[_CALLED_COMPUTATIONS_ATTR])
+      op.attributes[_CALLED_COMPUTATIONS_ATTR] = ir.ArrayAttr.get(
+          [rename_ref(attr) for attr in called]
+      )
+    return ir.WalkResult.ADVANCE
+
+  module.operation.walk(rename_uses)
+  for op in module.body.operations:
+    func_op = cast(func_dialect.FuncOp, op)
+    new_name = renamings.get(func_op.sym_name.value)
+    if new_name is None:
+      continue
+    func_op.attributes[_SYM_NAME_ATTR] = ir.StringAttr.get(new_name)
+  # Fails loudly if a function is referenced through an attribute that
+  # `rename_uses` does not update, instead of leaving a dangling reference.
+  module.operation.verify()
+
+
 def _call_tf_lowering(
     ctx: mlir.LoweringRuleContext,
     *args_op,
@@ -600,6 +771,8 @@ def _call_tf_lowering(
 
   stablehlo = _jax.mlir.hlo_to_stablehlo(func_tf_hlo)
   submodule = ir.Module.parse(stablehlo)
+  if config.jax2tf_call_tf_canonicalize_symbol_names.value:
+    _canonicalize_symbol_names(submodule)
   symtab = ir.SymbolTable(submodule.operation)
   main = cast(func_dialect.FuncOp, symtab["main"])
   callee_result_types = main.type.results
