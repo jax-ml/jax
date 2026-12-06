@@ -226,13 +226,34 @@ def _odeint_fwd(func, rtol, atol, mxstep, hmax, y0, ts, *args):
 def _odeint_rev(func, rtol, atol, mxstep, hmax, res, g):
   ys, ts, args = res
 
+  def is_inexact(x):
+    return jnp.issubdtype(jnp.result_type(x), jnp.inexact)
+
+  def zeros_like_inexact(x, dtype):
+    # Non-inexact arguments cannot be differentiated, but their adjoint must
+    # still have a floating-point dtype because it is part of the ODE state.
+    if is_inexact(x):
+      return jnp.zeros_like(x)
+    return jnp.zeros_like(x, dtype=dtype)
+
+  def replace_float0(x, x_bar, dtype):
+    if jnp.issubdtype(jnp.result_type(x_bar), jnp.inexact):
+      return x_bar
+    return zeros_like_inexact(x, dtype)
+
   def aug_dynamics(augmented_state, t, *args):
     """Original system augmented with vjp_y, vjp_t and vjp_args."""
     y, y_bar, *_ = augmented_state
     # `t` here is negatice time, so we need to negate again to get back to
     # normal time. See the `odeint` invocation in `scan_fun` below.
     y_dot, vjpfun = jax.vjp(func, y, -t, *args)
-    return (-y_dot, *vjpfun(y_bar))
+    y_bar_dot, t_bar_dot, *args_bar_dot = vjpfun(y_bar)
+    args_bar_dot = [
+        tree_map(lambda arg, arg_bar: replace_float0(arg, arg_bar, y_bar.dtype),
+                 arg, arg_bar)
+        for arg, arg_bar in zip(args, args_bar_dot)
+    ]
+    return (-y_dot, y_bar_dot, t_bar_dot, *args_bar_dot)
 
   y_bar = g[-1]
   ts_bar = []
@@ -254,10 +275,14 @@ def _odeint_rev(func, rtol, atol, mxstep, hmax, res, g):
     y_bar = y_bar + g[i - 1]
     return (y_bar, t0_bar, args_bar), t_bar
 
-  init_carry = (g[-1], 0., tree_map(jnp.zeros_like, args))
+  init_carry = (
+      g[-1], 0., tree_map(lambda arg: zeros_like_inexact(arg, g[-1].dtype), args))
   (y_bar, t0_bar, args_bar), rev_ts_bar = lax.scan(
       scan_fun, init_carry, jnp.arange(len(ts) - 1, 0, -1))
   ts_bar = jnp.concatenate([jnp.array([t0_bar]), rev_ts_bar[::-1]])
+  args_bar = tree_map(
+      lambda arg, arg_bar: arg_bar if is_inexact(arg) else None,
+      args, args_bar)
   return (y_bar, ts_bar, *args_bar)
 
 _odeint.defvjp(_odeint_fwd, _odeint_rev)
