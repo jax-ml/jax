@@ -1352,6 +1352,12 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "rng_order",
+    srcs = ["rng_order.py"],
+    deps = py_deps("numpy"),
+)
+
+pytype_strict_library(
     name = "xla_metadata",
     srcs = ["xla_metadata.py"],
     deps = [
@@ -1714,6 +1720,7 @@ pytype_strict_library(
         ":named_sharding",
         ":numpy",
         ":pretty_printer",
+        ":rng_order",
         ":shard_map",
         ":sharding",
         ":sharding_impls",

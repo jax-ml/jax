@@ -6314,8 +6314,11 @@ def random_seed_lowering(ctx: LoweringRuleContext, seeds, *, impl):
 
 @register_lowering_rule(prng.random_bits_p)
 def random_bits_lowering(ctx: LoweringRuleContext, keys, *, bit_width, shape,
-                         num_streams, out_sharding):
+                         num_streams, out_sharding, order=None):
   del out_sharding
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas.")
   assert bit_width == 32, "Only 32-bit PRNG supported."
   aval, = ctx.avals_in
   assert isinstance(aval.dtype, prng.KeyTy)

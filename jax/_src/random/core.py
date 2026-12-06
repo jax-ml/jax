@@ -29,6 +29,7 @@ from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import mesh as mesh_lib
 from jax._src import numpy as jnp
+from jax._src import rng_order
 from jax._src import shard_map
 from jax._src.random import prng
 from jax._src.random import threefry2x32
@@ -623,7 +624,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array:
   ...
 
 @typing.overload
@@ -632,7 +634,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int,
-         out_sharding: NamedSharding | P | None = None) -> tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> tuple[Array, ...]:
   ...
 
 @typing.overload
@@ -641,7 +644,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   ...
 
 def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -649,7 +653,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   """Sample uniform bits in the form of unsigned integers.
 
   Args:
@@ -670,6 +675,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       sharding mode.
       See the `explicit sharding tutorial <https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time>`_
       for more details.
+    order: optional random-bit generation schedule (``None``, ``"unordered"``,
+      or a ``Tiled`` schedule from ``jax._src.rng_order``). Default ``None``.
 
   Returns:
     A random array with the specified shape and dtype, or a tuple of
@@ -689,7 +696,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   out_sharding = canonicalize_sharding(out_sharding, "bits")
   bit_width = dtype.itemsize * 8
   num_s = 1 if num_streams is None else num_streams
-  out = prng.random_bits(key, bit_width, shape, num_s, out_sharding)
+  out = prng.random_bits(
+      key, bit_width, shape, num_s, out_sharding, order=order)
   return out[0] if num_streams is None else out
 
 

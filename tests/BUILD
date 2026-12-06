@@ -946,6 +946,19 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "rng_order_test",
+    srcs = ["rng_order_test.py"],
+    deps = [
+        "//jax/_src:random",
+        "//jax/_src:rng_order",
+        "//jax/experimental:pallas_tpu",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "reduction_order_sharding_test",
     srcs = ["reduction_order_sharding_test.py"],
     shard_count = {

@@ -230,6 +230,7 @@ py_library_providing_imports_info(
         "//jax/_src:random",
         "//jax/_src:reduction_order",
         "//jax/_src:ref",
+        "//jax/_src:rng_order",
         "//jax/_src:scipy",
         "//jax/_src:shard_map",
         "//jax/_src:sharding",

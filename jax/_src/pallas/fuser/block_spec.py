@@ -2986,9 +2986,12 @@ def _bitcast_convert_type_pull_rule(
 @register_eval_rule(prng.random_bits_p)
 def _random_bits_eval_rule(
     eval_ctx: KernelEvalContext, key, bit_width, shape, num_streams,
-    out_sharding
+    out_sharding, order=None
 ):
   del shape, out_sharding
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas fuser.")
   block_spec = eval_ctx.out_block_specs[0]
   indices = eval_ctx.get_out_block_indices()[0]
   block_shape = _ref_block_shape(block_spec.block_shape)
@@ -3005,9 +3008,14 @@ def _random_bits_eval_rule(
 def _random_bits_pull_rule(
     ctx: PullRuleContext,
     block_transform: BlockIndexTransform,
+    *,
+    order=None,
     **_,
 ):
   del ctx, block_transform
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas fuser.")
   key_block_transform = BlockIndexTransform(
       block_shape=None,
       memory_space=pallas_core.MemorySpace.KEY)
