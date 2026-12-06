@@ -42,6 +42,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * Added {func}`jax.scipy.special.betaincinv`, the inverse of the regularized
     incomplete beta function in its last argument, with gradients with respect
     to that argument only, like {func}`jax.scipy.special.betainc`.
+  * {func}`jax.scipy.linalg.schur` now accepts `sort='lhp'`, `'rhp'`, `'iuc'`
+    or `'ouc'` to reorder the eigenvalues, like {func}`scipy.linalg.schur`.
+    {func}`jax.lax.linalg.schur` supports the same options through
+    `sort_eig_vals` and `select_callable` ({jax-issue}`#35333`).
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations

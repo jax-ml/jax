@@ -77,7 +77,16 @@ enum class ComputationMode : char {
   kComputeSchurVectors = 'V',
 };
 
-enum class Sort : char { kNoSortEigenvalues = 'N', kSortEigenvalues = 'S' };
+enum class Sort : char {
+  kNoSortEigenvalues = 'N',
+  kSortEigenvalues = 'S',
+  // Sort with a predefined `select` function. These match the `sort` options
+  // of scipy.linalg.schur.
+  kSortLeftHalfPlane = 'L',      // Re(w) < 0
+  kSortRightHalfPlane = 'R',     // Re(w) >= 0
+  kSortInsideUnitCircle = 'I',   // |w| <= 1
+  kSortOutsideUnitCircle = 'O',  // |w| > 1
+};
 
 }  // namespace schur
 
@@ -628,11 +637,13 @@ struct SchurDecomposition {
                 "There exists a separate implementation for Complex types");
 
   using ValueType = ::xla::ffi::NativeType<dtype>;
-  using FnType = void(char* jobvs, char* sort,
-                      bool (*select)(ValueType, ValueType), IntType* n,
+  // LAPACK passes the eigenvalue to `select` by reference, and `select`
+  // returns a LOGICAL, which has the same width as the LAPACK integer.
+  using SelectFnType = IntType(const ValueType* wr, const ValueType* wi);
+  using FnType = void(char* jobvs, char* sort, SelectFnType* select, IntType* n,
                       ValueType* a, IntType* lda, IntType* sdim, ValueType* wr,
                       ValueType* wi, ValueType* vs, IntType* ldvs,
-                      ValueType* work, IntType* lwork, bool* bwork,
+                      ValueType* work, IntType* lwork, IntType* bwork,
                       IntType* info);
 
   inline static FnType* fn = nullptr;
@@ -668,11 +679,12 @@ struct SchurDecompositionComplex {
 
   using ValueType = ::xla::ffi::NativeType<dtype>;
   using RealType = ::xla::ffi::NativeType<::xla::ffi::ToReal(dtype)>;
-  using FnType = void(char* jobvs, char* sort, bool (*select)(ValueType),
-                      IntType* n, ValueType* a, IntType* lda, IntType* sdim,
-                      ValueType* w, ValueType* vs, IntType* ldvs,
-                      ValueType* work, IntType* lwork, RealType* rwork,
-                      bool* bwork, IntType* info);
+  using SelectFnType = IntType(const ValueType* w);
+  using FnType = void(char* jobvs, char* sort, SelectFnType* select, IntType* n,
+                      ValueType* a, IntType* lda, IntType* sdim, ValueType* w,
+                      ValueType* vs, IntType* ldvs, ValueType* work,
+                      IntType* lwork, RealType* rwork, IntType* bwork,
+                      IntType* info);
 
   inline static FnType* fn = nullptr;
 

@@ -32,6 +32,7 @@ from jax._src import config
 from jax._src import deprecations
 from jax._src.lax import linalg as lax_linalg
 from jax._src.lib import cuda_versions
+from jax._src.lib import jaxlib_extension_version
 from jax._src import test_util as jtu
 from jax._src import xla_bridge
 from jax._src.numpy.util import promote_dtypes_inexact
@@ -2342,6 +2343,36 @@ class ScipyLinalgTest(jtu.JaxTestCase):
       self.assertFalse(np.any((subdiag[:-1] != 0) & (subdiag[1:] != 0)))
     self._CompileAndCheck(jsp.linalg.schur, args_maker)
 
+  @jtu.sample_product(
+      shape=[(4, 4), (15, 15), (50, 50)],
+      dtype=float_types + complex_types,
+      sort=['lhp', 'rhp', 'iuc', 'ouc'],
+  )
+  @jtu.run_on_devices("cpu")
+  @absltest.skipIf(jaxlib_extension_version < 539,
+                    "Requires jaxlib_extension_version >= 539")
+  def testSchurSort(self, shape, dtype, sort):
+    rng = jtu.rand_default(self.rng())
+    args_maker = lambda: [rng(shape, dtype)]
+
+    args = args_maker()[0]
+    T, Z, sdim = jsp.linalg.schur(args, sort=sort)
+    _, _, expected_sdim = osp.linalg.schur(args, sort=sort)
+    self.assertEqual(sdim, expected_sdim)
+    eps = np.finfo(dtype).eps
+    self.assertAllClose(args, Z @ T @ jnp.conj(Z.T), atol=600 * eps)
+    # The selected eigenvalues are the ones in the leading sdim x sdim block.
+    select = {
+        'lhp': lambda w: w.real < 0,
+        'rhp': lambda w: w.real >= 0,
+        'iuc': lambda w: np.abs(w) <= 1,
+        'ouc': lambda w: np.abs(w) > 1,
+    }[sort]
+    T = np.asarray(T)
+    self.assertTrue(np.all(select(np.linalg.eigvals(T[:sdim, :sdim]))))
+    self.assertFalse(np.any(select(np.linalg.eigvals(T[sdim:, sdim:]))))
+    self._CompileAndCheck(partial(jsp.linalg.schur, sort=sort), args_maker)
+
   def _make_schur_pair(self, rng, shape, dtype):
     batch_shape, mat_shape = shape[:-2], shape[-2:]
     if not batch_shape:
@@ -3053,6 +3084,24 @@ class LaxLinalgTest(jtu.JaxTestCase):
 
     Ts, Ss = vmap(lax.linalg.schur)(args)
     self.assertAllClose(reconstruct(Ss, Ts), args, atol=1e-4)
+
+  @jtu.sample_product(
+    dtype=float_types + complex_types,
+    compute_schur_vectors=[True, False],
+  )
+  @jtu.run_on_devices("cpu")
+  @absltest.skipIf(jaxlib_extension_version < 539,
+                    "Requires jaxlib_extension_version >= 539")
+  def testSchurSortBatching(self, dtype, compute_schur_vectors):
+    rng = jtu.rand_default(self.rng())
+    args = rng((10, 15, 15), dtype)
+    schur = partial(lax.linalg.schur,
+                    compute_schur_vectors=compute_schur_vectors,
+                    sort_eig_vals=True, select_callable='lhp')
+
+    *_, sdim = vmap(schur)(args)
+    expected = [osp.linalg.schur(a, sort='lhp')[2] for a in args]
+    self.assertArraysEqual(sdim, np.array(expected, dtype=np.int32))
 
   @jtu.sample_product(
     shape=[(2, 3), (2, 3, 4), (2, 3, 4, 5)],
