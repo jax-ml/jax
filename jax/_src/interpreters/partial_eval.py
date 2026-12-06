@@ -2224,8 +2224,50 @@ def trace_to_jaxpr_nocache(
   return jaxpr.with_consts(consts), out_avals
 
 
-trace_to_jaxpr = weakref_lru_cache(maxsize=None, explain=explain)(
-    trace_to_jaxpr_nocache)
+class _TraceToJaxpr:
+  """Cached tracer that supports unhashable callables.
+
+  ``weakref_lru_cache`` requires its first argument to be hashable. Callable
+  pytrees, such as those passed to control-flow primitives, are not always
+  hashable, so fall back to tracing without caching for those inputs.
+  """
+
+  def __init__(self):
+    self._cached = weakref_lru_cache(maxsize=None, explain=explain)(
+        trace_to_jaxpr_nocache)
+
+  def __call__(
+      self,
+      fun: Callable,
+      in_avals: ft.FlatTree,
+      debug_info: core.DebugInfo,
+      fun_takes_flat_tree_arg=False,
+      fun_returns_flat_tree=False,
+      requires_low=False,
+  ) -> tuple[Jaxpr, ft.FlatTree]:
+    try:
+      hash(fun)
+    except TypeError:
+      return trace_to_jaxpr_nocache(
+          fun, in_avals, debug_info, fun_takes_flat_tree_arg,
+          fun_returns_flat_tree, requires_low)
+    return self._cached(
+        fun, in_avals, debug_info, fun_takes_flat_tree_arg,
+        fun_returns_flat_tree, requires_low)
+
+  def cache_clear(self):
+    self._cached.cache_clear()
+
+  def cache_info(self):
+    return self._cached.cache_info()
+
+  def cache_keys(self):
+    return self._cached.cache_keys()
+
+  def evict_weakref(self, arg):
+    self._cached.evict_weakref(arg)
+
+trace_to_jaxpr = _TraceToJaxpr()
 
 
 # TODO(dougalm): remove in favor of `trace_to_jaxpr`

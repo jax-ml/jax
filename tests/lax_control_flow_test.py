@@ -249,6 +249,42 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     self.assertEqual(cloop(2), (2, 3))
     self.assertEqual(cloop(4), (4, 10))
 
+  def testWhileWithUnhashableCallables(self):
+    # https://github.com/jax-ml/jax/issues/13554
+    class Cond:
+      def __call__(self, carry):
+        return carry < 4
+      __hash__ = None
+
+    class Body:
+      def __call__(self, carry):
+        return carry + 1
+      __hash__ = None
+
+    self.assertEqual(lax.while_loop(Cond(), Body(), 0), 4)
+
+    class ScanBody:
+      def __call__(self, carry, x):
+        return carry + x, carry
+      __hash__ = None
+
+    carry, ys = lax.scan(ScanBody(), 0, jnp.arange(4))
+    self.assertEqual(carry, 6)
+    self.assertArraysEqual(ys, jnp.array([0, 0, 1, 3]))
+
+    class TrueFun:
+      def __call__(self, x):
+        return x + 1
+      __hash__ = None
+
+    class FalseFun:
+      def __call__(self, x):
+        return x - 1
+      __hash__ = None
+
+    self.assertEqual(lax.cond(jnp.array(True), TrueFun(), FalseFun(), 0), 1)
+    self.assertEqual(lax.cond(jnp.array(False), TrueFun(), FalseFun(), 0), -1)
+
   def testWhileWithClosure(self):
 
     def loop(init, local_limit, inc):
