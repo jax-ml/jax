@@ -124,6 +124,11 @@ def igamma_grad_a(a: ArrayLike, x: ArrayLike) -> Array:
   a, x = core.auto_insert_reshard(a, x)
   return igamma_grad_a_p.bind(a, x)
 
+def _igamma_grad_aa(a: ArrayLike, x: ArrayLike) -> Array:
+  """Second derivative of the regularized incomplete gamma function in ``a``."""
+  a, x = core.auto_insert_reshard(a, x)
+  return igamma_grad_aa_p.bind(a, x)
+
 @_up_and_broadcast
 def random_gamma_grad(a: ArrayLike, x: ArrayLike, *, dtype) -> Array:
   r"""Elementwise derivative of samples from `Gamma(a, 1)`."""
@@ -206,6 +211,15 @@ def igamma_gradx(g, a, x):
 
 def igamma_grada(g, a, x):
   return g * igamma_grad_a(a, x)
+
+def igamma_grad_a_grada(g, a, x):
+  return g * _igamma_grad_aa(a, x)
+
+def igamma_grad_a_gradx(g, a, x):
+  # d/da of the x-derivative x**(a-1) * exp(-x) / gamma(a).
+  log_x = log(x)
+  return g * (exp(-x + (a - _ones(a)) * log_x - lgamma(a))
+              * (log_x - digamma(a)))
 
 def igammac_gradx(g, a, x):
   return -igamma_gradx(g, a, x)
@@ -375,6 +389,7 @@ class IgammaMode(Enum):
   VALUE = 1
   DERIVATIVE = 2
   SAMPLE_DERIVATIVE = 3
+  SECOND_DERIVATIVE = 4
 
 def _any(predicates: Array) -> Array:
   if not predicates.shape:
@@ -384,24 +399,42 @@ def _any(predicates: Array) -> Array:
   all_dimensions = tuple(range(len(predicates_shape)))
   return reduce(predicates, f, bitwise_or, all_dimensions)
 
-def _igamma_series(ax, x, a, enabled, dtype, mode, dlogax_da):
+def _igamma_series(ax, x, a, enabled, dtype, mode, dlogax_da,
+                   d2logax_da2=None):
+  second_order = mode == IgammaMode.SECOND_DERIVATIVE
+
   def cond_fn(vals):
     return _any(vals[0])
 
   def body_fn(vals):
-    enabled, r, c, ans, x, dc_da, dans_da = vals
+    enabled, r, c, ans, x, dc_da, dans_da, *d2_vals = vals
+    eps = dtypes.finfo(dtype).eps
 
     r = r + _const(r, 1.)
+    d2_out: tuple[Array, ...] = ()
+    d2_unconverged = None
+    if second_order:
+      # Second derivative of the term recurrence c_n = c_{n-1} * x / (a + n),
+      # formed from the terms of the previous iteration.
+      d2c_da2, d2ans_da2 = d2_vals
+      d2c_da2 = (x / r) * (d2c_da2 - _const(r, 2.) * dc_da / r
+                           + _const(r, 2.) * c / (r * r))
+      d2ans_da2 = d2ans_da2 + d2c_da2
+      d2_unconverged = abs(d2c_da2 / d2ans_da2) > eps
+      d2_out = tuple(select(enabled, new, old)
+                     for new, old in zip((d2c_da2, d2ans_da2), d2_vals))
     dc_da = dc_da * (x / r) - (c * x) / (r * r)
     dans_da = dans_da + dc_da
     c = c * (x / r)
     ans = ans + c
 
     if mode == IgammaMode.VALUE:
-      conditional = bitwise_and(enabled, c / ans > dtypes.finfo(dtype).eps)
+      conditional = bitwise_and(enabled, c / ans > eps)
+    elif d2_unconverged is not None:
+      conditional = bitwise_and(
+          enabled, bitwise_or(abs(dc_da / dans_da) > eps, d2_unconverged))
     else:
-      conditional = bitwise_and(enabled,
-                                abs(dc_da / dans_da) >  dtypes.finfo(dtype).eps)
+      conditional = bitwise_and(enabled, abs(dc_da / dans_da) > eps)
 
     # TODO: Make this a vmap. Might be tricky with the imports.
     return (
@@ -412,12 +445,14 @@ def _igamma_series(ax, x, a, enabled, dtype, mode, dlogax_da):
       select(enabled, x, vals[4]),
       select(enabled, dc_da, vals[5]),
       select(enabled, dans_da, vals[6]),
-    )
+    ) + d2_out
 
   init_vals = (
     enabled, a, full_like(a, 1), full_like(a, 1), x, full_like(a, 0),
     full_like(a, 0),
   )
+  if second_order:
+    init_vals += (full_like(a, 0), full_like(a, 0))
 
   vals = while_loop(cond_fn, body_fn, init_vals)
   ans = vals[3]
@@ -430,6 +465,11 @@ def _igamma_series(ax, x, a, enabled, dtype, mode, dlogax_da):
 
   if mode == IgammaMode.DERIVATIVE:
     return ax * (ans * dlogax_da + dans_da) / a
+  elif second_order:
+    assert d2logax_da2 is not None
+    d2ans_da2 = vals[-1]
+    return ax * ((d2logax_da2 + dlogax_da * dlogax_da) * ans
+                 + _const(ans, 2.) * dlogax_da * dans_da + d2ans_da2) / a
   elif mode == IgammaMode.SAMPLE_DERIVATIVE:
     return -(dans_da + ans * dlogax_da) * x / a
   else:
@@ -477,8 +517,10 @@ def igamma_impl(a, x, *, dtype):
   output = select(domain_error, full_like(a, float('nan')), output)
   return output
 
-def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
+def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da,
+                                d2logax_da2=None):
   eps = dtypes.finfo(dtype).eps
+  second_order = mode == IgammaMode.SECOND_DERIVATIVE
 
   def cond_fn(vals):
     enabled, _ans, _t, _y, _x, c, *_ = vals
@@ -486,7 +528,7 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
 
   def body_fn(vals):
     (enabled, ans, t, y, z, c, pkm1, qkm1, pkm2, qkm2,
-       dpkm2_da, dqkm2_da, dpkm1_da, dqkm1_da, dans_da) = vals
+       dpkm2_da, dqkm2_da, dpkm1_da, dqkm1_da, dans_da, *d2_vals) = vals
 
     c = c + _const(c, 1)
     y = y + _const(y, 1)
@@ -506,6 +548,34 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
     grad_conditional = select(qk_is_nonzero,
                               abs(dans_da_new - dans_da),
                               full_like(dans_da, 1))
+
+    d2_out: tuple[Array, ...] = ()
+    d2_unconverged = None
+    if second_order:
+      # dz/da = -1 and d(yc)/da = -c are constant, so differentiating the
+      # first-derivative recurrences once more gives these. They use the
+      # p, q and first derivatives of the previous two iterations.
+      d2pkm2_da2, d2qkm2_da2, d2pkm1_da2, d2qkm1_da2, d2ans_da2 = d2_vals
+      two = _const(c, 2.)
+      d2pk_da2 = (d2pkm1_da2 * z - two * dpkm1_da - d2pkm2_da2 * yc
+                  + two * dpkm2_da * c)
+      d2qk_da2 = (d2qkm1_da2 * z - two * dqkm1_da - d2qkm2_da2 * yc
+                  + two * dqkm2_da * c)
+      # ans = pk / qk, so pk'' = ans'' qk + 2 ans' qk' + ans qk''.
+      d2ans_da2_new = select(
+          qk_is_nonzero,
+          div(d2pk_da2 - two * dans_da_new * dqk_da - ans * d2qk_da2, qk),
+          d2ans_da2)
+      d2_unconverged = select(qk_is_nonzero,
+                              abs(d2ans_da2_new - d2ans_da2),
+                              full_like(d2ans_da2, 1)) > _const(d2ans_da2, eps)
+      # Shift the history and rescale it together with p and q below.
+      rescale_d2 = gt(abs(pk), reciprocal(_const(pk, eps)))
+      scale = lambda v: select(rescale_d2, mul(v, _const(v, eps)), v)
+      d2_new = (scale(d2pkm1_da2), scale(d2qkm1_da2), scale(d2pk_da2),
+                scale(d2qk_da2), d2ans_da2_new)
+      d2_out = tuple(select(enabled, new, old)
+                     for new, old in zip(d2_new, d2_vals))
 
     pkm2 = pkm1
     pkm1 = pk
@@ -530,6 +600,9 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
 
     if mode == IgammaMode.VALUE:
       conditional = bitwise_and(enabled, t > eps)
+    elif d2_unconverged is not None:
+      conditional = bitwise_and(enabled, bitwise_or(
+          grad_conditional > _const(grad_conditional, eps), d2_unconverged))
     else:
       conditional = bitwise_and(enabled,
         grad_conditional > _const(grad_conditional, eps))
@@ -548,7 +621,7 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
          select(enabled, dqkm2_da, vals[11]),
          select(enabled, dpkm1_da, vals[12]),
          select(enabled, dqkm1_da, vals[13]),
-         select(enabled, dans_da_new, vals[14]))
+         select(enabled, dans_da_new, vals[14])) + d2_out
 
   y = _const(a, 1) - a
   z = x + y + _const(x, 1)
@@ -567,6 +640,12 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
   init_vals = (enabled,  ans,    t,    y,    z,
                c,    pkm1,   qkm1,   pkm2,   qkm2,
                dpkm2_da, dqkm2_da, dpkm1_da, dqkm1_da, dans_da)
+  if second_order:
+    # All initial p and q values are at most linear in a, and
+    # d2ans/da2 = -2 * dans/da * dqkm1/da / qkm1.
+    d2ans_da2 = -2 * dans_da * dqkm1_da / qkm1
+    init_vals += (full_like(x, 0), full_like(x, 0), full_like(x, 0),
+                  full_like(x, 0), d2ans_da2)
 
   vals = while_loop(cond_fn, body_fn, init_vals)
   ans = vals[1]
@@ -577,6 +656,11 @@ def _igammac_continued_fraction(ax, x, a, enabled, dtype, mode, dlogax_da):
 
   if mode == IgammaMode.DERIVATIVE:
     return mul(ax, add(mul(ans, dlogax_da), dans_da))
+  elif second_order:
+    assert d2logax_da2 is not None
+    d2ans_da2 = vals[-1]
+    return ax * ((d2logax_da2 + dlogax_da * dlogax_da) * ans
+                 + _const(ans, 2.) * dlogax_da * dans_da + d2ans_da2)
   elif mode == IgammaMode.SAMPLE_DERIVATIVE:
     return neg(add(dans_da, mul(ans, dlogax_da)) * x)
   else:
@@ -639,6 +723,36 @@ def igamma_grad_a_impl(a, x, *, dtype):
     _igamma_series(ax, x, a, bitwise_and(enabled, bitwise_not(use_igammac)),
                    dtype, IgammaMode.DERIVATIVE, dlogax_da))
   output = select(x_is_zero, full_like(output,0), output)
+  output = select(bitwise_or(domain_error, is_nan),
+                  full_like(a, float('nan')), output)
+  return output
+
+def igamma_grad_aa_impl(a, x, *, dtype):
+  # Second derivative with respect to a, following Algorithm AS 187: R. J.
+  # Moore, "Derivatives of the incomplete gamma integral", Applied Statistics
+  # 31(3), 330-335 (1982). It differentiates the series and the continued
+  # fraction twice, with the same choice between them as the value.
+  is_nan = bitwise_or(_isnan(a), _isnan(x))
+  x_is_zero = eq(x, full_like(x, 0))
+  domain_error = bitwise_or(lt(x, full_like(x, 0)), le(a, full_like(a, 0)))
+  use_igammac = bitwise_and(gt(x, full_like(x, 1)), gt(x, a))
+  log_x = log(x)
+  ax = a * log_x - x - lgamma(a)
+  underflow = lt(ax, -log(dtypes.finfo(dtype).max))
+  ax = exp(ax)
+  enabled = bitwise_not(bitwise_or(bitwise_or(bitwise_or(
+      x_is_zero, domain_error), underflow), is_nan))
+  shifted_a = select(use_igammac, a, a + _const(a, 1))
+  dlogax_da = log_x - digamma(shifted_a)
+  d2logax_da2 = -polygamma(_const(a, 1), shifted_a)
+  output = select(use_igammac,
+    -_igammac_continued_fraction(ax, x, a, bitwise_and(enabled, use_igammac),
+                                 dtype, IgammaMode.SECOND_DERIVATIVE,
+                                 dlogax_da, d2logax_da2),
+    _igamma_series(ax, x, a, bitwise_and(enabled, bitwise_not(use_igammac)),
+                   dtype, IgammaMode.SECOND_DERIVATIVE, dlogax_da,
+                   d2logax_da2))
+  output = select(x_is_zero, full_like(output, 0), output)
   output = select(bitwise_or(domain_error, is_nan),
                   full_like(a, float('nan')), output)
   return output
@@ -834,6 +948,15 @@ igamma_grad_a_p = standard_naryop([_float, _float], 'igamma_grad_a')
 mlir.register_lowering(igamma_grad_a_p,
                        mlir.lower_fun(_up_and_broadcast(igamma_grad_a_impl),
                                       multiple_results=False))
+
+# Second derivative with respect to a. It has no differentiation rule of its
+# own, so third derivatives with respect to a raise NotImplementedError.
+igamma_grad_aa_p = standard_naryop([_float, _float], 'igamma_grad_aa')
+mlir.register_lowering(igamma_grad_aa_p,
+                       mlir.lower_fun(_up_and_broadcast(igamma_grad_aa_impl),
+                                      multiple_results=False))
+
+ad.defjvp(igamma_grad_a_p, igamma_grad_a_grada, igamma_grad_a_gradx)
 
 ad.defjvp(igamma_p, igamma_grada, igamma_gradx)
 
