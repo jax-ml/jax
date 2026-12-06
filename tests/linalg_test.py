@@ -647,9 +647,34 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, tol=tol)
     self._CompileAndCheck(jnp_fn, args_maker, tol=tol)
 
+  def testVectorNormNumericallyStable(self):
+    # https://github.com/jax-ml/jax/issues/14679
+    x = jnp.array([1000., 1000.])
+    for ord in [3, 10, 30, 100]:
+      expected = np.linalg.norm(np.asarray(x, dtype=np.float64), ord=ord)
+      self.assertAllClose(jnp.linalg.norm(x, ord=ord), expected, rtol=1e-5)
+
+    x = jnp.array([1., 2., 3.])
+    for ord in [-1, -2, -30]:
+      expected = np.linalg.norm(np.asarray(x, dtype=np.float64), ord=ord)
+      self.assertAllClose(jnp.linalg.norm(x, ord=ord), expected, rtol=1e-5)
+
+    x = jnp.array([[1000., 1000.], [1000., 1000.]])
+    expected = np.linalg.norm(np.asarray(x, dtype=np.float64), ord=30, axis=1)
+    self.assertAllClose(jnp.linalg.norm(x, ord=30, axis=1), expected, rtol=1e-5)
+    self.assertAllClose(
+        jnp.linalg.norm(x, ord=30, axis=1, keepdims=True),
+        expected[:, None], rtol=1e-5)
+
+    x = jnp.array([jnp.inf, 1.])
+    expected = np.linalg.norm(np.asarray(x, dtype=np.float64), ord=30)
+    self.assertAllClose(jnp.linalg.norm(x, ord=30), expected)
+    expected = np.linalg.norm(np.asarray(x, dtype=np.float64), ord=-1)
+    self.assertAllClose(jnp.linalg.norm(x, ord=-1), expected)
+
   @jtu.sample_product(
       dtype=float_types + complex_types,
-      ord=[1, 2, np.inf],
+      ord=[1, 2, 3, 30, np.inf],
   )
   def testEmptyVectorNorm(self, dtype, ord):
     x = jnp.zeros(0, dtype)

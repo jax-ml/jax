@@ -1801,8 +1801,27 @@ def vector_norm(x: ArrayLike, /, *, axis: int | tuple[int, ...] | None = None, k
     abs_x = ufuncs.abs(x)
     ord_arr = lax._const(abs_x, ord)
     ord_inv = lax._const(abs_x, 1. / ord_arr)
-    out = reductions.sum(abs_x ** ord_arr, axis=axis, keepdims=keepdims)
-    return ufuncs.power(out, ord_inv)
+    if ord > 0:
+      scale = reductions.amax(abs_x, axis=axis, keepdims=True, initial=0)
+      safe_scale = jnp.where((scale == 0) | ufuncs.isinf(scale),
+                             lax._const(scale, 1), scale)
+      out = reductions.sum((abs_x / safe_scale) ** ord_arr,
+                           axis=axis, keepdims=keepdims)
+      out = ufuncs.power(out, ord_inv)
+    else:
+      scale = reductions.amin(abs_x, axis=axis, keepdims=True)
+      safe_scale = jnp.where((scale == 0) | ufuncs.isinf(scale),
+                             lax._const(scale, 1), scale)
+      safe_abs_x = jnp.where(abs_x == 0, lax._const(abs_x, 1), abs_x)
+      out = reductions.sum((safe_scale / safe_abs_x) ** (-ord_arr),
+                           axis=axis, keepdims=keepdims)
+      out = ufuncs.power(out, ord_inv)
+    if not keepdims:
+      if axis is None:
+        scale = scale.reshape(())
+      else:
+        scale = jnp.squeeze(scale, axis=axis)
+    return out * scale
 
 @export
 def vecdot(x1: ArrayLike, x2: ArrayLike, /, *, axis: int = -1,
