@@ -28,6 +28,7 @@ from jax._src.custom_partitioning_sharding_rule import (
     str_to_sdy_sharding_rule,
 )
 from jax._src import ffi
+from jax._src.lax import double_word as dw
 from jax._src.lax.bessel import bessel_i0e_impl, bessel_i1e_impl
 from jax._src.lax.erf import (
     erf_inv_core,
@@ -38,10 +39,11 @@ from jax._src.lax.erf import (
 )
 from jax._src.lax.lax import (AccuracyMode, Tolerance, add, bitwise_and,
                               bitwise_not, bitwise_or, broadcast_in_dim,
-                              broadcast_shapes, broadcast_shardings,
-                              convert_element_type, div, eq,
-                              exp, full_like, ge, gt, le, log, log1p, lt, mul,
-                              ne, neg, reciprocal, reduce, select, sign,
+                              broadcast_shapes, broadcast_shardings, clamp,
+                              convert_element_type, div, eq, exp, full_like,
+                              ge, gt, is_finite, le, log, log1p, lt,
+                              min as lax_min, mul, ne, neg, polynomial,
+                              reciprocal, reduce, select, sign,
                               standard_naryop, standard_unop, sub,
                               _const, _dtype, _float, _nary_lower_hlo, _ones,
                               _isnan, _unary_with_accuracy_pp_rule)
@@ -280,6 +282,192 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
   return state["h"]
 
 
+# 0.5 * ln(2 * pi) split into (hi, lo) for float32 and float64.
+_HALF_LN2PI_F32 = (0.9189385175704956, 1.563417661998301e-08)
+_HALF_LN2PI_F64 = (0.9189385332046728, -3.8782941580672414e-17)
+
+# Binet / Stirling remainder coefficients B_{2k} / (2k * (2k - 1)) in
+# ascending powers of 1 / z^2 for z >= 8.
+_BINET_COEFFS_F32 = (1.0 / 12.0, -1.0 / 360.0, 1.0 / 1260.0, -1.0 / 1680.0)
+_BINET_COEFFS_F64 = (
+    1.0 / 12.0,
+    -1.0 / 360.0,
+    1.0 / 1260.0,
+    -1.0 / 1680.0,
+    1.0 / 1188.0,
+    -691.0 / 360360.0,
+    1.0 / 156.0,
+    -3617.0 / 122400.0,
+    43867.0 / 244188.0,
+)
+
+
+def _binet_delta(z: Array, *, dtype) -> Array:
+  """Computes Stirling's remainder lgamma(z) - (z-0.5)*ln(z) + z - 0.5*ln(2pi)."""
+  r = reciprocal(z)
+  r2 = r * r
+  coeffs = _BINET_COEFFS_F32 if dtype == np.float32 else _BINET_COEFFS_F64
+  return r * polynomial(r2, coeffs, unroll=len(coeffs))
+
+
+def _log_f2_safe(z0: Array, z1: Array | None = None) -> tuple[Array, Array]:
+  """Double-word ln(z0 + z1) for positive finite z0, scaling subnormals."""
+  dtype = z0.dtype
+  tiny = float(np.finfo(dtype).tiny)
+  shift = 25.0 if dtype == np.float32 else 54.0
+  scale = full_like(z0, float(2.0**shift))
+  is_sub = lt(z0, full_like(z0, tiny))
+  z0_s = select(is_sub, mul(z0, scale), z0)
+  z1_s = None if z1 is None else select(is_sub, mul(z1, scale), z1)
+  k_adj = select(is_sub, full_like(z0, -shift), full_like(z0, 0.0))
+  return dw.log_f2(z0_s, z1_s, k_adj=k_adj)
+
+
+def _lgamma_small_f2(
+    z: Array, lz0: Array, lz1: Array
+) -> tuple[Array, Array]:
+  """Double-word lgamma(z) for 0 < z <= 16, avoiding the pole at 0."""
+  zero = full_like(z, 0.0)
+  one = full_like(z, 1.0)
+  is_lt1 = lt(z, one)
+  lg_val = lgamma(select(is_lt1, z + one, z))
+  return dw.f2_add(
+      lg_val,
+      zero,
+      select(is_lt1, -lz0, zero),
+      select(is_lt1, -lz1, zero),
+  )
+
+
+def _betainc_factor(a: Array, b: Array, x: Array, *, dtype) -> Array:
+  """Evaluates x^a * (1 - x)^b / (a * B(a, b)) without lgamma cancellation.
+
+  When a >= 8 or b >= 8, lgamma(a) + lgamma(b) - lgamma(a + b) cancels O(z ln z)
+  terms and exp(...) amplifies rounding error in a * ln(x) + b * ln(1 - x). We
+  cancel the leading Stirling terms analytically via Binet's remainder and
+  accumulate the exponent in double-word precision before exponentiating.
+  """
+  zero = full_like(a, 0.0)
+  one = full_like(a, 1.0)
+  half = full_like(a, 0.5)
+  thresh = full_like(a, 8.0)
+  # Keep 2 * max_arg below 2^996 (~6.7e299) so split26_f64 in dw.f2_mul never
+  # overflows in float64 (and 1e30 in float32).
+  max_arg = 1e30 if dtype == np.float32 else 1e290
+  safe_x = select(bitwise_and(gt(x, zero), lt(x, one)), x, half)
+  safe_a = select(
+      bitwise_and(is_finite(a), gt(a, zero)),
+      lax_min(a, full_like(a, max_arg)),
+      one,
+  )
+  safe_b = select(
+      bitwise_and(is_finite(b), gt(b, zero)),
+      lax_min(b, full_like(b, max_arg)),
+      one,
+  )
+
+  lx0, lx1 = _log_f2_safe(safe_x)
+  omx0, omx1 = dw.two_sum(one, -safe_x)
+  ly0, ly1 = _log_f2_safe(omx0, omx1)
+
+  ab0, ab1 = dw.two_sum(safe_a, safe_b)
+  lab0, lab1 = _log_f2_safe(ab0, ab1)
+  la0, la1 = _log_f2_safe(safe_a)
+  lb0, lb1 = _log_f2_safe(safe_b)
+
+  s_a = ge(safe_a, thresh)
+  s_b = ge(safe_b, thresh)
+  s_ab = bitwise_or(s_a, s_b)
+  n_a = bitwise_not(s_a)
+  n_b = bitwise_not(s_b)
+  n_ab = bitwise_not(s_ab)
+  both_ge = bitwise_and(s_a, s_b)
+
+  # Fuse the four (a >= 8, b >= 8) regimes into one masked double-word sum:
+  #   E = a * (ln x + S_ab ln(a+b) - S_a ln a)
+  #     + b * (ln(1-x) + S_ab ln(a+b) - S_b ln b)
+  #     + 0.5 * (-S_a ln a + S_b ln b - S_ab ln(a+b))
+  #     - S(a>=8, b<8) b - S(a<8, b>=8) a - S(a>=8, b>=8) * 0.5*ln(2*pi)
+  #     + delta_remainders - lgamma_small_terms.
+  lab0_ab = select(s_ab, lab0, zero)
+  lab1_ab = select(s_ab, lab1, zero)
+  ax0, ax1 = dw.f2_add(lx0, lx1, lab0_ab, lab1_ab)
+  ax0, ax1 = dw.f2_add(
+      ax0, ax1, select(s_a, -la0, zero), select(s_a, -la1, zero)
+  )
+  p0, p1 = dw.f2_mul(safe_a, zero, ax0, ax1)
+
+  by0, by1 = dw.f2_add(ly0, ly1, lab0_ab, lab1_ab)
+  by0, by1 = dw.f2_add(
+      by0, by1, select(s_b, -lb0, zero), select(s_b, -lb1, zero)
+  )
+  tb0, tb1 = dw.f2_mul(safe_b, zero, by0, by1)
+  p0, p1 = dw.f2_add(p0, p1, tb0, tb1)
+
+  h0, h1 = dw.f2_add(
+      select(s_a, -la0, zero),
+      select(s_a, -la1, zero),
+      select(s_b, lb0, zero),
+      select(s_b, lb1, zero),
+  )
+  h0, h1 = dw.f2_add(h0, h1, -lab0_ab, -lab1_ab)
+  p0, p1 = dw.f2_add(p0, p1, half * h0, half * h1)
+
+  # Compute the linear shift via masks rather than (a + b) subtraction so
+  # huge asymmetric inputs like (1e300, 1.0) keep full precision in b.
+  lin_shift = -select(bitwise_and(s_a, n_b), safe_b, zero) - select(
+      bitwise_and(n_a, s_b), safe_a, zero
+  )
+  hl_hi, hl_lo = _HALF_LN2PI_F32 if dtype == np.float32 else _HALF_LN2PI_F64
+  p0, p1 = dw.f2_add(
+      p0,
+      p1,
+      lin_shift + select(both_ge, -full_like(a, hl_hi), zero),
+      select(both_ge, -full_like(a, hl_lo), zero),
+  )
+
+  # Clamp inputs passed to _binet_delta (>= 8) and lgamma (<= 16) so masked-out
+  # lanes cannot produce 1/z or gamma overflows that leak into select.
+  d_ab = select(
+      s_ab, _binet_delta(select(s_ab, ab0, thresh), dtype=dtype), zero
+  )
+  d_a = select(
+      s_a, _binet_delta(select(s_a, safe_a, thresh), dtype=dtype), zero
+  )
+  d_b = select(
+      s_b, _binet_delta(select(s_b, safe_b, thresh), dtype=dtype), zero
+  )
+  delta = d_ab - d_a - d_b
+
+  safe_a_lt = select(s_a, one, safe_a)
+  safe_b_lt = select(s_b, one, safe_b)
+  ab_lt = select(s_ab, one, ab0)
+  lg_ap1 = select(n_a, lgamma(safe_a_lt + one), zero)
+  lg_b0, lg_b1 = _lgamma_small_f2(safe_b_lt, lb0, lb1)
+  lg_ab0, lg_ab1 = _lgamma_small_f2(ab_lt, lab0, lab1)
+
+  p0, p1 = dw.f2_add(p0, p1, delta - lg_ap1, zero)
+  p0, p1 = dw.f2_add(
+      p0, p1, select(n_ab, lg_ab0, zero), select(n_ab, lg_ab1, zero)
+  )
+  p0, p1 = dw.f2_add(
+      p0, p1, select(n_b, -lg_b0, zero), select(n_b, -lg_b1, zero)
+  )
+
+  min_exp = -105.0 if dtype == np.float32 else -750.0
+  max_exp = 90.0 if dtype == np.float32 else 710.0
+  underflow = lt(p0, full_like(p0, min_exp))
+  overflow = gt(p0, full_like(p0, max_exp))
+  safe_p0 = clamp(full_like(p0, min_exp), p0, full_like(p0, max_exp))
+  safe_p1 = select(bitwise_or(underflow, overflow), zero, p1)
+  eh, el, kf = dw.exp_f2_mant_exp(safe_p0, safe_p1)
+  int_dtype = np.int32 if dtype == np.float32 else np.int64
+  res = dw.scale_f2_pow2(eh, el, convert_element_type(kf, int_dtype))
+  res = select(underflow, zero, res)
+  res = select(overflow, full_like(a, float('inf')), res)
+  return select(eq(x, zero), zero, res)
+
+
 def regularized_incomplete_beta_impl(a, b, x, *, dtype):
   shape = a.shape
 
@@ -303,12 +491,17 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     # Partial numerator terms
 
     # When a is close to zero and m == 0, using zero_numerator avoids
-    # inaccuracies when FTZ or DAZ is enabled:
-    zero_numerator = -(a + b) * x / (a + one)
-    even_numerator = select(m_is_zero, zero_numerator,
-                            -(a + m) * (a + b + m) * x / (
-                              (a + two * m) * (a + two * m + one)))
-    odd_numerator = m * (b - m) * x / ((a + two * m - one) * (a + two * m))
+    # inaccuracies when FTZ or DAZ is enabled. Expressing even/odd terms as
+    # products of O(1) ratios avoids intermediate overflow for huge a, b.
+    zero_numerator = -((a + b) / (a + one)) * x
+    even_numerator = select(
+        m_is_zero,
+        zero_numerator,
+        -((a + m) / (a + two * m)) * ((a + b + m) / (a + two * m + one)) * x,
+    )
+    odd_numerator = (
+        (m / (a + two * m - one)) * ((b - m) / (a + two * m)) * x
+    )
     one_numerator = full_like(x, 1.0)
     numerator = select(iteration_is_even, even_numerator, odd_numerator)
     return select(iteration_is_one, one_numerator, numerator)
@@ -355,14 +548,7 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     inputs=[a, b, x]
   )
 
-  # For very small a and to avoid division by zero, we'll use
-  # a * gamma(a) = gamma(a + 1) -> 1 as a -> 0+.
-  very_small = (dtypes.finfo(dtype).tiny * 2).astype(dtype)
-  lbeta_ab_small_a = lgamma(b) - lgamma(a + b)
-  lbeta_ab = lgamma(a) + lbeta_ab_small_a
-  factor = select(lt(a, full_like(a, very_small)),
-                  exp(log1p(-x) * b - lbeta_ab_small_a),
-                  exp(log(x) * a + log1p(-x) * b - lbeta_ab) / a)
+  factor = _betainc_factor(a, b, x, dtype=dtype)
   result = continued_fraction * factor
   result = select(converges_rapidly, result, sub(full_like(result, 1), result))
 
