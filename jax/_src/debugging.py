@@ -741,7 +741,12 @@ inspect_sharding_p.multiple_results = True
 dispatch.prim_requires_devices_during_lowering.add(inspect_sharding_p)
 
 def _inspect_sharding_impl(value, *, callback):
-  callback(value.sharding)
+  # Values can be literal constants (e.g. when checkify evaluates a jaxpr),
+  # which don't carry a sharding attribute.
+  sharding = getattr(value, "sharding", None)
+  if sharding is None:
+    sharding = core.typeof(value).sharding
+  callback(sharding)
   return []
 inspect_sharding_p.def_impl(_inspect_sharding_impl)
 
