@@ -1852,7 +1852,13 @@ jax_multiplatform_test(
     },
     shard_count = {
         "cpu": 5,
-        "gpu": 20,
+        "gpu": if_oss(
+            20,
+            google_value = select({
+                "//tools/cpp:asan_build": 40,  # Too slow under asan.
+                "//conditions:default": 20,
+            }),
+        ),
         "tpu": 10,
     },
     deps = [
