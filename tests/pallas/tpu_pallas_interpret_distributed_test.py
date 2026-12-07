@@ -1308,5 +1308,44 @@ class InterpretDistributedTest(jtu.JaxTestCase):
       expected = jnp.arange(num_devices, dtype=jnp.int32) * 2
       np.testing.assert_array_equal(res, expected)
 
+  def test_semaphore_wait_uninitialized_clock_no_assertion_error(self):
+    """Verifies that waiting on semaphore with count >= value when clock is None doesn't raise AssertionError."""
+    num_devices = jax.device_count()
+    if num_devices < 2:
+      self.skipTest("requires at least 2 devices")
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def body_fn(x_ref, out_ref, sem_wait, sem_sig):
+      out_ref[...] = x_ref[...]
+      my_id = lax.axis_index("x")
+      peer = lax.rem(my_id + 1, jnp.int32(num_devices))
+      pl.semaphore_signal(sem_sig, 1, device_id=(peer,))
+      pl.semaphore_wait(sem_wait, 0)
+      pl.semaphore_wait(sem_sig, 1)
+
+    pallas_fn = pl.pallas_call(
+        body_fn,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.REGULAR],
+        interpret=pltpu.InterpretParams(
+            detect_races=True,
+        ),
+    )
+    src = jnp.zeros((8, 128 * num_devices), dtype=jnp.float32)
+    sharded_fn = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    res = sharded_fn(src)
+    res.block_until_ready()
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

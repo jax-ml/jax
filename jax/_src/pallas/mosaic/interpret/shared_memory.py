@@ -153,6 +153,10 @@ class Semaphore:
       has_tasks=False,
       logging_info: interpret_utils.LoggingInfo | None = None,
   ):
+    if value == 0:
+      return
+    assert value > 0
+
     global_core_id = int(global_core_id)
     thread = self.shared_memory.global_core_id_to_thread(global_core_id)
 
