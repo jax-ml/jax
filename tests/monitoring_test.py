@@ -143,5 +143,50 @@ class MonitoringTest(absltest.TestCase):
     with self.assertRaises(AssertionError):
       jax_src_monitoring.unregister_event_listener(callback)
 
+  def test_clear_event_listeners(self):
+    events = []
+    durations = []
+    time_spans = []
+    scalars = []
+
+    monitoring.register_event_listener(
+        lambda event, **kwargs: events.append(event)
+    )
+    monitoring.register_event_duration_secs_listener(
+        lambda event, duration_secs, **kwargs: durations.append(
+            (event, duration_secs)
+        )
+    )
+    monitoring.register_event_time_span_listener(
+        lambda event, start_time, end_time, **kwargs: time_spans.append(
+            (event, start_time, end_time)
+        )
+    )
+    monitoring.register_scalar_listener(
+        lambda event, value, **kwargs: scalars.append((event, value))
+    )
+
+    self.assertNotEmpty(jax_src_monitoring.get_event_listeners())
+    self.assertNotEmpty(jax_src_monitoring.get_event_duration_listeners())
+    self.assertNotEmpty(jax_src_monitoring.get_event_time_span_listeners())
+    self.assertNotEmpty(jax_src_monitoring.get_scalar_listeners())
+
+    monitoring.clear_event_listeners()
+
+    monitoring.record_event("test_event")
+    monitoring.record_event_duration_secs("test_duration", 1.0)
+    monitoring.record_event_time_span("test_time_span", 1.0, 2.0)
+    monitoring.record_scalar("test_scalar", 1.0)
+
+    self.assertEmpty(events)
+    self.assertEmpty(durations)
+    self.assertEmpty(time_spans)
+    self.assertEmpty(scalars)
+    self.assertEmpty(jax_src_monitoring.get_event_listeners())
+    self.assertEmpty(jax_src_monitoring.get_event_duration_listeners())
+    self.assertEmpty(jax_src_monitoring.get_event_time_span_listeners())
+    self.assertEmpty(jax_src_monitoring.get_scalar_listeners())
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
