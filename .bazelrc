@@ -131,6 +131,9 @@ common:windows --host_linkopt=/OPT:ICF
 common:windows --incompatible_strict_action_env=true
 # LLVM for toolchain
 common:windows --repo_env=LLVM_VERSION=22
+# Disable the local repo contents cache on Windows to avoid Permission denied
+# errors when moving external repositories into the cache (matches XLA/TF).
+common:windows --repo_contents_cache=
 
 # #############################################################################
 # Feature-specific configurations. These are used by the CI configs below
