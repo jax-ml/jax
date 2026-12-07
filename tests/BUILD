@@ -386,6 +386,7 @@ jax_multiplatform_test(
     name = "fft_test",
     srcs = ["fft_test.py"],
     backend_tags = {
+        "cpu": ["notsan"],  # Times out on CPU with tsan.
         "gpu": ["noasan"],
         "tpu": [
             "noasan",
