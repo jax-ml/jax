@@ -7552,6 +7552,24 @@ def _handle_dot_precision(ctx, lhs, rhs, precision, platform):
 
     lhs_dtype, rhs_dtype, accumulation_dtype = get_algorithm_compute_types(
         precision, lhs_dtype, rhs_dtype, aval_out.dtype)
+
+    # None of the algorithms name a complex precision type, so a complex
+    # operand is converted to a real one below. That lowers to `real`, which
+    # drops the imaginary part and leaves the dot returning the product of the
+    # real parts with nothing to indicate it. Refuse the cast instead.
+    for side, operand_aval, target_dtype in (("lhs", lhs_aval, lhs_dtype),
+                                             ("rhs", rhs_aval, rhs_dtype)):
+      if (target_dtype is not None
+          and dtypes.issubdtype(operand_aval.dtype, np.complexfloating)
+          and not dtypes.issubdtype(target_dtype, np.complexfloating)):
+        raise ValueError(
+            f"The precision '{precision}' is not supported by dot_general for "
+            f"complex inputs: it would convert the {side} from "
+            f"{np.dtype(operand_aval.dtype).name} to "
+            f"{np.dtype(target_dtype).name} and discard its imaginary part. "
+            "Use a jax.lax.Precision, or no precision at all, for complex "
+            "operands.")
+
     if platform == "cpu":
       accumulation_dtype = precision.accumulation_type
     lhs = maybe_convert_dtype(lhs, lhs_aval, lhs_dtype)
