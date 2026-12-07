@@ -29,6 +29,7 @@ import jax
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
+from jax._src.pallas.mosaic.interpret import race_detection_state
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -1752,6 +1753,36 @@ class InterpretTest(jtu.JaxTestCase):
 
   def test_clip_range_to_shape_negative_int(self):
     self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
+
+  @parameterized.named_parameters(
+      ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
+      ('overlapping', slice(0, 3), slice(2, 8), True),
+      ('contained', slice(3, 4), slice(2, 8), True),
+      ('zero_length_at_start_of_other', slice(2, 2), slice(2, 8), False),
+      ('zero_length_inside_other', slice(5, 5), slice(0, 8), False),
+      ('other_zero_length', slice(0, 8), slice(5, 5), False),
+      ('both_zero_length', slice(3, 3), slice(3, 3), False),
+      ('int_inside_slice', 4, slice(2, 8), True),
+      ('int_outside_slice', 1, slice(2, 8), False),
+      ('int_vs_zero_length', 2, slice(2, 2), False),
+  )
+  def test_slices_overlap(self, s1, s2, expected):
+    self.assertEqual(race_detection_state._slices_overlap(s1, s2), expected)
+    self.assertEqual(race_detection_state._slices_overlap(s2, s1), expected)
+
+  def test_ranges_overlap_ignores_zero_length_dma_rows(self):
+    # Two DMAs into consecutive rows of one buffer, where the first copies zero
+    # rows (a source that sent 0 tokens): these must not be reported as racing.
+    empty_write = (2, slice(2, 2, 1), slice(0, 8, 1), slice(0, 384, 1))
+    next_write = (2, slice(2, 8, 1), slice(0, 8, 1), slice(0, 384, 1))
+    self.assertFalse(
+        race_detection_state._ranges_overlap(empty_write, next_write)
+    )
+    self.assertTrue(
+        race_detection_state._ranges_overlap(
+            (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
+        )
+    )
 
   @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),

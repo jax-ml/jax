@@ -55,8 +55,14 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
   assert slice_or_idx2.start is not None
   assert slice_or_idx2.stop is not None
 
+  # A zero-length slice (e.g. a DMA of 0 rows) touches no memory, so it cannot
+  # overlap anything.
+  if (slice_or_idx1.start >= slice_or_idx1.stop) or (
+      slice_or_idx2.start >= slice_or_idx2.stop
+  ):
+    return False
+
   # NOTE: We are only comparing slices with known stops (and sizes).
-  # Do we need to handle zero-length slices?
   return (slice_or_idx1.start <= slice_or_idx2.start < slice_or_idx1.stop) | (
       slice_or_idx2.start <= slice_or_idx1.start < slice_or_idx2.stop
   )
