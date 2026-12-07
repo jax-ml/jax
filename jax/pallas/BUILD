@@ -58,6 +58,7 @@ pytype_strict_library(
     deps = [
         "//jax/_src:lax",
         "//jax/_src:state_types",
+        "//jax/_src/pallas",
         "//jax/_src/pallas/mosaic_gpu:core",
         "//jax/_src/pallas/mosaic_gpu:helpers",
         "//jax/_src/pallas/mosaic_gpu:layout_rules",  # build_cleaner: keep

@@ -43,6 +43,7 @@ from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import arith as arith_dialect
 from jax._src.lib.mlir.dialects import gpu as gpu_dialect
 from jax._src.lib.mlir.dialects import memref as memref_dialect
+from jax._src.pallas import core as pl_core
 from jax._src.pallas.mosaic.error_handling import VerificationError
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import lowering as mgpu_lowering
@@ -3874,7 +3875,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       # Ensure that the transforms provided in the scratch shapes have been
       # passed correctly.
       [extract_alias_transform] = smem_ref128.transforms
-      self.assertIsInstance(extract_alias_transform, gpu_core.ExtractAliasedRef)
+      self.assertIsInstance(extract_alias_transform, pl_core.ExtractAliasedRef)
 
       smem_ref256[...] = x_ref[...] + 1
       plgpu.commit_smem()
@@ -4146,9 +4147,8 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     for bad_args in (
         (plgpu.RefUnion(ref), ref),
         (plgpu.Barrier(),),
-        (plgpu.SemaphoreType.REGULAR((1,)),),
     ):
-      with self.assertRaisesRegex(TypeError, "GPUMemoryRefs"):
+      with self.assertRaisesRegex(TypeError, "MemoryRefs"):
         plgpu.RefUnion(*bad_args)
 
   @parameterized.parameters(

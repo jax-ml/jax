@@ -354,7 +354,7 @@ def _smem_ref_bytes(ref: state_types.AbstractRef) -> int:
 
 
 def _smem_ref_union_layout(
-    aval: gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
 ) -> tuple[int, tuple[int, ...]]:
   union_bytes = 0
   offsets: list[int] = []
@@ -381,7 +381,7 @@ def _tmem_cols_for_ref(ref: gpu_core.AbstractTMEMRef) -> int:
 
 
 def _tmem_ref_union_layout(
-    aval: gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
 ) -> tuple[int, bool, tuple[int, ...]]:
   """Returns `(total_cols, collective, member_col_offsets)` for a TMEM union."""
   union_cols = 0
@@ -424,7 +424,7 @@ def _run_scoped_resource_estimator(
   for v, transforms in zip(jaxpr.invars, ref_transforms):
     aval = v.aval
     assert isinstance(aval, state_types.AbstractRef)
-    if isinstance(aval, gpu_core.AbstractRefUnion):
+    if isinstance(aval, pallas_core.AbstractRefUnion):
       if aval.memory_space == gpu_core.TMEM:
         cols_used, is_collective, _ = _tmem_ref_union_layout(aval)
         if is_collective:
@@ -520,7 +520,7 @@ AnyBarrierRef = (
 )
 ScratchTransforms = (
     Sequence[state_types.Transform]
-    | dict[gpu_core.ExtractAliasedRef, Sequence[state_types.Transform]]
+    | dict[pallas_core.ExtractAliasedRef, Sequence[state_types.Transform]]
 )
 
 
@@ -1417,10 +1417,10 @@ def _extract_aliased_ref(
   # Ref there, updating the transforms.
   match transforms:
     case (
-        gpu_core.ExtractAliasedRef(alias_group_idx, idx) as t,
+        pallas_core.ExtractAliasedRef(alias_group_idx, idx) as t,
         *other_transforms,
     ):
-      assert isinstance(ref_aval, gpu_core.AbstractRefUnion)
+      assert isinstance(ref_aval, pallas_core.AbstractRefUnion)
       if ref_aval.memory_space == gpu_core.TMEM:
         _, _, offsets = _tmem_ref_union_layout(ref_aval)
       elif ref_aval.memory_space == gpu_core.SMEM:
@@ -1750,7 +1750,7 @@ def _handle_transforms[T: (ir.Value, tcgen05.TMEMRef)](
   scratch_transforms = ctx.module_ctx.scratch_transforms.get(ref, ())
   if isinstance(scratch_transforms, dict):
     if not transforms or not isinstance(
-        transforms[0], gpu_core.ExtractAliasedRef
+        transforms[0], pallas_core.ExtractAliasedRef
     ):
       raise ValueError("RefUnion must be unpacked before use.")
     scratch_transforms = scratch_transforms[transforms[0]]
@@ -3610,7 +3610,7 @@ def _run_scoped_lowering_rule(
         continue
       if (
           isinstance(aval, state_types.AbstractRef)
-          and not isinstance(aval, gpu_core.AbstractRefUnion)
+          and not isinstance(aval, pallas_core.AbstractRefUnion)
           and aval.memory_space == gpu_core.GMEM
           and jnp.issubdtype(aval.dtype, pallas_core.semaphore)
       ):
@@ -3632,17 +3632,17 @@ def _run_scoped_lowering_rule(
             " run_scoped if you intend all threads to share the same"
             f" allocation (currently collective_axes={collective_axes})."
         )
-      if isinstance(aval, gpu_core.AbstractRefUnion):
+      if isinstance(aval, pallas_core.AbstractRefUnion):
         # Despite its name, `flatten_ref_union` preserves each ref group's
         # PyTree structure (for `AbstractRefUnion._iter`).
         extracted_refs = jax.tree.leaves(
-            gpu_core.flatten_ref_union(aval),
+            pallas_core.flatten_ref_union(aval),
             is_leaf=lambda x: isinstance(x, pallas_core.TransformedRef),
         )
         union_transforms = {}
         for r, t in zip(extracted_refs, transform):
           (extract,) = r.transforms
-          assert isinstance(extract, gpu_core.ExtractAliasedRef)
+          assert isinstance(extract, pallas_core.ExtractAliasedRef)
           union_transforms[extract] = t
         if aval.memory_space == gpu_core.SMEM:
           smem_bytes, _ = _smem_ref_union_layout(aval)

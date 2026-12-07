@@ -544,10 +544,6 @@ def align_to(x: int, alignment: int):
   return x
 
 
-# A tree of `GPUMemoryRef`s.
-_GPUMemoryRefTree = Any
-
-
 def infer_tmem_layout(
     shape: tuple[int, ...],
     dtype: jax.typing.DTypeLike,
@@ -560,174 +556,6 @@ def infer_tmem_layout(
   else:
     packing = 1
   return tcgen05._infer_tmem_layout(shape, collective=collective, packing=packing)
-
-
-def flatten_ref_union(
-    ref_union: AbstractRefUnion | jax_core.Ref | jax_core.Tracer,
-) -> tuple[_Ref, ...]:
-  """Flattens a union of trees of references into a tuple of references.
-
-  This is the moral equivalent of `jax.tree.leaves` for aliased references.
-  """
-  union_aval = (
-      ref_union
-      if isinstance(ref_union, AbstractRefUnion)
-      else jax_core.typeof(ref_union)
-  )
-  assert isinstance(union_aval, AbstractRefUnion)
-  idx = it.count()
-  return tuple(
-      jax.tree.map(
-          lambda _, g=group_idx: pallas_core.TransformedRef(
-              ref_union, transforms=(ExtractAliasedRef(g, next(idx)),)
-          ),
-          ref_group,
-      )
-      for group_idx, ref_group in enumerate(union_aval.refs)
-  )
-
-
-class AbstractRefUnion(state.AbstractRef):
-  refs: tuple[_GPUMemoryRefTree, ...]
-
-  def __init__(
-      self,
-      refs: Sequence[_GPUMemoryRefTree],
-      kind: Any = None,
-  ):
-    ref_leaves = jax.tree.leaves(refs)
-    if not ref_leaves:
-      raise ValueError("AbstractRefUnion must contain at least one ref.")
-    memory_space = ref_leaves[0].memory_space
-    if any(ref.memory_space != memory_space for ref in ref_leaves):
-      raise ValueError(
-          "All aliased Refs must have the same memory space. "
-          f"Got {tuple(ref.memory_space for ref in ref_leaves)}."
-      )
-    self._manual_axis_type = ref_leaves[0].manual_axis_type
-    if kind is not None:
-      refs = jax.tree.map(lambda r: r.update(kind=kind), refs)
-    self.refs = tuple(refs)
-    super().__init__(
-        jax_core.AbstractValue(),
-        memory_space=memory_space,
-        kind=kind,
-    )
-
-  @property
-  def manual_axis_type(self):
-    return self._manual_axis_type
-
-  def _len(self, tracer, /):
-    return len(flatten_ref_union(tracer))
-
-  def _iter(self, tracer):
-    return iter(flatten_ref_union(tracer))
-
-  def _getitem(self, tracer, idx):
-    if not isinstance(idx, (int, slice)):
-      raise ValueError(
-          "Ref unions only support integer or slice indexing; unpack the union"
-          " first."
-      )
-    return flatten_ref_union(tracer)[idx]
-
-  def _setitem(self, tracer, idx, value):
-    del tracer, idx, value  # Unused.
-    raise ValueError("Ref unions can't be assigned to.")
-
-  def update_weak_type(self, weak_type):
-    return AbstractRefUnion(
-        jax.tree.map(lambda r: r.update_weak_type(weak_type), self.refs),
-        kind=self.kind,
-    )
-
-  def update_manual_axis_type(self, mat):
-    return AbstractRefUnion(
-        jax.tree.map(lambda r: r.update_manual_axis_type(mat), self.refs),
-        kind=self.kind,
-    )
-
-  def update(self, inner_aval=None, memory_space=None, kind=None):
-    if inner_aval is not None and inner_aval != self.inner_aval:
-      raise ValueError("Cannot update inner_aval of AbstractRefUnion.")
-    refs = (
-        self.refs
-        if memory_space is None
-        else jax.tree.map(
-            lambda r: r.update(memory_space=memory_space), self.refs
-        )
-    )
-    kind = self.kind if kind is None else kind
-    return AbstractRefUnion(refs, kind=kind)
-
-  def str_short(self, short_dtypes=False, mesh_axis_types=False) -> str:
-    refs_str = jax.tree.map(
-        lambda r: r.inner_aval.str_short(
-            short_dtypes=short_dtypes, mesh_axis_types=mesh_axis_types
-        ),
-        self.refs,
-    )
-    if self.memory_space is not None:
-      return f"RefUnion<{self.memory_space}>{refs_str}"
-    return f"RefUnion{refs_str}"
-
-  def __eq__(self, other):
-    return type(self) is type(other) and jax.tree.flatten(
-        self.refs
-    ) == jax.tree.flatten(other.refs)
-
-  def __hash__(self):
-    ref_leaves, ref_treedef = jax.tree.flatten(self.refs)
-    return hash((ref_treedef, tuple(ref_leaves)))
-
-
-@dataclasses.dataclass(init=False, frozen=True)
-class RefUnion:
-  """A sequence of trees of refs that are allowed to reuse the same memory.
-
-  One should not make assumptions as to how each ref will map to the underlying
-  memory region, since arbitrary padding may be applied in between different
-  refs.
-
-  As such, ref unions are only safe to use when the groups of refs that we
-  intend to alias have disjoint lifetimes (i.e. one should never attempt to read
-  data using a different ref than the one that was used to write the data).
-  """
-  refs: tuple[_GPUMemoryRefTree, ...]
-  memory_space: Any = dataclasses.field(repr=False)
-
-  def __init__(self, *refs: _GPUMemoryRefTree):
-    ref_leaves = jax.tree.leaves(refs)
-    if not ref_leaves:
-      raise ValueError("RefUnion must contain at least one ref.")
-    for ref in ref_leaves:
-      if not isinstance(ref, GPUMemoryRef):
-        raise TypeError(f"RefUnion leaves must be GPUMemoryRefs, got {ref!r}.")
-    memory_space = ref_leaves[0].memory_space
-    if any(ref.memory_space != memory_space for ref in ref_leaves):
-      raise ValueError(
-          "All aliased Refs must have the same memory space. "
-          f"Got {tuple(ref.memory_space for ref in ref_leaves)}."
-      )
-    object.__setattr__(self, "refs", refs)
-    object.__setattr__(self, "memory_space", memory_space)
-
-  def get_array_aval(self) -> jax_core.AbstractValue:
-    raise NotImplementedError("RefUnion does not have an array aval.")
-
-  def get_ref_aval(self) -> AbstractRefUnion:
-    return AbstractRefUnion(
-        jax.tree.map(lambda ref: ref.get_ref_aval(), self.refs)
-    )
-
-  def get_ref_transforms(
-      self,
-  ) -> tuple[tuple[state_types.Transform, ...], ...]:
-    # Flatten via `jax.tree.leaves` rather than preserving the PyTree structure
-    # with `jax.tree.map` because `self.refs` may contain unhashable containers
-    # (e.g. `list` or `dict`), whereas `run_scoped_p` params must be hashable.
-    return tuple(tuple(ref.transforms) for ref in jax.tree.leaves(self.refs))
 
 
 Index = mgpu.DynamicSlice | slice | int | ir.Value
@@ -1298,22 +1126,6 @@ def im2col_ref(
   )
   _ = res.type  # Eagerly validate the ref shape.
   return res
-
-
-@tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class ExtractAliasedRef(state_types.Transform):
-  """Extracts an aliased member ref from a `RefUnion`."""
-  # The index of the group of this aliased ref within the input RefUnion.
-  alias_group_idx: int = jax.tree.static()
-  idx: int = jax.tree.static()
-
-  def transform_type(self, x):
-    match x:
-      case AbstractRefUnion():
-        return jax.tree.leaves(x.refs)[self.idx]
-      case _:
-        raise TypeError(f"Unsupported type: {x}")
 
 
 @dataclasses.dataclass(frozen=True)
