@@ -28,7 +28,7 @@ from typing import Any, Literal, cast, overload
 import jax
 from jax import numpy as jnp
 from jax._src.lib import mosaic_gpu_dialect as dialect  # noqa: F401
-from jax.extend import backend as jex_backend
+from jax._src import gpu_info as gpu_info_lib
 from jax.interpreters import mlir
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith
@@ -2715,25 +2715,18 @@ RUBIN = Arch(10, 7)
 
 
 def _infer_arch() -> tuple[int, int]:
-  device: Any = jax.sharding.get_abstract_mesh().abstract_device
-  default_device = jex_backend.get_default_device()
-  if device is None:
-    device = default_device
-  elif (
-      hasattr(default_device, "compute_capability")
-      and device.device_kind == default_device.device_kind
-  ):
-    device = default_device
-  if not hasattr(device, "compute_capability"):
-    return (9, 0)  # TODO(apaszke): Remove this once we figure out the export story.
-  arch_name = device.compute_capability
-  # Handle ROCm devices that return architecture strings like "gfxXXX".
-  if arch_name.startswith("gfx"):
+  try:
+    gpu_info = gpu_info_lib.get_gpu_info()
+  except ValueError:
+    return (9, 0)  # TODO: Remove this once jaxlib_extension_version >= 532.
+  if gpu_info.compute_capability == 0:
     raise ValueError(
         f"Mosaic GPU does not yet support AMD ROCm devices. "
-        f"Got compute_capability: {arch_name}"
+        f"Got compute_capability: {gpu_info.arch_name}"
     )
-  return tuple(map(int, arch_name.split(".")))  # pyrefly: ignore[bad-return]
+  return (
+      gpu_info.compute_capability // 10, gpu_info.compute_capability % 10
+  )
 
 
 def get_arch() -> Arch:
