@@ -99,11 +99,11 @@ limitations under the License.
 #endif  // !_WIN32 && !PLATFORM_GOOGLE
 
 #include "jaxlib/call_location.h"
-#include "jaxlib/execution_options.h"
 #include "jaxlib/config.h"
 #include "jaxlib/custom_call_sharding.h"
 #include "jaxlib/dlpack.h"
 #include "jaxlib/donation_recovery.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/jax_jit.h"
 #include "jaxlib/mlir.h"
@@ -117,6 +117,7 @@ limitations under the License.
 #include "jaxlib/py_device_list.h"
 #include "jaxlib/py_executable.h"
 #include "jaxlib/py_memory_space.h"
+#include "jaxlib/py_relocatable.h"
 #include "jaxlib/python_ref_manager.h"
 #include "jaxlib/pytree.h"
 #include "jaxlib/sharding.h"
@@ -695,6 +696,7 @@ NB_MODULE(_jax, m) {
   PyToken::Register(m);
   PyShardedToken::Register(m);
   PyExecutable::Register(m);
+  PyRelocatable::Register(m);
 
   m.attr("dlpack_version") = kDlPackVersion;
   m.def("buffer_to_dlpack_managed_tensor",
