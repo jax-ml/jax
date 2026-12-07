@@ -403,7 +403,7 @@ class ShardMapFusionTest(jtu.JaxTestCase):
           P("x", "y"),
       )
       y = jax.device_put(jnp.ones((16, 256), dtype=jnp.float32), P("x", "y"))
-      fused = jax.make_jaxpr(make_fn(True))(x, y).jaxpr.eqns[0].params["jaxpr"]
+      fused = jax.make_jaxpr(make_fn(True))(x, y).jaxpr.eqns[0].params["spec"].jaxpr
       self.assertEqual([e.primitive.name for e in fused.eqns], ["shard_map"])
       inner_eqns = fused.eqns[0].params["jaxpr"].eqns
       self.assertEqual([e.primitive.name for e in inner_eqns], ["mpmd_map"])

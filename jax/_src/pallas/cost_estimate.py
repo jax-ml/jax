@@ -241,9 +241,9 @@ def dot_general_cost_rule(ctx: Context,
 register_cost_rule(lax.dot_general_p, dot_general_cost_rule)
 
 # Higher-order primitives
-def _pjit_cost_rule(ctx, *, jaxpr: jax_core.Jaxpr, **_):
+def _pjit_cost_rule(ctx, *, spec):
   del ctx
-  inner_cost = cost_estimate_jaxpr(jaxpr)
+  inner_cost = cost_estimate_jaxpr(spec.jaxpr)
   return CostEstimate(
       flops=inner_cost.flops,
       transcendentals=inner_cost.transcendentals,

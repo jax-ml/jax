@@ -717,7 +717,7 @@ def _is_acc_aval(aval: Any) -> bool:
 
 def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
   if eqn.primitive is pjit.jit_p:
-    return _is_cacheable_jaxpr(eqn.params["jaxpr"])
+    return _is_cacheable_jaxpr(eqn.params["spec"].jaxpr)
   return eqn.primitive not in _uncacheable_primitives and not any(
       _is_acc_aval(v.aval) for v in eqn.outvars
   )
@@ -5190,10 +5190,10 @@ def _cond_lowering_rule(ctx: LoweringRuleContext, *args, branches, **params):
 
 
 @register_lowering_rule(pjit.jit_p, kernel_types=[*tpu_core.CoreType])
-def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, jaxpr, **_):
+def _pjit_lowering_rule(ctx: LoweringRuleContext, *args, spec):
   util.test_event("pallas_mosaic_pjit_lowering")
   lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
-  return jaxpr_subcomp(lowering_context, jaxpr, *args)
+  return jaxpr_subcomp(lowering_context, spec.jaxpr, *args)
 
 
 # TODO(jburnim): Lowering rules for SC and Mosaic GPU.

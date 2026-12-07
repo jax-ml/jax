@@ -282,17 +282,10 @@ def eqns_using_var_with_invar_index(jaxpr: core.Jaxpr, invar: core.Var) -> Itera
         break # we found the var, no need to keep looking in this eqn
 
 def jaxpr_and_binder_in_params(params, index: int) -> Iterator[tuple[core.Jaxpr, core.Var]]:
-  for val in params.values():
-    vals = val if isinstance(val, tuple) else (val,)
-    for v in vals:
-      if isinstance(v, core.Jaxpr):
-        if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
-        yield v, v.invars[index]
-      elif isinstance(v, core.Jaxpr):
-        if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
-        yield v, v.invars[index]
+  for v in core.jaxprs_in_params(params):
+    if index >= len(v.invars):
+      raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
+    yield v, v.invars[index]
 
 def eqns_using_var(jaxpr: core.Jaxpr, invar: core.Var) -> Iterator[core.JaxprEqn]:
   """Find the leaf equations using a variable"""
