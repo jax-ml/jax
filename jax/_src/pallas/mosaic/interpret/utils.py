@@ -253,7 +253,7 @@ def is_int(dtype):
 
 
 def is_float(dtype):
-  return jnp.issubdtype(dtype, jnp.floating)
+  return dtype is not None and jnp.issubdtype(dtype, jnp.floating)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,8 +301,10 @@ class JaxprEnv:
     return safe_map(self.read, vars)
 
   def write(self, var, value):
-    if self._sentinel_for_floating_point_values and is_float(value.dtype):
-      value = Placeholder(value.shape, value.dtype)
+    dtype = getattr(value, 'dtype', None)
+    if self._sentinel_for_floating_point_values and dtype is not None and is_float(dtype):
+      shape = getattr(value, 'shape', ())
+      value = Placeholder(shape, dtype)
     self._env[var] = value
 
   def write_many(self, vars, values):

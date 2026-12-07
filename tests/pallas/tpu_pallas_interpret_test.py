@@ -753,6 +753,32 @@ class InterpretTest(jtu.JaxTestCase):
     lowered = jax.jit(matmul).lower(x, y).as_text(dialect='stablehlo')
     self.assertNotIn('dot_general', lowered)
 
+  @parameterized.parameters('jit', 'cond', 'fori_loop')
+  def test_skip_floating_point_ops_with_float_literal_in_nested_jaxpr(
+      self, nesting
+  ):
+    # The float literal 1.0 is passed into the nested jaxpr as a Python scalar,
+    # which has a dtype but no shape.
+    def fn(x):
+      return jnp.where(x == 0, 1.0, x)
+
+    def kernel(x_ref, o_ref):
+      x = x_ref[...]
+      if nesting == 'jit':
+        o_ref[...] = jax.jit(fn)(x)
+      elif nesting == 'cond':
+        o_ref[...] = jax.lax.cond(x[0, 0] > 1.0, fn, lambda x: x, x)
+      else:
+        o_ref[...] = jax.lax.fori_loop(0, 2, lambda i, x: fn(x), x)
+
+    x = jnp.zeros((8, 128), jnp.float32)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        interpret=pltpu.InterpretParams(skip_floating_point_ops=True),
+    )(x)
+    np.testing.assert_array_equal(y, jnp.full_like(y, jnp.inf))
+
   def test_trace_value(self):
     def kernel(s_ref, x_ref, o_ref):
       pltpu.trace_value('s', s_ref[0])
