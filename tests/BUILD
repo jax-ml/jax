@@ -785,6 +785,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Test times out.
+            "nomsan",  # Test times out.
             "notsan",  # Test times out.
         ],
     },
