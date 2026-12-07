@@ -429,6 +429,320 @@ class PullBlockSpecTest(jtu.JaxTestCase):
     result = kernel_fn((0, 0, 0), scalar_prefetch_inputs, new_values, x)
     np.testing.assert_array_equal(result, x * 2.0 + 5.0)
 
+  def _make_group_add_fusion(
+      self,
+      *,
+      x_index_fn=None,
+      eval_rule=None,
+      scale=None,
+      pallas_bias=None,
+  ):
+    @custom_fusion_lib.custom_fusion
+    def group_add(x, w):
+      out = x + w[0]
+      return out if scale is None else out * scale
+
+    if pallas_bias is not None:
+      group_add.def_pallas_impl(
+          lambda x, w: (
+              (x + w[0]) * (1.0 if scale is None else scale) + pallas_bias
+          )
+      )
+
+    @group_add.def_pull_block_spec_with_ctx
+    def _(ctx, out_bts):
+      (out,) = out_bts
+      idx = out.block_index_transform
+      x_bt = (
+          out
+          if x_index_fn is None
+          else out.replace(block_index_transform=x_index_fn(ctx, idx))
+      )
+      w_bt = out.replace(
+          block_shape=(None, *out.block_shape),
+          block_index_transform=lambda *i: (
+              ctx.get_extra_index('group_id'),
+              *idx(*i),
+          ),
+      )
+      return (x_bt, w_bt)
+
+    group_add.def_push_block_spec(lambda in_bss: (in_bss[0],))
+    group_add.def_eval_rule(
+        eval_rule
+        or (lambda _, x, w: (x + w if scale is None else (x + w) * scale,))
+    )
+    return group_add
+
+  def test_custom_fusion_pull_ctx_extra_index_maps_and_program_ids(self):
+    group_add = self._make_group_add_fusion(
+        x_index_fn=lambda ctx, idx: lambda *i: (
+            idx(*i)[0],
+            ctx.program_ids[1],
+        ),
+    )
+
+    row_offset = jnp.array(128, dtype=jnp.int32)
+    x_arr = jax.ShapeDtypeStruct((512, 128), jnp.float32)
+    w_arr = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+
+    def fused(x, w):
+      return group_add(lax.dynamic_slice(x, (row_offset, 0), (256, 128)), w)
+
+    f2, values, sp_values = block_spec_lib.get_fusion_values(
+        fused, x_arr, w_arr
+    )
+    self.assertEmpty(values)
+    self.assertLen(sp_values, 1)
+
+    bs = pl.BlockSpec((128, 128), lambda i, j, *sp: (i, 0))
+    group_id_sp = block_spec_lib.make_scalar_prefetch_handler(0)
+    fusion_sp = block_spec_lib.make_scalar_prefetch_handler(1)
+    kernel_fn, (_, x_bs, w_bs), _ = block_spec_lib.pull_block_spec(
+        f2,
+        bs,
+        scalar_prefetch_handler=fusion_sp,
+        grid_len=2,
+        extra_index_maps={'group_id': lambda i, j, *sp: group_id_sp(*sp)[i]},
+    )(values, x_arr, w_arr)
+
+    group_ids = jnp.array([2, 3], dtype=jnp.int32)
+    kernel_sp = (group_ids, (jnp.array([128], dtype=jnp.int32),))
+    # row_offset=128 shifts x's block row by 1; col comes from program_ids[1].
+    self.assertEqual(x_bs.index_map(1, 0, *kernel_sp), (2, 0))
+    self.assertEqual(x_bs.index_map(1, 7, *kernel_sp), (2, 7))
+    self.assertEqual(w_bs.block_shape, (None, 128, 128))
+    self.assertEqual(w_bs.index_map(0, 0, *kernel_sp), (2, 0, 0))
+    self.assertEqual(w_bs.index_map(1, 0, *kernel_sp), (3, 1, 0))
+
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 3.0, dtype=np.float32)
+    np.testing.assert_array_equal(
+        kernel_fn((1, 0), kernel_sp, values, x_blk, w_blk), x_blk + w_blk
+    )
+
+  def test_custom_fusion_pull_ctx_strict_mode_dag(self):
+    def make_cf(key: str | None, pid_axis: int = 0):
+      @custom_fusion_lib.custom_fusion
+      def cf(w):
+        return w[0]
+
+      @cf.def_pull_block_spec_with_ctx
+      def _(ctx, out_bts):
+        (out,) = out_bts
+        idx = out.block_index_transform
+        return (
+            out.replace(
+                block_shape=(None, *out.block_shape),
+                block_index_transform=lambda *i: (
+                    ctx.get_extra_index(key)
+                    if key is not None
+                    else ctx.program_ids[pid_axis],
+                    *idx(*i),
+                ),
+            ),
+        )
+
+      cf.def_eval_rule(lambda _, w: (w,))
+      return cf
+
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, j, *sp: (i, 0))
+    extra = {
+        'group_id': lambda i, j, gids: gids[i],
+        'other_id': lambda i, j, gids: gids[j],
+    }
+
+    cf_g1, cf_g2 = make_cf('group_id'), make_cf('group_id')
+    _, (w_bs,), _ = block_spec_lib.pull_block_spec(
+        lambda w: cf_g1(w) + cf_g2(w),
+        bs,
+        grid_len=2,
+        strict_mode=True,
+        extra_index_maps=extra,
+    )(w_type)
+    self.assertEqual(w_bs.index_map(1, 0, jnp.array([2, 3])), (3, 1, 0))
+
+    cf_other = make_cf('other_id')
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(
+          lambda w: cf_g1(w) + cf_other(w),
+          bs,
+          grid_len=2,
+          strict_mode=True,
+          extra_index_maps=extra,
+      )(w_type)
+
+    cf_p0, cf_p1 = make_cf(None, 0), make_cf(None, 1)
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(
+          lambda w: cf_p0(w) + cf_p1(w),
+          bs,
+          grid_len=2,
+          strict_mode=True,
+      )(w_type)
+
+  def test_custom_fusion_pull_ctx_errors(self):
+    def make_id_cf(pull_rule):
+      cf = custom_fusion_lib.custom_fusion(lambda x: x)
+      cf.def_pull_block_spec_with_ctx(pull_rule)
+      cf.def_eval_rule(lambda _, x: (x,))
+      return cf
+
+    dup = custom_fusion_lib.custom_fusion(lambda x: x)
+    dup.def_pull_block_spec(lambda bts: bts)
+    with self.assertRaisesRegex(ValueError, 'already defined'):
+      dup.def_pull_block_spec_with_ctx(lambda ctx, bts: bts)
+
+    in_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i: (i, 0))
+    extra = {'group_id': lambda i: i}
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.pull_block_spec(lambda x: x, bs, extra_index_maps=extra)(
+          in_type
+      )
+
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.push_pull_block_spec(
+          lambda values, x: x, bs, extra_index_maps=extra
+      )((), in_type)
+
+    eager_pid = make_id_cf(lambda ctx, bts: (ctx.program_ids, bts)[1])
+    with self.assertRaisesRegex(ValueError, 'inside a block_index_transform'):
+      block_spec_lib.pull_block_spec(eager_pid, bs, grid_len=1)(in_type)
+    with self.assertRaisesRegex(ValueError, 'grid_len'):
+      block_spec_lib.pull_block_spec(eager_pid, bs, grid_len=None)(in_type)
+
+    bad_key = make_id_cf(
+        lambda ctx, bts: (
+            bts[0].replace(
+                block_index_transform=lambda *i: (
+                    ctx.get_extra_index('missing'),
+                    0,
+                )
+            ),
+        )
+    )
+    _, (bad_bs,), _ = block_spec_lib.pull_block_spec(
+        bad_key, bs, grid_len=1, extra_index_maps=extra
+    )(in_type)
+    with self.assertRaisesRegex(KeyError, 'missing'):
+      bad_bs.index_map(0)
+
+    eager_extra = make_id_cf(
+        lambda ctx, bts: (ctx.get_extra_index('group_id'), bts)[1]
+    )
+    with self.assertRaisesRegex(ValueError, 'inside a block_index_transform'):
+      block_spec_lib.pull_block_spec(
+          eager_extra, bs, grid_len=1, extra_index_maps=extra
+      )(in_type)
+
+  def test_custom_fusion_pull_ctx_nested_jit_and_push_pull(self):
+    cf = self._make_group_add_fusion(
+        x_index_fn=lambda ctx, idx: lambda *i: (
+            ctx.get_extra_index('group_id'),
+            idx(*i)[1],
+        ),
+        eval_rule=lambda ctx, x, w: (
+            x + w + jnp.float32(ctx.out_block_indices[0][0]),
+        ),
+    )
+
+    # Chaining cf(cf(x, w1), w2) forces the inner cf's eval_rule to evaluate
+    # the outer cf's pulled index_map (which calls ctx.get_extra_index) inside
+    # _call_jaxpr_eval_rule.
+    @jax.jit
+    def wrapped(x, w1, w2):
+      return cf(cf(x, w1), w2)
+
+    x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+    group_ids = jnp.array([1, 3], dtype=jnp.int32)
+    extra = {'group_id': lambda i, gids: gids[i]}
+
+    kernel_fn, (x_bs, w1_bs, w2_bs), _ = block_spec_lib.pull_block_spec(
+        wrapped, bs, grid_len=1, extra_index_maps=extra
+    )(x_type, w_type, w_type)
+    self.assertEqual(x_bs.index_map(1, group_ids), (3, 0))
+    self.assertEqual(w1_bs.index_map(1, group_ids), (3, 3, 0))
+    self.assertEqual(w2_bs.index_map(1, group_ids), (3, 1, 0))
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 2.0, dtype=np.float32)
+    # Inner cf sees out_idx[0] == group_ids[1] == 3; outer sees out_idx[0] == 1.
+    np.testing.assert_array_equal(
+        kernel_fn((1,), (group_ids,), x_blk, w_blk, w_blk),
+        (x_blk + w_blk + 3.0) + w_blk + 1.0,
+    )
+
+    # Also verify push_pull_block_spec forwards extra_index_maps.
+    pp_fn, (w_pp_bs,), _, _, _ = block_spec_lib.push_pull_block_spec(
+        lambda values, acc: cf(acc, values[0]),
+        bs,
+        grid_len=1,
+        extra_index_maps=extra,
+    )((w_type,), x_type)
+    self.assertEqual(w_pp_bs.index_map(1, group_ids), (3, 1, 0))
+    np.testing.assert_array_equal(
+        pp_fn((1,), (group_ids,), (w_blk,), x_blk),
+        x_blk + w_blk + 1.0,
+    )
+
+  def test_custom_fusion_consts_arity(self):
+    scale = jnp.array([[2.0]], dtype=jnp.float32)
+    pallas_bias = jnp.array([[1.0]], dtype=jnp.float32)
+    cf = self._make_group_add_fusion(scale=scale, pallas_bias=pallas_bias)
+
+    x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+    w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+    bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+    group_ids = jnp.array([1, 3], dtype=jnp.int32)
+    extra = {'group_id': lambda i, gids: gids[i]}
+
+    pp_fn, (w_pp_bs,), _, _, _ = block_spec_lib.push_pull_block_spec(
+        lambda values, acc: cf(acc, values[0]),
+        bs,
+        grid_len=1,
+        extra_index_maps=extra,
+    )((w_type,), x_type)
+    self.assertEqual(w_pp_bs.index_map(1, group_ids), (3, 1, 0))
+    x_blk = np.ones((128, 128), dtype=np.float32)
+    w_blk = np.full((128, 128), 2.0, dtype=np.float32)
+    np.testing.assert_array_equal(
+        pp_fn((1,), (group_ids,), (w_blk,), x_blk),
+        (x_blk + w_blk) * 2.0,
+    )
+
+  def test_custom_fusion_pull_ctx_shard_map_check_vma(self):
+    n_dev = min(jax.device_count(), 2)
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:n_dev]), ('d',))
+    spec = jax.sharding.PartitionSpec('d')
+    cf = self._make_group_add_fusion()
+
+    @jax.shard_map(
+        mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=True
+    )
+    def run(x_blk, w_blk, gids):
+      x_type = jax.ShapeDtypeStruct((256, 128), jnp.float32)
+      w_type = jax.ShapeDtypeStruct((4, 256, 128), jnp.float32)
+      bs = pl.BlockSpec((128, 128), lambda i, *sp: (i, 0))
+      kernel_fn, (_, w_bs), _ = block_spec_lib.pull_block_spec(
+          cf,
+          bs,
+          grid_len=1,
+          extra_index_maps={'group_id': lambda i, g: g[i]},
+      )(x_type, w_type)
+      idx = w_bs.index_map(1, gids)
+      return kernel_fn((1,), (gids,), x_blk, w_blk) + idx[0].astype(jnp.float32)
+
+    x_in = jnp.ones((128 * n_dev, 128), dtype=jnp.float32)
+    w_in = jnp.full((128 * n_dev, 128), 2.0, dtype=jnp.float32)
+    gids_in = jnp.array([1, 2, 3, 0][: 2 * n_dev], dtype=jnp.int32)
+    out = run(x_in, w_in, gids_in)
+    np.testing.assert_array_equal(out[:128], 3.0 + 2.0)
+    if n_dev == 2:
+      np.testing.assert_array_equal(out[128:], 3.0 + 0.0)
+
   @parameterized.product(
       fn=[
           lax.mul,
@@ -2193,6 +2507,46 @@ class PullBlockSpecTest(jtu.JaxTestCase):
     run(ref)
     np.testing.assert_array_equal(ref[3, 4:8], update)
 
+  @parameterized.parameters(False, True)
+  def test_get_and_swap_with_element_block_spec(self, dynamic_start):
+    value = jnp.arange(640 * 1024, dtype=jnp.int32).reshape((640, 1024))
+    update = -jnp.arange(96 * 512, dtype=jnp.int32).reshape((96, 512))
+    val_full = jax.core.ShapedArray((512, 1024), jnp.int32)
+    handler = block_spec_lib.make_scalar_prefetch_handler()
+
+    def outer(refs):
+      ref, y_ref = refs
+      start = jnp.int32(5) if dynamic_start else 5
+      sliced_ref = ref.at[pl.ds(start, 512), :]
+      bs = pl.BlockSpec((pl.Element(96), 512), lambda i, j: (i, j))
+      get_fn, (), _ = block_spec_lib.pull_block_spec(
+          sliced_ref.get, bs, grid_len=2, scalar_prefetch_handler=handler
+      )()
+      err, res = checkify.checkify(lambda: get_fn((128, 1), ()))()
+      err.throw()
+      y_ref[...] = res
+      swap_fn, _, _ = block_spec_lib.pull_block_spec(
+          sliced_ref.swap, bs, grid_len=2, scalar_prefetch_handler=handler
+      )(val_full)
+      _ = swap_fn((128, 1), (), update)
+
+    value_out, y = pl.run_state(outer)((value, jnp.zeros((96, 512), jnp.int32)))
+    np.testing.assert_array_equal(y, value[133:229, 512:1024])
+    np.testing.assert_array_equal(value_out[133:229, 512:1024], update)
+
+    ref_aval = state.AbstractRef(val_full)
+    padded_bs = pl.BlockSpec(
+        (pl.Element(96, (0, 16)), 512), lambda i, j: (i, j)
+    )
+    with self.assertRaises(NotImplementedError):
+      block_spec_lib.pull_block_spec(lambda r: r.get(), padded_bs, grid_len=2)(
+          ref_aval
+      )
+    with self.assertRaises(NotImplementedError):
+      block_spec_lib.pull_block_spec(
+          lambda r, v: r.swap(v), padded_bs, grid_len=2
+      )(ref_aval, val_full)
+
   def test_get_key_ref(self):
     """Tests get_p on a key ref (block_shape=None, MemorySpace.KEY).
 
@@ -3542,6 +3896,641 @@ class PushBlockSpecTest(parameterized.TestCase):
       block_spec_lib.push_pull_block_spec(
           lambda v, *, x: f(v, x), x=x_bs, grid_len=2
       )(jnp.zeros(v_shape), x=jnp.zeros(x_shape))
+
+  def test_sliced_ref_write_static_and_mixed_starts(self):
+    c = jnp.arange(48 * 256, dtype=jnp.float32).reshape(48, 256)
+    z = jnp.full((16, 256), 5.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((8, 128), lambda i, j, *_: (i, j))
+
+    # Static starts stay literal through state discharge (0 scalar prefetch).
+    g_static = jax.new_ref(c)
+    fn_s, _, sp_s, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: g_static.at[16:32, :].set(zv), z
+    )
+    self.assertEmpty(sp_s)
+    kfn_s, v_bs_s, _, _, (_, (o_bs_s,)) = block_spec_lib.push_pull_block_spec(
+        fn_s, z_bs, grid_len=2
+    )((c,), z)
+    self.assertEqual(v_bs_s, (pl.no_block_spec,))
+    self.assertEqual(o_bs_s.index_map(1, 0), (3, 0))
+    _, (extra_s,) = kfn_s((1, 0), (), (c[24:32, :128],), z[8:16, :128])
+    np.testing.assert_array_equal(extra_s, z[8:16, :128])
+
+    # Mixed dynamic + static-literal starts fold the static axis and subtract
+    # positive starts without uint32 underflow during DUS pull.
+    @jax.jit
+    def pull_mixed(c_, z_, off_):
+      g_dyn = jax.new_ref(c_)
+      def fus(zv):
+        g_dyn[pl.ds(off_, 16), :] = zv
+      fn_d, _, sp_d, _ = block_spec_lib.get_stateful_output_fusion_values(
+          fus, z_
+      )
+      self.assertLen(sp_d, 1)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      _, v_bs_d, _, _, (_, (o_bs_d,)) = block_spec_lib.push_pull_block_spec(
+          fn_d, z_bs, grid_len=2, scalar_prefetch_handler=sp_h
+      )((c_,), z_)
+      self.assertEqual(v_bs_d, (pl.no_block_spec,))
+      return o_bs_d.index_map(1, 0, (jax.new_ref(off_[None]),))
+
+    self.assertEqual(
+        tuple(int(x) for x in pull_mixed(c, z, jnp.int32(16))), (3, 0)
+    )
+
+    @jax.jit
+    def pull_uint32_dus(c_, z_, off_):
+      fn_u, _, sp_u, _ = block_spec_lib.get_stateful_output_fusion_values(
+          lambda zv: lax.dynamic_update_slice(c_, zv, (off_, jnp.uint32(0))),
+          z_,
+      )
+      self.assertLen(sp_u, 1)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      _, (_, z_bs_u), _ = block_spec_lib.pull_block_spec(
+          fn_u,
+          (pl.BlockSpec((8, 128), lambda i, j, *_: (i, j)), ()),
+          grid_len=2,
+          scalar_prefetch_handler=sp_h,
+      )((c_,), z_)
+      return z_bs_u.index_map(3, 0, (jax.new_ref(off_[None]),))
+
+    self.assertEqual(
+        tuple(int(x) for x in pull_uint32_dus(c, z, jnp.uint32(16))), (1, 0)
+    )
+
+  @parameterized.named_parameters(('sep', False), ('push_pull', True))
+  def test_sliced_ref_rmw_static(self, use_push_pull):
+    c = jnp.arange(48 * 256, dtype=jnp.float32).reshape(48, 256)
+    z = jnp.full((16, 256), 5.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((8, 128), lambda i, j: (i, j))
+    g_ref = jax.new_ref(c)
+
+    def fus(zv):
+      g_ref[pl.ds(16, 16), :] += zv
+
+    fn, _, sp_vals, _ = block_spec_lib.get_stateful_output_fusion_values(fus, z)
+    self.assertEmpty(sp_vals)
+    if use_push_pull:
+      kfn, (v_bs,), _, _, (_, (o_bs,)) = block_spec_lib.push_pull_block_spec(
+          fn, z_bs, grid_len=2
+      )((c,), z)
+    else:
+      o_specs = block_spec_lib.push_block_spec(
+          fn, (pl.no_block_spec,), z_bs, grid_len=2
+      )((c,), z)
+      kfn, ((v_bs,), _), _ = block_spec_lib.pull_block_spec(
+          fn, o_specs, grid_len=2
+      )((c,), z)
+      _, (o_bs,) = o_specs
+    self.assertEqual(v_bs.index_map(1, 0), (3, 0))
+    self.assertEqual(o_bs.index_map(1, 0), (3, 0))
+    self.assertEqual(
+        str(jax.make_jaxpr(v_bs.index_map)(0, 0)),
+        str(jax.make_jaxpr(o_bs.index_map)(0, 0)),
+    )
+    _, (extra,) = kfn((1, 0), (), (c[24:32, :128],), z[8:16, :128])
+    np.testing.assert_array_equal(extra, c[24:32, :128] + z[8:16, :128])
+
+  def test_sliced_ref_rmw_dynamic_rejected(self):
+    c = jnp.arange(48 * 256, dtype=jnp.float32).reshape(48, 256)
+    z = jnp.full((16, 256), 5.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((8, 128), lambda i, j, *_: (i, j))
+
+    @jax.jit
+    def pull_dyn(c_, z_, off_):
+      g_ref = jax.new_ref(c_)
+      def fus(zv):
+        g_ref[pl.ds(off_, 16), :] += zv
+      fn, _, sp_vals, _ = block_spec_lib.get_stateful_output_fusion_values(
+          fus, z_
+      )
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      o_specs = block_spec_lib.push_block_spec(
+          fn,
+          (pl.no_block_spec,),
+          z_bs,
+          grid_len=2,
+          scalar_prefetch_handler=sp_h,
+      )((c_,), z_)
+      self.assertLen(sp_vals, 1)
+      return block_spec_lib.pull_block_spec(
+          fn, o_specs, grid_len=2, scalar_prefetch_handler=sp_h
+      )((c_,), z_)
+
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      pull_dyn(c, z, jnp.int32(16))
+
+  @parameterized.named_parameters(('direct', False), ('at_view', True))
+  def test_sliced_ref_rmw_stacked_heads(self, use_at_view):
+    out_init = jnp.arange(4 * 16 * 128, dtype=jnp.float32).reshape(4, 16, 128)
+    o0 = jnp.full((16, 128), 3.0, dtype=jnp.float32)
+    o1 = jnp.full((16, 128), 7.0, dtype=jnp.float32)
+    o_bs = pl.BlockSpec((8, 64), lambda i, j: (i, j))
+
+    ref = jax.new_ref(out_init)
+    if use_at_view:
+      view = ref.at[2:4, :, :]
+      def fus(a, b):
+        view[slice(None)] += jnp.stack([a, b])
+    else:
+      def fus(a, b):
+        ref[slice(2, 4)] += jnp.stack([a, b])
+    fn, _, sp_vals, _ = block_spec_lib.get_stateful_output_fusion_values(
+        fus, o0, o1
+    )
+    self.assertEmpty(sp_vals)
+    o_specs = block_spec_lib.push_block_spec(
+        fn, (pl.no_block_spec,), o_bs, o_bs, grid_len=2
+    )((out_init,), o0, o1)
+    kfn, ((v_bs,), _, _), _ = block_spec_lib.pull_block_spec(
+        fn, o_specs, grid_len=2
+    )((out_init,), o0, o1)
+    _, (o_bs_out,) = o_specs
+    self.assertEqual(v_bs.block_shape, (2, 8, 64))
+    self.assertEqual(v_bs.index_map(1, 1), (1, 1, 1))
+    self.assertEqual(
+        str(jax.make_jaxpr(v_bs.index_map)(0, 0)),
+        str(jax.make_jaxpr(o_bs_out.index_map)(0, 0)),
+    )
+    blk = out_init[2:4, 8:16, 64:128]
+    _, (extra,) = kfn((1, 1), (), (blk,), o0[8:16, 64:128], o1[8:16, 64:128])
+    want = blk + jnp.stack([o0, o1])[:, 8:16, 64:128]
+    np.testing.assert_array_equal(extra, want)
+
+  def test_sliced_ref_rmw_nonlinear_and_comparison_handler(self):
+    # Static .T.T + multi-read + nonlinear RMW (jnp.maximum), and non-zero
+    # scalar-prefetch handler slot during index-map comparison.
+    c = jnp.arange(64, dtype=jnp.float32).reshape(8, 8)
+    z = jnp.full((4, 4), 2.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((2, 2), lambda i, j, *_: (i, j))
+    ref = jax.new_ref(c)
+    def fus(zv):
+      s = ref[4:8, 0:4]
+      ref[4:8, 0:4] = jnp.maximum(s.T.T + s * 2.0, zv)
+    fn, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(fus, z)
+    # Verify wrapper immunity.
+    kfn, (v_bs,), _, _, (_, (o_bs,)) = block_spec_lib.push_pull_block_spec(
+        lambda vs, zv: fn(vs, zv), z_bs, grid_len=2
+    )((c,), z)
+    self.assertEqual(v_bs.index_map(0, 0), (2, 0))
+    self.assertEqual(o_bs.index_map(0, 0), (2, 0))
+    _, (extra,) = kfn((0, 0), (), (c[4:6, 0:2],), z[0:2, 0:2])
+    np.testing.assert_array_equal(
+        extra, jnp.maximum(c[4:6, 0:2] * 3.0, z[0:2, 0:2])
+    )
+
+    @jax.jit
+    def check_handler(c_, off_):
+      def f_in():
+        s = c_[pl.ds(off_, 4), 0:4]
+        return s.T.T + s
+      fn_in, vals_in, _ = block_spec_lib.get_fusion_values(f_in)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(2)
+      _, ((v_in,),), _ = block_spec_lib.pull_block_spec(
+          fn_in, z_bs, grid_len=2, scalar_prefetch_handler=sp_h
+      )(vals_in)
+      return v_in.index_map(0, 0, (), (), (jax.new_ref(off_[None]),))
+
+    self.assertEqual(
+        tuple(int(x) for x in check_handler(c, jnp.int32(4))), (2, 0)
+    )
+
+  @parameterized.named_parameters(
+      (
+          'mismatched_static',
+          lambda r, z: r.at[4:8, 0:4].set(r[0:4, 0:4] + z),
+          None,
+          'do not match',
+      ),
+      (
+          'mixed_matching_and_mismatch',
+          lambda r, z: r.at[4:8, 0:4].set(r[4:8, 0:4] + r[0:4, 0:4] + z),
+          None,
+          'do not match',
+      ),
+      (
+          'partial_transpose',
+          lambda r, z: r.at[4:8, 0:4].set(r[4:8, 0:4].T + z),
+          None,
+          'do not match',
+      ),
+      (
+          'unblocked_read',
+          lambda r, z: r.at[4:8, 0:4].set(z + jnp.sum(r[4:8, 0:4])),
+          None,
+          'do not match',
+      ),
+      (
+          'double_write_pull',
+          lambda r, z: (r.at[0:4, 0:4].set(z), r.at[4:8, 0:4].set(z))[0],
+          'r_only',
+          'unconsumed top-level',
+      ),
+      (
+          'post_full_read',
+          lambda r, z: (r.at[4:8, 0:4].set(z), r[...] + 1.0)[1],
+          None,
+          'unconsumed top-level',
+      ),
+      (
+          'post_return_self',
+          lambda r, z: (r.at[4:8, 0:4].set(z), r[...])[1],
+          None,
+          'unconsumed top-level',
+      ),
+      (
+          'post_raw',
+          lambda r, z: (r.at[4:8, 0:4].set(z), r[0:4, 0:4])[1],
+          'z_and_r',
+          'unconsumed top-level',
+      ),
+      (
+          'pre_return_self',
+          lambda r, z: (r[...], r.at[4:8, 0:4].set(z))[0],
+          'r_and_r',
+          'unconsumed top-level',
+      ),
+  )
+  def test_sliced_ref_rmw_rejections(self, body, pull_mode, err_regex):
+    c = jnp.zeros((8, 8), dtype=jnp.float32)
+    z = jnp.ones((4, 4), dtype=jnp.float32)
+    z_bs = pl.BlockSpec((2, 2), lambda i, j: (i, j))
+    r_bs = pl.BlockSpec((2, 2), lambda i, j: (i + 2, j))
+    ref = jax.new_ref(c)
+    fn, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: body(ref, zv), z
+    )
+    out_specs = {
+        None: None,
+        'r_only': (None, (r_bs,)),
+        'z_and_r': (z_bs, (r_bs,)),
+        'r_and_r': (r_bs, (r_bs,)),
+    }[pull_mode]
+    with self.assertRaisesRegex(ValueError, err_regex):
+      if out_specs is None:
+        block_spec_lib.push_pull_block_spec(fn, z_bs, grid_len=2)((c,), z)
+      else:
+        block_spec_lib.pull_block_spec(fn, out_specs, grid_len=2)((c,), z)
+
+  def test_sliced_ref_rmw_oow_and_raw_neg_dus(self):
+    c = jnp.zeros((8, 4), dtype=jnp.float32)
+    z = jnp.ones((4, 4), dtype=jnp.float32)
+    z_bs = pl.BlockSpec((2, 2), lambda i, j, *_: (i, j))
+
+    # Static and dynamic out-of-window pull on DUS.
+    ref_s = jax.new_ref(c)
+    fn_s, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: ref_s.at[4:8, :].set(zv), z
+    )
+    oow_bs = pl.BlockSpec((2, 2), lambda i, j: (i, j))
+    _, (_, up_bs), _ = block_spec_lib.pull_block_spec(
+        fn_s, (None, (oow_bs,)), grid_len=2
+    )((c,), z)
+    with self.assertRaisesRegex(ValueError, 'outside update window'):
+      up_bs.index_map(0, 0)
+
+    @jax.jit
+    def check_dyn_oow(c_, z_, off_):
+      ref_d = jax.new_ref(c_)
+      def fus(zv):
+        ref_d[pl.ds(off_, 4), :] = zv
+      fn_d, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(fus, z_)
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(0)
+      _, (_, up_bs), _ = block_spec_lib.pull_block_spec(
+          fn_d, (None, (z_bs,)), grid_len=2, scalar_prefetch_handler=sp_h
+      )((c_,), z_)
+      sp_ref = (jax.new_ref(off_[None]),)
+      return up_bs.index_map(0, 0, sp_ref)
+
+    err, _ = checkify.checkify(check_dyn_oow)(c, z, jnp.int32(4))
+    with self.assertRaisesRegex(
+        checkify.JaxRuntimeError, 'outside update window'
+    ):
+      err.throw()
+
+    # Raw negative literal on dynamic_update_slice_p clamps to 0 (no wrap), so
+    # it must not match a `slice(4:8)` read at offset 4.
+    def raw_neg_dus(y_, z_):
+      s = lax.slice(y_, (4, 0), (8, 4))
+      return lax.dynamic_update_slice_p.bind(y_, s + z_, -4, 0)
+
+    with self.assertRaisesRegex(ValueError, 'do not match'):
+      block_spec_lib.pull_block_spec(
+          raw_neg_dus, pl.BlockSpec((2, 2), lambda i, j: (i, j)), grid_len=2
+      )(c, z)
+
+  def test_full_ref_transpose(self):
+    # Full-Ref transpose has no DUS and stays allowed.
+    b_init = jnp.arange(16, dtype=jnp.float32).reshape(4, 4)
+    z = jnp.ones((4, 4), dtype=jnp.float32)
+    z_bs = pl.BlockSpec((2, 2), lambda i, j: (i, j))
+    b_ref = jax.new_ref(b_init)
+    def fus_sym(zv):
+      b_ref[...] = zv + b_ref[...].T
+    fn, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(fus_sym, z)
+    o_specs = block_spec_lib.push_block_spec(
+        fn, (pl.no_block_spec,), z_bs, grid_len=2
+    )((b_init,), z)
+    _, ((v_bs,), _), _ = block_spec_lib.pull_block_spec(
+        fn, o_specs, grid_len=2, strict_mode=False
+    )((b_init,), z)
+    _, (o_bs,) = o_specs
+    self.assertEqual(v_bs.index_map(0, 1), (1, 0))
+    self.assertEqual(o_bs.index_map(0, 1), (0, 1))
+
+  def test_sliced_ref_rmw_edge_cases(self):
+    # Full-shape static DUS RMW and unblocked/index-map-less DUS rejections.
+    c = jnp.arange(32, dtype=jnp.float32).reshape(8, 4)
+    z8 = jnp.ones((8, 4), dtype=jnp.float32)
+    z4 = jnp.ones((4, 4), dtype=jnp.float32)
+    bs = pl.BlockSpec((2, 4), lambda i, *_: (i, 0))
+
+    ref_full = jax.new_ref(c)
+    def fus_full(zv):
+      ref_full[pl.ds(0, 8), :] += zv
+    fn_full, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        fus_full, z8
+    )
+    _, (v_full,), _, _, (_, (o_full,)) = block_spec_lib.push_pull_block_spec(
+        fn_full, bs, grid_len=1
+    )((c,), z8)
+    self.assertEqual(v_full.index_map(2), (2, 0))
+    self.assertEqual(o_full.index_map(2), (2, 0))
+
+    ref_p = jax.new_ref(c)
+    fn_p, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: ref_p.at[4:8, :].set(zv), z4
+    )
+    with self.assertRaisesRegex(NotImplementedError, 'Unblocked partial'):
+      block_spec_lib.pull_block_spec(
+          fn_p, (None, (pl.no_block_spec,)), grid_len=1
+      )((c,), z4)
+    with self.assertRaisesRegex(NotImplementedError, 'Unblocked'):
+      block_spec_lib.pull_block_spec(
+          fn_p, (None, (pl.BlockSpec(None),)), grid_len=1
+      )((c,), z4)
+    with self.assertRaisesRegex(NotImplementedError, 'Unblocked'):
+      block_spec_lib.push_block_spec(
+          fn_p, (pl.no_block_spec,), pl.BlockSpec(None, lambda i: ()),
+          grid_len=1,
+      )((c,), z4)
+    with self.assertRaisesRegex(NotImplementedError, 'requires an index_map'):
+      block_spec_lib.push_block_spec(
+          fn_p, (pl.no_block_spec,), pl.BlockSpec((2, 4), None), grid_len=1
+      )((c,), z4)
+    padded_bs = pl.BlockSpec(
+        (pl.Element(2, padding=(1, 1)), 4), lambda i: (i, 0)
+    )
+    with self.assertRaisesRegex(NotImplementedError, 'padded Element'):
+      block_spec_lib.pull_block_spec(
+          fn_p, (None, (padded_bs,)), grid_len=1
+      )((c,), z4)
+    with self.assertRaisesRegex(NotImplementedError, 'padded Element'):
+      block_spec_lib.push_block_spec(
+          fn_p, (pl.no_block_spec,), padded_bs, grid_len=1
+      )((c,), z4)
+
+    # bfloat16 zero-base DUS (custom ml_dtypes dtype) is preserved, non-zero
+    # constant-base DUS is rejected, and zero-base DUS+y DAG is rejected.
+    z4_bf16 = z4.astype(jnp.bfloat16)
+    kfn_bf16, (z_bf16_bs,), _ = block_spec_lib.pull_block_spec(
+        lambda zv: lax.dynamic_update_slice(
+            jnp.zeros((8, 4), dtype=jnp.bfloat16), zv, (4, 0)
+        ),
+        bs,
+        grid_len=1,
+    )(z4_bf16)
+    self.assertEqual(z_bf16_bs.index_map(2), (0, 0))
+    np.testing.assert_array_equal(
+        kfn_bf16((2,), (), z4_bf16[:2]), z4_bf16[:2]
+    )
+    with self.assertRaisesRegex(ValueError, 'unconsumed top-level'):
+      block_spec_lib.pull_block_spec(
+          lambda zv: lax.dynamic_update_slice(
+              jnp.ones((8, 4), dtype=jnp.float32), zv, (4, 0)
+          ),
+          bs,
+          grid_len=1,
+      )(z4)
+    def zero_dus_dag(zv):
+      y0 = jnp.zeros((8, 4), dtype=jnp.float32)
+      return lax.dynamic_update_slice(y0, zv, (4, 0)) + y0
+
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(zero_dus_dag, bs, grid_len=1)(z4)
+    # 0-D non-zero Literal operand 0 must not crash on Literal hashing.
+    _, (scalar_bs,), _ = block_spec_lib.pull_block_spec(
+        lambda zv: lax.dynamic_update_slice_p.bind(1.0, zv),
+        pl.BlockSpec((), lambda: ()),
+        grid_len=0,
+    )(jnp.float32(2.0))
+    self.assertEqual(scalar_bs.block_shape, ())
+
+    # Constant-RHS RMW (`ref[2:4] += 1.0`) preserves static in-window checks.
+    def run_const_rmw(row_idx):
+      r = jax.new_ref(c)
+      fn_c, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+          lambda: r.at[2:4, :].set(r[2:4, :] + 1.0)
+      )
+      out_bs = pl.BlockSpec((2, 4), lambda j: (row_idx, j))
+      kfn_c, ((v_c,),), _ = block_spec_lib.pull_block_spec(
+          fn_c, (None, (out_bs,)), grid_len=1
+      )((c,))
+      return pl.pallas_call(
+          lambda in_r, out_r: out_r.set(
+              kfn_c((pl.program_id(0),), (), (in_r[...],))[1][0]
+          ),
+          out_shape=jax.ShapeDtypeStruct(c.shape, c.dtype),
+          in_specs=[v_c],
+          out_specs=out_bs,
+          input_output_aliases={0: 0},
+          grid=(1,),
+          interpret=True,
+      )(c)
+
+    with self.assertRaisesRegex(ValueError, 'outside update window'):
+      run_const_rmw(0)
+    expected_c = c.at[2:4, :].add(1.0)
+    np.testing.assert_array_equal(run_const_rmw(1), expected_c)
+
+    # Zero-sized block dim raises NotImplementedError, not ZeroDivisionError.
+    r0 = jax.new_ref(c)
+    fn0, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: r0.at[2:2, :].set(r0[2:2, :] + zv),
+        jnp.zeros((0, 4), jnp.float32),
+    )
+    bs0 = pl.BlockSpec((0, 4), lambda j: (0, j))
+    with self.assertRaisesRegex(NotImplementedError, 'Zero-sized'):
+      _, ((v0,), _), _ = block_spec_lib.pull_block_spec(
+          fn0, (None, (bs0,)), grid_len=1
+      )((c,), jnp.zeros((0, 4), jnp.float32))
+      v0.index_map(0)
+
+    # BlockSpec(None) works on elementwise/jit and fails cleanly on others.
+    unblocked_bs = pl.BlockSpec(None, lambda: ())
+    _, (jit_bs,), _ = block_spec_lib.pull_block_spec(
+        jax.jit(lambda a: a + 1.0), unblocked_bs, grid_len=0
+    )(c)
+    self.assertIsNone(jit_bs.block_shape)
+    for bad_fn in (
+        lambda a: a[0:4],
+        lambda a: jnp.concatenate([a, a], axis=0),
+        lambda a: jnp.stack([a, a], axis=0),
+        lambda a: a.reshape(4, 8),
+        lambda a: jnp.broadcast_to(a, (2, 8, 4)),
+        lambda a: a.reshape(8, 4, 1).squeeze(-1),
+        lambda a: a @ a.T,
+    ):
+      with self.assertRaisesRegex(NotImplementedError, 'Unblocked'):
+        block_spec_lib.pull_block_spec(bad_fn, unblocked_bs, grid_len=0)(c)
+
+  def test_sliced_ref_rmw_scalar_indexed(self):
+    # Static scalar-indexed RMW (`r[1]`, `r[-1]`, `r[1, :, 2]`, `r[1:2, 2, :]`).
+    r_init = jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+    z1 = jnp.full((8,), 5.0, dtype=jnp.float32)
+    z_bs = pl.BlockSpec((4,), lambda j: (j,))
+
+    def check_rmw(r, z, bs, idx, want_bs, want_idx, r_blk, z_blk):
+      ref = jax.new_ref(r)
+      def fus(zv):
+        ref[idx] += zv
+      fn, _, sp, _ = block_spec_lib.get_stateful_output_fusion_values(fus, z)
+      self.assertEmpty(sp)
+      kfn, (v_bs,), _, _, (_, (o_bs,)) = block_spec_lib.push_pull_block_spec(
+          fn, bs, grid_len=1
+      )((r,), z)
+      self.assertEqual(v_bs.block_shape, want_bs)
+      self.assertEqual(
+          str(jax.make_jaxpr(v_bs.index_map)(0)),
+          str(jax.make_jaxpr(o_bs.index_map)(0)),
+      )
+      self.assertEqual(v_bs.index_map(1), want_idx)
+      _, (extra,) = kfn((1,), (), (r_blk,), z_blk)
+      np.testing.assert_array_equal(extra, r_blk + z_blk.reshape(want_bs))
+
+    check_rmw(r_init, z1, z_bs, 1, (1, 4), (1, 1), r_init[1:2, 4:8], z1[4:8])
+    check_rmw(r_init, z1, z_bs, -1, (1, 4), (3, 1), r_init[3:4, 4:8], z1[4:8])
+    r3 = jnp.arange(3 * 8 * 4, dtype=jnp.float32).reshape(3, 8, 4)
+    z3 = jnp.full((8,), 2.0, dtype=jnp.float32)
+    check_rmw(
+        r3, z3, z_bs, (1, slice(None), 2),
+        (1, 4, 1), (1, 1, 2), r3[1:2, 4:8, 2:3], z3[4:8],
+    )
+    r_mix = jnp.arange(4 * 3 * 8, dtype=jnp.float32).reshape(4, 3, 8)
+    z_mix = jnp.full((1, 8), 3.0, dtype=jnp.float32)
+    check_rmw(
+        r_mix, z_mix, pl.BlockSpec((1, 4), lambda j: (0, j)),
+        (slice(1, 2), 2, slice(None)),
+        (1, 1, 4), (1, 2, 1), r_mix[1:2, 2:3, 4:8], z_mix[:, 4:8],
+    )
+
+    # Returning the slice alongside scalar RMW preserves its Squeezed
+    # output BlockSpec.
+    def fus_ret_slice(r_, zv):
+      sl = lax.slice(r_, (1, 0), (2, 8))
+      sq = lax.squeeze(sl, (0,))
+      upd = lax.dynamic_update_slice(r_, jnp.expand_dims(sq + zv, 0), (1, 0))
+      return upd, sl
+
+    out_bs_ret = (
+        pl.BlockSpec((1, 4), lambda j: (1, j)),
+        pl.BlockSpec((None, 4), lambda j: (0, j)),
+    )
+    kfn_ret, (r_ret_bs, _), _ = block_spec_lib.pull_block_spec(
+        fus_ret_slice, out_bs_ret, grid_len=1, strict_mode=False
+    )(r_init, z1)
+    self.assertEqual(r_ret_bs.block_shape, (1, 4))
+    out_dus, out_sl = kfn_ret((1,), (), r_init[1:2, 4:8], z1[4:8])
+    np.testing.assert_array_equal(out_sl, r_init[1, 4:8])
+    np.testing.assert_array_equal(out_dus, r_init[1:2, 4:8] + z1[None, 4:8])
+
+    # Squeezed() and Element(1) on scalar-indexed axes are supported via pull.
+    ref_e = jax.new_ref(r_init)
+    def fus_e(zv):
+      ref_e[1] += zv
+    fn_e, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(fus_e, z1)
+    for dim, r_blk, want in (
+        (None, r_init[1, 4:8], r_init[1, 4:8] + z1[4:8]),
+        (pl.Element(1), r_init[1:2, 4:8], r_init[1:2, 4:8] + z1[None, 4:8]),
+    ):
+      kfn_e, ((v_e,), _), _ = block_spec_lib.pull_block_spec(
+          fn_e, (None, (pl.BlockSpec((dim, 4), lambda j: (1, j)),)), grid_len=1
+      )((r_init,), z1)
+      self.assertEqual(v_e.block_shape, (dim, 4))
+      _, (extra_e,) = kfn_e((1,), (), (r_blk,), z1[4:8])
+      np.testing.assert_array_equal(extra_e, want)
+
+    # Mismatched scalar read/write and unsqueezed axis-swap are rejected.
+    ref_sc = jax.new_ref(r_init)
+    fn_sc, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: ref_sc.at[1].set(ref_sc[2] + zv), z1
+    )
+    with self.assertRaisesRegex(ValueError, 'do not match'):
+      block_spec_lib.push_pull_block_spec(fn_sc, z_bs, grid_len=1)(
+          (r_init,), z1
+      )
+    r4 = jnp.zeros((8, 4, 4), dtype=jnp.float32)
+    z4 = jnp.ones((8, 1, 1), dtype=jnp.float32)
+    ref_tr = jax.new_ref(r4)
+    fn_tr, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        lambda zv: ref_tr.at[:, 1:2, 1:2].set(
+            ref_tr[:, 1:2, 1:2].transpose((0, 2, 1)) + zv
+        ),
+        z4,
+    )
+    with self.assertRaisesRegex(ValueError, 'do not match'):
+      block_spec_lib.pull_block_spec(
+          fn_tr,
+          (None, (pl.BlockSpec((4, 1, 1), lambda i, j: (0, i, j)),)),
+          grid_len=2,
+      )((r4,), z4)
+
+    # Constant-RHS scalar RMW (`ref[1] += 1.0`) catches static wrong row 0.
+    def run_scalar_const_rmw(row_idx):
+      r_s = jax.new_ref(r_init)
+      fn_s, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+          lambda: r_s.at[1].set(r_s[1] + 1.0)
+      )
+      out_s = pl.BlockSpec((1, 4), lambda j: (row_idx, j))
+      kfn_s, ((v_s,),), _ = block_spec_lib.pull_block_spec(
+          fn_s, (None, (out_s,)), grid_len=1
+      )((r_init,))
+      return pl.pallas_call(
+          lambda in_r, out_r: out_r.set(
+              kfn_s((pl.program_id(0),), (), (in_r[...],))[1][0]
+          ),
+          out_shape=jax.ShapeDtypeStruct(r_init.shape, r_init.dtype),
+          in_specs=[v_s],
+          out_specs=out_s,
+          input_output_aliases={0: 0},
+          grid=(2,),
+          interpret=True,
+      )(r_init)
+
+    with self.assertRaisesRegex(ValueError, 'outside update window'):
+      run_scalar_const_rmw(0)
+    np.testing.assert_array_equal(
+        run_scalar_const_rmw(1), r_init.at[1].add(1.0)
+    )
+
+    # Returning the squeezed read alongside scalar RMW raises DAG ValueError.
+    ref_dag = jax.new_ref(r_init)
+    def fus_ret_old(zv):
+      old = ref_dag[1]
+      ref_dag[1] = old + zv
+      return old
+    fn_dag, _, _, _ = block_spec_lib.get_stateful_output_fusion_values(
+        fus_ret_old, z1
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'do not match|Fusion contains a DAG'
+    ):
+      block_spec_lib.pull_block_spec(
+          fn_dag,
+          (pl.BlockSpec((4,), lambda j: (j,)),
+           (pl.BlockSpec((1, 4), lambda j: (1, j)),)),
+          grid_len=1,
+      )((r_init,), z1)
 
 
 if __name__ == '__main__':

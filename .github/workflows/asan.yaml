@@ -166,8 +166,14 @@ jobs:
             --test_tag_filters=-noasan
           )
           if [[ "${USE_RBE}" != "1" ]]; then
-            # Publish local-execution results/logs to ResultStore.
-            bazel_args+=(--config=ci_rbe_cache)
+            # Publish local-execution results/logs to ResultStore, and cap
+            # local concurrency on gVisor runners so concurrent ASan processes
+            # do not wedge runsc or starve the node.
+            bazel_args+=(
+              --config=ci_rbe_cache
+              --local_resources=cpu=32
+              --local_test_jobs=16
+            )
           fi
 
           # Pass the custom ASAN-instrumented Python

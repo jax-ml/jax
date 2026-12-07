@@ -128,8 +128,7 @@ class ExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.exp,
-        np.exp,
-        mpmath.exp,
+        util.mpmath_reference(mpmath.exp, np.exp),
         dtype,
         bounds=bounds,
         interesting_points=_EXP_INTERESTING_POINTS,
@@ -146,8 +145,7 @@ class ExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _exp_highest,
-        np.exp,
-        mpmath.exp,
+        util.mpmath_reference(mpmath.exp, np.exp),
         dtype,
         bounds=bounds,
         interesting_points=_EXP_INTERESTING_POINTS,
@@ -193,8 +191,7 @@ class Exp2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.exp2,
-        np.exp2,
-        lambda x: mpmath.power(2, x),
+        util.mpmath_reference(lambda x: mpmath.power(2, x), np.exp2),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -218,8 +215,7 @@ class Exp2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _exp2_highest,
-        np.exp2,
-        lambda x: mpmath.power(2, x),
+        util.mpmath_reference(lambda x: mpmath.power(2, x), np.exp2),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -247,8 +243,7 @@ class Expm1Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.expm1,
-        np.expm1,
-        mpmath.expm1,
+        util.mpmath_reference(mpmath.expm1, np.expm1),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -266,8 +261,7 @@ class Expm1Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _expm1_highest,
-        np.expm1,
-        mpmath.expm1,
+        util.mpmath_reference(mpmath.expm1, np.expm1),
         dtype,
         bounds=bounds,
         interesting_points=_expm1_interesting_points(dtype),
@@ -318,13 +312,19 @@ class Exp2m1Test(jtu.JaxTestCase):
         ("gpu", {f16: 1.0, f32: 1.0, f64: 1.0}),
         ("tpu", {f16: 1.0, f32: 1.0}),
     ]
+    # On TPU, FTZ flushes negative subnormal outputs (e.g. at x = -tiny, where
+    # exp2m1(x) ~= -ln(2) * tiny) to +0.0 in bf16 and f32; exact -0.0 is still
+    # checked in test_exp2m1_special_values below.
+    check_signed_zeros = [
+        ("tpu", {bf16: False, f32: False}),
+    ]
     util.check_unary_precision(
         self,
         lax.exp2m1,
-        _exp2m1_ref,
-        _mpmath_exp2m1,
+        util.mpmath_reference(_mpmath_exp2m1, _exp2m1_ref),
         dtype,
         bounds=bounds,
+        check_signed_zeros=check_signed_zeros,
         interesting_points=_exp2m1_interesting_points(dtype),
     )
 
@@ -404,8 +404,10 @@ class LogisticTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.logistic,
-        lambda x: 1.0 / (1.0 + np.exp(-x)),
-        lambda x: 1 / (1 + mpmath.exp(-x)),
+        util.mpmath_reference(
+            lambda x: 1 / (1 + mpmath.exp(-x)),
+            lambda x: 1.0 / (1.0 + np.exp(-x)),
+        ),
         dtype,
         bounds=bounds,
         interesting_points=_logistic_interesting_points(dtype),
@@ -424,8 +426,10 @@ class LogisticTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           _logistic_highest,
-          lambda x: 1.0 / (1.0 + np.exp(-x)),
-          lambda x: 1 / (1 + mpmath.exp(-x)),
+          util.mpmath_reference(
+              lambda x: 1 / (1 + mpmath.exp(-x)),
+              lambda x: 1.0 / (1.0 + np.exp(-x)),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_logistic_interesting_points(dtype),
@@ -449,8 +453,10 @@ class LogisticGradTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           jax.jit(jax.vmap(jax.grad(_logistic_highest))),
-          lambda x: (1.0 / (1.0 + np.exp(-x))) * (1.0 / (1.0 + np.exp(x))),
-          lambda x: 1 / (4 * mpmath.cosh(x / 2) ** 2),
+          util.mpmath_reference(
+              lambda x: 1 / (4 * mpmath.cosh(x / 2) ** 2),
+              lambda x: (1.0 / (1.0 + np.exp(-x))) * (1.0 / (1.0 + np.exp(x))),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_logistic_interesting_points(dtype),

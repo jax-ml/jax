@@ -3390,6 +3390,54 @@ class HijaxTest(jtu.JaxTestCase):
 
       self.assertAllClose(g(jnp.float32(2.0)), jnp.float32(2.0))
 
+  def test_asarray_hitype_jax_array(self):
+    @dataclass(frozen=True)
+    class Box:
+      val: jax.Array
+
+      def __jax_array__(self):
+        return self.val
+
+    class BoxGet(HiPrim):
+
+      def __init__(self, box_aval):
+        self.in_avals = (box_aval,)
+        self.out_aval = box_aval.val_aval
+        self.params = {}
+        super().__init__()
+
+      def expand(self, box):
+        return box.val
+
+    @dataclass(frozen=True)
+    class BoxTy(HiType):
+      val_aval: core.ShapedArray
+
+      def lo_ty(self):
+        return [self.val_aval]
+
+      def lower_val(self, hi_val: Box) -> list[jax.Array]:
+        return [hi_val.val]
+
+      def raise_val(self, val) -> Box:
+        return Box(val)
+
+      @core.aval_method
+      def __jax_array__(self):
+        return BoxGet(core.typeof(self))(self)
+
+    register_hitype(Box, lambda b: BoxTy(core.typeof(b.val)))
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    box = Box(x)
+    for fn in [jnp.asarray, jnp.array]:
+      out_eager = fn(box)
+      self.assertIsInstance(out_eager, jax.Array)
+      self.assertArraysEqual(out_eager, x)
+      out_jit = jax.jit(fn)(box)
+      self.assertIsInstance(out_jit, jax.Array)
+      self.assertArraysEqual(out_jit, x)
+
 
 class RefTest(jtu.JaxTestCase):
 

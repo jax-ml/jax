@@ -1188,10 +1188,17 @@ def fftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
           "The d argument of jax.numpy.fft.fftfreq only takes a single value. "
           "Got d = %s." % list(d))
 
+  if n < 0:
+    raise ValueError(
+        f"The n argument of jax.numpy.fft.fftfreq must be non-negative. Got n = {n}."
+    )
+
   out_dtype = dtype
   dtype = dtypes.finfo(dtypes.to_inexact_dtype(dtype)).dtype
 
   i = jnp.arange(n, dtype=dtype, device=device)
+  if n == 0:
+    return i.astype(out_dtype)
   k = ((i + n//2) % n - n//2)
   result = k.astype(dtype) / jnp.array(d * n, dtype=dtype, device=device)
   return result.astype(out_dtype)
@@ -1230,6 +1237,11 @@ def rfftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
     raise ValueError(
           "The d argument of jax.numpy.fft.rfftfreq only takes a single value. "
           "Got d = %s." % list(d))
+
+  if n <= 0:
+    raise ValueError(
+        f"The n argument of jax.numpy.fft.rfftfreq must be positive. Got n = {n}."
+    )
 
   if n % 2 == 0:
     k = jnp.arange(0, n // 2 + 1, dtype=dtype)

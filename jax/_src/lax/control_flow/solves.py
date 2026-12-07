@@ -463,6 +463,12 @@ def _custom_linear_solve_jvp(primals, tangents, const_lengths, jaxprs):
         jaxprs.matvec.debug_info, *x_leaves)
     rhs = _map(ad.add_tangents, b_dot, _map(operator.neg, matvec_tangents))
 
+  if all(type(t) is ad_util.Zero for t in rhs):
+    # ∂x = A^{-1} 0 = 0, e.g. when only solve closes over values with tangents
+    return x, _map(ad_util.p2tz, x)
+  # the solve couples the leaves of rhs, so it needs a value for each of them:
+  # instantiate the symbolic zeros of leaves of b that have no tangent
+  rhs = _map(ad.instantiate_zeros, rhs)
   x_dot = linear_solve_p.bind(*(_flatten(params) + rhs), **kwargs)
 
   # split into x tangents and aux tangents (these become zero)
@@ -483,7 +489,6 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
   params, b = _split_linear_solve_args(primals, const_lengths)
   if any(ad.is_undefined_primal(x) for xs in params for x in xs):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
-  assert all(ad.is_undefined_primal(x) for x in b)  # TODO(mattjj): why?
   x_cotangent, other_cotangents = split_list(cotangent, [len(b)])
   if any(type(ct) is not ad_util.Zero for ct in other_cotangents):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
@@ -493,6 +498,10 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
       *_flatten(params.transpose()), *x_cotangent_,
       const_lengths=const_lengths.transpose(), jaxprs=jaxprs.transpose())
   cotangent_b, _ = split_list(cotangent_b_full, [len(b)])
+  # leaves of b that the JVP rule filled with instantiated zeros are constants
+  # here rather than linear inputs, so only the linear leaves get a cotangent
+  cotangent_b = [ct if ad.is_undefined_primal(x) else None
+                 for x, ct in zip(b, cotangent_b)]
   return [None] * sum(const_lengths) + cotangent_b
 
 

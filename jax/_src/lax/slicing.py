@@ -1749,6 +1749,8 @@ def _dynamic_update_slice_shape_rule(operand, update, *start_indices):
   return operand.shape
 
 def _dynamic_update_slice_sharding_rule(operand, update, *start_indices):
+  if operand.sharding.mesh.empty and update.sharding.mesh.empty:
+    return core.get_cur_mesh_sharding()
   if operand.sharding != update.sharding:
     raise core.ShardingTypeError(
         "dynamic_update_slice operand sharding must be equal to update"
@@ -4031,3 +4033,144 @@ def _dynamic_slice_indices(
     else:
       result.append(i)
   return result
+
+
+def dynamic_update_slice_async_start(
+    operand: Array | np.ndarray, update: ArrayLike,
+    start_indices: Array | Sequence[ArrayLike], *,
+    allow_negative_indices: bool | Sequence[bool] = True) -> core.Tracer:
+  """Starts an asynchronous dynamic update slice operation.
+
+  Semantically equivalent to :func:`dynamic_update_slice`, but split into a
+  start and a done so that the update can overlap with other work. Returns a
+  future that must be resolved exactly once with
+  :func:`dynamic_update_slice_async_done` (or the future's ``.done()`` method)
+  to obtain the updated array. Both start and done must execute in the same
+  traced computation and loop iteration (futures cannot cross nested ``jit``,
+  ``while_loop`` carry, ``cond``/``switch``, or multi device ``shard_map``
+  boundaries).
+
+  Asynchrony is not guaranteed: the backend decides how the update is executed
+  and may schedule the done immediately after the start. To overlap the update
+  with independent compute, enforce execution order with
+  ``jax.experimental.overlap.program_order``::
+
+    @program_order(enforce=True)
+    def body():
+      future = dynamic_update_slice_async_start(buf, update, idx)
+      y = compute(x)
+      return future.done(), y
+
+  The operation has value semantics: ``operand`` is not mutated, and reading it
+  after the start returns the original contents.
+
+  Only XLA:TPU implements this operation; lowering for other platforms raises
+  ``NotImplementedError``. Which shapes, element types, layouts, and memory
+  placements are supported is decided by the backend compiler and reported at
+  compile time.
+
+  Args:
+    operand: An array to update.
+    update: An array containing the slice to write into ``operand``.
+    start_indices: A sequence of scalar integer indices or tensors specifying
+      the starting offsets of the slice.
+    allow_negative_indices: A bool or sequence of bools, one per dimension; a
+      single bool applies to all dimensions. Where true (the default), negative
+      indices are interpreted relative to the end of the array.
+
+  Returns:
+    A future (``core.AbstractFuture``) representing the in flight update. The
+    future supports no array operations; call ``.done()`` first.
+  """
+  start_indices = _dynamic_slice_indices(
+      operand, start_indices, allow_negative_indices)
+  operand, update, *start_indices = core.auto_insert_reshard(
+      operand, update, *start_indices)
+  return dynamic_update_slice_async_start_p.bind(
+      operand, update, *start_indices)
+
+dynamic_update_slice_async_start_p = core.Primitive(
+    'dynamic_update_slice_async_start')
+
+def _async_dus_memory_space_rule(operand, *unused_args):
+  return operand.memory_space
+
+def _dynamic_update_slice_async_start_abstract_eval(
+    operand, update, *start_indices):
+  if operand.ndim == 0:
+    raise ValueError(
+        'dynamic_update_slice_async_start requires a non-scalar operand'
+        ' (ndim >= 1); got shape ().')
+  out_aval = lax_utils.standard_abstract_eval(
+      dynamic_update_slice_async_start_p,
+      _dynamic_update_slice_shape_rule,
+      _dynamic_update_slice_dtype_rule,
+      lax_utils._standard_weak_type_rule,
+      _dynamic_update_slice_sharding_rule,
+      partial(core.standard_vma_rule, 'dynamic_update_slice_async_start'),
+      None,
+      _async_dus_memory_space_rule,
+      None,
+      operand, update, *start_indices)
+  return core.AbstractFuture(out_aval, dynamic_update_slice_async_done_p.bind)
+dynamic_update_slice_async_start_p.def_abstract_eval(
+    _dynamic_update_slice_async_start_abstract_eval)
+
+def _dynamic_update_slice_async_start_lower(
+    ctx, operand, update, *start_indices):
+  out_aval, = ctx.avals_out
+  inner_type = mlir.aval_to_ir_type(ctx.module_context, out_aval.inner_aval)
+  custom_call_op = hlo.CustomCallOp(
+      [inner_type],
+      [operand, update, *start_indices],
+      call_target_name=ir.StringAttr.get(
+          'xla.async_dynamic_update_slice_start'),
+      has_side_effect=ir.BoolAttr.get(False))
+  return custom_call_op.results
+mlir.register_lowering(
+    dynamic_update_slice_async_start_p,
+    _dynamic_update_slice_async_start_lower, platform='tpu')
+
+
+def dynamic_update_slice_async_done(future: core.Tracer) -> Array:
+  """Waits for an asynchronous dynamic update slice operation to complete.
+
+  Resolves the future produced by :func:`dynamic_update_slice_async_start` and
+  returns the updated array.
+
+  Args:
+    future: The ``core.AbstractFuture`` produced by
+      :func:`dynamic_update_slice_async_start`.
+
+  Returns:
+    The updated array.
+  """
+  return dynamic_update_slice_async_done_p.bind(future)
+
+dynamic_update_slice_async_done_p = core.Primitive(
+    'dynamic_update_slice_async_done')
+
+def _async_dus_done_abstract_eval(aval):
+  if not isinstance(aval, core.AbstractFuture):
+    raise TypeError(f'async done op got {aval}, want core.AbstractFuture')
+  if aval.done_fun != dynamic_update_slice_async_done_p.bind:
+    raise TypeError(
+        'dynamic_update_slice_async_done got a future that was not produced by'
+        f' dynamic_update_slice_async_start: {aval.str_short()}. Resolve it'
+        ' with its own `.done()` method.')
+  return aval.inner_aval
+dynamic_update_slice_async_done_p.def_abstract_eval(
+    _async_dus_done_abstract_eval)
+
+def _dynamic_update_slice_async_done_lower(ctx, future):
+  out_aval, = ctx.avals_out
+  out_type = mlir.aval_to_ir_type(ctx.module_context, out_aval)
+  custom_call_op = hlo.CustomCallOp(
+      [out_type],
+      [future],
+      call_target_name=ir.StringAttr.get('xla.async_dynamic_update_slice_done'),
+      has_side_effect=ir.BoolAttr.get(False))
+  return [mlir.lower_with_explicit_types(ctx, custom_call_op.result, out_aval)]
+mlir.register_lowering(
+    dynamic_update_slice_async_done_p,
+    _dynamic_update_slice_async_done_lower, platform='tpu')

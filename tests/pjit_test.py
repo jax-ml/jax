@@ -450,8 +450,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     y = jax.device_put(np.arange(16).reshape(16, 1), s1)
     z = jax.device_put(np.arange(16).reshape(2, 2, 4), s1)
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=(s1, s1, s2),
         donate_argnames=('x', 'y', 'z'),
     )
@@ -3089,8 +3088,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
       jnp.concatenate([arr, arr2])
 
   def test_closed_over_constant_diff_sharding(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
     if jax.device_count() < 2:
       self.skipTest('Requires >=2 devices')
 
@@ -3112,9 +3109,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
 
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_sharded_and_cache_hit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
-
     s = P('x')
     const = np.arange(512, dtype=np.float32)
 
@@ -3145,23 +3139,24 @@ class ArrayPjitTest(jtu.JaxTestCase):
   @parameterized.parameters([False, True])
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_recovers_user_sharding_trailing_none(
-      self, simplified_constants):
-    with config.use_simplified_jaxpr_constants(simplified_constants):
-      mesh = jtu.create_mesh((2,), ('x',))
-      user_spec = P('x', None, None)
-      user_sharding = NamedSharding(mesh, user_spec)
-      x = jax.device_put(np.ones((2, 4, 8), dtype=np.float32), user_sharding)
+      self, hoisted_constants):
+    self.enterContext(
+        config.embedded_constants_max_bytes(0 if hoisted_constants else -1))
+    mesh = jtu.create_mesh((2,), ('x',))
+    user_spec = P('x', None, None)
+    user_sharding = NamedSharding(mesh, user_spec)
+    x = jax.device_put(np.ones((2, 4, 8), dtype=np.float32), user_sharding)
 
-      rep_sharding = NamedSharding(mesh, P())
-      const = jax.device_put(np.arange(4, dtype=np.float32), rep_sharding)
+    rep_sharding = NamedSharding(mesh, P())
+    const = jax.device_put(np.arange(4, dtype=np.float32), rep_sharding)
 
-      @jax.jit
-      def f(val):
-        return val + const.sum()
+    @jax.jit
+    def f(val):
+      return val + const.sum()
 
-      out = f(x)
-      self.assertEqual(out.sharding, user_sharding)
-      self.assertEqual(out.sharding.spec, user_spec)
+    out = f(x)
+    self.assertEqual(out.sharding, user_sharding)
+    self.assertEqual(out.sharding.spec, user_spec)
 
   def test_device_put_grad(self):
     if jax.device_count() < 8:
@@ -3677,10 +3672,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
     arr = jnp.arange(8)
     np_const = np.arange(9)  # distinctive shape
     arr_const = jnp.arange(10)  # distinctive shape
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
     self.enterContext(
-      config.embedded_constants_max_bytes(0 if hoist else arr_const.nbytes))
+      config.embedded_constants_max_bytes(0 if hoist else -1))
 
     @jax.jit
     def f(x):
@@ -3724,8 +3717,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
   )
   def test_lowering_cache_hit_with_closed_over_constants_scan(self, hoist):
     np_inp = np.arange(8)
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
     self.enterContext(
       config.embedded_constants_max_bytes(0 if hoist else np_inp.nbytes))
 
@@ -7787,6 +7778,20 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     out = jax.grad(g)(arr, update)
     self.assertEqual(out.sharding, arr.sharding)
 
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_dynamic_update_slice_empty_mesh(self, mesh):
+    s1 = NamedSharding(mesh_lib.empty_abstract_mesh, P(None))
+    s2 = NamedSharding(
+        mesh_lib.AbstractMesh(
+            (), (), abstract_device=AbstractDevice('cpu', None, 'cpu')),
+        P(None))
+    a1 = jax.ShapeDtypeStruct((16,), np.float32, sharding=s1)
+    a2 = jax.ShapeDtypeStruct((8,), np.float32, sharding=s2)
+    out_s = jax.jit(
+        lambda a, u: lax.dynamic_update_slice(a, u, (3,))
+    ).trace(a1, a2).out_info.sharding
+    self.assertEqual(out_s, NamedSharding(mesh.abstract_mesh, P(None)))
+
   def test_auto_axes_computation_follows_data(self):
     mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
     s = NamedSharding(mesh, P('x'))
@@ -8061,6 +8066,24 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     expected_specs = (P('x', 'y'), P('x', 'y'), P('x', 'y'), P('y', 'x'), P('x', 'y'))
     for out, spec in zip(f(key, p, logits), expected_specs):
       self.assertEqual(out.sharding, NamedSharding(mesh, spec))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_random_key_explicit_context_mesh(self, mesh):
+    @jax.jit
+    def f(seeds):
+      k_lit = jax.random.key(0)
+      k_sharded = jax.vmap(jax.random.key)(seeds)
+      self.assertEqual(
+          jax.typeof(k_lit).sharding, NamedSharding(mesh.abstract_mesh, P()))
+      self.assertEqual(
+          jax.typeof(k_sharded).sharding,
+          NamedSharding(mesh.abstract_mesh, P('x')))
+      return k_lit, k_sharded
+
+    seeds = jax.device_put(jnp.arange(4), NamedSharding(mesh, P('x')))
+    k_lit, k_sharded = f(seeds)
+    self.assertEqual(k_lit.sharding, NamedSharding(mesh, P()))
+    self.assertEqual(k_sharded.sharding, NamedSharding(mesh, P('x')))
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_random_gamma_ad(self, mesh):
@@ -14331,6 +14354,33 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         s_out, d_out = g(x_sharded)
         self.assertEqual(s_out.sharding, NamedSharding(mesh, P(None)))
         self.assertEqual(d_out.sharding, NamedSharding(mesh, P(None)))
+
+  @parameterized.parameters(np.float32, jnp.bfloat16)
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_special_explicit_sharding(self, dtype, mesh):
+    s_xy = NamedSharding(mesh, P('x', 'y'))
+    s_x = NamedSharding(mesh, P('x', None))
+    s_y = NamedSharding(mesh, P(None, 'y'))
+
+    a = jax.device_put(np.linspace(0.5, 4.0, 4).reshape(4, 1).astype(dtype), s_x)
+    b = jax.device_put(np.array(2.5, dtype=dtype), NamedSharding(mesh, P()))
+    x = jax.device_put(np.linspace(0.1, 0.9, 4).reshape(1, 4).astype(dtype), s_y)
+
+    out = jax.jit(lax.betainc)(a, b, x)
+    self.assertEqual(out.sharding, s_xy)
+    self.assertAllClose(
+        out,
+        jax.jit(lax.betainc)(reshard(a, P()), reshard(b, P()), reshard(x, P())),
+    )
+
+    for fn in (lax.igamma, lax.igammac):
+      out = jax.jit(fn)(a, x)
+      self.assertEqual(out.sharding, s_xy)
+      self.assertAllClose(out, jax.jit(fn)(reshard(a, P()), reshard(x, P())))
+
+      da, dx = jax.jit(jax.grad(lambda a, x: fn(a, x).sum(), (0, 1)))(a, x)
+      self.assertEqual(da.sharding, s_x)
+      self.assertEqual(dx.sharding, s_y)
 
 
 @jtu.pytest_mark_if_available('multiaccelerator')

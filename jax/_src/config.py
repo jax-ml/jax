@@ -1255,10 +1255,9 @@ check_static_indices = bool_state(
 
 captured_constants_warn_bytes = int_state(
     name='jax_captured_constants_warn_bytes',
-    default=2 * 10 ** 9,
+    default=-1,
     help=('The number of bytes of parameters that may be captured as constants '
-          'before a warning is issued. Defaults to approximately 2GB. '
-          'Set to -1 to disable issuing a warning.'
+          'before a warning is issued. Set to -1 to disable issuing a warning.'
     )
 )
 
@@ -1470,12 +1469,27 @@ use_simplified_jaxpr_constants = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
+allowed_constants_max_bytes = int_state(
+    name='jax_allowed_constants_max_bytes',
+    default=-1,
+    help=('Maximum size in bytes of a constant that is allowed to be '
+          'closed over. Closed-over constants larger than this result in an '
+          'error citing their first use site. Closed-over constants at most '
+          'this size are handled according to jax_embedded_constants_max_bytes.'
+          ' A special value of -1 indicates no limit, allowing constants of '
+          'any size. '
+          'See https://docs.jax.dev/en/latest/internals/constants.html.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
+
 embedded_constants_max_bytes = int_state(
     name='jax_embedded_constants_max_bytes',
     default=1024,
     help=('Maximum size in bytes of a constant that is allowed to be '
           'embedded in the lowered HLO. Constants larger than this '
           'are hoisted as additional arguments to the executable. '
+          'A special value of -1 indicates no limit, embedding all '
+          'closed-over constants. '
           'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
@@ -1757,7 +1771,9 @@ numpy_dtype_promotion = enum_class_state(
     help=('Specify the rules used for implicit type promotion in operations '
           'between arrays. Options are "standard" or "strict"; in strict-mode, '
           'binary operations between arrays of differing strongly-specified '
-          'dtypes will result in an error.'),
+          'dtypes will result in an error, except for promotions between '
+          'floating-point and complex dtypes of matching element precision '
+          '(float32 with complex64, or float64 with complex128).'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -2541,21 +2557,22 @@ jax_accurate_logistic = bool_state(
     include_in_trace_context=True,
 )
 
-jax_accurate_default_erfc = bool_state(
-    name='jax_accurate_default_erfc',
-    default=True,
-    help=(
-        'Temporary flag enabling single-branch polynomial default lowering'
-        ' for ``lax.erfc`` with subnormal support.'
-    ),
-    include_in_jit_key=True,
-    include_in_trace_context=True,
-)
-
 jax_partitioning = bool_state(
     name='jax_partitioning',
     default=False,
     help='Lower explicit-mesh collectives via shard_map instead of Shardy.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
+
+jax_to_pallas = bool_state(
+    name='jax_to_pallas',
+    default=False,
+    help=(
+        'Lower per-shard TPU reductions and contractions through'
+        ' `mlir.j2p_lowerings`.'
+    ),
     include_in_jit_key=True,
     include_in_trace_context=True,
     include_in_jaxpr_eqn_ctx=True,

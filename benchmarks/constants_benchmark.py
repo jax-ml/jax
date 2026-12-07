@@ -19,11 +19,6 @@ binary size bloat when embedding constants vs hoisting them as arguments for
 """
 
 import functools
-import os
-
-# Ensure simplified constant hoisting is enabled before JAX imports and classes define.
-os.environ["JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS"] = "True"
-
 import google_benchmark as benchmark
 import jax
 from jax._src import config

@@ -65,6 +65,7 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
+from jax._src.lib import jaxlib_extension_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -1638,6 +1639,37 @@ class JitTest(jtu.BufferDonationTestCase):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
 
 
+  @unittest.skipIf(
+      jaxlib_extension_version < 533,
+      "Requires jaxlib_extension_version >= 533",
+  )
+  def test_execution_options_custom_options(self):
+    traces = 0
+
+    @jax.jit
+    def f(x):
+      nonlocal traces
+      traces += 1
+      return x + 1
+
+    compiled = f.lower(1).compile()
+    self.assertEqual(f(1), 2)
+    with jax.execution_options(custom_options={"scale": 2.5, "count": 7,
+                                               "mode": "fast", "flag": True,
+                                               "ids": [1, 2, 3]}):
+      self.assertEqual(f(1), 2)
+      self.assertEqual(compiled(1), 2)
+      with jax.execution_options(custom_options={"count": 8}):
+        self.assertEqual(f(1), 2)
+        self.assertEqual(compiled(1), 2)
+    self.assertEqual(f(1), 2)
+    self.assertEqual(traces, 1)
+
+    with self.assertRaisesRegex(TypeError, "Unsupported custom option"):
+      with jax.execution_options(custom_options={"bad": object()}):
+        f(1)
+
+
 class APITest(jtu.JaxTestCase):
 
   def test_grad_item(self):
@@ -1699,6 +1731,49 @@ class APITest(jtu.JaxTestCase):
     assert api.value_and_grad(f)(1.0, 1.0, 1.0, flag=True) == (y, 1.0)
     assert api.value_and_grad(f, argnums=1)(1.0, 1.0, 1.0, flag=True) == (y, 2.0)
     assert api.value_and_grad(f, argnums=(2, 0))(1.0, 1.0, 1.0, flag=True) == (y, (3.0, 1.0))
+
+  @parameterized.named_parameters(
+      ("grad", lambda f, argnums: api.grad(f, argnums=argnums)),
+      ("value_and_grad",
+       lambda f, argnums: api.value_and_grad(f, argnums=argnums)),
+      ("fwd_and_bwd",
+       lambda f, argnums: api.fwd_and_bwd(f, argnums=argnums)[0]),
+      ("jacfwd", lambda f, argnums: api.jacfwd(f, argnums=argnums)),
+      ("jacrev", lambda f, argnums: api.jacrev(f, argnums=argnums)),
+      ("hessian", lambda f, argnums: api.hessian(f, argnums=argnums)),
+  )
+  def test_duplicate_argnums_error(self, transform):
+    # https://github.com/jax-ml/jax/issues/42952
+    def f(x, y):
+      if x is None or y is None:
+        raise AssertionError("f should not be called with a None argument.")
+      return 2.0 * x + y
+
+    x = jnp.array(4.0)
+    y = jnp.array(1.0)
+    msg = "must not contain duplicates"
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (0, 0))(x, y)
+    # Negative indices that alias a non-negative index are also duplicates.
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (1, -1))(x, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (-2, 0))(x, y)
+    # Unique argnums (in any order) still work.
+    transform(f, (1, 0))(x, y)
+    transform(f, (-1, 0))(x, y)
+
+  def test_value_and_grad_duplicate_argnums_does_not_call_fun(self):
+    # https://github.com/jax-ml/jax/issues/42952
+    calls = []
+
+    def f(x):
+      calls.append(x)
+      return 2 * x
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api.value_and_grad(f, argnums=(0, 0))(jnp.array(4.0))
+    self.assertEmpty(calls)
 
   @jtu.thread_unsafe_test()  # Concurrent cache eviction means we may retrace.
   def test_grad_of_jit(self):
@@ -3423,8 +3498,6 @@ class APITest(jtu.JaxTestCase):
     self.assertIn("stablehlo.sine", stablehlo)
 
   def test_constants_not_in_lowering_jit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3449,8 +3522,6 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(g, jnp.cos(jnp.sin(1.)) * jnp.cos(1.), check_dtypes=False)
 
   def test_constants_not_in_lowering_scan(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3471,8 +3542,6 @@ class APITest(jtu.JaxTestCase):
           f"stablehlo.constant dense.*tensor<{const_size}x")
 
   def test_constants_not_in_lowering_cond(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -6167,10 +6236,7 @@ class APITest(jtu.JaxTestCase):
     #   return jax.lax.cond(True,
     #                       lambda: (c, jnp.sum(c), c),
     #                       lambda: (c, jnp.sum(d), d))
-    # if config.use_simplified_jaxpr_constants.value:
-    #   consts = uniq(find_constants(g()))
-    # else:
-    #   consts = g().consts
+    # consts = uniq(find_constants(g()))
     # self.assertLen(consts, 2)
 
   # TODO(mattjj,dougalm): this test was flakey on CI; figure out how to enable?
@@ -8430,7 +8496,7 @@ class RematTest(jtu.JaxTestCase):
       c = checkpoint_name(x.astype(dtype), 'c')
       return c.astype(jnp.float32) * w
 
-    @partial(jax.jit, static_argnums=0)
+    @jax.jit(static_argnums=0)
     def value_and_cotangent(f, x, w):
       y, f_vjp = jax.vjp(partial(f, x), w)
       return y, *f_vjp(jnp.ones_like(y))
@@ -9253,7 +9319,6 @@ class JaxprTest(jtu.JaxTestCase):
     jaxpr = api.make_jaxpr(fun)(jnp.float32(0.))
     self.assertMultiLineStrippedEqual(expected, str(jaxpr))
 
-  @config.use_simplified_jaxpr_constants(True)
   def test_non_scalar_const(self):
     def fun(x):
       return (x, np.zeros(3, dtype=jnp.float32))

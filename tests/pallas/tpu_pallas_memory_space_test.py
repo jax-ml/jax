@@ -492,7 +492,7 @@ class TPUKernelMemorySpaceTest(jtu.JaxTestCase):
     else:
       pallas_mesh = sc_core.ScalarSubcoreMesh(axis_name='core', num_cores=1)
 
-    @partial(jax.jit, out_shardings=host_sharding, donate_argnums=(0,))
+    @jax.jit(out_shardings=host_sharding, donate_argnums=(0,))
     def f(out_h):
       out_host_ref = jax.new_ref(out_h)
 

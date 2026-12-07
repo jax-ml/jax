@@ -210,8 +210,7 @@ def svd(
 
 
 @export
-@partial(
-    api.jit,
+@api.jit(
     static_argnames=(
         "full_matrices",
         "compute_uv",
@@ -467,7 +466,7 @@ def matrix_rank(
     return (M != 0).any().astype(np.int32)
   S = svd(M, full_matrices=False, compute_uv=False, hermitian=hermitian)
   if rtol is None:
-    rtol = S.max(-1) * np.max(M.shape[-2:]).astype(S.dtype) * jnp.finfo(S.dtype).eps
+    rtol = S.max(-1) * jnp.asarray(core.max_dim(*M.shape[-2:]), S.dtype) * jnp.finfo(S.dtype).eps
   rtol = jnp.expand_dims(rtol, np.ndim(rtol))
   return reductions.sum(S > rtol, axis=-1)
 
@@ -2148,7 +2147,7 @@ def tensorsolve(a: ArrayLike, b: ArrayLike, axes: tuple[int, ...] | None = None)
   """
   a_arr, b_arr = ensure_arraylike("tensorsolve", a, b)
   if axes is not None:
-    a_arr = jnp.moveaxis(a_arr, axes, len(axes) * (a_arr.ndim - 1,))
+    a_arr = jnp.moveaxis(a_arr, axes, tuple(range(-len(axes), 0)))
   out_shape = a_arr.shape[b_arr.ndim:]
   if a_arr.shape[:b_arr.ndim] != b_arr.shape:
     raise ValueError("After moving axes to end, leading shape of a must match shape of b."

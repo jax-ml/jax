@@ -94,9 +94,7 @@ class ReentrantHashMap {
 
   std::pair<std::pair<const Key, Value>*, bool> insert(const Key& key,
                                                        const Value& value) {
-    auto res = set_.insert(std::pair<Key, Value>(key, value));
-    return {reinterpret_cast<std::pair<const Key, Value>*>(res.first),
-            res.second};
+    return try_emplace(key, value);
   }
 
   std::pair<std::pair<const Key, Value>*, bool> insert(

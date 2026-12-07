@@ -906,6 +906,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     ],
     [dict(a_shape=a_shape, axis=axis)
       for a_shape, axis in (
+        ((), None),
+        ((), ()),
         ((7,), None),
         ((6, 7,), None),
         ((47, 7), 0),
@@ -961,6 +963,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
   @jtu.sample_product(
     [dict(a_shape=a_shape, axis=axis)
       for a_shape, axis in (
+        ((), None),
+        ((), ()),
         ((7,), None),
         ((6, 7,), None),
         ((47, 7), 0),
@@ -977,6 +981,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     else:
       a_rng = jtu.rand_some_nan(self.rng())
     args_maker = lambda: [a_rng(a_shape, a_dtype)]
+    @jtu.ignore_warning(category=RuntimeWarning,
+                        message="All-NaN slice encountered")
     def np_fun(*args):
       args = [x if jnp.result_type(x) != jnp.bfloat16 else
               np.asarray(x, np.float32) for x in args]
@@ -1171,13 +1177,20 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
       [reduce_sum_p, div_p])
 
   @jtu.sample_product(
+    [dict(shape=shape, axis=axis)
+      for shape, axis in (
+        ((), None),
+        ((), ()),
+        *((s, ax) for s in [(10,), (4, 3, 5), (2, 3, 4, 5)] for ax in [0, -1, None]),
+      )
+    ],
     opname=["quantile", "nanquantile", "percentile", "nanpercentile"],
-    shape=[(10,), (4, 3, 5), (2, 3, 4, 5)],
-    axis=[0, -1, None],
     dtype=jtu.dtypes.floating,
     keepdims=[False, True],
   )
   def testWeightedQuantile(self, opname, shape, axis, dtype, keepdims):
+    if isinstance(axis, tuple) and jtu.numpy_version() < (2, 4, 0):
+      self.skipTest("NumPy < 2.4 does not support tuple axis with weights.")
     if "nan" in opname:
       a_rng = jtu.rand_some_nan(self.rng())
     else:
@@ -1303,6 +1316,14 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     jaxpr = jax.make_jaxpr(jnp.minmax)(x)
     reduce_eqns = [eqn for eqn in jaxpr.eqns if eqn.primitive is jax.lax.reduce_p]
     self.assertLen(reduce_eqns, 1)
+
+  def testTracedAxisErrorNamesFunction(self):
+    # https://github.com/jax-ml/jax/issues/10493
+    x = jnp.ones((3, 2))
+    axis = jnp.array([0, 1, 0])
+    with self.assertRaisesRegex(
+        jax.errors.ConcretizationTypeError, r"axis argument to jnp\.sum\(\)"):
+      jax.vmap(jnp.sum)(x, axis)
 
 
 if __name__ == "__main__":

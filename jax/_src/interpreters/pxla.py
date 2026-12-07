@@ -153,6 +153,10 @@ def is_default_layout(curr_layout, sharding, aval):
     return True
   if isinstance(curr_layout, AutoLayoutSingleton):
     return False
+  if not sharding._is_concrete:
+    # AbstractMesh has no concrete devices to query default layouts from, so
+    # conservatively return False which causes callers to preservethe layout.
+    return False
   d = sharding._device_assignment[0]
   shard_shape = sharding.shard_shape(aval.shape)
   try:
@@ -347,7 +351,7 @@ class ExecuteReplicated:
                out_handler: ResultsHandler,
                unordered_effects: list[core.Effect],
                ordered_effects: list[core.Effect], keepalive: Any,
-               has_host_callbacks: bool, kept_var_idx: set[int],
+               has_host_callbacks: bool, kept_var_idx: frozenset[int],
                mut: MutationData | None,
                pgle_profiler: profiler.PGLEProfiler | None = None):
     self.xla_executable = xla_executable
@@ -615,19 +619,20 @@ def _dce_jaxpr(closed_jaxpr, keep_unused, donated_invars):
 
   if (keep_unused or any(hasattr(a, "shape") and not core.is_constant_shape(a.shape)
                          for a in in_avals)):
-    kept_var_idx = set(range(len(in_avals)))
+    kept_var_idx = frozenset(range(len(in_avals)))
   else:
     jaxpr, _, kept_var_idx = prune_unused_inputs(jaxpr)
+    kept_var_idx = frozenset(kept_var_idx)
     donated_invars = tuple(x for i, x in enumerate(donated_invars) if i in kept_var_idx)
 
   return jaxpr, donated_invars, kept_var_idx
 
 
 class MutationData(NamedTuple):
-  in_mut: list[core.Ref]
+  in_mut: tuple[core.Ref, ...]
   # out_mut[o_idx] = i_idx, when the output[o_idx] corresponds to the
   # mutable array args[i_idx]. None when it does not correspond to a mutable array.
-  out_mut: list[int | None]
+  out_mut: tuple[int | None, ...]
 
 
 @weakref_lru_cache
@@ -642,8 +647,8 @@ def _discharge_refs(
                if isinstance(a, AbstractRef)}
   outin_map = {j: i for i, j in inout_map.items()}
   inout_aliases = tuple(map(inout_map.get, range(len(new_jaxpr.in_avals))))
-  out_mut = list(map(outin_map.get, range(len(new_jaxpr.out_avals))))
-  return new_jaxpr, inout_aliases, MutationData(in_mut, out_mut)
+  out_mut = tuple(map(outin_map.get, range(len(new_jaxpr.out_avals))))
+  return new_jaxpr, inout_aliases, MutationData(tuple(in_mut), out_mut)
 
 @weakref_lru_cache
 def _move_mutable_consts(
@@ -840,7 +845,7 @@ MaybeLayout = Sequence[Layout | AutoLayoutSingleton | None]
 
 class AllArgsInfo(NamedTuple):
   """Avals and debug_info for all arguments prior to DCE."""
-  in_avals: Sequence[core.ShapedArray]
+  in_avals: tuple[core.AbstractValue, ...]
   debug_info: core.DebugInfo
 
 
@@ -870,7 +875,7 @@ def _discharge_refs_jaxpr(closed_jaxpr, in_shardings, in_layouts,
 
 def hoist_constants_as_args(
     closed_jaxpr: core.Jaxpr, global_in_avals, in_shardings, in_layouts,
-    donated_invars, kept_var_idx: set[int], inout_aliases, mut,
+    donated_invars, kept_var_idx: frozenset[int], inout_aliases, mut,
     all_args_info: AllArgsInfo,
     *,
     out_shardings: Sequence[MaybeSharding] = ()):
@@ -892,21 +897,21 @@ def hoist_constants_as_args(
     in_layouts = (*ca_layouts, *in_layouts)
 
     donated_invars = (False,) * num_const_args + donated_invars
-    kept_var_idx = set(range(num_const_args)).union(
+    kept_var_idx = frozenset(range(num_const_args)).union(
         {kv + num_const_args for kv in kept_var_idx})
     if inout_aliases is not None:
       inout_aliases = (None,) * num_const_args + inout_aliases
     if mut is not None:
       mut = MutationData(
           in_mut=mut.in_mut,
-          out_mut=[None if i_idx is None else i_idx + num_const_args
-                   for i_idx in mut.out_mut])
+          out_mut=tuple(None if i_idx is None else i_idx + num_const_args
+                        for i_idx in mut.out_mut))
     if all_args_info.debug_info.arg_names is None:
       arg_names = None
     else:
       arg_names = (("",) * num_const_args + all_args_info.debug_info.arg_names)
     all_args_info = AllArgsInfo(
-        [*const_arg_avals, *all_args_info.in_avals],
+        (*const_arg_avals, *all_args_info.in_avals),
         all_args_info.debug_info._replace(arg_names=arg_names))
 
   return (const_args, global_in_avals, in_shardings, in_layouts, donated_invars,
@@ -970,25 +975,16 @@ def lower_sharding_computation(
     out_layouts: MaybeLayout,
     donated_invars: Sequence[bool],
     *,
-    keep_unused: bool,
+    all_args_info: AllArgsInfo,
+    kept_var_idx: frozenset[int],
+    inout_aliases: tuple[int | None, ...] | None,
+    mut: MutationData | None,
     context_mesh: Mesh | AbstractMesh,
     compiler_options_kvs: tuple[tuple[str, Any], ...],
     lowering_platforms: tuple[str, ...] | None,
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None,
 ) -> MeshComputation:
-  all_args_info = AllArgsInfo(closed_jaxpr.in_avals, closed_jaxpr._debug_info)
-
-  closed_jaxpr, donated_invars, kept_var_idx = _dce_jaxpr(
-      closed_jaxpr, keep_unused, donated_invars)
-  in_shardings = tuple(s for i, s in enumerate(in_shardings) if i in kept_var_idx)
-  in_layouts = tuple(l for i, l in enumerate(in_layouts) if i in kept_var_idx)
-
-  (closed_jaxpr, inout_aliases, mut, in_shardings, in_layouts,
-   donated_invars, out_shardings, out_layouts) = _discharge_refs_jaxpr(
-       closed_jaxpr, in_shardings, in_layouts, donated_invars, out_shardings,
-       out_layouts)
-
   jaxpr = closed_jaxpr
   global_in_avals = closed_jaxpr.in_avals
   global_out_avals = closed_jaxpr.out_avals
@@ -1674,7 +1670,7 @@ class UnloadedMeshExecutable:
   ordered_effects: list[core.Effect]
   keepalive: Sequence[Any]
   host_callbacks: Sequence[Any]
-  kept_var_idx: set[int]
+  kept_var_idx: frozenset[int]
   mut: MutationData | None
   xla_in_layouts: Sequence[Layout | None]
   dispatch_in_layouts: Sequence[Layout | None]
@@ -1714,7 +1710,7 @@ class UnloadedMeshExecutable:
                ordered_effects: list[core.Effect],
                host_callbacks: list[Any],
                keepalive: Any,
-               kept_var_idx: set[int],
+               kept_var_idx: frozenset[int],
                backend: xc.Client,
                device_list: xc.DeviceList | None,
                committed: bool,

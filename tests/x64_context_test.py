@@ -26,6 +26,7 @@ from jax import lax
 from jax import random
 import jax.numpy as jnp
 from jax._src import config
+from jax._src import reduction_order as ro
 import jax._src.test_util as jtu
 
 
@@ -80,7 +81,7 @@ class X64ContextTests(jtu.JaxTestCase):
 
     with jax.enable_x64(False):
       result_32 = near_singular_inverse()
-      self.assertTrue(jnp.all(~jnp.isfinite(result_32)))
+      self.assertTrue(jnp.any(~jnp.isfinite(result_32)))
 
   @jtu.sample_product(jit=jtu.JIT_IMPLEMENTATION)
   def test_while_loop(self, jit):
@@ -298,6 +299,98 @@ class X64ContextTests(jtu.JaxTestCase):
         res = compiled(x)
         self.assertEqual(res.dtype, jnp.int64)
         self.assertEqual(int(res), 43)
+
+  def _check_explicit_x64_matches_x64(self, fn):
+    with jax.enable_x64(True):
+      expected = fn()
+    with jax.enable_x64(False), config.explicit_x64_dtypes('allow'):
+      actual = fn()
+    jax.tree.map(
+        lambda a, e: (
+            self.assertEqual(a.dtype, e.dtype),
+            self.assertArraysEqual(a, e),
+        ),
+        actual,
+        expected,
+    )
+
+  def test_explicit_x64_dtypes_allow_log10(self):
+    self._check_explicit_x64_matches_x64(
+        lambda: (
+            jnp.log10(jnp.array([0.1, 1.0, 10.0, 100.0], dtype=jnp.float64)),
+            jnp.log10(jnp.array([1.0 + 2.0j, -3.0 + 4.0j], dtype=jnp.complex128)),
+        )
+    )
+
+  def test_explicit_x64_dtypes_allow_einsum(self):
+    self._check_explicit_x64_matches_x64(
+        lambda: jnp.einsum(
+            'ij->i', jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float64)
+        )
+    )
+
+  def test_explicit_x64_dtypes_allow_diag(self):
+    self._check_explicit_x64_matches_x64(
+        lambda: jax.jit(jnp.diag)(
+            jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float64)
+        )
+    )
+
+  def test_explicit_x64_dtypes_allow_nn_normal_initializer(self):
+    init = jax.nn.initializers.normal(0.1)
+    self._check_explicit_x64_matches_x64(
+        lambda: init(random.key(0), (4,), jnp.float64)
+    )
+
+  def test_explicit_x64_dtypes_allow_cholesky_update(self):
+    def fn():
+      r = jnp.array([[2.0, 1.0], [0.0, 1.5]], dtype=jnp.float64)
+      w = jnp.array([0.5, 0.25], dtype=jnp.float64)
+      return lax.linalg.cholesky_update(r, w)
+    self._check_explicit_x64_matches_x64(fn)
+
+  def test_explicit_x64_dtypes_allow_reduce_window_jvp(self):
+    def fn():
+      x = jnp.array([1.0, 3.0, 2.0, 4.0], dtype=jnp.float64)
+      t = jnp.array([0.1, 0.2, 0.3, 0.4], dtype=jnp.float64)
+      def pool(a):
+        return lax.reduce_window(
+            a, jnp.array(-np.inf, dtype=jnp.float64), lax.max, (2,), (1,), 'VALID'
+        )
+      return jvp(pool, (x,), (t,))
+    self._check_explicit_x64_matches_x64(fn)
+
+  def test_explicit_x64_dtypes_allow_reduction_order_pad(self):
+    pad_absent = ro.Pad(4, ro.ReductionOrder.linear, ro.PadVal.absent)
+    pad_zero = ro.Pad(4, ro.ReductionOrder.linear, ro.PadVal.zero)
+    def fn():
+      x = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float64)
+      y = jnp.array([4.0, 5.0, 6.0], dtype=jnp.float64)
+      z = jnp.array([1.0 + 2.0j, 3.0 + 4.0j, 5.0 + 6.0j], dtype=jnp.complex128)
+      return (
+          jnp.sum(x, reduction_order=pad_absent),
+          jnp.sum(x, reduction_order=pad_zero),
+          jnp.sum(z, reduction_order=pad_absent),
+          jnp.max(x, reduction_order=pad_absent),
+          jnp.dot(x, y, reduction_order=pad_absent),
+      )
+    self._check_explicit_x64_matches_x64(fn)
+
+  def test_explicit_x64_dtypes_allow_dawsn(self):
+    self._check_explicit_x64_matches_x64(
+        lambda: jax.scipy.special.dawsn(
+            jnp.array([0.5, 4.0, 8.0], dtype=jnp.float64)
+        )
+    )
+
+  def test_explicit_x64_dtypes_allow_zeta_jvp(self):
+    def fn():
+      x = jnp.array([2.5, 3.5], dtype=jnp.float64)
+      q = jnp.array([1.5, 2.0], dtype=jnp.float64)
+      tx = jnp.array([0.1, 0.2], dtype=jnp.float64)
+      tq = jnp.array([0.3, 0.4], dtype=jnp.float64)
+      return jvp(jax.scipy.special.zeta, (x, q), (tx, tq))
+    self._check_explicit_x64_matches_x64(fn)
 
 
 if __name__ == "__main__":

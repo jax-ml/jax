@@ -110,9 +110,7 @@ def ag_kernel(x_ref, o_ref, send_sem, recv_sem, *, axis_name: str,
     left_dma.wait()
 
 
-@functools.partial(
-    jax.jit, static_argnames=["mesh", "axis_name", "memory_space"]
-)
+@jax.jit(static_argnames=["mesh", "axis_name", "memory_space"])
 def all_gather(x, *, mesh: jax.sharding.Mesh, axis_name: str | Sequence[str],
                memory_space: pltpu.MemorySpace = pltpu.VMEM):
   if isinstance(axis_name, str):

@@ -719,6 +719,7 @@ def _cond_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   branches_staged_: list[core.Jaxpr] = []
   branch_res_avals: list[list[core.AbstractValue]] = []
   num_known_outs = len(unks_out) - sum(unks_out)
+  inst_out: list[bool] = [True] * len(eqn.outvars)
   for jaxpr in branches:
     jaxpr_known, jaxpr_staged, _, inst_out, num_res = \
         pe.partial_eval_jaxpr_custom(
@@ -1414,4 +1415,8 @@ def _platform_index_lowering(ctx: mlir.LoweringRuleContext,
     f"platform_index(platforms={platforms})",
     platform_rules, default_rule, effects.no_effects)
 
-mlir.register_lowering(platform_index_p, _platform_index_lowering)
+mlir.register_lowering(
+    platform_index_p,
+    _platform_index_lowering,
+    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule(),
+)

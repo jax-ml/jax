@@ -366,10 +366,8 @@ def _split_layout_and_sharding(entries):
 def _canonicalize_inline(inline: bool | api.Inline) -> api.Inline:
   if isinstance(inline, api.Inline):
     return inline
-  if inline is True:
-    return api.Inline.JAX_LATE
-  if inline is False:
-    return api.Inline.AUTO
+  if isinstance(inline, bool):
+    return api.Inline.JAX_LATE if inline else api.Inline.AUTO
   raise ValueError(f"Invalid inline option: {inline!r}")
 
 
@@ -1096,19 +1094,44 @@ def _resolve_in_shardings(args, pjit_in_shardings: Sequence[PjitSharding]
   return tuple(resolved_in_shardings)
 
 
+def _finalize_lojax(
+    args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
+    out_layouts, donated_invars, keep_unused) -> stages.FinalizedLoJax:
+  in_shardings = _resolve_in_shardings(args, in_shardings)
+  in_layouts = _resolve_in_layouts(args, in_layouts, in_shardings,
+                                   jaxpr.in_avals)
+  out_layouts = _resolve_out_layouts(out_layouts, out_shardings, jaxpr.out_avals)
+
+  all_args_info = pxla.AllArgsInfo(tuple(jaxpr.in_avals), jaxpr._debug_info)
+
+  jaxpr, donated_invars, kept_var_idx = pxla._dce_jaxpr(
+      jaxpr, keep_unused, tuple(donated_invars))
+  in_shardings = tuple(s for i, s in enumerate(in_shardings) if i in kept_var_idx)
+  in_layouts = tuple(l for i, l in enumerate(in_layouts) if i in kept_var_idx)
+
+  (jaxpr, inout_aliases, mut, in_shardings, in_layouts,
+   donated_invars, out_shardings, out_layouts) = pxla._discharge_refs_jaxpr(
+       jaxpr, in_shardings, in_layouts, donated_invars, out_shardings,
+       out_layouts)
+  return stages.FinalizedLoJax(
+      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
+      donated_invars, kept_var_idx, inout_aliases, mut, all_args_info)
+
+
 def _resolve_and_lower(
     args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
     out_layouts, donated_invars, ctx_mesh, name, keep_unused, inline,
     lowering_platforms, lowering_parameters, pgle_profiler,
     compiler_options_kvs) -> pxla.MeshComputation:
-  in_shardings = _resolve_in_shardings(args, in_shardings)
-  in_layouts = _resolve_in_layouts(args, in_layouts, in_shardings,
-                                   jaxpr.in_avals)
-  out_layouts = _resolve_out_layouts(out_layouts, out_shardings, jaxpr.out_avals)
+  fin = _finalize_lojax(
+      args, jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
+      donated_invars, keep_unused)
   return _pjit_lower(
-      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-      donated_invars, ctx_mesh, name, keep_unused, inline, compiler_options_kvs,
-      lowering_platforms=lowering_platforms,
+      fin.jaxpr, fin.in_shardings, fin.out_shardings, fin.in_layouts,
+      fin.out_layouts, fin.donated_invars, ctx_mesh, name, inline,
+      compiler_options_kvs, all_args_info=fin._all_args_info,
+      kept_var_idx=fin.kept_var_idx, inout_aliases=fin.inout_aliases,
+      mut=fin.mut, lowering_platforms=lowering_platforms,
       lowering_parameters=lowering_parameters,
       pgle_profiler=pgle_profiler)
 
@@ -1276,17 +1299,22 @@ def _pjit_lower(
     donated_invars,
     ctx_mesh,
     name: str,
-    keep_unused: bool,
     inline: bool,
     compiler_options_kvs: tuple[tuple[str, Any], ...],
     *,
+    all_args_info: pxla.AllArgsInfo,
+    kept_var_idx: frozenset[int],
+    inout_aliases: tuple[int | None, ...] | None,
+    mut: pxla.MutationData | None,
     lowering_platforms: tuple[str, ...] | None,
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None) -> pxla.MeshComputation:
   return pxla.lower_sharding_computation(
       jaxpr, 'jit', name, in_shardings, out_shardings,
       in_layouts, out_layouts, tuple(donated_invars),
-      keep_unused=keep_unused, context_mesh=ctx_mesh,
+      all_args_info=all_args_info, kept_var_idx=kept_var_idx,
+      inout_aliases=inout_aliases, mut=mut,
+      context_mesh=ctx_mesh,
       compiler_options_kvs=compiler_options_kvs,
       lowering_platforms=lowering_platforms,
       lowering_parameters=lowering_parameters,

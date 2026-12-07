@@ -2311,6 +2311,9 @@ def unstack(x: ArrayLike, axis: int = 0) -> tuple[Array, ...]:
   """
   arr = asarray(x)
   axis = canonicalize_axis(axis, arr.ndim)
+  if not core.is_constant_dim(arr.shape[axis]):
+    raise ValueError("unstack requires a constant size along the unstacked "
+                     f"axis, got shape {arr.shape} and axis {axis}.")
   return tuple(unstack_p.bind(arr, axis=axis))
 
 
@@ -3533,37 +3536,45 @@ def _get_monoid_reducer(monoid_op: Callable,
       return reduce_min if np.equal(val, _get_min_identity(dtype)) else None
   return None
 
-def _get_bitwise_and_identity(dtype: DTypeLike) -> np.ndarray:
-  return np.array(-1).astype(dtype)
+def _get_bitwise_and_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  return literals.TypedNdArray(np.array(-1).astype(dtype))
 
-def _get_bitwise_or_identity(dtype: DTypeLike) -> np.ndarray:
-  return np.array(0, dtype)
+def _get_bitwise_or_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  return literals.TypedNdArray(np.array(0, dtype))
 
-def _get_sum_identity(dtype: DTypeLike) -> np.ndarray:
-  return np.array(0, dtype)
+def _get_sum_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  return literals.TypedNdArray(np.array(0, dtype))
 
-def _get_prod_identity(dtype: DTypeLike) -> np.ndarray:
-  return np.array(1, dtype)
+def _get_prod_identity(dtype: DTypeLike) -> literals.TypedNdArray:
+  return literals.TypedNdArray(np.array(1, dtype))
 
-def _get_max_identity(dtype: DTypeLike) -> np.ndarray:
+def _get_max_identity(dtype: DTypeLike) -> literals.TypedNdArray:
   if dtypes.issubdtype(dtype, np.inexact):
-    return np.array(-np.inf if dtypes.supports_inf(dtype) else dtypes.finfo(dtype).min,
-                    dtype=dtype)
+    return literals.TypedNdArray(
+        np.array(
+            -np.inf if dtypes.supports_inf(dtype) else dtypes.finfo(dtype).min,
+            dtype=dtype,
+        )
+    )
   elif dtypes.issubdtype(dtype, np.integer):
-    return np.array(dtypes.iinfo(dtype).min, dtype)
+    return literals.TypedNdArray(np.array(dtypes.iinfo(dtype).min, dtype))
   elif dtypes.issubdtype(dtype, np.bool_):
-    return np.array(False, np.bool_)
+    return literals.TypedNdArray(np.array(False, np.bool_))
   else:
     raise ValueError(f"Unsupported dtype for max: {dtype}")
 
-def _get_min_identity(dtype: DTypeLike) -> np.ndarray:
+def _get_min_identity(dtype: DTypeLike) -> literals.TypedNdArray:
   if dtypes.issubdtype(dtype, np.inexact):
-    return np.array(np.inf if dtypes.supports_inf(dtype) else dtypes.finfo(dtype).max,
-                    dtype=dtype)
+    return literals.TypedNdArray(
+        np.array(
+            np.inf if dtypes.supports_inf(dtype) else dtypes.finfo(dtype).max,
+            dtype=dtype,
+        )
+    )
   elif dtypes.issubdtype(dtype, np.integer):
-    return np.array(dtypes.iinfo(dtype).max, dtype)
+    return literals.TypedNdArray(np.array(dtypes.iinfo(dtype).max, dtype))
   elif dtypes.issubdtype(dtype, np.bool_):
-    return np.array(True, np.bool_)
+    return literals.TypedNdArray(np.array(True, np.bool_))
   else:
     raise ValueError(f"Unsupported dtype for min: {dtype}")
 

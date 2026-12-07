@@ -52,6 +52,7 @@ TMEM_NATIVE_LAYOUT = fa.TMEM_NATIVE_LAYOUT
 def create_instr_descriptor(
     m: int,
     n: int,
+    k: int,
     acc_dtype,
     a_dtype,
     b_dtype,
@@ -113,7 +114,12 @@ def create_instr_descriptor(
   if m % 16 or m > 256:
     raise ValueError(f"M must be a multiple of 16 and <= 256, got: {m}")
   desc |= (m >> 4) << 24  # M >> 4, bits 24-28
-  # Bit 29 is reserved
+  # Bit 29 encodes the K dimension for dense .kind::f8f6f4: zero means K=32 and
+  # one means K=64 (sm_107f).
+  is_f8 = isinstance(a_dtype, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+  if is_f8 and sparsity_selector is None:
+    assert isinstance(b_dtype, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+    desc |= {32: 0, 64: 1}[k] << 29
   # We ignore max shift under .ws, bits 30-31
   return arith.constant(ir.IntegerType.get_signless(32), desc)
 
@@ -209,17 +215,17 @@ def _create_scaled_instr_descriptor(
   desc |= (m >> 7) << 27  # M >> 7, bits 27-28
   assert 0 <= a_scale_idx < 4
   desc |= a_scale_idx << 29  # A scale factor data ID, bits 29-30
-  # The K dimension is encoded as a 2-bit value, with bit 3 as the upper bit
-  # and bit 31 as the lower bit. Zero is the default K: dense K=64 / sparse
-  # K=128 for .kind::mxf4 and .kind::mxf4nvf4, and dense K=32 / sparse K=64 for
-  # .kind::mxf8f6f4. For dense .kind::mxf4 and .kind::mxf4nvf4, one means K=96
-  # (sm_103a and sm_107a) and two means K=128 (sm_107f).
-  if is_fp4 and not sparse:
-    k_encoding = {64: 0, 96: 1, 128: 2}[k]
-    upper_k_bit = k_encoding >> 1
-    lower_k_bit = k_encoding & 1
-    desc |= upper_k_bit << 3
-    desc |= lower_k_bit << 31
+  # K is encoded as a 2-bit value, with bit 3 as the upper bit and bit 31 as
+  # the lower bit:
+  # - .kind::mxf4 and .kind::mxf4nvf4: 0 is dense K=64 / sparse K=128, 1 is
+  #   dense K=96 (sm_103a and sm_107a) and 2 is dense K=128 (sm_107f).
+  # - .kind::mxf8f6f4: 0 is dense K=32 / sparse K=64 and 1 is dense K=64
+  #   (sm_107f).
+  # We only issue sparse instructions with encoding 0.
+  if not sparse:
+    k_encoding = ({64: 0, 96: 1, 128: 2} if is_fp4 else {32: 0, 64: 1})[k]
+    desc |= (k_encoding >> 1) << 3
+    desc |= (k_encoding & 1) << 31
   return arith.constant(ir.IntegerType.get_signless(32), desc)
 
 
@@ -655,13 +661,12 @@ def mma(
   supported_instr_ks = {
       (1 + is_sparse) * 8 * 32 // utils.bitwidth(mma_a_element_type)
   }
+  arch = utils.get_arch()
   # Dense 4-bit block-scaled MMA can issue larger steps than K=64 (32B).
   if (
       a_scale is not None and b_scale is not None
       and isinstance(mma_a_element_type, ir.Float4E2M1FNType)
       and not is_sparse
-      # TODO(allanrenucci): Support A in TMEM if the hardware supports it.
-      and not isinstance(a, TMEMRef)
       # The K decomposition in `_do_mma` assumes 128B swizzle atoms.
       and a_swizzle == b_swizzle == 128
       and b_scale.layout == scales_layout()
@@ -670,11 +675,24 @@ def mma(
       # instruction N of at most 128) or 256 rows (otherwise).
       and b_scale.shape[0] == (256 if n_collective_group_elems > 128 else 128)
   ):
-    arch = utils.get_arch()
     if arch in (utils.Arch(10, 3), utils.RUBIN):
       supported_instr_ks.add(96)
     if arch.is_sm107f and collective and m == 128:
       supported_instr_ks.add(128)
+  # On sm_107f, dense 8-bit floating-point MMA can issue K=64 (64B) steps in
+  # addition to K=32 (32B) steps.
+  if (
+      isinstance(mma_a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+      and not is_sparse
+      and arch.is_sm107f
+      # K=64 is only available for full-M instructions.
+      and m == 128
+      # A K=64 (64B) step must not cross a swizzle atom of a K-fastest operand.
+      # TODO(allanrenucci): Relax this for M/N-fastest operands, whose K
+      # dimension is tiled in 8-row atoms regardless of the swizzle.
+      and a_swizzle >= 64 and b_swizzle >= 64
+  ):
+    supported_instr_ks.add(64)
   if is_sparse and n_groups != 1:
     raise NotImplementedError(
         "A sparse metadata address calculation for multiple tiles"
@@ -755,7 +773,6 @@ def _do_mma(
   num_cta = 2 if collective else 1
   if isinstance(a_desc_or_addr, ir.Value):
     assert a_desc_or_addr.type == i32
-    assert len(supported_instr_ks) == 1
     a_in_tmem = True
     a_transpose = False
     a_addr_base = a_desc_or_addr
@@ -769,30 +786,20 @@ def _do_mma(
   packing = 8 * 4 // elem_bitwidth
 
   if is_scaled:
-    assert scale_block is not None and scale_element_type is not None
-    if isinstance(a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType)):
-      assert isinstance(scale_element_type, ir.Float8E8M0FNUType)
-      kind = "mxf8f6f4.block_scale.scale_vec::1X"
-    elif isinstance(a_element_type, ir.Float4E2M1FNType):
-      assert not a_transpose and not b_transpose
-      base_scale_block = scale_block // (2 if is_sparse else 1)
-      assert base_scale_block in (16, 32)
-      assert isinstance(
-          scale_element_type,
-          (ir.Float8E8M0FNUType, ir.Float8E4M3FNType, ir.Float8E5M3FNUType),
-      )
-      # .blockN is an alias for .scale_vec::NX available on sm_103 or later.
-      if utils.get_arch() >= utils.Arch(10, 3):
-        scale_vec = f"block{base_scale_block}"
-      else:
-        scale_vec = (
-            "scale_vec::2X" if base_scale_block == 32 else "scale_vec::4X"
-        )
-      kind = f"mxf4nvf4.block_scale.{scale_vec}"
+    assert scale_block is not None
+    base_kind = {8: "mxf8f6f4", 4: "mxf4nvf4"}[elem_bitwidth]
+    base_scale_block = scale_block // (1 + is_sparse)
+    # .blockN is an alias for .scale_vec::NX available on sm_103 or later.
+    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-valid-comb-detail
+    if utils.get_arch() >= utils.Arch(10, 3):
+      scale_vec = f"block{base_scale_block}"
     else:
-      raise NotImplementedError(
-          f"Unsupported element type for block scaling: {a_element_type}"
-      )
+      scale_vec = {
+          ("mxf8f6f4", 32): "scale_vec::1X",
+          ("mxf4nvf4", 32): "scale_vec::2X",
+          ("mxf4nvf4", 16): "scale_vec::4X",
+      }[base_kind, base_scale_block]
+    kind = f"{base_kind}.block_scale.{scale_vec}"
     extra_ptx = "[$5], [$6], "
   else:
     if isinstance(a_element_type, (ir.F16Type, ir.BF16Type)):
@@ -831,6 +838,12 @@ def _do_mma(
     # 128B swizzle atom.
     q, r = divmod(k, 192)
     instr_ks = [96] * (2 * q) + [64] * (r // 64)
+  elif {32, 64}.issubset(supported_instr_ks):
+    assert k % 32 == 0
+    # Every 64 elems are covered by a K=64 step instead of 2 K=32 steps; any
+    # remaining K=32 step goes at the end.
+    q, r = divmod(k, 64)
+    instr_ks = [64] * q + [32] * (r // 32)
   else:
     instr_k = min(supported_instr_ks)
     assert k % instr_k == 0
@@ -893,6 +906,7 @@ def _do_mma(
       i_desc = create_instr_descriptor(
           instr_m * num_cta,
           instr_n * num_cta,
+          instr_k,
           d_type,
           a_element_type,
           b_element_type,
@@ -1176,14 +1190,8 @@ def _tmem_load(
 def _tmem_store(tmem_addr, shape, num, regs, unpack: bool) -> None:
   num_out_regs, regs_vector = _tmem_access_helper(shape, num)
   pack_mod = ".unpack::16b" if unpack else ""
-  llvm.inline_asm(
-      ir.Type.parse("!llvm.void"),
-      [*regs, tmem_addr],
-      f"tcgen05.st.sync.aligned.{shape}.x{num}{pack_mod}.b32 [${num_out_regs}], {regs_vector};",
-      "r," * num_out_regs + "r",
-      has_side_effects=True,
-      convergent=True,
-  )
+  ptx = f"tcgen05.st.sync.aligned.{shape}.x{num}{pack_mod}.b32 [${num_out_regs}], {regs_vector};"
+  utils.inline_ptx(ptx, *regs, tmem_addr, convergent=True)
 
 
 class TMEMLayout(fa.TiledLayout):

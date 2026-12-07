@@ -305,3 +305,7 @@ def is_windows(os_name: str):
 def is_windows_arm64(arch: str, os_name: str):
   """Returns true if the architecture is Windows ARM64."""
   return arch == "ARM64" and os_name == "windows"
+
+def is_windows_amd64(arch: str, os_name: str):
+  """Returns true if the architecture is Windows AMD64."""
+  return arch in ("AMD64", "x86_64") and os_name == "windows"

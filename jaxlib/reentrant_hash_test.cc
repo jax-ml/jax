@@ -16,9 +16,11 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -423,6 +425,42 @@ TEST(ReentrantHashSetTest, RandomizedCorrectnessTest) {
     }
     EXPECT_EQ(set.size(), ref_set.size());
   }
+}
+
+TEST(ReentrantHashSetTest, ReentrantClear) {
+  struct ClearKey {
+    int id;
+    std::function<void()> on_destroy;
+    ClearKey(ClearKey&& other) noexcept
+        : id(other.id), on_destroy(std::exchange(other.on_destroy, {})) {}
+    ClearKey(int id, std::function<void()> fn)
+        : id(id), on_destroy(std::move(fn)) {}
+    ~ClearKey() {
+      if (on_destroy) on_destroy();
+    }
+    bool operator==(const ClearKey& other) const { return id == other.id; }
+  };
+  struct ClearKeyHash {
+    size_t operator()(const ClearKey& k) const { return absl::HashOf(k.id); }
+  };
+
+  int destroyed = 0;
+  ReentrantHashSet<ClearKey, ClearKeyHash> set;
+  for (int i = 0; i < 4; ++i) {
+    set.try_emplace(ClearKey(i, {}), i, [&] {
+      if (++destroyed == 2) {
+        set.clear();
+        for (int j = 100; j < 132; ++j) {
+          set.try_emplace(ClearKey(j, {}), j, [&] { ++destroyed; });
+        }
+      }
+    });
+  }
+  set.clear();
+  EXPECT_EQ(destroyed, 4);
+  EXPECT_EQ(set.size(), 32);
+  set.clear();
+  EXPECT_EQ(destroyed, 36);
 }
 
 }  // namespace

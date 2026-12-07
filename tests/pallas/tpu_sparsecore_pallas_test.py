@@ -3414,7 +3414,7 @@ class ScalarSubcoreTest(PallasSCTest):
         memory_kind="pinned_host",
     )
 
-    @functools.partial(jax.jit, out_shardings=host_sharding)
+    @jax.jit(out_shardings=host_sharding)
     def foo(x):
       sc_mesh = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=1)
 

@@ -795,7 +795,7 @@ def _jn_first_quadrant(n: int, w: Array) -> Array:
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(0,))
-@partial(jit, static_argnums=(0,))
+@jit(static_argnums=(0,))
 def _jn(n: int, z: Array) -> Array:
   with config.numpy_dtype_promotion("standard"):
     return _jn_impl(n, z)
@@ -1492,7 +1492,7 @@ def _yn_first_quadrant(n: int, w: Array) -> tuple[Array, Array]:
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(0,))
-@partial(jit, static_argnums=(0,))
+@jit(static_argnums=(0,))
 def _yn(n: int, z: Array) -> Array:
   with config.numpy_dtype_promotion("standard"):
     return _yn_impl(n, z)
@@ -1870,7 +1870,7 @@ def _iv_first_quadrant_complex(n_abs: int, x_abs: Array, y_abs: Array) -> Array:
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(0,))
-@partial(jit, static_argnums=(0,))
+@jit(static_argnums=(0,))
 def _iv(v: int, z: Array) -> Array:
   with config.numpy_dtype_promotion("standard"):
     return _iv_impl(v, z)
@@ -2454,7 +2454,7 @@ def _kn_complex_first_quadrant(n: int, w: Array) -> Array:
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(0,))
-@partial(jit, static_argnums=(0,))
+@jit(static_argnums=(0,))
 def _kn(n: int, z: Array) -> Array:
   with config.numpy_dtype_promotion("standard"):
     return _kn_impl(n, z)

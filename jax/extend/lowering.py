@@ -18,5 +18,6 @@
 from jax._src.interpreters.mlir import (
     JaxIrContext as JaxIrContext,
     LoweringRuleContext as LoweringRuleContext,
+    j2p_lowerings as j2p_lowerings,
     upstream_dialects as upstream_dialects,
 )

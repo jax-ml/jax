@@ -193,7 +193,10 @@ def _member_inner_aval(member: pallas_core.TransformedRef) -> jax_core.ShapedArr
   """The logical aval of a `RefUnion` member."""
   (extract,) = member.transforms
   assert isinstance(extract, mosaic_gpu_core.ExtractAliasedRef), extract
-  return jax_core.ShapedArray(tuple(extract.shape), extract.dtype)
+  member_ref = member.type
+  assert isinstance(member_ref, state_types.AbstractRef)
+  assert isinstance(member_ref.inner_aval, jax_core.ShapedArray)
+  return member_ref.inner_aval
 
 
 def resolve_ref(
@@ -209,8 +212,11 @@ def resolve_ref(
   """
   if not isinstance(aval, mosaic_gpu_core.AbstractRefUnion):
     return allocation_key_as_array, transforms
+  if not transforms or not isinstance(
+      transforms[0], mosaic_gpu_core.ExtractAliasedRef
+  ):
+    raise ValueError("RefUnion must be unpacked before use.")
   extract, *rest = transforms
-  assert isinstance(extract, mosaic_gpu_core.ExtractAliasedRef), transforms
   slot = [m.transforms[0] for m in union_members(aval)].index(extract)
   return allocation_key_as_array[slot], tuple(rest)
 

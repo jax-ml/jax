@@ -1207,26 +1207,38 @@ class PallasCallRemoteDMATest(TestCase):
     if jax.process_index() > 2:
       return  # Only 2 processes needed.
 
-    def kernel(y_ref, sem, sem2):
-      other_dev_id = {'x': 1 - lax.axis_index('x')}
-      plgpu.semaphore_signal_parallel(
-          plgpu.SemaphoreSignal(sem, device_id=other_dev_id),
-          plgpu.SemaphoreSignal(sem2, device_id=other_dev_id),
-      )
-      pl.semaphore_wait(sem)
-      pl.semaphore_wait(sem2)
-      y_ref[...] = jnp.ones_like(y_ref)
+    def kernel(y_ref, x_ref, sem, sem2):
+      b = lax.axis_index('b')
+      dev_id = lax.axis_index('x')
+      other_dev_id = {'x': 1 - dev_id}
+
+      @pl.when(dev_id == 1)
+      def _():
+        plgpu.remote_ref(x_ref, other_dev_id)[b] = jnp.ones_like(x_ref[b])
+        plgpu.semaphore_signal_parallel(
+            plgpu.SemaphoreSignal(sem, device_id=other_dev_id),
+            plgpu.SemaphoreSignal(sem2, device_id=other_dev_id),
+        )
+        y_ref[b] = jnp.ones_like(y_ref[b])
+
+      @pl.when(dev_id == 0)
+      def _():
+        pl.semaphore_wait(sem)
+        y_ref[b] = x_ref[b]
+        pl.semaphore_wait(sem2)
 
     kernel_call = self.kernel(
         kernel,
-        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        out_type=[jax.ShapeDtypeStruct((128, 64, 128), jnp.float32)] * 2,
+        grid=(128,),
+        grid_names=('b',),
         scratch_types=[plgpu.SemaphoreType.REGULAR] * 2,
         compiler_params=plgpu.CompilerParams(),
     )
 
     devices = jax.devices()[:2]
     mesh = jax.sharding.Mesh(devices, ['x'])
-    y = jax.jit(
+    y, _ = jax.jit(
         jax.shard_map(
             kernel_call, mesh=mesh, in_specs=(), out_specs=P(None), check_vma=False,
         )
@@ -1826,6 +1838,49 @@ class PallasCallMultimemTest(TestCase):
           f"Operand {index} ({operand_names[index]}) is not in memory space"
           f" {requested_space}:\n{compiled}",
       )
+
+  def test_persistent_semaphore_multicast_across_kernels(self):
+    if jax.process_index() > 2:
+      self.monkey_patched_api_was_used = True
+      return  # Only 2 processes needed.
+
+    @self.kernel()
+    def signal_kernel(sem_ref):
+      @pl.when(lax.axis_index("x") == 0)
+      def _():
+        plgpu.semaphore_signal_multicast(sem_ref, 3, collective_axes="x")
+
+    @self.kernel()
+    def wait_kernel(sem_ref):
+      pl.semaphore_wait(sem_ref, value=2)
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct((1,), jnp.int32))
+    def read_kernel(sem_ref, out_ref):
+      out_ref[0] = pl.semaphore_read(sem_ref)
+
+    def body():
+      sem = plgpu.alloc_semaphore(())
+      signal_kernel(sem)
+      wait_kernel(sem)
+      return read_kernel(sem)
+
+    devices = jax.devices()[:2]
+    mesh = jax.sharding.Mesh(devices, ["x"])
+    out = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=(), out_specs=P("x"), check_vma=False
+        )
+    )()
+    out = multihost_utils.process_allgather(out, tiled=True)
+    try:
+      np.testing.assert_array_equal(out, jnp.array([1, 1], jnp.int32))
+    except AssertionError:
+      # On some CUDA versions there is a compiler bug where the predicate
+      # on the multimem reduction is not respected, so all 128 warpgroup
+      # lanes signal (128 * 3 - 2 = 382).
+      if cuda_versions.cuda_runtime_get_version() not in [12080, 12090, 13000]:
+        raise
+      np.testing.assert_array_equal(out, jnp.array([382, 382], jnp.int32))
 
 
 @jtu.thread_unsafe_test_class()

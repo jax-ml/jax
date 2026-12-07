@@ -36,6 +36,8 @@ from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 from jax._src import flattree as ft
 from jax._src.interpreters import partial_eval as pe
+from jax._src.state import discharge
+from jax._src.state import indexing
 from jax._src.state import types as state_types
 from jax._src.state.discharge import (
     discharged_aval,
@@ -2600,6 +2602,21 @@ class RefTransformTest(jtu.JaxTestCase):
     ty = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=P('x'))
     out = jax.jit(lambda: jax.freeze(jax.empty_ref(ty)))()
     self.assertEqual(out.sharding.spec, P('x'))
+
+  def test_discharge_dynamic_slice_static_start_bounds(self):
+    # Static int32-range starts stay NumPy int32 literals during discharge,
+    # while out-of-range int64/bool starts fall back without OverflowError.
+    for start in (2**31, np.int64(2**31), True):
+      idx = indexing.NDIndexer((indexing.Slice(start, 2),), (4,), ())
+      converted = discharge._maybe_convert_to_dynamic_slice(idx)
+      self.assertIsNotNone(converted)
+      (start_out,), sizes, _ = converted
+      self.assertEqual(sizes, (2,))
+      self.assertIsInstance(start_out, jax.Array)
+    idx_ok = indexing.NDIndexer((indexing.Slice(1, 2),), (4,), ())
+    (start_ok,), _, _ = discharge._maybe_convert_to_dynamic_slice(idx_ok)
+    self.assertIsInstance(start_ok, np.int32)
+    self.assertEqual(int(start_ok), 1)
 
 
 if __name__ == '__main__':

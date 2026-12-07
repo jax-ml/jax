@@ -5788,7 +5788,9 @@ def _semaphore_signal_lowering_rule(
     *args,
     args_tree,
     device_id_type: primitives.DeviceIdType,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem_aval, _, _, device_id_aval, _ = tree_util.tree_unflatten(args_tree, ctx.avals_in)
   sem, transforms, value, device_id, core_index = tree_util.tree_unflatten(
       args_tree, args
@@ -5824,8 +5826,13 @@ def _semaphore_signal_lowering_rule(
     primitives.semaphore_wait_p, kernel_types=[*tpu_core.CoreType]
 )
 def _semaphore_wait_lowering_rule(
-    ctx: LoweringRuleContext, *args, args_tree, decrement: bool
+    ctx: LoweringRuleContext,
+    *args,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem_aval, _, _ = tree_util.tree_unflatten(args_tree, ctx.avals_in)
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   if not decrement:
@@ -6307,8 +6314,11 @@ def random_seed_lowering(ctx: LoweringRuleContext, seeds, *, impl):
 
 @register_lowering_rule(prng.random_bits_p)
 def random_bits_lowering(ctx: LoweringRuleContext, keys, *, bit_width, shape,
-                         num_streams, out_sharding):
+                         num_streams, out_sharding, order=None):
   del out_sharding
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas.")
   assert bit_width == 32, "Only 32-bit PRNG supported."
   aval, = ctx.avals_in
   assert isinstance(aval.dtype, prng.KeyTy)

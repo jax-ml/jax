@@ -382,7 +382,16 @@ def _maybe_convert_to_dynamic_slice(
     if isinstance(i, indexing.Slice) and i.stride > 1:
       return None
 
-  _convert_i32 = lambda x: lax.convert_element_type(x, np.dtype("int32"))
+  # Keep in-range static ints as np.int32 so lax.dynamic_slice's static fast
+  # path does not stage convert_element_type ops.
+  def _convert_i32(x):
+    if (
+        isinstance(x, (int, np.integer))
+        and not isinstance(x, (bool, np.bool_))
+        and np.iinfo(np.int32).min <= int(x) <= np.iinfo(np.int32).max
+    ):
+      return np.int32(x)
+    return lax.convert_element_type(x, np.dtype("int32"))
   starts = tuple(
       _convert_i32(i.start) if isinstance(i, indexing.Slice)
       else _convert_i32(i) for i in indexer.indices
@@ -692,7 +701,11 @@ def _optimization_barrier_discharge_rule(
 def _addupdate_discharge(x, val, idx, tree):
   from jax._src.numpy import lax_numpy  # pyrefly: ignore[missing-import]
 
-  transforms = list(tree_util.tree_unflatten(tree, idx))
+  # Drop trivial indexers (e.g. [:]) before the multi-indexer check below.
+  transforms = [
+      t for t in tree_util.tree_unflatten(tree, idx)
+      if not (isinstance(t, indexing.NDIndexer) and _is_trivial_indexer(t))
+  ]
   if any(isinstance(t, BitcastTransform) for t in transforms):
     raise NotImplementedError(
         "`addupdate` (`+=`) is not supported on bitcast views. Use explicit"
@@ -735,9 +748,7 @@ def _addupdate_discharge(x, val, idx, tree):
     val = lax_numpy.broadcast_to(val, trailing_reshapes[-1].shape)
     val = lax.reshape(val, indexer.get_indexer_shape())
 
-  if _is_trivial_indexer(indexer):
-    x_updated = x_reshaped + val
-  elif maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
+  if maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
     starts, sizes, squeeze_dims = maybe_slice
     x_old = lax_slicing.dynamic_slice(x_reshaped, starts, sizes)
     val = lax.expand_dims(val, squeeze_dims)

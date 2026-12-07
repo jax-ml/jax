@@ -45,6 +45,7 @@ from jax._src.lax import convolution as lax_conv
 from jax._src.lax import lax
 from jax._src.lax import slicing as lax_slicing
 from jax._src.lax import special as lax_special
+from jax._src.lax import trig as lax_trig
 from jax._src.lax import utils as lax_utils
 from jax._src.layout import Format
 from jax._src.lib import xla_client as xc
@@ -899,7 +900,8 @@ def histogram(a: ArrayLike, bins: str | ArrayLike = 10,
           "type of weights must match type of a. Got"
           f" typeof(a)={core.typeof(a).str_short(True, True)} and"
           f" typeof(weights)={core.typeof(weights).str_short(True, True)}")
-    a, weights = util.promote_dtypes_inexact(a, weights)
+    a, weights = util.promote_dtypes_inexact(
+        a, weights, allow_mixed_real_complex=True)
 
   return _histogram(a, range, weights, bins, density, out_sharding=sharding)
 
@@ -1430,7 +1432,7 @@ def flip(m: ArrayLike, axis: int | Sequence[int] | None = None) -> Array:
             [6, 5]]], dtype=int32)
   """
   arr = util.ensure_arraylike("flip", m)
-  return _flip(arr, reductions._ensure_optional_axes(axis))
+  return _flip(arr, reductions._ensure_optional_axes("jnp.flip", axis))
 
 @api.jit(static_argnames=('axis',))
 def _flip(m: Array, axis: Axis = None) -> Array:
@@ -1593,8 +1595,9 @@ def angle(z: ArrayLike, deg: bool = False) -> Array:
     dtype = dtypes.default_float_dtype()
     re = lax.convert_element_type(re, dtype)
     im = lax.convert_element_type(im, dtype)
-  result = lax.atan2(im, re)
-  return ufuncs.degrees(result) if deg else result
+  if deg:
+    return lax.mul(lax._const(re, 180), lax_trig.atan2pi(im, re))
+  return lax.atan2(im, re)
 
 
 @export
@@ -1843,7 +1846,8 @@ def gradient(
     raise NotImplementedError(
         "The 'edge_order' argument to jnp.gradient is not supported."
     )
-  a, *spacing = util.promote_dtypes_inexact(f, *varargs)
+  a, *spacing = util.promote_dtypes_inexact(
+      f, *varargs, allow_mixed_real_complex=True)
 
   def gradient_along_axis(a, h, axis):
     sliced = partial(lax_slicing.slice_in_dim, a, axis=axis)
@@ -6631,7 +6635,8 @@ def trapezoid(y: ArrayLike, x: ArrayLike | None = None, dx: ArrayLike = 1.0,
       dx_array = moveaxis(dx_array, axis, -1)
   else:
     y, x = util.ensure_arraylike('trapezoid', y, x)
-    y_arr, x_arr = util.promote_dtypes_inexact(y, x)
+    y_arr, x_arr = util.promote_dtypes_inexact(
+        y, x, allow_mixed_real_complex=True)
     if x_arr.ndim == 1:
       dx_array = diff(x_arr)
     else:
@@ -7439,7 +7444,7 @@ def diagonal(a: ArrayLike, offset: int = 0, axis1: int = 0,
       def _sum(x, axis):
         return lax.reduce(
             x,
-            np.array(0, x.dtype),
+            lax._const(x, 0),
             lax.add if x.dtype != bool else lax.bitwise_or,
             (axis,),
         )
@@ -8191,8 +8196,7 @@ def kron(a: ArrayLike, b: ArrayLike) -> Array:
            [15, 18, 20, 24],
            [21, 24, 28, 32]], dtype=int32)
   """
-  util.check_arraylike("kron", a, b)
-  a, b = util.promote_dtypes(a, b)
+  a, b = util.ensure_arraylike("kron", a, b)
   if np.ndim(a) < np.ndim(b):
     a = expand_dims(a, range(np.ndim(b) - np.ndim(a)))
   elif np.ndim(b) < np.ndim(a):
@@ -8810,10 +8814,10 @@ def packbits(a: ArrayLike, axis: int | None = None, bitorder: str = "big") -> Ar
     axis = 0
   arr = swapaxes(arr, axis, -1)
 
-  remainder = arr.shape[-1] % 8
-  if remainder:
+  padding = (-arr.shape[-1]) % 8
+  if not core.definitely_equal(padding, 0):
     arr = lax.pad(arr, np.uint8(0),
-                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, 8 - remainder, 0)])
+                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, padding, 0)])
 
   arr = arr.reshape(arr.shape[:-1] + (arr.shape[-1] // 8, 8))
   bits = expand_dims(bits, tuple(range(arr.ndim - 1)))

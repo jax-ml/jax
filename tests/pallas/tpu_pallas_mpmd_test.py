@@ -46,6 +46,11 @@ TC = pltpu.CoreType.TC
 SCV = pltpu.CoreType.SC_VECTOR_SUBCORE
 SCS = pltpu.CoreType.SC_SCALAR_SUBCORE
 
+# First libtpu release in which TensorCore memory space assignment (MSA) places
+# the VMEM operands and results of SparseCore kernels. Older releases need MSA
+# disabled for `MpmdAsyncTest`.
+_MIN_LIBTPU_VERSION_FOR_MPMD_ASYNC_MSA = "0.0.54"
+
 
 def from_core_type(core_type):
   match core_type:
@@ -109,15 +114,22 @@ class PallasSCTest(jtu.JaxTestCase):
 # TODO(rdyro): A temporary workaround to avoid flakiness.
 @jtu.thread_unsafe_test_class()
 class MpmdAsyncTest(jtu.JaxTestCase):
+  # MSA is left at its default (enabled) here; the generated variants below
+  # also run every test with MSA explicitly enabled and disabled.
   sc_mpmd_compiler_options = dict(
       xla_mosaic_unsafe_allow_multicore_remote_dma=True,
-      xla_msa_enable=False,
-      xla_tpu_vmem_scavenging_mode="NONE",
   )
 
   def setUp(self):
     if not jtu.is_device_tpu(5, "p") and not jtu.is_device_tpu_at_least(6):
       self.skipTest("SparseCore only supported on TPU v5p+")
+    if self.sc_mpmd_compiler_options.get(
+        "xla_msa_enable", True
+    ) and not jtu.is_libtpu_at_least(_MIN_LIBTPU_VERSION_FOR_MPMD_ASYNC_MSA):
+      self.skipTest(
+          "MSA with SparseCore VMEM operands requires libtpu >="
+          f" {_MIN_LIBTPU_VERSION_FOR_MPMD_ASYNC_MSA}"
+      )
     super().setUp()
     self.enter_context(
         jtu.ignore_warning(category=plsc.SparseCorePushStreamWarning)
@@ -304,13 +316,94 @@ class MpmdAsyncTest(jtu.JaxTestCase):
         lambda s, d: pltpu.async_copy(s, d, _unsafe_no_write_effect=True).wait()
     )(jax.new_ref(x), jax.new_ref(x))
     self.assertTrue(all("Read" in str(e) for e in jaxpr.effects))
+    out = jax.jit(
+        pl.kernel(
+            body,
+            mesh=mesh,
+            out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+            scratch_types=[mem(x.shape, x.dtype), pltpu.SemaphoreType.DMA(())],
+        ),
+        compiler_options=self.sc_mpmd_compiler_options,
+    )(x)
+    np.testing.assert_array_equal(out, x)
+
+  @parameterized.parameters([TC, SCS])
+  def test_semaphore_unsafe_no_write_effect(self, core_type):
+    mesh = from_core_type(core_type)
+    sem_aval = pltpu.SemaphoreType.REGULAR(()).get_ref_aval()
+
+    signal_jaxpr = jax.make_jaxpr(
+        lambda s: pl.semaphore_signal(s, 1, _unsafe_no_write_effect=True)
+    )(sem_aval)
+    self.assertFalse(any("Write" in str(e) for e in signal_jaxpr.effects))
+    self.assertTrue(any("Read" in str(e) for e in signal_jaxpr.effects))
+
+    wait_jaxpr = jax.make_jaxpr(
+        lambda s: pl.semaphore_wait(s, 1, _unsafe_no_write_effect=True)
+    )(sem_aval)
+    self.assertFalse(any("Write" in str(e) for e in wait_jaxpr.effects))
+    self.assertTrue(any("Read" in str(e) for e in wait_jaxpr.effects))
+
+    mem = pltpu.VMEM if core_type == TC else pltpu.SMEM
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    def body(x_ref, out_ref, scratch_ref, dma_sem, sem):
+      pltpu.async_copy(x_ref, scratch_ref, dma_sem).wait()
+      pl.semaphore_signal(sem, 1, _unsafe_no_write_effect=True)
+      pl.semaphore_wait(sem, 1, _unsafe_no_write_effect=True)
+      pltpu.async_copy(scratch_ref, out_ref, dma_sem).wait()
+
     out = pl.kernel(
         body,
         mesh=mesh,
         out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
-        scratch_types=[mem(x.shape, x.dtype), pltpu.SemaphoreType.DMA(())],
+        scratch_types=[
+            mem(x.shape, x.dtype),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.REGULAR(()),
+        ],
     )(x)
     np.testing.assert_array_equal(out, x)
+
+
+def _make_mpmd_async_variant(
+    enable_msa: bool,
+    scavenging_mode: str,
+):
+  """Returns an MpmdAsyncTest subclass with the given MSA and VMEM scavenging options."""
+  msa_label = "Msa" if enable_msa else "NoMsa"
+  mode = scavenging_mode.title().replace("_", "")
+  cls = type(
+      f"MpmdAsync{msa_label}Scavenging{mode}Test",
+      (MpmdAsyncTest,),
+      dict(
+          __doc__=(
+              f"Runs MpmdAsyncTest with xla_msa_enable={enable_msa} and "
+              f"xla_tpu_vmem_scavenging_mode={scavenging_mode}."
+          ),
+          sc_mpmd_compiler_options=dict(
+              MpmdAsyncTest.sc_mpmd_compiler_options,
+              xla_msa_enable=enable_msa,
+              xla_tpu_vmem_scavenging_mode=scavenging_mode,
+          ),
+      ),
+  )
+  # TODO(rdyro): A temporary workaround to avoid flakiness.
+  return jtu.thread_unsafe_test_class()(cls)
+
+
+# Runs MpmdAsyncTest with MSA enabled and disabled, each combined with every
+# explicit VMEM scavenging mode.
+for _enable_msa in (True, False):
+  for _scavenging_mode in (
+      "NONE",
+      "SAFE_IFF_KERNEL_REQUIRED",
+      "SAFE",
+      "AGGRESSIVE",
+  ):
+    _variant = _make_mpmd_async_variant(_enable_msa, _scavenging_mode)
+    globals()[_variant.__name__] = _variant
+del _enable_msa, _scavenging_mode, _variant
 
 
 # TODO(rdyro): A temporary workaround to avoid flakiness.

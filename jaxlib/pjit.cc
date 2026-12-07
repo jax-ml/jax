@@ -55,6 +55,7 @@ limitations under the License.
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/call_location.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/config.h"
 #include "jaxlib/donation_recovery.h"
 #include "jaxlib/free_threading.h"
@@ -206,8 +207,11 @@ class PjitFunctionCache {
     bool operator()(const Key& a, const Key& b) const {
       if (a.cached_hash != b.cached_hash) return false;
       if (a.function.ptr() != b.function.ptr()) return false;
+      // Keep `a.global_cache_key` alive across equal(), which may release the
+      // lock or re-enter the cache and clear `functions_`.
+      nb::object a_key = a.global_cache_key;
       try {
-        return a.global_cache_key.equal(b.global_cache_key);
+        return a_key.equal(b.global_cache_key);
       } catch (const nanobind::python_error& e) {
         throw std::invalid_argument(
             absl::StrCat("Equality of global cache key led to an exception. "
@@ -286,21 +290,20 @@ std::shared_ptr<PjitFunctionCache::Cache> PjitFunctionCache::DefaultCache() {
     return insert.first->second->cache;
   }
   std::shared_ptr<Cache> cache = std::make_shared<Cache>(&self->lru_list_);
-  auto callback =
-      nb::cpp_function([self, key{std::move(key)}](nb::handle weakref) {
-        nb::ft_object_guard lock(self);
-        PointerKey pkey{key.function, key.global_cache_key, key.cached_hash};
-        auto it = self->functions_.find(pkey);
-        if (it == self->functions_.end()) {
-          return;
-        }
-        // Remove the value from the map before destroying it. Destroying
-        // the value may release `lock` since it may call arbitrary Python
-        // code.
-        std::unique_ptr<Value> value = std::move(it->second);
-        self->functions_.erase(it);
-        value.reset();
-      });
+  auto callback = nb::cpp_function([self, key](nb::handle weakref) {
+    nb::ft_object_guard lock(self);
+    PointerKey pkey{key.function, key.global_cache_key, key.cached_hash};
+    auto it = self->functions_.find(pkey);
+    if (it == self->functions_.end()) {
+      return;
+    }
+    // Remove the value from the map before destroying it. Destroying
+    // the value may release `lock` since it may call arbitrary Python
+    // code.
+    std::unique_ptr<Value> value = std::move(it->second);
+    self->functions_.erase(it);
+    value.reset();
+  });
   PyObject* weakref = PyWeakref_NewRef(function.ptr(), callback.ptr());
   if (weakref) {
     std::unique_ptr<Value>& entry = insert.first->second;
@@ -878,6 +881,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   }
   PopulateCallLocation(execute_options,
                        xla::ifrt::UserContextScope::current().get());
+  PopulateExecutionOptions(execute_options);
 
   // Check if the thread guard is active and should prevent execution.
   // Skipped for portable executables.

@@ -1595,20 +1595,5 @@ llvm::LogicalResult AllocaScopeReturnOp::verify() {
   return llvm::success();
 }
 
-void MosaicGPUDialect::initialize() {
-  addTypes<
-#define GET_TYPEDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_types.cc.inc"
-      >();
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_attrdefs.cc.inc"
-      >();
-  addOperations<
-#define GET_OP_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_ops.cc.inc"
-      >();
-}
-
 }  // namespace mosaic_gpu
 

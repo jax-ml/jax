@@ -1282,8 +1282,7 @@ class PallasKernelMetadataDistributedTest(parameterized.TestCase):
           sem=pltpu.SemaphoreType.REGULAR,
       )
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=jax.sharding.NamedSharding(
             mesh, jax.sharding.PartitionSpec('x', 'y', 'z')
         ),

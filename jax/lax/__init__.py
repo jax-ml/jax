@@ -368,6 +368,10 @@ from jax._src.lax.control_flow import (
   while_loop as while_loop,
   while_p as while_p,
   platform_dependent as platform_dependent,
+  TpuPipelineParams as TpuPipelineParams,
+  block_slice as block_slice,
+  block_update as block_update,
+  nd_loop as nd_loop,
 )
 from jax._src.lax.fft import (
   fft as fft,

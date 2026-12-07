@@ -20,7 +20,9 @@ import numpy as np
 
 from jax._src import core, dtypes, pjit, reduction_order as ro, util
 from jax._src.lax import lax
+from jax._src.literals import TypedNdArray
 from jax._src.partition_spec import PartitionSpec as P
+from jax._src.sharding_impls import NamedSharding
 from jax._src.typing import Array, DTypeLike
 
 
@@ -161,7 +163,9 @@ def _eval_ring(arr: Array, ax: int, out_s: Any, ring_order: ro.Ring) -> Array:
     raise ValueError(f"Ring split_axis size {d_len} not divisible over {s}.")
   chunk = d_len // s
   to_w, from_w = _wire_ops(arr.dtype)
-  mesh, s32 = getattr(arr, "sharding", aval.sharding).mesh, np.int32
+  sharding = getattr(arr, "sharding", aval.sharding)
+  assert isinstance(sharding, NamedSharding)
+  mesh, s32 = sharding.mesh, np.int32
 
   def _run_dir(z: Array, r: Array, sign: int) -> Array:
     perm = [(i, (i + sign) % s) for i in range(s)]
@@ -258,12 +262,12 @@ def _insert_none_spec(out_s: Any, ax: int) -> Any:
   )
 
 
-def _sum_pad_val(dtype: DTypeLike, fill: Any) -> np.ndarray:
+def _sum_pad_val(dtype: DTypeLike, fill: Any) -> TypedNdArray:
   if fill is ro.PadVal.absent:
     if dtypes.issubdtype(dtype, np.floating):
-      return np.array(-0.0, dtype=dtype)
+      return lax._const(dtype, -0.0)
     if dtypes.issubdtype(dtype, np.complexfloating):
-      return np.array(complex(-0.0, -0.0), dtype=dtype)
+      return lax._const(dtype, complex(-0.0, -0.0))
   return lax._get_sum_identity(dtype)
 
 

@@ -142,13 +142,16 @@ class CompilationCacheTestCase(jtu.JaxTestCase):
 )
 class CompilationCacheTest(CompilationCacheTestCase):
   def setUp(self):
-    super().setUp()
+    # Skip before calling the base setUp, which replaces the compilation cache
+    # object. If setUp raises, tearDown does not run, so the cache would never
+    # be reset.
     supported_platforms = ["tpu", "gpu", "cpu"]
 
     if not jtu.test_device_matches(supported_platforms):
       raise SkipTest(
           "serialize executable only works on " + ",".join(supported_platforms)
       )
+    super().setUp()
 
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
@@ -242,8 +245,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
     self.assertEqual(count_cache_items(), 2)
     # TODO: create a test for calling pmap with the same input more than once
 
-  def test_pmap_with_consts(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_pmap_with_consts(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43], dtype=np.int32)
     clear_cache()
     f = pmap(lambda x: x - lax.psum(x, "i") + const[0], axis_name="i")
@@ -253,7 +262,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143], dtype=np.int32)  # another const
     f1 = pmap(lambda x: x - lax.psum(x, "i") + const1[0], axis_name="i")
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(lambda: f1(x),
                            lowering=1,
                            compilation_after_persistent_cache_miss=expected_compilations)
@@ -286,8 +295,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
       f(x, x + 1)
       self.assertEqual(count_cache_items(), 2)
 
-  def test_jit_with_constants(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_jit_with_constants(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43])  #  A distinctive shape
     clear_cache()
     f = jit(lambda x: x * const[0])
@@ -296,7 +311,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143])  # The closed over const can be different
     f1 = jit(lambda x: x * const1[0])
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(
         lambda: f1(3), lowering=1,
         compilation_after_persistent_cache_miss=expected_compilations)

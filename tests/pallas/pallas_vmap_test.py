@@ -109,8 +109,6 @@ class PallasCallVmapTest(ptu.PallasTPUTest):
     np.testing.assert_allclose(out, out_ref)
 
   def test_vmap_with_const_args(self):
-    if config.use_simplified_jaxpr_constants.value:
-      self.skipTest("TODO: decide if we want to keep these errors")
     to_store = np.arange(128, dtype=np.float32).reshape((1, 128))
     x = np.arange(4 * 16 * 128, dtype=np.float32).reshape((4, 16, 128))
 

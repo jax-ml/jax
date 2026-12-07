@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import math
 import re
 
@@ -29,7 +28,7 @@ from jax._src.util import safe_zip
 from jax.experimental.layout import (Format, Layout, with_layout_constraint,
                                      explicit_layout)
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 config.parse_flags_with_absl()
@@ -888,12 +887,11 @@ class LayoutTest(jtu.JaxTestCase):
     host_sharding = device_sharding.with_memory_kind('pinned_host')
     host_format = Format(layout=layout, sharding=host_sharding)
 
-    @functools.partial(jax.jit, out_shardings=host_format)
+    @jax.jit(out_shardings=host_format)
     def test_fun(y):
       return with_layout_constraint(y * 2, host_format.layout)
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=Format(layout=Layout.AUTO, sharding=host_format.sharding),
     )
     def outer_fun(y):
@@ -2081,6 +2079,29 @@ class LayoutInTypesTest(jtu.JaxTestCase):
       out_relayout = f_relayout(arr)
     self.assertEqual(out_relayout.sharding, s)
     self.assertArraysEqual(out_relayout, arr)
+
+  def test_abstract_mesh_custom_layout(self):
+    mesh = jtu.create_mesh((2, 2), ('x', 'y'))
+    abstract_mesh = AbstractMesh((2, 2), ('x', 'y'))
+    custom_layout = Layout((1, 0))
+    fmt = Format(custom_layout, NamedSharding(abstract_mesh, P('x', 'y')))
+    sds = jax.ShapeDtypeStruct((16, 128), jnp.float32, sharding=fmt)
+
+    # Lower on AbstractMesh and compile on a concrete mesh.
+    lowered = (
+        jax.jit(lambda x: x * 2.0, in_shardings=fmt, out_shardings=fmt)
+        .trace(sds)
+        .lower(lowering_platforms=(jax.default_backend(),))
+    )
+    compiled = lowered.compile(device_assignment=tuple(mesh.devices.flat))
+    self.assertEqual(
+        compiled.input_formats[0][0].layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
+    self.assertEqual(
+        compiled.output_formats.layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
 
 
 if __name__ == '__main__':

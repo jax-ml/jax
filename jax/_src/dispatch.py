@@ -555,7 +555,12 @@ def _device_put_sharding_impl(
         # sharding do not transfer data) or (2) the sharding contains a
         # different subset of devices on each host. For (1), the input should be
         # the same on all hosts, but for (2) it need not be.
-        if xb.process_count() == len(s._device_assignment.process_indices):
+        # Skip cross-host equality check for string/bytes dtypes because
+        # `multihost_utils.assert_equal` compiles a `jax.jit` function, which
+        # rejects non-XLA dtypes.
+        if xb.process_count() == len(
+            s._device_assignment.process_indices
+        ) and not dtypes.is_string_or_bytes_dtype(aval.dtype):
           multihost_utils.assert_equal(
               x, fail_message=(
                   f"{type(x)} passed to device_put is not the same on each"

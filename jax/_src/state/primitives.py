@@ -14,6 +14,7 @@
 """Module for state primitives."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import partial
 import json
 import types
@@ -102,7 +103,8 @@ def get_ref_and_transforms(
   ref_aval = core.typeof(ref)
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"Can only call `{function_name}` on a `Ref`: {ref}.")
-  if (not isinstance(ref_aval.inner_aval, core.ShapedArray)
+  if (not transforms
+      and not isinstance(ref_aval.inner_aval, core.ShapedArray)
       and not ref_aval.inner_aval.is_high):
     return ref, ()
 
@@ -257,7 +259,7 @@ def ref_swap(
   if hasattr(ref, 'dtype'):
     value = _maybe_implicit_cast(ref.dtype, value)
   ref, transforms = get_ref_and_transforms(ref, idx, _function_name)
-  value = _insert_pvary_for_write(ref, value)
+  value = _insert_pvary_for_write(ref, transforms, value)
   flat_transforms, tree = tree_util.tree_flatten(transforms)
   return swap_p.bind(ref, value, *flat_transforms, tree=tree)
 
@@ -388,18 +390,28 @@ def ref_addupdate(
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
   ref, transforms = get_ref_and_transforms(ref, idx, "ref_addupdate")
-  x = _insert_pvary_for_write(ref, x)
+  x = _insert_pvary_for_write(ref, transforms, x)
   flat_transforms, tree = tree_util.tree_flatten(transforms)
   addupdate_p.bind(ref, x, *flat_transforms, tree=tree)
 
-def _insert_pvary_for_write(ref, value):
+def _transform_inner_aval(
+    transforms: Sequence[Transform], ref_aval: AbstractRef
+) -> core.AbstractValue:
+  transformed_ref = transform_type(transforms, ref_aval)
+  assert isinstance(transformed_ref, AbstractRef)
+  return transformed_ref.inner_aval
+
+
+def _insert_pvary_for_write(ref, transforms, value):
   if not (config._check_vma.value and config.auto_pcast.value):
     return value
   ref_aval, val_aval = core.typeof(ref), core.typeof(value)
-  if not (isinstance(ref_aval.inner_aval, core.ShapedArray) and
-          isinstance(val_aval, core.ShapedArray)):
+  if not isinstance(val_aval, core.ShapedArray) or ref_aval.inner_aval.is_high:
     return value
-  if names := ref_aval.inner_aval.mat.varying - val_aval.mat.varying:
+  inner_aval = _transform_inner_aval(transforms, ref_aval)
+  if not isinstance(inner_aval, core.ShapedArray):
+    return value
+  if names := inner_aval.mat.varying - val_aval.mat.varying:
     value = core.pvary(value, tuple(names))
   return value
 
@@ -415,9 +427,10 @@ def _get_abstract_eval(ref_aval: AbstractRef, *args,
     return ref_aval.inner_aval.ref_get_abstract_eval(ref_aval, *args, tree=tree)  # pyrefly: ignore[missing-attribute]
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"`get` must be called on `Ref` types: {ref_aval}.")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
-    _check_read_vma(ref_aval.inner_aval, args)
-    out_aval = transform_type(transforms, ref_aval.inner_aval)
+  transformed_aval = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(transformed_aval, core.ShapedArray):
+    _check_read_vma(transformed_aval, args)
+    out_aval = transformed_aval
   else:
     if transforms:
       raise ValueError("Cannot index non-shaped array with nontrivial indices.")
@@ -467,13 +480,12 @@ def _swap_abstract_eval(ref_aval: AbstractRef,
   if isinstance(val_aval, AbstractRef):
     raise ValueError("Cannot store a Ref into another Ref. "
                      "Did you forget to load from it using `[...]`?")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
+  expected_out_ty = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(expected_out_ty, core.ShapedArray):
     assert isinstance(val_aval, core.ShapedArray)
-    expected_out_ty = transform_type(transforms, ref_aval.inner_aval)
-    assert isinstance(expected_out_ty, core.ShapedArray)
     if expected_out_ty.shape != val_aval.shape:
       raise ValueError("Invalid shape for `swap`. "
-                       f"Ref shape: {ref_aval.shape}. "
+                       f"Ref: {ref_aval}. "
                        f"Expected shape: {expected_out_ty.shape}. "
                        f"Value shape: {val_aval.shape}. "
                        f"Transforms: {transforms}. ")
@@ -483,7 +495,7 @@ def _swap_abstract_eval(ref_aval: AbstractRef,
           f"Ref dtype: {expected_out_ty.dtype}. "
           f"Value dtype: {val_aval.dtype}. "
       )
-    _check_write_vma('swap', ref_aval.inner_aval, val_aval, args)
+    _check_write_vma('swap', expected_out_ty, val_aval, args)
     out_aval = expected_out_ty
   else:
     if transforms:
@@ -499,29 +511,28 @@ def _addupdate_abstract_eval(ref_aval: AbstractRef,
   transforms = tree_util.tree_unflatten(tree, args)
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"`addupdate` must be called on `Ref` types: {ref_aval}.")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
-    expected_out_ty = transform_type(transforms, ref_aval.inner_aval)
+  expected_out_ty = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(expected_out_ty, core.ShapedArray):
     assert isinstance(val_aval, core.ShapedArray)
-    assert isinstance(expected_out_ty, core.ShapedArray)
     if expected_out_ty.shape != val_aval.shape:
       raise ValueError(
           "Invalid shape for `addupdate`. "
-          f"Ref shape: {ref_aval.shape}. "
+          f"Ref: {ref_aval}. "
           f"Expected shape: {expected_out_ty.shape}. "
           f"Value shape: {val_aval.shape}. "
           f"Transforms: {transforms}. "
       )
     if expected_out_ty.dtype != val_aval.dtype:
       raise ValueError("Invalid dtype for `addupdate`. "
-                       f"Ref dtype: {ref_aval.dtype}. "
-                       f"Value shape: {val_aval.dtype}. ")
-    _check_write_vma('addupdate', ref_aval.inner_aval, val_aval, args)
+                       f"Ref dtype: {expected_out_ty.dtype}. "
+                       f"Value dtype: {val_aval.dtype}. ")
+    _check_write_vma('addupdate', expected_out_ty, val_aval, args)
     out_sharding = expected_out_ty.sharding
     if ((out_sharding.mesh._any_axis_explicit or
          val_aval.sharding.mesh._any_axis_explicit) and
         out_sharding != val_aval.sharding):
       raise ValueError("Invalid sharding for `addupdate`. "
-                       f"Ref sharding: {ref_aval.sharding}. "
+                       f"Ref sharding: {out_sharding}. "
                        f"Value sharding: {val_aval.sharding}. ")
   else:
     # Check that the transforms are valid

@@ -130,8 +130,7 @@ def dot(a: ArrayLike, b: ArrayLike, *,
 
 
 @export
-@partial(
-    api.jit,
+@api.jit(
     static_argnames=('precision', 'preferred_element_type', 'out_sharding', 'reduction_order'),
     inline=api.Inline.JAX_EARLY,
 )
@@ -681,5 +680,4 @@ def outer(a: ArrayLike, b: ArrayLike, out: None = None) -> Array:
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.outer is not supported.")
   a, b = util.ensure_arraylike("outer", a, b)
-  a, b = util.promote_dtypes(a, b)
   return a.ravel()[:, None] * b.ravel()[None, :]

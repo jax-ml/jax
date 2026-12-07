@@ -26,6 +26,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import effects
+from jax._src.effects import Effect
 from jax._src.api_util import (
     resolve_kwargs, infer_argnums_and_argnames, debug_info, is_hashable,
     dyn_args_fun, WrapHashably)
@@ -146,7 +147,7 @@ class HiPrim:
   in_avals: tuple[PyTreeOfAvals, ...]
   out_aval: PyTreeOfAvals
   params: dict[str, Hashable]
-  effects: frozenset[effects.Effect] = frozenset()
+  effects: frozenset[Effect] = frozenset()
 
   def __init__(self):
     if not hasattr(self, 'in_avals'):

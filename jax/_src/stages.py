@@ -609,8 +609,9 @@ class Traced(Stage):
   def lower(self, *, lowering_platforms: tuple[str, ...] | None = None,
             _private_parameters: mlir.LoweringParameters | None = None):
     """Lower to compiler input, returning a ``Lowered`` instance."""
-    from jax._src.pjit import _resolve_and_lower  # pyrefly: ignore[missing-import]
+    from jax._src.pjit import _pjit_lower  # pyrefly: ignore[missing-import]
     lo = self.lojax
+    fin = lo.finalize()
     if _private_parameters is None:
       _private_parameters = mlir.LoweringParameters()
     try:
@@ -618,8 +619,13 @@ class Traced(Stage):
       if (lowering_platforms is None and isinstance(ctx_mesh, AbstractMesh)
           and (abd := ctx_mesh.abstract_device) is not None):
         lowering_platforms = (abd.platform,)
-      lowering = _resolve_and_lower(
-          lo._meta_tys_flat, **lo._params, lowering_platforms=lowering_platforms,
+      lowering = _pjit_lower(
+          fin.jaxpr, fin.in_shardings, fin.out_shardings, fin.in_layouts,
+          fin.out_layouts, fin.donated_invars, ctx_mesh, lo._params['name'],
+          lo._params['inline'], lo._params['compiler_options_kvs'],
+          all_args_info=fin._all_args_info, kept_var_idx=fin.kept_var_idx,
+          inout_aliases=fin.inout_aliases, mut=fin.mut,
+          lowering_platforms=lowering_platforms,
           lowering_parameters=_private_parameters, pgle_profiler=None)
     except DeviceAssignmentMismatchError as e:
       fails, = e.args
@@ -636,9 +642,24 @@ def lojax_pytree(hi_avals, tree):
   return tree_util.tracing_registry.flatten(tree_unflatten(tree, lo_avals))[1]
 
 
+@dataclass(frozen=True, slots=True)
+class FinalizedLoJax:
+  jaxpr: core.Jaxpr
+  in_shardings: tuple[Any, ...]
+  out_shardings: tuple[Any, ...]
+  in_layouts: tuple[Any, ...]
+  out_layouts: tuple[Any, ...]
+  donated_invars: tuple[bool, ...]
+  kept_var_idx: frozenset[int]
+  inout_aliases: tuple[int | None, ...] | None
+  mut: Any  # pxla.MutationData | None
+  _all_args_info: Any  # pxla.AllArgsInfo
+
+
 class LoJax:
   __slots__ = ['_meta_tys_flat', '_params', '_in_tree', 'out_tree',
-               '_consts', '_fun_sourceinfo', '_in_types', '_out_types']
+               '_consts', '_fun_sourceinfo', '_in_types', '_out_types',
+               '_finalized']
 
   def __init__(self, meta_tys_flat, params, in_tree, out_tree, in_types, out_types,
                consts, fun_sourceinfo):
@@ -650,12 +671,23 @@ class LoJax:
     self._fun_sourceinfo = fun_sourceinfo
     self._in_types = in_types  # hi types
     self._out_types = out_types
+    self._finalized: FinalizedLoJax | None = None
 
   jaxpr = property(lambda self: self._params['jaxpr'])
   fun_name = property(lambda self: self._params['name'])
   args_info = property(_traced_args_info)
   out_info = property(_traced_out_info)
   _num_consts = property(lambda self: len(self._consts))
+
+  def finalize(self) -> FinalizedLoJax:
+    if self._finalized is None:
+      from jax._src.pjit import _finalize_lojax  # pyrefly: ignore[missing-import]
+      p = self._params
+      self._finalized = _finalize_lojax(
+          self._meta_tys_flat, p['jaxpr'], p['in_shardings'],
+          p['out_shardings'], p['in_layouts'], p['out_layouts'],
+          p['donated_invars'], p['keep_unused'])
+    return self._finalized
 
 
 class Lowered(Stage):

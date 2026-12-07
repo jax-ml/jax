@@ -462,7 +462,7 @@ def _einsum(
     if reduction_order is not None:
       return lax.reduce_sum(x, axes, out_sharding=out_s, reduction_order=reduction_order)
     return lax.reduce(
-        x, np.array(0, x.dtype), lax.add if x.dtype != bool else lax.bitwise_or,
+        x, lax._const(x, 0), lax.add if x.dtype != bool else lax.bitwise_or,
         axes, out_s)
 
   def sum_uniques(operand, names, uniques, out_s=None):
@@ -559,10 +559,11 @@ def _einsum(
 
       # NOTE(mattjj): this can fail non-deterministically in python3, maybe
       # due to opt_einsum
-      assert all(
+      if not all(
         name in lhs_names and name in rhs_names and
         lhs.shape[lhs_names.index(name)] == rhs.shape[rhs_names.index(name)]
-        for name in contracted_names), (
+        for name in contracted_names):
+        raise ValueError(
           "Incompatible reduction dimensions: "
           f"lhs.shape={lhs.shape} lhs_names={lhs_names} "
           f"rhs.shape={rhs.shape} rhs_names={rhs_names}")

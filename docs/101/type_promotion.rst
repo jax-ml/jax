@@ -238,8 +238,11 @@ context manager:
   dtype promotion path when jax_numpy_dtype_promotion=strict. Try explicitly casting
   inputs to the desired output type, or set jax_numpy_dtype_promotion=standard.
 
-For convenience, strict promotion mode will still allow safe weakly-typed promotions,
-so you can still write code that mixes JAX arrays and Python scalars:
+For convenience, strict promotion mode still allows promotions between real and
+complex dtypes when the floating-point element precision matches (``float32``
+with ``complex64``, and ``float64`` with ``complex128``), as well as safe
+weakly-typed promotions so you can still write code that mixes JAX arrays and
+Python scalars:
 
 .. code-block:: python
 

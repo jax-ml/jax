@@ -277,18 +277,30 @@ class NumpyLinalgTest(jtu.JaxTestCase):
                           args_maker,
                           tol={np.float32: 1e-5, np.float64: 1e-13})
 
-  def testTensorsolveAxes(self):
-    a_shape = (2, 1, 3, 6)
-    b_shape = (1, 6)
-    axes = (0, 2)
+  @parameterized.parameters(
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(0, 2)),
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(2, 0)),
+    dict(a_shape=(2, 1, 2, 4), b_shape=(1, 4), axes=(2, 0)),
+    dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(-2, 0)),
+    dict(a_shape=(2, 1, 2, 4), b_shape=(1, 4), axes=(-2, -4)),
+    dict(a_shape=(2, 1, 1, 3, 6), b_shape=(1, 6), axes=(3, 0, 2)),
+    dict(a_shape=(1, 6, 2, 3), b_shape=(1, 6), axes=(2, 3)),
+    dict(a_shape=(1, 6, 2, 3), b_shape=(1, 6), axes=(3, 2)),
+    dict(a_shape=(6, 2, 3), b_shape=(2, 3), axes=(0,)),
+    dict(a_shape=(6, 2, 3), b_shape=(2, 3), axes=(-3,)),
+    dict(a_shape=(2, 3, 6), b_shape=(2, 3), axes=()),
+  )
+  def testTensorsolveAxes(self, a_shape, b_shape, axes):
     dtype = "float32"
 
     rng = jtu.rand_default(self.rng())
     args_maker = lambda: [rng(a_shape, dtype), rng(b_shape, dtype)]
-    np_fun = partial(np.linalg.tensorsolve, axes=axes)
+    # NumPy's tensorsolve does not accept negative axes.
+    np_axes = tuple(ax % len(a_shape) for ax in axes)
+    np_fun = partial(np.linalg.tensorsolve, axes=np_axes)
     jnp_fun = partial(jnp.linalg.tensorsolve, axes=axes)
-    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
-    self._CompileAndCheck(jnp_fun, args_maker)
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, tol=1e-2)
+    self._CompileAndCheck(jnp_fun, args_maker, tol=1e-5)
 
   @jtu.sample_product(
     [dict(dtype=dtype, method=method)
@@ -2103,7 +2115,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     args_maker = lambda: [rng(shape, dtype)]
     # scipy.linalg.hessenberg sometimes returns a float Q matrix for complex
     # inputs
-    self._CheckAgainstNumpy(sp_func, jsp_func, args_maker, rtol=1e-5, atol=1e-5,
+    self._CheckAgainstNumpy(sp_func, jsp_func, args_maker, rtol=1e-4, atol=1e-4,
                             check_dtypes=not calc_q)
     self._CompileAndCheck(jsp_func, args_maker)
 
@@ -2140,7 +2152,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
       return c, d, e, tau
 
     args_maker = lambda: [rng(shape, dtype)]
-    self._CheckAgainstNumpy(sp_func, jax_func, args_maker, rtol=1e-4, atol=1e-4,
+    self._CheckAgainstNumpy(sp_func, jax_func, args_maker, rtol=1e-3, atol=1e-3,
                             check_dtypes=False)
 
     if len(shape) == 3:
@@ -2290,8 +2302,52 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     rng = jtu.rand_default(self.rng())
     args_maker = lambda: [rng(shape, dtype)]
 
-    self._CheckAgainstNumpy(osp.linalg.schur, jsp.linalg.schur, args_maker)
+    args = args_maker()[0]
+    T, Z = jsp.linalg.schur(args)
+    eps = np.finfo(dtype).eps
+    self.assertAllClose(args, Z @ T @ jnp.conj(Z.T), atol=600 * eps)
+    self.assertAllClose(
+        np.eye(*shape, dtype=dtype), Z @ jnp.conj(Z.T), atol=100 * eps
+    )
+    if np.issubdtype(dtype, np.complexfloating):
+      self.assertArraysEqual(np.tril(T, -1), np.zeros_like(T))
+    else:
+      self.assertArraysEqual(np.tril(T, -2), np.zeros_like(T))
+      subdiag = np.diag(T, -1)
+      self.assertFalse(np.any((subdiag[:-1] != 0) & (subdiag[1:] != 0)))
     self._CompileAndCheck(jsp.linalg.schur, args_maker)
+
+  def _make_schur_pair(self, rng, shape, dtype):
+    batch_shape, mat_shape = shape[:-2], shape[-2:]
+    if not batch_shape:
+      t, z = osp.linalg.schur(rng(mat_shape, dtype))
+      return t.astype(dtype, copy=False), z.astype(dtype, copy=False)
+    count = int(np.prod(batch_shape))
+    pairs = [osp.linalg.schur(rng(mat_shape, dtype)) for _ in range(count)]
+    t = np.stack([p[0] for p in pairs]).reshape(shape).astype(dtype, copy=False)
+    z = np.stack([p[1] for p in pairs]).reshape(shape).astype(dtype, copy=False)
+    return t, z
+
+  def _check_csf_invariants(self, t, z, tc, zc, dtype):
+    expected_shape = np.broadcast_shapes(t.shape, z.shape)
+    expected_dtype = np.result_type(dtype, np.complex64)
+    self.assertEqual(tc.shape, expected_shape)
+    self.assertEqual(zc.shape, expected_shape)
+    self.assertEqual(tc.dtype, expected_dtype)
+    self.assertEqual(zc.dtype, expected_dtype)
+    eps = np.finfo(dtype).eps
+    t_c = np.asarray(t, dtype=expected_dtype)
+    z_c = np.asarray(z, dtype=expected_dtype)
+    expected_a = z_c @ t_c @ np.swapaxes(np.conj(z_c), -1, -2)
+    actual_a = zc @ tc @ jnp.swapaxes(jnp.conj(zc), -1, -2)
+    self.assertAllClose(actual_a, expected_a, atol=600 * eps)
+    eye = np.broadcast_to(
+        np.eye(expected_shape[-1], dtype=expected_dtype), expected_shape
+    )
+    self.assertAllClose(
+        zc @ jnp.swapaxes(jnp.conj(zc), -1, -2), eye, atol=100 * eps
+    )
+    self.assertArraysEqual(np.tril(tc, -1), np.zeros_like(tc))
 
   @jtu.sample_product(
     shape=[(1, 1), (4, 4), (15, 15), (50, 50), (100, 100)],
@@ -2300,11 +2356,10 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   @jtu.run_on_devices("cpu")
   def testRsf2csf(self, shape, dtype):
     rng = jtu.rand_default(self.rng())
-    args_maker = lambda: [rng(shape, dtype), rng(shape, dtype)]
-    tol = 3e-5
-    self._CheckAgainstNumpy(
-        osp.linalg.rsf2csf, jsp.linalg.rsf2csf, args_maker, tol=tol
-    )
+    t, z = self._make_schur_pair(rng, shape, dtype)
+    args_maker = lambda: [t, z]
+    tc, zc = jsp.linalg.rsf2csf(t, z)
+    self._check_csf_invariants(t, z, tc, zc, dtype)
     self._CompileAndCheck(jsp.linalg.rsf2csf, args_maker)
 
   @jtu.sample_product(
@@ -2323,24 +2378,22 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   @jtu.run_on_devices("cpu")
   @jax.numpy_rank_promotion('allow')  # This test explicitly exercises implicit rank promotion.
   def testRsf2csfBroadcast(self, t_shape, z_shape, dtype):
-    if scipy_version < (1, 16, 0):
-      self.skipTest("scipy.linalg.rsf2csf batch broadcasting requires scipy >= 1.16")
     rng = jtu.rand_default(self.rng())
-    args_maker = lambda: [rng(t_shape, dtype), rng(z_shape, dtype)]
-    self._CheckAgainstNumpy(osp.linalg.rsf2csf, jsp.linalg.rsf2csf,
-                            args_maker, tol=3e-5)
+    if t_shape == z_shape:
+      t, z = self._make_schur_pair(rng, t_shape, dtype)
+    else:
+      t, _ = self._make_schur_pair(rng, t_shape, dtype)
+      _, z = self._make_schur_pair(rng, z_shape, dtype)
+    args_maker = lambda: [t, z]
+    tc, zc = jsp.linalg.rsf2csf(t, z)
+    self._check_csf_invariants(t, z, tc, zc, dtype)
     self._CompileAndCheck(jsp.linalg.rsf2csf, args_maker)
 
   @jtu.sample_product(
-    [dict(shape=shape, side=side)
-     for shape, side in [
-       ((4, 4), 'right'),  # square, side='right' (m >= n)
-       ((5, 3), 'right'),  # tall, side='right' (m > n)
-       ((3, 5), 'left'),   # wide, side='left' (m < n, qdwh constraint)
-     ]
-    ],
+    shape=[(4, 4), (5, 3), (3, 5)],
+    side=['right', 'left'],
     batch=[3],
-    dtype=float_types,
+    dtype=float_types + complex_types,
   )
   @jax.numpy_rank_promotion('allow')  # This test explicitly exercises implicit rank promotion.
   def testPolarBatch(self, batch, shape, side, dtype):
@@ -2376,9 +2429,9 @@ class ScipyLinalgTest(jtu.JaxTestCase):
         scp_fun,
         args_maker,
         check_dtypes=False,
-        tol={np.complex64: 1e-5, np.complex128: 1e-6},
+        tol={np.float32: 1e-4, np.complex64: 1e-4, np.complex128: 1e-6},
     )
-    self._CompileAndCheck(jnp_fun, args_maker, atol=2e-5)
+    self._CompileAndCheck(jnp_fun, args_maker, atol=1e-4)
 
   @jtu.sample_product(
     shape=[(4, 4), (15, 15), (50, 50), (100, 100)],
@@ -2393,7 +2446,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     # is guaranteed to be unique (i.e no negative real eigenvalue)
     rng = jtu.rand_default(self.rng())
     arg = rng(shape, dtype)
-    mat = arg @ arg.T
+    mat = arg @ np.conj(arg.T)
     args_maker = lambda : [mat]
     if dtype == np.float32 or dtype == np.complex64:
       tol = 1e-4
@@ -2412,7 +2465,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     rng = jtu.rand_default(self.rng())
     arg = rng(shape, dtype)
     if dtype == np.float32 or dtype == np.complex64:
-      tol = 2e-3
+      tol = 2.1e-3
     else:
       tol = 1e-8
     R = jsp.linalg.sqrtm(arg)

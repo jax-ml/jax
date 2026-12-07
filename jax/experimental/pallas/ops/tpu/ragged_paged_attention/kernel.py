@@ -715,8 +715,7 @@ def get_min_heads_per_blk(
   return num_q_heads, num_combined_kv_heads
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "sm_scale",
         "mask_value",

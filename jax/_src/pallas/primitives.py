@@ -313,7 +313,8 @@ def _swap_abstract_eval(*avals_flat, args_tree, **_):
   expected_output_dtype = transformed_ref.dtype
   if expected_output_shape != val.shape:
     raise ValueError(
-        f"Invalid shape for `swap`. Ref shape: {ref.shape}. "
+        f"Invalid shape for `swap`. Ref: {ref}. "
+        f"Expected shape: {expected_output_shape}. "
         f"Value shape: {val.shape}. Transforms: {transforms}. "
     )
   if expected_output_dtype != val.dtype:
@@ -911,13 +912,16 @@ def semaphore_read(sem_or_view) -> jax_typing.Array:
   flat_args, args_tree = tree_util.tree_flatten(args)
   return semaphore_read_p.bind(*flat_args, args_tree=args_tree)
 
-@semaphore_read_p.def_abstract_eval
+@semaphore_read_p.def_effectful_abstract_eval
 def _semaphore_read_abstract_eval(
     *avals,
     args_tree,
 ):
   del avals, args_tree
-  return jax_core.ShapedArray((), jnp.dtype("int32"))
+  return jax_core.ShapedArray((), jnp.dtype("int32")), {
+      sem_effect,
+      state.ReadEffect(0),
+  }
 
 def _semaphore_read_discharge_rule(ctx,
                                    *flat_args,
@@ -977,6 +981,7 @@ def semaphore_signal(
     device_id: DeviceId = None,
     device_id_type: DeviceIdType | None = None,
     core_index: int | jax_typing.Array | None = None,
+    _unsafe_no_write_effect: bool = False,
 ):
   """Increments the value of a semaphore.
 
@@ -995,6 +1000,8 @@ def semaphore_signal(
       ``device_id`` should be specified.
     core_index (optional): If on a multi-core device,
       specifies which core to signal.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on the semaphore Ref.
   """
   if device_id_type is not None:
     deprecations.warn(
@@ -1013,6 +1020,7 @@ def semaphore_signal(
       *flat_args,
       args_tree=args_tree,
       device_id_type=device_id_type,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
   )
 
 
@@ -1021,6 +1029,7 @@ def _semaphore_signal_abstract_eval(
     *avals,
     args_tree,
     device_id_type: DeviceIdType,
+    _unsafe_no_write_effect: bool = False,
 ):
   (
       sem_aval,
@@ -1032,7 +1041,10 @@ def _semaphore_signal_abstract_eval(
   check_sem_avals(sem_aval, sem_transforms_avals, "signal")
   if value_aval.dtype != jnp.dtype("int32"):
     raise ValueError(f"Must signal an int32 value, but got {value_aval.dtype}")
-  effs: set[effects.Effect] = {sem_effect}
+  rw_effect = (
+      state.ReadEffect(0) if _unsafe_no_write_effect else state.WriteEffect(0)
+  )
+  effs: set[effects.Effect] = {sem_effect, rw_effect}
   if device_id_aval is not None:
     device_id_flat_avals = tree_util.tree_leaves(device_id_aval)
     for aval in device_id_flat_avals:
@@ -1106,11 +1118,14 @@ def _semaphore_signal_pp_eqn(eqn: jax_core.JaxprEqn,
 jax_core.pp_eqn_rules[semaphore_signal_p] = _semaphore_signal_pp_eqn
 
 
-def _semaphore_signal_discharge_rule(ctx,
-                                     *flat_args,
-                                     args_tree,
-                                     device_id_type):
-  del device_id_type
+def _semaphore_signal_discharge_rule(
+    ctx,
+    *flat_args,
+    args_tree,
+    device_id_type,
+    _unsafe_no_write_effect: bool = False,
+):
+  del device_id_type, _unsafe_no_write_effect
   [ref, transforms, inc, device_id, core_index] = args_tree.unflatten(flat_args)
   if device_id is not None:
     raise NotImplementedError("Remote signal not implemented.")
@@ -1132,7 +1147,11 @@ semaphore_wait_p.multiple_results = True
 
 
 def semaphore_wait(
-    sem_or_view, value: int | jax_typing.Array = 1, *, decrement: bool = True
+    sem_or_view,
+    value: int | jax_typing.Array = 1,
+    *,
+    decrement: bool = True,
+    _unsafe_no_write_effect: bool = False,
 ):
   """Blocks execution of the current thread until a semaphore reaches a value.
 
@@ -1141,23 +1160,37 @@ def semaphore_wait(
     value: The target value that the semaphore should reach before unblocking.
     decrement: Whether to decrement the value of the semaphore after
       a successful wait.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on the semaphore Ref.
   """
   ref, transforms = _get_ref_and_transforms(sem_or_view)
   value = jnp.asarray(value, dtype=jnp.int32)
   args = [ref, transforms, value]
   flat_args, args_tree = tree_util.tree_flatten(args)
-  semaphore_wait_p.bind(*flat_args, args_tree=args_tree, decrement=decrement)
+  semaphore_wait_p.bind(
+      *flat_args,
+      args_tree=args_tree,
+      decrement=decrement,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
+  )
 
 @semaphore_wait_p.def_effectful_abstract_eval
-def _semaphore_wait_abstract_eval(*avals, args_tree, decrement: bool):
-  del decrement
+def _semaphore_wait_abstract_eval(
+    *avals,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
+):
   sem_aval, sem_transforms_avals, value_aval = tree_util.tree_unflatten(
       args_tree, avals
   )
   check_sem_avals(sem_aval, sem_transforms_avals, "wait")
   if value_aval.dtype != jnp.dtype("int32"):
     raise ValueError("Must wait an int32 value.")
-  return [], {sem_effect}
+  effs: set[effects.Effect] = {sem_effect, state.ReadEffect(0)}
+  if decrement and not _unsafe_no_write_effect:
+    effs.add(state.WriteEffect(0))
+  return [], effs
 
 def _semaphore_wait_pp_eqn(eqn: jax_core.JaxprEqn,
                              context: jax_core.JaxprPpContext,
@@ -1185,10 +1218,14 @@ def _semaphore_wait_pp_eqn(eqn: jax_core.JaxprEqn,
   return pp.concat(parts)
 jax_core.pp_eqn_rules[semaphore_wait_p] = _semaphore_wait_pp_eqn
 
-def _semaphore_wait_discharge_rule(ctx,
-                                   *flat_args,
-                                   args_tree,
-                                   decrement: bool):
+def _semaphore_wait_discharge_rule(
+    ctx,
+    *flat_args,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
+):
+  del _unsafe_no_write_effect
   [ref, transforms, value] = args_tree.unflatten(flat_args)
   sem_value = _transform_semaphore(ref, transforms, ctx.in_avals[0])
   value = value.astype(pallas_core.SEMAPHORE_INTERPRET_DTYPE)

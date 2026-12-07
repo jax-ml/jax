@@ -128,8 +128,7 @@ class BlockSizes:
     )
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "causal",
         "sm_scale",
@@ -1523,9 +1522,7 @@ def mha_reference_no_custom_vjp(
   return out
 
 
-@functools.partial(
-    jax.jit, static_argnames=["causal", "mask_value", "sm_scale"]
-)
+@jax.jit(static_argnames=["causal", "mask_value", "sm_scale"])
 @jax.default_matmul_precision("bfloat16")
 def mha_reference(
     q,
@@ -1604,8 +1601,7 @@ def _mha_reference_fwd(
   return out, (q, k, v, ab, segment_ids, out, l, m)
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "causal",
         "mask_value",

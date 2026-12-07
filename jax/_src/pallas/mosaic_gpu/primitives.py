@@ -2773,7 +2773,21 @@ def _tcgen05_mma_abstract_eval(acc, a, b, accumulate,
                                arrive,
                                scaled,
                                sparse):
-  del accumulate, acc_transforms_tree, a_transforms_tree, b_transforms_tree, barrier_transforms_tree
+  del accumulate, b_transforms_tree, barrier_transforms_tree
+
+  transforms_offset = int(arrive) + (2 if scaled else 0) + int(sparse)
+  acc_transforms_leaves, a_transforms_leaves, _ = util.split_list(
+      barrier_scales_and_transforms_leaves[transforms_offset:],
+      [acc_transforms_tree.num_leaves, a_transforms_tree.num_leaves],
+  )
+  acc = state.transform_type(
+      acc_transforms_tree.unflatten(acc_transforms_leaves), acc
+  )
+  a = state.transform_type(
+      a_transforms_tree.unflatten(a_transforms_leaves), a
+  )
+  assert isinstance(acc, state_types.AbstractRef)
+  assert isinstance(a, state_types.AbstractRef)
 
   if acc.memory_space != gpu_core.TMEM:
     raise ValueError("Accumulator must be a TMEM Ref.")
@@ -4339,7 +4353,7 @@ def _async_load_tmem_lowering_rule_wg(
   transform_avals = tree.unflatten(
       ctx.avals_in[1 : 1 + tree.num_leaves]
   )
-  x_tmem, _, transforms = lowering._handle_transforms(
+  x_tmem, transformed_aval, transforms = lowering._handle_transforms(
       ctx,
       x_aval,
       x_ref,
@@ -4354,7 +4368,10 @@ def _async_load_tmem_lowering_rule_wg(
     orig_reduce = reduce
     # Make sure we will interpret the reduction as unsigned, since we erase
     # signedness.
-    if isinstance(x_aval.dtype, jnp.unsignedinteger) and "abs" not in reduce:
+    if (
+        jnp.issubdtype(transformed_aval.dtype, jnp.unsignedinteger)
+        and "abs" not in reduce
+    ):
       reduce = "abs" + reduce  # type: ignore
     match reduce:
       case "min":
@@ -4955,7 +4972,10 @@ def _semaphore_signal_parallel_abstract_eval(*avals, args_tree):
         "Must signal int32 values, but got"
         f" {[aval.dtype for aval in value_avals]}"
     )
-  effs = set()
+  effs: set[jax_core.Effect] = {
+      pallas_primitives.sem_effect,
+      *(state.WriteEffect(i) for i in range(len(sem_avals))),
+  }
   for device_id in device_id_avals:
     if device_id is not None:
       device_id_flat_avals = tree_util.tree_leaves(device_id)
@@ -4990,6 +5010,17 @@ def _semaphore_signal_lowering_rule(
       raise NotImplementedError(f"Unhandled transforms for semaphore_signal_parallel: {sem_transforms}")
     transformed_sems.append(sem)
   del sems, transforms  # Use transformed_sems instead.
+  with lowering._wrap_in_custom_primitive_if_wg(ctx, []):
+    # TODO(apaszke): Narrow the scope from .sys to .gpu when the semaphore is local.
+    # We only signal the semaphore from a single lane, which does not guarantee
+    # anything about the state of the other three warps in the warpgroup (they
+    # might still be e.g. reading memory that someone will overwrite once they
+    # receive a signal).
+    if ctx.module_ctx.auto_barriers:
+      mgpu.utils.warpgroup_barrier()
+    mgpu_utils.fence_release_sys(
+        predicate=ctx.module_ctx.single_wg_lane_predicate
+    )
   for sem, value, device_id, device_id_aval in zip(
       transformed_sems, values, device_ids, device_id_avals, strict=True
   ):
@@ -5002,17 +5033,9 @@ def _semaphore_signal_lowering_rule(
     val = lowering._ir_constant(value, i32)
     with lowering._wrap_in_custom_primitive_if_wg(ctx, [sem, val]) as [sem, val]:
       sem_ptr = mgpu.utils.memref_ptr(sem)
-      # TODO(apaszke): Narrow the scope from .sys to .gpu when the semaphore is local.
-      # We only signal the semaphore from a single lane, which does not guarantee
-      # anything about the state of the other three warps in the warpgroup (they
-      # might still be e.g. reading memory that someone will overwrite once they
-      # receive a signal).
-      if ctx.module_ctx.auto_barriers:
-        mgpu.utils.warpgroup_barrier()
       mgpu_utils.SemaphoreRef(sem_ptr).signal(
           val, predicate=ctx.module_ctx.single_wg_lane_predicate, relaxed=True,
       )
-      mgpu_utils.fence_release_sys()
   return ()
 
 try_cluster_cancel_p = jax_core.Primitive('try_cluster_cancel')
@@ -5803,7 +5826,11 @@ def _semaphore_signal_multicast_abstract_eval(
   pallas_primitives.check_sem_avals(
       sem_aval, transform_avals, "semaphore_signal_multicast"
   )
-  return (), {pallas_core.comms_effect}
+  return (), {
+      pallas_primitives.sem_effect,
+      pallas_core.comms_effect,
+      state.WriteEffect(0),
+  }
 
 
 @lowering.register_lowering_rule(
@@ -5918,7 +5945,9 @@ def _semaphore_signal_lowering_rule(
     args_tree,
     device_id_type,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   i32 = ir.IntegerType.get_signless(32)
   sem, transforms, value, device_id, core_index = tree_util.tree_unflatten(
       args_tree, args
@@ -6031,7 +6060,9 @@ def _semaphore_wait_lowering_rule(
     args_tree,
     decrement: bool,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   sem_aval, transform_avals, *_ = tree_util.tree_unflatten(
       args_tree, ctx.avals_in
@@ -6151,6 +6182,8 @@ prod = functools.partial(_reduce, reduce_prod_p)
 
 
 get_barrier_semaphore_p = jax_core.Primitive("get_barrier_semaphore")
+get_barrier_semaphore_p.ref_primitive = True
+get_barrier_semaphore_p.ref_allocating = True
 
 
 @get_barrier_semaphore_p.def_abstract_eval

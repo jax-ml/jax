@@ -23,6 +23,7 @@ from jax._src import config
 from jax._src import core as jax_core
 from jax._src import hijax
 from jax._src import test_util as jtu
+from jax._src.lax import lax as lax_internal
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.pallas.fuser.fusible import disable_nested_fuse
 from jax.experimental.pallas import fuser
@@ -1297,6 +1298,183 @@ class FusibleCustomVJP3Test(jtu.JaxTestCase):
     loss = lambda v: jnp.sum(f(v))
     grad_x = jax.grad(loss)(x)
     np.testing.assert_allclose(grad_x, jnp.full_like(x, 3.0))
+
+
+class FusionEffectBoundaryTest(jtu.JaxTestCase):
+
+  def _set(self, ref, val):
+    ref[...] = val
+
+  def _fusible(self, ref=None, write_val=None):
+    @fuser.fusible
+    def f(x_fn, out_fn):
+      v = x_fn()
+      if ref is not None:
+        ref[...] = write_val(v)
+      return v if out_fn is None else out_fn(v)
+    return f
+
+  def test_stateful_fusible_passthrough_and_inplace_rmw(self):
+    x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+    z = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32)
+    f = self._fusible()
+
+    # Unused return of a stateful fusible must not be dropped.
+    ref = jax.new_ref(jnp.zeros(4, jnp.float32))
+    write_only = self._fusible(ref, lambda v: v + 10.0)
+    np.testing.assert_array_equal(
+        fuser.fuse(lambda a: (write_only(a), a + 1.0)[1])(x), x + 1.0)
+    np.testing.assert_array_equal(ref[...], x + 10.0)
+
+    # Passthrough outputs (both orders) and shared pure post-op.
+    o0, o1 = fuser.fuse(lambda a, b: (c := b + 1.0, f(a) + c))(x, z)
+    np.testing.assert_array_equal(o0, z + 1.0)
+    np.testing.assert_array_equal(o1, x + z + 1.0)
+    p0, p1 = fuser.fuse(lambda a, b: (f(a) + 2.0, b + 1.0))(x, z)
+    np.testing.assert_array_equal(p0, x + 2.0)
+    np.testing.assert_array_equal(p1, z + 1.0)
+
+    # In-place epilogue RMW and post-anchor read of a fusible-written Ref.
+    ref2 = jax.new_ref(z)
+    np.testing.assert_array_equal(
+        fuser.fuse(
+            lambda a: (s := ref2[...] * 2.0 + 1.0, y := f(a),
+                       self._set(ref2, s + y), y)[3])(x), x)
+    np.testing.assert_array_equal(ref2[...], z * 2.0 + 1.0 + x)
+
+    write_ref2 = self._fusible(ref2, lambda v: v + 5.0)
+    r0, r1 = fuser.fuse(lambda a: (write_ref2(a) + 1.0, ref2[...]))(x)
+    np.testing.assert_array_equal(r0, x + 1.0)
+    np.testing.assert_array_equal(r1, x + 5.0)
+
+  def test_invalid_effects_and_ref_hazards_rejected(self):
+    f = self._fusible()
+    x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+    ref, r_freeze = jax.new_ref(x), jax.new_ref(x)
+    view = ref.at[0:2]
+    clear_ref = self._fusible(ref, lambda _: jnp.zeros(4, jnp.float32))
+    sink = lax_internal.dce_sink_p.bind
+
+    with self.assertRaisesRegex(NotImplementedError, "producing Refs"):
+      fuser.fuse(lambda a: f(a) + jax.ref.freeze(jax.new_ref(a)))(x)
+
+    def _scratch(v):
+      return jax.ref.freeze(jax.new_ref(v + 1.0))
+
+    cases = (
+        (lambda a: (self._set(ref, ref[...] + 1.0), f(a))[1],
+         "must depend on an output"),
+        (lambda a: (s := ref[...], y := f(a), self._set(ref, y + 1.0),
+                    (y, s))[3],
+         "across an epilogue write"),
+        (lambda a: view[...] + clear_ref(a)[:2], "before a fusible"),
+        (lambda a: clear_ref(a) + (ref[...] + 1.0), "touched by the fusible"),
+        (lambda a: (y := clear_ref(a), self._set(ref, y + 1.0), y)[2],
+         "touched by the fusible"),
+        (lambda a: (y := f(a), jax.debug.callback(lambda _: None, y), y)[2],
+         "in the epilogue"),
+        (lambda a: f(jax.jit(_scratch)(a)), "before the fusible"),
+        (lambda a: jax.ref.freeze(r_freeze) + f(a), "before the fusible"),
+        (lambda a: (sink(a), f(a) + 1.0)[1], "before the fusible"),
+        (lambda a: (y := f(a), sink(a), y + 1.0)[2], "outside the epilogue"),
+    )
+    for fn, regex in cases:
+      with self.assertRaisesRegex(ValueError, regex):
+        fuser.fuse(fn)(x)
+
+  def test_passthrough_read_effect_does_not_leak_into_fusions(self):
+    ro_ref = jax.new_ref(jnp.array([7.0, 8.0, 9.0], jnp.float32))
+    seen_effects = []
+
+    @fuser.fusible
+    def probe(a_fn, out_fn):
+      seen_effects.append(jax.make_jaxpr(a_fn)().effects)
+      if out_fn is not None:
+        seen_effects.append(jax.make_jaxpr(out_fn)(a_fn.type).effects)
+      v = a_fn()
+      return v if out_fn is None else out_fn(v)
+
+    x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+    with config.enable_checks(True):
+      o0, o1 = fuser.fuse(
+          lambda a: (s := ro_ref[...], (probe(a) + 1.0, s))[1])(x)
+    np.testing.assert_array_equal(o0, x + 1.0)
+    np.testing.assert_array_equal(o1, jnp.array([7.0, 8.0, 9.0]))
+    self.assertGreaterEqual(len(seen_effects), 3)
+    for e in seen_effects:
+      self.assertEmpty(e)
+
+    ra, rb = jax.new_ref(x), jax.new_ref(x * 10.0)
+    f = self._fusible()
+    d0, d1 = fuser.fuse(
+        lambda a: (s := jax.jit(lambda: ra[...] + rb[...])(), y := f(a),
+                   self._set(rb, y + s), (y, ra[...]))[3])(x)
+    np.testing.assert_array_equal(d0, x)
+    np.testing.assert_array_equal(d1, x)
+    np.testing.assert_array_equal(rb[...], x * 12.0)
+
+  def test_empty_prefix_group_and_dce_effects(self):
+    x = jnp.ones(4, dtype=jnp.float32)
+    out_ref = jax.new_ref(jnp.zeros(4, dtype=jnp.float32))
+    sink = lax_internal.dce_sink_p.bind
+
+    def make_two_out(second):
+      @fuser.fusible(output_fusion_prefix=(True, True))
+      def two_out(a_fn, out_fn):
+        v, (o0, o1) = a_fn(), out_fn
+        s = second(v)
+        return (o0(v) if o0 else v), (o1(s) if o1 else s)
+      return two_out
+
+    two_empty = make_two_out(lambda _: ())
+    np.testing.assert_array_equal(
+        fuser.fuse(lambda a: (
+            y := two_empty(a)[0], self._set(out_ref, y + 1.0), y)[2])(x), x)
+    np.testing.assert_array_equal(out_ref[...], x + 1.0)
+
+    seen_no_dce = []
+    @fuser.fusible
+    def probe_no_dce(a_fn, out_fn):
+      v = a_fn()
+      if out_fn is None:
+        return v
+      seen_no_dce.append(any(
+          e.primitive is lax_internal.dce_sink_p
+          for e in jax.make_jaxpr(out_fn)(a_fn.type).eqns))
+      return out_fn(v)
+
+    self.assertEqual(
+        fuser.fuse(lambda a: (sink(probe_no_dce(a)), ())[1])(x), ())
+    self.assertEqual(seen_no_dce, [True])
+
+    two_arr = make_two_out(lambda v: v)
+    with self.assertRaisesRegex(ValueError, "Multiple output fusions"):
+      fuser.fuse(lambda a: (
+          (y := two_arr(a)), sink(y[0]), (y[0] + 2.0, y[1] + 3.0))[2])(x)
+
+    o0, o1 = fuser.fuse(
+        lambda a: jax.jit(lambda u, v: (u + 2.0, v + 3.0))(*two_arr(a)))(x)
+    np.testing.assert_array_equal(o0, x + 2.0)
+    np.testing.assert_array_equal(o1, x + 3.0)
+
+  def test_jit_unused_fusible_input_dce_before_split(self):
+    x, b = jnp.ones(4, dtype=jnp.float32), jnp.full(4, 2.0, dtype=jnp.float32)
+    f = self._fusible()
+    w_ref = jax.new_ref(jnp.zeros(4, dtype=jnp.float32))
+    pair = jax.jit(lambda u, v: (u + 1.0, v + 2.0))
+
+    with jax.checking_leaks(), config.enable_checks(True):
+      np.testing.assert_array_equal(
+          fuser.fuse(lambda a, c: pair(f(a), c)[1])(x, b), b + 2.0)
+      o1, o2 = fuser.fuse(lambda a, c: (pair(y := f(a), c)[1], y + 3.0))(x, b)
+      np.testing.assert_array_equal(o1, b + 2.0)
+      np.testing.assert_array_equal(o2, x + 3.0)
+      with self.assertRaisesRegex(
+          ValueError, "must depend on an output of the fusible"):
+        fuser.fuse(lambda a, c: (
+            y := f(a),
+            jax.jit(lambda u, v: (self._set(w_ref, v), u + 1.0)[1])(y, c),
+            y + 3.0)[2])(x, b)
 
 
 if __name__ == "__main__":
