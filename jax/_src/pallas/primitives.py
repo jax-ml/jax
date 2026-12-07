@@ -301,11 +301,23 @@ def _load_discharge_rule(ctx, *args_flat, args_tree, **_):
   return (None,) * len(ctx.in_avals), out
 
 
+class UnsafeMemoryEffect(effects.Effect):
+  pass
+
+
+unsafe_memory_effect = UnsafeMemoryEffect()
+effects.control_flow_allowed_effects.add_type(UnsafeMemoryEffect)
+effects.custom_derivatives_allowed_effects.add_type(UnsafeMemoryEffect)
+pallas_core.kernel_local_effects.add_type(UnsafeMemoryEffect)
+
+
 swap_p = jax_core.Primitive('masked_swap')
 
 
 @swap_p.def_effectful_abstract_eval
-def _swap_abstract_eval(*avals_flat, args_tree, **_):
+def _swap_abstract_eval(
+    *avals_flat, args_tree, _unsafe_no_write_effect: bool = False, **_
+):
   ref, transforms, val, mask = args_tree.unflatten(avals_flat)
   assert transforms is not None
   transformed_ref = pallas_core.TransformedRef(ref, transforms)
@@ -322,9 +334,14 @@ def _swap_abstract_eval(*avals_flat, args_tree, **_):
         f"Invalid dtype for `swap`. Ref dtype: {expected_output_dtype}. "
         f"Value dtype: {val.dtype}. "
     )
+  effs: set[effects.Effect] = (
+      {state.ReadEffect(0), unsafe_memory_effect}
+      if _unsafe_no_write_effect
+      else {state.WriteEffect(0)}
+  )
   return (
       jax_core.ShapedArray(expected_output_shape, expected_output_dtype),
-      {state.WriteEffect(0)},
+      effs,
   )
 
 
@@ -464,7 +481,8 @@ def load(x_ref_or_view, idx, *, mask=None, other=None, cache_modifier=None,
   )
 
 def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
-         _function_name="swap") -> jax_typing.Array:
+         _function_name="swap",
+         _unsafe_no_write_effect: bool = False) -> jax_typing.Array:
   """Swaps the value at the given index and returns the old value.
 
   See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
@@ -476,17 +494,21 @@ def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
       x_ref_or_view, idx, _function_name
   )
   args_flat, args_tree = tree_util.tree_flatten((x_ref, transforms, val, mask))
+  kwargs = {"_unsafe_no_write_effect": True} if _unsafe_no_write_effect else {}
   return swap_p.bind(
-      *args_flat, args_tree=args_tree, eviction_policy=eviction_policy
+      *args_flat, args_tree=args_tree, eviction_policy=eviction_policy,
+      **kwargs,
   )
 
-def store(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None) -> None:
+def store(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
+          _unsafe_no_write_effect: bool = False) -> None:
   """Stores a value at the given index.
 
   See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
   """
   _ = swap(x_ref_or_view, idx, val, mask=mask, eviction_policy=eviction_policy,
-           _function_name="store")
+           _function_name="store",
+           _unsafe_no_write_effect=_unsafe_no_write_effect)
 
 
 reciprocal_p = jax_core.Primitive("reciprocal")

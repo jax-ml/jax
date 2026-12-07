@@ -1309,7 +1309,8 @@ def load(ref: Ref, *, mask: Array | None = None) -> Array:
   return primitives.load(ref, None, mask=mask)
 
 
-def store(ref: Ref, val: Array, *, mask: Array | None = None) -> None:
+def store(ref: Ref, val: Array, *, mask: Array | None = None,
+          _unsafe_no_write_effect: bool = False) -> None:
   """Stores a value to the given ref.
 
   If ``mask`` is not specified, this function has the same semantics as
@@ -1319,8 +1320,11 @@ def store(ref: Ref, val: Array, *, mask: Array | None = None) -> None:
     ref: The ref to store to.
     val: The value to store.
     mask: An optional boolean mask specifying which indices to store.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on `ref`.
   """
-  return primitives.store(ref, None, val, mask=mask)
+  return primitives.store(ref, None, val, mask=mask,
+                          _unsafe_no_write_effect=_unsafe_no_write_effect)
 
 
 touch_p = jax_core.Primitive("add_dependency")

@@ -29,8 +29,10 @@ from jax._src import hijax
 from jax._src import test_util as jtu
 from jax._src import tpu_custom_call
 from jax._src.lib.mlir import ir
+from jax._src.pallas import primitives as pl_primitives
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.state import primitives as state_primitives
+from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.experimental.pallas import tpu as pltpu
@@ -87,6 +89,59 @@ def _tpu_custom_call_configs(lowered) -> list[dict[str, object]]:
 
   lowered.compiler_ir().operation.walk(visit)
   return configs
+
+
+class StoreSwapEffectTest(jtu.JaxTestCase):
+
+  @parameterized.product(
+      op=["pl_store", "pl_swap", "pltpu_store"],
+      no_write_effect=[False, True],
+  )
+  def test_unsafe_no_write_effect(self, op, no_write_effect):
+    ref_aval = pltpu.VMEM((8, 128), jnp.int32).get_ref_aval()
+    val_aval = jax_core.ShapedArray((8, 128), jnp.int32)
+
+    def body(ref, val):
+      if op == "pl_store":
+        pl_primitives.store(
+            ref, (), val, _unsafe_no_write_effect=no_write_effect
+        )
+      elif op == "pl_swap":
+        pl_primitives.swap(
+            ref, (), val, _unsafe_no_write_effect=no_write_effect
+        )
+      elif op == "pltpu_store":
+        pltpu.store(ref, val, _unsafe_no_write_effect=no_write_effect)
+      else:
+        raise ValueError(f"Unsupported op: {op}")
+
+    jaxpr = jax.make_jaxpr(body)(ref_aval, val_aval).jaxpr
+    ref, _ = jaxpr.invars
+    expected = (
+        {state_types.ReadEffect(ref), pl_primitives.unsafe_memory_effect}
+        if no_write_effect
+        else {state_types.WriteEffect(ref)}
+    )
+    self.assertSetEqual(jaxpr.effects, expected)
+
+  def test_unsafe_no_write_effect_store_executes(self):
+    if not jtu.is_device_tpu():
+      self.skipTest("Requires TPU device")
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    def kernel(x_ref, out_ref, scratch_ref):
+      pltpu.store(scratch_ref, x_ref[...] + 1, _unsafe_no_write_effect=True)
+      out_ref[...] = scratch_ref[...]
+
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            scratch_shapes=[pltpu.VMEM(x.shape, x.dtype)],
+        ),
+    )(x)
+    np.testing.assert_array_equal(out, x + 1)
 
 
 # TODO(rdyro): A temporary workaround to avoid flakiness.
