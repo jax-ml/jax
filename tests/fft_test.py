@@ -155,7 +155,11 @@ class FftTest(jtu.JaxTestCase):
     jnp_op = _get_fftn_func(jnp.fft, inverse, real)
     np_op = _get_fftn_func(np.fft, inverse, real)
     jnp_fn = lambda a: jnp_op(a, s=s, axes=axes, norm=norm)
-    np_fn = lambda a: np_op(a, s=s, axes=axes, norm=norm) if axes is None or axes else a
+    np_fn = lambda a: (
+        np_op(a, s=s, axes=axes, norm=norm)
+        if axes is None or axes
+        else (np.real(a) if inverse and real else a)
+    )
     # Numpy promotes to complex128 aggressively.
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, check_dtypes=False,
                             tol=1e-4)
@@ -174,9 +178,14 @@ class FftTest(jtu.JaxTestCase):
       jtu.check_grads(jnp_fn, args_maker(), order=2, atol=tol, rtol=tol)
 
     # check dtypes
-    dtype = jnp_fn(rng(shape, dtype)).dtype
-    expected_dtype = jnp.promote_types(float if inverse and real else complex, dtype)
-    self.assertEqual(dtype, expected_dtype)
+    x = rng(shape, dtype)
+    if inverse and real:
+      expected_dtype = dtypes.to_floating_dtype(dtypes.canonicalize_dtype(dtype))
+    else:
+      expected_dtype = dtypes.to_complex_dtype(dtypes.canonicalize_dtype(dtype))
+    self.assertEqual(jnp_fn(x).dtype, expected_dtype)
+    self.assertEqual(jnp_op(x, axes=(), norm=norm).dtype, expected_dtype)
+    self.assertEqual(jnp_op(x, s=(), axes=None, norm=norm).dtype, expected_dtype)
 
   def testIrfftnNonSymmetricOuterAxes(self):
     # https://github.com/jax-ml/jax/issues/29325

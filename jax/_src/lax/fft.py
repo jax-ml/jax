@@ -81,6 +81,10 @@ def fft(x, fft_type: FftType | str, fft_lengths: Sequence[int]):
     x = lax.convert_element_type(x, dtypes.to_complex_dtype(dtypes.dtype(x)))
   if len(fft_lengths) == 0:
     # XLA FFT doesn't support 0-rank.
+    if typ == FftType.RFFT:
+      return lax.convert_element_type(x, dtypes.to_complex_dtype(x.dtype))
+    elif typ == FftType.IRFFT:
+      return lax.real(x)
     return x
   fft_lengths = tuple(fft_lengths)
   return fft_p.bind(x, fft_type=typ, fft_lengths=fft_lengths)

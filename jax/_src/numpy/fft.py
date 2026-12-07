@@ -32,13 +32,12 @@ from jax._src.typing import Array, ArrayLike, DTypeLike
 Shape = Sequence[int]
 
 def _fft_norm(s: Array, func_name: str, norm: str) -> Array:
-  if norm == "backward":
-    return jnp.array(1)
-
   # Avoid potential integer overflow
   s, = promote_dtypes_inexact(s)
 
-  if norm == "ortho":
+  if norm == "backward":
+    return jnp.array(1, dtype=s.dtype)
+  elif norm == "ortho":
     return ufuncs.sqrt(reductions.prod(s)) if func_name.startswith('i') else 1/ufuncs.sqrt(reductions.prod(s))
   elif norm == "forward":
     return reductions.prod(s) if func_name.startswith('i') else 1/reductions.prod(s)
@@ -78,15 +77,16 @@ def _fft_core(func_name: str, fft_type: lax_fft.FftType, a: ArrayLike,
     arr = jnp.moveaxis(arr, orig_axes, axes)
 
   if s is not None:
-    in_s = list(arr.shape)
-    for axis, x in safe_zip(axes, s):
-      in_s[axis] = x
-    if fft_type == lax_fft.FftType.IRFFT:
-      in_s[-1] = (in_s[-1] // 2 + 1)
-    # Cropping
-    arr = arr[tuple(slice(s) for s in in_s)]
-    # Padding
-    arr = jnp.pad(arr, [(0, x-y) for x, y in zip(in_s, arr.shape)])
+    if s:
+      in_s = list(arr.shape)
+      for axis, x in safe_zip(axes, s):
+        in_s[axis] = x
+      if fft_type == lax_fft.FftType.IRFFT:
+        in_s[-1] = (in_s[-1] // 2 + 1)
+      # Cropping
+      arr = arr[tuple(slice(s) for s in in_s)]
+      # Padding
+      arr = jnp.pad(arr, [(0, x-y) for x, y in zip(in_s, arr.shape)])
   else:
     if fft_type == lax_fft.FftType.IRFFT:
       s = [arr.shape[axis] for axis in axes[:-1]]
