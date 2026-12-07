@@ -546,9 +546,11 @@ TEST_P(CollectiveCommandBufferTest,
     EXPECT_THAT(
         logs,
         Contains(HasSubstr("Using collective metadata address:")).Times(1));
-    EXPECT_THAT(logs, Contains(HasSubstr("FfiCreateLaunch for kernel: "
-                                         "multi_gpu_barrier_nccl_kernel"))
-                          .Times(expected_barrier_calls));
+    EXPECT_THAT(logs,
+                Contains(AllOf(HasSubstr("Add kernel node to a graph"),
+                               HasSubstr("kernel: "
+                                         "multi_gpu_barrier_nccl_kernel")))
+                    .Times(expected_barrier_calls));
     EXPECT_THAT(logs, Contains(HasSubstr("FfiCreateLaunch for kernel: "
                                          "kernel_mosaic_gpu_kernel"))
                           .Times(1));
