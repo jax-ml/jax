@@ -121,7 +121,7 @@ from jaxlib._jax import Device as Device  # noqa: F401
 from jaxlib import _profiler as _profiler  # noqa: F401
 from jaxlib import _profile_data as _profile_data  # noqa: F401
 _gpu_spec: ModuleType | None
-if jaxlib_extension_version >= 531:
+if jaxlib_extension_version >= 532:
   from jaxlib import _gpu_spec as _gpu_spec  # noqa: F401
 else:
   _gpu_spec = None
