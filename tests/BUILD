@@ -2595,7 +2595,13 @@ jax_multiplatform_test(
     srcs = ["scaled_matmul_stablehlo_test.py"],
     enable_backends = ["gpu"],
     shard_count = {
-        "gpu": 4,
+        "gpu": if_oss(
+            4,
+            google_value = select({
+                "//tools/cpp:asan_build": 10,  # Too slow under asan.
+                "//conditions:default": 4,
+            }),
+        ),
     },
     tags = [
         "multiaccelerator",
