@@ -1071,15 +1071,25 @@ class VectorSubcoreTest(PallasSCTest):
     with self.assertRaisesRegex(NotImplementedError, "must be in VMEM, got HBM"):
       kernel(x, indices)
 
-  def test_load_gather_1d(self):
+  @parameterized.parameters(False, True)
+  def test_load_gather_1d(self, use_core_memory_space):
     x = jnp.arange(self.num_lanes)
     indices = jax.random.permutation(
         jax.random.key(42), jnp.arange(self.num_lanes)
     )
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+    )
+    scratch = pltpu.VMEM.like(x)
+    if use_core_memory_space:
+      scratch = scratch @ mesh
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, indices_ref, o_ref):
-      o_ref[...] = plsc.load_gather(x_ref, [indices_ref[...]])
+    @self.vector_subcore_kernel(
+        out_shape=x, mesh=mesh, scratch_shapes=[scratch]
+    )
+    def kernel(x_ref, indices_ref, o_ref, scratch_ref):
+      scratch_ref[...] = x_ref[...]
+      o_ref[...] = plsc.load_gather(scratch_ref, [indices_ref[...]])
 
     np.testing.assert_array_equal(kernel(x, indices), x[indices])
 

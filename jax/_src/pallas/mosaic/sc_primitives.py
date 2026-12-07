@@ -301,12 +301,12 @@ def _gather_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if tref_aval.memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
-        f"Gather only supports loading from VMEM, got {tref_aval.memory_space}"
+        f"Gather only supports loading from VMEM, got {memory_space}"
     )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
@@ -387,19 +387,10 @@ def _scatter_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if isinstance(tref_aval.memory_space, pallas_core.CoreMemorySpace):
-    if not isinstance(tref_aval.memory_space.mesh, sc_core.VectorSubcoreMesh):
-      raise ValueError(
-          "Scatter only supports VectorSubcoreMesh, got"
-          f" {type(tref_aval.memory_space.mesh)}"
-      )
-    memory_space = tref_aval.memory_space.memory_space
-  else:
-    memory_space = tref_aval.memory_space
-  if memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
         f"Scatter only supports storing to VMEM, got {memory_space}"
     )
