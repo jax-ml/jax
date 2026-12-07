@@ -48,6 +48,11 @@ class LayoutInTypesTest(jtu.JaxTestCase):
         not jtu.is_cuda_compute_capability_at_least("8.0")):
       self.skipTest("Can only run on compute capability >= 8.0")
 
+    device = jax.sharding.AbstractDevice(
+      device_kind='NVIDIA H100 80GB HBM3', platform='gpu', num_cores=1
+    )
+    self.abs_mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+
   def test_elementwise_layout_is_propagated(self):
     arr1 = jnp.arange(64 * 8, dtype=jnp.float32).reshape(64, 8)
     arr2 = jnp.arange(64 * 8, dtype=jnp.float32).reshape(64, 8)
@@ -73,9 +78,12 @@ class LayoutInTypesTest(jtu.JaxTestCase):
         plgpu.store(o_gmem, o_val, optimized=False)
       return plgpu.kernel(add, out_type=jax.typeof(x))(x, y)
 
-    f.trace(arr1, arr2)
     if jtu.device_under_test() == "gpu":
+      f.trace(arr1, arr2)
       f(arr1, arr2)
+    else:
+      with jax.sharding.use_abstract_mesh(self.abs_mesh):
+        f.trace(arr1, arr2)
 
   def test_invalid_layout_assignment_raises(self):
     arr1 = jnp.arange(64 * 128, dtype=jnp.bfloat16).reshape(64, 128)
@@ -106,7 +114,11 @@ class LayoutInTypesTest(jtu.JaxTestCase):
       )(x, y)
 
     with self.assertRaisesRegex(ValueError, "Failed to infer layouts"):
-      f.trace(arr1, arr2)
+      if jtu.device_under_test() == "gpu":
+        f.trace(arr1, arr2)
+      else:
+        with jax.sharding.use_abstract_mesh(self.abs_mesh):
+          f.trace(arr1, arr2)
 
   def test_mma_layout_is_propagated(self):
     arr1 = jnp.arange(64 * 128, dtype=jnp.bfloat16).reshape(64, 128)
@@ -143,7 +155,11 @@ class LayoutInTypesTest(jtu.JaxTestCase):
           out_type=jax.ShapeDtypeStruct((x.shape[0], y.shape[1]), jnp.float32),
       )(x, y)
 
-    f.trace(arr1, arr2)
+    if jtu.device_under_test() == "gpu":
+      f.trace(arr1, arr2)
+    else:
+      with jax.sharding.use_abstract_mesh(self.abs_mesh):
+        f.trace(arr1, arr2)
 
 
 if __name__ == "__main__":
