@@ -595,7 +595,7 @@ class NdLoopLoweringTest(jtu.JaxTestCase):
         ],
     )
     exp = export.export(jax.jit(program), platforms=("cpu", "tpu"))(x)
-    if _can_run_tpu_pipeline():
+    if jtu.test_device_matches(["cpu", "tpu"]) and _can_run_tpu_pipeline():
       self.assertAllClose(exp.call(x), x * 2.0)
 
 
