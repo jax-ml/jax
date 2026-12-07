@@ -335,6 +335,7 @@ class PrngTest(jtu.JaxTestCase):
       mode=["low", "high", "highest"],
       dtype=[np.float64, np.complex128],
   )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
   def testNormalExplicitX64DtypeAllow(self, mode, dtype):
     # https://github.com/jax-ml/jax/issues/42818
     # https://github.com/jax-ml/jax/issues/42925
@@ -349,6 +350,7 @@ class PrngTest(jtu.JaxTestCase):
   @jtu.sample_product(
       mode=["low", "high"],
   )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
   def testTruncatedNormalExplicitX64DtypeAllow(self, mode):
     # https://github.com/jax-ml/jax/issues/42925
     key = jax.random.key(0)
