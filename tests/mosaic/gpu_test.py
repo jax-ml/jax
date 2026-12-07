@@ -2248,6 +2248,47 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         out_jax_dtype=jnp.float32,
     )
 
+  @parameterized.product(
+      in_jax_dtype=(jnp.float16, jnp.float8_e4m3fn),
+      k_instrs=(1, 3, 5),
+      lhs_swizzle=(64, 128),
+      rhs_swizzle=(64, 128),
+  )
+  def test_mma_k_not_multiple_of_swizzle(
+      self, in_jax_dtype, k_instrs, lhs_swizzle, rhs_swizzle
+  ):
+    # K only needs to be a multiple of the instruction K. This is only
+    # observable with M- and N-fastest operands: K-fastest operands are tiled by
+    # the swizzle along K, so their K is always a multiple of the swizzle.
+    # On sm_107f, FP8 MMAs mix K=64 and K=32 steps (see `tcgen05.mma`).
+    self._basic_mma_test(
+        m=128,
+        n=256,
+        k_steps=None,
+        k=k_instrs * 32 // jnp.dtype(in_jax_dtype).itemsize,
+        swizzle=None,
+        lhs_swizzle=lhs_swizzle,
+        rhs_swizzle=rhs_swizzle,
+        lhs_transpose=True,  # M-fastest.
+        rhs_transpose=False,  # N-fastest.
+        in_jax_dtype=in_jax_dtype,
+        out_jax_dtype=jnp.float32,
+    )
+
+  def test_mma_k_not_multiple_of_instr_k(self):
+    with self.assertRaisesRegex(ValueError, "K must be a multiple of 16"):
+      self._basic_mma_test(
+          m=128,
+          n=128,
+          k_steps=None,
+          k=24,
+          swizzle=128,
+          lhs_transpose=True,  # M-fastest.
+          rhs_transpose=False,  # N-fastest.
+          in_jax_dtype=jnp.float16,
+          out_jax_dtype=jnp.float32,
+      )
+
   def _basic_mma_test(
       self,
       m,
@@ -2262,6 +2303,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       lhs_transpose_tiles=False,
       lhs_swizzle=None,
       rhs_swizzle=None,
+      k=None,
   ):
     if lhs_swizzle is None:
       lhs_swizzle = swizzle
@@ -2275,7 +2317,10 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
 
     in_mlir_dtype = utils.dtype_to_ir_type(in_jax_dtype)
     swizzle_elems = swizzle // bytewidth(in_mlir_dtype)
-    k = swizzle_elems * k_steps
+    # K is either given explicitly or as a number of swizzle-sized steps.
+    assert (k is None) != (k_steps is None)
+    if k is None:
+      k = swizzle_elems * k_steps
     lhs_tiling = (8, lhs_swizzle // bytewidth(in_mlir_dtype))
     rhs_tiling = (8, rhs_swizzle // bytewidth(in_mlir_dtype))
 
