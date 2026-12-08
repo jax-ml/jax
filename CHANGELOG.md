@@ -69,6 +69,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
+  * The derivative of {func}`jax.lax.rsqrt` no longer returns `-inf` for small
+    `float16` inputs or `-0.0` for large ones; it now divides by `x` last so no
+    intermediate leaves the `float16` range ({jax-issue}`#43279`).
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.

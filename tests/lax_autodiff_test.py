@@ -1586,6 +1586,25 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     self.assertAllClose(g32, jnp.float32(1e-25), rtol=1e-5)
     self.assertAllClose(t32, jnp.float32(1e-25), rtol=1e-5)
 
+  @parameterized.parameters(
+      # Small x: ans / x = x ** -1.5 overflows float16.
+      (2.0**-11, 1.0, -46336.0),
+      # Large x with a large (mixed-precision style) cotangent: the old
+      # -0.5 * (ans / x) rounded to zero before the cotangent was applied.
+      (65504.0, 16384.0, -0.000488758),
+  )
+  def testRsqrtDerivativesFloat16(self, x, g, expected):
+    # https://github.com/jax-ml/jax/issues/43279
+    x = jnp.float16(x)
+    g = jnp.float16(g)
+    expected = np.float16(expected)
+    _, jvp_out = jax.jvp(lax.rsqrt, (x,), (g,))
+    vjp_out, = jax.vjp(lax.rsqrt, x)[1](g)
+    jit_vjp_out, = jax.jit(lambda x, g: jax.vjp(lax.rsqrt, x)[1](g))(x, g)
+    for out in (jvp_out, vjp_out, jit_vjp_out):
+      self.assertTrue(np.isfinite(out))
+      self.assertAllClose(out, expected, rtol=2e-3, atol=0)
+
   @parameterized.parameters(lax.asinh, lax.acosh)
   @jtu.skip_on_devices("tpu")
   def testAsinhAcoshGradLargeValuesFloat64(self, fn):
