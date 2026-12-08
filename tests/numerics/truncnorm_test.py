@@ -1112,6 +1112,14 @@ class TruncnormDensityGradTest(jtu.JaxTestCase):
         (5.0, -np.inf, np.inf),
     ]
 
+    # d(cdf)/db = -phi(b) * F / P(a, b) squares 1 / (1 + ratio); on TPU v5p
+    # float32, the -1 ULP reciprocal at (0.05, -1.0, 2.0) amplifies to 4.97 ULP
+    # (and symmetrically for sf).
+    cdf_grad_max_ulp = (
+        5.0
+        if dtype == f32 and jtu.is_device_tpu(version=5, variant="p")
+        else 4.5
+    )
     for fn, mp_fn, max_ulp in (
         (truncnorm.logpdf, _mpmath_logpdf, 2.0),
         # d(pdf)/d{a,b} = +/-pdf(z) * pdf(bound) combines 1/P^2 with two exp
@@ -1119,8 +1127,8 @@ class TruncnormDensityGradTest(jtu.JaxTestCase):
         (truncnorm.pdf, _mpmath_pdf, 5.5),
         (truncnorm.logcdf, _mpmath_logcdf, 4.5 if dtype == f32 else 4.0),
         (truncnorm.logsf, _mpmath_logsf, 4.5 if dtype == f32 else 4.0),
-        (truncnorm.cdf, _mpmath_cdf, 4.5),
-        (truncnorm.sf, _mpmath_sf, 4.5),
+        (truncnorm.cdf, _mpmath_cdf, cdf_grad_max_ulp),
+        (truncnorm.sf, _mpmath_sf, cdf_grad_max_ulp),
     ):
       _check_grads_ulp(self, fn, _mp_grads(mp_fn), xab, dtype, max_ulp)
 
