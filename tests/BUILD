@@ -1386,6 +1386,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",
+            "nomsan",  # Times out under msan.
         ],
         "gpu": [
             "noasan",  # Times out under asan.
