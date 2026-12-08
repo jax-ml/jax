@@ -2230,6 +2230,11 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     n=[1, 4, 5, 20, 50, 100],
     dtype=float_types + complex_types,
   )
+  # TODO(phawkins): Remove when minimum SciPy >= 2.0.0 (scipy/scipy#26590).
+  @jtu.ignore_warning(
+      category=DeprecationWarning,
+      message=r"numpy\.isfortran is deprecated",
+  )
   def testExpmFrechet(self, n, dtype):
     rng = jtu.rand_small(self.rng())
     if dtype == np.float64 or dtype == np.complex128:
@@ -2415,6 +2420,11 @@ class ScipyLinalgTest(jtu.JaxTestCase):
   # funm uses jax.scipy.linalg.schur which is implemented for a CPU
   # backend only, so tests on GPU and TPU backends are skipped here
   @jtu.run_on_devices("cpu")
+  # TODO(phawkins): Remove when minimum SciPy >= 2.0.0 (scipy/scipy#26590).
+  @jtu.ignore_warning(
+      category=DeprecationWarning,
+      message=r"numpy\.isfortran is deprecated",
+  )
   def testFunm(self, shape, dtype, disp):
 
     def func(x):

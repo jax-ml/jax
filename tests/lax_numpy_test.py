@@ -7703,7 +7703,7 @@ class NumpySignaturesTest(jtu.JaxTestCase):
     unsupported_params = {
       'arange': ['start_or_stop', 'like'],
       'array': ['ndmax', 'like', 'subok'],
-      'argpartition': ['kind', 'order'],
+      'argpartition': ['kind', 'order', 'descending'],
       'asarray': ['like'],
       'broadcast_to': ['subok'],
       'clip': ['kwargs', 'out'],
@@ -7733,7 +7733,7 @@ class NumpySignaturesTest(jtu.JaxTestCase):
       'nanquantile': ['interpolation'],
       'ones': ['order', 'like'],
       'ones_like': ['subok', 'order'],
-      'partition': ['kind', 'order'],
+      'partition': ['kind', 'order', 'descending'],
       'percentile': ['interpolation'],
       'promote_types': ['type1', 'type2'],
       'quantile': ['interpolation'],
