@@ -737,10 +737,7 @@ class ShardMapFusionBlockContainmentTest(jtu.JaxTestCase):
           (8,),
           P("x"),
           lambda y: y.sum(keepdims=True),
-          (
-              "Scalar prefetch values in a fusion cannot depend on the fusion"
-              " inputs"
-          ),
+          "unblocked value .* is sharded",
       ),
       (
           "2d_sharded_axis",

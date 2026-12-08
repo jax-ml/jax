@@ -254,11 +254,44 @@ class UsageRuleContext:
   prim: core.Primitive
   avals_in: tuple[ShapedAbstractValue, ...]
   avals_out: tuple[ShapedAbstractValue, ...]
+  prefetchable_in: tuple[bool, ...]
 
 
-def compute_usage(jaxpr: core.Jaxpr, jaxpr_out_usages):
+def _is_scalar_array_aval(aval: core.AbstractValue) -> bool:
+  return (
+      isinstance(aval, core.ShapedArray)
+      and not aval.shape
+      and (jnp.issubdtype(aval.dtype, jnp.number) or aval.dtype == jnp.bool_)
+  )
+
+
+def compute_usage(
+    jaxpr: core.Jaxpr,
+    jaxpr_out_usages,
+    *,
+    prefetchable_invars: set[core.Var] | None = None,
+):
   # TODO(sharadmv): maybe simplify this by only identifying scalar prefetch
   # and then DCEing it out.
+  # Vars derivable solely from scalar constvars or literals can be hoisted as
+  # SCALAR_PREFETCH; vars depending on fusion invars or non-scalar arrays must
+  # stay REGULAR.
+  prefetchable: set[core.Var] = {
+      v for v in jaxpr.constvars if _is_scalar_array_aval(v.aval)
+  }
+  if prefetchable_invars:
+    prefetchable |= prefetchable_invars
+  for eqn in jaxpr.eqns:
+    if (
+        not eqn.effects
+        and all(
+            isinstance(v, core.Literal) or v in prefetchable for v in eqn.invars
+        )
+        and all(_is_scalar_array_aval(v.aval) for v in eqn.outvars)
+        and all(not sub.constvars for sub in core.jaxprs_in_params(eqn.params))
+    ):
+      prefetchable.update(eqn.outvars)
+
   usage_env: dict[core.Atom, set[Usage]] = {}
 
   def read_usage_env(atom: core.Atom) -> set[Usage]:
@@ -282,6 +315,10 @@ def compute_usage(jaxpr: core.Jaxpr, jaxpr_out_usages):
           prim=eqn.primitive,
           avals_in=tuple(v.aval for v in eqn.invars),
           avals_out=tuple(v.aval for v in eqn.outvars),
+          prefetchable_in=tuple(
+              isinstance(v, core.Literal) or v in prefetchable
+              for v in eqn.invars
+          ),
       )
       if eqn.primitive.multiple_results:
         in_usages = rule(usage_rule_ctx, out_usages, **eqn.params)
@@ -611,6 +648,23 @@ def _block_specs_equal(
   )
 
 
+def _trace_index_map(
+    idx_map, arg_avals, sp_avals, pid_avals, extra_avals, *, preselected: bool
+):
+  """Traces `idx_map` on placeholders, preserving `_SpEnv` without checks."""
+  def traced(idxs, scalar_prefetch, program_ids, extra_indices):
+    with _sp_context(
+        *scalar_prefetch,
+        program_ids=program_ids,
+        extra_indices=extra_indices,
+        preselected=preselected,
+        skip_checkify=True,
+    ):
+      return idx_map(*idxs)
+
+  return jax.make_jaxpr(traced)(arg_avals, sp_avals, pid_avals, extra_avals)
+
+
 def _compare_index_transforms(
     idx_map1,
     idx_map2,
@@ -635,32 +689,20 @@ def _compare_index_transforms(
       else None
   )
 
-  # An index map may read the scalar prefetch, program_ids, or extra_indices;
-  # trace it on placeholders.
-  def to_jaxpr(idx_map):
-    def traced(idxs, scalar_prefetch, program_ids, extra_indices):
-      # `None` marks a block index that is always 0 (see `_block_idxs_avals`).
-      idxs = tuple(
-          None if idx is None else tuple(0 if i is None else i for i in idx)
-          for idx in idxs
-      )
-      with _sp_context(
-          *scalar_prefetch,
-          program_ids=program_ids,
-          extra_indices=extra_indices,
-          preselected=preselected,
-          skip_checkify=True,
-      ):
-        return idx_map(*idxs)
+  # `None` marks a block index that is always 0 (see `_block_idxs_avals`).
+  def _wrap(idx_map):
+    return lambda *idxs: idx_map(*(
+        None if idx is None else tuple(0 if i is None else i for i in idx)
+        for idx in idxs
+    ))
 
-    return jax.make_jaxpr(traced)(
-        block_idxs_avals,
-        scalar_prefetch_avals,
-        program_ids_avals,
-        extra_indices_avals,
+  def _trace(idx_map):
+    return _trace_index_map(
+        _wrap(idx_map), block_idxs_avals, scalar_prefetch_avals,
+        program_ids_avals, extra_indices_avals, preselected=preselected,
     )
 
-  return fuser_utils.compare_jaxprs(to_jaxpr(idx_map1), to_jaxpr(idx_map2))
+  return fuser_utils.compare_jaxprs(_trace(idx_map1), _trace(idx_map2))
 
 
 def _block_idxs_avals(
@@ -2880,9 +2922,11 @@ def _broadcast_in_dim_usage_rule(ctx, used_out: set[Usage], **params):
   if Usage.SCALAR_PREFETCH in used_out:
     raise NotImplementedError('scalar prefetch not supported yet')
   elif Usage.REGULAR in used_out:
+    (in_aval,) = ctx.avals_in
+    (is_prefetchable,) = ctx.prefetchable_in
     return [
         {Usage.SCALAR_PREFETCH}
-        if not ctx.avals_in[0].shape
+        if not in_aval.shape and is_prefetchable
         else {Usage.REGULAR}
     ]
   else:
@@ -3557,11 +3601,17 @@ def _reduce_sum_eval_rule(
 
 @register_usage_rule(pjit.jit_p)
 def _call_jaxpr_usage_rule(
-    ctx: UsageRuleContext, used_out: list[set[Usage]], *, jaxpr: core.Jaxpr, **_
+    ctx: UsageRuleContext,
+    used_out: Sequence[set[Usage]],
+    *,
+    jaxpr: core.Jaxpr,
+    prefetchable_in: Sequence[bool] | None = None,
+    **_,
 ):
-  del ctx
-  read_usage_env = compute_usage(jaxpr, used_out)
-  return util.safe_map(read_usage_env, jaxpr.invars)
+  pref_in = ctx.prefetchable_in if prefetchable_in is None else prefetchable_in
+  pref = {v for v, p in zip(jaxpr.invars, pref_in, strict=True) if p}
+  read_env = compute_usage(jaxpr, used_out, prefetchable_invars=pref)
+  return util.safe_map(read_env, jaxpr.invars)
 
 
 @register_usage_rule(custom_derivatives.custom_jvp_call_p)
@@ -3595,12 +3645,18 @@ def _custom_call_hi_primitive_usage_rule(
     _prim,
 ):
   if isinstance(_prim, (hijax.CustomVJPTraced, hijax.CustomJVPTraced)):
-    in_usages = _call_jaxpr_usage_rule(ctx, used_out, jaxpr=_prim.traced.jaxpr)
     num_consts, num_fwd_consts = _hi_custom_ad_const_counts(_prim)
-    if num_fwd_consts:
-      fwd_pad = [set() for _ in range(num_fwd_consts)]
-      return [*in_usages[:num_consts], *fwd_pad, *in_usages[num_consts:]]
-    return in_usages
+    # CustomVJPTraced invars are (*consts, *fwd_consts, *args), while
+    # _prim.traced.jaxpr.invars omits fwd_consts.
+    prefetchable_in = (
+        *ctx.prefetchable_in[:num_consts],
+        *ctx.prefetchable_in[num_consts + num_fwd_consts :],
+    )
+    in_usages = _call_jaxpr_usage_rule(
+        ctx, used_out, jaxpr=_prim.traced.jaxpr, prefetchable_in=prefetchable_in
+    )
+    fwd_pad = [set() for _ in range(num_fwd_consts)]
+    return [*in_usages[:num_consts], *fwd_pad, *in_usages[num_consts:]]
   return [set().union(*used_out)] * len(ctx.avals_in)
 
 
@@ -4623,6 +4679,52 @@ def _broadcast_in_dim_push_rule(
   )
 
 
+def _push_identical_indices(
+    block_specs: Sequence[pallas_core.BlockSpec],
+    avals_in: Sequence[ShapedAbstractValue],
+    args: Sequence[Any],
+    op_name: str,
+):
+  """Proves all input index_maps are equivalent and returns shared indices."""
+  def _zero_map(*_):
+    return (0,) * len(avals_in[0].shape)
+
+  def _norm_i32(x):
+    if (
+        isinstance(x, (int, np.integer, jax.Array))
+        and not isinstance(x, (bool, np.bool_))
+    ):
+      return jnp.int32(x)
+    return x
+
+  index_maps = [
+      _zero_map if bs.index_map is None else bs.index_map for bs in block_specs
+  ]
+  first_map = index_maps[0]
+  if any(m != first_map for m in index_maps[1:]):
+    sp = _get_scalar_prefetch() or ()
+    arg_avals, sp_avals = (jax.tree.map(core.typeof, x) for x in (args, sp))
+    pid_avals = jax.tree.map(core.typeof, _sp_env.program_ids)
+    extra_avals = jax.tree.map(core.typeof, _sp_env.extra_indices)
+
+    def _to_jaxpr(imap):
+      return _trace_index_map(
+          lambda *a: jax.tree.map(_norm_i32, imap(*a)), arg_avals, sp_avals,
+          pid_avals, extra_avals, preselected=_sp_env.preselected,
+      )
+
+    first_jaxpr = _to_jaxpr(first_map)
+    if not all(
+        m == first_map or fuser_utils.compare_jaxprs(first_jaxpr, _to_jaxpr(m))
+        for m in index_maps[1:]
+    ):
+      raise ValueError(
+          f'Cannot statically prove that all input blocks to {op_name} are'
+          ' the same.'
+      )
+  return list(first_map(*args))
+
+
 @register_push_block_spec_rule(lax.concatenate_p)
 def _concatenate_push_rule(
     ctx: PushRuleContext,
@@ -4630,37 +4732,41 @@ def _concatenate_push_rule(
     dimension: int,
 ):
   avals_in = ctx.avals_in
+  if any(
+      bs is pallas_core.no_block_spec or bs.block_shape is None
+      for bs in block_specs
+  ):
+    return pallas_core.no_block_spec
   block_shapes = [
       pallas_core._canonicalize_block_shape(block_spec.block_shape)
       for block_spec in block_specs
   ]
-  # We only support concatenation if the entirety of the concat dimension is blocked.
-  assert all(hasattr(aval_in, 'shape') for aval_in in avals_in)
+  # We only support concatenation if the entirety of the concat dimension is
+  # blocked and all non-concat axes have matching block shapes.
   if not all(
-      block_shape[dimension] == pallas_core.Blocked(avals_in.shape[dimension])
-      for block_shape, avals_in in zip(block_shapes, avals_in)
+      block_shape[dimension] == pallas_core.Blocked(aval_in.shape[dimension])
+      for block_shape, aval_in in zip(block_shapes, avals_in, strict=True)
   ):
     raise NotImplementedError(
         f'concatenate not supported yet: {block_shapes=}, {avals_in=}'
     )
-  def _new_index_map(*args):
-    all_indices = [block_spec.index_map(*args) for block_spec in block_specs]
-    # This is a very important check. We cannot actually construct a single BlockSpec
-    # for the output of concatenate if the indices are not identical across all the
-    # inputs. This is not something we can always enforce statically, but to be conservative
-    # we apply a very aggressive check. We can consider relaxing this later.
-    if not all(
-        (all_indices[0][i] is all_indices[j][i])
-        for i in range(len(all_indices[0]))
-        for j in range(len(all_indices))
-    ):
-      raise ValueError(
-          'Cannot statically prove that all input blocks to concatenate are the'
-          ' same.'
+  first_shape = block_shapes[0]
+  if not all(
+      _block_shapes_equal(
+          util.tuple_update(bs, dimension, first_shape[dimension]), first_shape
       )
-    # If all block indices are the same, we are materializing the full concatenation along
-    # the concat dimension, so we use index 0.
-    base_indices = list(all_indices[0])
+      for bs in block_shapes[1:]
+  ):
+    raise ValueError(
+        'Cannot push block specs with different block shapes on non-concat'
+        f' axes through concatenate: {[bs.block_shape for bs in block_specs]}'
+    )
+
+  def _new_index_map(*args):
+    base_indices = _push_identical_indices(
+        block_specs, avals_in, args, 'concatenate'
+    )
+    # Full concat axis is materialized in the block, so its index is 0.
     base_indices[dimension] = 0
     return tuple(base_indices)
 
@@ -4673,7 +4779,12 @@ def _concatenate_push_rule(
       for block_shape in block_shapes
   )
   return block_specs[0].replace(
-      block_shape=tuple(new_block_shape), index_map=_new_index_map
+      block_shape=tuple(new_block_shape),
+      index_map=(
+          None
+          if all(bs.index_map is None for bs in block_specs)
+          else _new_index_map
+      ),
   )
 
 
@@ -4781,20 +4892,7 @@ def _stack_push_rule(
     )
 
   def _new_index_map(*args):
-    all_indices = [
-        (0,) * len(aval.shape) if bs.index_map is None else bs.index_map(*args)
-        for bs, aval in zip(block_specs, avals_in, strict=True)
-    ]
-    if not all(
-        (all_indices[0][i] is all_indices[j][i])
-        for i in range(len(all_indices[0]))
-        for j in range(len(all_indices))
-    ):
-      raise ValueError(
-          'Cannot statically prove that all input blocks to stack are the'
-          ' same.'
-      )
-    base_indices = list(all_indices[0])
+    base_indices = _push_identical_indices(block_specs, avals_in, args, 'stack')
     base_indices.insert(axis, 0)
     return tuple(base_indices)
 

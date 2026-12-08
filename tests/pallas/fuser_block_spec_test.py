@@ -4439,6 +4439,115 @@ class PushBlockSpecTest(parameterized.TestCase):
     self.assertEqual(out_block_spec.block_shape, (128, 2))
     self.assertEqual(out_block_spec.index_map(3), (3, 0))
 
+    # Distinct closures with identical arithmetic (concatenate, jnp.stack, and
+    # direct lax.stack_p), 0 vs jnp.int32(0), index_map=None, and pytree args.
+    cat_fn = lambda a, b: jnp.concatenate([a, b], axis=0)
+    x2_type = jax.ShapeDtypeStruct((4, 128), jnp.float32)
+    s_type = jax.ShapeDtypeStruct((256,), jnp.float32)
+    cat_spec = block_spec_lib.push_block_spec(
+        cat_fn,
+        pl.BlockSpec((4, 64), lambda i, j: (0, j + 1)),
+        pl.BlockSpec((4, 64), lambda i, j: (jnp.int32(0), j + 1)),
+        grid_len=2,
+    )(x2_type, x2_type)
+    self.assertEqual(cat_spec.block_shape, (8, 64))
+    self.assertEqual(cat_spec.index_map(0, 1), (0, 2))
+    for stack_fn in (
+        lambda a, b: jnp.stack([a, b], axis=0),
+        lambda a, b: lax.stack_p.bind(a, b, axis=0),
+    ):
+      s_spec = block_spec_lib.push_block_spec(
+          stack_fn, pl.BlockSpec((64,), lambda i: (i + 1,)),
+          pl.BlockSpec((64,), lambda i: (i + 1,)), grid_len=1,
+      )(s_type, s_type)
+      self.assertEqual(
+          (s_spec.block_shape, s_spec.index_map(2)), ((2, 64), (0, 3))
+      )
+    self.assertIsNone(
+        block_spec_lib.push_block_spec(
+            cat_fn, pl.BlockSpec((4, 64)), pl.BlockSpec((4, 64))
+        )(x2_type, x2_type).index_map
+    )
+    for eq_map in (
+        lambda i, j: (0, 0), lambda i, j: (jnp.int32(0), jnp.int32(0)),
+    ):
+      mixed = block_spec_lib.push_block_spec(
+          cat_fn, pl.BlockSpec((4, 64)), pl.BlockSpec((4, 64), eq_map)
+      )(x2_type, x2_type)
+      self.assertEqual(mixed.index_map(0, 1), (0, 0))
+    pytree_spec = block_spec_lib.push_block_spec(
+        cat_fn, pl.BlockSpec((4, 64), lambda i, j, *_: (0, j + 1)),
+        pl.BlockSpec((4, 64), lambda i, j, *_: (0, j + 1)),
+    )(x2_type, x2_type)
+    self.assertEqual(pytree_spec.index_map(0, 1, (), ((),)), (0, 2))
+    ds_spec = block_spec_lib.push_block_spec(
+        cat_fn,
+        pl.BlockSpec((4, pl.BoundedSlice(64)), lambda i, j: (0, pl.ds(j, 64))),
+        pl.BlockSpec((4, pl.BoundedSlice(64)), lambda i, j: (0, pl.ds(j, 64))),
+        grid_len=2,
+    )(x2_type, x2_type)
+    self.assertEqual(ds_spec.index_map(0, 1), (0, pl.ds(1, 64)))
+
+    # Mismatched closures/shapes, stack_p index_map=None, and no_block_spec.
+    for fn_b, t_b, bs0, bs1, g_b, args_b in (
+        (cat_fn, x2_type, pl.BlockSpec((4, 64), lambda i, j: (0, j + 1)),
+         pl.BlockSpec((4, 64), lambda i, j: (0, 2 * j)), 2, (0, 1)),
+        (lambda a, b: lax.stack_p.bind(a, b, axis=0), s_type,
+         pl.BlockSpec((64,)), pl.BlockSpec((64,), lambda i: (i + 1,)), 1, (0,)),
+    ):
+      bad = block_spec_lib.push_block_spec(
+          fn_b, bs0, bs1, grid_len=g_b
+      )(t_b, t_b)
+      with self.assertRaisesRegex(ValueError, 'Cannot statically prove'):
+        bad.index_map(*args_b)
+    with self.assertRaisesRegex(
+        ValueError, 'different block shapes on non-concat axes'
+    ):
+      block_spec_lib.push_block_spec(
+          cat_fn, pl.BlockSpec((4, 32), lambda i, j: (0, j)),
+          pl.BlockSpec((4, 64), lambda i, j: (0, j)), grid_len=2,
+      )(x2_type, x2_type)
+    for bad_in in (pl.no_block_spec, pl.BlockSpec(None, lambda i, j: ())):
+      with self.assertRaisesRegex(ValueError, 'No block spec found'):
+        block_spec_lib.push_block_spec(
+            cat_fn, bad_in, pl.BlockSpec((4, 64), lambda i, j: (0, j)),
+            grid_len=2,
+        )(x2_type, x2_type)
+
+    # Distinct callsites emitting _maybe_static_check must compare equal.
+    def _make_checked_im():
+      def _im(i, j):
+        block_spec_lib._maybe_static_check(i >= 0, 'bad idx')
+        return (0, j)
+      return _im
+
+    chk = block_spec_lib.push_block_spec(
+        cat_fn, pl.BlockSpec((4, 64), _make_checked_im()),
+        pl.BlockSpec((4, 64), _make_checked_im()), grid_len=2,
+    )(x2_type, x2_type)
+    self.assertEqual(chk.index_map(0, 1), (0, 1))
+
+    # Dynamic DUS + concatenate with non-zero scalar_prefetch_handler slot.
+    @jax.jit
+    def push_cat_dus(c1, c2, z1, z2, off):
+      def g(a, b):
+        return jnp.concatenate(
+            [lax.dynamic_update_slice(c1, a, (off, 0)),
+             lax.dynamic_update_slice(c2, b, (off, 0))], axis=1,
+        )
+      z_bs = pl.BlockSpec((4, 128), lambda i, j, *_: (i, 0))
+      sp_h = block_spec_lib.make_scalar_prefetch_handler(2)
+      o_bs = block_spec_lib.push_block_spec(
+          g, z_bs, z_bs, grid_len=2, scalar_prefetch_handler=sp_h
+      )(z1, z2)
+      return o_bs.index_map(0, 1, (), (), (jax.new_ref(off[None]),))
+
+    c8, z4 = jnp.zeros((8, 128), jnp.float32), jnp.ones((4, 128), jnp.float32)
+    self.assertEqual(
+        tuple(int(v) for v in push_cat_dus(c8, c8, z4, z4, jnp.int32(4))),
+        (1, 0),
+    )
+
   def test_clamp_push(self):
     def f(x1, x2, x3):
       return jax.lax.clamp(x1, x2, x3)
@@ -5643,6 +5752,110 @@ class PushBlockSpecTest(parameterized.TestCase):
     ):
       with self.assertRaisesRegex(NotImplementedError, 'BoundedSlice'):
         block_spec_lib.pull_block_spec(fn, bs, grid_len=1)(t1d, t1d)
+
+  def test_reduce_all_axes_keepdims_and_scalar_broadcast(self):
+    a_val = jnp.arange(16, dtype=jnp.float32).reshape(4, 4)
+    in_type = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    out_spec = pl.BlockSpec((1, 1), lambda i: (0, 0))
+
+    # All-axis keepdims reduction (direct and inside jit) stays REGULAR.
+    for fn in (
+        lambda a: jnp.sum(a, axis=(0, 1), keepdims=True),
+        lambda a: jax.jit(lambda x: jnp.sum(x, axis=(0, 1), keepdims=True))(a),
+    ):
+      kfn, (a_bs,), _ = block_spec_lib.pull_block_spec(
+          fn, out_spec, grid_len=1
+      )(in_type)
+      self.assertIs(a_bs, pl.no_block_spec)
+      np.testing.assert_array_equal(kfn((0,), (), a_val), fn(a_val))
+
+    # Closed-over non-scalar constvar stays REGULAR (not scalar-prefetched).
+    f_c, reg, sp = block_spec_lib.get_fusion_values(
+        lambda: jnp.sum(a_val, axis=(0, 1), keepdims=True)
+    )
+    self.assertLen(reg, 1)
+    self.assertEmpty(sp)
+    kfn_c, (v_bs,), _ = block_spec_lib.pull_block_spec(
+        f_c, out_spec, grid_len=1
+    )(reg)
+    self.assertEqual(v_bs, (pl.no_block_spec,))
+    np.testing.assert_array_equal(
+        kfn_c((0,), (), (a_val,)), jnp.sum(a_val, axis=(0, 1), keepdims=True)
+    )
+
+    # 0-D fusion invar stays REGULAR (not scalar-prefetched).
+    kfn_s, (s_bs,), _ = block_spec_lib.pull_block_spec(
+        lambda s: jnp.broadcast_to(s, (4, 4)),
+        pl.BlockSpec((2, 2), lambda i, j: (i, j)),
+        grid_len=2,
+    )(jax.ShapeDtypeStruct((), jnp.float32))
+    self.assertIs(s_bs, pl.no_block_spec)
+    np.testing.assert_array_equal(
+        kfn_s((0, 0), (), jnp.float32(7.0)), jnp.full((2, 2), 7.0)
+    )
+
+    # Sub-jaxpr closing over a non-scalar array with empty invars stays REGULAR.
+    jit_jaxpr = jax.make_jaxpr(
+        lambda: jnp.broadcast_to(jax.jit(lambda: jnp.sum(a_val))(), (4, 4))
+    )().jaxpr
+    jit_usage = block_spec_lib.compute_usage(
+        jit_jaxpr, ({block_spec_lib.Usage.REGULAR},)
+    )
+    self.assertEqual(
+        jit_usage(jit_jaxpr.eqns[0].outvars[0]),
+        {block_spec_lib.Usage.REGULAR},
+    )
+    c_const = jnp.array(True)
+    _, reg_cond, sp_cond = block_spec_lib.get_fusion_values(
+        lambda: jnp.broadcast_to(
+            lax.cond(c_const, lambda: jnp.sum(a_val), lambda: jnp.float32(0)),
+            (4, 4),
+        )
+    )
+    self.assertLen(reg_cond, 2)
+    self.assertEmpty(sp_cond)
+
+    # Closed-over PRNGKeyArray is non-numeric and must stay REGULAR.
+    key = jax.random.key(0)
+    _, reg_key, sp_key = block_spec_lib.get_fusion_values(
+        lambda x: x + jnp.broadcast_to(jax.random.bits(key, ()), (4, 4)),
+        in_type,
+    )
+    self.assertLen(reg_key, 1)
+    self.assertEmpty(sp_key)
+
+    # Real remat_transform CustomVJPTraced with non-empty fwd_consts.
+    c_scalar = jnp.float32(2.0)
+    with config.custom_vjp3(True):
+      def _remat_call(fc, x):
+        @jax.custom_vjp
+        def scaled_add(u):
+          return u + jnp.broadcast_to(c_scalar, u.shape)
+
+        scaled_add.defvjp(
+            lambda u: (scaled_add(u), (fc + 1.0,)), lambda _, g: (g,)
+        )
+        policy = jax.ad_checkpoint.checkpoint_policies.everything_saveable
+        _, remat_fn = remat_transform(
+            policy, scaled_add, x, custom_vjp_rules=True
+        )
+        return remat_fn(x)
+
+      jp_fwd = jax.make_jaxpr(_remat_call)(in_type, in_type).jaxpr
+      hi_eqn = jp_fwd.eqns[-1]
+      self.assertGreater(
+          len(jax.tree.leaves(hi_eqn.params['_prim'].in_avals[1])), 0
+      )
+      fwd_usage = block_spec_lib.compute_usage(
+          jp_fwd, ({block_spec_lib.Usage.REGULAR},)
+      )
+      self.assertEqual(
+          fwd_usage(jp_fwd.constvars[0]), {block_spec_lib.Usage.SCALAR_PREFETCH}
+      )
+      self.assertEqual(fwd_usage(jp_fwd.invars[0]), set())
+      self.assertEqual(
+          fwd_usage(jp_fwd.invars[1]), {block_spec_lib.Usage.REGULAR}
+      )
 
 
 if __name__ == '__main__':
