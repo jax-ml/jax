@@ -1448,8 +1448,19 @@ def _std(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None,
       raise ValueError(f"dtype argument to jnp.std must be inexact; got {dtype}")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.std is not supported.")
-  return lax.sqrt(var(a, axis=axis, dtype=dtype, correction=correction,
-                      keepdims=keepdims, where=where, mean=mean))
+  return _sqrt_of_variance(var, a, axis=axis, dtype=dtype, correction=correction,
+                           keepdims=keepdims, where=where, mean=mean)
+
+
+def _sqrt_of_variance(var_fn: Callable[..., Array], a: Array, *, dtype: DTypeLike | None,
+                      **kwargs) -> Array:
+  # var/nanvar compute float16 and bfloat16 in float32 but cast the result back.
+  # Take the square root before that cast, so that sqrt's gradient does not
+  # overflow in float16 when the variance is small or the cotangent is large.
+  _, out_dtype = _var_promote_types(a.dtype, dtype)
+  if _upcast_f16(out_dtype) != out_dtype:
+    return lax.sqrt(var_fn(a, dtype=np.float32, **kwargs)).astype(out_dtype)
+  return lax.sqrt(var_fn(a, dtype=dtype, **kwargs))
 
 
 @export
@@ -2213,8 +2224,8 @@ def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanstd")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
-  return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
-                         keepdims=keepdims, where=where, mean=mean))
+  return _sqrt_of_variance(nanvar, a, axis=axis, dtype=dtype, correction=correction,
+                           keepdims=keepdims, where=where, mean=mean)
 
 
 def _cumulative_reduction(
