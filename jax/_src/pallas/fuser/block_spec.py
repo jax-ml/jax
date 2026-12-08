@@ -94,13 +94,19 @@ def _select_block_indices(i):
 
 def _init_block_transforms(
     block_specs: tuple[pallas_core.BlockSpec, ...],
+    block_idxs_avals: tuple[Any, ...],
 ) -> tuple[BlockIndexTransform | None, ...]:
   out = []
 
   equivalent_bs_argnums = []
   for i, bs in enumerate(block_specs):
     for j, equiv_idx in enumerate(equivalent_bs_argnums):
-      if _block_specs_equal(bs, block_specs[equiv_idx]):
+      # Equal specs on different output shapes can fold different single-block
+      # dims to 0.
+      if (
+          _block_specs_equal(bs, block_specs[equiv_idx])
+          and block_idxs_avals[i] == block_idxs_avals[equiv_idx]
+      ):
         equivalent_bs_argnums.append(equiv_idx)
         break
     else:
@@ -164,6 +170,8 @@ class PullRuleContext:
   avals_out: tuple[ShapedAbstractValue, ...]
   invars: tuple[core.Atom, ...]
   out_usages: tuple[set[Usage], ...]
+  block_idxs_avals: tuple[Any, ...]
+  scalar_prefetch_avals: tuple[ShapedAbstractValue, ...]
   scalar_prefetch_fn: Any = dataclasses.field(default=None, init=False)
   strict_mode: bool = True
   grid_len: int | None = None
@@ -313,7 +321,6 @@ class KernelEvalContext:
       )
 
 
-_illegal: Any = object()
 # Sentinel for pull rules that do not constrain an invar (unlike None, which
 # marks it unblocked).
 _unused: Any = object()
@@ -679,8 +686,6 @@ def _block_transforms_equal(
   if isinstance(bs1, BlockIndexTransform) and isinstance(
       bs2, BlockIndexTransform
   ):
-    if bs1.block_shape is _illegal or bs2.block_shape is _illegal:
-      return False
     if not _block_shapes_equal(bs1.block_shape, bs2.block_shape):
       return False
     if strict_mode:
@@ -859,7 +864,7 @@ def _maybe_cancel_aliased_read(
     read_window = _static_slice_window(
         starts, operand.aval.shape, eqn.params['slice_sizes']
     )
-  if read_window != aliased.window or read_bt.block_shape in (None, _illegal):
+  if read_window != aliased.window or read_bt.block_shape is None:
     return None
   # Scalar-indexed reads squeeze size-1 axes (`Squeezed()`) where the aliased
   # update carries a size-1 block dim (`Squeezed()`/`Blocked(1)`/`Element(1)`).
@@ -939,12 +944,14 @@ _REQUIRE_BLOCK_SHAPE_PRIMITIVES: frozenset[core.Primitive] = frozenset({
     lax.unstack_p,
     lax.split_p,
     lax.squeeze_p,
+    lax.broadcast_in_dim_p,
     lax.transpose_p,
     lax.tile_p,
     lax.reshape_p,
     lax.reduce_sum_p,
     lax.dot_general_p,
     lax.iota_p,
+    prng.random_bits_p,
 })
 
 
@@ -956,7 +963,8 @@ def _pull_block_transform(
     scalar_prefetch_handler: Callable = _identity_scalar_prefetch_handler,
     grid_len: int | None = None,
     strict_mode: bool = True,
-    block_idxs_avals: tuple[Any, ...] | None = None,
+    block_idxs_avals: tuple[Any, ...],
+    scalar_prefetch_avals: tuple[ShapedAbstractValue, ...],
     extra_index_maps: ExtraIndexMaps | None = None,
 ) -> tuple[
     tuple[BlockIndexTransform | None, ...],
@@ -983,29 +991,6 @@ def _pull_block_transform(
       if _is_zero_atom(invar, zero_consts):
         zero_consts.add(outvar)
   aliased_dus: dict[core.Var, _AliasedDus] = {}
-  scalar_prefetch_avals = tuple(
-      v.aval for v, sp in zip(
-          jaxpr.constvars,
-          _scalar_prefetch_mask(jaxpr, read_usage_env),
-          strict=True
-      ) if sp
-    )
-
-  if block_idxs_avals is None:
-    block_idxs_avals = tuple(
-        None
-        if out_block_transform is None
-        or out_block_transform.block_shape is None
-        else (
-            (core.ShapedArray((), jnp.int32),)
-            * len(out_block_transform.block_shape)
-        )
-        for out_block_transform in out_block_transforms
-    )
-
-  for outvar, bs in zip(jaxpr.outvars, out_block_transforms, strict=True):
-    assert isinstance(outvar, core.Var)
-    env[outvar] = bs
 
   def _read_block_spec(
       atom: core.Atom,
@@ -1014,13 +999,29 @@ def _pull_block_transform(
       return None
     return env.get(atom, None)
 
-  def _write_block_spec(
+  def _merge_block_spec(
       atom: core.Atom,
       block_transform: BlockIndexTransform | None,
   ):
     if isinstance(atom, core.Literal):
       return
+    if atom in env and not _block_transforms_equal(
+        env[atom],
+        block_transform,
+        block_idxs_avals,
+        scalar_prefetch_avals=scalar_prefetch_avals,
+        strict_mode=strict_mode or atom in aliased_dus,
+        grid_len=grid_len,
+        extra_index_maps=extra_index_maps_dict,
+    ):
+      raise ValueError(
+          f'Fusion contains a DAG, cannot uniquely pull block specs:\n{jaxpr}'
+      )
     env[atom] = block_transform
+
+  for outvar, bs in zip(jaxpr.outvars, out_block_transforms, strict=True):
+    assert isinstance(outvar, core.Var)
+    _merge_block_spec(outvar, bs)
 
   for i, eqn in reversed(list(enumerate(jaxpr.eqns))):
     eqn_out_block_transforms = tuple(util.safe_map(_read_block_spec, eqn.outvars))
@@ -1056,6 +1057,8 @@ def _pull_block_transform(
         invars=tuple(eqn.invars),
         grid_len=grid_len,
         extra_index_maps=extra_index_maps_dict,
+        block_idxs_avals=block_idxs_avals,
+        scalar_prefetch_avals=scalar_prefetch_avals,
     )
     eqn_invar_usages = [
         read_usage_env(v) if not isinstance(v, core.Literal) else set()
@@ -1129,21 +1132,7 @@ def _pull_block_transform(
     for v, in_block_transform in zip(eqn.invars, in_block_transforms, strict=True):
       if in_block_transform is _unused:
         continue
-      if (
-          not isinstance(v, core.Literal)
-          and v in env
-          and not _block_transforms_equal(
-              env[v],
-              in_block_transform,
-              block_idxs_avals,
-              scalar_prefetch_avals=scalar_prefetch_avals,
-              strict_mode=strict_mode or v in aliased_dus,
-              grid_len=grid_len,
-              extra_index_maps=extra_index_maps_dict,
-          )
-      ):
-        in_block_transform = BlockIndexTransform(_illegal, _illegal)
-      _write_block_spec(v, in_block_transform)
+      _merge_block_spec(v, in_block_transform)
 
   for y, aliased in aliased_dus.items():
     if y not in env:
@@ -1161,11 +1150,6 @@ def _pull_block_transform(
           'Aliased input and output block specs of dynamic_update_slice do not'
           f' match:\n{jaxpr}'
       )
-
-  if any(bt is not None and bt.block_shape is _illegal for bt in env.values()):
-    raise ValueError(
-        f'Fusion contains a DAG, cannot uniquely pull block specs:\n{jaxpr}'
-    )
 
   in_block_transforms = tuple(env.get(v) for v in jaxpr.invars)
 
@@ -1188,8 +1172,22 @@ def _pull_block_spec(
     tuple[pallas_core.BlockSpec | pallas_core.NoBlockSpec, ...],
     tuple[dict[core.Var, pallas_core.BlockSpec], dict[int, Any]],
 ]:
+  # Only here do block transforms take the output block indices directly.
+  block_idxs_avals = tuple(
+      _block_idxs_avals(bs, v.aval.shape)
+      for bs, v in zip(out_block_specs, jaxpr.outvars, strict=True)
+  )
+  scalar_prefetch_avals = tuple(
+      v.aval for v, sp in zip(
+          jaxpr.constvars,
+          _scalar_prefetch_mask(jaxpr, read_usage_env),
+          strict=True,
+      ) if sp
+  )
   # initialize block transforms to identity for each output
-  out_block_transforms = _init_block_transforms(out_block_specs)
+  out_block_transforms = _init_block_transforms(
+      out_block_specs, block_idxs_avals
+  )
 
   in_block_transforms, (env, scalar_prefetch_fn_env) = _pull_block_transform(
       jaxpr,
@@ -1198,11 +1196,8 @@ def _pull_block_spec(
       scalar_prefetch_handler=scalar_prefetch_handler,
       grid_len=grid_len,
       strict_mode=strict_mode,
-      # Only here do block transforms take the output block indices directly.
-      block_idxs_avals=tuple(
-          _block_idxs_avals(bs, v.aval.shape)
-          for bs, v in zip(out_block_specs, jaxpr.outvars, strict=True)
-      ),
+      block_idxs_avals=block_idxs_avals,
+      scalar_prefetch_avals=scalar_prefetch_avals,
       extra_index_maps=extra_index_maps,
   )
 
@@ -1743,8 +1738,6 @@ def _squeeze_block_spec(
   del ctx
   if block_transform is None:
     return [None]
-  if block_transform.block_shape is _illegal:
-    return [block_transform]
 
   def new_block_index_transform(*idxs):
     idx = block_transform.block_index_transform(*idxs)
@@ -2122,8 +2115,6 @@ def _dynamic_update_slice_rule(
     raise NotImplementedError(
         f'dynamic_update_slice with params={params} not supported yet.'
     )
-  if block_transform.block_shape is _illegal:
-    return [None, block_transform] + [None] * (len(ctx.avals_in) - 2)
   if any(
       isinstance(b, pallas_core.Element) and b.padding != (0, 0)
       for b in block_transform.block_shape
@@ -2649,6 +2640,48 @@ def _stack_pull_rule(
   return [make_block_transform(i) for i in range(n)]
 
 
+def _merge_multi_output_transforms(
+    ctx: PullRuleContext,
+    out_block_transforms: tuple[BlockIndexTransform | None, ...],
+    pull_one: Callable[[BlockIndexTransform], BlockIndexTransform],
+) -> list[BlockIndexTransform | None]:
+  pulled = None
+  for bt, usage in zip(out_block_transforms, ctx.out_usages, strict=True):
+    if bt is None:
+      # At least one sibling is blocked (all-None took _unblocked_pull_rule),
+      # so a regularly used None conflicts.
+      if Usage.REGULAR in usage:
+        raise ValueError(
+            'Fusion contains a DAG, cannot uniquely pull block specs.'
+        )
+      continue
+    candidate = pull_one(bt)
+    if pulled is None:
+      pulled = candidate
+    elif not _block_transforms_equal(
+        pulled,
+        candidate,
+        ctx.block_idxs_avals,
+        scalar_prefetch_avals=ctx.scalar_prefetch_avals,
+        strict_mode=ctx.strict_mode,
+        grid_len=ctx.grid_len,
+        extra_index_maps=ctx.extra_index_maps,
+    ):
+      raise ValueError(
+          'Fusion contains a DAG, cannot uniquely pull block specs.'
+      )
+  return [pulled]
+
+
+def _full_block_dim(
+    n: int,
+    block_shape: tuple[pallas_core.BlockDim | int | None, ...],
+) -> pallas_core.BlockDim:
+  if any(isinstance(bd, pallas_core.Element) for bd in block_shape):
+    return pallas_core.Element(n)
+  return pallas_core.Blocked(n)
+
+
 @register_pull_block_spec_rule(lax.unstack_p)
 def _unstack_pull_rule(
     ctx: PullRuleContext,
@@ -2656,28 +2689,23 @@ def _unstack_pull_rule(
     *,
     axis: int,
 ):
-  valid_transforms = [
-      bt for bt in out_block_transforms if bt is not None
-  ]
-  if not valid_transforms:
-    return [None]
-
-  block_transform = valid_transforms[0]
   n = len(out_block_transforms)
 
-  new_block_shape = list(block_transform.block_shape)
-  new_block_shape.insert(axis, pallas_core.Blocked(n))
+  def _pull_one(bt: BlockIndexTransform) -> BlockIndexTransform:
+    new_block_shape = list(bt.block_shape)
+    new_block_shape.insert(axis, _full_block_dim(n, bt.block_shape))
 
-  def new_block_index_transform(*idxs):
-    idx = list(block_transform.block_index_transform(*idxs))
-    idx.insert(axis, 0)
-    return tuple(idx)
+    def new_block_index_transform(*idxs):
+      idx = list(bt.block_index_transform(*idxs))
+      idx.insert(axis, 0)
+      return tuple(idx)
 
-  new_block_transform = block_transform.replace(
-      block_shape=tuple(new_block_shape),
-      block_index_transform=new_block_index_transform
-  )
-  return [new_block_transform]
+    return bt.replace(
+        block_shape=tuple(new_block_shape),
+        block_index_transform=new_block_index_transform,
+    )
+
+  return _merge_multi_output_transforms(ctx, out_block_transforms, _pull_one)
 
 
 @register_pull_block_spec_rule(lax.split_p)
@@ -2701,32 +2729,34 @@ def _split_pull_rule(
   for size, bt in zip(sizes, out_block_transforms, strict=True):
     if bt is None:
       continue
-    if pallas_core.get_block_size(bt.block_shape[axis]) != size:
+    bd = bt.block_shape[axis]
+    if isinstance(bd, (pallas_core.BoundedSlice, pallas_core.Indirect)) or (
+        isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
+    ):
+      raise NotImplementedError(
+          f'split with {bd} on split axis not supported yet.'
+      )
+    if pallas_core.get_block_size(bd) != size:
       raise NotImplementedError(
           f'split over partial blocks not supported yet: {aval_in.shape=},'
           f' {bt.block_shape=}, {sizes=}, {axis=}'
       )
-  valid_transforms = [
-      bt for bt in out_block_transforms if bt is not None
-  ]
-  if not valid_transforms:
-    return [None]
 
-  block_transform = valid_transforms[0]
+  def _pull_one(bt: BlockIndexTransform) -> BlockIndexTransform:
+    new_block_shape = list(bt.block_shape)
+    new_block_shape[axis] = _full_block_dim(n, bt.block_shape)
 
-  new_block_shape = list(block_transform.block_shape)
-  new_block_shape[axis] = pallas_core.Blocked(n)
+    def new_block_index_transform(*idxs):
+      idx = list(bt.block_index_transform(*idxs))
+      idx[axis] = 0
+      return tuple(idx)
 
-  def new_block_index_transform(*idxs):
-    idx = list(block_transform.block_index_transform(*idxs))
-    idx[axis] = 0
-    return tuple(idx)
+    return bt.replace(
+        block_shape=tuple(new_block_shape),
+        block_index_transform=new_block_index_transform,
+    )
 
-  new_block_transform = block_transform.replace(
-      block_shape=tuple(new_block_shape),
-      block_index_transform=new_block_index_transform,
-  )
-  return [new_block_transform]
+  return _merge_multi_output_transforms(ctx, out_block_transforms, _pull_one)
 
 
 @register_usage_rule(lax.broadcast_in_dim_p)
@@ -2777,8 +2807,6 @@ def _broadcast_in_dim_pull_rule(
   in_shape = ctx.avals_in[0].shape
   if not in_shape:
     return [None]
-  if block_transform.block_shape is None:
-    raise NotImplementedError('Unblocked broadcast_in_dim is not supported.')
 
   # Only genuine broadcasts (1 -> N>1) clamp index/block dim; 1 -> 1 passes
   # through so unbroadcast size-1 dims keep their block shape and index.
@@ -3526,6 +3554,8 @@ def _call_jaxpr_pull_block_spec_rule(
       read_usage_env=read_usage_env,
       grid_len=ctx.grid_len,
       strict_mode=ctx.strict_mode,
+      block_idxs_avals=ctx.block_idxs_avals,
+      scalar_prefetch_avals=ctx.scalar_prefetch_avals,
       extra_index_maps=ctx.extra_index_maps,
   )
   return in_block_transforms

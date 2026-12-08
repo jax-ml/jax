@@ -4320,7 +4320,7 @@ class PushBlockSpecTest(parameterized.TestCase):
           'mixed_matching_and_mismatch',
           lambda r, z: r.at[4:8, 0:4].set(r[4:8, 0:4] + r[0:4, 0:4] + z),
           None,
-          'do not match',
+          'Fusion contains a DAG',
       ),
       (
           'partial_transpose',
@@ -4356,7 +4356,7 @@ class PushBlockSpecTest(parameterized.TestCase):
           'post_raw',
           lambda r, z: (r.at[4:8, 0:4].set(z), r[0:4, 0:4])[1],
           'z_and_r',
-          'unconsumed top-level',
+          'Fusion contains a DAG',
       ),
       (
           'pre_return_self',
@@ -4745,6 +4745,122 @@ class PushBlockSpecTest(parameterized.TestCase):
            (pl.BlockSpec((1, 4), lambda j: (1, j)),)),
           grid_len=1,
       )((r_init,), z1)
+
+  def test_pull_dag_conflicts_rejected(self):
+    # Intermediate DAG on iota raises ValueError instead of TypeError.
+    def iota_dag(a):
+      z = lax.broadcasted_iota(jnp.float32, (4, 8), 1)
+      return a * z - z[1, 5]
+
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(
+          iota_dag, pl.BlockSpec((2, 8), lambda i: (i, 0)), grid_len=1
+      )(jax.ShapeDtypeStruct((4, 8), jnp.float32))
+
+    # Duplicate output var with conflicting specs raises DAG; identical passes.
+    def dup_out(a):
+      y = a + 1.0
+      return y, y
+
+    bs0 = pl.BlockSpec((2,), lambda i: (i,))
+    bs1 = pl.BlockSpec((2,), lambda i: (1 - i,))
+    x4 = jax.ShapeDtypeStruct((4,), jnp.float32)
+    with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+      block_spec_lib.pull_block_spec(dup_out, (bs0, bs1), grid_len=1)(x4)
+    _, (in_dup,), _ = block_spec_lib.pull_block_spec(
+        dup_out, (bs0, bs0), grid_len=1
+    )(x4)
+    self.assertEqual((in_dup.block_shape, in_dup.index_map(1)), ((2,), (1,)))
+
+    # Equal output BlockSpecs on different shapes must not alias single-block
+    # index folding across outputs (also verified through nested jit).
+    bs_s = pl.BlockSpec((4,), lambda i: (i,))
+    x8 = jax.ShapeDtypeStruct((8,), jnp.float32)
+    for fn in (
+        lambda a, b: (b, a + jnp.tile(a[:4], (2,))),
+        lambda a, b: (b, jax.jit(lambda x: x + jnp.tile(x[:4], (2,)))(a)),
+    ):
+      with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+        block_spec_lib.pull_block_spec(fn, (bs_s, bs_s), grid_len=1)(x8, x4)
+
+    # Multi-output split/unstack: conflicting/mixed-unblocked rejected, matching
+    # (including heterogeneous split sizes and nested jit) accepted.
+    bs22 = pl.BlockSpec((2, 2), lambda i: (0, i))
+    x44 = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    x224 = jax.ShapeDtypeStruct((2, 2, 4), jnp.float32)
+    split2 = lambda a: lax.split(a, (2, 2), 0)
+    unstack0 = lambda a: lax.unstack(a, 0)
+    for fn, aval in (
+        (lambda a: (u := split2(a))[0][:, :2] + u[1][:, 2:], x44),
+        (lambda a: (u := split2(a))[0] + u[1][0, 0], x44),
+        (lambda a: (u := unstack0(a))[0][:, :2] + u[1][:, 2:], x224),
+        (lambda a: (u := unstack0(a))[0] + u[1][0, 0], x224),
+        (
+            lambda a: jax.jit(
+                lambda x: (u := split2(x))[0][:, :2] + u[1][:, 2:]
+            )(a),
+            x44,
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+        block_spec_lib.pull_block_spec(fn, bs22, grid_len=1)(aval)
+
+    # Matching split with heterogeneous sizes (2, 4) succeeds.
+    _, (in_sp,), _ = block_spec_lib.pull_block_spec(
+        lambda a: ((u := lax.split(a, (2, 4), 0))[0][:, :2], u[1][:, :2]),
+        (bs22, pl.BlockSpec((4, 2), lambda i: (0, i))),
+        grid_len=1,
+    )(jax.ShapeDtypeStruct((6, 4), jnp.float32))
+    self.assertEqual(
+        (in_sp.block_shape, in_sp.index_map(1)), ((pl.Blocked(6), 2), (0, 1))
+    )
+
+    # Split rejects padded Element/BoundedSlice; split/unstack preserve Element.
+    for bad_bs in (
+        pl.BlockSpec((pl.Element(2, (1, 1)), 2), lambda i: (0, i)),
+        pl.BlockSpec((pl.BoundedSlice(2), 2), lambda i: (pl.ds(0, 2), i)),
+    ):
+      with self.assertRaisesRegex(NotImplementedError, 'split axis'):
+        block_spec_lib.pull_block_spec(
+            lambda a: (u := split2(a))[0] + u[1], bad_bs, grid_len=1
+        )(x44)
+    bs_el = pl.BlockSpec((pl.Element(2), pl.Element(2)), lambda i: (0, 2 * i))
+    _, (in_el,), _ = block_spec_lib.pull_block_spec(
+        lambda a: (u := split2(a))[0] + u[1], bs_el, grid_len=1
+    )(x44)
+    self.assertEqual(
+        (in_el.block_shape, in_el.index_map(1)),
+        ((pl.Element(4), pl.Element(2)), (0, 2)),
+    )
+    _, (in_un_el,), _ = block_spec_lib.pull_block_spec(
+        lambda a: (u := unstack0(a))[0] + u[1], bs_el, grid_len=1
+    )(x224)
+    self.assertEqual(in_un_el.block_shape, (pl.Element(2),) * 3)
+
+    # Whole-array BlockSpec(None) rejected cleanly for 0-D broadcast & random.
+    bs_none = pl.BlockSpec(None, None)
+    with self.assertRaisesRegex(NotImplementedError, 'broadcast_in_dim'):
+      block_spec_lib.pull_block_spec(
+          lambda s: jnp.broadcast_to(s, (4, 4)), bs_none, grid_len=1
+      )(jax.ShapeDtypeStruct((), jnp.float32))
+    with self.assertRaisesRegex(NotImplementedError, 'random_bits'):
+      block_spec_lib.pull_block_spec(
+          lambda k: jax.random.bits(k, (4, 4)), bs_none, grid_len=1
+      )(jax.ShapeDtypeStruct((), jax.random.key(0).dtype))
+
+    # Nested jit forwarding outer scalar_prefetch_avals during DAG comparison.
+    off = jnp.int32(4)
+    c84 = jnp.zeros((8, 4), dtype=jnp.float32)
+    f_sp, vals_sp, _ = block_spec_lib.get_fusion_values(
+        lambda a: jax.jit(lambda x: x.T.T + x)(a)[pl.ds(off, 4), :], c84
+    )
+    _, (_, in_sp_jit), _ = block_spec_lib.pull_block_spec(
+        f_sp,
+        pl.BlockSpec((2, 2), lambda i, j, *_: (i, j)),
+        grid_len=2,
+        scalar_prefetch_handler=block_spec_lib.make_scalar_prefetch_handler(),
+    )(vals_sp, c84)
+    self.assertEqual(in_sp_jit.index_map(0, 1, jnp.array([4])), (2, 1))
 
 
 if __name__ == '__main__':
