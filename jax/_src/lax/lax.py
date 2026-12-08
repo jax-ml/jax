@@ -6143,9 +6143,13 @@ mlir.register_lowering(sqrt_p, partial(_nary_lower_hlo, hlo.sqrt))
 core.pp_eqn_rules[sqrt_p] = _unary_with_accuracy_pp_rule
 
 rsqrt_p = standard_unop(_float | _complex, 'rsqrt')
+# The grouping is load-bearing: `ans / x` is x**-1.5, which leaves the float16
+# range on both ends well before the derivative itself does. Scaling `ans` down
+# by the tangent first and dividing last keeps every intermediate between the
+# result and 0.5 * g, so the tangent overflows only when the answer does.
 ad.defjvp2(
     rsqrt_p,
-    lambda g, ans, x, **kwargs: mul(g, mul(_const(x, -0.5), div(ans, x))),
+    lambda g, ans, x, **kwargs: div(mul(mul(_const(x, -0.5), ans), g), x),
 )
 mlir.register_lowering(rsqrt_p, partial(_nary_lower_hlo, hlo.rsqrt))
 core.pp_eqn_rules[rsqrt_p] = _unary_with_accuracy_pp_rule
