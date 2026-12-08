@@ -3366,6 +3366,38 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertIs(s0.params['jaxpr'], s1.params['jaxpr'])
     self.assertIsNot(s0.params['jaxpr'], top_e.params['jaxpr'])
 
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_batched_while_sharded_predicate_not_implemented(self, mesh):
+    def cond(c):
+      return c < 3
+
+    def body(c):
+      return c + 1
+
+    def step(c):
+      return lax.while_loop(cond, body, c)
+
+    x = jax.device_put(np.array([0, 1, 2, 4], dtype=np.int32), P('x'))
+    with self.assertRaisesRegex(
+        NotImplementedError, r'sharded non-scalar predicate.*bool\[4@x\]'
+    ):
+      jax.jit(jax.vmap(step)).lower(x)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_batched_while_unsharded_predicate(self, mesh):
+    def cond(c):
+      return c < 3
+
+    def body(c):
+      return c + 1
+
+    def step(c):
+      return lax.while_loop(cond, body, c)
+
+    x = jax.device_put(np.array([0, 1, 2, 4], dtype=np.int32), P(None))
+    out = jax.jit(jax.vmap(step))(x)
+    self.assertArraysEqual(out, np.array([3, 3, 3, 4], dtype=np.int32))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

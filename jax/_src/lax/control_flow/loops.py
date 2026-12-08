@@ -2627,8 +2627,14 @@ ad.primitive_transposes[while_p] = _while_transpose_error
 batching.fancy_primitive_batchers[while_p] = _while_loop_batching_rule
 pe.partial_eval_jaxpr_custom_rules[while_p] = _while_partial_eval_custom
 core.custom_typechecks[while_p] = _while_typecheck
+
 def _while_partition_rule(in_avals, out_avals, *, cond_jaxpr, body_jaxpr,
                           **params):
+  pred_aval, = cond_jaxpr.out_avals
+  if any(pred_aval.sharding.spec):
+    raise NotImplementedError(
+        'Partitioning `while_loop` with a sharded non-scalar predicate is not'
+        f' implemented; got {pred_aval.str_short(True)}.')
   if effects.ordered_effects.filter_in(cond_jaxpr.effects):
     return pxla.partition_fun(_while_with_cond_effects)(
         in_avals, out_avals, cond_jaxpr=cond_jaxpr, body_jaxpr=body_jaxpr,
