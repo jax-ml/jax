@@ -957,6 +957,62 @@ class PullBlockSpecTest(jtu.JaxTestCase):
     if n_dev == 2:
       np.testing.assert_array_equal(out[128:], 3.0 + 0.0)
 
+  def test_custom_fusion_with_closed_over_consts(self):
+    bias = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32)
+    pallas_bias = jnp.ones((4,), dtype=jnp.float32)
+
+    @custom_fusion_lib.custom_fusion
+    def add_bias(x):
+      return x + bias
+
+    add_bias.def_pallas_impl(lambda x: x + pallas_bias)
+    add_bias.def_eval_rule(lambda _, x: (x + 1.0,))
+    add_bias.def_pull_block_spec(lambda out_bts: out_bts)
+    add_bias.def_push_block_spec(lambda in_bss: in_bss)
+
+    x = jnp.zeros(4, dtype=jnp.float32)
+    spec = pl.BlockSpec((2,), lambda i: (i,))
+    fn_pp, vals_pp, _ = block_spec_lib.get_fusion_values(add_bias, x)
+    kfn_pp, _, _, _, out_pp = block_spec_lib.push_pull_block_spec(
+        fn_pp, spec, grid_len=1
+    )(vals_pp, x)
+    self.assertEqual(out_pp.block_shape, (2,))
+    np.testing.assert_array_equal(
+        kfn_pp((0,), (), vals_pp, x[:2]), x[:2] + 1.0
+    )
+
+    # Unblocked branch keeps fun consts and computed pallas_consts live.
+    def unblocked_fn(a, b, c):
+      pb = c * 2.0
+
+      @custom_fusion_lib.custom_fusion
+      def add_pb(v):
+        return v + bias
+
+      add_pb.def_pallas_impl(lambda v: v + pb)
+      add_pb.def_eval_rule(lambda _, v: (v + 1.0,))
+      add_pb.def_pull_block_spec(lambda out_bts: out_bts)
+      return a + jnp.sum(add_pb(b))
+
+    kfn_ub, (a_bs, b_bs, c_bs), _ = block_spec_lib.pull_block_spec(
+        unblocked_fn, spec, grid_len=1
+    )(x, x, x)
+    self.assertEqual((a_bs.block_shape, b_bs, c_bs),
+                     ((2,), pl.no_block_spec, pl.no_block_spec))
+    np.testing.assert_array_equal(kfn_ub((0,), (), x[:2], x, x), x[:2] + 100.0)
+
+    # Pushing a blocked spec through a closed-over const is rejected.
+    def outer_push(b, v):
+      @custom_fusion_lib.custom_fusion
+      def add_b(u):
+        return u + b
+      add_b.def_eval_rule(lambda _, u: (u,))
+      add_b.def_pull_block_spec(lambda out_bts: out_bts)
+      add_b.def_push_block_spec(lambda in_bss: in_bss)
+      return add_b(v)
+    with self.assertRaisesRegex(ValueError, 'closed-over custom_fusion'):
+      block_spec_lib.push_block_spec(outer_push, spec, spec, grid_len=1)(x, x)
+
   @parameterized.product(
       fn=[
           lax.mul,
@@ -2603,7 +2659,147 @@ class PullBlockSpecTest(jtu.JaxTestCase):
         scalar_prefetch_handler=block_spec_lib.make_scalar_prefetch_handler(),
     )(ref_aval)
     self.assertEqual(tuple(ref_bs.block_shape), (pl.Squeezed(), 256, 512))
-    self.assertEqual(ref_bs.index_map(0, 1), (0, 0, 1))
+    self.assertEqual(ref_bs.index_map(0, 1), (3, 0, 1))
+
+  def test_ref_arg_sliced_get_swap_and_slice_size(self):
+    x = jnp.arange(8, dtype=jnp.float32)
+    x2 = jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+    bs = pl.BlockSpec((2,), lambda i: (i,))
+    bs2 = pl.BlockSpec((4,), lambda i: (i,))
+
+    def _run_get(fn, arr, out_bs, out_shape):
+      kfn, (r_bs,), _ = block_spec_lib.pull_block_spec(
+          fn, out_bs, grid_len=1
+      )(jax.new_ref(arr))
+
+      def kernel(r_ref, o_ref):
+        o_ref[...] = kfn((pl.program_id(0),), (), r_ref)
+
+      return r_bs, pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct(out_shape, jnp.float32),
+          grid=(2,), in_specs=(r_bs,), out_specs=out_bs, interpret=True,
+      )(arr)
+
+    # Sliced & scalar-indexed Ref args offset index_map & avoid double-index.
+    r_bs_g, got_g = _run_get(lambda r: r[4:8], x, bs, (4,))
+    self.assertEqual(r_bs_g.index_map(0), (2,))
+    np.testing.assert_array_equal(got_g, x[4:8])
+
+    r_bs_sc, got_sc = _run_get(lambda r: r[2], x2, bs2, (8,))
+    self.assertEqual(r_bs_sc.index_map(1), (2, 1))
+    np.testing.assert_array_equal(got_sc, x2[2])
+
+    # Sliced Ref swap arg in pallas_call updates the exact slice in place.
+    v = jnp.full((4,), 9.0, dtype=jnp.float32)
+    kfn_sw, (r_bs_sw, v_bs_sw), _ = block_spec_lib.pull_block_spec(
+        lambda r, val: r.at[4:8].swap(val), bs, grid_len=1
+    )(jax.new_ref(x), v)
+    self.assertEqual(r_bs_sw.index_map(0), (2,))
+    def swap_kernel(r_ref, v_ref, r_out_ref, o_ref):
+      del r_ref
+      o_ref[...] = kfn_sw((pl.program_id(0),), (), r_out_ref, v_ref[...])
+    sw_new, sw_old = pl.pallas_call(
+        swap_kernel,
+        out_shape=(jax.ShapeDtypeStruct((8,), jnp.float32),
+                   jax.ShapeDtypeStruct((4,), jnp.float32)),
+        grid=(2,), in_specs=(r_bs_sw, v_bs_sw), out_specs=(r_bs_sw, bs),
+        input_output_aliases={0: 0}, interpret=True,
+    )(x, v)
+    np.testing.assert_array_equal(sw_old, x[4:8])
+    np.testing.assert_array_equal(sw_new, x.at[4:8].set(v))
+
+    # Dynamic index & 0-D np.ndarray static start on Ref arguments.
+    _, (dyn_bs, _), _ = block_spec_lib.pull_block_spec(
+        lambda r, i: r[pl.ds(i, 4)], bs, grid_len=1
+    )(jax.new_ref(x), jax.ShapeDtypeStruct((), jnp.int32))
+    self.assertIs(dyn_bs, pl.no_block_spec)
+    _, (r_bs_np,), _ = block_spec_lib.pull_block_spec(
+        lambda r: r[pl.ds(np.array(4, dtype=np.int32), 4)], bs, grid_len=1
+    )(jax.new_ref(x))
+    self.assertEqual(r_bs_np.index_map(0), (2,))
+
+    # Closed-over VMEM Refs: dynamic multi-reads, multi-slices (incl. inside
+    # jax.jit), and negative scalar indices (static, 0-D ndarray, dynamic).
+    def _run_vmem(refs):
+      ref, r2d, out_d, out_s, out_n0, out_n1, out_n2 = refs
+      off = jnp.int32(4)
+      kfn_d, (), _ = block_spec_lib.pull_block_spec(
+          lambda: ref[pl.ds(off, 4)] + ref[pl.ds(off, 4)], bs, grid_len=1
+      )()
+      out_d[...] = kfn_d((0,), ())
+      kfn_m, (), _ = block_spec_lib.pull_block_spec(
+          lambda: (
+              jax.jit(lambda: ref[0:4])()
+              + jax.jit(lambda: ref[4:8])()
+              + ref[pl.ds(off, 4)]
+          ),
+          bs, grid_len=1,
+      )()
+      out_s[...] = kfn_m((0,), ())
+      for dst, fn_n in (
+          (out_n0, lambda: r2d[-1]),
+          (out_n1, lambda: r2d[np.array(-1, dtype=np.int32)]),
+          (out_n2, lambda: r2d[jnp.int32(-1)]),
+      ):
+        kfn_n, (), _ = block_spec_lib.pull_block_spec(fn_n, bs2, grid_len=1)()
+        dst[...] = kfn_n((0,), ())
+
+    _, _, got_d, got_ms, *got_negs = pl.run_state(_run_vmem)(
+        (x, x2, jnp.zeros((2,), jnp.float32), jnp.zeros((2,), jnp.float32),
+         *(jnp.zeros((4,), jnp.float32) for _ in range(3)))
+    )
+    np.testing.assert_array_equal(got_d, x[4:6] * 2.0)
+    np.testing.assert_array_equal(got_ms, x[0:2] + x[4:6] * 2.0)
+    for got_neg in got_negs:
+      np.testing.assert_array_equal(got_neg, x2[3, :4])
+
+    # Pull-time rejections: DAGs, zero-sized block dims, Element > slice_size,
+    # non-multiple slice_size.
+    x44 = jnp.zeros((4, 4), dtype=jnp.float32)
+    bs22 = pl.BlockSpec((2, 2), lambda i, j: (i, j))
+    bs4 = pl.BlockSpec((4,), lambda i: (i,))
+    val6 = jax.ShapeDtypeStruct((6,), jnp.float32)
+    for fn, args, out_bs, err, pat in (
+        (lambda r: (lambda s: s + s.T)(r[0:4, 0:4]), (jax.new_ref(x44),),
+         bs22, ValueError, 'Fusion contains a DAG'),
+        (lambda r: r[0:4] + r[4:8], (jax.new_ref(x),),
+         bs, ValueError, 'Fusion contains a DAG'),
+        (lambda r: r[0:0], (jax.new_ref(x),),
+         pl.BlockSpec((0,), lambda i: (0,)), NotImplementedError, 'Zero-sized'),
+        (lambda r: r[0:0], (jax.new_ref(x),),
+         pl.BlockSpec((pl.Element(0),), lambda i: (0,)),
+         NotImplementedError, 'Zero-sized'),
+        (lambda r: r[0:4], (jax.new_ref(x),),
+         pl.BlockSpec((pl.Element(8),), lambda i: (0,)),
+         ValueError, 'exceeds slice_size=4'),
+        (lambda r, val: r.at[0:6].swap(val), (jax.new_ref(x), val6),
+         bs4, ValueError, 'slice_size=6'),
+        (lambda r: r[0:6], (jax.new_ref(x),),
+         bs4, ValueError, 'slice_size=6'),
+        (lambda r: r.reshape(2, 4)[...], (jax.new_ref(x),),
+         pl.BlockSpec((1, 2), lambda i, j: (i, j)),
+         NotImplementedError, 'get not supported yet'),
+    ):
+      with self.assertRaisesRegex(err, pat):
+        block_spec_lib.pull_block_spec(
+            fn, out_bs, grid_len=len(out_bs.block_shape)
+        )(*args)
+
+    # Eval-time out-of-slice bounds on Element and Blocked partial slices.
+    for fn, args, out_bs, pids, pat in (
+        (lambda r, val: r.at[0:6].swap(val), (val6,),
+         pl.BlockSpec((pl.Element(4),), lambda i: (i * 4,)), (1,),
+         'outside ref slice size=6'),
+        (lambda r: r[0:4], (), bs, (2,), 'outside ref slice size=4'),
+    ):
+      with self.assertRaisesRegex(ValueError, pat):
+        def _run_oob(ref, _fn=fn, _args=args, _bs=out_bs, _pids=pids):
+          kfn_o, _, _ = block_spec_lib.pull_block_spec(
+              lambda *a: _fn(ref, *a), _bs, grid_len=1
+          )(*_args)
+          kfn_o(_pids, (), *(jnp.ones((4,), jnp.float32) for _ in _args))
+        pl.run_state(_run_oob)(x)
 
   def test_get_on_sliced_ref(self):
     value = jnp.arange((640 * 1024), dtype=jnp.int32).reshape((640, 1024)) * 2

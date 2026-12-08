@@ -176,6 +176,7 @@ class PullRuleContext:
   strict_mode: bool = True
   grid_len: int | None = None
   extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
+  constvars: frozenset[core.Var] = frozenset()
 
 
 @dataclasses.dataclass
@@ -966,6 +967,7 @@ def _pull_block_transform(
     block_idxs_avals: tuple[Any, ...],
     scalar_prefetch_avals: tuple[ShapedAbstractValue, ...],
     extra_index_maps: ExtraIndexMaps | None = None,
+    outer_constvars: frozenset[core.Var] = frozenset(),
 ) -> tuple[
     tuple[BlockIndexTransform | None, ...],
     tuple[
@@ -1023,6 +1025,7 @@ def _pull_block_transform(
     assert isinstance(outvar, core.Var)
     _merge_block_spec(outvar, bs)
 
+  constvars = frozenset(jaxpr.constvars) | outer_constvars
   for i, eqn in reversed(list(enumerate(jaxpr.eqns))):
     eqn_out_block_transforms = tuple(util.safe_map(_read_block_spec, eqn.outvars))
     if all(bs is None for bs in eqn_out_block_transforms):
@@ -1059,6 +1062,7 @@ def _pull_block_transform(
         extra_index_maps=extra_index_maps_dict,
         block_idxs_avals=block_idxs_avals,
         scalar_prefetch_avals=scalar_prefetch_avals,
+        constvars=constvars,
     )
     eqn_invar_usages = [
         read_usage_env(v) if not isinstance(v, core.Literal) else set()
@@ -2242,47 +2246,33 @@ def _dot_general_eval_rule(ctx: KernelEvalContext, x, y, **params):
   return lax.dot_general_p.bind(x, y, **params)
 
 
-@register_pull_block_spec_rule(state_primitives.swap_p)
-def _swap_pull_rule(
-    ctx: PullRuleContext,
-    block_transform: BlockIndexTransform,
-    **kwargs,
-):
-  del kwargs
-  if block_transform.block_shape is not None and any(
-      isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
-      for bd in block_transform.block_shape
+def _as_static_int(x: Any) -> int | None:
+  """Unwraps a Python int, numpy integer, or 0-D integer array; else None."""
+  if (
+      isinstance(x, np.ndarray)
+      and not x.ndim
+      and np.issubdtype(x.dtype, np.integer)
   ):
-    raise NotImplementedError('swap not supported yet')
-  # The output and val block spec are the same.
-  return [block_transform, block_transform] + [None] * (
-      len(ctx.avals_in) - 2
-  )
+    return int(x)
+  if isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)):
+    return int(x)
+  return None
 
 
-@register_eval_rule(state_primitives.swap_p)
-def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
-  indexers = tree_util.tree_unflatten(tree, idx)
-  ref_aval, _ = ctx.avals_in[:2]
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[2:])
-  assert hasattr(ref_aval, 'shape')
-  if len(indexers) > 1:
-    raise NotImplementedError('swap not supported yet')
-  if not indexers_avals:
-    indexer_aval = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-    indexer = indexer_aval
-  else:
-    indexer = indexers[0]
-    indexer_aval = indexers_avals[0]
-  # We have a pure slice (with optional scalar indices) so now we can just
-  # re-index the ref according to the block indices.
-  block_spec = ctx.out_block_specs[0]
-  block_idx = ctx.get_out_block_indices()[0]
-
-  def _slice(i, b, start, size, dim):
-    match b:
-      case int() | pallas_core.Blocked():
-        block_size = pallas_core.get_block_size(b)
+def _check_ref_slice(
+    bd: pallas_core.BlockDim | int | None,
+    start: Any | None,
+    size: int,
+    dim: int,
+):
+  if isinstance(bd, (int, pallas_core.Blocked, pallas_core.Element)):
+    block_size = pallas_core.get_block_size(bd)
+    if block_size == 0:
+      raise NotImplementedError(
+          'Zero-sized block dimensions are not supported.'
+      )
+    if isinstance(bd, (int, pallas_core.Blocked)):
+      if start is not None:
         _maybe_static_check(
             start % block_size == 0,
             'slice_start={slice_start} is not a multiple of'
@@ -2290,23 +2280,212 @@ def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
             slice_start=start,
             block_size=block_size,
         )
-        res = indexing.ds(start + i * block_size, block_size)
-      case pallas_core.Element(bs, (0, 0)):
-        res = indexing.ds(start + i, bs)
-      case pallas_core.Squeezed() | None:
-        res = start + i
-      case _:
-        raise NotImplementedError(f'swap not supported yet for block shape {b}')
+      if size != dim:
+        _maybe_static_check(
+            size % block_size == 0,
+            'slice_size={slice_size} is not a multiple of'
+            ' block_size={block_size}',
+            slice_size=size,
+            block_size=block_size,
+        )
+    elif size != dim:
+      _maybe_static_check(
+          block_size <= size,
+          'block_size={block_size} exceeds slice_size={slice_size}',
+          block_size=block_size,
+          slice_size=size,
+      )
+  if start is not None:
     _maybe_static_check(
-        start + size <= dim,
-        'slice_start={slice_start} + slice_size={slice_size} exceeds'
+        (0 <= start) & (start + size <= dim),
+        'slice [{slice_start}:{slice_start}+{slice_size}] is outside'
         ' ref dimension={dim}',
         slice_start=start,
         slice_size=size,
         dim=dim,
     )
-    return res
 
+
+def _check_ref_block_in_slice(
+    bd: pallas_core.BlockDim | int | None,
+    idx: Any,
+    size: int,
+    dim: int,
+):
+  if size == dim:
+    return
+  if isinstance(bd, (int, pallas_core.Blocked)):
+    extent = pallas_core.get_block_size(bd)
+    off = idx * extent
+  elif isinstance(bd, pallas_core.Element):
+    extent = bd.block_size
+    off = idx
+  else:
+    extent = 1
+    off = idx
+  _maybe_static_check(
+      (0 <= off) & (off + extent <= size),
+      'block [{off}:{off}+{extent}] is outside ref slice size={size}',
+      off=off,
+      extent=extent,
+      size=size,
+  )
+
+
+def _normalize_ref_scalar_idx(s: Any, dim: int):
+  """Unwraps 0-D integer arrays, wraps negative indices, and bounds-checks."""
+  static_s = _as_static_int(s)
+  if static_s is not None:
+    s = static_s + dim if static_s < 0 else static_s
+  else:
+    s = jnp.where(s < 0, s + dim, s)
+  _maybe_static_check(
+      (0 <= s) & (s < dim),
+      'index={index} is out of bounds for ref dimension={dim}',
+      index=s,
+      dim=dim,
+  )
+  return s
+
+
+def _unpack_ref_indexer(ref_aval, tree, atoms, op_name: str):
+  indexers = tree_util.tree_unflatten(tree, atoms)
+  if len(indexers) > 1 or (
+      indexers and not isinstance(indexers[0], indexing.NDIndexer)
+  ):
+    raise NotImplementedError(f'{op_name} not supported yet')
+  if not indexers:
+    return indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
+  return indexers[0]
+
+
+def _pull_ref_block_transform(
+    ctx: PullRuleContext,
+    block_transform: BlockIndexTransform,
+    tree,
+    idx_offset: int,
+    op_name: str,
+) -> BlockIndexTransform | None:
+  if block_transform.block_shape is None:
+    return block_transform
+  ref_aval, *_ = ctx.avals_in
+  indexer_aval = _unpack_ref_indexer(
+      ref_aval, tree, ctx.avals_in[idx_offset:], op_name
+  )
+  indexer_invar = _unpack_ref_indexer(
+      ref_aval, tree, ctx.invars[idx_offset:], op_name
+  )
+  if not all(
+      bd is None
+      or isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      or (isinstance(bd, pallas_core.Element) and bd.padding == (0, 0))
+      for bd in block_transform.block_shape
+  ):
+    raise NotImplementedError(f'{op_name} not supported yet')
+
+  block_shape_iter = iter(block_transform.block_shape)
+  block_shape = []
+  # `(start, None)` for scalar-indexed axes, `(start, (bd, size, dim))` for
+  # sliced axes (`start is None` marks a dynamic index).
+  axis_shifts: list[
+      tuple[
+          int | None,
+          tuple[pallas_core.BlockDim | int | None, int, int] | None,
+      ]
+  ] = []
+  for idx_aval, idx_invar, dim in zip(
+      indexer_aval.indices, indexer_invar.indices, ref_aval.shape, strict=True
+  ):
+    if not isinstance(idx_aval, indexing.Slice):
+      # Scalar indexing (e.g. ref[3]) drops the dimension from the output.
+      assert isinstance(idx_aval, core.ShapedArray) and not idx_aval.shape
+      block_shape.append(pallas_core.Squeezed())
+      scalar_idx = (
+          _normalize_ref_scalar_idx(idx_invar.val, dim)
+          if isinstance(idx_invar, core.Literal)
+          else None
+      )
+      axis_shifts.append((scalar_idx, None))
+      continue
+    if not isinstance(idx_aval.size, int) or idx_aval.stride != 1:
+      raise NotImplementedError(f'{op_name} not supported yet')
+    bd = next(block_shape_iter)
+    static_start = _as_static_int(
+        idx_invar.start.val
+        if isinstance(idx_invar.start, core.Literal)
+        else idx_invar.start
+    )
+    _check_ref_slice(bd, static_start, idx_aval.size, dim)
+    axis_shifts.append((static_start, (bd, idx_aval.size, dim)))
+    block_shape.append(bd)
+  assert next(block_shape_iter, None) is None
+
+  # Closed-over VMEM Refs are never blocked by pallas_call (multiple slices of
+  # the same local Ref must not collide as a DAG), and dynamic indices cannot
+  # be pulled into a static BlockSpec index_map; eval slices them at runtime.
+  ref_var = ctx.invars[0]
+  if (
+      (isinstance(ref_var, core.Var) and ref_var in ctx.constvars)
+      or any(start is None for start, _ in axis_shifts)
+  ):
+    return None
+
+  def new_block_index_transform(*idxs):
+    idx = block_transform.block_index_transform(*idxs)
+    idx_iter = iter(idx)
+    out_indices = []
+    for start, slice_info in axis_shifts:
+      assert start is not None
+      if slice_info is None:
+        out_indices.append(start)
+      else:
+        bd, size, dim = slice_info
+        i = next(idx_iter)
+        _check_ref_block_in_slice(bd, i, size, dim)
+        # Cannot reuse `_offset_indexer`: it checks modulo divisibility on
+        # `Element` dims, while Ref slices permit unaligned `Element` tiles.
+        if start == 0:
+          out_indices.append(i)
+        elif isinstance(bd, (int, pallas_core.Blocked)):
+          out_indices.append(i + start // pallas_core.get_block_size(bd))
+        else:
+          out_indices.append(i + start)
+    assert next(idx_iter, None) is None
+    return tuple(out_indices)
+
+  return block_transform.replace(
+      block_shape=tuple(block_shape),
+      block_index_transform=new_block_index_transform,
+  )
+
+
+def _eval_ref_block_indexer(
+    ctx: KernelEvalContext,
+    ref,
+    idx,
+    tree,
+    idx_offset: int,
+    op_name: str,
+) -> tuple[Any, ...] | None:
+  """Returns block indexer for an unblocked Ref, or None if already blocked."""
+  ref_aval, *_ = ctx.avals_in
+  indexer_aval = _unpack_ref_indexer(
+      ref_aval, tree, ctx.avals_in[idx_offset:], op_name
+  )
+  indexer = _unpack_ref_indexer(ref_aval, tree, idx, op_name)
+  ref_block_spec, *_ = ctx.in_block_specs
+  if (
+      ref_block_spec is not pallas_core.no_block_spec
+      and ref_block_spec.block_shape is not None
+      and ref.shape != ref_aval.shape
+  ):
+    # Ref argument was already blocked by the caller (e.g. pallas_call).
+    assert ref.shape == _ref_block_shape(ref_block_spec.block_shape)
+    return None
+
+  (block_spec,) = ctx.out_block_specs
+  assert block_spec.block_shape is not None
+  (block_idx,) = ctx.get_out_block_indices()
   block_idx_iter = iter(block_idx)
   block_shape_iter = iter(block_spec.block_shape)
   block_indexer = []
@@ -2314,176 +2493,70 @@ def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
       indexer_aval.indices, indexer.indices, ref_aval.shape, strict=True
   ):
     if not isinstance(idx_aval, indexing.Slice):
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape, idx_aval
-      block_indexer.append(s)
+      assert isinstance(idx_aval, core.ShapedArray) and not idx_aval.shape
+      block_indexer.append(_normalize_ref_scalar_idx(s, dim))
       continue
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('swap not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('swap not supported yet')
     i = next(block_idx_iter)
-    b = next(block_shape_iter)
-    block_indexer.append(_slice(i, b, s.start, s.size, dim))
+    bd = next(block_shape_iter)
+    _check_ref_slice(bd, s.start, idx_aval.size, dim)
+    _check_ref_block_in_slice(bd, i, idx_aval.size, dim)
+    match bd:
+      case int() | pallas_core.Blocked():
+        block_size = pallas_core.get_block_size(bd)
+        block_indexer.append(indexing.ds(s.start + i * block_size, block_size))
+      case pallas_core.Element(bs, (0, 0)):
+        block_indexer.append(indexing.ds(s.start + i, bs))
+      case pallas_core.Squeezed() | None:
+        block_indexer.append(s.start + i)
+      case _:
+        raise NotImplementedError(
+            f'{op_name} not supported yet for block shape {bd}'
+        )
   assert next(block_idx_iter, None) is None
   assert next(block_shape_iter, None) is None
-  return ref.swap(val, idx=tuple(block_indexer))
+  return tuple(block_indexer)
+
+
+@register_pull_block_spec_rule(state_primitives.swap_p)
+def _swap_pull_rule(
+    ctx: PullRuleContext,
+    block_transform: BlockIndexTransform,
+    *,
+    tree,
+):
+  ref_bt = _pull_ref_block_transform(ctx, block_transform, tree, 2, 'swap')
+  # The output and val block spec are the same.
+  return [ref_bt, block_transform] + [None] * (len(ctx.avals_in) - 2)
+
+
+@register_eval_rule(state_primitives.swap_p)
+def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
+  (block_spec,) = ctx.out_block_specs
+  if block_spec.block_shape is None:
+    return state_primitives.swap_p.bind(ref, val, *idx, tree=tree)
+  block_indexer = _eval_ref_block_indexer(ctx, ref, idx, tree, 2, 'swap')
+  if block_indexer is None:
+    return ref.swap(val)
+  return ref.swap(val, idx=block_indexer)
 
 
 @register_pull_block_spec_rule(state_primitives.get_p)
 def _get_pull_rule(
     ctx: PullRuleContext, block_transform: BlockIndexTransform, *, tree
 ):
-  if block_transform.block_shape is None:
-    return [block_transform] + [None] * (
-        len(ctx.avals_in) - 1
-    )
-  ref_aval = ctx.avals_in[0]
-  assert hasattr(ref_aval, 'shape')
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
-  if len(indexers_avals) > 1:
-    raise NotImplementedError('get not supported yet')
-  if not indexers_avals:
-    indexer_aval = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-  else:
-    indexer_aval = indexers_avals[0]
-  block_shape_iter = iter(block_transform.block_shape)
-  block_shape = []
-  if not all(
-      bd is None
-      or isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
-      or (isinstance(bd, pallas_core.Element) and bd.padding == (0, 0))
-      for bd in block_transform.block_shape
-  ):
-    raise NotImplementedError('get not supported yet')
-  dropped_by_scalar_index: list[bool] = []
-  for idx_aval, size in zip(indexer_aval.indices, ref_aval.shape, strict=True):
-    if not isinstance(idx_aval, indexing.Slice):
-      # Scalar indexing (e.g. ref[3]) drops the dimension from the output.
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape
-      block_shape.append(pallas_core.Squeezed())
-      dropped_by_scalar_index.append(True)
-      continue
-    dropped_by_scalar_index.append(False)
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('get not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('get not supported yet')
-    bd = next(block_shape_iter)
-    if not _is_squeezed(bd) and isinstance(idx_aval.start, int):
-      if isinstance(bd, (int, pallas_core.Blocked)):
-        block_size = pallas_core.get_block_size(bd)
-        _maybe_static_check(
-            idx_aval.start % block_size == 0,
-            'slice_start={slice_start} is not a multiple of'
-            ' block_size={block_size}',
-            slice_start=idx_aval.start,
-            block_size=block_size,
-        )
-      _maybe_static_check(
-          idx_aval.start + idx_aval.size <= size,
-          'slice_start={slice_start} + slice_size={slice_size} exceeds'
-          ' ref dimension={dim}',
-          slice_start=idx_aval.start,
-          slice_size=idx_aval.size,
-          dim=size,
-      )
-    block_shape.append(bd)
-  assert next(block_shape_iter, None) is None
-
-  def new_block_index_transform(*idxs):
-    idx = block_transform.block_index_transform(*idxs)
-    idx_iter = iter(idx)
-    # Dimensions dropped by scalar indexing don't exist in idx, so pad with 0.
-    indices = tuple(
-        0 if dropped else next(idx_iter)
-        for dropped in dropped_by_scalar_index
-    )
-    assert next(idx_iter, None) is None
-    return indices
-
-  new_block_transform = block_transform.replace(
-      block_shape=block_shape,
-      block_index_transform=new_block_index_transform,
-  )
-  return ([new_block_transform]
-          + [None] * (len(ctx.avals_in) - 1))
+  ref_bt = _pull_ref_block_transform(ctx, block_transform, tree, 1, 'get')
+  return [ref_bt] + [None] * (len(ctx.avals_in) - 1)
 
 
 @register_eval_rule(state_primitives.get_p)
 def _get_eval_rule(ctx: KernelEvalContext, ref, *idx, tree):
-  indexers = tree_util.tree_unflatten(tree, idx)
-  ref_aval = ctx.avals_in[0]
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
-  ref_block_spec = ctx.in_block_specs[0]
-  assert hasattr(ref_aval, 'shape')
-  if len(indexers) > 1:
-    raise NotImplementedError('get not supported yet')
-  if not indexers:
-    indexer = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-    indexer_aval = indexer
-  else:
-    indexer = indexers[0]
-    indexer_aval = indexers_avals[0]
-  block_indexer = []
-
-  def _slice(i, b, start):
-    match b:
-      case int():
-        return indexing.ds(start + i * b, b)
-      case pallas_core.Blocked(bs):
-        return indexing.ds(start + i * bs, bs)
-      case pallas_core.Element(bs, (0, 0)):
-        return indexing.ds(start + i, bs)
-      case pallas_core.Squeezed() | None:
-        return start + i
-      case _:
-        raise NotImplementedError(f'get not supported yet for block shape {b}')
-
-  if (
-      ref_block_spec is pallas_core.no_block_spec
-      or ref_block_spec.block_shape is None
-  ):
-    # Short-circuit if the ref is not blocked.
+  (block_spec,) = ctx.out_block_specs
+  if block_spec.block_shape is None:
     return state_primitives.get_p.bind(ref, *idx, tree=tree)
-  block_idx_iter = iter(ctx.get_out_block_indices()[0])
-  for idx_aval, size, idx, bd in zip(
-      indexer_aval.indices,
-      ref_aval.shape,
-      indexer.indices,
-      ref_block_spec.block_shape,
-      strict=True,
-  ):
-    if not isinstance(idx_aval, indexing.Slice):
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape, idx_aval
-      assert bd is None or isinstance(bd, pallas_core.Squeezed)
-      block_indexer.append(idx)
-      continue
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('get not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('get not supported yet')
-    if not _is_squeezed(bd):
-      if isinstance(bd, (int, pallas_core.Blocked)):
-        block_size = pallas_core.get_block_size(bd)
-        _maybe_static_check(
-            idx.start % block_size == 0,
-            'slice_start={slice_start} is not a multiple of'
-            ' block_size={block_size}',
-            slice_start=idx.start,
-            block_size=block_size,
-        )
-      _maybe_static_check(
-          idx.start + idx_aval.size <= size,
-          'slice_start={slice_start} + slice_size={slice_size} exceeds'
-          ' ref dimension={dim}',
-          slice_start=idx.start,
-          slice_size=idx_aval.size,
-          dim=size,
-      )
-    bidx = next(block_idx_iter)
-    block_indexer.append(_slice(bidx, bd, idx.start))
-  assert next(block_idx_iter, None) is None
-  return ref.get(idx=tuple(block_indexer))
+  block_indexer = _eval_ref_block_indexer(ctx, ref, idx, tree, 1, 'get')
+  if block_indexer is None:
+    return ref.get()
+  return ref.get(idx=block_indexer)
 
 
 @register_eval_rule(lax.concatenate_p)
@@ -3618,6 +3691,11 @@ def _call_jaxpr_pull_block_spec_rule(
   if jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
   read_usage_env = _nested_call_usage_env(jaxpr, ctx.out_usages)
+  outer_constvars = frozenset(
+      iv
+      for ov, iv in zip(ctx.invars, jaxpr.invars, strict=True)
+      if isinstance(ov, core.Var) and ov in ctx.constvars
+  )
   in_block_transforms, _ = _pull_block_transform(
       jaxpr,
       out_block_transforms,
@@ -3627,6 +3705,7 @@ def _call_jaxpr_pull_block_spec_rule(
       block_idxs_avals=ctx.block_idxs_avals,
       scalar_prefetch_avals=ctx.scalar_prefetch_avals,
       extra_index_maps=ctx.extra_index_maps,
+      outer_constvars=outer_constvars,
   )
   return in_block_transforms
 

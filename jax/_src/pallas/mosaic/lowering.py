@@ -5211,10 +5211,18 @@ def _custom_fusion_lowering_rule(
   consts, pallas_consts, args = split_list(
       args, [num_consts, pallas_num_consts]
   )
+  c_bs, p_bs, arg_bs = split_list(
+      ctx.block_shapes, [num_consts, pallas_num_consts]
+  )
   if pallas_jaxpr is None:
     pallas_jaxpr = jaxpr
     pallas_consts = consts
-  lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
+    p_bs = c_bs
+  if pallas_jaxpr.constvars:
+    pallas_jaxpr = pe.convert_constvars_jaxpr(pallas_jaxpr)
+  lowering_context = ctx.lowering_context.replace(
+      block_shapes=(*p_bs, *arg_bs)
+  )
   return jaxpr_subcomp(
       lowering_context, pallas_jaxpr, *pallas_consts, *args
   )

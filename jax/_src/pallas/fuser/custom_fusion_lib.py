@@ -371,7 +371,12 @@ def _custom_fusion_push_block_spec_rule(
         "custom_fusion is missing a push_block_spec rule "
         "(use def_push_block_spec to define one)."
     )
-  return push_block_spec_rule(block_specs[num_consts + pallas_num_consts:])
+  n_consts = num_consts + pallas_num_consts
+  if any(bs is not pallas_core.no_block_spec for bs in block_specs[:n_consts]):
+    raise ValueError(
+        "Cannot push block specs through closed-over custom_fusion constants."
+    )
+  return push_block_spec_rule(block_specs[n_consts:])
 
 
 @block_spec_lib.register_usage_rule(custom_fusion_p)
