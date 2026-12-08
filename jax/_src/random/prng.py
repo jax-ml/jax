@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial, reduce
 import math
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -39,7 +39,6 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import pxla
-from jax._src.lax import control_flow as lax_control_flow
 from jax._src.lax import lax
 from jax._src.lax import parallel
 
@@ -885,7 +884,9 @@ def _raw_bits_to_random_bits(
     return tuple(lax.convert_element_type(w, dtype) for w in words)
 
 
-def _check_random_bits_order(bit_width: int, num_streams: int) -> None:
+def _check_random_bits_order(
+    bit_width: int, num_streams: int, shape: Sequence[int], order: Any
+) -> None:
   if num_streams != 1:
     raise ValueError(
         f'random_bits with order= requires num_streams=1, got {num_streams}.')
@@ -893,100 +894,9 @@ def _check_random_bits_order(bit_width: int, num_streams: int) -> None:
     raise NotImplementedError(
         'random_bits with order= only supports 32-bit output,'
         f' got {bit_width}.')
-
-
-def _reshape_replicated(x: Array, shape: Shape) -> Array:
-  rep = P() if core.get_cur_mesh_sharding().mesh._any_axis_explicit else None
-  return lax.reshape(x, shape, out_sharding=rep)
-
-
-def _reassemble(
-    x: Array, axis_sizes: Sequence[tuple[int, int]], target: Shape
-) -> Array:
-  """Groups `x`'s dims by target axis, flattens each axis, and trims tails.
-
-  `axis_sizes` lists `(target_axis, size)` for each axis of `x` from outer to
-  inner; e.g. `[(0, g0), (1, g1), (0, b0), (1, b1)]` reshapes to
-  `(g0, g1, b0, b1)`, transposes to `(g0, b0, g1, b1)`, flattens to
-  `(g0 * b0, g1 * b1)`, and slices to `target`.
-  """
-  axes = range(len(target))
-  x = _reshape_replicated(x, tuple(n for _, n in axis_sizes))
-  perm = [i for ax in axes for i, (a, _) in enumerate(axis_sizes) if a == ax]
-  padded = tuple(
-      math.prod(n for a, n in axis_sizes if a == ax) for ax in axes)
-  x = _reshape_replicated(x.transpose(perm), padded)
-  return x[tuple(slice(d) for d in target)]
-
-
-def _eval_stream(
-    spec: rng_order.StreamSpec,
-    key: Array,
-    shape: Shape,
-    order: rng_order.Tiled | Literal['unordered'],
-    *,
-    out_sharding: NamedSharding | None = None,
-) -> Array:
-  """Evaluates a block-seeded, sequentially stepped PRNG stream for one key."""
-  tile_shape = spec.tile_shape
-  tiled = (
-      rng_order.Tiled(tuple(max(d, 1) for d in shape))
-      if order == 'unordered' else order
-  )
-  if not tiled.valid_for(shape, tile_shape):
-    raise ValueError(
-        f'Invalid rng order {order!r} for shape {shape!r} and'
-        f' tile_shape {tile_shape!r}.')
-
-  explicit_out = (
-      out_sharding
-      if out_sharding is not None and out_sharding.mesh._any_axis_explicit
-      else None
-  )
-  if 0 in shape:
-    return jnp.zeros(shape, np.dtype('uint32'), out_sharding=explicit_out)
-
-  # Prepend unit axes when rank < len(tile_shape) so a tile always covers the
-  # trailing axes of `padded_block`.
-  block = tiled.block
-  loops = tiled.resolve_loops(tile_shape)
-  num_draws = math.prod(trip for _, trip in loops)
-  pad = max(0, len(tile_shape) - len(block))
-  padded_block = (1,) * pad + block
-  tile_axes = range(len(padded_block) - len(tile_shape), len(padded_block))
-  draw_axes = [
-      *((ax + pad, trip) for ax, trip in loops),
-      *zip(tile_axes, tile_shape),
-  ]
-
-  def draw_block(*block_idx: Array) -> Array:
-    block_key = reduce(
-        spec.fold_in,
-        (jnp.uint32(block_idx[ax]) for ax in tiled.fold_axes),
-        key,
-    )
-    _, draws = lax_control_flow.scan(
-        lambda state, _: spec.step(state),
-        spec.seed(block_key), None, length=num_draws)
-    if draws.shape[1:] != tile_shape or dtypes.dtype(draws) != np.uint32:
-      raise TypeError(
-          f'StreamSpec.step must return uint32{list(tile_shape)}, got'
-          f' {draws.dtype}{list(draws.shape[1:])}.')
-    return _reshape_replicated(
-        _reassemble(draws, draw_axes, padded_block), block)
-
-  if shape:
-    grid = tuple((d + b - 1) // b for d, b in zip(shape, block))
-    flat_idxs = jnp.arange(math.prod(grid), dtype=np.uint32)
-    blocks = api.vmap(draw_block)(*jnp.unravel_index(flat_idxs, grid))
-    out = _reassemble(blocks, [*enumerate(grid), *enumerate(block)], shape)
-  else:
-    out = draw_block()
-
-  if explicit_out is not None and not explicit_out.is_fully_replicated:
-    from jax._src.pjit import reshard  # pytype: disable=import-error
-    out = reshard(out, explicit_out)
-  return out
+  order = rng_order.normalize_order(order)
+  if isinstance(order, rng_order.Tiled) and not order.valid_for_shape(shape):
+    raise ValueError(f'Invalid rng order {order!r} for shape {shape!r}.')
 
 
 def _call_impl_random_bits(
@@ -1000,12 +910,11 @@ def _call_impl_random_bits(
     order: rng_order.Order = None,
 ) -> tuple[Array, ...]:
   if order is not None:
-    _check_random_bits_order(bit_width, num_streams)
-    spec = rng_order.get_stream(impl.name)
-    if spec is None:
+    _check_random_bits_order(bit_width, num_streams, shape, order)
+    if order != 'unordered':
       raise NotImplementedError(
-          f'PRNG impl {impl.name!r} has no registered rng_order stream.')
-    return (_eval_stream(spec, key, shape, order, out_sharding=out_sharding),)
+          f'random_bits with order={order!r} is a trace-only annotation and'
+          ' has no eager or XLA lowering.')
   if num_streams == 1:
     if impl.supports_out_sharding:
       return (
@@ -1028,7 +937,7 @@ def random_bits(
     raise ValueError(f"num_streams must be 1, 2, or 4, got {num_streams}")
   order = rng_order.normalize_order(order)
   if order is not None:
-    _check_random_bits_order(bit_width, num_streams)
+    _check_random_bits_order(bit_width, num_streams, shape, order)
   out_sharding = canonicalize_sharding(out_sharding, 'random_bits')
   order_kw = {} if order is None else {'order': order}
   return tuple(random_bits_p.bind(
@@ -1062,16 +971,7 @@ def random_bits_abstract_eval(
     keys_aval, *, bit_width, shape, num_streams, out_sharding, order=None
 ):
   if order is not None:
-    _check_random_bits_order(bit_width, num_streams)
-    spec = rng_order.get_stream(keys_aval.dtype._impl.name)
-    if (
-        spec is not None
-        and order != 'unordered'
-        and not order.valid_for(shape, spec.tile_shape)
-    ):
-      raise ValueError(
-          f'Invalid rng order {order!r} for shape {shape!r} and'
-          f' tile_shape {spec.tile_shape!r}.')
+    _check_random_bits_order(bit_width, num_streams, shape, order)
   out_shape = (*keys_aval.shape, *shape)
   out_dtype = dtypes.dtype(f'uint{bit_width}')
   sharding = resolve_random_sharding(

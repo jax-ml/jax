@@ -675,8 +675,11 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       sharding mode.
       See the `explicit sharding tutorial <https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time>`_
       for more details.
-    order: optional random-bit generation schedule (``None``, ``"unordered"``,
-      or a ``Tiled`` schedule from ``jax._src.rng_order``). Default ``None``.
+    order: optional trace-time random-bit generation schedule annotation for
+      single-stream 32-bit output (``None``, ``"unordered"``, or a ``Tiled``
+      schedule from ``jax._src.rng_order``). Default ``None``. ``"unordered"``
+      falls through to standard sampling when executed; ``Tiled`` schedules are
+      trace-only annotations without eager or XLA lowering.
 
   Returns:
     A random array with the specified shape and dtype, or a tuple of

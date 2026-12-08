@@ -953,6 +953,10 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:random",
         "//jax/_src:rng_order",
+        "//jax/_src/pallas/fuser:block_spec",
+        "//jax/_src/pallas/mosaic:core",
+        "//jax/_src/pallas/mosaic:lowering",
+        "//jax/experimental:pallas",
         "//jax/experimental:pallas_tpu",
     ] + py_deps([
         "absl/testing",
