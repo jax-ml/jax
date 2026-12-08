@@ -97,7 +97,7 @@ if [[ -n "${TOKEN}" ]]; then
   DIGEST="$(
     curl -fsSL -D - \
       -H "Authorization: Bearer ${TOKEN}" \
-      -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+      -H "Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json" \
       "https://ghcr.io/v2/${GHCR_REPO}/manifests/latest" -o /dev/null \
     | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' \
     | tr -d $'\r' \
