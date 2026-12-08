@@ -47,6 +47,7 @@ from jax._src import flattree as ft
 from jax._src import tree_util
 from jax._src import util
 from jax._src import tpu_info
+from jax._src import xla_bridge as xb
 from jax._src.abstract_arrays import array_types
 from jax._src.core import (Primitive, ShapedArray, abstract_token,
                            canonicalize_shape)
@@ -2740,6 +2741,449 @@ CanonicalPrecision = (
 )
 
 
+@tree_util.register_pytree_node_class
+@dataclasses.dataclass(frozen=True)
+class StructuredSparsity:
+  """Structured ``n:m`` sparsity of one ``dot_general_ext`` operand.
+
+  An operand has ``n:m`` structured sparsity along ``dimension`` when every
+  group of ``m`` elements along that dimension holds at most ``n`` non zero
+  elements. Only ``1:m`` sparsity (``n = 1``) is supported for now.
+
+  The operand passed to :func:`~jax.lax.dot_general_ext` stores only the ``n``
+  kept values of each group. ``indices`` has the same shape as the stored
+  operand and holds the slot of each kept value within its group, in
+  ``[0, m)``. For example, with ``1:4`` sparsity along the last axis::
+
+           0    1    2    3        4    5    6    7    <- dense index
+        +----+----+----+----+   +----+----+----+----+
+        |  0 |  7 |  0 |  0 |   |  0 |  0 |  9 |  0 |    dense operand
+        +----+----+----+----+   +----+----+----+----+
+        |----- group 0 -----|   |----- group 1 -----|
+
+           0    1                                        <- stored index
+        +----+----+
+        |  7 |  9 |    stored operand
+        +----+----+
+        |  1 |  2 |    indices: slot of each value within its group
+        +----+----+
+
+  Strided groups:
+    With ``stride = 1``, a group is ``m`` adjacent elements. With
+    ``stride > 1``, the ``m`` elements of a group are ``stride`` apart, so
+    ``stride`` groups interleave in every ``m * stride`` elements. For
+    example, ``1:4`` sparsity with ``stride = 2``, where group A takes the
+    even positions and group B the odd ones::
+
+        dense index:   0   1   2   3   4   5   6   7
+        group, slot:  A0  B0  A1  B1  A2  B2  A3  B3
+        dense:       [ 7,  0,  0,  0,  0,  9,  0,  0 ]
+        stored:      [ 7,  9 ]
+        indices:     [ 0,  2 ]    (slot 0 of A, slot 2 of B)
+
+  Shapes:
+    The stored operand and ``indices`` have the dense shape, with
+    ``dense.shape[dimension] * n // m`` in place of ``dense.shape[dimension]``.
+    For example, a dense ``(M, 8)`` operand with ``1:4`` sparsity along axis 1
+    is passed as an ``(M, 2)`` operand with ``(M, 2)`` indices.
+
+  Constraints:
+    * ``n == 1`` and ``m > 1``.
+    * ``stride >= 1``.
+    * ``dimension`` is a contracting dimension of the operand.
+    * ``indices.shape == operand.shape``.
+    * ``operand.shape[dimension]`` is a multiple of ``stride``, so the dense
+      size is a whole number of regions of ``m * stride`` elements.
+
+  Attributes:
+    indices: integer array shaped like the stored operand, holding the slot of
+      each kept value within its group, in ``[0, m)``.
+    n: number of kept elements per group. Must be 1.
+    m: number of dense elements per group.
+    stride: distance along ``dimension`` between consecutive elements of a
+      group. 1 means adjacent elements.
+    dimension: the contracting dimension of the operand that is stored
+      compressed.
+  """
+
+  indices: ArrayLike
+  n: int
+  m: int
+  stride: int = 1
+  dimension: int = 0
+
+  def __post_init__(self) -> None:
+    if self.n != 1 or self.m <= 1 or self.stride < 1 or self.dimension < 0:
+      raise ValueError(
+          f'Invalid {self}: requires n == 1, m > 1 and stride >= 1.'
+      )
+
+  def tree_flatten(self):
+    return (self.indices,), (self.n, self.m, self.stride, self.dimension)
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls(*children, *aux_data)
+
+  def validate(
+      self, name: str, shape: Sequence[int], contracting: Sequence[int]
+  ) -> None:
+    if self.indices is None:
+      raise ValueError(f'{name}_sparsity given without {name}_indices.')
+    indices_shape = getattr(self.indices, 'shape', None)
+    if indices_shape is not None and tuple(indices_shape) != tuple(shape):
+      raise ValueError(
+          f'{name}_indices shape {indices_shape} must match {name} {shape}.'
+      )
+    if self.dimension not in contracting:
+      raise ValueError(
+          f'{name}_sparsity must compress a contracting dimension.'
+      )
+    if shape[self.dimension] % self.stride != 0:
+      raise ValueError(
+          f'{name} shape {shape} must be divisible by stride {self.stride}.'
+      )
+
+  def dense_aval(self, aval):
+    shape = list(aval.shape)
+    shape[self.dimension] = shape[self.dimension] * self.m // self.n
+    return aval.update(shape=tuple(shape))
+
+  def to_attr(self) -> str:
+    return (
+        f'<num_non_zero = {self.n}, block_size = {self.m}, '
+        f'dimension = {self.dimension}, stride = {self.stride}, '
+        f'idx = {self.indices}>'
+    )
+
+
+@tree_util.register_pytree_node_class
+@dataclasses.dataclass(frozen=True)
+class BlockScaling:
+  """Block scaling of one ``dot_general_ext`` operand.
+
+  Block scaling splits the contracting dimensions of an operand into blocks
+  and gives each block one scale factor and, optionally, one zero point.
+  Blocks span only contracting dimensions. Along every other dimension, each
+  index has its own scale factor. :func:`~jax.lax.dot_general_ext` computes
+  the ``dot_general`` of the dequantized operands.
+
+  For ``lhs`` of shape ``(M, K)`` contracting ``K`` in blocks of ``bk``
+  elements, ``lhs_scale`` has shape ``(M, K // bk)``, and element
+  ``lhs[m, k]`` is dequantized to::
+
+      (lhs[m, k] - lhs_zero_point[m, k // bk]) * lhs_scale[m, k // bk]
+
+  The shape of ``lhs_scale`` sets the block size: ``bk = K //
+  lhs_scale.shape[1]``. An operand without a zero point uses 0. ``rhs`` of
+  shape ``(K, N)`` is dequantized the same way with its own
+  ``BlockScaling``, using ``rhs_scale[k // ck, n]`` for blocks of ``ck``
+  elements. ``bk`` and ``ck`` may differ. Without zero points, the result
+  is::
+
+      result[m, n] = sum_k ( lhs_scale[m, k // bk] * lhs[m, k]
+                             * rhs_scale[k // ck, n] * rhs[k, n] )
+
+  Operands of other ranks follow the same rule: each contracting dimension
+  is divided by its block size, and every batch and non contracting
+  dimension indexes the scale factors directly.
+
+  Blocks:
+    By default each block is one run of adjacent elements, as above.
+
+    For example, MX formats scale every 32 elements along the contracting
+    axis. ``lhs`` of shape ``(M, K)`` then has ``scale_factor`` of shape
+    ``(M, K // 32)``, and ``rhs`` of shape ``(K, N)`` has ``scale_factor`` of
+    shape ``(K // 32, N)``.
+
+    The example below has ``K = 8`` and 2 scale factors along ``K`` for each
+    operand, so each block holds 4 elements. It shows one row of ``lhs`` times
+    one column of ``rhs``::
+
+        lhs_scale[m, :]                                 rhs_scale[:, n]
+        k // 4:   0    1                         k // 4
+               +----+----+                              +----+
+               | x0 | x1 |                            0 | y0 |
+               +----+----+                            1 | y1 |
+                                                        +----+
+
+        lhs[m, :]                                       rhs[:, n]
+        k:    0    1    2    3    4    5    6    7    k
+          +----+----+----+----+----+----+----+----+     +----+
+          | a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7 |   0 | b0 | -+
+          +----+----+----+----+----+----+----+----+   1 | b1 |  |  block 0
+          |----- block 0 -----|----- block 1 -----|   2 | b2 |  |
+                                                      3 | b3 | -+
+                                                      4 | b4 | -+
+                                                      5 | b5 |  |  block 1
+                                                      6 | b6 |  |
+                                                      7 | b7 | -+
+                                                        +----+
+
+        result[m, n] = x0 * y0 * (a0*b0 + a1*b1 + a2*b2 + a3*b3)
+                     + x1 * y1 * (a4*b4 + a5*b5 + a6*b6 + a7*b7)
+
+  Zero points:
+    For asymmetric quantization, ``zero_point`` has the same shape as
+    ``scale_factor``, and each element is offset by the zero point of its
+    block before it is scaled. In the example above, with zero points
+    ``[p0, p1]`` for the ``lhs`` row and ``[q0, q1]`` for the ``rhs``
+    column::
+
+        result[m, n] = x0 * y0 * ((a0-p0)*(b0-q0) + ... + (a3-p0)*(b3-q0))
+                     + x1 * y1 * ((a4-p1)*(b4-q1) + ... + (a7-p1)*(b7-q1))
+
+  Strided blocks:
+    By default each block is one run of adjacent elements. Setting
+    ``block_steps`` and ``block_stride`` splits each block into chunks
+    instead: a chunk holds ``step`` adjacent elements, and consecutive chunks
+    of a block start ``stride`` elements apart. The chunks of
+    ``stride // step`` blocks then interleave within a superblock of
+    ``(block_size // step) * stride`` elements, and the pattern repeats in
+    every superblock. The formulas above still hold, except that ``k // bk``
+    is replaced by the block of ``k`` shown in the ``block`` row below.
+
+    The example below has ``K = 16``, 4 scale factors along ``K`` (block size
+    4), ``block_steps=(2,)`` and ``block_stride=(4,)``. Each block is two
+    chunks of 2 elements that start 4 apart, so blocks 0 and 1 interleave in
+    the first superblock of 8 elements, and blocks 2 and 3 in the second.
+    ``rhs[:, n]`` uses the same configuration and is drawn as a row::
+
+        k:      0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        lhs   |a0 |a1 |a2 |a3 |a4 |a5 |a6 |a7 |a8 |a9 |a10|a11|a12|a13|a14|a15|
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        rhs   |b0 |b1 |b2 |b3 |b4 |b5 |b6 |b7 |b8 |b9 |b10|b11|b12|b13|b14|b15|
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        block:  0   0   1   1   0   0   1   1   2   2   3   3   2   2   3   3
+              |--------- superblock 0 --------|--------- superblock 1 --------|
+
+        lhs_scale[m, :] = [x0, x1, x2, x3]
+        rhs_scale[:, n] = [y0, y1, y2, y3]
+
+        result[m, n] = x0 * y0 * (a0*b0 + a1*b1 + a4*b4 + a5*b5)
+                     + x1 * y1 * (a2*b2 + a3*b3 + a6*b6 + a7*b7)
+                     + x2 * y2 * (a8*b8 + a9*b9 + a12*b12 + a13*b13)
+                     + x3 * y3 * (a10*b10 + a11*b11 + a14*b14 + a15*b15)
+
+  Padded scales:
+    ``block_sizes`` sets the block size of each contracting dimension
+    explicitly, instead of deriving it from the shape of ``scale_factor``.
+    Use it when ``scale_factor`` is padded, so its size need not divide the
+    operand size. Scale factors past the last block are not used.
+
+  Sparse operands:
+    If an operand also has a :class:`~jax.lax.StructuredSparsity`, its blocks
+    are defined on the stored (compressed) operand, and elements dropped by
+    sparsity stay zero.
+
+  Constraints:
+    * ``scale_factor.ndim == operand.ndim``.
+    * Along every batch and non contracting dimension ``i``,
+      ``scale_factor.shape[i] == operand.shape[i]``.
+    * Without ``block_sizes``, along every contracting dimension ``d``,
+      ``operand.shape[d]`` is a multiple of ``scale_factor.shape[d]``.
+    * With ``block_sizes``, along every contracting dimension ``d``,
+      ``scale_factor.shape[d] * block_size >= operand.shape[d]``.
+    * ``zero_point.shape == scale_factor.shape``.
+    * ``block_stride``, ``block_steps`` and ``block_sizes`` each have one
+      positive entry per contracting dimension.
+    * ``block_stride`` and ``block_steps`` are given together.
+    * For strided blocks, ``step`` divides the block size, ``stride`` is a
+      multiple of ``step``, and the operand size is a multiple of the
+      superblock size ``(block_size // step) * stride``.
+
+  Attributes:
+    scale_factor: array of scale factors, one per block, with the same rank as
+      the operand. Its batch and non contracting dimensions match the operand's.
+    zero_point: optional array of zero points, shaped like ``scale_factor``.
+    block_stride: optional distance between the starts of consecutive chunks of
+      a block, one entry per contracting dimension.
+    block_steps: optional number of adjacent elements in a chunk, one entry per
+      contracting dimension. Given together with ``block_stride``.
+    block_sizes: optional block size, one entry per contracting dimension.
+      Defaults to ``operand.shape[d] // scale_factor.shape[d]``.
+  """
+
+  scale_factor: ArrayLike
+  zero_point: ArrayLike | None = None
+  block_stride: Sequence[int] | None = None
+  block_steps: Sequence[int] | None = None
+  block_sizes: Sequence[int] | None = None
+
+  def __post_init__(self) -> None:
+    if self.block_stride is not None:
+      object.__setattr__(self, 'block_stride', tuple(self.block_stride))
+    if self.block_steps is not None:
+      object.__setattr__(self, 'block_steps', tuple(self.block_steps))
+    if self.block_sizes is not None:
+      object.__setattr__(self, 'block_sizes', tuple(self.block_sizes))
+
+  def tree_flatten(self):
+    return (self.scale_factor, self.zero_point), (
+        self.block_stride,
+        self.block_steps,
+        self.block_sizes,
+    )
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls(*children, *aux_data)
+
+  def validate(
+      self, name: str, shape: Sequence[int], contracting: Sequence[int]
+  ) -> None:
+    if self.scale_factor is None:
+      raise ValueError(f'{name}_scale_factor is required by block scaling.')
+    scale_shape = getattr(self.scale_factor, 'shape', ())
+    if len(scale_shape) != len(shape):
+      raise ValueError(f'{name}_scale_factor must have rank {len(shape)}.')
+    if self.zero_point is not None:
+      zero_shape = getattr(self.zero_point, 'shape', ())
+      if zero_shape != scale_shape:
+        raise ValueError(f'{name}_zero_point must be shaped {scale_shape}.')
+    explicit = (
+        dict(zip(contracting, self.block_sizes))
+        if self.block_sizes is not None
+        and len(self.block_sizes) == len(contracting)
+        else {}
+    )
+    # Blocks span only contracting dimensions.
+    for i, (d, s) in enumerate(zip(shape, scale_shape)):
+      if i not in contracting and s != d:
+        raise ValueError(
+            f'{name}_scale_factor shape {scale_shape} must match {name} shape'
+            f' {shape} along non contracting dimension {i}.'
+        )
+    # Explicit block sizes allow padded scales, so they skip this check.
+    if any(
+        i in contracting and i not in explicit and (d % s if s else d)
+        for i, (d, s) in enumerate(zip(shape, scale_shape))
+    ):
+      raise ValueError(
+          f'{name} size {shape} must be divisible by scale size {scale_shape}.'
+      )
+    for label, values in (
+        ('block_stride', self.block_stride),
+        ('block_steps', self.block_steps),
+        ('block_sizes', self.block_sizes),
+    ):
+      if values is None:
+        continue
+      if len(values) != len(contracting):
+        raise ValueError(
+            f'{name}_{label} length must match '
+            f'{len(contracting)} contracting dims.'
+        )
+      if any(value <= 0 for value in values):
+        raise ValueError(f'{name}_{label} {values} must be positive.')
+    # Explicit block sizes may pad the scales but must cover the operand.
+    for dim, block_size in explicit.items():
+      if scale_shape[dim] * block_size < shape[dim]:
+        raise ValueError(
+            f'{name}_scale_factor size {scale_shape[dim]} times block size'
+            f' {block_size} must cover {name} size {shape[dim]} along'
+            f' dimension {dim}.'
+        )
+    if (self.block_stride is None) != (self.block_steps is None):
+      raise ValueError(
+          f'{name}_block_stride and {name}_block_steps must be given together.'
+      )
+    if self.block_stride is None or self.block_steps is None:
+      return
+    # Each block is split into chunks of `step` adjacent elements, and chunks
+    # of `stride // step` blocks interleave within one superblock.
+    for dim, stride, step in zip(
+        contracting, self.block_stride, self.block_steps
+    ):
+      block_size = explicit.get(dim, shape[dim] // scale_shape[dim])
+      if block_size % step != 0:
+        raise ValueError(
+            f'{name}_block_steps {self.block_steps} must divide '
+            f'the block size {block_size} of dimension {dim}.'
+        )
+      if stride % step != 0:
+        raise ValueError(
+            f'{name}_block_stride {self.block_stride} must be a '
+            f'multiple of {name}_block_steps {self.block_steps}.'
+        )
+      superblock = (block_size // step) * stride
+      if shape[dim] % superblock != 0:
+        raise ValueError(
+            f'{name} dimension {dim} of size {shape[dim]} must be '
+            f'a multiple of the superblock size {superblock}.'
+        )
+
+  def to_attr(self) -> str:
+    parts = [f'scale_idx = {self.scale_factor}']
+    if self.zero_point is not None:
+      parts.append(f'zero_idx = {self.zero_point}')
+    if self.block_stride is not None:
+      parts.append(f'strides = [{", ".join(map(str, self.block_stride))}]')
+    if self.block_steps is not None:
+      parts.append(f'steps = [{", ".join(map(str, self.block_steps))}]')
+    if self.block_sizes is not None:
+      parts.append(f'block_sizes = [{", ".join(map(str, self.block_sizes))}]')
+    return f'<{", ".join(parts)}>'
+
+
+def _widen_block_sizes(scaling, shape, contracting):
+  """Widens `block_sizes` to one entry per dimension, implied off contracting."""
+  if scaling.block_sizes is None:
+    return None
+  explicit = dict(zip(contracting, scaling.block_sizes))
+  scale_shape = np.shape(scaling.scale_factor)
+  return tuple(
+      explicit.get(i, d // s)
+      for i, (d, s) in enumerate(zip(shape, scale_shape))
+  )
+
+
+def _dot_general_extensions(lhs, rhs, contracting, scalings, sparsities):
+  """Validates `dot`'s block scaling and sparsity options.
+
+  Returns the operand list followed by the scaling and sparsity configs, whose
+  array fields are replaced by indices into the operand list.
+  """
+  operands = [lhs, rhs]
+  scaling_configs, sparsity_configs = [], []
+  for name, operand, dims, scaling, sparsity in zip(
+      ('lhs', 'rhs'), (lhs, rhs), contracting, scalings, sparsities
+  ):
+    shape = np.shape(operand)
+    # Widens a per contracting dimension tuple to one entry per dimension.
+    widen = lambda vs: (
+        tuple(dict(zip(dims, vs)).get(i, 0) for i in range(len(shape)))
+        if vs
+        else None
+    )
+    if scaling is not None:
+      scaling.validate(name, shape, dims)
+      operands.append(scaling.scale_factor)
+      scale_idx, zero_idx = len(operands) - 1, None
+      if scaling.zero_point is not None:
+        operands.append(scaling.zero_point)
+        zero_idx = len(operands) - 1
+      scaling_configs.append((
+          name,
+          dataclasses.replace(
+              scaling,
+              scale_factor=scale_idx,
+              zero_point=zero_idx,
+              block_stride=widen(scaling.block_stride),
+              block_steps=widen(scaling.block_steps),
+              block_sizes=_widen_block_sizes(scaling, shape, dims),
+          ),
+      ))
+    if sparsity is not None:
+      sparsity.validate(name, shape, dims)
+      sparsity_configs.append(
+          (name, dataclasses.replace(sparsity, indices=len(operands)))
+      )
+      operands.append(sparsity.indices)
+  return operands, tuple(scaling_configs), tuple(sparsity_configs)
+
+
 DotDimensionNumbers = tuple[tuple[Sequence[int], Sequence[int]],
                             tuple[Sequence[int], Sequence[int]]]
 
@@ -2849,6 +3293,113 @@ def dot(lhs: ArrayLike, rhs: ArrayLike, *,
                             precision=canonicalize_precision(precision),
                             preferred_element_type=preferred_element_type,
                             out_sharding=out_sharding, **_reduction_order_kw(reduction_order))
+
+
+def dot_general_ext(
+    lhs: ArrayLike,
+    rhs: ArrayLike,
+    dimension_numbers: DotDimensionNumbers,
+    precision: PrecisionLike = None,
+    preferred_element_type: DTypeLike | None = None,
+    *,
+    out_sharding=None,
+    lhs_block_scaling: BlockScaling | None = None,
+    rhs_block_scaling: BlockScaling | None = None,
+    lhs_sparsity: StructuredSparsity | None = None,
+    rhs_sparsity: StructuredSparsity | None = None,
+) -> Array:
+  """:func:`jax.lax.dot_general` with block scaling and structured sparsity.
+
+  Computes the ``dot_general`` of ``lhs`` and ``rhs`` after each one is
+  dequantized with its :class:`~jax.lax.BlockScaling` and then densified with
+  its :class:`~jax.lax.StructuredSparsity`. It lowers to one
+  `stablehlo.dot_general`_ that takes the scale factors, zero points and
+  sparsity indices as extra operands. At least one of ``lhs_block_scaling``,
+  ``rhs_block_scaling``, ``lhs_sparsity`` and ``rhs_sparsity`` must be given;
+  use :func:`jax.lax.dot_general` otherwise.
+
+  Args:
+    lhs: an array, stored compressed if ``lhs_sparsity`` is given.
+    rhs: an array, stored compressed if ``rhs_sparsity`` is given.
+    dimension_numbers: as for :func:`jax.lax.dot_general`.
+    precision: as for :func:`jax.lax.dot_general`.
+    preferred_element_type: as for :func:`jax.lax.dot_general`.
+    out_sharding: as for :func:`jax.lax.dot_general`.
+    lhs_block_scaling: optional :class:`~jax.lax.BlockScaling` of ``lhs``.
+    rhs_block_scaling: optional :class:`~jax.lax.BlockScaling` of ``rhs``.
+    lhs_sparsity: optional :class:`~jax.lax.StructuredSparsity` of ``lhs``.
+    rhs_sparsity: optional :class:`~jax.lax.StructuredSparsity` of ``rhs``.
+
+  Returns:
+    An array shaped like the result of :func:`jax.lax.dot_general` on the
+    dense ``lhs`` and ``rhs``. Its dtype follows the rules of
+    :func:`jax.lax.dot_general` and depends only on ``lhs``, ``rhs`` and
+    ``preferred_element_type``, never on the scale factors or zero points.
+    Pass ``preferred_element_type`` to accumulate low precision operands in a
+    wider type.
+
+  Each scale factor, zero point and sparsity index array must be sharded like
+  its operand, and each shard must hold whole blocks or groups.
+  Differentiation and batching are not supported.
+
+  Examples:
+    An MX style matmul of ``float8_e4m3fn`` operands, with one
+    ``float8_e8m0fnu`` scale factor per 32 elements of ``K``:
+
+    >>> M, K, N = 128, 1024, 256
+    >>> lhs = jnp.ones((M, K), jnp.float8_e4m3fn)
+    >>> rhs = jnp.ones((K, N), jnp.float8_e4m3fn)
+    >>> lhs_scale = jnp.ones((M, K // 32), jnp.float8_e8m0fnu)
+    >>> rhs_scale = jnp.ones((K // 32, N), jnp.float8_e8m0fnu)
+    >>> def scaled_matmul(lhs, rhs, lhs_scale, rhs_scale):
+    ...   return jax.lax.dot_general_ext(
+    ...       lhs, rhs, (((1,), (0,)), ((), ())),
+    ...       preferred_element_type=jnp.float32,
+    ...       lhs_block_scaling=jax.lax.BlockScaling(lhs_scale),
+    ...       rhs_block_scaling=jax.lax.BlockScaling(rhs_scale))
+    >>> jax.eval_shape(scaled_matmul, lhs, rhs, lhs_scale, rhs_scale)
+    ShapeDtypeStruct(shape=(128, 256), dtype=float32)
+
+  .. _stablehlo.dot_general: https://openxla.org/stablehlo/spec#dot_general
+  """
+  out_sharding = canonicalize_sharding(out_sharding, 'dot_general_ext')
+  (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
+  cdims = (
+      api_util._ensure_index_tuple(lhs_contract),
+      api_util._ensure_index_tuple(rhs_contract),
+  )
+  bdims = (
+      api_util._ensure_index_tuple(lhs_batch),
+      api_util._ensure_index_tuple(rhs_batch),
+  )
+  preferred_element_type = (
+      None
+      if preferred_element_type is None
+      else dtypes.check_and_canonicalize_user_dtype(
+          preferred_element_type, 'dot_general_ext'
+      )
+  )
+  operands, block_scaling_config, sparsity_config = _dot_general_extensions(
+      lhs,
+      rhs,
+      cdims,
+      (lhs_block_scaling, rhs_block_scaling),
+      (lhs_sparsity, rhs_sparsity),
+  )
+  if not block_scaling_config and not sparsity_config:
+    raise ValueError(
+        'dot_general_ext requires block scaling or sparsity; use'
+        ' jax.lax.dot_general for a plain dot.'
+    )
+  return dot_general_ext_p.bind(
+      *core.auto_insert_reshard(*operands),
+      dimension_numbers=(cdims, bdims),
+      precision=canonicalize_precision(precision),
+      preferred_element_type=preferred_element_type,
+      out_sharding=out_sharding,
+      block_scaling_config=block_scaling_config,
+      sparsity_config=sparsity_config,
+  )
 
 
 def ragged_dot(
@@ -7758,6 +8309,272 @@ for platform in ["cpu", "tpu"]:
   mlir.register_lowering(dot_general_p,
                          partial(_dot_general_lower, platform=platform),
                          platform=platform)
+
+
+def _dot_general_ext_dense_avals(lhs, rhs, sparsity_config):
+  """Returns `lhs` and `rhs` with sparse operands at their dense shape."""
+  for side, sparsity in sparsity_config:
+    if side == 'lhs':
+      lhs = sparsity.dense_aval(lhs)
+    else:
+      rhs = sparsity.dense_aval(rhs)
+  return lhs, rhs
+
+
+def _dot_general_ext_shape_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  del extra, block_scaling_config
+  lhs, rhs = _dot_general_ext_dense_avals(lhs, rhs, sparsity_config)
+  return _dot_general_shape_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_dtype_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  # Same contract as `dot_general`: scale factors and zero points never change
+  # the result dtype.
+  del extra, block_scaling_config, sparsity_config
+  return _dot_general_dtype_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_weak_type_rule(lhs, rhs, *extra, **params):
+  return lhs.weak_type and rhs.weak_type
+
+
+def _check_extension_sharding(name, operand, extra, unit_of):
+  """Checks that `extra` is sharded consistently with its `operand`.
+
+  `unit_of(dim)` is the smallest number of `operand` elements along `dim` that
+  maps to whole elements of `extra`. Each shard must hold whole units, so that
+  each shard of `extra` describes exactly the elements of its shard of
+  `operand`.
+  """
+  mesh = operand.sharding.mesh
+  for dim, (op_axes, ex_axes) in enumerate(
+      zip(operand.sharding.spec.partitions, extra.sharding.spec.partitions)
+  ):
+    if extra.shape[dim] == 1 and operand.shape[dim] != 1:
+      # A size 1 dimension is broadcast over the whole operand dimension.
+      if ex_axes is not None:
+        raise core.ShardingTypeError(
+            f'dot_general_ext requires {name} to be replicated along its size 1'
+            f' dimension {dim}, got {extra.sharding.spec}.'
+        )
+      continue
+    if op_axes != ex_axes:
+      raise core.ShardingTypeError(
+          f'dot_general_ext requires {name} to be sharded like its operand'
+          f' along dimension {dim}, got {extra.sharding.spec} for an operand'
+          f' sharded as {operand.sharding.spec}.'
+      )
+    if op_axes is None:
+      continue
+    shards = math.prod(
+        mesh.shape[a]
+        for a in (op_axes if isinstance(op_axes, tuple) else (op_axes,))
+    )
+    unit = unit_of(dim)
+    if (operand.shape[dim] // shards) % unit:
+      raise core.ShardingTypeError(
+          f'dot_general_ext requires each shard of dimension {dim} to hold'
+          f' whole units of {unit} elements for {name}, but the dimension of'
+          f' size {operand.shape[dim]} is split into {shards} shards.'
+      )
+
+
+def _block_size(operand, scale, scaling, dim):
+  """The explicit block size of `dim`, else the one implied by the shapes."""
+  if scaling.block_sizes:
+    return scaling.block_sizes[dim]
+  # An empty dimension has no blocks; 1 avoids dividing by zero.
+  return operand.shape[dim] // scale.shape[dim] if scale.shape[dim] else 1
+
+
+def _block_scaling_unit(operand, scale, scaling, dim):
+  """One block, or one superblock of `block // step * stride` if strided."""
+  block = _block_size(operand, scale, scaling, dim)
+  stride = scaling.block_stride[dim] if scaling.block_stride else 0
+  if not stride:
+    return block
+  return block // scaling.block_steps[dim] * stride
+
+
+def _dot_general_ext_sharding_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  operands, sides = (lhs, rhs, *extra), {'lhs': lhs, 'rhs': rhs}
+  for side, scaling in block_scaling_config:
+    operand, scale = sides[side], operands[scaling.scale_factor]
+    # Each shard of the scale must describe exactly its shard of the operand,
+    # which fails if the scale covers more elements than the operand (padding).
+    for dim, axes in enumerate(operand.sharding.spec.partitions):
+      block = _block_size(operand, scale, scaling, dim)
+      if axes is not None and scale.shape[dim] * block != operand.shape[dim]:
+        raise core.ShardingTypeError(
+            f'dot_general_ext cannot shard dimension {dim} of {side}, whose'
+            f' {side} scale_factor of size {scale.shape[dim]} with block size'
+            f' {block} does not cover exactly the operand size'
+            f' {operand.shape[dim]}.'
+        )
+    unit_of = partial(_block_scaling_unit, operand, scale, scaling)
+    _check_extension_sharding(f'{side} scale_factor', operand, scale, unit_of)
+    if scaling.zero_point is not None:
+      _check_extension_sharding(
+          f'{side} zero_point', operand, operands[scaling.zero_point], unit_of
+      )
+  for side, sparsity in sparsity_config:
+    # `stride` groups interleave, so a shard of the compressed operand must
+    # hold `n * stride` elements along the sparse dimension.
+    group = sparsity.n * sparsity.stride
+    _check_extension_sharding(
+        f'{side} sparsity indices',
+        sides[side],
+        operands[sparsity.indices],
+        lambda dim, d=sparsity.dimension: group if dim == d else 1,
+    )
+  # The extra operands add no output dimensions, so the output sharding is
+  # that of a plain `dot_general` of `lhs` and `rhs`.
+  return _dot_general_sharding_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_ur_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  if any(getu(a)[0] for a in extra):
+    raise core.ShardingTypeError(
+        'Scale factors, zero points and sparsity indices passed to'
+        ' dot_general_ext cannot be unreduced.'
+    )
+  # Unlike `dot_general_p`, `dot_general_ext_p` has no `is_high` / `to_lojax`
+  # rules, so it cannot lower an unreduced output.
+  out_sharding = params['out_sharding']
+  if out_sharding is not None and out_sharding.spec.unreduced:
+    raise core.ShardingTypeError(
+        'dot_general_ext does not support unreduced axes in out_sharding, got'
+        f' {out_sharding.spec}.'
+    )
+  return _dot_general_ur_rule(lhs, rhs, **params)
+
+
+dot_general_ext_p = standard_primitive(
+    _dot_general_ext_shape_rule,
+    _dot_general_ext_dtype_rule,
+    'dot_general_ext',
+    weak_type_rule=_dot_general_ext_weak_type_rule,
+    sharding_rule=_dot_general_ext_sharding_rule,
+    vma_rule=partial(core.standard_vma_rule, 'dot_general_ext'),
+    ur_rule=_dot_general_ext_ur_rule,
+)
+
+
+def _dot_general_ext_pp_rule(eqn, context, settings) -> pp.Doc:
+  # Hide whichever of the two configs is empty.
+  params = {
+      k: v
+      for k, v in eqn.params.items()
+      if v or k not in ('block_scaling_config', 'sparsity_config')
+  }
+  return _dot_general_pp_rule(eqn.replace(params=params), context, settings)
+
+
+core.pp_eqn_rules[dot_general_ext_p] = _dot_general_ext_pp_rule
+
+
+# `ext_operands`, `block_scaling_config` and `sparsity_config` on
+# `stablehlo.dot_general` require StableHLO >= 1.26.0.
+_STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION = '1.26.0'
+
+
+def _stablehlo_has_dot_general_ext(ctx: mlir.LoweringRuleContext) -> bool:
+  """Whether the consumer of this lowering understands the extensions.
+
+  Forward compatible and proxy lowerings are downgraded to an older default
+  StableHLO version, and a backend plugin may be older than this jaxlib, so
+  the local StableHLO version alone is not enough.
+  """
+  if ctx.is_forward_compat():
+    return False
+  backend = ctx.module_context.get_backend(optional=True)
+  if backend is not None:
+    plugin_version = xb.backend_stablehlo_version(backend)
+    if plugin_version is not None:
+      return (
+          hlo.get_smaller_version(
+              '.'.join(map(str, plugin_version)),
+              _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION,
+          )
+          == _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+      )
+  return (
+      hlo.get_smaller_version(
+          hlo.get_current_version(), _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+      )
+      == _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+  )
+
+
+def _dot_general_ext_lower(
+    ctx,
+    lhs,
+    rhs,
+    *extra,
+    dimension_numbers,
+    precision,
+    preferred_element_type,
+    out_sharding,
+    block_scaling_config,
+    sparsity_config,
+    platform: str = 'default',
+):
+  del preferred_element_type, out_sharding  # Implied by the output aval
+  if not _stablehlo_has_dot_general_ext(ctx):
+    raise NotImplementedError(
+        'dot_general_ext requires StableHLO >='
+        f' {_STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION} in jaxlib and the backend,'
+        ' and does not support forward compatible lowering.'
+    )
+  lhs, rhs, accumulation_aval, kwargs = _handle_dot_precision(
+      ctx, lhs, rhs, precision, platform
+  )
+  kwargs['ext_operands'] = list(extra)
+  for name, configs in (
+      ('block_scaling_config', block_scaling_config),
+      ('sparsity_config', sparsity_config),
+  ):
+    if configs:
+      entries = ', '.join(f'{side} = {c.to_attr()}' for side, c in configs)
+      kwargs[name] = ir.Attribute.parse(f'#stablehlo.{name}<{entries}>')
+  (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
+  dot_dnums = hlo.DotDimensionNumbers.get(
+      lhs_batching_dimensions=list(lhs_batch),
+      rhs_batching_dimensions=list(rhs_batch),
+      lhs_contracting_dimensions=list(lhs_contracting),
+      rhs_contracting_dimensions=list(rhs_contracting),
+  )
+  acc_type = mlir.aval_to_ir_type(ctx.module_context, accumulation_aval)
+  result = hlo.dot_general(
+      acc_type,
+      lhs,
+      rhs,
+      dot_dnums,
+      precision_config=precision_attr(precision),
+      **kwargs,
+  )
+  (aval_out,) = ctx.avals_out
+  result = mlir.lower_with_explicit_types(ctx, result, aval_out)
+  if accumulation_aval.dtype != aval_out.dtype:
+    result = mlir.convert_hlo(ctx, result, accumulation_aval, aval_out)
+  return [result]
+
+
+mlir.register_lowering(dot_general_ext_p, _dot_general_ext_lower)
+for platform in ['cpu', 'tpu']:
+  mlir.register_lowering(
+      dot_general_ext_p,
+      partial(_dot_general_ext_lower, platform=platform),
+      platform=platform,
+  )
 
 
 class RaggedDotMode(enum.Enum):

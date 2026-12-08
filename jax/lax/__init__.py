@@ -16,6 +16,7 @@
 # See PEP 484 & https://github.com/jax-ml/jax/issues/7570
 
 from jax._src.lax.lax import (
+  BlockScaling as BlockScaling,
   DotDimensionNumbers as DotDimensionNumbers,
   RaggedDotDimensionNumbers as RaggedDotDimensionNumbers,
   AccuracyMode as AccuracyMode,
@@ -26,6 +27,7 @@ from jax._src.lax.lax import (
   DotAlgorithmPreset as DotAlgorithmPreset,
   RandomAlgorithm as RandomAlgorithm,
   RoundingMethod as RoundingMethod,
+  StructuredSparsity as StructuredSparsity,
   abs as abs,
   abs_p as abs_p,
   acos as acos,
@@ -95,6 +97,7 @@ from jax._src.lax.lax import (
   div_p as div_p,
   dot as dot,
   dot_general as dot_general,
+  dot_general_ext as dot_general_ext,
   dot_general_p as dot_general_p,
   dtype as dtype,
   eq as eq,
