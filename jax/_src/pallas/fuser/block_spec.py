@@ -1385,8 +1385,8 @@ def get_stateful_input_fusion_values(
   """Like :func:`get_fusion_values`, for input fusions that read from refs.
 
   ``fusion`` may read from refs it closes over but must not write into them;
-  writes are dropped. The refs are returned among ``regular_values``, and
-  ``new_fusion`` takes their values as arrays.
+  writing to a ref raises a ``ValueError``. The refs are returned among
+  ``regular_values``, and ``new_fusion`` takes their values as arrays.
   """
   return _get_fusion_values(fusion, args, kwargs, discharge_refs=True)
 
@@ -1441,6 +1441,8 @@ def _get_fusion_values(
       )
   output_input_aliases = {}
   if discharge_refs:
+    if not allow_additional_outputs and fuser_utils.get_write_indices(jaxpr):
+      raise ValueError('Cannot mutate a Ref in an input fusion.')
     jaxpr, used_consts, output_input_aliases = fuser_utils.discharge_state(
         jaxpr, allow_additional_outputs=allow_additional_outputs, dce=True)
     values = [v for used, v in zip(used_consts, values, strict=True) if used]
@@ -1456,6 +1458,13 @@ def _get_fusion_values(
   regular_values, scalar_prefetch_values = util.partition_list(
       is_scalar_prefetch, values
   )
+  if any(
+      i < len(is_scalar_prefetch) and is_scalar_prefetch[i]
+      for i in output_input_aliases.values()
+  ):
+    raise ValueError(
+        'Mutated Ref cannot also be used as scalar prefetch.'
+    )
   # When scalar prefetch consts are removed from values during partitioning,
   # output alias mapping indices must be shifted backward by the exact count
   # of prefetch variables removed before them to avoid index out of bounds.
@@ -1476,11 +1485,7 @@ def _get_fusion_values(
     if discharge_refs and len(out_flat) > out_tree.num_leaves:
       out_flat, extra_out = util.split_list(out_flat, [out_tree.num_leaves])
       out = tree_util.tree_unflatten(out_tree, out_flat)
-      if allow_additional_outputs:
-        return out, tuple(extra_out)
-      else:
-        # TODO(jburnim): Raise an error if an input fusion is modifying a Ref?
-        return out
+      return out, tuple(extra_out)
     return tree_util.tree_unflatten(out_tree, out_flat)
 
   ret = new_kernel_fn, tuple(regular_values), tuple(scalar_prefetch_values)
@@ -1652,9 +1657,9 @@ def _binop_pull_rule(ctx: PullRuleContext, block_transform, **params):
   r_block_transform = block_transform
   left_aval, right_aval = ctx.avals_in
 
-  if not right_aval.shape:
+  if not right_aval.shape and left_aval.shape:
     return [block_transform, None]
-  if not left_aval.shape:
+  if not left_aval.shape and right_aval.shape:
     return [None, block_transform]
   for i, (l, r) in enumerate(
       zip(left_aval.shape, right_aval.shape, strict=True)
@@ -2170,6 +2175,10 @@ def _dot_general_pull_rule(
 ) -> Sequence[BlockIndexTransform | None]:
   if block_transform is None:
     return [None, None]
+  if any(_is_squeezed(bd) for bd in block_transform.block_shape):
+    raise NotImplementedError(
+        'dot_general with squeezed block dimensions is not supported.'
+    )
 
   lhs_aval, rhs_aval = ctx.avals_in
 
@@ -2199,9 +2208,14 @@ def _dot_general_pull_rule(
       return tuple(ret_idx)
 
     block_shape = [None, None]
-    # Contraction dimension is full, so we use the full shape.
-    block_shape[contraction_index] = contraction_shape
-    block_shape[nc_index] = block_transform.block_shape[out_index]
+    # Contraction dimension is full; match Element vs Blocked for Mosaic.
+    nc_dim = block_transform.block_shape[out_index]
+    block_shape[contraction_index] = (
+        pallas_core.Element(contraction_shape)
+        if isinstance(nc_dim, pallas_core.Element)
+        else contraction_shape
+    )
+    block_shape[nc_index] = nc_dim
     return block_transform.replace(
         block_shape=tuple(block_shape),
         block_index_transform=transform,
@@ -2544,10 +2558,13 @@ def _concatenate_rule(
     dimension: int,
 ):
   block_shape = block_transform.block_shape
-  is_element_block = [isinstance(bd, pallas_core.Element) for bd in block_shape]
-  if any(is_element_block):
+  if any(
+      bd is not None
+      and not isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      for bd in block_shape
+  ):
     raise NotImplementedError(
-        'Concatenation with Element indexing is not yet supported.'
+        f'Concatenation with {block_shape} indexing is not yet supported.'
     )
   num_blocks = []
   block_dim = pallas_core.get_block_size(block_shape[dimension])
@@ -2609,10 +2626,13 @@ def _stack_pull_rule(
     axis: int,
 ):
   block_shape = block_transform.block_shape
-  is_element_block = [isinstance(bd, pallas_core.Element) for bd in block_shape]
-  if any(is_element_block):
+  if any(
+      bd is not None
+      and not isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      for bd in block_shape
+  ):
     raise NotImplementedError(
-        'Stack with Element indexing is not yet supported.'
+        f'Stack with {block_shape} indexing is not yet supported.'
     )
   block_dim = pallas_core.get_block_size(block_shape[axis])
 
@@ -3022,11 +3042,12 @@ def _bitcast_convert_type_pull_rule(
     *,
     new_dtype: jnp.dtype,
 ):
-  old_dtype = ctx.avals_in[0].dtype
-  if old_dtype.itemsize != new_dtype.itemsize:
+  (aval_in,), (aval_out,) = ctx.avals_in, ctx.avals_out
+  # Different bitwidths change shape (even for sub-byte dtypes with itemsize 1).
+  if aval_in.shape != aval_out.shape:
     raise NotImplementedError(
         'bitcast_convert_type with different bitwidths not supported yet:'
-        f' {old_dtype=}, {new_dtype=}'
+        f' old_dtype={aval_in.dtype}, {new_dtype=}'
     )
   return [block_transform]
 
@@ -3121,7 +3142,7 @@ def _iota_eval_rule(
       offset = block_idx[dimension]
     case bd:
       raise NotImplementedError(f'iota not supported yet for block shape {bd}')
-  return local_iota + offset
+  return local_iota + lax.convert_element_type(offset, dtype)
 
 
 @register_pull_block_spec_rule(lax.iota_p)
@@ -3152,7 +3173,8 @@ def _pattern_match_lanes_to_sublanes_reshape(
 ) -> bool:
   # Pattern matches a reshape of the form (..., n * l) -> (..., n, l)
   # where l is a multiple of 128.
-
+  if len(aval_in.shape) < 1 or len(aval_out.shape) < 2:
+    return False
   *leading_out, last_dim_in = aval_in.shape
   *leading_in, second_to_last_dim_out, last_dim = aval_out.shape
   if leading_in != leading_out:
@@ -3183,6 +3205,10 @@ def _reshape_pull_rule(
   shape_in = aval_in.shape
   shape_out = aval_out.shape
   assert np.prod(shape_in) == np.prod(shape_out)
+  if 0 in shape_in or 0 in shape_out:
+    raise NotImplementedError(
+        f'Zero-sized reshape {shape_in} -> {shape_out} is not supported.'
+    )
 
   # Handle merged dims; i.e. (..., m, n, ...) -> (..., m * n, ...).
   i = 0
@@ -3200,17 +3226,41 @@ def _reshape_pull_rule(
 
     merged_dims.append(merged)
     j += 1
+  # Handle trailing size-1 input dims without turning unmerged axes into merges.
+  trailing_in_ones = 0
+  if (
+      j == len(shape_out)
+      and i < len(shape_in)
+      and np.prod(shape_in[i:]) == 1
+  ):
+    trailing_in_ones = len(shape_in) - i
+    i = len(shape_in)
 
   if (i == len(shape_in)) and np.prod(shape_out[j:]) == 1:
+    # Trailing size-1 output dims are dropped; block dim must be unpadded size 1
+    # (e.g. lane-padded TPU blocks like (8, 128, 128) would mismatch at eval).
+    for bd in block_shape[j:]:
+      if pallas_core._canonicalize_block_dim(bd) not in (
+          pallas_core.Squeezed(), pallas_core.Blocked(1), pallas_core.Element(1)
+      ):
+        raise NotImplementedError(
+            f'Cannot pull {block_shape=} across reshape {shape_in} ->'
+            f' {shape_out}: trailing size-1 dim requires block size 1, got'
+            f' {bd}.'
+        )
     new_block_shape = []
     new_grids = []
 
     for d, bd, merged in zip(shape_out, block_shape, merged_dims):  # pyrefly#2385
       bs = pallas_core.get_block_size(bd)
+      if bs == 0:
+        raise NotImplementedError(
+            'Zero-sized block dimensions are not supported.'
+        )
 
       if len(merged) == 1:
-        new_grids.append((merged[0] // bs,))
-        new_block_shape.append(1 if _is_squeezed(bd) else bd)
+        new_grids.append((pallas_utils.cdiv(merged[0], bs),))
+        new_block_shape.append(bd)
         continue
 
       if not isinstance(bd, (int, pallas_core.Blocked)):
@@ -3237,17 +3287,30 @@ def _reshape_pull_rule(
               f' (remaining size {bs} is not divisible by {md}).'
               f' Hint: Make the block size divisible by {md}.'
           )
+      if bs != 1:
+        raise NotImplementedError(
+            f'Cannot pull block size {pallas_core.get_block_size(bd)} across'
+            f' reshape merge {shape_in} -> {shape_out}: block size exceeds'
+            f' merged dimension {d}.'
+        )
 
       new_block_dims.reverse()
       new_block_shape.extend(new_block_dims)
       new_grid = [
-          np.int32(md // pallas_core.get_block_size(bd))
-          for md, bd in zip(merged, new_block_dims)
+          np.int32(md // pallas_core.get_block_size(b))
+          for md, b in zip(merged, new_block_dims)
       ]
       new_grids.append(tuple(new_grid))
 
       if np.prod(new_grid) != num_blocks:
         raise NotImplementedError('reshape merge must maintain grid size')
+    if trailing_in_ones:
+      pad_dim = (
+          pallas_core.Element(1)
+          if any(isinstance(b, pallas_core.Element) for b in block_shape)
+          else 1
+      )
+      new_block_shape.extend((pad_dim,) * trailing_in_ones)
 
     def _unravel_symbolic_index(idx, grid):
       out = []
@@ -3258,16 +3321,19 @@ def _reshape_pull_rule(
 
     def new_block_index_transform(*idxs):
       # NOTE: The `zip` will drop indices for any trailing `1` dims.
-      idxs = (
+      unraveled = (
           (idx,)
           if len(new_grid) == 1
+          else (0,) * len(new_grid)
+          if all(g == 1 for g in new_grid)
           else _unravel_symbolic_index(idx, new_grid)
           if core.is_symbolic_dim(idx)
           else jnp.unravel_index(idx, new_grid)
           for idx, new_grid in zip(
-              block_transform.block_index_transform(*idxs), new_grids)
+              block_transform.block_index_transform(*idxs), new_grids
+          )
       )
-      return sum(idxs, ())
+      return sum(unraveled, ()) + (0,) * trailing_in_ones
 
     return [block_transform.replace(
             block_shape=tuple(new_block_shape),
@@ -3289,6 +3355,10 @@ def _reshape_pull_rule(
         pallas_core.get_block_size(block_shape[-1]),
     )
     total_block_size = block_sublane_dim * block_lane_dim
+    if total_block_size == 0:
+      raise NotImplementedError(
+          'Zero-sized block dimensions are not supported.'
+      )
     if total_block_size % 128 != 0:
       raise NotImplementedError(
           'reshape with non-128 aligned block size on lanes not supported yet'
@@ -3906,9 +3976,9 @@ def _binop_push_rule(
 ) -> pallas_core.BlockSpec | tuple[pallas_core.BlockSpec, ...]:
   del params
   left_aval, right_aval = ctx.avals_in
-  if not right_aval.shape:
+  if not right_aval.shape and left_aval.shape:
     return left_block_spec
-  if not left_aval.shape:
+  if not left_aval.shape and right_aval.shape:
     return right_block_spec
   lhs_has_block_spec = left_block_spec is not pallas_core.no_block_spec
   rhs_has_block_spec = right_block_spec is not pallas_core.no_block_spec
@@ -4404,6 +4474,20 @@ def _stack_push_rule(
 ):
   avals_in = ctx.avals_in
   assert all(hasattr(aval_in, 'shape') for aval_in in avals_in)
+  if any(
+      bs is pallas_core.no_block_spec or bs.block_shape is None
+      for bs in block_specs
+  ):
+    return pallas_core.no_block_spec
+  block_spec = block_specs[0]
+  if not all(
+      _block_shapes_equal(block_spec.block_shape, bs.block_shape)
+      for bs in block_specs[1:]
+  ):
+    raise ValueError(
+        'Cannot push block specs with different block shapes through stack:'
+        f' {[bs.block_shape for bs in block_specs]}'
+    )
 
   def _new_index_map(*args):
     all_indices = [
@@ -4423,13 +4507,21 @@ def _stack_push_rule(
     base_indices.insert(axis, 0)
     return tuple(base_indices)
 
-  block_spec = block_specs[0]
   new_block_shape = list(block_spec.block_shape)
-  new_block_shape.insert(axis, len(block_specs))
+  new_block_shape.insert(
+      axis,
+      pallas_core.Element(len(block_specs))
+      if any(isinstance(b, pallas_core.Element) for b in block_spec.block_shape)
+      else len(block_specs),
+  )
 
   return block_spec.replace(
       block_shape=tuple(new_block_shape),
-      index_map=None if block_spec.index_map is None else _new_index_map,
+      index_map=(
+          None
+          if all(bs.index_map is None for bs in block_specs)
+          else _new_index_map
+      ),
   )
 
 

@@ -2259,8 +2259,13 @@ class PullBlockSpecTest(jtu.JaxTestCase):
       ((8, 8, 128), (1, 2, 128), (1, 1, 2, 128), (0, 2, 3, 5)),
       ((2, 32, 128), (2, 4, 128), (2, 1, 4, 128), (2, 1, 1, 5)),
       ((2, 4, 1024), (2, 1, 128), (2, 1, 1, 128), (2, 3, 5, 0)),
-      ((2, 4, 1024), (2, None, 128), (2, 1, 1, 128), (2, 3, 5, 0)),
-      ((2, 4, 1024), (2, pl.Squeezed(), 128), (2, 1, 1, 128), (2, 3, 5, 0)),
+      ((2, 4, 1024), (2, None, 128), (2, None, 1, 128), (2, 3, 5, 0)),
+      (
+          (2, 4, 1024),
+          (2, pl.Squeezed(), 128),
+          (2, pl.Squeezed(), 1, 128),
+          (2, 3, 5, 0),
+      ),
       # Merge three dimensions.
       ((64, 128), (4, 128), (1, 1, 4, 128), (0, 1, 0, 3)),
       ((2, 4096), (1, 64), (1, 1, 1, 64), (2, 0, 1, 1)),
@@ -4861,6 +4866,241 @@ class PushBlockSpecTest(parameterized.TestCase):
         scalar_prefetch_handler=block_spec_lib.make_scalar_prefetch_handler(),
     )(vals_sp, c84)
     self.assertEqual(in_sp_jit.index_map(0, 1, jnp.array([4])), (2, 1))
+
+  def test_iota_eval_preserves_narrow_dtypes(self):
+    for dtype in (jnp.int8, jnp.uint8, jnp.int16, jnp.uint32):
+      fn = lambda dt=dtype: lax.broadcasted_iota(dt, (8,), 0)
+      kfn, _, _ = block_spec_lib.pull_block_spec(
+          fn, pl.BlockSpec((4,), lambda i: (i,)), grid_len=1
+      )()
+      got = kfn((jnp.int32(1),), ())
+      self.assertEqual(got.dtype, dtype)
+      np.testing.assert_array_equal(got, fn()[4:8])
+
+  def test_mutated_ref_as_scalar_prefetch_rejected(self):
+    idx_ref = jax.new_ref(jnp.array(0, dtype=jnp.int32))
+    table = jnp.arange(8, dtype=jnp.float32)
+
+    def output_fusion(y):
+      s = idx_ref[...]
+      idx_ref[...] = s + 1
+      return y + lax.dynamic_slice(table, (s,), (4,))
+
+    with self.assertRaisesRegex(ValueError, 'scalar prefetch'):
+      block_spec_lib.get_stateful_output_fusion_values(
+          output_fusion, jax.ShapeDtypeStruct((4,), jnp.float32)
+      )
+
+    # Mutating a Ref in an input fusion (allow_additional_outputs=False) fails.
+    with self.assertRaisesRegex(ValueError, 'Cannot mutate a Ref'):
+      block_spec_lib.get_stateful_input_fusion_values(
+          lambda: output_fusion(jnp.zeros((4,), jnp.float32))
+      )
+
+    # Mutating a Ref argument (invar, not closed-over) succeeds cleanly.
+    def arg_ref_fusion(y, r):
+      r[...] = r[...] + y
+      return y
+
+    _, _, _, aliases = block_spec_lib.get_stateful_output_fusion_values(
+        arg_ref_fusion,
+        jax.ShapeDtypeStruct((4,), jnp.float32),
+        jax.new_ref(jnp.zeros((4,), jnp.float32)),
+    )
+    self.assertEqual(aliases, {1: 1})
+
+  def test_stack_push_validates_inputs(self):
+    aval = jax.ShapeDtypeStruct((8, 4), jnp.float32)
+    a_none = pl.BlockSpec((4, 4))
+    b_dyn = pl.BlockSpec((4, 4), lambda i: (i, 0))
+    b_const = pl.BlockSpec((4, 4), lambda i: (0, 0))
+    b_diff = pl.BlockSpec((2, 4), lambda i: (i, 0))
+
+    # Conflicting index_map when first input has index_map=None.
+    _, _, _, _, out_spec = block_spec_lib.push_pull_block_spec(
+        lambda vals, a, b: jnp.stack([a, b], axis=0),
+        a_none, b_dyn, grid_len=1,
+    )((), aval, aval)
+    self.assertIsNotNone(out_spec.index_map)
+    with self.assertRaisesRegex(ValueError, 'all input blocks to stack'):
+      jax.make_jaxpr(out_spec.index_map)(0)
+
+    # Matching constant (0, 0) index_map succeeds cleanly.
+    _, _, _, _, ok_spec = block_spec_lib.push_pull_block_spec(
+        lambda vals, a, b: jnp.stack([a, b], axis=0),
+        a_none, b_const, grid_len=1,
+    )((), aval, aval)
+    self.assertEqual(ok_spec.index_map(1), (0, 0, 0))
+
+    # Closed-over input (no_block_spec) returns no_block_spec -> clean error.
+    with self.assertRaisesRegex(ValueError, 'No block spec found'):
+      block_spec_lib.push_pull_block_spec(
+          lambda side, out: lax.stack([out, side], axis=0),
+          b_dyn, grid_len=1,
+      )(aval, aval)
+
+    # Mismatched block shapes are rejected.
+    with self.assertRaisesRegex(ValueError, 'different block shapes'):
+      block_spec_lib.push_block_spec(
+          lambda a, b: jnp.stack([a, b], axis=0), a_none, b_diff, grid_len=1
+      )(aval, aval)
+
+    # Element inputs produce homogeneous Element output block shape.
+    b_el = pl.BlockSpec(
+        (pl.Element(4), pl.Element(4)), lambda i: (i * 4, 0)
+    )
+    out_el = block_spec_lib.push_block_spec(
+        lambda a, b: lax.stack([a, b], axis=0), b_el, b_el, grid_len=1
+    )(aval, aval)
+    self.assertEqual(
+        out_el.block_shape, (pl.Element(2), pl.Element(4), pl.Element(4))
+    )
+
+  def test_binop_0d_push_preserves_rhs_and_checks_conflict(self):
+    scalar = jax.ShapeDtypeStruct((), jnp.float32)
+    spec = pl.BlockSpec((), lambda i: ())
+
+    # 0-D + 0-D is symmetric for blocked RHS and blocked LHS.
+    for fn in (lambda vals, x: vals[0] + x, lambda vals, x: x + vals[0]):
+      _, (v_bs,), _, _, out_spec = block_spec_lib.push_pull_block_spec(
+          fn, spec, grid_len=1
+      )((scalar,), scalar)
+      self.assertEqual(v_bs.block_shape, ())
+      self.assertEqual(out_spec.block_shape, ())
+
+    # Both 0-D blocked with distinct index_map specs are rejected.
+    with self.assertRaisesRegex(ValueError, 'Illegal binary push'):
+      block_spec_lib.push_block_spec(
+          lambda x, y: x + y, spec, pl.BlockSpec((), None), grid_len=1
+      )(scalar, scalar)
+
+  def test_reshape_pull_edge_cases(self):
+    # Merged block size exceeding merged dim and zero-sized block dims fail.
+    for bs, msg in (((16,), 'block size exceeds'), ((0,), 'Zero-sized')):
+      with self.assertRaisesRegex(NotImplementedError, msg):
+        block_spec_lib.pull_block_spec(
+            lambda a: a.reshape(8), pl.BlockSpec(bs, lambda i: (i,)),
+            grid_len=1,
+        )(jax.ShapeDtypeStruct((2, 4), jnp.float32))
+
+    # Oversized (e.g. TPU lane-padded) & padded trailing size-1 dims fail.
+    for in_shape, out_shape, bs in (
+        ((8, 128), (8, 128, 1), (8, 128, 128)),
+        (
+            (4, 8),
+            (4, 8, 1),
+            (pl.Element(2), pl.Element(4), pl.Element(1, (1, 0))),
+        ),
+    ):
+      with self.assertRaisesRegex(NotImplementedError, 'trailing size-1'):
+        block_spec_lib.pull_block_spec(
+            lambda a, s=out_shape: a.reshape(s),
+            pl.BlockSpec(bs, lambda *args: (0,) * len(bs)),
+            grid_len=1,
+        )(jax.ShapeDtypeStruct(in_shape, jnp.float32))
+
+    # Squeezed block dim on unmerged axes works under default strict_mode=True
+    # (single-output DAG) and under strict_mode=False (multi-output).
+    kfn_sq, (a_spec,), _ = block_spec_lib.pull_block_spec(
+        lambda a: (
+            jnp.sum(a.reshape(4, 8), axis=1) + jnp.sum(a * 2.0, axis=(1, 2))
+        ),
+        pl.BlockSpec((None,), lambda i: (i,)),
+        grid_len=1,
+    )(jax.ShapeDtypeStruct((4, 2, 4), jnp.float32))
+    self.assertEqual(a_spec.block_shape, (None, 2, 4))
+    blk_sq = jnp.arange(8, dtype=jnp.float32).reshape(2, 4)
+    np.testing.assert_array_equal(
+        kfn_sq((0,), (), blk_sq), jnp.sum(blk_sq) * 3.0
+    )
+    _, (a_spec2,), _ = block_spec_lib.pull_block_spec(
+        lambda a: (a.reshape(4, 8), a * 2.0),
+        (
+            pl.BlockSpec((None, 8), lambda i: (i, 0)),
+            pl.BlockSpec((None, 2, 4), lambda i: (i, 0, 0)),
+        ),
+        grid_len=1,
+        strict_mode=False,
+    )(jax.ShapeDtypeStruct((4, 2, 4), jnp.float32))
+    self.assertEqual(a_spec2.block_shape, (None, 2, 4))
+
+    # Dropping trailing size-1 dims works for Blocked, Squeezed, Element, and
+    # padded Blocked block shapes without introducing unravel_index ops.
+    for in_shape, out_shape, bs, want_bs, want_idx in (
+        ((4, 1), (4,), (2,), (2, 1), (1, 0)),
+        ((4, 1), (4,), (None,), (None, 1), (1, 0)),
+        (
+            (4, 1),
+            (4,),
+            (pl.Element(2),),
+            (pl.Element(2), pl.Element(1)),
+            (1, 0),
+        ),
+        ((4, 1), (4,), (8,), (8, 1), (0, 0)),
+        ((2, 4, 1), (2, 4), (1, 2), (1, 2, 1), (1, 1, 0)),
+    ):
+      kfn, (r_spec,), _ = block_spec_lib.pull_block_spec(
+          lambda a, s=out_shape: a.reshape(s),
+          pl.BlockSpec(bs, lambda *p: p),
+          grid_len=len(out_shape),
+      )(jax.ShapeDtypeStruct(in_shape, jnp.float32))
+      self.assertEqual(r_spec.block_shape, want_bs)
+      pids = (0,) if bs == (8,) else (1,) * len(out_shape)
+      self.assertEqual(r_spec.index_map(*pids), want_idx)
+      ref_in = block_spec_lib._ref_block_shape(want_bs)
+      ref_out = block_spec_lib._ref_block_shape(bs)
+      blk = jnp.arange(int(np.prod(ref_in)), dtype=jnp.float32).reshape(ref_in)
+      np.testing.assert_array_equal(kfn(pids, (), blk), blk.reshape(ref_out))
+
+    # Zero-sized reshapes fail cleanly instead of corrupting rank or / 0.
+    with self.assertRaisesRegex(NotImplementedError, 'Zero-sized reshape'):
+      block_spec_lib.pull_block_spec(
+          lambda a: a.reshape(0, 1),
+          pl.BlockSpec((0, 1), lambda: (0, 0)),
+          grid_len=0,
+      )(jax.ShapeDtypeStruct((0, 4), jnp.float32))
+
+  def test_dot_bitcast_and_concat_edge_cases(self):
+    t48 = jax.ShapeDtypeStruct((4, 8), jnp.float32)
+    t84 = jax.ShapeDtypeStruct((8, 4), jnp.float32)
+    # dot_general rejects squeezed dims and preserves homogeneous Element dims.
+    with self.assertRaisesRegex(NotImplementedError, 'squeezed'):
+      block_spec_lib.pull_block_spec(
+          lambda a, b: a @ b, pl.BlockSpec((None, 4), lambda i: (i, 0)),
+          grid_len=1,
+      )(t48, t84)
+    _, (lhs_e, rhs_e), _ = block_spec_lib.pull_block_spec(
+        lambda a, b: a @ b,
+        pl.BlockSpec((pl.Element(2), pl.Element(4)), lambda i: (i * 2, 0)),
+        grid_len=1,
+    )(t48, t84)
+    self.assertEqual(lhs_e.block_shape, (pl.Element(2), pl.Element(8)))
+    self.assertEqual(rhs_e.block_shape, (pl.Element(8), pl.Element(4)))
+
+    # Sub-byte bitwidth changes (int8 -> int4) are rejected.
+    with self.assertRaisesRegex(NotImplementedError, 'different bitwidths'):
+      block_spec_lib.pull_block_spec(
+          lambda a: lax.bitcast_convert_type(a, jnp.int4),
+          pl.BlockSpec((2, 4, 2), lambda i: (i, 0, 0)),
+          grid_len=1,
+      )(jax.ShapeDtypeStruct((4, 4), jnp.int8))
+
+    # BoundedSlice is rejected in both concatenate and stack.
+    t1d = jax.ShapeDtypeStruct((8,), jnp.float32)
+    for fn, bs in (
+        (
+            lambda a, b: jnp.concatenate([a, b], axis=0),
+            pl.BlockSpec((pl.BoundedSlice(4),), lambda i: (pl.ds(i * 4, 2),)),
+        ),
+        (
+            lambda a, b: jnp.stack([a, b], axis=0),
+            pl.BlockSpec(
+                (2, pl.BoundedSlice(4)), lambda i: (0, pl.ds(i * 4, 2))
+            ),
+        ),
+    ):
+      with self.assertRaisesRegex(NotImplementedError, 'BoundedSlice'):
+        block_spec_lib.pull_block_spec(fn, bs, grid_len=1)(t1d, t1d)
 
 
 if __name__ == '__main__':
