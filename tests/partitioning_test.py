@@ -3314,6 +3314,58 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertIn('sdy.manual_computation', outer.lower(x).as_text())
       self.assertArraysEqual(outer(x), np.float32(10.0))
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_cache_reuse(self, mesh):
+    @jax.jit
+    def layer(a):
+      return lax.sin(a)
+
+    def f(a):
+      with jax.named_scope('first'):
+        a = lax.sin(a)
+      with jax.named_scope('second'):
+        a = remat(layer)(layer(a))
+      return lax.add(lax.add(a, np.float32(1.0)), np.float32(2.0))
+
+    x = jax.device_put(np.arange(4, dtype=np.float32).reshape(2, 2), P('x', 'y'))
+    with (jtu.count_jit_tracing_cache_miss() as count,
+          jtu.collect_lowered_jaxprs() as lowered):
+      ir_text = jax.jit(f).lower(x).as_text(debug_info=True)
+    # 1 each for f, layer, remat, sin shard_map, add shard_map.
+    self.assertEqual(count(), 5)
+    self.assertIn('first', ir_text)
+    self.assertIn('second', ir_text)
+
+    (pj, _), = lowered
+    core.check_jaxpr(pj)
+    sin_e, jit_e, remat_e, add1_e, add2_e = pj.eqns
+    sin_body = sin_e.params['jaxpr']
+    self.assertEmpty(sin_body.eqns[0].source_info.traceback.frames)
+    self.assertIs(jit_e.params['jaxpr'].eqns[0].params['jaxpr'], sin_body)
+    self.assertIs(remat_e.params['jaxpr'].eqns[0].params['jaxpr'],
+                  jit_e.params['jaxpr'])
+    self.assertIs(add1_e.params['jaxpr'], add2_e.params['jaxpr'])
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_cache_context_separation(self, mesh):
+    def inner(a):
+      return jnp.sin(jnp.sin(a))
+
+    def f(a):
+      a = jnp.sin(a)
+      with jax._src.xla_metadata.set_xla_metadata(tag='m1'):
+        a = inner(a)
+      return jax.shard_map(inner, out_specs=P('x', None), axis_names={'x'})(a)
+
+    x = jax.device_put(np.arange(4, dtype=np.float32).reshape(2, 2), P('x', 'y'))
+    top_e, m0, m1, shmap_e = pxla.partition_jaxpr(jax.make_jaxpr(f)(x)).eqns
+    s0, s1 = shmap_e.params['jaxpr'].eqns
+    self.assertIsNot(m0.params['jaxpr'], top_e.params['jaxpr'])
+    self.assertIs(m1.params['jaxpr'], m0.params['jaxpr'])
+    self.assertEqual(m0.params['jaxpr'].eqns[0].ctx.xla_metadata, {'tag': 'm1'})
+    self.assertIs(s0.params['jaxpr'], s1.params['jaxpr'])
+    self.assertIsNot(s0.params['jaxpr'], top_e.params['jaxpr'])
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

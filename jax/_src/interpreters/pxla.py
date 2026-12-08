@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Iterable, Sequence
+import contextlib
 import dataclasses
 import functools
 from functools import partial
 import itertools as it
 import logging
 import math
+import threading
 from typing import Any, NamedTuple
 
 from jax._src import api
+from jax._src import api_util
 from jax._src import array
 from jax._src import compiler
 from jax._src import config
@@ -33,6 +36,7 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
+from jax._src import flattree as ft
 from jax._src import jaxpr_util
 from jax._src import linear_util as lu
 from jax._src import literals
@@ -971,10 +975,36 @@ def _clear_mat(a: core.AbstractValue) -> core.AbstractValue:
           if isinstance(a, core.ShapedArray) else a)
 
 
-def _partition_with_shard_map(prim, mesh, eqn, invals):
+@dataclasses.dataclass(frozen=True, slots=True)
+class PartitioningCacheKey:
+  primitive: core.Primitive
+  eqn_ctx: core.JaxprEqnContext
+  avals_in: tuple[core.AbstractValue, ...]
+  avals_out: tuple[core.AbstractValue, ...]
+  params: tuple[tuple[str, Any], ...]
+
+
+class _PartitioningCache(threading.local):
+  cache: dict[PartitioningCacheKey, Callable[..., Any]] | None = None
+
+  @contextlib.contextmanager
+  def ctx(self):
+    prev = self.cache
+    if prev is None:
+      self.cache = {}
+    try:
+      yield
+    finally:
+      self.cache = prev
+
+_partitioning_cache = _PartitioningCache()
+_empty_traceback = xc.Traceback()
+
+
+def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
   from jax._src import shard_map  # type: ignore
-  in_avals = [v.aval for v in eqn.invars]
-  out_avals = [v.aval for v in eqn.outvars]
+  in_avals = tuple(v.aval for v in eqn.invars)
+  out_avals = tuple(v.aval for v in eqn.outvars)
 
   if not mesh.explicit_axes and not any(core.jaxprs_in_params(eqn.params)):
     return prim.bind(*invals, **prim.get_bind_params(eqn.params))
@@ -983,6 +1013,14 @@ def _partition_with_shard_map(prim, mesh, eqn, invals):
   if rule is None and mesh.explicit_axes:
     raise NotImplementedError(
         f'Partitioning rule for {prim} is not implemented.')
+
+  key = PartitioningCacheKey(
+      prim, eqn.ctx, in_avals, out_avals, tuple(sorted(eqn.params.items())))
+  can_cache = (bool(mesh.explicit_axes)
+               and prim not in mlir._uncacheable_primitives
+               and not any(core.jaxprs_in_params(eqn.params)))
+  if cache is not None and can_cache and (body := cache.get(key)) is not None:
+    return body(*invals)
 
   prule = None if rule is None else rule(in_avals, out_avals, **eqn.params)
   if callable(prule):
@@ -998,21 +1036,32 @@ def _partition_with_shard_map(prim, mesh, eqn, invals):
              for a in out_avals)
 
   bind_params = prim.get_bind_params(eqn.params) | (prule.per_shard_params or {})
-  out_specs = [P() if isinstance(a, core.AbstractToken) else a.sharding.spec
-               for a in out_avals]
-  if not prim.multiple_results:
-    out_specs, = out_specs
+  in_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                   for a in in_avals)
+  out_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                    for a in out_avals)
 
-  @shard_map.shard_map(mesh=mesh, out_specs=out_specs,
-                       axis_names=set(mesh.explicit_axes), check_vma=False)
-  def body(*xs):
+  def f(*xs):
     assert get_abstract_mesh().are_all_axes_manual
-    if prule.in_collective is not None:
-      xs = prule.in_collective(*xs)
-    xs = xs[0] if prim is pjit.reshard_p else prim.bind(*xs, **bind_params)
-    if prule.out_collective is not None:
-      xs = prule.out_collective(xs)
-    return list(xs) if prim.multiple_results else xs
+    with source_info_util.user_context(
+        _empty_traceback, name_stack=source_info_util.current_name_stack()):
+      if prule.in_collective is not None:
+        xs = prule.in_collective(*xs)
+      xs = xs[0] if prim is pjit.reshard_p else prim.bind(*xs, **bind_params)
+      if prule.out_collective is not None:
+        xs = prule.out_collective(xs)
+    ys = list(xs) if prim.multiple_results else [xs]
+    return ft.flatten(ys).with_aux(out_specs)
+
+  dbg = api_util.debug_info('shard_map', f, in_avals, {})
+  newly_manual = frozenset(mesh.explicit_axes)
+  def body(*args):
+    out = list(shard_map.shard_map_p.bind(
+        *args, subfuns=(f,), mesh=mesh, in_specs=in_specs, check_vma=False,
+        newly_manual_axes=newly_manual, debug_info=dbg))
+    return out if prim.multiple_results else out[0]
+  if cache is not None and can_cache:
+    cache[key] = body
   return body(*invals)
 
 
@@ -1022,7 +1071,7 @@ def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
                    debug_info=jaxpr.debug_info)
   # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
   # instead of dropping it.
-  with (config._check_vma(False),
+  with (_partitioning_cache.ctx(), config._check_vma(False),
         config.UserContext(config.xla_metadata_context_manager, None)):
     out, _, consts = pe.trace_to_jaxpr_dynamic(f, map(_clear_mat, jaxpr.in_avals))
   return core.Jaxpr(out, consts).replace(debug_info=jaxpr.debug_info)
@@ -1044,6 +1093,7 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
 
   env: dict[core.Var, Any] = {}
   util.foreach(write, jaxpr.all_invars, [*consts, *args])
+  cache = _partitioning_cache.cache
   lu_map = core.last_used(jaxpr)
   for eqn in jaxpr.eqns:
     prim = eqn.primitive
@@ -1062,7 +1112,7 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
         raise ValueError(
             f'Cannot lower `{prim}` with `jax_partitioning` when mesh has Auto'
             f' axes: {mesh}')
-      ans = _partition_with_shard_map(prim, mesh, eqn, invals)
+      ans = _partition_with_shard_map(cache, prim, mesh, eqn, invals)
     if prim.multiple_results:
       util.foreach(write, eqn.outvars, ans)
     else:
