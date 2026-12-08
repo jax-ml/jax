@@ -36,20 +36,30 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "absl/synchronization/mutex.h"
 #include "jaxlib/mosaic/gpu/target.h"
+#include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_pjrt_client.h"
+#include "xla/runtime/device_id.h"
 #include "xla/stream_executor/cuda/compilation_provider.h"
 #include "xla/stream_executor/cuda/cuda_platform.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/env.h"
 
+namespace mosaic::gpu {
+std::vector<std::vector<xla::GlobalDeviceId>> GetCliqueDeviceGroups(
+    const xla::gpu::GpuCliqueKey& clique_key);
+}  // namespace mosaic::gpu
+
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::Not;
 using ::testing::SizeIs;
@@ -606,6 +616,28 @@ TEST_F(CustomCallTest, AssemblyToBinaryCompilationProviderDisablesNvJitLink) {
   ASSERT_OK_AND_ASSIGN(stream_executor::cuda::CompilationProvider * provider,
                        mosaic::gpu::GetAssemblyToBinaryCompilationProvider());
   EXPECT_THAT(provider->name(), Not(HasSubstr("NvJitLinkCompilationProvider")));
+}
+
+TEST_F(CustomCallTest, GetCliqueDeviceGroupsUsesGlobalDeviceIdsFromCliqueKey) {
+  xla::gpu::GpuCliqueKey clique_key(
+      {xla::GlobalDeviceId(7), xla::GlobalDeviceId(4), xla::GlobalDeviceId(6),
+       xla::GlobalDeviceId(5)},
+      /*num_local_participants=*/4);
+  std::vector<std::vector<xla::GlobalDeviceId>> device_groups =
+      mosaic::gpu::GetCliqueDeviceGroups(clique_key);
+  EXPECT_THAT(
+      device_groups,
+      ElementsAre(ElementsAre(xla::GlobalDeviceId(4), xla::GlobalDeviceId(5),
+                              xla::GlobalDeviceId(6), xla::GlobalDeviceId(7))));
+
+  xla::gpu::CollectiveCliqueRequests requests;
+  EXPECT_THAT(requests.RequestClique(clique_key, device_groups), IsOk());
+  EXPECT_THAT(requests.RequestClique(clique_key, device_groups), IsOk());
+  EXPECT_THAT(
+      requests.RequestClique(
+          clique_key, {{xla::GlobalDeviceId(0), xla::GlobalDeviceId(1),
+                        xla::GlobalDeviceId(2), xla::GlobalDeviceId(3)}}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
