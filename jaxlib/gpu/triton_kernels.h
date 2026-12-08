@@ -62,9 +62,11 @@ class KernelCall;
 //
 // This is the structure that is serialized during AOT compilation in XLA.
 struct TritonKernelInstantiateResult {
-  // An autotuning candidate. `image` is set once by `InitCandidates`; `kernel`
-  // is the candidate's handle in XLA's kernel registry, set during Initialize.
+  // A kernel candidate (1 entry for non-autotuned calls, N for autotuned).
+  // `call` and `image` are set once by `InitCandidates`; `kernel` is its handle
+  // in XLA's kernel registry, set during Initialize.
   struct Candidate {
+    const jax_triton::TritonKernelCall* call = nullptr;
     const ModuleImage* image = nullptr;
     std::atomic<const XLA_FFI_Kernel*> kernel{nullptr};
   };
@@ -76,9 +78,7 @@ struct TritonKernelInstantiateResult {
   // the process-global cache. Written at most once by the thread that wins the
   // `cached_kernel_call` CAS.
   std::unique_ptr<KernelCall> owned_fallback_call;
-  // Registered handle of `cached_kernel_call`.
-  std::atomic<const XLA_FFI_Kernel*> registered_kernel{nullptr};
-  // One entry per autotuning candidate in `proto`, empty otherwise.
+  // One entry per kernel candidate in `proto` (size 1 when not autotuned).
   std::vector<Candidate> candidates;
 
   TritonKernelInstantiateResult() { proto.set_version(2); }
@@ -119,11 +119,6 @@ class Kernel {
          std::optional<uint32_t> global_scratch_align = std::nullopt,
          ModuleImage* module_image = nullptr);
 
-  // Registers the kernel's CUBIN with XLA's kernel registry for the current
-  // device. `existing_kernel` is a handle from an earlier call, or null.
-  absl::StatusOr<const XLA_FFI_Kernel*> Register(
-      ::xla::ffi::InitializeKernelRegistry& kernel_registry,
-      const XLA_FFI_Kernel* existing_kernel) const;
   absl::StatusOr<gpuFunction_t> GetFunction(gpuStream_t stream);
   absl::Status Launch(gpuStream_t stream, uint32_t grid[3], void** params);
 
