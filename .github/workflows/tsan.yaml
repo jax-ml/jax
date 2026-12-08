@@ -130,6 +130,7 @@ jobs:
           EOF
 
           # Build JAX and run tests
+          bazel_status=0
           bazel test \
               --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
               --verbose_failures \
@@ -146,4 +147,17 @@ jobs:
               --config=tsan_shared \
               --test_tag_filters=-notsan \
               --run_under=//tests/config:oss_tsan_wrapper_sh \
-              //tests:cpu_tests
+              --remote_download_regex='.*test\.xml$' \
+              //tests:cpu_tests || bazel_status=$?
+
+          ci/utilities/collect_bazel_test_xmls.sh test-artifacts || true
+
+          exit "${bazel_status}"
+      - name: Upload test artifacts
+        if: always()
+        continue-on-error: true
+        uses: ./jax/.github/actions/upload-test-artifacts
+        with:
+          test-artifacts-dir: jax/test-artifacts
+          artifact-name: bazel-test-artifacts-tsan-py3.14t
+          custom_json: '{"python": "3.14t", "enable-x64": true}'
