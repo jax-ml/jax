@@ -816,6 +816,61 @@ class CompilationCacheTest(CompilationCacheTestCase):
         cache, _ = cc.get_file_cache(cache_dir)
         self.assertIsInstance(cache, cc.VerificationCache)
 
+  @parameterized.named_parameters(
+      ("unsupported_serialization", "tpu", False, "pjrt_ifrt"),
+      ("unsupported_runtime", "tpu", True, "unsupported_runtime"),
+      ("unsupported_platform", "other", True, "pjrt_ifrt"),
+  )
+  def test_is_cache_used_per_backend(
+      self,
+      unsupported_platform,
+      supports_executable_serialization,
+      runtime_type,
+  ):
+    supported_backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    unsupported_backend = mock.Mock(
+        platform=unsupported_platform,
+        supports_executable_serialization=supports_executable_serialization,
+        runtime_type=runtime_type,
+    )
+    with mock.patch.object(
+        cc, "_UNSUPPORTED_RUNTIMES", {"unsupported_runtime"}
+    ):
+      # Supported backend first must not latch cache use for unsupported ones.
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+
+      # Unsupported backend first must not latch cache off for supported ones.
+      cc.reset_cache()
+      before_count = _counts["/jax/compilation_cache/tasks_using_cache"]
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+
+  def test_is_cache_used_dynamic_disable(self):
+    backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    self.assertTrue(cc.is_cache_used(backend))
+    with config.enable_compilation_cache(False):
+      self.assertFalse(cc.is_cache_used(backend))
+    self.assertTrue(cc.is_cache_used(backend))
+
 
 @jtu.with_config(
     jax_enable_compilation_cache=False,
