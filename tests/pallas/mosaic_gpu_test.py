@@ -11638,6 +11638,48 @@ class HelpersTest(PallasTest):
     # Make sure all blocks > num_sms were stolen.
     self.assertEqual(np.max(result), jnp.int32(num_sms) - 1)
 
+  def test_dynamic_work_scheduling_cluster_with_slow_cta(self):
+    if not jtu.is_cuda_compute_capability_at_least("10.0"):
+      self.skipTest("Only works on a GPU with capability >= sm100a")
+
+    # Only the first CTA of a cluster requests new work, and the response is
+    # broadcast to every CTA of the cluster. The first CTA must not overwrite a
+    # response before the second, slower CTA has read it.
+    grid = (2 * jax.devices()[0].core_count,)
+
+    def body(token_gmem, out_gmem, _):
+      cluster_idx = lax.axis_index("c")
+
+      @plgpu.dynamic_scheduling_loop(("x",), cluster_axes=("c",))
+      def loop_body(loop_info: plgpu.NDLoopInfo):
+        @pl.when(cluster_idx == 1)
+        def _slow_cta():
+          pl.delay(10_000)
+
+        out_gmem[*loop_info.index, cluster_idx] = token_gmem[0]
+
+    # The output is not initialized, so we write a value that differs between
+    # runs to not mistake stale memory for a processed work item.
+    token = np.random.randint(1, np.iinfo(np.int32).max, dtype=np.int32)
+    max_shared_memory = jax.local_devices()[0].shared_memory_per_block_optin
+    with mgpu.core.artificial_shared_memory_limit(None):
+      result = self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((*grid, 2), jnp.int32),
+          grid=grid,
+          grid_names=("x",),
+          cluster=(2,),
+          cluster_names=("c",),
+          # Allocate a large amount of SMEM to prevent multiple blocks
+          # being scheduled on the same SM.
+          scratch_types=[
+              plgpu.SMEM((int(0.9 * max_shared_memory),), jnp.int8)
+          ],
+      )(jnp.full((1,), token, jnp.int32))
+
+    # Every CTA must have processed every work item.
+    np.testing.assert_array_equal(result, token)
+
   def test_dynamic_work_scheduling_with_carry(self):
     if not jtu.is_cuda_compute_capability_at_least("10.0"):
       self.skipTest("Only works on a GPU with capability >= sm100a")
