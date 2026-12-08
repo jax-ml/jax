@@ -34,11 +34,13 @@ from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import jaxpr_util
+from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import op_shardings
 from jax._src import pjit
 from jax._src import profiler
 from jax._src import sharding_impls
+from jax._src import source_info_util
 from jax._src import stages
 from jax._src import tree_util
 from jax._src import typing
@@ -964,6 +966,111 @@ def _get_context_mesh(context_mesh: Mesh | AbstractMesh) -> Mesh | AbstractMesh:
               cur_mesh.axis_names, cur_mesh.axis_types)
 
 
+def _clear_mat(a: core.AbstractValue) -> core.AbstractValue:
+  return (a.update(manual_axis_type=core.empty_mat)
+          if isinstance(a, core.ShapedArray) else a)
+
+
+def _partition_with_shard_map(prim, mesh, eqn, invals):
+  from jax._src import shard_map  # type: ignore
+  in_avals = [v.aval for v in eqn.invars]
+  out_avals = [v.aval for v in eqn.outvars]
+
+  if not mesh.explicit_axes and not any(core.jaxprs_in_params(eqn.params)):
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  rule = core.collective_rules.get(prim)
+  if rule is None and mesh.explicit_axes:
+    raise NotImplementedError(
+        f'Partitioning rule for {prim} is not implemented.')
+
+  prule = None if rule is None else rule(in_avals, out_avals, **eqn.params)
+  if callable(prule):
+    return prule(*invals)
+
+  assert prule is None or isinstance(prule, core.PartitioningRule)
+  if prule is None or not mesh.explicit_axes:
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in in_avals)
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in out_avals)
+
+  bind_params = prim.get_bind_params(eqn.params) | (prule.per_shard_params or {})
+  out_specs = [P() if isinstance(a, core.AbstractToken) else a.sharding.spec
+               for a in out_avals]
+  if not prim.multiple_results:
+    out_specs, = out_specs
+
+  @shard_map.shard_map(mesh=mesh, out_specs=out_specs,
+                       axis_names=set(mesh.explicit_axes), check_vma=False)
+  def body(*xs):
+    assert get_abstract_mesh().are_all_axes_manual
+    if prule.in_collective is not None:
+      xs = prule.in_collective(*xs)
+    xs = xs[0] if prim is pjit.reshard_p else prim.bind(*xs, **bind_params)
+    if prule.out_collective is not None:
+      xs = prule.out_collective(xs)
+    return list(xs) if prim.multiple_results else xs
+  return body(*invals)
+
+
+@weakref_lru_cache
+def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
+  f = lu.wrap_init(partial(partition_eval_jaxpr, jaxpr, jaxpr.consts),
+                   debug_info=jaxpr.debug_info)
+  # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
+  # instead of dropping it.
+  with (config._check_vma(False),
+        config.UserContext(config.xla_metadata_context_manager, None)):
+    out, _, consts = pe.trace_to_jaxpr_dynamic(f, map(_clear_mat, jaxpr.in_avals))
+  return core.Jaxpr(out, consts).replace(debug_info=jaxpr.debug_info)
+
+
+partition_fun = mlir.partition_fun
+
+
+def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
+  if not config.jax_partitioning.value:
+    raise ValueError(
+        '`partition_eval_jaxpr` requires `jax_partitioning` to be enabled.')
+
+  def read(v: core.Atom) -> Any:
+    return v.val if isinstance(v, core.Literal) else env[v]
+
+  def write(v: core.Var, val: Any) -> None:
+    env[v] = val
+
+  env: dict[core.Var, Any] = {}
+  util.foreach(write, jaxpr.all_invars, [*consts, *args])
+  lu_map = core.last_used(jaxpr)
+  for eqn in jaxpr.eqns:
+    prim = eqn.primitive
+    invals = map(read, eqn.invars)
+    name_stack = (source_info_util.current_name_stack() +
+                  eqn.source_info.name_stack)
+    with (source_info_util.user_context(
+              eqn.source_info.traceback, name_stack=name_stack),
+          eqn.ctx.manager):
+      if not config.jax_partitioning.value:
+        raise ValueError(
+            f'Cannot lower `{prim}` in `partition_eval_jaxpr` when'
+            ' `jax_partitioning` is not enabled.')
+      mesh = get_abstract_mesh()
+      if not mesh.empty and not mesh.are_all_axes_explicit_or_manual:
+        raise ValueError(
+            f'Cannot lower `{prim}` with `jax_partitioning` when mesh has Auto'
+            f' axes: {mesh}')
+      ans = _partition_with_shard_map(prim, mesh, eqn, invals)
+    if prim.multiple_results:
+      util.foreach(write, eqn.outvars, ans)
+    else:
+      write(eqn.outvars[0], ans)
+    core.clean_up_dead_vars(eqn, env, lu_map)
+  return map(read, jaxpr.outvars)
+
+
 @profiler.annotate_function
 def lower_sharding_computation(
     closed_jaxpr: core.Jaxpr,
@@ -985,9 +1092,13 @@ def lower_sharding_computation(
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None,
 ) -> MeshComputation:
-  jaxpr = closed_jaxpr
+  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
+  if config.jax_partitioning.value:
+    closed_jaxpr = partition_jaxpr(closed_jaxpr)
+
   global_in_avals = closed_jaxpr.in_avals
   global_out_avals = closed_jaxpr.out_avals
+  jaxpr = closed_jaxpr
 
   if lowering_parameters.hoist_constants_as_args:
     (const_args, global_in_avals, in_shardings, in_layouts, donated_invars,
@@ -998,7 +1109,6 @@ def lower_sharding_computation(
   else:
     const_args = []
 
-  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
   out_layouts = tuple(p if p is not None and o is None else o
                       for o, p in safe_zip(out_layouts, out_layouts_via_prop))
 

@@ -1248,9 +1248,27 @@ def _shard_map_lowering(
   outs = manual_computation_op.results[num_tokens:]
   return [mlir.lower_with_sharding_in_types(ctx, o, a)
           for o, a in zip(outs, ctx.avals_out)]
-mlir.register_lowering(
-    shard_map_p, _shard_map_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(shard_map_p, _shard_map_lowering)
+
+
+def _shard_map_partition_rule(in_avals, out_avals, *, jaxpr, mesh, in_specs,
+                              out_specs, check_vma, newly_manual_axes):
+  del in_avals, out_avals, check_vma
+  def partition(*args):
+    with _extend_axis_env(mesh, newly_manual_axes):
+      new_jaxpr, consts = pe.separate_consts(pxla.partition_jaxpr(jaxpr))
+    new_in_specs = (*(_repspec(typeof(c)) for c in consts), *in_specs)
+    params = dict(mesh=mesh, in_specs=new_in_specs, out_specs=out_specs,
+                  jaxpr=new_jaxpr, check_vma=False,
+                  newly_manual_axes=newly_manual_axes)
+    new_out_avals, effs = _shard_map_abstract_eval(**params)
+    trace, src = core.trace_ctx.trace, source_info_util.current()
+    in_tracers = [trace.to_jaxpr_tracer(x, source_info=src)
+                  for x in (*consts, *args)]
+    return trace.emit_eqn(in_tracers, new_out_avals, shard_map_p, params,
+                          effs, src)
+  return partition
+core.collective_rules[shard_map_p] = _shard_map_partition_rule
 
 def _make_scoped_manual_sharding(ctx, mesh, spec):
   axis_ctx = ctx.module_context.axis_context

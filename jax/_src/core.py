@@ -3457,6 +3457,17 @@ def dim_constant(ct: int):
 def dim_value_aval() -> AbstractValue:
   return ShapedArray((), dim_value_dtype(), weak_type=True, sharding=None)
 
+# ------------------- Partitioning -------------------
+
+@dataclass(frozen=True, slots=True)
+class PartitioningRule:
+  in_collective: Callable | None = None
+  out_collective: Callable | None = None
+  per_shard_params: dict[str, Any] | None = None
+
+collective_rules: dict[Primitive, Callable[..., Any]] = {}
+
+
 # ------------------- Call -------------------
 
 # eval_jaxpr_p is a call-like primitive parameterized by a jaxpr rather than a

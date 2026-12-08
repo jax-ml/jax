@@ -1607,9 +1607,13 @@ ad.primitive_jvps[scan_p] = _scan_jvp
 ad.fancy_transposes[scan_p] = _scan_transpose_fancy
 ad.primitive_linearizations[scan_p] = _scan_linearize
 pe.custom_partial_eval_rules[scan_p] = _scan_partial_eval
+def _scan_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+  return pxla.partition_fun(_scan_impl, multiple_results=True)(
+      in_avals, out_avals, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+
 mlir.register_lowering(
-    scan_p, mlir.lower_fun(_scan_impl, multiple_results=True),
-    shard_map_collective_rule=lambda *_, **__: None)
+    scan_p, mlir.lower_fun(_scan_impl, multiple_results=True))
+core.collective_rules[scan_p] = _scan_partition_rule
 batching.fancy_primitive_batchers[scan_p] = _scan_batching_rule
 core.custom_typechecks[scan_p] = partial(_scan_typecheck, False)
 pe.partial_eval_jaxpr_custom_rules[scan_p] = _scan_partial_eval_custom
@@ -2289,34 +2293,42 @@ def _while_dce_rule(used_outputs: list[bool], live_ins: list[bool],
 #   token, x = body(token, x)
 #   token, pred = cond(token, x)
 # ```
+def _while_with_cond_effects(*args, cond_jaxpr, body_jaxpr, cond_nconsts,
+                             body_nconsts):
+  pred_aval = cond_jaxpr.out_avals[0]
+  batched = bool(pred_aval.shape)
+  def cond(args):
+    # Pred can be batched
+    pred = core.eval_jaxpr(cond_jaxpr, cond_jaxpr.consts, *args)[0]
+    if batched:
+      pred = lax.reduce_or(pred, tuple(range(len(pred_aval.shape))))
+    return pred
+  def body(args):
+    return core.eval_jaxpr(body_jaxpr, body_jaxpr.consts, *args)
+  def new_cond(pred_args):
+    pred, *_ = pred_args
+    return pred
+  def new_body(pred_args):
+    _, cond_consts, body_consts, carry = pred_args
+    carry = body((*body_consts, *carry))
+    pred = cond((*cond_consts, *carry))
+    return pred, cond_consts, body_consts, carry
+  cond_consts, body_consts, carry = split_list(
+      args, [cond_nconsts, body_nconsts])
+  pred = cond((*cond_consts, *carry))
+  *_, out = while_loop(
+      new_cond, new_body, (pred, cond_consts, body_consts, carry))
+  return out
+
+
 def _while_lowering(ctx, *args, cond_jaxpr, body_jaxpr, cond_nconsts,
                     body_nconsts):
   pred_aval = cond_jaxpr.out_avals[0]
   batched = bool(pred_aval.shape)
-  cond_ordered_effects = effects.ordered_effects.filter_in(cond_jaxpr.effects)
-  if cond_ordered_effects:
-    def cond(args):
-      # Pred can be batched
-      pred = core.eval_jaxpr(cond_jaxpr, cond_jaxpr.consts, *args)[0]
-      if batched:
-        pred = lax.reduce_or(pred, tuple(range(len(pred_aval.shape))))
-      return pred
-    def body(args):
-      return core.eval_jaxpr(body_jaxpr, body_jaxpr.consts, *args)
-    def new_cond(pred_args):
-      pred, *_ = pred_args
-      return pred
-    def new_body(pred_args):
-      _, cond_consts, body_consts, carry = pred_args
-      carry = body((*body_consts, *carry))
-      pred = cond((*cond_consts, *carry))
-      return pred, cond_consts, body_consts, carry
-    def fun(*args):
-      cond_consts, body_consts, carry = split_list(args, [cond_nconsts, body_nconsts])
-      pred = cond((*cond_consts, *carry))
-      *_, out = while_loop(new_cond, new_body, (pred, cond_consts, body_consts, carry))
-      return out
-    return mlir.lower_fun(fun)(ctx, *args)
+  if effects.ordered_effects.filter_in(cond_jaxpr.effects):
+    return mlir.lower_fun(_while_with_cond_effects)(
+        ctx, *args, cond_jaxpr=cond_jaxpr, body_jaxpr=body_jaxpr,
+        cond_nconsts=cond_nconsts, body_nconsts=body_nconsts)
 
   loop_carry_types = _map(partial(mlir._aval_to_ir_types, ctx.module_context), ctx.avals_in)
   body_effects = effects.ordered_effects.filter_in(body_jaxpr.effects)
@@ -2615,8 +2627,19 @@ ad.primitive_transposes[while_p] = _while_transpose_error
 batching.fancy_primitive_batchers[while_p] = _while_loop_batching_rule
 pe.partial_eval_jaxpr_custom_rules[while_p] = _while_partial_eval_custom
 core.custom_typechecks[while_p] = _while_typecheck
-mlir.register_lowering(
-    while_p, _while_lowering, shard_map_collective_rule=lambda *_, **__: None)
+def _while_partition_rule(in_avals, out_avals, *, cond_jaxpr, body_jaxpr,
+                          **params):
+  if effects.ordered_effects.filter_in(cond_jaxpr.effects):
+    return pxla.partition_fun(_while_with_cond_effects)(
+        in_avals, out_avals, cond_jaxpr=cond_jaxpr, body_jaxpr=body_jaxpr,
+        **params)
+  del in_avals, out_avals
+  return partial(
+      while_p.bind, cond_jaxpr=pxla.partition_jaxpr(cond_jaxpr),
+      body_jaxpr=pxla.partition_jaxpr(body_jaxpr), **params)
+
+mlir.register_lowering(while_p, _while_lowering)
+core.collective_rules[while_p] = _while_partition_rule
 state_discharge.register_discharge_rule(while_p)(_while_discharge_rule)
 pe.dce_rules[while_p] = _while_dce_rule
 
@@ -3257,13 +3280,15 @@ def _cumulative_reduction_primitive(name, reduce_fn, reduce_window_fn):
   batching.primitive_batchers[reducer_p] = partial(_cumred_batch_rule,
                                                    reducer_p)
 
+  core.collective_rules[reducer_p] = (
+      lambda *_, **__: core.PartitioningRule())
+
   def register_lowering(fn, platform=None):
     mlir.register_lowering(
         reducer_p,
         mlir.lower_fun(fn, multiple_results=False),
         platform=platform,
-        inline=False,
-        shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+        inline=False)
 
   # In XLA, there's a rewriter for an O(N^2) reduce-window implementation.
   register_lowering(

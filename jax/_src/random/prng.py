@@ -607,10 +607,16 @@ def random_seed_lowering(ctx, seeds, *, impl):
       ctx, seed_lowering, seeds,
       avals_out=map(core.physical_aval, ctx.avals_out))
 
-mlir.register_lowering(
-    random_seed_p, random_seed_lowering,
-    shard_map_collective_rule=lambda *_, **__: None
-)
+def _random_seed_partition_rule(in_avals, out_avals, *, impl):
+  aval, = in_avals
+  seed = iterated_vmap_unary(aval.ndim, impl.seed)
+  f = mlir.partition_fun(seed, multiple_results=False)(in_avals, out_avals)
+  def fn(seeds):
+    return random_wrap_p.bind(f(seeds), impl=impl)
+  return fn
+
+mlir.register_lowering(random_seed_p, random_seed_lowering)
+core.collective_rules[random_seed_p] = _random_seed_partition_rule
 
 
 def _call_impl_split(
@@ -698,26 +704,37 @@ def random_split_impl_base(impl, base_arr, keys_ndim, *, shape):
   split = iterated_vmap_unary(keys_ndim, lambda k: impl.split(k, shape))
   return split(base_arr)
 
-def random_split_lowering(ctx, keys, *, shape, out_sharding):
-  aval, = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_split_fn(aval, out_aval, shape):
   impl = aval.dtype._impl
   out_s = out_aval.sharding
   trail_s = NamedSharding(out_s.mesh, P(*out_s.spec.partitions[aval.ndim:]))
-  split = iterated_vmap_unary(
+  return iterated_vmap_unary(
       aval.ndim,
       lambda k: _call_impl_split(impl, k, shape, out_sharding=trail_s))
-  split_lowering = mlir.lower_fun(split, multiple_results=False)
+
+def _random_split_partition_rule(in_avals, out_avals, *, shape, out_sharding):
+  del out_sharding
+  (aval,), (out_aval,) = in_avals, out_avals
+  f = mlir.partition_fun(_random_split_fn(aval, out_aval, shape),
+                         multiple_results=False)(in_avals, out_avals)
+  def fn(keys):
+    return random_wrap_p.bind(f(random_unwrap_p.bind(keys)),
+                              impl=aval.dtype._impl)
+  return fn
+
+def random_split_lowering(ctx, keys, *, shape, out_sharding):
+  aval, = ctx.avals_in
+  out_aval, = ctx.avals_out
+  split_lowering = mlir.lower_fun(
+      _random_split_fn(aval, out_aval, shape), multiple_results=False)
   phys_in = core.physical_aval(aval).update(manual_axis_type=core.empty_mat)
   return mlir.delegate_lowering(
       ctx, split_lowering, keys,
       avals_in=[phys_in],
       avals_out=map(core.physical_aval, ctx.avals_out))
 
-mlir.register_lowering(
-    random_split_p, random_split_lowering,
-    shard_map_collective_rule=lambda *_, **__: None
-)
+mlir.register_lowering(random_split_p, random_split_lowering)
+core.collective_rules[random_split_p] = _random_split_partition_rule
 
 
 def random_fold_in(keys, msgs):
@@ -763,10 +780,19 @@ def random_fold_in_lowering(ctx, keys, msgs):
       avals_in=[core.physical_aval(keys_aval), msgs_aval],
       avals_out=map(core.physical_aval, ctx.avals_out))
 
-mlir.register_lowering(
-    random_fold_in_p, random_fold_in_lowering,
-    shard_map_collective_rule=lambda *_, **__: None
-)
+def _random_fold_in_partition_rule(in_avals, out_avals):
+  keys_aval, msgs_aval = in_avals
+  impl = keys_aval.dtype._impl
+  fold_in = iterated_vmap_binary_bcast(
+      keys_aval.shape, msgs_aval.shape, impl.fold_in)
+  f = mlir.partition_fun(fold_in, multiple_results=False)(in_avals, out_avals)
+  def fn(keys, msgs):
+    return random_wrap_p.bind(f(random_unwrap_p.bind(keys), msgs), impl=impl)
+  return fn
+
+mlir.register_lowering(random_fold_in_p, random_fold_in_lowering)
+core.collective_rules[random_fold_in_p] = (
+    _random_fold_in_partition_rule)
 
 
 def _call_impl_raw_bits(
@@ -827,11 +853,18 @@ def raw_bits_lowering(ctx, keys, *, shape):
   out = bits_lowering(ctx_new, keys)
   ctx.set_tokens_out(ctx_new.tokens_out)
   return out
+mlir.register_lowering(raw_bits_p, raw_bits_lowering)
 
-mlir.register_lowering(
-    raw_bits_p, raw_bits_lowering,
-    shard_map_collective_rule=lambda *_, **__: None
-)
+
+def _raw_bits_partition_rule(in_avals, out_avals, *, shape):
+  aval, = in_avals
+  f = mlir.partition_fun(
+      partial(raw_bits_impl_base, aval.dtype._impl, keys_ndim=aval.ndim,
+              shape=shape), multiple_results=True)(in_avals, out_avals)
+  def fn(keys):
+    return f(random_unwrap_p.bind(keys))
+  return fn
+core.collective_rules[raw_bits_p] = _raw_bits_partition_rule
 
 
 def _raw_bits_to_random_bits(
@@ -1005,28 +1038,45 @@ def random_bits_impl_base(impl, base_arr, keys_ndim, *, bit_width, shape,
   return bits(base_arr)
 
 
+def _random_bits_fn(aval, out_aval, bit_width, shape, num_streams, order):
+  impl = aval.dtype._impl
+  out_s = out_aval.sharding
+  trail_s = NamedSharding(out_s.mesh, P(*out_s.spec.partitions[aval.ndim:]))
+  return iterated_vmap_unary(
+      aval.ndim,
+      lambda k: _call_impl_random_bits(
+          impl, k, bit_width, shape, num_streams, out_sharding=trail_s,
+          order=order))
+
+
+def _random_bits_partition_rule(
+    in_avals, out_avals, *, bit_width, shape, num_streams, out_sharding,
+    order=None):
+  if order is not None:
+    raise NotImplementedError
+  aval, = in_avals
+  out_aval, *_ = out_avals
+  bits = _random_bits_fn(aval, out_aval, bit_width, shape, num_streams, order)
+  f = mlir.partition_fun(bits, multiple_results=True)(in_avals, out_avals)
+  def fn(keys):
+    return f(random_unwrap_p.bind(keys))
+  return fn
+
+
 def random_bits_lowering(
     ctx, keys, *, bit_width, shape, num_streams, out_sharding, order=None
 ):
   aval, = ctx.avals_in
   out_aval, *_ = ctx.avals_out
-  impl = aval.dtype._impl
-  out_s = out_aval.sharding
-  trail_s = NamedSharding(out_s.mesh, P(*out_s.spec.partitions[aval.ndim:]))
-  bits = iterated_vmap_unary(
-      aval.ndim,
-      lambda k: _call_impl_random_bits(
-          impl, k, bit_width, shape, num_streams, out_sharding=trail_s,
-          order=order))
-  bits_lowering = mlir.lower_fun(bits, multiple_results=True)
+  bits_lowering = mlir.lower_fun(
+      _random_bits_fn(aval, out_aval, bit_width, shape, num_streams, order),
+      multiple_results=True)
   phys_in = core.physical_aval(aval).update(manual_axis_type=core.empty_mat)
   return mlir.delegate_lowering(
       ctx, bits_lowering, keys, avals_in=[phys_in])
 
-mlir.register_lowering(
-    random_bits_p, random_bits_lowering,
-    shard_map_collective_rule=lambda *_, **__: None
-)
+mlir.register_lowering(random_bits_p, random_bits_lowering)
+core.collective_rules[random_bits_p] = _random_bits_partition_rule
 
 
 # The following wrap/unwrap primitives are at least a stopgap for
@@ -1075,10 +1125,9 @@ def random_wrap_batch_rule(batched_args, batch_dims, *, impl):
   x = batching.bdim_at_front(x, d, 1)
   return random_wrap(x, impl=impl), 0
 
-mlir.register_lowering(
-    random_wrap_p, random_wrap_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule()
-)
+mlir.register_lowering(random_wrap_p, random_wrap_lowering)
+core.collective_rules[random_wrap_p] = (
+    lambda *_, **__: core.PartitioningRule())
 batching.primitive_batchers[random_wrap_p] = random_wrap_batch_rule
 
 
@@ -1102,10 +1151,9 @@ def random_unwrap_impl(keys):
 def random_unwrap_lowering(ctx, keys):
   return [keys]
 
-mlir.register_lowering(
-    random_unwrap_p, random_unwrap_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule()
-)
+mlir.register_lowering(random_unwrap_p, random_unwrap_lowering)
+core.collective_rules[random_unwrap_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def iota_2x32_shape(shape, *, out_sharding: NamedSharding | P | None = None):
@@ -1287,7 +1335,7 @@ def _iota_2x32_shape_collective_rule(
   out_aval, _ = out_avals
   parts = out_aval.sharding.spec.partitions
   if all(p is None for p in parts):
-    return mlir.PartitioningRule(
+    return core.PartitioningRule(
         per_shard_params={'shape': shape, 'out_sharding': None})
   local_shape = out_aval.sharding.shard_shape(shape)
   def out_collective(_):
@@ -1295,11 +1343,11 @@ def _iota_2x32_shape_collective_rule(
         None if p is None else parallel.axis_index(p) for p in parts]
     return _per_shard_iota_2x32(local_shape, shape, shard_indices)
   # Dummy 0-size per-shard op; `out_collective` computes the local counters.
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       per_shard_params={'shape': (0,), 'out_sharding': None},
       out_collective=out_collective)
 
 
-mlir.register_lowering(
-    iota_2x32_shape_p, iota_2x32_shape_lowering,
-    shard_map_collective_rule=_iota_2x32_shape_collective_rule)
+mlir.register_lowering(iota_2x32_shape_p, iota_2x32_shape_lowering)
+core.collective_rules[iota_2x32_shape_p] = (
+    _iota_2x32_shape_collective_rule)

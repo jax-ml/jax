@@ -838,14 +838,12 @@ def _device_put_collective_rule(
   return None
 
 mlir.register_lowering(
-    device_put_p, _tpu_gpu_device_put_lowering, platform='tpu',
-    shard_map_collective_rule=_device_put_collective_rule)
+    device_put_p, _tpu_gpu_device_put_lowering, platform='tpu')
 mlir.register_lowering(
-    device_put_p, _tpu_gpu_device_put_lowering, platform='gpu',
-    shard_map_collective_rule=_device_put_collective_rule)
+    device_put_p, _tpu_gpu_device_put_lowering, platform='gpu')
 
 
 def _common_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
   return xs
-mlir.register_lowering(device_put_p, _common_device_put_lowering,
-                       shard_map_collective_rule=_device_put_collective_rule)
+mlir.register_lowering(device_put_p, _common_device_put_lowering)
+core.collective_rules[device_put_p] = _device_put_collective_rule

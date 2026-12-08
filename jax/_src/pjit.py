@@ -1498,13 +1498,16 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
     tokens_out = ctx.tokens_in.update_tokens(mlir.TokenSet(dict(zip(effects, tokens))))
     ctx.set_tokens_out(tokens_out)
   return out_nodes
-
 # TODO(phawkins): this is marked uncacheable because it has its own cache and
 # because the cache breaks jaxpr metadata like source locations. We should fix
 # the metadata problem and consolidate the caches.
-mlir.register_lowering(
-    jit_p, _pjit_lowering, cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(jit_p, _pjit_lowering, cacheable=False)
+
+
+def _pjit_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+  del in_avals, out_avals
+  return partial(jit_p.bind, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+core.collective_rules[jit_p] = _pjit_partition_rule
 
 def const_args_shardings(
     const_args: Sequence[Array | np.ndarray],
@@ -2929,18 +2932,17 @@ def _reshard_collective_rule(
     raise NotImplementedError
 
   if in_s.spec.partitions == out_s.spec.partitions:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   steps = _plan_reshard(in_s.spec.partitions, out_s.spec.partitions, mesh)
 
   def in_collective(x):
     return (_apply_reshard_steps(x, steps, mesh),)
 
-  return mlir.PartitioningRule(in_collective=in_collective)
+  return core.PartitioningRule(in_collective=in_collective)
 
-mlir.register_lowering(
-    reshard_p, _reshard_hlo_lowering,
-    shard_map_collective_rule=_reshard_collective_rule)
+mlir.register_lowering(reshard_p, _reshard_hlo_lowering)
+core.collective_rules[reshard_p] = _reshard_collective_rule
 
 def _reshard_batcher(
     axis_data, vals_in, dims_in, dst_sharding, concrete_mesh, reduction_order):
@@ -3176,11 +3178,9 @@ def _layout_constraint_hlo_lowering(ctx, x_node, *, layout):
   out_aval, = ctx.avals_out
   out = mlir.wrap_with_layout_op(ctx, x_node, out_aval, layout, aval)
   return [mlir.lower_with_sharding_in_types(ctx, out, out_aval)]
-mlir.register_lowering(
-    layout_constraint_p,
-    _layout_constraint_hlo_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule(),
-)
+mlir.register_lowering(layout_constraint_p, _layout_constraint_hlo_lowering)
+core.collective_rules[layout_constraint_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def _layout_constraint_batcher(axis_data, vals_in, dims_in, layout):
   x, = vals_in
@@ -3269,11 +3269,9 @@ relayout_p.def_impl(_relayout_impl)
 def _relayout_hlo_lowering(ctx, x_node, *, dst_layout):
   aval_out, = ctx.avals_out
   return [mlir.lower_with_explicit_types(ctx, x_node, aval_out)]
-mlir.register_lowering(
-    relayout_p,
-    _relayout_hlo_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule(),
-)
+mlir.register_lowering(relayout_p, _relayout_hlo_lowering)
+core.collective_rules[relayout_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def _relayout_jvp_rule(primals, tangents, *, dst_layout):
   (p,), (t,) = primals, tangents

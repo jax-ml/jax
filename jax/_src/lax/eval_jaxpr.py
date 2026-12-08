@@ -27,6 +27,7 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters.partial_eval import eval_jaxpr_p
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.state import discharge
 from jax._src.tree_util import tree_leaves, tree_flatten, tree_unflatten
@@ -127,6 +128,13 @@ def _eval_jaxpr_remat(prim, trace, *args, call_jaxpr, **params):
   return primals_out, res_full, rem
 
 
+def _eval_jaxpr_partition_rule(prim, in_avals, out_avals, *, call_jaxpr,
+                               **params):
+  del in_avals, out_avals
+  return partial(
+      prim.bind, call_jaxpr=pxla.partition_jaxpr(call_jaxpr), **params)
+
+
 def register_call_primitive_rules(
     prim: core.Primitive, name: str | None = None, transpose_rule=None,
     inline_jax_late: bool = True):
@@ -148,9 +156,9 @@ def register_call_primitive_rules(
   if name is not None:
     lowering_rule = partial(
         mlir.core_call_lowering, name=name, inline_jax_late=inline_jax_late)
-    mlir.register_lowering(
-        prim, lowering_rule, cacheable=False,
-        shard_map_collective_rule=lambda *_, **__: None)
+    mlir.register_lowering(prim, lowering_rule, cacheable=False)
+    core.collective_rules[prim] = partial(
+        _eval_jaxpr_partition_rule, prim)
 
 def create_call_primitive(name: str, inline_jax_late: bool = True
                           ) -> core.Primitive:

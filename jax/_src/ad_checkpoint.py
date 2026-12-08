@@ -35,6 +35,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters.remat import remat_transform, reduce_precision as remat_reduce_precision
 from jax._src.hijax import HiPrim, call_hi_primitive_p, Static
 from jax._src.lax import lax as lax_internal
@@ -844,8 +845,32 @@ def _remat_lowering(
   ctx.set_tokens_out(tokens_out)
   return outs
 
-mlir.register_lowering(
-    remat_p, _remat_lowering, shard_map_collective_rule=lambda *_, **__: None)
+def _remat_partition_rule(in_avals, out_avals, *, jaxpr, prevent_cse,
+                          differentiated, policy):
+  del out_avals
+  def partition(*args):
+    cse = ((prevent_cse,) * len(args)
+           if isinstance(prevent_cse, bool) else prevent_cse)
+    new_cse = prevent_cse
+    if differentiated and any(cse):
+      _, barred_avals = partition_list(cse, in_avals)
+      other, barred = partition_list(cse, args)
+      barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
+      barred = barrier(barred_avals, barred_avals)(*barred)
+      args = merge_lists(cse, other, barred)
+      new_cse = False
+    new_jaxpr = pxla.partition_jaxpr(jaxpr)
+    if consts := new_jaxpr.consts:
+      new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
+      if isinstance(new_cse, tuple):
+        new_cse = (False,) * len(consts) + new_cse
+    return remat_p.bind(
+        *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
+        differentiated=differentiated, policy=policy)
+  return partition
+
+mlir.register_lowering(remat_p, _remat_lowering)
+core.collective_rules[remat_p] = _remat_partition_rule
 
 
 def _remat_is_high(*_, jaxpr, **__) -> bool:
@@ -925,9 +950,9 @@ def name_jvp(primals, tangents, *, name):
   return name_p.bind(x, name=name), xdot  # don't name the tangent value
 ad.primitive_jvps[name_p] = name_jvp
 
-mlir.register_lowering(
-    name_p, lambda ctx, x, *, name: [x],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+mlir.register_lowering(name_p, lambda ctx, x, *, name: [x])
+core.collective_rules[name_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def name_batcher(args, dims, *, name):
   (x,), (d,) = args, dims

@@ -5211,7 +5211,7 @@ def unop_layout_rule(out_aval, aval, **kwargs):
   return aval.layout
 
 _unop_collective_rule = (
-    lambda in_avals, out_avals, **params: mlir.PartitioningRule())
+    lambda in_avals, out_avals, **params: core.PartitioningRule())
 
 def unop(result_dtype, accepted_dtypes, name, supports_narrow_ints=True,
          ur_rule=None):
@@ -5224,7 +5224,7 @@ def unop(result_dtype, accepted_dtypes, name, supports_narrow_ints=True,
       ur_rule=partial(unop_ur_rule, name) if ur_rule is None else ur_rule,
       layout_rule=unop_layout_rule)
   batching.defvectorized(prim)
-  mlir.shard_map_collective_rules[prim] = _unop_collective_rule
+  core.collective_rules[prim] = _unop_collective_rule
   return prim
 
 standard_unop = partial(unop, _identity)
@@ -5383,7 +5383,7 @@ def _naryop_collective_rule(in_avals, out_avals, **params):
 
   if all(not a.ndim or a.sharding.spec.partitions == out_partitions
          for a in in_avals):
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   for a in in_avals:
     if a.ndim and any(s not in (out_s, None) for s, out_s in
@@ -5418,7 +5418,7 @@ def _naryop_collective_rule(in_avals, out_avals, **params):
   def in_collective(*xs):
     return tuple(_slice_to_shard(x, a) for x, a in safe_zip(xs, in_avals))
 
-  return mlir.PartitioningRule(in_collective=in_collective)
+  return core.PartitioningRule(in_collective=in_collective)
 
 
 def naryop(result_dtype, accepted_dtypes, name, allow_extended_dtype=False,
@@ -5435,7 +5435,7 @@ def naryop(result_dtype, accepted_dtypes, name, allow_extended_dtype=False,
       ur_rule=partial(nary_ur_rule, name) if ur_rule is None else ur_rule,
       layout_rule=layout_rule)
   batching.defbroadcasting(prim)
-  mlir.shard_map_collective_rules[prim] = _naryop_collective_rule
+  core.collective_rules[prim] = _naryop_collective_rule
   return prim
 standard_naryop = partial(naryop, input_dtype)
 
@@ -6287,9 +6287,8 @@ def polynomial_lower(x, *coeffs, unroll=None):
 
 mlir.register_lowering(
     polynomial_p,
-    mlir.lower_fun(polynomial_lower, multiple_results=False),
-    shard_map_collective_rule=_naryop_collective_rule,
-)
+    mlir.lower_fun(polynomial_lower, multiple_results=False))
+core.collective_rules[polynomial_p] = _naryop_collective_rule
 
 def _pow_dtype_rule(x, y):
   if (dtypes.issubdtype(x.dtype, np.inexact) and
@@ -6402,8 +6401,8 @@ def _integer_pow_lowering(ctx, x, *, y):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    integer_pow_p, _integer_pow_lowering,
-    shard_map_collective_rule=_unop_collective_rule)
+    integer_pow_p, _integer_pow_lowering)
+core.collective_rules[integer_pow_p] = _unop_collective_rule
 
 _replace_zero = lambda x: select(eq(x, _const(x, 0)), _ones(x), x)
 
@@ -7132,11 +7131,12 @@ def _convert_element_type_collective_rule(in_avals, out_avals, **params):
   (in_aval,), (out_aval,) = in_avals, out_avals
   if in_aval.sharding != out_aval.sharding:
     raise NotImplementedError
-  return mlir.PartitioningRule(per_shard_params={'sharding': None})
+  return core.PartitioningRule(per_shard_params={'sharding': None})
 
 mlir.register_lowering(
-    convert_element_type_p, _convert_element_type_lower,
-    shard_map_collective_rule=_convert_element_type_collective_rule)
+    convert_element_type_p, _convert_element_type_lower)
+core.collective_rules[convert_element_type_p] = (
+    _convert_element_type_collective_rule)
 lax_utils.register_unreduced_lojax(convert_element_type_p, 'sharding')
 
 
@@ -7235,8 +7235,9 @@ ad.primitive_transposes[to_edtype_p] = \
     lambda ct, x, edtype: [from_edtype_p.bind(ct, dtype=x.aval.dtype)]
 batching.defvectorized(to_edtype_p)
 mlir.register_lowering(
-    to_edtype_p, lambda _, x, **__: [x],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    to_edtype_p, lambda _, x, **__: [x])
+core.collective_rules[to_edtype_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def _from_edtype_abstract_eval(x, *, dtype):
@@ -7279,8 +7280,9 @@ ad.primitive_transposes[from_edtype_p] = \
     lambda ct, x, dtype: [to_edtype_p.bind(ct, edtype=x.dtype)]
 batching.defvectorized(from_edtype_p)
 mlir.register_lowering(
-    from_edtype_p, lambda _, x, **__: [x],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    from_edtype_p, lambda _, x, **__: [x])
+core.collective_rules[from_edtype_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def _bitcast_convert_type_shape_rule(operand, *, new_dtype):
@@ -7350,11 +7352,12 @@ def _bitcast_convert_type_collective_rule(in_avals, out_avals, *, new_dtype):
   if (dtypes.itemsize_bits(in_aval.dtype) < dtypes.itemsize_bits(new_dtype) and
       in_aval.sharding.spec.partitions[-1] is not None):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    bitcast_convert_type_p, _bitcast_convert_type_lower,
-    shard_map_collective_rule=_bitcast_convert_type_collective_rule)
+    bitcast_convert_type_p, _bitcast_convert_type_lower)
+core.collective_rules[bitcast_convert_type_p] = (
+    _bitcast_convert_type_collective_rule)
 
 
 def _validate_preferred_element_type(input_dtype, preferred_element_type):
@@ -8296,14 +8299,13 @@ def _dot_general_collective_rule(
     raise NotImplementedError from None
   if out_aval.sharding.spec.partitions != expected_out.spec.partitions:
     raise NotImplementedError
-  return mlir.PartitioningRule(per_shard_params={'out_sharding': None})
+  return core.PartitioningRule(per_shard_params={'out_sharding': None})
 
 
 mlir.register_lowering(
     dot_general_p,
-    _dot_general_lower,
-    shard_map_collective_rule=_dot_general_collective_rule,
-)
+    _dot_general_lower)
+core.collective_rules[dot_general_p] = _dot_general_collective_rule
 
 for platform in ["cpu", "tpu"]:
   mlir.register_lowering(dot_general_p,
@@ -9380,7 +9382,7 @@ def _broadcast_in_dim_collective_rule(
     slice_dims.append((i, out_dim))
 
   if not slice_dims:
-    return mlir.PartitioningRule(per_shard_params=per_shard_params)
+    return core.PartitioningRule(per_shard_params=per_shard_params)
   else:
     def _slice_to_shard(x_shard):
       starts = [np.int32(0)] * x_shard.ndim
@@ -9391,12 +9393,13 @@ def _broadcast_in_dim_collective_rule(
       return [slicing.dynamic_slice(
           x_shard, starts, sizes, allow_negative_indices=False)]
 
-    return mlir.PartitioningRule(
+    return core.PartitioningRule(
         in_collective=_slice_to_shard, per_shard_params=per_shard_params)
 
 mlir.register_lowering(
-    broadcast_in_dim_p, _broadcast_in_dim_lower,
-    shard_map_collective_rule=_broadcast_in_dim_collective_rule)
+    broadcast_in_dim_p, _broadcast_in_dim_lower)
+core.collective_rules[broadcast_in_dim_p] = (
+    _broadcast_in_dim_collective_rule)
 core.pp_eqn_rules[broadcast_in_dim_p] = _broadcast_in_dim_pp_rule
 lax_utils.register_unreduced_lojax(broadcast_in_dim_p, 'sharding')
 
@@ -9467,7 +9470,8 @@ tile_p.def_impl(partial(dispatch.apply_primitive, tile_p))
 ad.deflinear2(tile_p, _tile_transpose_rule)
 batching.primitive_batchers[tile_p] = _tile_batch_rule
 mlir.register_lowering(
-    tile_p, _tile_lower, shard_map_collective_rule=_unop_collective_rule)
+    tile_p, _tile_lower)
+core.collective_rules[tile_p] = _unop_collective_rule
 
 
 def _clamp_shape_rule(min, operand, max):
@@ -9550,8 +9554,8 @@ ad.defjvp(clamp_p,
           select(lt(max, operand), g, _zeros(operand)))
 batching.primitive_batchers[clamp_p] = _clamp_batch_rule
 mlir.register_lowering(
-    clamp_p, partial(_nary_lower_hlo, hlo.clamp),
-    shard_map_collective_rule=_naryop_collective_rule)
+    clamp_p, partial(_nary_lower_hlo, hlo.clamp))
+core.collective_rules[clamp_p] = _naryop_collective_rule
 
 def _concatenate_shape_rule(*operands, **kwargs):
   dimension = kwargs.pop('dimension')
@@ -9689,9 +9693,8 @@ def _concatenate_collective_rule(in_avals, out_avals, *, dimension):
 
 mlir.register_lowering(
     concatenate_p,
-    _concatenate_lower,
-    shard_map_collective_rule=_concatenate_collective_rule,
-)
+    _concatenate_lower)
+core.collective_rules[concatenate_p] = _concatenate_collective_rule
 
 # --- stack and unstack primitives ---
 
@@ -9811,7 +9814,8 @@ def _stack_collective_rule(in_avals, out_avals, *, axis):
   return _naryop_collective_rule(in_avals, [elem_aval])
 
 mlir.register_lowering(
-    stack_p, _stack_lower, shard_map_collective_rule=_stack_collective_rule)
+    stack_p, _stack_lower)
+core.collective_rules[stack_p] = _stack_collective_rule
 lax_utils.register_unreduced_lojax(stack_p)
 
 
@@ -9928,7 +9932,8 @@ unstack_p.def_abstract_eval(
 unstack_p.def_impl(partial(dispatch.apply_primitive, unstack_p))
 ad.deflinear2(unstack_p, _unstack_transpose_rule)
 mlir.register_lowering(
-    unstack_p, _unstack_lower, shard_map_collective_rule=_unop_collective_rule)
+    unstack_p, _unstack_lower)
+core.collective_rules[unstack_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(unstack_p)
 
 batching.primitive_batchers[stack_p] = _stack_batch_rule
@@ -10023,10 +10028,11 @@ def _split_collective_rule(in_avals, out_avals, *, sizes, axis):
   in_aval, = in_avals
   if in_aval.sharding.spec.partitions[axis] is not None:
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    split_p, _split_lower, shard_map_collective_rule=_split_collective_rule)
+    split_p, _split_lower)
+core.collective_rules[split_p] = _split_collective_rule
 lax_utils.register_unreduced_lojax(split_p)
 
 def _pad_dtype_rule(operand, padding_value, *, padding_config):
@@ -10145,10 +10151,11 @@ def _pad_collective_rule(in_avals, out_avals, *, padding_config):
   if any(s is not None and cfg != (0, 0, 0)
          for s, cfg in zip(in_aval.sharding.spec.partitions, padding_config)):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    pad_p, _pad_lower, shard_map_collective_rule=_pad_collective_rule)
+    pad_p, _pad_lower)
+core.collective_rules[pad_p] = _pad_collective_rule
 lax_utils.register_unreduced_lojax(pad_p)
 
 
@@ -10224,7 +10231,8 @@ def _squeeze_lower(ctx, operand, *, dimensions):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    squeeze_p, _squeeze_lower, shard_map_collective_rule=_unop_collective_rule)
+    squeeze_p, _squeeze_lower)
+core.collective_rules[squeeze_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(squeeze_p)
 
 
@@ -10683,7 +10691,7 @@ def _reshape_collective_rule(in_avals, out_avals, *, new_sizes, dimensions,
   mid_out, in_steps, out_steps = _min(
       candidates, key=lambda c: _reshard_cost(c[1] + c[2]))
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       in_collective=(None if not in_steps else
                      lambda x: (pjit._apply_reshard_steps(x, in_steps, mesh),)),
       out_collective=(None if not out_steps else
@@ -10715,8 +10723,8 @@ reshape_p = standard_primitive(
 ad.deflinear2(reshape_p, _reshape_transpose_rule)
 batching.fancy_primitive_batchers[reshape_p] = _reshape_batch_rule
 mlir.register_lowering(
-    reshape_p, _reshape_lower,
-    shard_map_collective_rule=_reshape_collective_rule)
+    reshape_p, _reshape_lower)
+core.collective_rules[reshape_p] = _reshape_collective_rule
 core.custom_typechecks[reshape_p] = _reshape_typecheck_rule
 pe.custom_staging_rules[reshape_p] = _reshape_staging_rule
 lax_utils.register_unreduced_lojax(reshape_p, 'sharding')
@@ -10765,14 +10773,14 @@ def _rev_collective_rule(in_avals, out_avals, *, dimensions):
 
   n = math.prod(mesh.shape[a] for a in rev_axes)
   if n == 1:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   perm = tuple((i, n - 1 - i) for i in range(n))
   def in_collective(x):
     return [parallel.ppermute(x, rev_axes, perm)]
-  return mlir.PartitioningRule(in_collective=in_collective)
-mlir.register_lowering(rev_p, _rev_lower,
-                       shard_map_collective_rule=_rev_collective_rule)
+  return core.PartitioningRule(in_collective=in_collective)
+mlir.register_lowering(rev_p, _rev_lower)
+core.collective_rules[rev_p] = _rev_collective_rule
 
 
 def _transpose_shape_rule(operand, *, permutation):
@@ -10824,8 +10832,8 @@ ad.deflinear2(transpose_p,
               lambda t, _, permutation: [transpose(t, np.argsort(permutation))])
 batching.primitive_batchers[transpose_p] = _transpose_batch_rule
 mlir.register_lowering(
-    transpose_p, _transpose_lower,
-    shard_map_collective_rule=_unop_collective_rule)
+    transpose_p, _transpose_lower)
+core.collective_rules[transpose_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(transpose_p)
 
 
@@ -11055,8 +11063,8 @@ ad.primitive_jvps[select_n_p] = _select_jvp
 ad.primitive_transposes[select_n_p] = _select_transpose_rule
 batching.fancy_primitive_batchers[select_n_p] = _select_batch_rule
 mlir.register_lowering(
-    select_n_p, _select_hlo_lowering,
-    shard_map_collective_rule=_naryop_collective_rule)
+    select_n_p, _select_hlo_lowering)
+core.collective_rules[select_n_p] = _naryop_collective_rule
 lax_utils.register_unreduced_lojax(select_n_p)
 
 
@@ -11521,7 +11529,7 @@ def _argminmax_collective_rule(
   part = in_aval.sharding.spec.partitions[axis]
 
   if part is None:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   shard_size = in_aval.sharding.shard_shape(in_aval.shape)[axis]
   local_val = None
@@ -11545,7 +11553,7 @@ def _argminmax_collective_rule(
     )
     return out_idx
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       in_collective=in_collective, out_collective=out_collective
   )
 
@@ -11555,11 +11563,10 @@ mlir.register_lowering(
         partial(_compute_argminmax, lt, _get_min_identity),
         multiple_results=False,
     ),
-    inline=False,
-    shard_map_collective_rule=partial(
+    inline=False)
+core.collective_rules[argmin_p] = partial(
         _argminmax_collective_rule, lt, _get_min_identity, reduce_min
-    ),
-)
+    )
 
 mlir.register_lowering(
     argmax_p,
@@ -11567,11 +11574,10 @@ mlir.register_lowering(
         partial(_compute_argminmax, gt, _get_max_identity),
         multiple_results=False,
     ),
-    inline=False,
-    shard_map_collective_rule=partial(
+    inline=False)
+core.collective_rules[argmax_p] = partial(
         _argminmax_collective_rule, gt, _get_max_identity, reduce_max
-    ),
-)
+    )
 
 def _reduce_logical_shape_rule(operand, *, axes):
   if operand.dtype != np.bool_ and not np.issubdtype(operand.dtype, np.integer):
@@ -11672,7 +11678,7 @@ def _reduce_collective_rule(
   all_reduce_axes = core.order_wrt_mesh(
       get_abstract_mesh(), set(reduced_axes) - scattered_axes)
   if not all_reduce_axes and not scatters:
-    return mlir.PartitioningRule(per_shard_params=per_shard_params)
+    return core.PartitioningRule(per_shard_params=per_shard_params)
 
   def out_collective(y):
     for dim, scatter_axes in scatters:
@@ -11680,7 +11686,7 @@ def _reduce_collective_rule(
     if all_reduce_axes:
       y = all_reduce_fn(y, all_reduce_axes)
     return y
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective, per_shard_params=per_shard_params)
 
 def _reduce_sum_collective_rule(in_avals, out_avals, *, axes, out_sharding, reduction_order=None):
@@ -11693,7 +11699,7 @@ def _reduce_prod_collective_rule(in_avals, out_avals, *, axes):
   in_aval, = in_avals
   if flatten_spec_no_none(in_aval.sharding.spec.partitions[i] for i in axes):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 def _reduce_or_collective_rule(in_avals, out_avals, *, axes):
   from jax._src.lax import parallel
@@ -11731,29 +11737,29 @@ def _reduce_max_collective_rule(in_avals, out_avals, *, axes, out_sharding, redu
       per_shard_params={'out_sharding': None})
 
 mlir.register_lowering(
-    reduce_sum_p, partial(_unary_reduce_lower, hlo.AddOp, _get_sum_identity),
-    shard_map_collective_rule=_reduce_sum_collective_rule)
+    reduce_sum_p, partial(_unary_reduce_lower, hlo.AddOp, _get_sum_identity))
+core.collective_rules[reduce_sum_p] = _reduce_sum_collective_rule
 mlir.register_lowering(
-    reduce_prod_p, partial(_unary_reduce_lower, hlo.MulOp, _get_prod_identity),
-    shard_map_collective_rule=_reduce_prod_collective_rule)
+    reduce_prod_p, partial(_unary_reduce_lower, hlo.MulOp, _get_prod_identity))
+core.collective_rules[reduce_prod_p] = _reduce_prod_collective_rule
 mlir.register_lowering(
     reduce_or_p,
-    partial(_unary_reduce_lower, hlo.OrOp, _get_bitwise_or_identity),
-    shard_map_collective_rule=_reduce_or_collective_rule)
+    partial(_unary_reduce_lower, hlo.OrOp, _get_bitwise_or_identity))
+core.collective_rules[reduce_or_p] = _reduce_or_collective_rule
 mlir.register_lowering(
     reduce_and_p,
-    partial(_unary_reduce_lower, hlo.AndOp, _get_bitwise_and_identity),
-    shard_map_collective_rule=_reduce_and_collective_rule)
+    partial(_unary_reduce_lower, hlo.AndOp, _get_bitwise_and_identity))
+core.collective_rules[reduce_and_p] = _reduce_and_collective_rule
 mlir.register_lowering(
     reduce_xor_p,
-    partial(_unary_reduce_lower, hlo.XorOp, _get_bitwise_or_identity),
-    shard_map_collective_rule=_reduce_xor_collective_rule)
+    partial(_unary_reduce_lower, hlo.XorOp, _get_bitwise_or_identity))
+core.collective_rules[reduce_xor_p] = _reduce_xor_collective_rule
 mlir.register_lowering(
-    reduce_min_p, partial(_unary_reduce_lower, mlir.min_hlo, _get_min_identity),
-    shard_map_collective_rule=_reduce_min_collective_rule)
+    reduce_min_p, partial(_unary_reduce_lower, mlir.min_hlo, _get_min_identity))
+core.collective_rules[reduce_min_p] = _reduce_min_collective_rule
 mlir.register_lowering(
-    reduce_max_p, partial(_unary_reduce_lower, mlir.max_hlo, _get_max_identity),
-    shard_map_collective_rule=_reduce_max_collective_rule)
+    reduce_max_p, partial(_unary_reduce_lower, mlir.max_hlo, _get_max_identity))
+core.collective_rules[reduce_max_p] = _reduce_max_collective_rule
 
 
 def _reduce_precision_shape_rule(operand, *, exponent_bits, mantissa_bits):
@@ -11798,8 +11804,8 @@ def _reduce_precision_lower(ctx, operand, *, exponent_bits, mantissa_bits):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    reduce_precision_p, _reduce_precision_lower,
-    shard_map_collective_rule=_unop_collective_rule)
+    reduce_precision_p, _reduce_precision_lower)
+core.collective_rules[reduce_precision_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(reduce_precision_p)
 
 
@@ -12002,7 +12008,8 @@ def _sort_collective_rule(in_avals, out_avals, *, dimension, **params):
   return _naryop_collective_rule(in_avals, out_avals)
 
 mlir.register_lowering(
-    sort_p, _sort_lower, shard_map_collective_rule=_sort_collective_rule)
+    sort_p, _sort_lower)
+core.collective_rules[sort_p] = _sort_collective_rule
 
 
 def _top_k_shape_rule(operand, *, k, axis, is_stable):
@@ -12143,7 +12150,7 @@ def _top_k_collective_rule(in_avals, out_avals, *, k, axis, is_stable):
   in_aval, = in_avals
   part = in_aval.sharding.spec.partitions[axis]
   if part is None or k == 0:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   shard_size = in_aval.sharding.shard_shape(in_aval.shape)[axis]
   batch_dims = tuple(i for i in range(in_aval.ndim) if i != axis)
@@ -12168,13 +12175,14 @@ def _top_k_collective_rule(in_avals, out_avals, *, k, axis, is_stable):
     )
     return [top_vals, top_idxs]
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective,
       per_shard_params={'k': _min(k, shard_size)},
   )
 
 mlir.register_lowering(
-    top_k_p, _top_k_lower, shard_map_collective_rule=_top_k_collective_rule)
+    top_k_p, _top_k_lower)
+core.collective_rules[top_k_p] = _top_k_collective_rule
 
 ad.primitive_jvps[top_k_p] = _top_k_jvp
 batching.primitive_batchers[top_k_p] = _top_k_batch_rule
@@ -12210,8 +12218,8 @@ def _create_token_lowering(ctx, *operands):
   aval_out, = ctx.avals_out
   return [hlo.create_token()]
 mlir.register_lowering(
-    create_token_p, _create_token_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+    create_token_p, _create_token_lowering)
+core.collective_rules[create_token_p] = lambda *_, **__: None
 
 
 def after_all(*operands):
@@ -12420,8 +12428,9 @@ def _copy_lowering(ctx, x):
   out_aval, = ctx.avals_out
   return [mlir.lower_with_sharding_in_types(ctx, x, out_aval)]
 mlir.register_lowering(
-    copy_p, _copy_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    copy_p, _copy_lowering)
+core.collective_rules[copy_p] = (
+    lambda *_, **__: core.PartitioningRule())
 ad.deflinear(copy_p, lambda t: [copy_p.bind(t)])
 batching.defvectorized(copy_p)
 copy_p.is_high = lambda x: x.is_high  # type: ignore
@@ -12559,13 +12568,14 @@ def _iota_collective_rule(in_avals, out_avals, *, dimension, **_):
       idx = parallel.axis_index(part).astype(dtypes.default_int_dtype())
       offset = idx * shard_shape[dimension]
       return x_shard + offset.astype(out_aval.dtype)
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective,
       per_shard_params={'shape': shard_shape, 'sharding': None},
   )
 
 mlir.register_lowering(
-    iota_p, _iota_lower, shard_map_collective_rule=_iota_collective_rule)
+    iota_p, _iota_lower)
+core.collective_rules[iota_p] = _iota_collective_rule
 
 ### util
 
@@ -12945,7 +12955,7 @@ def _empty_lower(ctx, *, shape, dtype, out_sharding):
 def _empty_collective_rule(in_avals, out_avals, **params):
   del in_avals, params
   (out_aval,) = out_avals
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       per_shard_params={
           'shape': out_aval.sharding.shard_shape(out_aval.shape),
           'out_sharding': None,
@@ -12954,8 +12964,8 @@ def _empty_collective_rule(in_avals, out_avals, **params):
 
 
 mlir.register_lowering(
-    empty_p, _empty_lower, shard_map_collective_rule=_empty_collective_rule
-)
+    empty_p, _empty_lower)
+core.collective_rules[empty_p] = _empty_collective_rule
 
 # TODO(yashkatariya): Delete `empty2` and replace scan's usage with `empty` once
 # AllocateBuffer issues are fixed
@@ -12981,8 +12991,8 @@ def _empty2_lower(ctx, *, dtype, memory_space):
   out = mlir.ir_constant(np.zeros(phys_aval.shape, phys_aval.dtype))
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 mlir.register_lowering(
-    empty2_p, _empty2_lower, shard_map_collective_rule=_unop_collective_rule
-)
+    empty2_p, _empty2_lower)
+core.collective_rules[empty2_p] = _unop_collective_rule
 
 
 tie_p = core.Primitive('tie')
@@ -13072,13 +13082,13 @@ def _optimization_barrier_collective_rule(in_avals, out_avals):
     if not isinstance(a, (core.ShapedArray, core.AbstractToken)):
       raise NotImplementedError(
           f'Partitioning rule for `optimization_barrier` does not support {a}.')
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
     optimization_barrier_p,
-    _optimization_barrier_lowering_rule,
-    shard_map_collective_rule=_optimization_barrier_collective_rule,
-)
+    _optimization_barrier_lowering_rule)
+core.collective_rules[optimization_barrier_p] = (
+    _optimization_barrier_collective_rule)
 
 def _optimization_barrier_batcher(batched_args, batch_dims, **params):
   return optimization_barrier_p.bind(*batched_args, **params), batch_dims

@@ -2306,12 +2306,9 @@ def _gamma_grad_lowering(ctx, a, x, *, use_map=False):
 
 _gamma_grad_p = lax.standard_naryop([lax._float, lax._float],
                                     'random_gamma_grad')
+mlir.register_lowering(_gamma_grad_p, _gamma_grad_lowering)
 mlir.register_lowering(
-    _gamma_grad_p, _gamma_grad_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
-mlir.register_lowering(
-    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True),
-    platform='cpu', shard_map_collective_rule=lambda *_, **__: None)
+    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True), platform='cpu')
 ad.primitive_jvps[_gamma_grad_p] = lambda primals, tangents: jvp(
     lax_special.random_gamma_grad, primals,
     tuple(map(ad.instantiate_zeros, tangents)))
@@ -2433,9 +2430,7 @@ ad.defjvp2(
     lambda tangent, ans, key, a, **kwds: tangent * _gamma_grad(ans, a, **kwds))
 
 
-def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
-  key_aval, a_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_gamma_decomp(key_aval, a_aval, out_aval, *, log_space):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2483,7 +2478,28 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
         _per_shard, mesh=out_s.mesh, out_specs=out_s.spec,
         axis_names=manual_axes, check_vma=False)(subkeys, a_val)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_gamma_partition_rule(
+    in_avals, out_avals, *, log_space, out_sharding):
+  del out_sharding
+  key_aval, a_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space)
+  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
+  def fn(key, a):
+    return f(prng.random_unwrap_p.bind(key), a)
+  return fn
+
+
+def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
+  del out_sharding
+  key_aval, a_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   a_in = a_aval.update(manual_axis_type=core.empty_mat)
@@ -2492,9 +2508,8 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
       ctx, lowering, key, a, avals_in=[phys_key, a_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    random_gamma_p, _random_gamma_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(random_gamma_p, _random_gamma_lowering)
+core.collective_rules[random_gamma_p] = _random_gamma_partition_rule
 batching.fancy_primitive_batchers[random_gamma_p] = _gamma_batching_rule
 
 def gamma(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -2953,9 +2968,7 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
 _random_poisson_p.def_abstract_eval(_random_poisson_abstract_eval)
 
 
-def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
-  key_aval, lam_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_poisson_decomp(key_aval, lam_aval, out_aval, *, dtype):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2997,7 +3010,28 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
         axis_names=manual_axes, check_vma=False)(
             key_base, lam_val, counts1, counts2)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_poisson_partition_rule(
+    in_avals, out_avals, *, dtype, out_sharding):
+  del out_sharding
+  key_aval, lam_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype)
+  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
+  def fn(key, lam):
+    return f(prng.random_unwrap_p.bind(key), lam)
+  return fn
+
+
+def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
+  del out_sharding
+  key_aval, lam_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   lam_in = lam_aval.update(manual_axis_type=core.empty_mat)
@@ -3006,9 +3040,9 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
       ctx, lowering, key, lam, avals_in=[phys_key, lam_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    _random_poisson_p, _random_poisson_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(_random_poisson_p, _random_poisson_lowering)
+core.collective_rules[_random_poisson_p] = (
+    _random_poisson_partition_rule)
 batching.fancy_primitive_batchers[_random_poisson_p] = _poisson_batching_rule
 
 
@@ -4791,10 +4825,9 @@ random_clone_p = core.Primitive("random_clone")
 dispatch.simple_impl(random_clone_p)
 random_clone_p.def_abstract_eval(lambda x: x)
 batching.defvectorized(random_clone_p)
-mlir.register_lowering(
-    random_clone_p, lambda _, k: [k],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule()
-)
+mlir.register_lowering(random_clone_p, lambda _, k: [k])
+core.collective_rules[random_clone_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def multinomial(

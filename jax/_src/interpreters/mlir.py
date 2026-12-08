@@ -1054,29 +1054,17 @@ class LoweringRuleEntry:
   rule: LoweringRule
   inline: core.Inline
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class PartitioningRule:
-  in_collective: Callable | None = None
-  out_collective: Callable | None = None
-  per_shard_params: dict[str, Any] | None = None
-
 _lowerings: dict[core.Primitive, LoweringRuleEntry] = {}
 _platform_specific_lowerings: dict[str, dict[core.Primitive, LoweringRuleEntry]]
 _platform_specific_lowerings = collections.defaultdict(dict)
 
-shard_map_collective_rules: dict[core.Primitive, Callable[..., PartitioningRule | None]] = {
-    core.call_p: lambda *_, **__: None,
-    core.closed_call_p: lambda *_, **__: None,
-}
-
 j2p_lowerings: dict[core.Primitive, Callable[..., Any]] = {}
+collective_rules = core.collective_rules
 
 def register_lowering(prim: core.Primitive, rule: LoweringRule,
                       platform: str | None = None,
                       inline: bool | core.Inline = True,
-                      cacheable: bool = True,
-                      *,
-                      shard_map_collective_rule: Callable | None = None) -> None:
+                      cacheable: bool = True) -> None:
   """Registers a lowering rule for a primitive.
 
   Args:
@@ -1094,10 +1082,6 @@ def register_lowering(prim: core.Primitive, rule: LoweringRule,
     uncacheable: Whether this primitive's lowering can be cached. This is a
       temporary flag that will be removed after primitives that have problems
       with caching are fixed.
-    shard_map_collective_rule: Optional rule returning ``PartitioningRule`` (or
-      ``None`` to lower directly without ``shard_map``, or raising
-      ``NotImplementedError`` if unsupported) to lower explicit-mesh
-      collectives via ``shard_map`` when ``jax_partitioning`` is enabled.
   """
   assert not isinstance(rule, LoweringRuleEntry)
   if isinstance(inline, bool):
@@ -1111,9 +1095,6 @@ def register_lowering(prim: core.Primitive, rule: LoweringRule,
     inline_mode = inline
   if not cacheable:
     _uncacheable_primitives.add(prim)
-  if shard_map_collective_rule is not None:
-    # TODO(rdyro): Support platform-specific shard_map_collective_rules.
-    shard_map_collective_rules[prim] = shard_map_collective_rule
   if platform is None:
     _lowerings[prim] = LoweringRuleEntry(rule, inline_mode)
   else:
@@ -2510,64 +2491,6 @@ def _get_override_lowering_rule(
       return rule
   return None
 
-def _maybe_lower_with_shard_map(
-    _prim: core.Primitive, ctx: LoweringRuleContext, *args, **params):
-  from jax._src import shard_map  # type: ignore
-  from jax._src import pjit  # type: ignore
-
-  if not config.jax_partitioning.value:
-    return None
-
-  mesh = get_abstract_mesh()
-  if mesh.empty or mesh.are_all_axes_manual:
-    return None
-  if not mesh.are_all_axes_explicit_or_manual:
-    raise ValueError(
-        f'Cannot lower `{_prim}` with `jax_partitioning` when mesh has Auto'
-        f' axes: {mesh}')
-
-  assert mesh.explicit_axes
-  rule = shard_map_collective_rules.get(_prim, None)
-  if rule is None:
-    raise NotImplementedError(
-        f'Partitioning rule for {_prim} is not implemented.')
-
-  assert ctx.avals_out is not None
-
-  partitioning_rule = rule(ctx.avals_in, ctx.avals_out, **params)
-  if partitioning_rule is None:
-    return None
-  assert isinstance(partitioning_rule, PartitioningRule)
-
-  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
-             for a in ctx.avals_in)
-  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
-             for a in ctx.avals_out)
-
-  if partitioning_rule.per_shard_params:
-    params = params | partitioning_rule.per_shard_params
-
-  out_specs = [PartitionSpec() if isinstance(a, core.AbstractToken)
-               else a.sharding.spec for a in ctx.avals_out]
-  if not _prim.multiple_results:
-    out_specs, = out_specs
-
-  def fn(*operands):
-    @partial(shard_map.shard_map, mesh=mesh, out_specs=out_specs,
-             axis_names=set(mesh.explicit_axes), check_vma=False)
-    def body(*xs):
-      assert get_abstract_mesh().are_all_axes_manual
-      if partitioning_rule.in_collective is not None:
-        xs = partitioning_rule.in_collective(*xs)
-      if _prim is not pjit.reshard_p:
-        xs = _prim.bind(*xs, **params)
-      if partitioning_rule.out_collective is not None:
-        xs = partitioning_rule.out_collective(xs)
-      return xs
-    return body(*operands)
-  return lower_fun(fn, multiple_results=_prim.multiple_results)(ctx, *args)
-
-
 def _maybe_lower_with_j2p(_prim: core.Primitive, ctx: LoweringRuleContext,
                           *args, **params):
   if not config.jax_to_pallas.value:
@@ -2607,9 +2530,7 @@ def _uncached_lowering(
     *args, **params):
   assert not isinstance(default_rule, LoweringRuleEntry)
   assert not any(isinstance(r, LoweringRuleEntry) for r in platform_rules.values())
-  ans = _maybe_lower_with_shard_map(primitive, ctx, *args, **params)
-  if ans is None:
-    ans = _maybe_lower_with_j2p(primitive, ctx, *args, **params)
+  ans = _maybe_lower_with_j2p(primitive, ctx, *args, **params)
   if ans is None:
     ans = lower_per_platform(ctx, str(primitive), platform_rules, default_rule,
                              effects, *args, **params)
@@ -2858,6 +2779,24 @@ def lower_fun(fun: Callable, multiple_results: bool = True) -> Callable:
     return out
 
   return f_lowered
+
+
+def partition_fun(fun: Callable, multiple_results: bool = True) -> Callable:
+  def rule(in_avals, out_avals, **params):
+    del in_avals, out_avals
+    def f_partitioned(*args):
+      from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+      f = fun if multiple_results else lambda *a, **kw: (fun(*a, **kw),)
+      jaxpr, _ = pe.trace_to_jaxpr(
+          partial(f, **params), ft.flatten_args(*map(core.typeof, args)),
+          api_util.debug_info("partition_fun", fun, args, {}))
+      if any(isinstance(e, core.InternalMutableArrayEffect)
+             for e in jaxpr.effects):
+        jaxpr = pxla._discharge_internal_refs(jaxpr)
+      out = pxla.partition_eval_jaxpr(jaxpr, jaxpr.consts, *args)
+      return out if multiple_results else out[0]
+    return f_partitioned
+  return rule
 
 
 def _lower_jaxpr_to_fun_cached(
@@ -3227,13 +3166,9 @@ def add_jaxvals_lowering(ctx, x, y):
   out = hlo.add(x, y)
   return [lower_with_explicit_types(ctx, out, out_aval)]
 
-register_lowering(
-    ad_util.add_jaxvals_p, add_jaxvals_lowering,
-    shard_map_collective_rule=lambda *_, **__: PartitioningRule())
+register_lowering(ad_util.add_jaxvals_p, add_jaxvals_lowering)
 
-register_lowering(
-    ad_util.stop_gradient_p, lambda ctx, x: [x],
-    shard_map_collective_rule=lambda *_, **__: PartitioningRule())
+register_lowering(ad_util.stop_gradient_p, lambda ctx, x: [x])
 
 
 def compare_hlo(x, y, direction: str, comparison_type: str | None = None):
