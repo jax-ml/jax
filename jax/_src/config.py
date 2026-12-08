@@ -2569,10 +2569,7 @@ jax_partitioning = bool_state(
 jax_to_pallas = bool_state(
     name='jax_to_pallas',
     default=False,
-    help=(
-        'Lower per-shard TPU reductions and contractions through'
-        ' `mlir.j2p_lowerings`.'
-    ),
+    help='Lower per-shard TPU primitives to Pallas via jaxpr passes.',
     include_in_jit_key=True,
     include_in_trace_context=True,
     include_in_jaxpr_eqn_ctx=True,

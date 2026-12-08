@@ -1121,6 +1121,9 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
   return map(read, jaxpr.outvars)
 
 
+_modify_jaxpr_passes = []
+
+
 @profiler.annotate_function
 def lower_sharding_computation(
     closed_jaxpr: core.Jaxpr,
@@ -1145,6 +1148,11 @@ def lower_sharding_computation(
   out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
   if config.jax_partitioning.value:
     closed_jaxpr = partition_jaxpr(closed_jaxpr)
+    # TODO(yashkatariya): Figure out a better way to allow users to run their
+    # own jaxpr passes.
+    if config.jax_to_pallas.value:
+      for modify_jaxpr_fn in _modify_jaxpr_passes:
+        closed_jaxpr = modify_jaxpr_fn(closed_jaxpr)
 
   global_in_avals = closed_jaxpr.in_avals
   global_out_avals = closed_jaxpr.out_avals
@@ -1222,6 +1230,10 @@ def lower_sharding_computation(
   # change this back to just read platform.
   platforms = lowering_platforms or (
       getattr(backend, "_raw_platform", backend.platform),)
+  if config.jax_to_pallas.value and platforms != ('tpu',):
+    raise ValueError(
+        'Cannot lower with `jax_to_pallas=True` on non-TPU platform(s):'
+        f' {platforms}.')
 
   device_list = _create_device_list(device_assignment)
   transfer_mem_kind_in_jaxpr = jaxpr_transfer_mem_kinds(jaxpr)

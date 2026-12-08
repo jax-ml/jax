@@ -52,7 +52,7 @@ from jax._src.lib import xla_client as xc
 from jax._src.lib.mlir import dialects, ir, passmanager
 from jax._src.lib.mlir.dialects import func as func_dialect, hlo
 from jax._src.lib.mlir.dialects import sdy
-from jax._src.mesh import AxisType, get_abstract_mesh
+from jax._src.mesh import AxisType
 from jax._src.partition_spec import PartitionSpec
 from jax._src.sharding import Sharding as JSharding
 from jax._src.sharding_impls import NamedSharding, SdyArray, SdyArrayList
@@ -1058,7 +1058,6 @@ _lowerings: dict[core.Primitive, LoweringRuleEntry] = {}
 _platform_specific_lowerings: dict[str, dict[core.Primitive, LoweringRuleEntry]]
 _platform_specific_lowerings = collections.defaultdict(dict)
 
-j2p_lowerings: dict[core.Primitive, Callable[..., Any]] = {}
 collective_rules = core.collective_rules
 
 def register_lowering(prim: core.Primitive, rule: LoweringRule,
@@ -2491,38 +2490,6 @@ def _get_override_lowering_rule(
       return rule
   return None
 
-def _maybe_lower_with_j2p(_prim: core.Primitive, ctx: LoweringRuleContext,
-                          *args, **params):
-  if not config.jax_to_pallas.value:
-    return None
-  if not config.jax_partitioning.value:
-    raise ValueError(
-        f'Cannot lower `{_prim}` with `jax_to_pallas=True` when'
-        ' `jax_partitioning` is not True.')
-
-  platforms = _platforms_for_eqn(ctx)
-  if platforms != ('tpu',):
-    raise ValueError(
-        f'Cannot lower `{_prim}` with `jax_to_pallas=True` on non-TPU'
-        f' platform(s): {platforms}.')
-
-  j2p_rule = j2p_lowerings.get(_prim, None)
-  if j2p_rule is None:
-    return None
-
-  mesh = get_abstract_mesh()
-  if mesh.empty:
-    raise ValueError(f"Cannot lower `{_prim}` with `jax_to_pallas=True` "
-                     "when mesh is empty.")
-  if not mesh.are_all_axes_manual:
-    raise ValueError(f'Cannot lower `{_prim}` with `jax_to_pallas=True` when '
-                     f'mesh axes are not all manual: {mesh}.')
-
-  with config.jax_to_pallas(False), config._check_vma(False):
-    return lower_fun(
-        j2p_rule, multiple_results=_prim.multiple_results)(ctx, *args, **params)
-
-
 def _uncached_lowering(
     primitive: core.Primitive, eqn_ctx: core.JaxprEqnContext,
     effects: effects_lib.Effects, platform_rules: dict[str, LoweringRule],
@@ -2530,10 +2497,8 @@ def _uncached_lowering(
     *args, **params):
   assert not isinstance(default_rule, LoweringRuleEntry)
   assert not any(isinstance(r, LoweringRuleEntry) for r in platform_rules.values())
-  ans = _maybe_lower_with_j2p(primitive, ctx, *args, **params)
-  if ans is None:
-    ans = lower_per_platform(ctx, str(primitive), platform_rules, default_rule,
-                             effects, *args, **params)
+  ans = lower_per_platform(ctx, str(primitive), platform_rules, default_rule,
+                           effects, *args, **params)
   try:
     rets = tuple(ans)
   except TypeError as e:
