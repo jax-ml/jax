@@ -1885,7 +1885,12 @@ def _xlogy_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
   result = xlogy(x, y)
-  return result, (x_dot * lax.log(y) + y_dot * x / y).astype(result.dtype)
+  # Note: the parentheses around x / y are load-bearing. Transposition reverses
+  # the order of the linear operations, so `y_dot * x / y` pulls back as
+  # `(cotangent / y) * x`, which overflows whenever cotangent / y does even when
+  # the pullback itself is representable. Dividing the primals keeps a single
+  # multiplication to transpose, so the pullback agrees with the tangent.
+  return result, (x_dot * lax.log(y) + y_dot * (x / y)).astype(result.dtype)
 xlogy.defjvp(_xlogy_jvp)
 
 
@@ -1918,7 +1923,10 @@ def _xlog1py_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
   result = xlog1py(x, y)
-  return result, (x_dot * lax.log1p(y) + y_dot * x / (1 + y)).astype(result.dtype)
+  # See the note in _xlogy_jvp: x / (1 + y) is grouped so that the transpose
+  # scales the cotangent once instead of dividing it first.
+  tangent = x_dot * lax.log1p(y) + y_dot * (x / (1 + y))
+  return result, tangent.astype(result.dtype)
 xlog1py.defjvp(_xlog1py_jvp)
 
 @custom_derivatives.custom_jvp
