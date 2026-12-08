@@ -1586,6 +1586,24 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     self.assertAllClose(g32, jnp.float32(1e-25), rtol=1e-5)
     self.assertAllClose(t32, jnp.float32(1e-25), rtol=1e-5)
 
+  def testAtanGradLargeValues(self):
+    # 1 + x**2 overflows float16 for |x| > 256, but 1 / (1 + x**2) is still a
+    # normal float16 out to |x| = 2**12. lax.atan(x) is lax.atan2(x, 1), whose
+    # rule factors out hypot(x, 1), so the two have to agree here.
+    x = jnp.array([257.0, 1024.0, 4096.0], dtype=jnp.float16)
+    ones = jnp.ones_like(x)
+    expected = np.float16(1.0 / (1.0 + np.asarray(x, np.float64) ** 2))
+    self.assertTrue(np.all(expected != np.float16(0.0)))
+
+    _, tangent = jax.jvp(lax.atan, (x,), (ones,))
+    self.assertAllClose(tangent, expected, rtol=1e-3, atol=0.0)
+
+    cotangent, = jax.vjp(lax.atan, x)[1](ones)
+    self.assertAllClose(cotangent, expected, rtol=1e-3, atol=0.0)
+
+    # lax.atan is lax.atan2(x, 1); the two rules must not disagree.
+    _, atan2_tangent = jax.jvp(lambda a: lax.atan2(a, ones), (x,), (ones,))
+    self.assertArraysEqual(tangent, atan2_tangent)
   @parameterized.parameters(lax.asinh, lax.acosh)
   @jtu.skip_on_devices("tpu")
   def testAsinhAcoshGradLargeValuesFloat64(self, fn):

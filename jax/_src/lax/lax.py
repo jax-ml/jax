@@ -5863,7 +5863,23 @@ ad.defjvp(acos_p, lambda g, x: mul(g, neg(rsqrt(one_minus_square(x)))))
 mlir.register_lowering(acos_p, partial(_nary_lower_hlo, chlo.acos))
 
 atan_p = standard_unop(_float | _complex, 'atan')
-ad.defjvp(atan_p, lambda g, x: div(g, add(_const(x, 1), square(x))))
+
+
+def _atan_jvp(g, x):
+  # 1 + x**2 overflows long before 1 / (1 + x**2) underflows, so forming it
+  # discards the derivative outright for large |x|: in float16 it is zero for
+  # every |x| > 256, though the derivative stays normal out to |x| = 2**12.
+  # atan(x) is atan2(x, 1), so factor out r = hypot(x, 1) as _atan2_jvp does,
+  # which also keeps higher-order derivatives closed through _hypot_jvp.
+  if _iscomplex(x):
+    # TODO(phawkins): Avoid overflow in 1 + x**2 for complex inputs too (real
+    # hypot uses abs, which does not apply to complex atan).
+    return div(g, add(_const(x, 1), square(x)))
+  r, _, u2 = hypot(x, _one(x))
+  return div(mul(u2, g), r)
+
+
+ad.defjvp(atan_p, _atan_jvp)
 mlir.register_lowering(atan_p, partial(_nary_lower_hlo, chlo.atan))
 
 atan2_p = standard_naryop([_float | _complex, _float | _complex], 'atan2')
