@@ -20,9 +20,12 @@ from absl.testing import parameterized
 import jax
 from jax import lax
 from jax._src import config
+from jax._src import core
+from jax._src import custom_derivatives
 from jax._src import source_info_util
 from jax._src import state
 from jax._src import test_util as jtu
+from jax._src.interpreters.remat import remat_transform
 from jax._src.pallas import einshape as einshape_lib
 from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas.fuser import block_spec as block_spec_lib
@@ -3869,6 +3872,349 @@ class PullBlockSpecHOPTest(jtu.JaxTestCase):
         grid_len=1,
         scalar_prefetch_handler=block_spec_lib.make_scalar_prefetch_handler(),
     )(new_values_type)
+
+  @parameterized.parameters('custom_vjp', 'custom_vjp3')
+  def test_custom_vjp_eval_raises_and_primal_fuses(self, wrapper):
+    with config.custom_vjp3(wrapper == 'custom_vjp3'):
+      # Derivative at x=0 hits rsqrt(0)=inf -> NaN under primal autodiff,
+      # while defvjp returns exact 0.
+      @jax.custom_vjp
+      def act(x):
+        y = jnp.maximum(x, 0.0)
+        return y * y * y * lax.rsqrt(y)
+
+      def act_bwd(res, g):
+        (x,) = res
+        y = jnp.maximum(x, 0.0)
+        return (g * 2.5 * y * jnp.sqrt(y),)
+
+      act.defvjp(lambda x: (act(x), (x,)), act_bwd)
+      x = jnp.array([0.0, 4.0, -1.0, 9.0], dtype=jnp.float32)
+      bs = pl.BlockSpec((2,), lambda i: (i,))
+      kfn, _, _ = block_spec_lib.pull_block_spec(act, bs, grid_len=1)(x)
+      def k_body(in_r, out_r):
+        out_r[...] = kfn((pl.program_id(0),), (), in_r[...])
+
+      got = pl.pallas_call(
+          k_body,
+          out_shape=jax.ShapeDtypeStruct((4,), jnp.float32),
+          in_specs=[bs], out_specs=bs, grid=(2,), interpret=True,
+      )(x)
+      np.testing.assert_allclose(got, act(x), rtol=1e-6)
+
+      if wrapper == 'custom_vjp3':
+        # remat_transform creates CustomVJPTraced with nested empty fwd_consts
+        # in_avals[1]=((), ()); leaf counting must not miscount or crash usage.
+        policy = jax.ad_checkpoint.checkpoint_policies.everything_saveable
+        _, remat_act = remat_transform(policy, act, x, custom_vjp_rules=True)
+        r_kfn, _, _ = block_spec_lib.pull_block_spec(remat_act, bs, grid_len=1)(
+            x
+        )
+        np.testing.assert_allclose(
+            r_kfn((0,), (), x[:2]), act(x[:2]), rtol=1e-6
+        )
+
+        # Primal custom_vjp downstream of pl.ds (checkify.check) must not fail
+        # under custom_vjp3=True.
+        @jax.custom_vjp
+        def add_iota_vjp(a):
+          return a + lax.broadcasted_iota(jnp.float32, (8, 4), 0)
+
+        add_iota_vjp.defvjp(lambda a: (add_iota_vjp(a), ()), lambda _, g: (g,))
+
+        @jax.jit
+        def run_vjp_with_ds(arr, off):
+          f_val, vals, _ = block_spec_lib.get_fusion_values(
+              lambda a: add_iota_vjp(a)[pl.ds(off, 4), :], arr
+          )
+          kfn_ds, _, _ = block_spec_lib.pull_block_spec(
+              f_val, pl.BlockSpec((2, 2), lambda i, j, *_: (i, j)), grid_len=2,
+              scalar_prefetch_handler=(
+                  block_spec_lib.make_scalar_prefetch_handler(0)
+              ),
+          )(vals, arr)
+          return kfn_ds((0, 0), ((jax.new_ref(off[None]),),), (), arr[:2, :2])
+
+        got_ds = run_vjp_with_ds(jnp.ones((8, 4), jnp.float32), jnp.int32(4))
+        np.testing.assert_array_equal(
+            got_ds, 1.0 + lax.broadcasted_iota(jnp.float32, (2, 2), 0) + 4.0
+        )
+
+      _, vjp_fn = jax.vjp(act, x)
+      g_in = jnp.ones((4,), dtype=jnp.float32)
+      bwd_fn, bwd_vals, _ = block_spec_lib.get_fusion_values(
+          lambda g: vjp_fn(g)[0], g_in
+      )
+      bwd_kfn, _, _ = block_spec_lib.pull_block_spec(
+          bwd_fn, bs, grid_len=1
+      )(bwd_vals, g_in)
+      np.testing.assert_allclose(
+          bwd_kfn((0,), (), (x[:2],), g_in[:2]), [0.0, 20.0], rtol=1e-6
+      )
+
+      for ad_fn in (
+          lambda: jax.grad(lambda xb: jnp.sum(kfn((0,), (), xb)))(x[:2]),
+          lambda: jax.grad(jax.jit(lambda xb: jnp.sum(kfn((0,), (), xb))))(
+              x[:2]
+          ),
+          lambda: jax.jvp(
+              lambda xb: kfn((0,), (), xb),
+              (x[:2],), (jnp.ones(2, jnp.float32),),
+          ),
+      ):
+        with self.assertRaisesRegex(NotImplementedError, 'Differentiating'):
+          ad_fn()
+
+  @parameterized.parameters(False, True)
+  def test_custom_jvp_symbolic_zeros(self, jvp3):
+    with config.custom_jvp3(jvp3):
+      @jax.custom_jvp
+      def add_exp(a, b):
+        return a + jnp.exp(b)
+
+      def add_exp_jvp(primals, tangents):
+        (a, b), (da, db) = primals, tangents
+        exp_b = jnp.exp(b)
+        return a + exp_b, (
+            da if isinstance(db, custom_derivatives.SymbolicZero)
+            else da + db * exp_b
+        )
+
+      add_exp.defjvp(add_exp_jvp, symbolic_zeros=True)
+      x = jnp.arange(4, dtype=jnp.float32)
+      y = jnp.full(4, 100.0, dtype=jnp.float32)  # exp(100) overflows float32.
+      dx = jnp.ones(4, dtype=jnp.float32)
+      in_type = jax.ShapeDtypeStruct((4,), jnp.float32)
+      bs = pl.BlockSpec((2,), lambda i: (i,))
+      kfn, _, _ = block_spec_lib.pull_block_spec(
+          add_exp, bs, grid_len=1
+      )(in_type, in_type)
+      _, fused_t = jax.jvp(
+          lambda blk: kfn((0,), (), blk, y[:2]), (x[:2],), (dx[:2],)
+      )
+      np.testing.assert_array_equal(fused_t, jnp.ones(2, jnp.float32))
+      np.testing.assert_array_equal(
+          jax.grad(lambda blk: jnp.sum(kfn((0,), (), blk, y[:2])))(x[:2]),
+          jnp.ones(2, jnp.float32),
+      )
+      _, fused_both = jax.jvp(
+          lambda a, b: kfn((0,), (), a, b),
+          (x[:2], jnp.zeros(2, jnp.float32)), (dx[:2], dx[:2] * 3.0),
+      )
+      np.testing.assert_array_equal(fused_both, jnp.full(2, 4.0, jnp.float32))
+
+      # Output SymbolicZero propagates downstream and survives unused outputs.
+      @jax.custom_jvp
+      def zero_first(a, b):
+        return a, b
+
+      zero_first.defjvp(
+          lambda p, t: (
+              p,
+              (
+                  custom_derivatives.SymbolicZero(
+                      core.typeof(p[0]).to_tangent_aval()
+                  ),
+                  t[1],
+              ),
+          ),
+          symbolic_zeros=True,
+      )
+      seen_sz = []
+
+      @jax.custom_jvp
+      def probe(u, v):
+        return u + v
+
+      def probe_jvp(primals, tangents):
+        seen_sz.append(isinstance(tangents[0], custom_derivatives.SymbolicZero))
+        return primals[0] + primals[1], tangents[1]
+
+      probe.defjvp(probe_jvp, symbolic_zeros=True)
+      kfn_zf, _, _ = block_spec_lib.pull_block_spec(
+          zero_first, (bs, bs), grid_len=1
+      )(in_type, in_type)
+      jax.jvp(
+          lambda a, b: probe(*kfn_zf((0,), (), a, b)),
+          (x[:2], x[:2]), (dx[:2], dx[:2]),
+      )
+      self.assertEqual(seen_sz, [True])
+
+      kfn_un, _, _ = block_spec_lib.pull_block_spec(
+          lambda a, b: zero_first(a, b)[1], bs, grid_len=1
+      )(in_type, in_type)
+      p_un, t_un = jax.jvp(
+          lambda a, b: kfn_un((0,), (), a, b),
+          (x[:2], x[:2]), (dx[:2], dx[:2] * 2.0),
+      )
+      np.testing.assert_array_equal(p_un, x[:2])
+      np.testing.assert_array_equal(t_un, dx[:2] * 2.0)
+
+      # relu AD works under both classic custom_jvp and custom_jvp3.
+      kfn_relu, _, _ = block_spec_lib.pull_block_spec(
+          jax.nn.relu, bs, grid_len=1
+      )(in_type)
+      _, t_relu = jax.jvp(
+          lambda a: kfn_relu((0,), (), a),
+          (jnp.array([-1.0, 2.0], jnp.float32),), (dx[:2],),
+      )
+      np.testing.assert_array_equal(t_relu, jnp.array([0.0, 1.0], jnp.float32))
+      jp = jax.make_jaxpr(lambda a: kfn_relu((0,), (), a))(x[:2]).jaxpr
+      (jvp_eqn,) = [
+          e for e in jp.eqns
+          if e.primitive is custom_derivatives.custom_jvp_call_p
+      ]
+      self.assertFalse(jvp_eqn.params['symbolic_zeros'])
+
+      # Unused pass-through output in multi-output custom_jvp must not poison
+      # the live output's block spec under custom_jvp3.
+      @jax.custom_jvp
+      def pair_pass(a):
+        return a, a + 1.0
+
+      pair_pass.defjvp(
+          lambda p, t: ((p[0], p[0] + 1.0), (t[0], t[0] * 2.0))
+      )
+      kfn_pp, _, _ = block_spec_lib.pull_block_spec(
+          lambda a: pair_pass(a)[1], bs, grid_len=1
+      )(in_type)
+      p_pp, t_pp = jax.jvp(
+          lambda a: kfn_pp((0,), (), a), (x[:2],), (dx[:2],)
+      )
+      np.testing.assert_array_equal(p_pp, x[:2] + 1.0)
+      np.testing.assert_array_equal(t_pp, dx[:2] * 2.0)
+
+  @parameterized.parameters(False, True)
+  def test_custom_jvp_strict_pull_and_input_spec_validation(self, jvp3):
+    with config.custom_jvp3(jvp3):
+      x = jnp.arange(16, dtype=jnp.float32).reshape(4, 4)
+      dx = jnp.ones((2, 2), dtype=jnp.float32)
+      bs = pl.BlockSpec((2, 2), lambda i, j: (i, j))
+
+      def make_op(jvp_tangent_fn):
+        @jax.custom_jvp
+        def op(a):
+          return a * 2.0
+
+        op.defjvp(lambda p, t: (p[0] * 2.0, jvp_tangent_fn(p[0], t[0])))
+        return op
+
+      # Internal DAG (da + da.T) raises in jvp/grad; single da.T (even on
+      # diagonal (0, 0)) and unblocked sum(da) raise via input-spec check.
+      kfn_dag, _, _ = block_spec_lib.pull_block_spec(
+          make_op(lambda _, da: da + da.T), bs, strict_mode=True
+      )(x)
+      with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+        jax.jvp(lambda xb: kfn_dag((0, 1), (), xb), (x[:2, 2:4],), (dx,))
+      with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+        jax.grad(lambda xb: jnp.sum(kfn_dag((0, 1), (), xb)))(x[:2, 2:4])
+
+      for tangent_fn, pids in (
+          (lambda _, da: da.T, (0, 1)),
+          (lambda _, da: da.T, (0, 0)),
+          (lambda _, da: jnp.broadcast_to(jnp.sum(da), da.shape), (0, 1)),
+      ):
+        kfn, _, _ = block_spec_lib.pull_block_spec(
+            make_op(tangent_fn), bs, strict_mode=True
+        )(x)
+        with self.assertRaisesRegex(ValueError, 'Inconsistent input block'):
+          jax.jvp(lambda xb: kfn(pids, (), xb), (x[:2, :2],), (dx,))
+
+      # Unused tangent + scalar_prefetch=None.
+      kfn_u, _, _ = block_spec_lib.pull_block_spec(
+          make_op(lambda a, _: jnp.zeros_like(a)), bs, strict_mode=True
+      )(x)
+      p_u, t_u = jax.jvp(
+          lambda xb: kfn_u((0, 1), None, xb), (x[:2, 2:4],), (dx,)
+      )
+      np.testing.assert_array_equal(p_u, x[:2, 2:4] * 2.0)
+      np.testing.assert_array_equal(t_u, jnp.zeros((2, 2), jnp.float32))
+
+      # Multi-output custom_jvp sharing input, plus multi-shape DAG check.
+      @jax.custom_jvp
+      def pair_op(a):
+        return a, a + 1.0
+
+      pair_op.defjvp(lambda p, t: ((p[0], p[0] + 1.0), (t[0], t[0] * 2.0)))
+      def sum_pair(a):
+        u, v = pair_op(a)
+        return u + v
+
+      kfn_pair, _, _ = block_spec_lib.pull_block_spec(
+          sum_pair, bs, strict_mode=True
+      )(x)
+      _, t_pair = jax.jvp(
+          lambda xb: kfn_pair((0, 1), (), xb), (x[:2, 2:4],), (dx,)
+      )
+      np.testing.assert_array_equal(t_pair, dx * 3.0)
+
+      @jax.custom_jvp
+      def multi_shape(a, b):
+        return a[:4], b
+
+      multi_shape.defjvp(
+          lambda p, t: ((p[0][:4], p[1]), (t[0][:4], t[0] + t[1]))
+      )
+      bs1 = pl.BlockSpec((4,), lambda i: (i,))
+      x8 = jnp.arange(8, dtype=jnp.float32)
+      kfn_ms, _, _ = block_spec_lib.pull_block_spec(
+          multi_shape, (bs1, bs1), strict_mode=True
+      )(x8, x8)
+      with self.assertRaisesRegex(ValueError, 'Fusion contains a DAG'):
+        jax.jvp(
+            lambda a, b: kfn_ms((1,), (), a, b),
+            (x8[4:8], x8[4:8]), (jnp.ones(4, jnp.float32),) * 2,
+        )
+
+      # custom_jvp downstream of pl.ds (checkify.check in index_map) must not
+      # fail input-spec verification due to duplicate index_map calls.
+      @jax.jit
+      def run_jvp_with_ds(arr, off):
+        f_val, vals, _ = block_spec_lib.get_fusion_values(
+            lambda a: make_op(lambda _, da: da * 2.0)(a)[pl.ds(off, 4), :], arr
+        )
+        kfn_ds, _, _ = block_spec_lib.pull_block_spec(
+            f_val, pl.BlockSpec((2, 2), lambda i, j, *_: (i, j)), grid_len=2,
+            scalar_prefetch_handler=block_spec_lib.make_scalar_prefetch_handler(
+                0
+            ),
+            strict_mode=True,
+        )(vals, arr)
+        return jax.jvp(
+            lambda xb: kfn_ds((0, 0), ((jax.new_ref(off[None]),),), (), xb),
+            (arr[:2, :2],), (dx,),
+        )
+
+      _, t_ds = run_jvp_with_ds(jnp.ones((8, 4), jnp.float32), jnp.int32(4))
+      np.testing.assert_array_equal(t_ds, dx * 2.0)
+
+      # BlockSpec(None) and index_map=None in pull and eval (get_out_indices).
+      kfn_whole, _, _ = block_spec_lib.pull_block_spec(
+          pair_op, (pl.BlockSpec(None), pl.BlockSpec(None)), strict_mode=True
+      )(x)
+      _, (t_w0, t_w1) = jax.jvp(
+          lambda xb: kfn_whole((), (), xb), (x,), (jnp.ones_like(x),)
+      )
+      np.testing.assert_array_equal(t_w0, jnp.ones_like(x))
+      np.testing.assert_array_equal(t_w1, jnp.full_like(x, 2.0))
+      for fn in (lambda a: a * 2.0, lambda a: jax.nn.relu(a.T)):
+        _, (in_bs,), _ = block_spec_lib.pull_block_spec(
+            fn, pl.BlockSpec((2, 2)), grid_len=1
+        )(x)
+        self.assertEqual(in_bs.index_map(0), (0, 0))
+      kfn_iota, _, _ = block_spec_lib.pull_block_spec(
+          make_op(
+              lambda _, da: da + lax.broadcasted_iota(jnp.float32, (2, 2), 0)
+          ),
+          pl.BlockSpec((2, 2)), grid_len=0,
+      )(jnp.ones((2, 2), jnp.float32))
+      _, t_iota = jax.jvp(
+          lambda xb: kfn_iota((), (), xb),
+          (jnp.ones((2, 2), jnp.float32),), (dx,),
+      )
+      np.testing.assert_array_equal(
+          t_iota, dx + lax.broadcasted_iota(jnp.float32, (2, 2), 0)
+      )
 
 
 class PushBlockSpecTest(parameterized.TestCase):

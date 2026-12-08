@@ -5249,10 +5249,13 @@ def _custom_jvp_call_lowering_rule(
     num_consts: int,
     symbolic_zeros: bool,
 ):
-  del jvp_jaxpr_fun
-  if symbolic_zeros: raise NotImplementedError
-  if num_consts: raise NotImplementedError
-  if call_jaxpr.consts: raise NotImplementedError
+  del jvp_jaxpr_fun, num_consts, symbolic_zeros
+  if call_jaxpr.consts:
+    raise NotImplementedError(
+        "Closed-over constants in custom_jvp are not supported in Mosaic TPU"
+        " lowering. Pass constant arrays as explicit inputs or capture them via"
+        " Refs instead."
+    )
   lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
   return jaxpr_subcomp(lowering_context, call_jaxpr, *args)
 
@@ -5268,7 +5271,13 @@ def _custom_vjp_call_lowering_rule(
     bwd,
     num_consts,
 ):
-  if num_consts: raise NotImplementedError
+  del fwd_jaxpr_thunk, out_trees, symbolic_zeros, bwd, num_consts
+  if call_jaxpr.consts:
+    raise NotImplementedError(
+        "Closed-over constants in custom_vjp are not supported in Mosaic TPU"
+        " lowering. Pass constant arrays as explicit inputs or capture them via"
+        " Refs instead."
+    )
   lowering_context = ctx.lowering_context.replace(block_shapes=ctx.block_shapes)
   return jaxpr_subcomp(lowering_context, call_jaxpr, *args)
 

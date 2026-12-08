@@ -3752,6 +3752,42 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(y_p, f(x) * 2)
     np.testing.assert_array_equal(dx, dy * 2)
 
+  def test_custom_jvp_symbolic_zeros(self):
+    @jax.custom_jvp
+    def f(x):
+      return jnp.tanh(x)
+
+    def f_jvp(primals, tangents):
+      (x,), (dx,) = primals, tangents
+      return jnp.tanh(x), dx * 2
+
+    f.defjvp(f_jvp, symbolic_zeros=True)
+
+    def kernel(x_ref, dx_ref, y_ref, dy_ref, c_ref):
+      @jax.custom_vjp
+      def g(v):
+        return v + x_ref[...]
+
+      g.defvjp(lambda v: (g(v), None), lambda _, ct: (ct,))
+
+      y_ref[...] = f(x_ref[...])
+      _, dy_ref[...] = jax.jvp(f, (x_ref[...],), (dx_ref[...],))
+      c_ref[...] = g(dx_ref[...])
+
+    x = jax.random.normal(jax.random.key(0), (8, 128), dtype=jnp.float32)
+    dx = jax.random.normal(jax.random.key(1), (8, 128), dtype=jnp.float32)
+    y, dy, c = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        ),
+    )(x, dx)
+    np.testing.assert_array_equal(y, f(x))
+    np.testing.assert_array_equal(dy, dx * 2)
+    np.testing.assert_array_equal(c, dx + x)
+
   @parameterized.parameters([
       jnp.int4,
       jnp.int8,

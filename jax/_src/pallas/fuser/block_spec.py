@@ -38,6 +38,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import custom_derivatives
 from jax._src import hijax
+from jax._src import linear_util as lu
 from jax._src import pjit
 from jax._src import source_info_util
 from jax._src.random import prng
@@ -129,6 +130,16 @@ def _init_block_transforms(
   return tuple(out)
 
 
+def _eval_block_spec_index_map(
+    bs: pallas_core.BlockSpec | pallas_core.NoBlockSpec, args
+):
+  if bs is pallas_core.no_block_spec or bs.block_shape is None:
+    return None
+  if bs.index_map is None:
+    return (0,) * len(bs.block_shape)
+  return bs.index_map(*args)
+
+
 def _apply_block_transform(
     block_specs: tuple[pallas_core.BlockSpec, ...],
     block_index_transform: BlockIndexTransform | None,
@@ -139,12 +150,15 @@ def _apply_block_transform(
       return None
 
     def new_idx_map(*args):
-      block_indices = tuple(
-          None
-          if block_spec is pallas_core.no_block_spec
-          else block_spec.index_map(*args)
-          for block_spec in block_specs
-      )
+      # Cache by id so duplicate specs (e.g. primal + tangent outputs)
+      # evaluate effectful index maps (like checkify.check) once.
+      cache: dict[int, Any] = {}
+      block_indices = []
+      for bs in block_specs:
+        key = id(bs)
+        if key not in cache:
+          cache[key] = _eval_block_spec_index_map(bs, args)
+        block_indices.append(cache[key])
       return block_index_transform.block_index_transform(*block_indices)
 
     return new_idx_map
@@ -299,27 +313,24 @@ class KernelEvalContext:
   out_block_specs: tuple[pallas_core.BlockSpec, ...]
   out_usages: tuple[set[Usage], ...]
   extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
+  strict_mode: bool = True
 
   def get_program_ids(self):
     return self.program_ids
 
-  def get_in_block_indices(self):
+  def _block_indices(
+      self, block_specs: tuple[pallas_core.BlockSpec, ...]
+  ):
     with _sp_context(*self.scalar_prefetch, program_ids=self.program_ids):
       return tuple(
-          None
-          if bs is pallas_core.no_block_spec
-          else bs.index_map(*self.program_ids)
-          for bs in self.in_block_specs
+          _eval_block_spec_index_map(bs, self.program_ids) for bs in block_specs
       )
 
+  def get_in_block_indices(self):
+    return self._block_indices(self.in_block_specs)
+
   def get_out_block_indices(self):
-    with _sp_context(*self.scalar_prefetch, program_ids=self.program_ids):
-      return tuple(
-          None
-          if bs is pallas_core.no_block_spec
-          else bs.index_map(*self.program_ids)
-          for bs in self.out_block_specs
-      )
+    return self._block_indices(self.out_block_specs)
 
 
 # Sentinel for pull rules that do not constrain an invar (unlike None, which
@@ -537,6 +548,7 @@ def pull_block_spec(
         env,
         scalar_prefetch_handler,
         extra_index_maps=extra_index_maps,
+        strict_mode=strict_mode,
     )
     # The scalars this fusion prefetches, in the order its index maps and body
     # expect to be handed them back.
@@ -791,13 +803,14 @@ def pvary_operands(vals: Sequence[Any]) -> list[Any]:
   vma = frozenset().union(*(
       a.mat.varying
       for v in vals
-      if isinstance(a := core.typeof(v), core.ShapedArray)
+      if v is not None and isinstance(a := core.typeof(v), core.ShapedArray)
   ))
   if not vma:
     return list(vals)
   return [
       core.pvary(v, tuple(vma - a.mat.varying))
-      if isinstance(a := core.typeof(v), core.ShapedArray)
+      if v is not None
+      and isinstance(a := core.typeof(v), core.ShapedArray)
       and (vma - a.mat.varying)
       else v
       for v in vals
@@ -1023,7 +1036,8 @@ def _pull_block_transform(
 
   for outvar, bs in zip(jaxpr.outvars, out_block_transforms, strict=True):
     assert isinstance(outvar, core.Var)
-    _merge_block_spec(outvar, bs)
+    if bs is not _unused:
+      _merge_block_spec(outvar, bs)
 
   constvars = frozenset(jaxpr.constvars) | outer_constvars
   for i, eqn in reversed(list(enumerate(jaxpr.eqns))):
@@ -1172,6 +1186,7 @@ def _pull_block_spec(
     grid_len: int | None = None,
     strict_mode: bool = True,
     extra_index_maps: ExtraIndexMaps | None = None,
+    out_usages: tuple[set[Usage], ...] | None = None,
 ) -> tuple[
     tuple[pallas_core.BlockSpec | pallas_core.NoBlockSpec, ...],
     tuple[dict[core.Var, pallas_core.BlockSpec], dict[int, Any]],
@@ -1192,6 +1207,11 @@ def _pull_block_spec(
   out_block_transforms = _init_block_transforms(
       out_block_specs, block_idxs_avals
   )
+  if out_usages is not None:
+    out_block_transforms = tuple(
+        bt if Usage.REGULAR in u else _unused
+        for bt, u in zip(out_block_transforms, out_usages, strict=True)
+    )
 
   in_block_transforms, (env, scalar_prefetch_fn_env) = _pull_block_transform(
       jaxpr,
@@ -1227,6 +1247,7 @@ def make_kernel_function(
     block_spec_env,
     scalar_prefetch_handler,
     extra_index_maps: ExtraIndexMaps | None = None,
+    strict_mode: bool = True,
 ):
   bs_env, scalar_prefetch_fn_env = block_spec_env
   extra_index_maps_dict = extra_index_maps or {}
@@ -1312,6 +1333,7 @@ def make_kernel_function(
             out_block_specs=out_block_specs,
             out_usages=out_usages,
             extra_index_maps=extra_index_maps_dict,
+            strict_mode=strict_mode,
         )
         name_stack = (
             source_info_util.current_name_stack() + eqn.source_info.name_stack
@@ -3554,6 +3576,17 @@ def _custom_derivative_usage_rule(
   return _call_jaxpr_usage_rule(ctx, used_out, jaxpr=call_jaxpr)
 
 
+# CustomVJPTraced invars are (*consts, *fwd_consts, *args); CustomJVPTraced
+# invars are (*consts, *args). in_avals[k] may be nested pytrees.
+def _hi_custom_ad_const_counts(prim) -> tuple[int, int]:
+  num_consts = len(jax.tree.leaves(prim.in_avals[0]))
+  num_fwd_consts = (
+      len(jax.tree.leaves(prim.in_avals[1]))
+      if isinstance(prim, hijax.CustomVJPTraced) else 0
+  )
+  return num_consts, num_fwd_consts
+
+
 @register_usage_rule(hijax.call_hi_primitive_p)
 def _custom_call_hi_primitive_usage_rule(
     ctx: UsageRuleContext,
@@ -3562,8 +3595,44 @@ def _custom_call_hi_primitive_usage_rule(
     _prim,
 ):
   if isinstance(_prim, (hijax.CustomVJPTraced, hijax.CustomJVPTraced)):
-    return _call_jaxpr_usage_rule(ctx, used_out, jaxpr=_prim.traced.jaxpr)
+    in_usages = _call_jaxpr_usage_rule(ctx, used_out, jaxpr=_prim.traced.jaxpr)
+    num_consts, num_fwd_consts = _hi_custom_ad_const_counts(_prim)
+    if num_fwd_consts:
+      fwd_pad = [set() for _ in range(num_fwd_consts)]
+      return [*in_usages[:num_consts], *fwd_pad, *in_usages[num_consts:]]
+    return in_usages
   return [set().union(*used_out)] * len(ctx.avals_in)
+
+
+def _block_specs_match(
+    bs1: pallas_core.BlockSpec | pallas_core.NoBlockSpec,
+    bs2: pallas_core.BlockSpec | pallas_core.NoBlockSpec,
+    *,
+    grid_len: int,
+    scalar_prefetch: Any = (),
+    strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
+) -> bool:
+  """Like `_block_specs_equal`, comparing `index_map` jaxprs in strict mode."""
+  if not _block_specs_equal(bs1, bs2, strict_mode=False):
+    return False
+  if (
+      not strict_mode
+      or bs1 is pallas_core.no_block_spec
+      or bs1.block_shape is None
+      or bs1.index_map == bs2.index_map
+  ):
+    return True
+  grid_avals = (core.ShapedArray((), jnp.int32),) * grid_len
+  sp_avals = jax.tree.map(core.typeof, scalar_prefetch or ())
+  return _compare_index_transforms(
+      lambda idxs: _eval_block_spec_index_map(bs1, idxs),
+      lambda idxs: _eval_block_spec_index_map(bs2, idxs),
+      (grid_avals,),
+      sp_avals,
+      grid_len=grid_len,
+      extra_index_maps=extra_index_maps,
+  )
 
 
 @register_eval_rule(pjit.jit_p)
@@ -3572,22 +3641,42 @@ def _call_jaxpr_eval_rule(
     *args,
     jaxpr: core.Jaxpr,
     num_consts: int = 0,
+    expected_in_specs: tuple[Any, ...] | None = None,
     **kwargs,
 ):
   del kwargs
   if jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
-  out_tree = tree_util.tree_structure(tuple(jaxpr.outvars))
-  in_tree = tree_util.tree_structure((tuple(jaxpr.invars), {}))
   read_usage_env = _nested_call_usage_env(jaxpr, ctx.out_usages)
-  _, env = _pull_block_spec(
+  # Primal calls are already validated by outer pull_block_spec; skip strict
+  # re-comparison unless validating a newly traced jaxpr (e.g. JVP).
+  pulled_in_specs, env = _pull_block_spec(
       jaxpr,
       ctx.out_block_specs,
       read_usage_env=read_usage_env,
       grid_len=len(ctx.program_ids),
-      strict_mode=False,
+      strict_mode=False if expected_in_specs is None else ctx.strict_mode,
       extra_index_maps=ctx.extra_index_maps,
+      out_usages=ctx.out_usages,
   )
+  if expected_in_specs is not None:
+    for invar, expected_bs, pulled_bs in zip(
+        jaxpr.invars, expected_in_specs, pulled_in_specs, strict=True
+    ):
+      if Usage.REGULAR in read_usage_env(invar) and not _block_specs_match(
+          expected_bs,
+          pulled_bs,
+          grid_len=len(ctx.program_ids),
+          scalar_prefetch=ctx.scalar_prefetch,
+          strict_mode=ctx.strict_mode,
+          extra_index_maps=ctx.extra_index_maps,
+      ):
+        raise ValueError(
+            f'Inconsistent input block specs in {ctx.prim.name}: pulled'
+            f' {pulled_bs} does not match expected {expected_bs}.'
+        )
+  out_tree = tree_util.tree_structure(tuple(jaxpr.outvars))
+  in_tree = tree_util.tree_structure((tuple(jaxpr.invars), {}))
   kernel_fn = make_kernel_function(
       jaxpr,
       (),
@@ -3597,6 +3686,7 @@ def _call_jaxpr_eval_rule(
       env,
       _identity_scalar_prefetch_handler,
       extra_index_maps=ctx.extra_index_maps,
+      strict_mode=ctx.strict_mode,
   )
   return kernel_fn(ctx.get_program_ids(), ctx.scalar_prefetch, *args)
 
@@ -3610,15 +3700,9 @@ def _custom_jvp_eval_rule(
     num_consts: int = 0,
     symbolic_zeros: bool = False,
 ):
-  del symbolic_zeros
   if call_jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
 
-  @jax.custom_jvp
-  def fn(*primals):
-    return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
-
-  @fn.defjvp
   def fn_jvp(primals, tangents):
     mesh = next(
         (
@@ -3635,37 +3719,95 @@ def _custom_jvp_eval_rule(
         else contextlib.nullcontext()
     )
     call_vma = bool(mesh and mesh.manual_axes and config._check_vma.value)
+    # Unused inputs arrive as None; only treat them as zero under symbolic_zeros
+    # (when symbolic_zeros=False, None passes through to unused invars).
+    zeros = tuple(
+        (symbolic_zeros and t is None)
+        or type(t) is custom_derivatives.SymbolicZero
+        for t in tangents
+    )
     with ctx_mgr, config._check_vma(call_vma):
-      jvp_jaxpr, jvp_consts, out_zeros = jvp_jaxpr_fun.call_wrapped(
-          *(False for _ in primals)
-      )
+      jvp_jaxpr, jvp_consts, out_zeros = jvp_jaxpr_fun.call_wrapped(*zeros)
     if jvp_jaxpr.consts or jvp_consts:
       raise NotImplementedError(
           f'{ctx.prim.name} jvp with consts not supported yet'
       )
+    nz_tangents = tuple(
+        t for t, z in zip(tangents, zeros, strict=True) if not z
+    )
+    jvp_in_specs = (
+        *ctx.in_block_specs,
+        *(bs for bs, z in zip(ctx.in_block_specs, zeros, strict=True) if not z),
+    )
+    # Deduplicate equivalent output specs (with matching single-block axes) so
+    # _init_block_transforms shares output-index slots after re-wrapping.
+    seen: list[tuple[Any, Any]] = []
+    canon_out_specs = []
+    for bs, v in zip(ctx.out_block_specs, call_jaxpr.outvars, strict=True):
+      idx_avals = _block_idxs_avals(bs, v.aval.shape)
+      match = next(
+          (
+              prev_bs
+              for prev_bs, prev_avals in seen
+              if prev_avals == idx_avals
+              and _block_specs_match(
+                  bs,
+                  prev_bs,
+                  grid_len=len(ctx.program_ids),
+                  scalar_prefetch=ctx.scalar_prefetch,
+                  strict_mode=True,
+                  extra_index_maps=ctx.extra_index_maps,
+              )
+          ),
+          None,
+      )
+      if match is None:
+        seen.append((bs, idx_avals))
+        canon_out_specs.append(bs)
+      else:
+        canon_out_specs.append(match)
     jvp_ctx = dataclasses.replace(
         ctx,
         out_block_specs=(
-            *ctx.out_block_specs,
-            *(bs for bs, z in zip(ctx.out_block_specs, out_zeros) if not z),
+            *canon_out_specs,
+            *(bs for bs, z in zip(canon_out_specs, out_zeros, strict=True)
+              if not z),
         ),
         out_usages=(
             *ctx.out_usages,
-            *(u for u, z in zip(ctx.out_usages, out_zeros) if not z),
+            *(u for u, z in zip(ctx.out_usages, out_zeros, strict=True)
+              if not z),
         ),
     )
     n_out = len(call_jaxpr.outvars)
-    outs = _call_jaxpr_eval_rule(jvp_ctx, *primals, *tangents, jaxpr=jvp_jaxpr)
-    out_primals, nz_tangents = outs[:n_out], iter(outs[n_out:])
-    out_tangents = tuple(
-        ad_util.zeros_like_aval(core.typeof(p).to_tangent_aval())
-        if z
-        else next(nz_tangents)
-        for p, z in zip(out_primals, out_zeros)
+    outs = _call_jaxpr_eval_rule(
+        jvp_ctx, *primals, *nz_tangents, jaxpr=jvp_jaxpr,
+        expected_in_specs=jvp_in_specs,
     )
-    return out_primals, out_tangents
+    out_primals, nz_out_tangents = outs[:n_out], iter(outs[n_out:])
+    zero_tangent = (
+        custom_derivatives.SymbolicZero
+        if symbolic_zeros else ad_util.zeros_like_aval
+    )
+    out_tangents = []
+    for p, z in zip(out_primals, out_zeros, strict=True):
+      t = None if z else next(nz_out_tangents)
+      out_tangents.append(
+          None if p is None
+          else (zero_tangent(core.typeof(p).to_tangent_aval()) if z else t)
+      )
+    assert next(nz_out_tangents, None) is None
+    return out_primals, tuple(out_tangents)
 
-  return fn(*args)
+  # Force classic custom_jvp_call_p so checkify effects from pl.ds work in
+  # primal bodies and backend lowering sees custom_jvp_call_p directly.
+  with config.custom_jvp3(False):
+    @jax.custom_jvp
+    def fn(*primals):
+      return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
+
+    fn.defjvp(fn_jvp, symbolic_zeros=symbolic_zeros)
+    return fn(*args)
 
 
 @register_eval_rule(custom_derivatives.custom_vjp_call_p)
@@ -3673,9 +3815,28 @@ def _custom_derivative_eval_rule(
     ctx: KernelEvalContext,
     *args,
     call_jaxpr: core.Jaxpr,
+    num_consts: int = 0,
     **kwargs,
 ):
-  return _call_jaxpr_eval_rule(ctx, *args, jaxpr=call_jaxpr, **kwargs)
+  del kwargs
+  if call_jaxpr.consts or num_consts:
+    raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
+
+  def _no_ad(*_):
+    raise NotImplementedError(
+        f'Differentiating a fused kernel_fn through {ctx.prim.name} is not'
+        ' supported; apply autodiff before pull_block_spec.'
+    )
+
+  # Force classic custom_vjp_call_p so checkify effects from pl.ds work under
+  # custom_vjp3=True and backend lowering sees custom_vjp_call_p directly.
+  with config.custom_vjp3(False):
+    @jax.custom_vjp
+    def fn(*primals):
+      return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
+
+    fn.defvjp(_no_ad, _no_ad)
+    return fn(*args)
 
 
 @register_pull_block_spec_rule(pjit.jit_p)
@@ -3691,6 +3852,10 @@ def _call_jaxpr_pull_block_spec_rule(
   if jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
   read_usage_env = _nested_call_usage_env(jaxpr, ctx.out_usages)
+  out_block_transforms = tuple(
+      bt if Usage.REGULAR in u else _unused
+      for bt, u in zip(out_block_transforms, ctx.out_usages, strict=True)
+  )
   outer_constvars = frozenset(
       iv
       for ov, iv in zip(ctx.invars, jaxpr.invars, strict=True)
@@ -3733,21 +3898,68 @@ def _custom_call_hi_primitive_pull_block_spec_rule(
         ctx,
         out_block_transforms,
         jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return _prim.pull_block_spec_rule(ctx, out_block_transforms)
+
+
+def _trace_hi_jvp_jaxpr(prim: hijax.CustomJVPTraced, *zeros: bool):
+  """Traces `prim.jvp_rule` into the `(jaxpr, consts, out_zeros)` tuple."""
+  primal_avals = prim.traced.jaxpr.in_avals
+  in_avals = (
+      *primal_avals,
+      *(
+          a.to_tangent_aval()
+          for a, z in zip(primal_avals, zeros, strict=True)
+          if not z
+      ),
+  )
+  out_zeros: tuple[bool, ...] = ()
+
+  def _jvp(*primals_and_nz_tangents):
+    nonlocal out_zeros
+    n = len(zeros)
+    ps, nz_ts = primals_and_nz_tangents[:n], iter(primals_and_nz_tangents[n:])
+    ts = tuple(
+        ad_util.Zero(a.to_tangent_aval()) if z else next(nz_ts)
+        for a, z in zip(primal_avals, zeros, strict=True)
+    )
+    p_out, t_out = prim.jvp_rule(
+        tree_util.tree_unflatten(prim.in_tree, ps),
+        tree_util.tree_unflatten(prim.in_tree, ts),
+    )
+    out_zeros = tuple(isinstance(t, ad_util.Zero) for t in t_out)
+    return [*p_out, *(t for t in t_out if not isinstance(t, ad_util.Zero))]
+
+  debug_info = prim.traced.jaxpr.debug_info.with_unknown_names()
+  jvp_jaxpr, _, jvp_consts = pe.trace_to_jaxpr_dynamic(
+      lu.wrap_init(_jvp, debug_info=debug_info), in_avals
+  )
+  return jvp_jaxpr, jvp_consts, out_zeros
 
 
 @register_eval_rule(hijax.call_hi_primitive_p)
 def _custom_call_hi_primitive_eval_rule(
     ctx: KernelEvalContext, *args, _prim
 ):
-  if isinstance(_prim, (hijax.CustomVJPTraced, hijax.CustomJVPTraced)):
-    return _call_jaxpr_eval_rule(
+  if isinstance(_prim, hijax.CustomJVPTraced):
+    return _custom_jvp_eval_rule(
         ctx,
         *args,
-        jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        call_jaxpr=_prim.traced.jaxpr,
+        jvp_jaxpr_fun=lu.wrap_init(
+            functools.partial(_trace_hi_jvp_jaxpr, _prim),
+            debug_info=_prim.traced.jaxpr.debug_info.with_unknown_names(),
+        ),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
+        symbolic_zeros=bool(_prim.symbolic_zeros),
+    )
+  if isinstance(_prim, hijax.CustomVJPTraced):
+    return _custom_derivative_eval_rule(
+        ctx,
+        *args,
+        call_jaxpr=_prim.traced.jaxpr,
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return jax.tree.leaves(_prim.block_eval_rule(ctx, *args))
 
@@ -4261,7 +4473,7 @@ def _custom_call_hi_primitive_push_block_spec_rule(
         ctx,
         *block_specs,
         jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return _prim.push_block_spec_rule(ctx, block_specs)
 

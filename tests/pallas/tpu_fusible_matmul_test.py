@@ -1040,6 +1040,32 @@ class FusibleMatmulTest(jtu.JaxTestCase):
         atol=5e-5,
     )
 
+  def test_matmul_out_custom_jvp_symbolic_zeros(self):
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    x = jax.random.normal(k0, (256, 256), jnp.float32)
+    y = jax.random.normal(k1, (256, 512), jnp.float32)
+
+    @jax.custom_jvp
+    def act(z):
+      return jnp.tanh(z)
+
+    def act_jvp(primals, tangents):
+      (z,), (dz,) = primals, tangents
+      return jnp.tanh(z), dz * 2.0
+
+    act.defjvp(act_jvp, symbolic_zeros=True)
+
+    def matmul(impl_fn, a, b):
+      return act(impl_fn(a, b))
+
+    impl_fused = fuser.fuse(functools.partial(
+        matmul, functools.partial(fusible_matmul, bn=256)
+    ))
+    ref = functools.partial(matmul, mm_ref)
+    self.assertAllClose(
+        jax.jit(impl_fused)(x, y), jax.jit(ref)(x, y), atol=5e-5
+    )
+
   @parameterized.product(dtype=['float32', 'bfloat16'], impl=list(KernelImpl))
   def test_matmul_out_custom_vjp_bwd(self, dtype, impl):
     k0, k1, k2 = jax.random.split(jax.random.key(0), 3)
