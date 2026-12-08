@@ -2190,6 +2190,52 @@ class InterpretTest(jtu.JaxTestCase):
               interpret=interpret,
           )(x)
 
+  @parameterized.named_parameters(
+      ('interpret_params', pltpu.InterpretParams()),
+      ('interpret_true', True),
+  )
+  def test_emit_pipeline_index_map_concrete_consts(self, interpret):
+    # BufferedRef.get_dma_slice calls tpu_info.infer_tiling, which requires a
+    # TPU AbstractDevice when running on a CPU test backend.
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+
+    def run_kernel(lut):
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          mesh=mesh,
+          interpret=interpret,
+      )
+      def kernel(x_hbm, o_hbm):
+        pltpu.emit_pipeline(
+            lambda _, a, b: b.__setitem__(..., a[...]),
+            grid=(2,),
+            in_specs=pl.BlockSpec((8, 128), lambda i: (lut[i], 0)),
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
+        )(x_hbm, o_hbm)
+
+      return kernel(x)
+
+    with (
+        config.use_emit_pipeline_primitive(True),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      lut = jnp.array([1, 0], dtype=jnp.int32)
+      if interpret is True:
+        out = run_kernel(jax.new_ref(lut))
+        np.testing.assert_array_equal(out[:8], x[8:])
+        np.testing.assert_array_equal(out[8:], x[:8])
+
+      with self.assertRaisesRegex(
+          ValueError, 'captures non-scalar array constants'
+      ):
+        run_kernel(lut)
+
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
