@@ -113,14 +113,24 @@ runs:
         zip -r "$GITHUB_WORKSPACE/test-artifacts.zip" .
         cd -
 
+        # On Windows MSYS2 runners, non-interactive bash invokes the POSIX
+        # `gcloud` wrapper instead of `gcloud.cmd`, passing MSYS paths to
+        # Windows Python. Call `gcloud.cmd` directly and convert the zip path.
+        GCLOUD_BIN="gcloud"
+        ZIP_PATH="$GITHUB_WORKSPACE/test-artifacts.zip"
+        if [[ "$(uname -s)" =~ MSYS_NT|MINGW|CYGWIN ]]; then
+          GCLOUD_BIN="gcloud.cmd"
+          ZIP_PATH="$(cygpath -w "$ZIP_PATH")"
+        fi
+
         # Reset gcloud authentication config in case it was disabled by previous steps
-        gcloud config unset auth/disable_credentials || true
+        "$GCLOUD_BIN" config unset auth/disable_credentials || true
 
         # External runners (like ROCm AMD runners) are not authenticated to GCP.
         # We check if any active authenticated account exists before attempting the copy.
-        if ! gcloud auth list --filter=status:ACTIVE --format="value(account)" 2>/dev/null | grep -q "@"; then
+        if ! "$GCLOUD_BIN" auth list --filter=status:ACTIVE --format="value(account)" 2>/dev/null | grep -q "@"; then
           echo "Skipping GCS upload: No active Google Cloud account authenticated on this runner."
         else
           # Upload the single zip file instead of many small files
-          gcloud storage cp "$GITHUB_WORKSPACE/test-artifacts.zip" "$REAL_URI/$artifact_name/test-artifacts.zip"
+          "$GCLOUD_BIN" storage cp "$ZIP_PATH" "$REAL_URI/$artifact_name/test-artifacts.zip"
         fi
