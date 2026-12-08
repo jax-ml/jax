@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Fusible primitive."""
-from functools import partial
+from functools import cached_property, partial
 from typing import Any, Callable
 
 import jax
@@ -28,6 +28,7 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.control_flow.loops import eval_jaxpr_p
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.pallas.fuser import fusion as fusion_lib
+from jax._src.state import types as state_types
 from jax._src.traceback_util import api_boundary
 
 
@@ -43,13 +44,12 @@ disable_nested_fuse = config.State[bool](
 class Fusible(hijax.HiPrim):
   output_fusion_prefix: Any
   func: Callable
-  jaxpr: jax_core.Jaxpr
   num_consts: int
   args_tree: tree_util.PyTreeDef
 
   def __init__(
       self,
-      jaxpr,
+      jaxpr: jax_core.Jaxpr | None,
       in_avals,
       out_aval,
       output_fusion_prefix,
@@ -57,19 +57,41 @@ class Fusible(hijax.HiPrim):
       num_consts,
       args_tree,
   ):
-    assert isinstance(jaxpr, jax_core.Jaxpr)
+    assert jaxpr is None or isinstance(jaxpr, jax_core.Jaxpr)
+    assert jaxpr is not None or num_consts == 0
 
     self.in_avals = tuple(in_avals)
     self.out_aval = out_aval
     self.params = {
-        "jaxpr": jaxpr,
         "output_fusion_prefix": output_fusion_prefix,
         "func": func,
         "num_consts": num_consts,
         "args_tree": args_tree,
     }
-    self.effects = frozenset(jax_core.positional_effects(jaxpr))
+    if jaxpr is not None:
+      self.params["jaxpr"] = jaxpr
+      self.effects = frozenset(jax_core.positional_effects(jaxpr))
     super().__init__()
+
+  @cached_property
+  def jaxpr(self) -> jax_core.Jaxpr:
+    args_avals = tree_util.tree_unflatten(
+        self.args_tree, self.in_avals[self.num_consts :]
+    )
+    jaxpr, out_avals_ft = _trace_trivial(
+        self.func,
+        self.output_fusion_prefix,
+        ft.flatten_args(*args_avals),
+        args_avals,
+    )
+    assert (
+        out_avals_ft.tree == self.out_tree
+        and tuple(out_avals_ft.vals) == tuple(self.out_avals_flat)
+    ), (
+        f"Fusible `output_type` mismatch: declared {self.out_aval}, got "
+        f"{out_avals_ft.unflatten()}."
+    )
+    return jaxpr
 
   def inline(self, *consts_and_args):
     args_flat = tree_util.tree_leaves(consts_and_args)
@@ -115,10 +137,10 @@ class Fusible(hijax.HiPrim):
 
   def physicalize(self, ctx, *args):
     del ctx
-    consts = args[: self.num_consts]
-    new_jaxpr = fusible_dtype.physicalize_closed_jaxpr(
-        self.jaxpr.with_consts(consts)
-    )
+    jaxpr = self.jaxpr
+    if self.num_consts:
+      jaxpr = jaxpr.with_consts(args[: self.num_consts])
+    new_jaxpr = fusible_dtype.physicalize_closed_jaxpr(jaxpr)
 
     const_avals = tuple(map(jax_core.typeof, new_jaxpr.consts))
     flat_avals = tree_util.tree_map(jax_core.typeof, args[self.num_consts :])
@@ -150,8 +172,46 @@ def _make_trivial_fusion(x: jax.Array) -> fusion_lib.Fusion:
   )
 
 
+def _trace_trivial(
+    func: Callable,
+    output_fusion_prefix: Any,
+    in_avals_ft: ft.FlatTree,
+    debug_args: tuple[Any, ...],
+) -> tuple[jax_core.Jaxpr, ft.FlatTree]:
+  def wrapped(*args):
+    in_fusions = tree_util.tree_map(_make_trivial_fusion, args)
+    output_fusions = tree_util.tree_unflatten(
+        tree_util.tree_structure(output_fusion_prefix),
+        [None] * len(tree_util.tree_leaves(output_fusion_prefix)),
+    )
+    return func(*in_fusions, output_fusions)
+
+  debug_info = api_util.debug_info("fusible", wrapped, debug_args, {})
+  # Trace with nested fusion enabled, like the retrace in `fuse_jaxpr`, so
+  # both traces share the jit trace cache. An enclosing `fuse` disables
+  # nested fusion only to find this fusible, which already exists.
+  with disable_nested_fuse(False):
+    return pe.trace_to_jaxpr(wrapped, in_avals_ft, debug_info)
+
+
+def _has_ref(f: Callable, in_avals, kwargs: dict[str, Any]) -> bool:
+  vals: list[Any] = [*in_avals, *kwargs.values()]
+  for cell in getattr(f, "__closure__", None) or ():
+    try:
+      vals.append(cell.cell_contents)
+    except ValueError:
+      pass
+  refs = (jax_core.Ref, state_types.AbstractRef, state_types.TransformedRef)
+  return any(isinstance(v, refs) for v in tree_util.tree_leaves(vals))
+
+
 @partial(api_boundary, repro_api_name="fuser.fusible")
-def fusible(f=None, *, output_fusion_prefix: Any = True):
+def fusible(
+    f=None,
+    *,
+    output_fusion_prefix: Any = True,
+    output_type: Any = None,
+):
   """Marks a kernel wrapper as a fusible, so :func:`fuse` can fuse ops into it.
 
   Args:
@@ -179,37 +239,43 @@ def fusible(f=None, *, output_fusion_prefix: Any = True):
       that follow ``x`` and ``y`` separately. Each output of the fused function
       must then depend on only one group; e.g. returning ``x + y`` is an
       error.
+    output_type: Optional output type specification for pure fusibles, either a
+      PyTree of :class:`jax.ShapeDtypeStruct` / :class:`jax.core.AbstractValue`
+      or a callable ``(*in_avals, **kwargs) -> out_type``. When provided inside
+      :func:`fuse`, tracing ``f`` with trivial fusions is deferred and skipped
+      during fusion. Stateful fusibles with side effects or closed-over
+      :class:`jax.ref.Ref` mutations should omit ``output_type``.
   """
 
   def decorator(f):
     def wrapper(*args, **kwargs):
       f_bound = partial(f, **kwargs) if kwargs else f
-
-      def wrapped(*args):
-        in_fusions = tree_util.tree_map(_make_trivial_fusion, args)
-        output_fusions = tree_util.tree_unflatten(
-            tree_util.tree_structure(output_fusion_prefix),
-            [None] * len(tree_util.tree_leaves(output_fusion_prefix)),
-        )
-        return f_bound(*in_fusions, output_fusions)
-
       args_ft = ft.flatten(args)
-      debug_info = api_util.debug_info("fusible", wrapped, args, {})
       args_avals = tree_util.tree_map(jax_core.typeof, args)
       in_avals_ft = ft.flatten_args(*args_avals)
-      # Trace with nested fusion enabled, like the retrace in `fuse_jaxpr`, so
-      # both traces share the jit trace cache. An enclosing `fuse` disables
-      # nested fusion only to find this fusible, which already exists.
-      with disable_nested_fuse(False):
-        jaxpr, out_avals_ft = pe.trace_to_jaxpr(
-            wrapped, in_avals_ft, debug_info
+      if (
+          disable_nested_fuse.value
+          and output_type is not None
+          and not _has_ref(f, in_avals_ft.vals, kwargs)
+      ):
+        resolved = (
+            output_type(*args_avals, **kwargs)
+            if callable(output_type)
+            else output_type
         )
-      jaxpr, consts = pe.separate_consts(jaxpr)
+        out_aval = tree_util.tree_map(jax_core.shaped_abstractify, resolved)
+        tree_util.tree_structure(output_fusion_prefix).flatten_up_to(out_aval)
+        jaxpr, consts = None, ()
+      else:
+        jaxpr, out_avals_ft = _trace_trivial(
+            f_bound, output_fusion_prefix, in_avals_ft, args
+        )
+        jaxpr, consts = pe.separate_consts(jaxpr)
+        out_aval = out_avals_ft.unflatten()
       prim = Fusible(
           jaxpr=jaxpr,
           in_avals=(*map(jax_core.typeof, consts), *in_avals_ft.vals),
-          out_aval=tree_util.tree_unflatten(
-              out_avals_ft.tree, out_avals_ft.vals),
+          out_aval=out_aval,
           output_fusion_prefix=output_fusion_prefix,
           func=f_bound,
           num_consts=len(consts),
