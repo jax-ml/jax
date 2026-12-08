@@ -11735,6 +11735,53 @@ class HelpersTest(PallasTest):
       np.testing.assert_array_equal(result[:, i], result[:, 0])
     self.assertEqual(np.max(result), num_sms - 1)
 
+  def test_dynamic_work_scheduling_cluster_slow_warps(self):
+    if not jtu.is_cuda_compute_capability_at_least("10.0"):
+      self.skipTest("Only works on a GPU with capability >= sm100a")
+
+    @plgpu.inline_mgpu()
+    def delay_trailing_warps(_):
+      i32 = ir.IntegerType.get_signless(32)
+      is_trailing = arith_dialect.cmpi(
+          arith_dialect.CmpIPredicate.ne,
+          mgpu.utils.warp_idx(sync=False),
+          mgpu.utils.c(0, i32),
+      )
+      with mgpu.utils.when(is_trailing):
+        mgpu.utils.nanosleep(mgpu.utils.c(100_000, i32))
+
+    def body(out_gmem, _):
+      block_idx = lax.axis_index("c")
+
+      @plgpu.dynamic_scheduling_loop(("x",), cluster_axes=("c",))
+      def loop_body(loop_info: plgpu.NDLoopInfo):
+        (work_idx,) = loop_info.index
+        out_gmem[work_idx, block_idx] = work_idx
+
+        @pl.when(block_idx == 1)
+        def _():
+          delay_trailing_warps()
+
+    grid = (4 * jax.devices()[0].core_count,)  # > cluster count, so blocks steal.
+    max_shared_memory = jax.local_devices()[0].shared_memory_per_block_optin
+    with mgpu.core.artificial_shared_memory_limit(None):
+      result = self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((*grid, 2), jnp.int32),
+          grid=grid,
+          grid_names=("x",),
+          cluster=(2,),
+          cluster_names=("c",),
+          scratch_types=[
+              plgpu.SMEM((int(0.9 * max_shared_memory),), jnp.int8)
+          ],
+      )()
+
+    expected = np.broadcast_to(
+        np.arange(grid[0], dtype=np.int32)[:, None], (*grid, 2)
+    )
+    np.testing.assert_array_equal(result, expected)
+
 
 class HelpersWGTest(
     HelpersTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
