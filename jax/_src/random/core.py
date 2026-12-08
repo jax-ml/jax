@@ -88,7 +88,7 @@ def _check_broadcast_shapes(name: str, shape: tuple | Shape | None, *args: Array
 def _check_all_safe_to_promote(name: str, dtype: DTypeLike, *args):
   for arg in args:
     if not dtypes.safe_to_cast(arg, dtype):
-      raise dtypes.TypePromotionError(f"In arguments to {name}, cannot safely cast argument of type {jnp.asarray(arg).dtype} to {dtype}")
+      raise dtypes.TypePromotionError(f"In arguments to {name}, cannot safely promote argument of type {jnp.asarray(arg).dtype} to {dtype}")
 
 
 def _check_all_safe_to_cast(name: str, dtype: DTypeLike, *args):
