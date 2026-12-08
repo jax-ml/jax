@@ -205,7 +205,7 @@ jobs:
           echo "::add-mask::${TOKEN}"
           DIGEST=$(curl -sfI "https://ghcr.io/v2/${REPO}/manifests/latest" \
             -H "Authorization: Bearer ${TOKEN}" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" | \
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" | \
             grep -i docker-content-digest | awk '{print $2}' | tr -d '\r\n')
           echo "RBE image: ${IMAGE}@${DIGEST}"
           echo "rbe_image=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
