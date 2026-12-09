@@ -570,6 +570,10 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     args_maker = lambda: [rng(lhs_shape, lhs_dtype), rng(rhs_shape, rhs_dtype)]
     tol = {np.float16: 1e-2, jnp.bfloat16: 1e-1, np.float32: 2e-5,
            np.float64: 1e-14, np.complex128: 1e-14}
+    @jtu.ignore_warning(
+        category=DeprecationWarning,
+        message="numpy.dot received arrays with.*",
+    )
     def np_dot(x, y):
       x = x.astype(np.float32) if lhs_dtype == jnp.bfloat16 else x
       y = y.astype(np.float32) if rhs_dtype == jnp.bfloat16 else y

@@ -931,9 +931,8 @@ class NumpyLinalgTest(jtu.JaxTestCase):
   def testNumpyQrModes(self, shape, dtype, mode):
     rng = jtu.rand_default(self.rng())
     jnp_func = partial(jax.numpy.linalg.qr, mode=mode)
-    np_func = partial(np.linalg.qr, mode=mode)
-    if mode == "full":
-      np_func = jtu.ignore_warning(category=DeprecationWarning, message="The 'full' option.*")(np_func)
+    np_mode = "reduced" if mode == "full" else mode
+    np_func = partial(np.linalg.qr, mode=np_mode)
     args_maker = lambda: [rng(shape, dtype)]
     self._CheckAgainstNumpy(np_func, jnp_func, args_maker, rtol=1e-5, atol=1e-5,
                             check_dtypes=(mode != "raw"))
