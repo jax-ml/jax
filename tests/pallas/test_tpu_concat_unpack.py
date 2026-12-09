@@ -39,7 +39,12 @@ def concat_unpack_matmul(x_perm, packed_uint8, scale, block_k):
   hi = (w32 >> 4) & 0xF
   lo = jnp.where(lo >= 8, lo - 16, lo).astype(jnp.bfloat16)
   hi = jnp.where(hi >= 8, hi - 16, hi).astype(jnp.bfloat16)
-  w = jnp.concatenate([lo, hi], axis=1)  # [N, K] in [even|odd] order
+  # Concatenate per block_k tile so the layout matches block_local_permute.
+  N, K_half = packed_uint8.shape
+  K = K_half * 2
+  lo_b = lo.reshape(N, K // block_k, block_k // 2)
+  hi_b = hi.reshape(N, K // block_k, block_k // 2)
+  w = jnp.concatenate([lo_b, hi_b], axis=2).reshape(N, K)  # [even|odd] per tile
   out = (x_perm.astype(jnp.bfloat16) @ w.T).astype(jnp.float32)
   return out * scale[None, :]
 
