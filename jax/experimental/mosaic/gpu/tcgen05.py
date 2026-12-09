@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-import contextlib
 import dataclasses
 import math
 from typing import Any, Literal, cast, overload
@@ -970,6 +969,7 @@ def commit_arrive(
         f" {barrier.type}"
     )
 
+  ptx_mod = ".sync_restrict::shared::read::mma::a" if commit_a_read_only else ""
   if collective:
     if ctx is None:
       raise ValueError("ctx must be provided for collective barriers")
@@ -985,29 +985,14 @@ def commit_arrive(
       block_idx = arith.index_castui(i16, utils.cluster_idx())
       even_block_idx = arith.andi(block_idx, arith.constant(i16, ~1))
       mask = arith.shli(arith.constant(i16, 0b11), even_block_idx)
-    predicate_ctx = (
-        contextlib.nullcontext() if predicate is None else utils.when(predicate)
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster{ptx_mod}.multicast::cluster.b64 [$0], $1;",
+        barrier,
+        mask,
+        predicate=predicate,
+        convergent=True,
     )
-    # We emit the LLVM intrinsic directly instead of using inline PTX because
-    # there seems to be a miscompilation when using inline PTX. The main
-    # difference is that, when we use a llvm.inline_asm block, the generated
-    # PTX stores the address of the barrier in a register, while otherwise the
-    # instruction is emitted with the immediate `[__dynamic_smem+0x0FF537]` as
-    # the barrier address.
-    #
-    # While it seems like this shouldn't change anything, it appears that ptxas
-    # messes up in that case, producing incorrect code.
-    with predicate_ctx:
-      mod = ".smem.a.read" if commit_a_read_only else ""
-      llvm.call_intrinsic(
-          None, f"llvm.nvvm.tcgen05.commit{mod}.mc.cg2", [barrier, mask], [], []
-      )
   else:
-    # Use inline PTX here because it produces more optimal code, especially
-    # since we can predicate it. Ideally we should do the same for the
-    # collective branch above, but we first need to ensure the bug above is
-    # fixed.
-    ptx_mod = ".sync_restrict::shared::read::mma::a" if commit_a_read_only else ""
     utils.inline_ptx(
         f"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster{ptx_mod}.b64 [$0];",
         barrier,
