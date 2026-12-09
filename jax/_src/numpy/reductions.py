@@ -1448,19 +1448,15 @@ def _std(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None,
       raise ValueError(f"dtype argument to jnp.std must be inexact; got {dtype}")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.std is not supported.")
-  return _sqrt_of_variance(var, a, axis=axis, dtype=dtype, correction=correction,
-                           keepdims=keepdims, where=where, mean=mean)
-
-
-def _sqrt_of_variance(var_fn: Callable[..., Array], a: Array, *, dtype: DTypeLike | None,
-                      **kwargs) -> Array:
-  # var/nanvar compute float16 and bfloat16 in float32 but cast the result back.
-  # Take the square root before that cast, so that sqrt's gradient does not
-  # overflow in float16 when the variance is small or the cotangent is large.
-  _, out_dtype = _var_promote_types(a.dtype, dtype)
-  if _upcast_f16(out_dtype) != out_dtype:
-    return lax.sqrt(var_fn(a, dtype=np.float32, **kwargs)).astype(out_dtype)
-  return lax.sqrt(var_fn(a, dtype=dtype, **kwargs))
+  computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
+  if computation_dtype != out_dtype:
+    # Compute the variance and the square root in the working dtype and cast
+    # back at the end, so that sqrt's gradient is computed in the working dtype
+    # too and does not overflow for float16 inputs.
+    a = a.astype(computation_dtype)
+    dtype = None
+  return lax.sqrt(var(a, axis=axis, dtype=dtype, correction=correction,
+                      keepdims=keepdims, where=where, mean=mean)).astype(out_dtype)
 
 
 @export
@@ -2224,8 +2220,13 @@ def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanstd")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
-  return _sqrt_of_variance(nanvar, a, axis=axis, dtype=dtype, correction=correction,
-                           keepdims=keepdims, where=where, mean=mean)
+  computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
+  if computation_dtype != out_dtype:
+    # See _std.
+    a = a.astype(computation_dtype)
+    dtype = None
+  return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
+                         keepdims=keepdims, where=where, mean=mean)).astype(out_dtype)
 
 
 def _cumulative_reduction(
