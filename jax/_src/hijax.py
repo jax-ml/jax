@@ -902,12 +902,13 @@ class CustomVJPTraced(HiPrim):
     return tree_unflatten(self.out_tree, outs_flat)
 
   def vjp_bwd(self, res, outgrad, /, *arg_accums):
-    if self.bwd_accums is not None:
-      return self.bwd_accums(res, outgrad, *arg_accums[2:])
-    if self.disallow_ref_accums and any(
-        isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
-      raise batching.ref_accum_error(self.traced.fun_name)
-    in_cts, logs = self.bwd(res, outgrad)
+    with source_info_util.extend_traceback(), source_info_util.TracebackScope():
+      if self.bwd_accums is not None:
+        return self.bwd_accums(res, outgrad, *arg_accums[2:])
+      if self.disallow_ref_accums and any(
+          isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
+        raise batching.ref_accum_error(self.traced.fun_name)
+      in_cts, logs = self.bwd(res, outgrad)
     _accum_args_grad(arg_accums[2:], in_cts)
     return logs
 
@@ -1033,12 +1034,10 @@ def _custom_vjp_bwd_accums(traced, bwd, args_ft, symbolic_zeros):
   """A user's defvjp_with_accums bwd rule, called like ``CustomVJPTraced.vjp_bwd``."""
   static_args = tuple(x.val for x in args_ft.unpack() if isinstance(x, ft.FTStatic))
   def rule(res, out_ct, *arg_accums):
-    out_ct = _bwd_out_ct(traced.out_tree, out_ct, symbolic_zeros)
-    with source_info_util.reset_traceback():
-      logs = bwd(*static_args, tree_unflatten(res[1].val, res[0]),
-                 out_ct,
-                 *[a.unflatten() for a in args_ft.update(arg_accums).unpack()
-                   if not isinstance(a, ft.FTStatic)])
+    logs = bwd(*static_args, tree_unflatten(res[1].val, res[0]),
+               _bwd_out_ct(traced.out_tree, out_ct, symbolic_zeros),
+               *[a.unflatten() for a in args_ft.update(arg_accums).unpack()
+                 if not isinstance(a, ft.FTStatic)])
     if logs is not None and type(logs) is not dict:
       raise TypeError(
           f"Custom VJP bwd rule {bwd} was registered with defvjp_with_accums, "
@@ -1063,9 +1062,8 @@ def _custom_vjp_bwd(traced, bwd, in_avals, paths_ft, symbolic_zeros, with_logs,
   dyn_tree = ft.pack(tuple(x for x in paths_ft.unpack()
                            if not isinstance(x, ft.FTStatic))).tree
   def rule(res, out_ct):
-    out_ct = _bwd_out_ct(traced.out_tree, out_ct, symbolic_zeros)
-    with source_info_util.reset_traceback():
-      in_cts = bwd(*static_args, tree_unflatten(res[1].val, res[0]), out_ct)
+    in_cts = bwd(*static_args, tree_unflatten(res[1].val, res[0]),
+                 _bwd_out_ct(traced.out_tree, out_ct, symbolic_zeros))
     logs = None
     if with_logs:
       if not (isinstance(in_cts, (list, tuple)) and len(in_cts) == 2):

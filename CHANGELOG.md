@@ -29,6 +29,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
 * Changes
+  * Operations in {func}`jax.custom_vjp` backward rules now include their
+    backward-rule source frames ahead of the forward call site.
   * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
     `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
     intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to
@@ -229,10 +231,6 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     returned all orders `0..v`, whereas `jn(n, z)` returns only order `n`).
 
 * Changes
-  * Operations in user-written {func}`jax.custom_vjp` backward rules now report
-    their backward function source locations instead of the forward call site.
-    Automatically generated (non-custom) derivatives retain their forward
-    source attribution.
   * On GPU, when neither `XLA_CLIENT_MEM_FRACTION` nor its deprecated alias
     `XLA_PYTHON_CLIENT_MEM_FRACTION` is set, JAX now preallocates 75% of GPU
     memory at startup and allows the default GPU memory pool to grow up to

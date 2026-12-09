@@ -2167,7 +2167,7 @@ def trace_to_jaxpr_nocache(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     if requires_low:
       if debug_info.arg_names is not None:
@@ -2244,7 +2244,7 @@ def trace_to_jaxpr_dynamic(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     in_tracers = map(partial(trace.new_arg, source_info=source_info), in_avals)
     in_tracers = [t for t, keep in zip(in_tracers, keep_inputs) if keep]
@@ -2404,7 +2404,7 @@ def lower_jaxpr(hi_jaxpr: Jaxpr, lo_avals) -> tuple[Jaxpr, ft.FlatTree]:
     return tracer
 
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     src = source_info_util.current()
     invals = outs = maybe_invals = new_invars = xs = t = None
 
