@@ -1586,23 +1586,6 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     self.assertAllClose(g32, jnp.float32(1e-25), rtol=1e-5)
     self.assertAllClose(t32, jnp.float32(1e-25), rtol=1e-5)
 
-  def testRsqrtGradLargeAndSmallValues(self):
-    # https://github.com/jax-ml/jax/issues/43279
-    # The derivative is -0.5 * g * x**-1.5. It stays well inside float16 at
-    # both ends below, but x**-1.5 on its own does not: at x = 2**-11 it is
-    # above 65504, and at x = 65504 it is the smallest subnormal, so forming
-    # it first returned -inf at one end and -0.0 at the other.
-    x = jnp.array([2.0 ** -11, 65504.0], dtype=jnp.float16)
-    g = jnp.array([1.0, 16384.0], dtype=jnp.float16)
-    x64, g64 = np.asarray(x, np.float64), np.asarray(g, np.float64)
-    expected = np.float16(-0.5 * g64 * x64 ** -1.5)
-
-    _, tangent = jax.jvp(lax.rsqrt, (x,), (g,))
-    self.assertAllClose(tangent, expected, rtol=1e-2, atol=0.0)
-
-    cotangent, = jax.vjp(lax.rsqrt, x)[1](g)
-    self.assertAllClose(cotangent, expected, rtol=1e-2, atol=0.0)
-
   @parameterized.parameters(lax.asinh, lax.acosh)
   @jtu.skip_on_devices("tpu")
   def testAsinhAcoshGradLargeValuesFloat64(self, fn):

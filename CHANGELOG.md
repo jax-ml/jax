@@ -85,10 +85,6 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     same layout as in SciPy ({jax-issue}`#42599`).
   * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
     default `rcond` ({jax-issue}`#43102`).
-  * Differentiating {func}`jax.lax.rsqrt` no longer returns `-inf` for small
-    `float16` arguments or `-0.0` for large ones. The tangent and the cotangent
-    no longer form `x**-1.5`, which leaves the `float16` range long before the
-    derivative itself does ({jax-issue}`#43279`).
 
 ## JAX 0.12.1 (November 18, 2026)
 
