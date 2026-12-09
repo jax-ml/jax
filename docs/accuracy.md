@@ -289,7 +289,7 @@ double-float representation; see {ref}`tpu-float64`.
 | {func}`~jax.lax.erf_inv` (`jax_accurate_erf_inv`) | 2.5 | 2.5 |
 | {func}`~jax.lax.erfc` | 10.0 | 10.0 |
 | {func}`~jax.lax.erfc` (`highest`) | 2.0 | 2.0 |
-| {func}`~jax.lax.exp` | 2.0 | 1.5 |
+| {func}`~jax.lax.exp` | 1.5 | 1.5 |
 | {func}`~jax.lax.exp2` | 1.0 | 1.0 |
 | {func}`~jax.lax.exp2m1` | 1.0 | 1.0 |
 | {func}`~jax.lax.expm1` | 1.0 | 1.5 |
