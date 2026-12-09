@@ -7,8 +7,6 @@ fixes it — tpu7x has more physical VMEM than the conservative 64MB default.
 
 This test documents the workaround pattern.
 """
-import jax.numpy as jnp
-import numpy as np
 from absl.testing import absltest
 
 # The workaround pattern (for documentation/testing):
