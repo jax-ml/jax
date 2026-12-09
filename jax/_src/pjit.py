@@ -200,7 +200,7 @@ def _need_to_rebuild_with_fdo(pgle_profiler):
           and not pgle_profiler.is_fdo_consumed())
 
 def _get_fastpath_data(
-    executable, out_tree, args_flat, out_flat, effects, consts_for_constvars,
+    executable, out_tree, args_flat, out_flat, effects,
     pgle_profiler, const_args: Sequence[ArrayLike]
     ) -> pxla.MeshExecutableFastpathData | None:
   if (
@@ -279,7 +279,7 @@ def _cpp_pjit(fun: Callable, jit_info: PjitInfo):
          p, args_flat, fun, args, kwargs)
 
     maybe_fastpath_data = _get_fastpath_data(
-        executable, out_tree, args_flat, out_flat, jaxpr.effects, jaxpr.consts,
+        executable, out_tree, args_flat, out_flat, jaxpr.effects,
         pgle_profiler, const_args)
 
     return outs, maybe_fastpath_data, _need_to_rebuild_with_fdo(pgle_profiler)
@@ -1251,7 +1251,6 @@ def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
   def call_impl_cache_miss(*args_, **kwargs_):
     # args_ do not include the const args
     # See https://docs.jax.dev/en/latest/internals/constants.html.
-    # TODO(necula): remove num_const_args when fixing the C++ path
     out_flat, compiled, pgle_profiler, const_args = _pjit_call_impl_python(
         *args, jaxpr=jaxpr, in_shardings=in_shardings,
         out_shardings=out_shardings, in_layouts=in_layouts,
@@ -1260,8 +1259,7 @@ def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
         inline=inline, compiler_options_kvs=compiler_options_kvs)
     fastpath_data = _get_fastpath_data(
         compiled, tree_structure(out_flat), args, out_flat,
-        jaxpr.effects, jaxpr.consts, pgle_profiler,
-        const_args)
+        jaxpr.effects, pgle_profiler, const_args)
     return out_flat, fastpath_data, _need_to_rebuild_with_fdo(pgle_profiler)
 
   f = _get_jaxpr_as_fun(
