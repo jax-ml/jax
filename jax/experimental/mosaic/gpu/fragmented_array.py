@@ -2383,7 +2383,16 @@ class FragmentedArray:
           raise NotImplementedError(vec_bitwidth)
         instr = single_instr if vec_len == 1 else packed_instr
         ptx = f"{instr} {", ".join(f"${i}" for i in range(len(args) + 1))};"
-        return utils.inline_ptx(ptx, *args, result_types=original_arg_ty)
+        # Bitcast to signless integers because llvm.inline_asm requires
+        # LLVM-compatible types and does not support f8/f4 vectors directly.
+        int_args = (
+            utils.bitcast(a, ir.IntegerType.get_signless(utils.bitwidth(a.type)))
+            for a in args
+        )
+        res = utils.inline_ptx(
+            ptx, *int_args, result_types=ir.IntegerType.get_signless(vec_bitwidth)
+        )
+        return utils.bitcast(res, original_arg_ty)
       elif vec_bitwidth > 32:
         slice_len = 32 // utils.bitwidth(arg_ty.element_type)
         offset = 0
