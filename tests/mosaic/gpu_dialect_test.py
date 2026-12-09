@@ -15,6 +15,7 @@
 """(Deviceless) tests for the Mosaic GPU MLIR dialect."""
 
 import contextlib
+import math
 import os
 import re
 import tempfile
@@ -2977,6 +2978,122 @@ class DialectLoweringTest(MosaicGpuTest):
     # after lowering.
     self.assertLen(conversion_ops, 1)
     self.assertEqual(conversion_ops[0].result.type, scalar_out_ty)
+
+  @parameterized.product(
+      fastmath=(
+          None,
+          arith.FastMathFlags.arcp,
+          arith.FastMathFlags.afn,
+      ),
+      get_elt_ty=(
+          ir.F32Type.get,
+          ir.BF16Type.get,
+          ir.F16Type.get,
+          ir.F64Type.get,
+      ),
+  )
+  def test_lowering_divf_arcp(self, fastmath, get_elt_ty):
+    shape = (4, 32)
+    with self.kernel() as launch_ctx:
+      elt_ty = get_elt_ty()
+      vec_ty = ir.VectorType.get(shape, elt_ty)
+      ref_ty = ir.MemRefType.get(shape, elt_ty)
+      ptr = llvm.mlir_undef(llvm.PointerType.get())
+      ref = mgpu_utils.ptr_as_memref(ptr, ref_ty)
+      lhs = mgpu.dialect.vector_load(ref)
+      rhs = arith.ConstantOp(
+          vec_ty,
+          ir.DenseElementsAttr.get_splat(vec_ty, ir.FloatAttr.get(elt_ty, 448.0)),
+      )
+      div_op = arith.DivFOp(lhs, rhs, fastmath=fastmath)
+      mgpu.dialect.vector_store(div_op, ref)
+
+    mgpu.infer_layout(self.module)
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    divf_ops = self.find_ops(arith.DivFOp)
+    self.assertNotEmpty(divf_ops)
+    expected_str = (
+        "#arith.fastmath<arcp,contract>"
+        if get_elt_ty is ir.F32Type.get and fastmath == arith.FastMathFlags.arcp
+        else "#arith.fastmath<none>"
+    )
+    expected_flag = ir.Attribute.parse(expected_str)
+    for op in divf_ops:
+      self.assertEqual(op.fastmath, expected_flag)
+
+  @parameterized.parameters(
+      (448.0, True),
+      (-3.0, True),
+      (math.ldexp(1.0, 126), True),
+      (math.ldexp(1.0, -126), True),
+      (math.ldexp(2.0 - 2.0**-23, 125), True),
+      (1.5 * math.ldexp(1.0, 126), False),
+      (3.0 * math.ldexp(1.0, -129), False),
+      (0.0, False),
+      (-0.0, False),
+      (math.inf, False),
+      (math.nan, False),
+      (None, False),
+  )
+  def test_lowering_divf_arcp_divisor_guard(self, divisor, expect_arcp):
+    shape = (4, 32)
+    with self.kernel() as launch_ctx:
+      f32 = ir.F32Type.get()
+      vec_ty = ir.VectorType.get(shape, f32)
+      ref_ty = ir.MemRefType.get(shape, f32)
+      ptr = llvm.mlir_undef(llvm.PointerType.get())
+      ref = mgpu_utils.ptr_as_memref(ptr, ref_ty)
+      lhs = mgpu.dialect.vector_load(ref)
+      if divisor is None:
+        rhs = mgpu.dialect.vector_load(ref)
+      else:
+        rhs = arith.ConstantOp(
+            vec_ty,
+            ir.DenseElementsAttr.get_splat(vec_ty, ir.FloatAttr.get(f32, divisor)),
+        )
+      div_op = arith.DivFOp(lhs, rhs, fastmath=arith.FastMathFlags.arcp)
+      mgpu.dialect.vector_store(div_op, ref)
+
+    mgpu.infer_layout(self.module)
+    mgpu.lower_mgpu_dialect(self.module, launch_ctx)
+    self.assertTrue(self.module.operation.verify())
+
+    divf_ops = self.find_ops(arith.DivFOp)
+    self.assertNotEmpty(divf_ops)
+    expected_flag = ir.Attribute.parse(
+        "#arith.fastmath<arcp,contract>"
+        if expect_arcp
+        else "#arith.fastmath<none>"
+    )
+    for op in divf_ops:
+      self.assertEqual(op.fastmath, expected_flag)
+
+  @parameterized.parameters(
+      (448.0, True, True),
+      (3, True, True),
+      (1.5 * math.ldexp(1.0, 126), True, False),
+      (0.0, True, False),
+      (448.0, False, False),
+  )
+  def test_fragmented_array_div_scalar_approx(
+      self, divisor, approx, expect_arcp
+  ):
+    with self.kernel():
+      f32 = ir.F32Type.get()
+      lhs_val = llvm.mlir_undef(f32)
+      lhs = mgpu.FragmentedArray.splat(lhs_val, ())
+      res_py = lhs.div(divisor, approx=approx).registers.item()
+      rhs_ir = arith.constant(f32, ir.FloatAttr.get(f32, float(divisor)))
+      res_ir = lhs.div(rhs_ir, approx=approx).registers.item()
+    expected_flag = ir.Attribute.parse(
+        "#arith.fastmath<arcp,contract>"
+        if expect_arcp
+        else "#arith.fastmath<none>"
+    )
+    self.assertEqual(res_py.owner.opview.fastmath, expected_flag)
+    self.assertEqual(res_ir.owner.opview.fastmath, expected_flag)
 
   @parameterized.parameters(
       (True, False, False),
