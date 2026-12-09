@@ -1266,6 +1266,7 @@ pytype_strict_library(
         ":partition_spec",
         ":pretty_printer",
         ":remat",
+        ":source_info_util",
         ":stages",
         ":state_types",
         ":traceback_util",

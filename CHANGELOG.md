@@ -46,6 +46,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
 * Changes
+  * Operations in {func}`jax.custom_vjp` backward rules now include their
+    backward-rule source frames ahead of the forward call site.
   * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
     `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
     intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to

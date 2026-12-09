@@ -33,6 +33,7 @@ from jax._src.api_util import (
 from jax._src import flattree as ft
 from jax._src import linear_util as lu
 from jax._src import pretty_printer as pp
+from jax._src import source_info_util
 from jax._src import stages
 from jax._src import traceback_util
 from jax._src.core import typeof
@@ -902,12 +903,13 @@ class CustomVJPTraced(HiPrim):
     return tree_unflatten(self.out_tree, outs_flat)
 
   def vjp_bwd(self, res, outgrad, /, *arg_accums):
-    if self.bwd_accums is not None:
-      return self.bwd_accums(res, outgrad, *arg_accums[2:])
-    if self.disallow_ref_accums and any(
-        isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
-      raise batching.ref_accum_error(self.traced.fun_name)
-    in_cts, logs = self.bwd(res, outgrad)
+    with source_info_util.extend_traceback(), source_info_util.TracebackScope():
+      if self.bwd_accums is not None:
+        return self.bwd_accums(res, outgrad, *arg_accums[2:])
+      if self.disallow_ref_accums and any(
+          isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
+        raise batching.ref_accum_error(self.traced.fun_name)
+      in_cts, logs = self.bwd(res, outgrad)
     _accum_args_grad(arg_accums[2:], in_cts)
     return logs
 
