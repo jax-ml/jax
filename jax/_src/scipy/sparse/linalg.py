@@ -147,7 +147,7 @@ def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
 
   # tolerance handling uses the "non-legacy" behavior of scipy.sparse.linalg.cg
   bs = _vdot_real_tree(b, b)
-  if isinstance(atol, (int, float, np.number)):
+  if isinstance(atol, (int, float, np.floating, np.integer)):
     atol_m, atol_e = np.frexp(atol)
     atol = ufuncs.ldexp(atol_m, atol_e - exp)
   else:
