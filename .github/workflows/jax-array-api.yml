@@ -24,9 +24,10 @@ jobs:
     container: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest  # zizmor: ignore[unpinned-images]
     strategy:
       matrix:
-        python-version: [3.12]
+        python-version: ['3.12']
     env:
       PYTHON: "python${{ matrix.python-version }}"
+      JAX_ENABLE_X64: 'true'
     steps:
     - name: Checkout jax
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -46,7 +47,6 @@ jobs:
     - name: Run the test suite
       env:
         ARRAY_API_TESTS_MODULE: jax.numpy
-        JAX_ENABLE_X64: 'true'
       run: |
         cd "${GITHUB_WORKSPACE}/array-api-tests"
         mkdir -p test-artifacts
@@ -58,3 +58,8 @@ jobs:
       with:
         test-artifacts-dir: 'array-api-tests/test-artifacts'
         artifact-name: 'jax-array-api-test-artifacts'
+        matrix_json: ${{ toJSON(matrix) }}
+        custom_json: >-
+          ${{ format('{{"python": {0}, "enable-x64": {1}}}',
+                     toJSON(matrix.python-version),
+                     toJSON(env.JAX_ENABLE_X64 == 'true')) }}

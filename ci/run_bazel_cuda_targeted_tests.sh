@@ -30,10 +30,14 @@
 #   JAXCI_TESTS_PER_ACCELERATOR: value for JAX_TESTS_PER_ACCELERATOR when run_under is enabled (default: 8)
 #   JAXCI_HERMETIC_PYTHON_VERSION: Hermetic Python version (default: 3.14)
 #   JAXCI_XLA_TRACK: XLA source to use, "pinned", "head", or "commit" (default: pinned)
+#   JAXCI_ENABLE_X64: "1" or "0" for JAX_ENABLE_X64 (default: 1)
 
 set -euox pipefail
 
 echo "::group::Setup Environment" >&2
+# Preserve the targeted-CUDA default of JAX_ENABLE_X64=1 before sourcing
+# default.env (which defaults JAXCI_ENABLE_X64 to 0).
+export JAXCI_ENABLE_X64="${JAXCI_ENABLE_X64:-1}"
 source ci/envs/default.env
 
 if [[ -z "${JAXCI_BAZEL_TARGETS:-}" ]]; then
@@ -50,6 +54,11 @@ fi
 xla_track="${JAXCI_XLA_TRACK:-pinned}"
 if [[ "${xla_track}" != 'pinned' && "${xla_track}" != 'head' && "${xla_track}" != 'commit' ]]; then
   echo "Invalid JAXCI_XLA_TRACK value: ${xla_track}. Expected 'pinned', 'head', or 'commit'."
+  exit 1
+fi
+
+if [[ "${JAXCI_ENABLE_X64}" != '0' && "${JAXCI_ENABLE_X64}" != '1' ]]; then
+  echo "Invalid JAXCI_ENABLE_X64 value: ${JAXCI_ENABLE_X64}. Expected '0' or '1'."
   exit 1
 fi
 
@@ -83,7 +92,7 @@ bazel_args=(
   --local_test_jobs="${local_test_jobs}"
   --test_env=TF_CPP_MIN_LOG_LEVEL=0
   --test_env=JAX_SKIP_SLOW_TESTS=true
-  --action_env=JAX_ENABLE_X64=1
+  --action_env=JAX_ENABLE_X64="${JAXCI_ENABLE_X64}"
   --action_env=NCCL_DEBUG=WARN
   --flaky_test_attempts=1
   --color=yes

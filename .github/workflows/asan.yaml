@@ -79,6 +79,7 @@ jobs:
               && inputs.debug_profiles == '1')
             && '1' || '0'
         }}
+      JAX_ENABLE_X64: "true"
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ml-build container (based on Ubuntu 22.04)
     strategy:
@@ -98,7 +99,6 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           JAX_NUM_GENERATED_CASES: 1
-          JAX_ENABLE_X64: true
           JAX_SKIP_SLOW_TESTS: true
           PY_COLORS: 1
           DEBIAN_FRONTEND: noninteractive
@@ -273,3 +273,7 @@ jobs:
         with:
           test-artifacts-dir: jax/test-artifacts
           artifact-name: bazel-test-artifacts-asan-py${{ env.PYTHON_VERSION }}
+          custom_json: >-
+            ${{ format('{{"python": {0}, "enable-x64": {1}}}',
+                       toJSON(env.PYTHON_VERSION),
+                       toJSON(env.JAX_ENABLE_X64 == 'true')) }}

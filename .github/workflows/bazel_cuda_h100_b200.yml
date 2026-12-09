@@ -79,6 +79,10 @@ defaults:
   run:
     shell: bash
 
+env:
+  JAXCI_HERMETIC_PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.14' }}
+  JAXCI_ENABLE_X64: '1'
+
 jobs:
   run_tests:
     if: >-
@@ -105,7 +109,6 @@ jobs:
           halt-dispatch-input: ${{ inputs.halt-for-connection }}
       - name: Run Bazel single B200 CUDA Tests
         env:
-          JAXCI_HERMETIC_PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.14' }}
           JAXCI_XLA_TRACK: ${{ github.event.inputs.xla_track || 'pinned' }}
           JAXCI_XLA_COMMIT: ${{ github.event.inputs.xla_commit }}
           JAXCI_BAZEL_TARGETS: |
@@ -137,6 +140,10 @@ jobs:
           artifact-name: bazel-cuda-b200-single
           inputs_json: ${{ toJSON(inputs) }}
           matrix_json: ${{ toJSON(matrix) }}
+          custom_json: >-
+            ${{ format('{{"python": {0}, "enable-x64": {1}}}',
+                       toJSON(env.JAXCI_HERMETIC_PYTHON_VERSION),
+                       toJSON(env.JAXCI_ENABLE_X64 == '1')) }}
   run_multiaccelerator_tests:
     if: >-
       ${{
@@ -164,7 +171,6 @@ jobs:
           halt-dispatch-input: ${{ inputs.halt-for-connection }}
       - name: Run Bazel multiple H100 CUDA Tests
         env:
-          JAXCI_HERMETIC_PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.14' }}
           JAXCI_XLA_TRACK: ${{ github.event.inputs.xla_track || 'pinned' }}
           JAXCI_XLA_COMMIT: ${{ github.event.inputs.xla_commit }}
           JAXCI_BAZEL_TARGETS: |
@@ -197,3 +203,7 @@ jobs:
           artifact-name: bazel-cuda-h100-multi
           inputs_json: ${{ toJSON(inputs) }}
           matrix_json: ${{ toJSON(matrix) }}
+          custom_json: >-
+            ${{ format('{{"python": {0}, "enable-x64": {1}}}',
+                       toJSON(env.JAXCI_HERMETIC_PYTHON_VERSION),
+                       toJSON(env.JAXCI_ENABLE_X64 == '1')) }}
