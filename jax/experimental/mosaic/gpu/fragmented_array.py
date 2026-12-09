@@ -2366,16 +2366,23 @@ class FragmentedArray:
 
   @staticmethod
   def _lift_fast_packed_instr(
-      packed_instr: str, single_instr: str | None = None,
+      packed_instr: str,
+      single_instr: str | None = None,
+      out_el_ty: ir.Type | None = None,
   ) -> Callable[..., ir.Value]:
     def fast_instr(*args):
-      arg_ty = original_arg_ty = args[0].type
-      assert all(a.type == arg_ty for a in args)
-      if not isinstance(arg_ty, ir.VectorType):
-        args = [vector.broadcast(ir.VectorType.get((1,), arg_ty), a) for a in args]
+      is_vec = isinstance(args[0].type, ir.VectorType)
+      if not is_vec:
+        args = [vector.broadcast(ir.VectorType.get((1,), a.type), a) for a in args]
       arg_ty = ir.VectorType(args[0].type)
+      if out_el_ty is None:
+        assert all(a.type == arg_ty for a in args)
+      else:
+        assert all(ir.VectorType(a.type).shape == arg_ty.shape for a in args)
       [vec_len] = arg_ty.shape
-      vec_bitwidth = vec_len * utils.bitwidth(arg_ty.element_type)
+      res_el_ty = arg_ty.element_type if out_el_ty is None else out_el_ty
+      res_ty = ir.VectorType.get((vec_len,), res_el_ty) if is_vec else res_el_ty
+      vec_bitwidth = vec_len * utils.bitwidth(res_el_ty)
       if (vec_len == 1 and single_instr is not None) or (
           vec_bitwidth == 32 and vec_len != 1
       ):
@@ -2392,9 +2399,9 @@ class FragmentedArray:
         res = utils.inline_ptx(
             ptx, *int_args, result_types=ir.IntegerType.get_signless(vec_bitwidth)
         )
-        return utils.bitcast(res, original_arg_ty)
+        return utils.bitcast(res, res_ty)
       elif vec_bitwidth > 32:
-        slice_len = 32 // utils.bitwidth(arg_ty.element_type)
+        slice_len = 32 // utils.bitwidth(res_el_ty)
         offset = 0
         slices = []
         while offset < vec_len:
@@ -6139,3 +6146,50 @@ def concatenate(
 
     case layout:
       assert_never(layout)
+
+
+def mul(
+    a: FragmentedArray,
+    b: FragmentedArray,
+    *,
+    out_dtype: ir.Type | None = None,
+) -> FragmentedArray:
+  """Multiplies `a` and `b` elementwise, optionally into `out_dtype`."""
+  if a.mlir_dtype == b.mlir_dtype and out_dtype in (None, a.mlir_dtype):
+    return a * b
+  if out_dtype is None:
+    raise ValueError(
+        f"Operand dtypes must match when out_dtype is None, got {a.mlir_dtype}"
+        f" and {b.mlir_dtype}"
+    )
+
+  ptx_types = {
+      ir.Float8E4M3FNType.get(): "e4m3x4",
+      ir.Float8E5M2Type.get(): "e5m2x4",
+      ir.Float8E8M0FNUType.get(): "ue8m0x4",
+      ir.Float4E2M1FNType.get(): "e2m1x4",
+  }
+  if (
+      not isinstance(out_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type))
+      or a.mlir_dtype not in ptx_types
+      or b.mlir_dtype not in ptx_types
+  ):
+    raise NotImplementedError(
+        f"Mixed-dtype mul is not supported for ({a.mlir_dtype},"
+        f" {b.mlir_dtype}) -> {out_dtype}"
+    )
+  if (arch := utils.get_arch()) not in (utils.Arch(10, 0), utils.Arch(10, 3)):
+    raise NotImplementedError(
+        "Packed FP8 ALU instructions are only supported on sm_100a and"
+        f" sm_103a, got sm_{arch.major}{arch.minor}"
+    )
+  instr = (
+      f"mul.{ptx_types[out_dtype]}."
+      f"{ptx_types[a.mlir_dtype]}.{ptx_types[b.mlir_dtype]}"
+  )
+  return a._pointwise(
+      FragmentedArray._lift_fast_packed_instr(instr, out_el_ty=out_dtype),
+      b,
+      restrict_bitwidth=False,
+      distributes_over=("prod",),
+  )
