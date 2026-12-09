@@ -1756,6 +1756,18 @@ class InterpretTest(jtu.JaxTestCase):
   def test_clip_range_to_shape_negative_int(self):
     self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
 
+  def test_clip_range_to_shape_empty_slice(self):
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape(
+            (slice(0, 0, 1), slice(0, 128, 1)), (0, 128)
+        ),
+        (slice(0, 0, 1), slice(0, 128, 1)),
+    )
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape((slice(8, 8, 1),), (8,)),
+        (slice(0, 0, 1),),
+    )
+
   @parameterized.named_parameters(
       ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
       ('overlapping', slice(0, 3), slice(2, 8), True),
@@ -1789,6 +1801,138 @@ class InterpretTest(jtu.JaxTestCase):
             (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
         )
     )
+
+  @parameterized.parameters('eager', 'on_wait')
+  def test_zero_byte_dma_does_not_leak_task_on_reused_semaphore(
+      self, dma_execution_mode
+  ):
+    # Reproduces a bug where an un-cleared 0-byte DMA task on `sem` referencing
+    # a deallocated `run_scoped` buffer gets popped (LIFO) when `real_copy`
+    # later waits on `sem`. Also covers boundary empty slices (start == dim)
+    # and starting a 0-byte DMA without waiting.
+    def kernel(x_ref, o_ref, sem):
+      real_copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      real_copy.start()
+
+      def scoped_fn(tmp_ref):
+        zero_copy = pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            sem,
+        )
+        zero_copy.start()
+        zero_copy.wait()
+        pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            sem,
+        ).start()
+
+      pl.run_scoped(scoped_fn, pltpu.VMEM((8, 128), jnp.float32))
+      real_copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.DMA],
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode=dma_execution_mode, detect_races=True
+        ),
+    )(x)
+    np.testing.assert_array_equal(y, x)
+
+  @parameterized.parameters('logical', 'padded')
+  def test_zero_element_base_buffer_dma(self, buffer_bounds):
+    def kernel(x_ref, o_ref, sem):
+      pltpu.sync_copy(x_ref, o_ref)
+      copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    @jax.jit
+    def f(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((0, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(
+              detect_races=True, buffer_bounds=buffer_bounds
+          ),
+      )(x)
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    if buffer_bounds == 'padded':
+      abstract_mesh = jax.sharding.AbstractMesh(
+          (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+      )
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        compiled = f.lower(x).compile()
+      y = compiled(x)
+    else:
+      y = f(x)
+    self.assertEqual(y.shape, (0, 128))
+
+  def test_zero_element_base_buffer_oob_dynamic_index_raises(self):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(x_ref.at[jnp.int32(0)], o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    with self.assertRaisesRegex(Exception, 'Out-of-bounds read'):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.parameters(
+      ('src_empty', (0, 128), (2, 128), True, 'must match'),
+      ('dst_empty', (2, 128), (0, 128), True, 'must match'),
+      ('negative_size', (-2, 128), (-2, 128), True, 'negative dimensions'),
+      ('negative_vs_empty', (-2, 128), (0, 128), True, 'negative dimensions'),
+      ('two_neg_start', (-2, -4), (-2, -4), True, 'negative dimensions'),
+      ('two_neg_wait', (-2, -4), (-2, -4), False, 'negative dimensions'),
+  )
+  def test_zero_byte_dma_invalid_shape_raises(
+      self, _, src_shape, dst_shape, call_start, expected_regex
+  ):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(
+          x_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(src_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(src_shape[1])),
+          ],
+          o_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(dst_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(dst_shape[1])),
+          ],
+          sem,
+      )
+      if call_start:
+        copy.start()
+      copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    with self.assertRaisesRegex(Exception, expected_regex):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
 
   @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),

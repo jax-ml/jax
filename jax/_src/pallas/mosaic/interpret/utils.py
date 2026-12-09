@@ -73,7 +73,8 @@ def pad_to_block_dimension(
     A padded array.
   """
   padded_shape = tuple(
-      ((v - 1) // b + 1) * b for v, b in zip(value.shape, block_shape)
+      0 if v == 0 else ((v - 1) // b + 1) * b
+      for v, b in zip(value.shape, block_shape)
   )
   if padded_shape != value.shape:
     pad_width = tuple((0, a - b) for a, b in zip(padded_shape, value.shape))
@@ -482,9 +483,16 @@ def clip_range_to_shape(
         return None
       result.append(r)
     elif isinstance(r, slice):
-      if r.start >= l:
+      assert r.start is not None and r.stop is not None and r.start <= r.stop
+      if r.start == r.stop:
+        # Returning None signals an erroneous out-of-bounds access to callers
+        # (e.g. `Buffer.__getitem__`), whereas a valid size-0 slice (including
+        # at the buffer boundary `start == l`) should yield an empty slice.
+        result.append(slice(0, 0, r.step))
+      elif r.start >= l:
         return None
-      result.append(slice(r.start, min(r.stop, l), r.step))
+      else:
+        result.append(slice(r.start, min(r.stop, l), r.step))
     else:
       raise ValueError(f"Unsupported range type: {type(r)}.")
   return tuple(result)

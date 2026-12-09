@@ -1546,6 +1546,116 @@ class InterpretDistributedTest(jtu.JaxTestCase):
       jax.block_until_ready(fn(x))
     self.assertCountEqual(calls, [0, 1] if expect_barrier else [])
 
+  def test_zero_byte_dma_no_spurious_happens_before_eager(self):
+    num_devices = jax.device_count()
+    if num_devices < 3:
+      self.skipTest('requires at least 3 devices')
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:3]), ('x',))
+    partition = P('x', None)
+
+    def kernel(
+        x_ref,
+        race_buf_ref,
+        sync_buf_ref,
+        out_ref,
+        send_sem,
+        recv_sem,
+        other_send_sem,
+        other_recv_sem,
+    ):
+      my_id = lax.axis_index('x')
+
+      @pl.when(my_id == 0)
+      def _dev0():
+        race_copy = pltpu.make_async_remote_copy(
+            src_ref=x_ref,
+            dst_ref=race_buf_ref,
+            send_sem=other_send_sem,
+            recv_sem=other_recv_sem,
+            device_id=(jnp.int32(1),),
+        )
+        race_copy.start()
+        race_copy.wait_send()
+        # A 0-byte DMA on `recv_sem` to device 1 must NOT propagate device 0's
+        # vector clock into `recv_sem` when `dma_execution_mode='eager'`.
+        zero_copy = pltpu.make_async_remote_copy(
+            src_ref=x_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            dst_ref=sync_buf_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            send_sem=send_sem,
+            recv_sem=recv_sem,
+            device_id=(jnp.int32(1),),
+        )
+        zero_copy.start()
+        zero_copy.wait_send()
+
+      @pl.when(my_id == 2)
+      def _dev2():
+        nz_copy = pltpu.make_async_remote_copy(
+            src_ref=x_ref,
+            dst_ref=sync_buf_ref,
+            send_sem=send_sem,
+            recv_sem=recv_sem,
+            device_id=(jnp.int32(1),),
+        )
+        nz_copy.start()
+        nz_copy.wait_send()
+
+      @pl.when(my_id == 1)
+      def _dev1():
+        # Wait on device 2's non-zero DMA on `recv_sem`, then read `race_buf_ref`
+        # before waiting on `other_recv_sem`. This must still be flagged as a
+        # data race with device 0's remote write.
+        pltpu.make_async_remote_copy(
+            src_ref=x_ref,
+            dst_ref=sync_buf_ref,
+            send_sem=send_sem,
+            recv_sem=recv_sem,
+            device_id=(jnp.int32(1),),
+        ).wait_recv()
+        pltpu.sync_copy(race_buf_ref, out_ref)
+        pltpu.make_async_remote_copy(
+            src_ref=x_ref,
+            dst_ref=race_buf_ref,
+            send_sem=other_send_sem,
+            recv_sem=other_recv_sem,
+            device_id=(jnp.int32(1),),
+        ).wait_recv()
+
+    pallas_fn = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        ),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=(
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ),
+        scratch_shapes=[pltpu.SemaphoreType.DMA] * 4,
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode='eager', detect_races=True
+        ),
+    )
+    x = jax.device_put(
+        jnp.ones((3 * 8, 128), dtype=jnp.float32),
+        jax.sharding.NamedSharding(mesh, partition),
+    )
+    run = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=partition,
+            out_specs=(partition, partition, partition),
+            check_vma=False,
+        )
+    )
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'RACE DETECTED'):
+      jax.block_until_ready(run(x))
+    pltpu.reset_tpu_interpret_mode_state()
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
