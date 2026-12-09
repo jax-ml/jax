@@ -1782,8 +1782,8 @@ class VectorSubcoreTest(PallasSCTest):
   )
   def test_ffs(self, case, needs_layout_passes):
     if needs_layout_passes:
-      if not jtu.is_libtpu_at_least("0.0.54"):
-        self.skipTest("Requires libtpu >= 0.0.54")
+      if not jtu.is_libtpu_at_least("0.0.55"):
+        self.skipTest("Requires libtpu >= 0.0.55")
     nl = self.num_lanes
     if case == "mixed":
       data = [0, 0, 1] + [0] * (nl - 3)
@@ -1821,8 +1821,8 @@ class VectorSubcoreTest(PallasSCTest):
       (2, 2, 2),
   )
   def test_ffs_multi_vreg(self, num_vregs, remainder, reduce):
-    if not jtu.is_libtpu_at_least("0.0.54"):
-      self.skipTest("Requires libtpu >= 0.0.54")
+    if not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("Requires libtpu >= 0.0.55")
     size = num_vregs * self.num_lanes + remainder
     out_size = size // reduce
     in_block_size = math.ceil(size / self.num_lanes) * self.num_lanes

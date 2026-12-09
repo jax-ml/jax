@@ -1275,7 +1275,16 @@ def _mask_all_reduce_lowering_rule(
   kind_attr = ir.Attribute.parse(f"#tpu.reduction_kind<{kind}>")
   # tpu.all_reduce only supports single-vreg 1D masks without layout passes.
   if kind == "find_first_set" and ctx.lowering_context.needs_layout_passes:
-    res = tpu.reduce_index(ir.VectorType.get((1,), i32), x, 0, kind_attr)
+    if not ctx.forward_compatible and ctx.lowering_context.backend is not None:
+      res = tpu.reduce_index(ir.VectorType.get((1,), i32), x, 0, kind_attr)
+    else:
+      # Reshape to 2D because Mosaic IR serialization versions < 20 drop the
+      # reduced axis, which would yield a 0D vector.
+      [x_aval] = ctx.avals_in
+      i1 = ir.IntegerType.get_signless(1)
+      x_2d = vector.shape_cast(ir.VectorType.get((1, *x_aval.shape), i1), x)
+      res = tpu.reduce_index(ir.VectorType.get((1, 1), i32), x_2d, 1, kind_attr)
+      res = vector.shape_cast(ir.VectorType.get((1,), i32), res)
     return vector.broadcast(out_type, res)
   return tpu.all_reduce(out_type, x, 0, kind_attr)
 
