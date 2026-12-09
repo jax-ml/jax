@@ -14,6 +14,7 @@
 
 
 from jax._src import lax
+from jax._src import numpy as jnp
 from jax._src.lax.lax import AccuracyMode, _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
 from jax._src.scipy.special import betaln
@@ -47,6 +48,10 @@ def logpdf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1
     :func:`jax.scipy.stats.t.pdf`
   """
   x, df, loc, scale = promote_args_inexact("t.logpdf", x, df, loc, scale)
+  out_dtype = x.dtype
+  compute_dtype = (jnp.float32 if out_dtype in (jnp.float16, jnp.bfloat16) else out_dtype)
+  x, df, loc, scale = (jnp.asarray(v, dtype=compute_dtype)
+                       for v in (x, df, loc, scale))
   two = _lax_const(x, 2)
   scaled_x = lax.div(lax.sub(x, loc), scale)
   df_over_two = lax.div(df, two)
@@ -66,7 +71,7 @@ def logpdf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1
               lax.log1p(quadratic, accuracy=AccuracyMode.HIGHEST),
           ),
       )
-  )
+  ).astype(out_dtype)
 
 
 def pdf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
