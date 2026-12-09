@@ -4004,7 +4004,7 @@ class ShardMapTest(jtu.JaxTestCase):
     @partial(jax.remat, policy=lambda *_, **__: True)
     @shard_map(mesh=mesh, in_specs=(P('j'), P('i')), out_specs=P('i', 'j'))
     def f(x, y):
-      return jnp.dot(x, y)
+      return jnp.tensordot(x, y, axes=(-1, -2))
     jax.grad(lambda x, y: f(x, y).sum())(*args)
 
   def test_vmap_grad_shmap_spmd_axis_name_residuals(self):
@@ -6927,6 +6927,7 @@ fun_specs = [
     FunSpec(
         'dot', 2, jnp.dot, lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0]),
              ),
     FunSpec(
@@ -6934,6 +6935,7 @@ fun_specs = [
         lambda x1, x2: jnp.sin(jnp.dot(jnp.sin(x1), x2)),
         lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0])),
     FunSpec('relu', 1, lambda x: jax.nn.relu(x + 1) - 1, lambda r: r),
 ]

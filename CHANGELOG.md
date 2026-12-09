@@ -45,6 +45,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
+  * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
+    deprecated (following NumPy 2.6). Use {func}`jax.numpy.tensordot` with
+    `axes=(-1, -2)` to preserve the current behavior, or
+    {func}`jax.numpy.matmul` for batched matrix multiplication.
+  * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
+    favor of `mode="reduced"` (following its removal in NumPy 2.6).
 * Changes
   * Operations in {func}`jax.custom_vjp` backward rules now include their
     backward-rule source frames ahead of the forward call site.
