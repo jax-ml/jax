@@ -1790,13 +1790,28 @@ class PallasCallMultimemTest(TestCase):
         if pair
     )
     collective_memory_space = 7
-    self.assertEqual(operand_memory_spaces.get(0), collective_memory_space)
 
+    # Custom call buffers are [x_ref (op 0), sem_in (op 1, aliased to res 1),
+    # y_ref (res 0), sem_ref (res 1)]. `y_ref` stays local in both modes.
     if jax.process_count() == 1:
-      # Within a single process the multimem operand is the only buffer that
-      # has to be symmetric. Across processes all of them do.
+      # Within a single process only `x_ref` is symmetric (3); `sem_ref` (flat
+      # index 3) uses peer access (2), others are local (1).
       self.assertEqual(operand_memory_spaces, {0: collective_memory_space})
       self.assertNotIn("results_memory_spaces", lowered)
+      self.assertIn('parameter_memory_modes = "3,1,1,2"', lowered)
+    else:
+      # Across processes `sem_ref` (result 1, flat index 3) is symmetric (3),
+      # and its aliased operand (`sem_in`, operand 1) also gets S(7), while
+      # `y_ref` (result 0) stays local (1).
+      self.assertEqual(
+          operand_memory_spaces,
+          {0: collective_memory_space, 1: collective_memory_space},
+      )
+      self.assertIn(
+          f'results_memory_spaces = "{{1:{collective_memory_space}}}"',
+          lowered,
+      )
+      self.assertIn('parameter_memory_modes = "3,1,1,3"', lowered)
 
     # And XLA has to honour the request by coloring the operand buffers S(7).
     compiled = f.lower(x).compile().as_text()
@@ -1838,6 +1853,143 @@ class PallasCallMultimemTest(TestCase):
           f"Operand {index} ({operand_names[index]}) is not in memory space"
           f" {requested_space}:\n{compiled}",
       )
+
+  def test_per_parameter_rma_memory_spaces(self):
+    if jax.process_index() > 2:
+      return  # Only 2 processes needed.
+    devices = jax.devices()[:2]
+
+    def kernel(x_local_ref, x_remote_ref, y_local_ref):
+      other_device = {"x": 1 - lax.axis_index("x")}
+      sem = plgpu.get_barrier_semaphore().at[0]
+      pl.semaphore_signal(sem, 1, device_id=other_device)
+      pl.semaphore_wait(sem)
+      remote_x = plgpu.remote_ref(x_remote_ref, other_device)
+      y_local_ref[...] = x_local_ref[...] + remote_x[...]
+      pl.semaphore_signal(sem, 1, device_id=other_device)
+      pl.semaphore_wait(sem)
+
+    mesh = jax.sharding.Mesh(devices, ("x",))
+    x_local = jnp.arange(2 * 128, dtype=jnp.float32).reshape(2, 128)
+    x_remote = (jnp.arange(2 * 128, dtype=jnp.float32) * 10).reshape(2, 128)
+    f = jax.jit(
+        jax.shard_map(
+            self.kernel(
+                kernel,
+                out_type=jax.ShapeDtypeStruct((1, 128), jnp.float32),
+                compiler_params=plgpu.CompilerParams(collective_id=0),
+            ),
+            mesh=mesh,
+            in_specs=(P("x"), P("x")),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+
+    lowered = f.lower(x_local, x_remote).as_text()
+    self.assertNotIn("results_memory_spaces", lowered)
+    if jax.process_count() == 1:
+      self.assertNotIn("operands_memory_spaces", lowered)
+      self.assertIn('parameter_memory_modes = "1,2,1"', lowered)
+    else:
+      self.assertIn('operands_memory_spaces = "{1:7}"', lowered)
+      self.assertIn('parameter_memory_modes = "1,3,1"', lowered)
+
+    y = multihost_utils.process_allgather(f(x_local, x_remote), tiled=True)
+    np.testing.assert_array_equal(y, x_local + x_remote[::-1])
+
+  def test_local_only_buffers_with_collective_metadata(self):
+    if jax.process_index() > 2:
+      return  # Only 2 processes needed.
+    devices = jax.devices()[:2]
+
+    def kernel(x_ref, y_ref):
+      other_device = {"x": 1 - lax.axis_index("x")}
+      sem = plgpu.get_barrier_semaphore().at[0]
+      pl.semaphore_signal(sem, 1, device_id=other_device)
+      pl.semaphore_wait(sem)
+      y_ref[...] = x_ref[...] + lax.axis_index("x").astype(jnp.float32)
+
+    mesh = jax.sharding.Mesh(devices, ("x",))
+    x = jnp.arange(2 * 128, dtype=jnp.float32).reshape(2, 128)
+    f = jax.jit(
+        jax.shard_map(
+            self.kernel(
+                kernel,
+                out_type=jax.ShapeDtypeStruct((1, 128), jnp.float32),
+                compiler_params=plgpu.CompilerParams(collective_id=0),
+            ),
+            mesh=mesh,
+            in_specs=P("x"),
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+
+    lowered = f.lower(x).as_text()
+    self.assertNotIn("operands_memory_spaces", lowered)
+    self.assertNotIn("results_memory_spaces", lowered)
+    self.assertIn('parameter_memory_modes = "1,1"', lowered)
+
+    y = multihost_utils.process_allgather(f(x), tiled=True)
+    expected = x + jnp.array([[0.0], [1.0]], dtype=jnp.float32)
+    np.testing.assert_array_equal(y, expected)
+
+  def test_aliased_symmetric_memory_space_propagation(self):
+    if jax.process_index() > 2:
+      return  # Only 2 processes needed.
+    devices = jax.devices()[:2]
+
+    def kernel(x_ref, y_local_ref, out_local_ref):
+      other_device = {"x": 1 - lax.axis_index("x")}
+      sem = plgpu.get_barrier_semaphore().at[0]
+      pl.semaphore_signal(sem, 1, device_id=other_device)
+      pl.semaphore_wait(sem)
+      reduced = plgpu.layout_cast(
+          plgpu.multimem_load_reduce(
+              x_ref, collective_axes="x", reduction_op="add"
+          ),
+          plgpu.Layout.WG_STRIDED((1, 128), vec_size=1),
+      )
+      out_local_ref[...] = reduced + y_local_ref[...]
+      pl.semaphore_signal(sem, 1, device_id=other_device)
+      pl.semaphore_wait(sem)
+      x_ref[...] = reduced
+
+    mesh = jax.sharding.Mesh(devices, ("x",))
+    x = jnp.arange(2 * 128, dtype=jnp.float32).reshape(2, 128)
+    y_local = jnp.ones((2, 128), dtype=jnp.float32)
+
+    @jax.jit
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(P("x"), P("x")),
+        out_specs=(P("x"), P("x")),
+        check_vma=False,
+    )
+    def f(x_shard, y_shard):
+      x_ref = jax.new_ref(x_shard)
+      out = self.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct((1, 128), jnp.float32),
+          compiler_params=plgpu.CompilerParams(collective_id=0),
+      )(x_ref, y_shard)
+      return x_ref[...], out
+
+    lowered = f.lower(x, y_local).as_text()
+    # `x_ref` is aliased between operand 0 and result 1; propagating S(7) keeps
+    # both sides in collective memory while `y_local` and `out_local` stay
+    # local.
+    self.assertIn('operands_memory_spaces = "{0:7}"', lowered)
+    self.assertIn('results_memory_spaces = "{1:7}"', lowered)
+
+    x_out, out = f(x, y_local)
+    x_out = multihost_utils.process_allgather(x_out, tiled=True)
+    out = multihost_utils.process_allgather(out, tiled=True)
+    expected_x = jnp.tile((x[0] + x[1])[None, :], (2, 1))
+    np.testing.assert_array_equal(x_out, expected_x)
+    np.testing.assert_array_equal(out, expected_x + y_local)
 
   def test_persistent_semaphore_multicast_across_kernels(self):
     if jax.process_index() > 2:

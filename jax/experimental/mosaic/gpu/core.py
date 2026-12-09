@@ -326,38 +326,58 @@ def _mosaic_gpu_lowering_rule(
         ",".join(map(str, replica_ids))
     )
 
-    if launch_context.SYMMETRIC_MEMORY_ARGS_ATTR in module.operation.attributes:
-      symmetric_memory_args = np.array(
+    num_operands = len(ctx.avals_in)
+    num_params = num_operands + len(ctx.avals_out)
+    if (
+        launch_context.PARAMETER_MEMORY_MODES_ATTR
+        in module.operation.attributes
+    ):
+      param_modes = np.array(
           ir.DenseIntElementsAttr(
               module.operation.attributes[
-                  launch_context.SYMMETRIC_MEMORY_ARGS_ATTR
+                  launch_context.PARAMETER_MEMORY_MODES_ATTR
               ]
           ),
-          dtype=bool,
+          dtype=np.int8,
       )
-      # The Mosaic runtime uses this to decide which buffers to exchange with
-      # the peers through the collective metadata.
-      backend_config["symmetric_memory_parameters"] = ir.StringAttr.get(
-          ",".join(map(str, map(int, symmetric_memory_args)))
+    else:
+      param_modes = np.full(
+          num_params, launch_context.ParameterMemoryMode.LOCAL, dtype=np.int8
       )
-      # Mosaic kernel parameters are the flat list of the custom call buffers:
-      # all the operands first, followed by all the results. Ask the XLA
-      # compiler to allocate the symmetric ones in the collective memory space.
-      num_operands = len(ctx.avals_in)
-      operand_indices = [
-          i for i, s in enumerate(symmetric_memory_args[:num_operands]) if s
-      ]
-      result_indices = [
-          i for i, s in enumerate(symmetric_memory_args[num_operands:]) if s
-      ]
-      if operand_indices:
-        frontend_attributes[_OPERANDS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
-            _memory_spaces_attr_value(operand_indices)
-        )
-      if result_indices:
-        frontend_attributes[_RESULTS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
-            _memory_spaces_attr_value(result_indices)
-        )
+
+    symmetric_memory_args = (
+        param_modes == launch_context.ParameterMemoryMode.SYMMETRIC
+    )
+    if num_params > 0:
+      # The Mosaic runtime uses this to decide whether each buffer requires
+      # symmetric memory, peer-to-peer exchange, or local-only access.
+      backend_config["parameter_memory_modes"] = ir.StringAttr.get(
+          ",".join(map(str, map(int, param_modes)))
+      )
+
+    # Mosaic kernel parameters are the flat list of the custom call buffers:
+    # all the operands first, followed by all the results. Ask the XLA
+    # compiler to allocate the symmetric ones in the collective memory space,
+    # keeping aliased operand/result pairs in matching memory spaces.
+    memory_space_args = symmetric_memory_args.copy()
+    for in_idx, out_idx in input_output_aliases:
+      if memory_space_args[in_idx] or memory_space_args[num_operands + out_idx]:
+        memory_space_args[in_idx] = True
+        memory_space_args[num_operands + out_idx] = True
+    operand_indices = [
+        i for i, s in enumerate(memory_space_args[:num_operands]) if s
+    ]
+    result_indices = [
+        i for i, s in enumerate(memory_space_args[num_operands:]) if s
+    ]
+    if operand_indices:
+      frontend_attributes[_OPERANDS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
+          _memory_spaces_attr_value(operand_indices)
+      )
+    if result_indices:
+      frontend_attributes[_RESULTS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
+          _memory_spaces_attr_value(result_indices)
+      )
 
   extra_attributes: dict[str, ir.Attribute] | None = None
   if frontend_attributes:

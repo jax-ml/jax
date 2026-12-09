@@ -6,6 +6,13 @@ option java_outer_classname = "MosaicGpuProto";
 option java_multiple_files = true;
 
 message MosaicGpuKernelProto {
+  enum ParameterMemoryMode {
+    PARAMETER_MEMORY_MODE_UNSPECIFIED = 0;
+    PARAMETER_MEMORY_MODE_LOCAL = 1;
+    PARAMETER_MEMORY_MODE_PEER = 2;
+    PARAMETER_MEMORY_MODE_SYMMETRIC = 3;
+  }
+
   int32 version = 1;
   bytes object_file = 2;
   bool is_nvshmem_used = 3;
@@ -22,6 +29,7 @@ message MosaicGpuKernelProto {
   bool skip_device_barrier = 15;
   optional int64 collective_id = 16;
   bool uses_pdl = 17;
+  repeated ParameterMemoryMode parameter_memory_modes = 18;
 
   reserved 6;
   reserved "init_func_name";

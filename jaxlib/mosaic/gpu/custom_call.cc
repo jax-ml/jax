@@ -1054,6 +1054,8 @@ constexpr int kKernelProtoVersion = 6;
 }  // namespace
 
 namespace mosaic::gpu {
+using ParameterMemoryMode = MosaicGpuKernelProto::ParameterMemoryMode;
+
 struct CustomCallResources {
   CompiledKernel* kernel = nullptr;
 
@@ -1066,7 +1068,7 @@ struct CustomCallResources {
   std::array<DeviceState, kMaxLocalDevices> device_states;
   KernelHash hash;
   std::vector<int64_t> xla_replica_ids;
-  std::vector<bool> symmetric_memory_parameters;
+  std::vector<ParameterMemoryMode> parameter_memory_modes;
   bool uses_xla_collective_metadata = false;
   bool skip_device_barrier = false;
   std::optional<int64_t> collective_id;
@@ -1098,9 +1100,11 @@ absl::StatusOr<std::string> CustomCallResources::Serialize(
   kernel_proto.set_cluster_size(kernel->cluster_size);
   kernel_proto.mutable_xla_replica_ids()->Assign(
       resources.xla_replica_ids.begin(), resources.xla_replica_ids.end());
-  kernel_proto.mutable_symmetric_memory_parameters()->Assign(
-      resources.symmetric_memory_parameters.begin(),
-      resources.symmetric_memory_parameters.end());
+  for (ParameterMemoryMode mode : resources.parameter_memory_modes) {
+    kernel_proto.add_symmetric_memory_parameters(
+        mode == MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC);
+    kernel_proto.add_parameter_memory_modes(mode);
+  }
   kernel_proto.set_uses_xla_collective_metadata(
       resources.uses_xla_collective_metadata);
   kernel_proto.set_skip_device_barrier(resources.skip_device_barrier);
@@ -1133,9 +1137,30 @@ CustomCallResources::Deserialize(absl::string_view data) {
 
   resources->xla_replica_ids.assign(kernel_proto.xla_replica_ids().begin(),
                                     kernel_proto.xla_replica_ids().end());
-  resources->symmetric_memory_parameters.assign(
-      kernel_proto.symmetric_memory_parameters().begin(),
-      kernel_proto.symmetric_memory_parameters().end());
+  if (kernel_proto.parameter_memory_modes_size() > 0) {
+    resources->parameter_memory_modes.reserve(
+        kernel_proto.parameter_memory_modes_size());
+    for (int i = 0; i < kernel_proto.parameter_memory_modes_size(); ++i) {
+      ParameterMemoryMode mode = kernel_proto.parameter_memory_modes(i);
+      if (mode != MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_LOCAL &&
+          mode != MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER &&
+          mode != MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC) {
+        return absl::InternalError(absl::StrFormat(
+            "Invalid parameter_memory_modes value at index %d: %d", i, mode));
+      }
+      resources->parameter_memory_modes.push_back(mode);
+    }
+  } else {
+    // Fall back to symmetric_memory_parameters for backward compatibility with
+    // older serialized protos (non-symmetric buffers defaulted to peer access).
+    resources->parameter_memory_modes.reserve(
+        kernel_proto.symmetric_memory_parameters_size());
+    for (bool is_symmetric : kernel_proto.symmetric_memory_parameters()) {
+      resources->parameter_memory_modes.push_back(
+          is_symmetric ? MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC
+                       : MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
+    }
+  }
   resources->uses_xla_collective_metadata =
       kernel_proto.uses_xla_collective_metadata();
   resources->skip_device_barrier = kernel_proto.skip_device_barrier();
@@ -1170,6 +1195,7 @@ CustomCallResources::Deserialize(absl::string_view data) {
 namespace {
 
 using ::mosaic::gpu::CustomCallResources;
+using ::mosaic::gpu::ParameterMemoryMode;
 
 absl::StatusOr<std::vector<int64_t>> ParseInts(std::string_view str) {
   std::vector<int64_t> result;
@@ -1194,41 +1220,78 @@ absl::StatusOr<std::vector<int64_t>> GetReplicaIds(
   return ParseInts(replica_ids_str);
 }
 
-// Returns the vector of booleans indicating whether the corresponding buffer
-// is used with multimem instruction or across several processes.
-absl::StatusOr<std::vector<bool>> ParseCollectiveMemoryParameters(
+// Returns the per-buffer memory mode indicating whether each buffer requires
+// symmetric memory, peer-to-peer access, or local-only access.
+absl::StatusOr<std::vector<ParameterMemoryMode>> ParseParameterMemoryModes(
     const ffi::Dictionary& attributes, size_t num_buffers) {
-  std::string_view attribute_value =
+  std::string_view modes_attr =
+      attributes.get<std::string_view>("parameter_memory_modes").value_or("");
+  if (!modes_attr.empty()) {
+    ASSIGN_OR_RETURN(std::vector<int64_t> ints, ParseInts(modes_attr));
+    if (ints.size() != num_buffers) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "parameter_memory_modes list size %d is not equal to number of "
+          "buffers %d",
+          ints.size(), num_buffers));
+    }
+    std::vector<ParameterMemoryMode> modes;
+    modes.reserve(num_buffers);
+    for (size_t i = 0; i < num_buffers; ++i) {
+      if (ints[i] !=
+              mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_LOCAL &&
+          ints[i] !=
+              mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER &&
+          ints[i] != mosaic::gpu::MosaicGpuKernelProto::
+                         PARAMETER_MEMORY_MODE_SYMMETRIC) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Invalid parameter_memory_modes value at index %d: %d", i,
+            ints[i]));
+      }
+      modes.push_back(static_cast<ParameterMemoryMode>(ints[i]));
+    }
+    return modes;
+  }
+
+  // Fall back to symmetric_memory_parameters / multimem_parameters for
+  // backward compatibility with older HLOs where all non-symmetric buffers
+  // used peer access.
+  std::string_view symmetric_attr =
       attributes.get<std::string_view>("symmetric_memory_parameters")
           .value_or("");
-  if (attribute_value.empty()) {
+  if (symmetric_attr.empty()) {
     // TODO(b/546817872): Remove multimem_parameters check once backward
     // compatibility period is over (should be after 01-FEB-2027).
-    attribute_value =
+    symmetric_attr =
         attributes.get<std::string_view>("multimem_parameters").value_or("");
-
-    if (attribute_value.empty()) {
-      return std::vector<bool>(num_buffers, false);
-    }
   }
-  ASSIGN_OR_RETURN(std::vector<int64_t> collective_memory_parameters,
-                   ParseInts(attribute_value));
-  if (collective_memory_parameters.size() != num_buffers) {
+  if (symmetric_attr.empty()) {
+    return std::vector<ParameterMemoryMode>(
+        num_buffers,
+        mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
+  }
+  ASSIGN_OR_RETURN(std::vector<int64_t> symmetric_ints,
+                   ParseInts(symmetric_attr));
+  if (symmetric_ints.size() != num_buffers) {
     return absl::InvalidArgumentError(absl::StrFormat(
-        "Multimem arguments list size %d is not equal to number "
-        "of buffers %d",
-        collective_memory_parameters.size(), num_buffers));
+        "symmetric_memory_parameters list size %d is not equal to number of "
+        "buffers %d",
+        symmetric_ints.size(), num_buffers));
   }
-  std::vector<bool> result(num_buffers);
-  for (int64_t arg = 0; arg < num_buffers; ++arg) {
-    const int collective_memory = collective_memory_parameters[arg];
-    if (collective_memory != 0 && collective_memory != 1) {
+  std::vector<ParameterMemoryMode> modes;
+  modes.reserve(num_buffers);
+  for (int64_t is_symmetric : symmetric_ints) {
+    if (is_symmetric == 1) {
+      modes.push_back(
+          mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC);
+    } else if (is_symmetric == 0) {
+      modes.push_back(
+          mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
+    } else {
       return absl::InvalidArgumentError(absl::StrFormat(
-          "Invalid collective memory parameter: %d", collective_memory));
+          "Invalid symmetric_memory_parameters value: %d", is_symmetric));
     }
-    result[arg] = collective_memory == 1;
   }
-  return result;
+  return modes;
 }
 
 // Validate custom call attributes and compile the kernel.
@@ -1266,18 +1329,18 @@ absl::StatusOr<std::unique_ptr<CustomCallResources>> InstantiateResources(
       attrs.get<bool>("skip_device_barrier").value_or(false);
   absl::StatusOr<int64_t> collective_id = attrs.get<int64_t>("collective_id");
   std::vector<int64_t> xla_replica_ids;
-  std::vector<bool> symmetric_memory_parameters;
+  std::vector<ParameterMemoryMode> parameter_memory_modes;
   if (uses_xla_collective_metadata) {
     ASSIGN_OR_RETURN(xla_replica_ids, GetReplicaIds(attrs));
     ASSIGN_OR_RETURN(
-        symmetric_memory_parameters,
-        ParseCollectiveMemoryParameters(attrs, inputs.size() + results.size()));
+        parameter_memory_modes,
+        ParseParameterMemoryModes(attrs, inputs.size() + results.size()));
   }
   return absl::WrapUnique(new CustomCallResources{
       .kernel = kernel,
       .hash = hash,
       .xla_replica_ids = std::move(xla_replica_ids),
-      .symmetric_memory_parameters = std::move(symmetric_memory_parameters),
+      .parameter_memory_modes = std::move(parameter_memory_modes),
       .uses_xla_collective_metadata = uses_xla_collective_metadata,
       .skip_device_barrier = skip_device_barrier,
       // The presence of the collective_id indicates that the module uses
@@ -1464,6 +1527,11 @@ absl::Status MosaicGpuPrepare(
 
   ASSIGN_OR_RETURN(std::vector<ffi::AnyBuffer> buffers,
                    GetBuffers(inputs, results));
+  if (resources->parameter_memory_modes.size() != buffers.size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "parameter_memory_modes size %d does not match number of buffers %d",
+        resources->parameter_memory_modes.size(), buffers.size()));
+  }
 
   ASSIGN_OR_RETURN(
       xla::gpu::GpuCliqueKey clique_key,
@@ -1480,12 +1548,21 @@ absl::Status MosaicGpuPrepare(
   RETURN_IF_ERROR(
       clique_requests->RequestClique(clique_key, device_groups, requirements));
   for (int i = 0; i < buffers.size(); ++i) {
-    if (resources->symmetric_memory_parameters[i]) {
-      RETURN_IF_ERROR(collective_memory_requests->RequestSymmetricAddress(
-          clique_key, buffers[i].device_memory()));
-    } else {
-      RETURN_IF_ERROR(collective_memory_requests->RequestPeerAddress(
-          clique_key, buffers[i].device_memory()));
+    switch (resources->parameter_memory_modes[i]) {
+      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC:
+        RETURN_IF_ERROR(collective_memory_requests->RequestSymmetricAddress(
+            clique_key, buffers[i].device_memory()));
+        break;
+      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER:
+        RETURN_IF_ERROR(collective_memory_requests->RequestPeerAddress(
+            clique_key, buffers[i].device_memory()));
+        break;
+      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_LOCAL:
+        break;
+      default:
+        return absl::InternalError(absl::StrFormat(
+            "Invalid parameter memory mode for buffer %d: %d", i,
+            resources->parameter_memory_modes[i]));
     }
   }
 
@@ -1543,6 +1620,11 @@ absl::Status MosaicGpuInitialize(
   XLA_VLOG_DEVICE(5, device_ordinal) << "MosaicGpuInitialize start";
   ASSIGN_OR_RETURN(std::vector<ffi::AnyBuffer> buffers,
                    GetBuffers(inputs, results));
+  if (resources->parameter_memory_modes.size() != buffers.size()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "parameter_memory_modes size %d does not match number of buffers %d",
+        resources->parameter_memory_modes.size(), buffers.size()));
+  }
   const std::optional<int64_t> collective_id = resources->collective_id;
   // The layout of the param_to_peers table is:
   //   [buffer 0 peers][buffer 1 peers]...[buffer N-1 peers][semaphore peers]
@@ -1560,18 +1642,21 @@ absl::Status MosaicGpuInitialize(
       xla::gpu::GpuCliqueKey clique_key,
       GetCliqueKey(*collective_params, resources->xla_replica_ids));
 
-  std::vector<void*> param_to_peers(num_metadata_buffers *
-                                    clique_key.num_devices());
+  std::vector<void*> param_to_peers(
+      num_metadata_buffers * clique_key.num_devices(), nullptr);
   bool is_multimem_used =
       resources->kernel != nullptr && resources->kernel->is_multimem_used;
 
-  const bool all_parameters_in_collective_memory = absl::c_all_of(
-      resources->symmetric_memory_parameters,
-      [](bool is_collective_memory) { return is_collective_memory; });
-  if (!all_parameters_in_collective_memory && !clique_key.is_local()) {
+  const bool has_peer_parameters = absl::c_any_of(
+      resources->parameter_memory_modes,
+      [](ParameterMemoryMode mode) {
+        return mode ==
+               mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER;
+      });
+  if (has_peer_parameters && !clique_key.is_local()) {
     return absl::InvalidArgumentError(
-        "Non-local cliques are only supported when all parameters are allocated"
-        " within the collective memory.");
+        "Non-local cliques are only supported when all remote parameters are "
+        "allocated within collective memory.");
   }
 
   xla::RankId rank =
@@ -1581,82 +1666,98 @@ absl::Status MosaicGpuInitialize(
         << "MosaicGpuInitialize processing buffer: " << i;
     se::DeviceAddressBase device_address = buffers[i].device_memory();
 
-    if (resources->symmetric_memory_parameters[i]) {
-      // The physical memory range contains several allocations
-      // (for example we have separate allocations for the HLO module parameters
-      // and temporary buffers). Each allocation can contain several HLO buffers
-      // which can overlap within the lifetime of HLO execution.
-      // FindMultimemAddress returns the address of an allocation within which
-      // a given buffer is located and the offset of this buffer. Since we are
-      // mapping the allocation range to multimem address space we also need to
-      // substract the offset from the parameter base address to exchange the
-      // addresses of allocation in which the parameter is located.
-      auto [symmetric_memory, offset] =
-          collective_memory->FindSymmetricMemory(clique_key, device_address);
-      if (symmetric_memory == nullptr) {
-        return absl::InternalError(absl::StrFormat(
-            "Failed to find symmetric memory for buffer %d in clique %s", i,
-            clique_key.ToString()));
-      }
-
-      if (is_multimem_used) {
-        ASSIGN_OR_RETURN(se::DeviceAddressBase multimem_address,
-                         symmetric_memory->multimem_addr());
-
-        XLA_VLOG_DEVICE(6, device_ordinal)
-            << "MosaicGpuInitialize buffer: " << i << " device_address: ("
-            << device_address.opaque() << ", size: " << device_address.size()
-            << ") found multimem_address: (" << multimem_address.opaque()
-            << ", offset: " << offset << ")";
-
-        parameter_multimem_addresses[i] = multimem_address.opaque();
-      }
-
-      // Use the allocated memory allocation instead to correctly calculate
-      // the offset of the multimem parameter.
-      const size_t parameter_offset = i * clique_key.num_devices();
-      for (int device_rank = 0; device_rank < clique_key.num_devices();
-           ++device_rank) {
-        if (device_rank == rank.value()) {
-          param_to_peers[parameter_offset + device_rank] =
-              SubtractOffset(device_address.opaque(), offset);
-        } else {
-          // Peer address returns the address of XLA allocation on a peer
-          // device This address corresponds to the multimem address space.
-          ASSIGN_OR_RETURN(
-              se::DeviceAddressBase peer_address,
-              symmetric_memory->peer_addr(xla::RankId(device_rank)));
-          param_to_peers[parameter_offset + device_rank] =
-              peer_address.opaque();
-        }
-        XLA_VLOG_DEVICE(7, device_ordinal)
-            << "MosaicGpuInitialize buffer: " << i << " device_address: ("
-            << device_address.opaque() << ", size: " << device_address.size()
-            << ") found peer [" << device_rank << "] address: ("
-            << param_to_peers[parameter_offset + device_rank]
-            << ", size: " << device_address.size() + offset << ")";
-      }
-    } else {
-      for (int device_rank = 0; device_rank < clique_key.num_devices();
-           ++device_rank) {
-        const size_t parameter_offset = i * clique_key.num_devices();
-        std::optional<se::DeviceAddressBase> peer_address =
-            collective_memory->FindPeerAddress(
-                clique_key, xla::RankId(device_rank), device_address);
-        if (!peer_address.has_value()) {
+    switch (resources->parameter_memory_modes[i]) {
+      case mosaic::gpu::MosaicGpuKernelProto::
+          PARAMETER_MEMORY_MODE_SYMMETRIC: {
+        // The physical memory range contains several allocations
+        // (for example we have separate allocations for the HLO module
+        // parameters and temporary buffers). Each allocation can contain
+        // several HLO buffers which can overlap within the lifetime of HLO
+        // execution. FindMultimemAddress returns the address of an allocation
+        // within which a given buffer is located and the offset of this buffer.
+        // Since we are mapping the allocation range to multimem address space
+        // we also need to substract the offset from the parameter base address
+        // to exchange the addresses of allocation in which the parameter is
+        // located.
+        auto [symmetric_memory, offset] =
+            collective_memory->FindSymmetricMemory(clique_key, device_address);
+        if (symmetric_memory == nullptr) {
           return absl::InternalError(absl::StrFormat(
-              "Failed to find peer address for buffer %d and device rank %d "
-              "in clique %s",
-              i, device_rank, clique_key.ToString()));
+              "Failed to find symmetric memory for buffer %d in clique %s", i,
+              clique_key.ToString()));
         }
-        XLA_VLOG_DEVICE(7, device_ordinal)
-            << "MosaicGpuInitialize buffer: " << i << " device_address: ("
-            << device_address.opaque() << ", size: " << device_address.size()
-            << ") found peer [" << device_rank << "] address: ("
-            << peer_address->opaque() << ", size: " << peer_address->size()
-            << ")";
-        param_to_peers[parameter_offset + device_rank] = peer_address->opaque();
+
+        if (is_multimem_used) {
+          ASSIGN_OR_RETURN(se::DeviceAddressBase multimem_address,
+                           symmetric_memory->multimem_addr());
+
+          XLA_VLOG_DEVICE(6, device_ordinal)
+              << "MosaicGpuInitialize buffer: " << i << " device_address: ("
+              << device_address.opaque() << ", size: " << device_address.size()
+              << ") found multimem_address: (" << multimem_address.opaque()
+              << ", offset: " << offset << ")";
+
+          parameter_multimem_addresses[i] = multimem_address.opaque();
+        }
+
+        // Use the allocated memory allocation instead to correctly calculate
+        // the offset of the multimem parameter.
+        const size_t parameter_offset = i * clique_key.num_devices();
+        for (int device_rank = 0; device_rank < clique_key.num_devices();
+             ++device_rank) {
+          if (device_rank == rank.value()) {
+            param_to_peers[parameter_offset + device_rank] =
+                SubtractOffset(device_address.opaque(), offset);
+          } else {
+            // Peer address returns the address of XLA allocation on a peer
+            // device This address corresponds to the multimem address space.
+            ASSIGN_OR_RETURN(
+                se::DeviceAddressBase peer_address,
+                symmetric_memory->peer_addr(xla::RankId(device_rank)));
+            param_to_peers[parameter_offset + device_rank] =
+                peer_address.opaque();
+          }
+          XLA_VLOG_DEVICE(7, device_ordinal)
+              << "MosaicGpuInitialize buffer: " << i << " device_address: ("
+              << device_address.opaque() << ", size: " << device_address.size()
+              << ") found peer [" << device_rank << "] address: ("
+              << param_to_peers[parameter_offset + device_rank]
+              << ", size: " << device_address.size() + offset << ")";
+        }
+        break;
       }
+      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER: {
+        const size_t parameter_offset = i * clique_key.num_devices();
+        for (int device_rank = 0; device_rank < clique_key.num_devices();
+             ++device_rank) {
+          std::optional<se::DeviceAddressBase> peer_address =
+              collective_memory->FindPeerAddress(
+                  clique_key, xla::RankId(device_rank), device_address);
+          if (!peer_address.has_value()) {
+            return absl::InternalError(absl::StrFormat(
+                "Failed to find peer address for buffer %d and device rank %d "
+                "in clique %s",
+                i, device_rank, clique_key.ToString()));
+          }
+          XLA_VLOG_DEVICE(7, device_ordinal)
+              << "MosaicGpuInitialize buffer: " << i << " device_address: ("
+              << device_address.opaque() << ", size: " << device_address.size()
+              << ") found peer [" << device_rank << "] address: ("
+              << peer_address->opaque() << ", size: " << peer_address->size()
+              << ")";
+          param_to_peers[parameter_offset + device_rank] =
+              peer_address->opaque();
+        }
+        break;
+      }
+      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_LOCAL:
+        // Local buffers are not accessed remotely; leave their param_to_peers
+        // and multimem slots null.
+        break;
+      default:
+        return absl::InternalError(absl::StrFormat(
+            "Invalid parameter memory mode for buffer %d: %d", i,
+            resources->parameter_memory_modes[i]));
     }
   }
 
@@ -1972,7 +2073,8 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGpuPrepare, MosaicGpuPrepare,
 // - skip_device_barrier (optional)
 // - uses_xla_collective_metadata (optional)
 // - xla_replica_ids (required if uses_xla_collective_metadata is true)
-// - symmetric_memory_parameters (optional)
+// - parameter_memory_modes (optional)
+// - symmetric_memory_parameters (optional, legacy)
 // - collective_id (optional, enables barrier semaphores)
 XLA_FFI_DEFINE_HANDLER(kMosaicGpuInstantiate, InstantiateResources,
                        ffi::Ffi::BindInstantiate()
