@@ -1115,6 +1115,28 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_sharding_spec_cache",
+    srcs = ["hlo_sharding_spec_cache.cc"],
+    hdrs = ["hlo_sharding_spec_cache.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/hash",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@xla//xla:array",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/ir:hlo_sharding",
+        "@xla//xla/hlo/ir:tile_assignment",
+        "@xla//xla/pjrt:lru_cache",
+        "@xla//xla/python/ifrt",
+        "@xla//xla/python/pjrt_ifrt:xla_ifrt",
+    ],
+)
+
+cc_library(
     name = "py_client",
     srcs = [
         "donation_recovery.cc",
@@ -1163,6 +1185,7 @@ cc_library(
         ":free_threading",
         ":guard_lib",
         ":hash_util",
+        ":hlo_sharding_spec_cache",
         ":nb_class_ptr",
         ":numpy",
         ":pprof_profile_builder",
@@ -1768,6 +1791,28 @@ cc_library(
     deps = [
         ":reentrant_hash_set",
         "@com_google_absl//absl/hash",
+    ],
+)
+
+cc_test(
+    name = "hlo_sharding_spec_cache_test",
+    srcs = ["hlo_sharding_spec_cache_test.cc"],
+    deps = [
+        ":hlo_sharding_spec_cache",
+        "@com_google_absl//absl/hash:hash_testing",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:array",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/ir:hlo_sharding",
+        "@xla//xla/hlo/ir:mesh_and_axis",
+        "@xla//xla/hlo/ir:named_sharding",
+        "@xla//xla/hlo/ir:tile_assignment",
+        "@xla//xla/python/ifrt",
+        "@xla//xla/python/ifrt:rtti",
+        "@xla//xla/python/pjrt_ifrt:xla_ifrt",
     ],
 )
 
