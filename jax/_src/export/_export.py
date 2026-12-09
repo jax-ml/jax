@@ -1222,8 +1222,6 @@ _CUSTOM_CALL_TARGETS_GUARANTEED_STABLE = {
     "cu_threefry2x32_ffi",
     "hip_threefry2x32_ffi",
     "oneapi_threefry2x32_ffi",
-    # Triton IR does not guarantee stability.
-    # "__gpu$xla.gpu.triton",
     # eigh on TPU
     "Eigh",
     # qr and svd on TPU
