@@ -4086,15 +4086,6 @@ def _top_k_lowering_rule(
     raise NotImplementedError(
         f"Pallas top_k only supports float32 and bfloat16, got {input_dtype}"
     )
-  tpu_gen = tpu_info.get_tpu_info().generation
-  if input_dtype == jnp.float32 and tpu_gen < 4:
-    raise NotImplementedError(
-        "float32 top_k is not supported on TPUv3 or older"
-    )
-  if input_dtype == jnp.bfloat16 and tpu_gen < 6:
-    raise NotImplementedError(
-        "bfloat16 top_k is not supported on TPUv5 or older"
-    )
   if is_stable:
     raise NotImplementedError(
         "is_stable=True is not supported in Pallas top_k. For efficiency, only"
@@ -4121,15 +4112,6 @@ def _approx_top_k_lowering_rule(
     raise NotImplementedError(
         "Pallas approx_top_k only supports float32 and bfloat16, got"
         f" {input_dtype}"
-    )
-  tpu_gen = tpu_info.get_tpu_info().generation
-  if input_dtype == jnp.float32 and tpu_gen < 4:
-    raise NotImplementedError(
-        "float32 approx_top_k is not supported on TPUv3 or older"
-    )
-  if input_dtype == jnp.bfloat16 and tpu_gen < 6:
-    raise NotImplementedError(
-        "bfloat16 approx_top_k is not supported on TPUv5 or older"
     )
   if not is_max_k:
     raise NotImplementedError(
