@@ -2383,6 +2383,20 @@ class FragmentedArray:
           raise NotImplementedError(vec_bitwidth)
         instr = single_instr if vec_len == 1 else packed_instr
         ptx = f"{instr} {", ".join(f"${i}" for i in range(len(args) + 1))};"
+        if isinstance(
+            arg_ty.element_type,
+            (ir.Float8E4M3FNType, ir.Float8E5M2Type),
+        ):
+          # Pass the four FP8 values through a single 32-bit register.
+          i32 = ir.IntegerType.get_signless(32)
+          packed_args = [utils.bitcast(arg, i32) for arg in args]
+
+          packed_result = utils.inline_ptx(
+              ptx, *packed_args, result_types=i32
+          )
+
+          # Restore the FP8 vector type expected by the caller.
+          return utils.bitcast(packed_result, original_arg_ty)
         return utils.inline_ptx(ptx, *args, result_types=original_arg_ty)
       elif vec_bitwidth > 32:
         slice_len = 32 // utils.bitwidth(arg_ty.element_type)
