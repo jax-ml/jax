@@ -361,6 +361,11 @@ absl::Status ForEachBufferSlice(ThunkProto* thunk, Callback&& cb) {
       cb(thunk->mutable_rng_seed_thunk()->mutable_dest_buffer());
       return absl::OkStatus();
     }
+    case ThunkProto::kRngGetAndUpdateStateThunk: {
+      cb(thunk->mutable_rng_get_and_update_state_thunk()
+             ->mutable_dest_buffer());
+      return absl::OkStatus();
+    }
     case ThunkProto::kSequentialThunk: {
       for (auto& child : *thunk->mutable_sequential_thunk()->mutable_thunks()) {
         auto status = ForEachBufferSlice(&child, cb);

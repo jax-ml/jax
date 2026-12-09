@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
@@ -595,6 +596,43 @@ TEST_F(MlirToThunksTest, RoundTripsProtoWithCustomKernelThroughMlir) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module3,
                        GpuExecutableProtoToThunkyModule(proto2, &context_));
   EXPECT_EQ(PrintModule(*module2), PrintModule(*module3));
+}
+
+TEST_F(MlirToThunksTest, RebasesRngGetAndUpdateStateThunkSlice) {
+  GpuExecutableProto gpu_proto;
+  auto* virtual_alloc = gpu_proto.mutable_buffer_allocations()->add_values();
+  virtual_alloc->set_index(0);
+  virtual_alloc->set_size(32);
+
+  auto* rng_proto =
+      gpu_proto.add_thunks()->mutable_rng_get_and_update_state_thunk();
+  rng_proto->set_delta(131072);
+  auto* dest = rng_proto->mutable_dest_buffer();
+  dest->set_buffer_allocation_index(0);
+  dest->set_offset(16);
+  dest->set_size(RngGetAndUpdateStateThunk::kStateSizeBytes);
+
+  std::vector<BufferAllocation> physical_allocs = {
+      BufferAllocation(/*index=*/0, /*size=*/16, /*color=*/0),
+      BufferAllocation(/*index=*/1, /*size=*/96, /*color=*/0),
+  };
+  std::vector<BufferAllocation::Slice> input_slices = {
+      BufferAllocation::Slice(&physical_allocs[1], /*offset=*/32, /*size=*/32),
+  };
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks,
+                       LowerGpuExecutableProtoToThunkSequence(
+                           gpu_proto, input_slices, /*scratch_slices=*/{},
+                           []() { return Thunk::ThunkInfo{}; },
+                           se::CudaComputeCapability{9, 0}));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* rng_thunk =
+      dynamic_cast<const RngGetAndUpdateStateThunk*>(thunks[0].get());
+  ASSERT_NE(rng_thunk, nullptr);
+  EXPECT_EQ(rng_thunk->delta(), 131072);
+  EXPECT_EQ(rng_thunk->dest(), BufferAllocation::Slice(
+                                   &physical_allocs[1], /*offset=*/48,
+                                   RngGetAndUpdateStateThunk::kStateSizeBytes));
 }
 
 }  // namespace

@@ -180,6 +180,7 @@ cc_test(
         "@xla//xla/backends/gpu/runtime:custom_kernel_thunk",
         "@xla//xla/backends/gpu/runtime:device_to_device_copy_thunk",
         "@xla//xla/backends/gpu/runtime:memset_thunk",
+        "@xla//xla/backends/gpu/runtime:rng_get_and_update_state_thunk",
         "@xla//xla/backends/gpu/runtime:thunk",
         "@xla//xla/backends/gpu/runtime:thunk_proto_cc",
         "@xla//xla/backends/gpu/runtime:while_thunk",
