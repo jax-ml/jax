@@ -2841,6 +2841,63 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     )
 
   @parameterized.parameters(
+      (jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.float8_e4m3fn),
+      (jnp.float4_e2m1fn, jnp.float8_e8m0fnu, jnp.float8_e5m2),
+      (jnp.float4_e2m1fn, 8.0, jnp.float8_e4m3fn),
+      (jnp.float8_e8m0fnu, -2.0, jnp.float8_e4m3fn),
+      (jnp.float32, 2.0, jnp.float32),
+  )
+  def test_mul_out_dtype(self, lhs_dtype, rhs_or_dtype, out_dtype):
+    self.skip_if_wg_semantics()
+    shape = (128 * 8,)
+    is_scalar = isinstance(rhs_or_dtype, (int, float))
+    lhs_ty = jax.ShapeDtypeStruct(shape, lhs_dtype)
+    out_ty = jax.ShapeDtypeStruct(shape, out_dtype)
+
+    if is_scalar:
+      @self.kernel(out_type=out_ty)
+      def kernel(a_ref, o_ref):
+        o_ref[...] = jax.lax.mul(a_ref[...], rhs_or_dtype, out_dtype=out_dtype)
+      in_tys = (lhs_ty,)
+    else:
+      @self.kernel(out_type=out_ty)
+      def kernel(a_ref, b_ref, o_ref):
+        o_ref[...] = jax.lax.mul(a_ref[...], b_ref[...], out_dtype=out_dtype)
+      in_tys = (lhs_ty, jax.ShapeDtypeStruct(shape, rhs_or_dtype))
+
+    if lhs_dtype != out_dtype:
+      if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "Packed FP8 ALU instructions are only supported on sm_100a and"
+            " sm_103a",
+        ):
+          jax.jit(kernel).lower(*in_tys)
+        return
+      assert mosaic_gpu_lib is not None
+      if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+        self.skipTest(
+            "Packed low-precision ALU instructions require PTX ISA 9.4+"
+        )
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lo_a = 0.5 if lhs_dtype == jnp.float8_e8m0fnu else -6.0
+    a = jax.random.uniform(k0, shape, minval=lo_a, maxval=6.0).astype(lhs_dtype)
+    if is_scalar:
+      out = jax.block_until_ready(kernel(a))
+      rhs = rhs_or_dtype
+    else:
+      lo_b = 0.5 if rhs_or_dtype == jnp.float8_e8m0fnu else -6.0
+      b = jax.random.uniform(
+          k1, shape, minval=lo_b, maxval=6.0
+      ).astype(rhs_or_dtype)
+      out = jax.block_until_ready(kernel(a, b))
+      rhs = b.astype(jnp.float32)
+
+    expected = (a.astype(jnp.float32) * rhs).astype(out_dtype)
+    np.testing.assert_array_equal(out, expected)
+
+  @parameterized.parameters(
           (plgpu.TilingTransform((1, 32)), plgpu.SwizzleTransform(128)),
           (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)),
           (),

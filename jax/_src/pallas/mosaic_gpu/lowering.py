@@ -2628,6 +2628,38 @@ def _binary_op_lowering_rule(ctx: LoweringRuleContext, x, y, *, impl, out_dtype=
   return impl(x, y)
 
 
+def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  [out_aval] = ctx.avals_out
+  if out_dtype is not None:
+    ir_out_dtype = mgpu_utils.dtype_to_ir_type(out_aval.dtype)
+    x_aval, y_aval = ctx.avals_in
+    x_dtype, y_dtype = x_aval.dtype, y_aval.dtype
+    if not isinstance(x, mgpu.FragmentedArray) and x_aval.weak_type:
+      x = _ensure_fa(x, out_aval.dtype)
+      x_dtype = out_aval.dtype
+    if not isinstance(y, mgpu.FragmentedArray) and y_aval.weak_type:
+      y = _ensure_fa(y, out_aval.dtype)
+      y_dtype = out_aval.dtype
+    if (
+        x_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(x_dtype) == ir_out_dtype
+    ) or (
+        y_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(y_dtype) == ir_out_dtype
+    ):
+      # We raise for the case where we loose the signedness and out_dtype is
+      # defined.
+      raise NotImplementedError(
+          f"lax.mul with mixed dtypes ({x_dtype}, {y_dtype}) ->"
+          f" {out_aval.dtype} is not supported."
+      )
+  else:
+    ir_out_dtype = None
+  return _binary_op_lowering_rule(
+      ctx, x, y, impl=partial(fa.mul, out_dtype=ir_out_dtype)
+  )
+
+
 def _div(x, y):
   return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
 
@@ -2636,7 +2668,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
   mosaic_lowering_rules[semantics].update({
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
-    lax.mul_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x * y),
+    lax.mul_p: _mul_lowering_rule,
     lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
