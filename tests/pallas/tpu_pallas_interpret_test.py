@@ -27,6 +27,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import config
+from jax._src import deprecations
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
 from jax._src.pallas.mosaic.interpret import race_detection_state
@@ -2030,6 +2031,8 @@ class InterpretTest(jtu.JaxTestCase):
   def test_emit_pipeline_dynamic_and_megacore_num_programs(
       self, use_prim, mode
   ):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     abstract_mesh = jax.sharding.AbstractMesh(
         (),
         (),

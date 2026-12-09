@@ -2180,11 +2180,18 @@ def _with_explicit_indices_hint(body):
         try:
           inspect.signature(body).bind(*args)
         except TypeError:
-          e.add_note(
+          note = (
               "pltpu.emit_pipeline passes a pltpu.PipelineStep as the first "
-              "body argument. Use it instead of pl.program_id, or temporarily "
-              "enable the old behavior with _explicit_indices=False."
+              "body argument. Use it instead of pl.program_id"
           )
+          if not deprecations.is_accelerated(
+              "jax-pallas-tpu-emit-pipeline-indices"
+          ):
+            note += (
+                ", or temporarily enable the old behavior with"
+                " _explicit_indices=False"
+            )
+          e.add_note(note + ".")
       raise
 
   return wrapper

@@ -26,6 +26,7 @@ import hypothesis as hp
 import hypothesis.strategies as hps
 import jax
 from jax._src import config
+from jax._src import deprecations
 from jax._src import hijax
 from jax._src import hypothesis_test_util as htu
 from jax._src import state
@@ -977,6 +978,8 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
   def test_static_num_programs_in_index_map_and_body(
       self, use_compiler_pipeline_emitter
   ):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     if (
         use_compiler_pipeline_emitter
         and not config.use_emit_pipeline_primitive.value
@@ -1283,44 +1286,62 @@ class EmitPipelineImplicitIndicesDeprecationTest(jtu.JaxTestCase):
         pltpu.emit_pipeline_with_allocations,
         functools.partial(pltpu.emit_pipeline_with_async_prefetch, mesh=mesh),
     ):
-      with (
-          config.pallas_tpu_pipeline_explicit_indices(False),
-          test_warning_util.record_warnings() as caught,
-      ):
-        emit_fn(lambda x_ref, o_ref: None, grid=(2,))
-      self.assertEqual(
-          [w.filename for w in caught if w.category is DeprecationWarning],
-          [__file__],
-      )
+      with config.pallas_tpu_pipeline_explicit_indices(False):
+        if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+          with self.assertRaisesRegex(ValueError, 'deprecated'):
+            emit_fn(lambda x_ref, o_ref: None, grid=(2,))
+        else:
+          with test_warning_util.record_warnings() as caught:
+            emit_fn(lambda x_ref, o_ref: None, grid=(2,))
+          self.assertEqual(
+              [w.filename for w in caught if w.category is DeprecationWarning],
+              [__file__],
+          )
 
   @jtu.thread_unsafe_test()  # mocking isn't thread-safe
   def test_explicit_indices_flag_and_allowlist(self):
-    @pl.kernel(
-        out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
-        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
-    )
-    def kernel(x_hbm, o_hbm):
-      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
-      pltpu.emit_pipeline(
-          lambda x_vmem, o_vmem: None,
-          grid=(2,),
-          in_specs=(spec,),
-          out_specs=(spec,),
-      )(x_hbm, o_hbm)
+    def make_kernel(explicit_indices=None):
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+      )
+      def kernel(x_hbm, o_hbm):
+        spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+        pltpu.emit_pipeline(
+            lambda x_vmem, o_vmem: None,
+            grid=(2,),
+            in_specs=(spec,),
+            out_specs=(spec,),
+            _explicit_indices=explicit_indices,
+        )(x_hbm, o_hbm)
+
+      return kernel
 
     x = jnp.zeros((16, 128), jnp.float32)
     with config.pallas_tpu_pipeline_explicit_indices(True):
       with self.assertRaises(TypeError) as cm:
-        kernel(x)
-      self.assertIn('PipelineStep', ''.join(cm.exception.__notes__))
+        make_kernel()(x)
+      notes = ''.join(cm.exception.__notes__)
+      self.assertIn('PipelineStep', notes)
+      if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+        self.assertNotIn('_explicit_indices=False', notes)
+      else:
+        self.assertIn('_explicit_indices=False', notes)
 
-      with (
-          mock.patch.object(
-              config, 'pallas_tpu_emit_pipeline_legacy_files', (__file__,)
-          ),
-          self.assertNoWarnings(),
+      with self.assertDeprecationWarnsOrRaises(
+          'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
       ):
-        kernel(x)
+        make_kernel(explicit_indices=False)(x)
+
+      with mock.patch.object(
+          config, 'pallas_tpu_emit_pipeline_legacy_files', (__file__,)
+      ):
+        with self.assertNoWarnings():
+          make_kernel()(x)
+        with self.assertDeprecationWarnsOrRaises(
+            'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
+        ):
+          make_kernel(explicit_indices=False)(x)
 
 
 @jtu.with_config(jax_pallas_poison_buffers=True)
@@ -2234,6 +2255,8 @@ class PallasCallMegacoreTest(jtu.JaxTestCase):
 
   @jtu.ignore_warning(category=DeprecationWarning)
   def test_pipeline_axis_queries(self):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
 
     mesh = pltpu.TensorCoreMesh(axis_name='core')
     num_cores = mesh.shape['core']
@@ -3323,6 +3346,8 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
   @parameterized.product(dynamic_grid=[True, False])
   @jtu.ignore_warning(category=DeprecationWarning)
   def test_num_programs_vmap(self, dynamic_grid):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     if not jax.config.jax_use_emit_pipeline_primitive:
       self.skipTest('vmap requires jax_use_emit_pipeline_primitive == True.')
 
@@ -3353,6 +3378,8 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
   @parameterized.product(dynamic_grid=[True, False])
   @jtu.ignore_warning(category=DeprecationWarning)
   def test_num_programs_index_map_vmap(self, dynamic_grid):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     if not jax.config.jax_use_emit_pipeline_primitive:
       self.skipTest('vmap requires jax_use_emit_pipeline_primitive == True.')
     grid_size = 4
@@ -3393,6 +3420,8 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
   @parameterized.product(dynamic_grid=[True, False])
   @jtu.ignore_warning(category=DeprecationWarning)
   def test_num_programs_index_map_and_body_vmap(self, dynamic_grid):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     if not jax.config.jax_use_emit_pipeline_primitive:
       self.skipTest('vmap requires jax_use_emit_pipeline_primitive == True.')
     grid_size = 4
@@ -3478,6 +3507,8 @@ class EmitPipelineVmapTest(jtu.JaxTestCase):
   @parameterized.product(dynamic_grid=[True, False])
   @jtu.ignore_warning(category=DeprecationWarning)
   def test_program_id_vmap(self, dynamic_grid):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     if not jax.config.jax_use_emit_pipeline_primitive:
       self.skipTest('vmap requires jax_use_emit_pipeline_primitive == True.')
 
