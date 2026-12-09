@@ -3201,6 +3201,57 @@ def jax_dot_dims_to_tpu_dot_dot_dims(
   return ir.Attribute.parse(tpu_dim_numbers_str)
 
 
+def _parse_dot_precision_attr(
+    ctx: LoweringRuleContext,
+    precision,
+    lhs_dtype: jnp.dtype,
+    rhs_dtype: jnp.dtype,
+) -> ir.Attribute | None:
+  if isinstance(precision, tuple):
+    if precision[0] != precision[1]:
+      raise NotImplementedError("Per-operand dot precision unsupported")
+    precision = precision[0]
+  if precision in (
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+  ) and (
+      lhs_dtype not in (jnp.bfloat16, jnp.float32)
+      or rhs_dtype not in (jnp.bfloat16, jnp.float32)
+  ):
+    raise NotImplementedError(
+        f"Dot precision {precision} requires bfloat16 or float32 inputs,"
+        f" got {lhs_dtype} and {rhs_dtype}."
+    )
+  match precision:
+    case None | lax.Precision.DEFAULT:
+      return None
+    case lax.Precision.HIGH | lax.DotAlgorithmPreset.BF16_BF16_F32_X3:
+      attr = "#tpu.contract_precision<bf16x3>"
+    case lax.Precision.HIGHEST | lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
+      attr = "#tpu.contract_precision<fp32>"
+    case lax.DotAlgorithmPreset.BF16_BF16_F32_X9:
+      # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+      if (
+          ctx.forward_compatible
+          or xla_version < 97
+          or not ctx.is_libtpu_at_least("0.0.55")
+      ):
+        raise NotImplementedError(
+            "BF16_BF16_F32_X9 dot precision is not supported in"
+            " forward-compatible mode and requires a newer jaxlib"
+            f" (xla_version >= 97, got {xla_version}) and libtpu >= 0.0.55."
+        )
+      attr = "#tpu.contract_precision<bf16x9>"
+    case _:
+      raise NotImplementedError(f"Unsupported dot precision: {precision}")
+  # Multi-pass contraction in LowerToLLO requires f32 operands; when neither
+  # operand is f32, a single kBF16 pass is already exact.
+  if lhs_dtype != jnp.float32 and rhs_dtype != jnp.float32:
+    return None
+  return ir.Attribute.parse(attr)
+
+
 @register_lowering_rule(lax.dot_general_p)
 def _dot_general_lowering_rule(
     ctx: LoweringRuleContext,
@@ -3220,14 +3271,22 @@ def _dot_general_lowering_rule(
           " casting to a signed type before the dot operation."
       )
   (lhs_dims, rhs_dims), _ = dimension_numbers
+  lhs_aval, rhs_aval = ctx.avals_in
   (aval_out,) = ctx.avals_out
   out_type = ctx.aval_to_ir_type(aval_out)
-  assert isinstance(out_type, ir.ShapedType)
-  val_type = ir.ShapedType(out_type).element_type
+  # tpu.matmul requires a 32-bit accumulator; accumulate in f32 and truncate for
+  # bf16 outputs (likewise for the VPU matvec fast path).
+  acc_dtype = jnp.float32 if aval_out.dtype == jnp.bfloat16 else aval_out.dtype
+  acc_type = (
+      out_type
+      if acc_dtype == aval_out.dtype
+      else ctx.aval_to_ir_type(aval_out.update(dtype=acc_dtype))
+  )
+  assert isinstance(acc_type, ir.ShapedType)
+  val_type = ir.ShapedType(acc_type).element_type
   if any(
       isinstance(val_type, cls)
       for cls in [
-          ir.BF16Type,
           ir.F32Type,
           ir.Float8E5M2Type,
           ir.Float8E4M3FNType,
@@ -3238,57 +3297,34 @@ def _dot_general_lowering_rule(
   elif isinstance(val_type, ir.IntegerType):
     val = ir.IntegerAttr.get(val_type, 0)
   else:
-    raise NotImplementedError(ctx.avals_out[0].dtype)
-  lhs_aval, rhs_aval = ctx.avals_in
+    raise NotImplementedError(aval_out.dtype)
+  precision_attr = _parse_dot_precision_attr(
+      ctx, precision, lhs_aval.dtype, rhs_aval.dtype
+  )
+
   # This is really a matrix-vector product. It only looks like matrix-matrix.
   if (
       lhs_dims == (1,)
       and rhs_dims == (1,)
-      and ctx.avals_in[1].shape[0] == 1
-      and len(ctx.avals_in[0].shape) == 2
-      and len(ctx.avals_in[1].shape) == 2
-      and (
-          lhs_aval.dtype != jnp.float32
-          or rhs_aval.dtype != jnp.float32
-      )
+      and rhs_aval.shape[0] == 1
+      and lhs_aval.ndim == 2
+      and rhs_aval.ndim == 2
+      and (lhs_aval.dtype != jnp.float32 or rhs_aval.dtype != jnp.float32)
   ):
-    if ctx.avals_in[0].shape != ctx.avals_in[1].shape:
-      bcast_shape = jnp.broadcast_shapes(
-          ctx.avals_in[0].shape, ctx.avals_out[0].shape
-      )
-      bcast_shape = ir.VectorType.get(
-          ctx.lowering_context.dynamic_shape_replacement_fn(bcast_shape),
-          _dtype_to_ir_type(ctx.avals_out[0].dtype)
-      )
-      if ctx.avals_in[0].shape != bcast_shape:
-        x = vector.broadcast(bcast_shape, x)
-      if ctx.avals_in[1].shape != bcast_shape:
-        y = vector.broadcast(bcast_shape, y)
-    red_dtype = (
-        preferred_element_type if preferred_element_type else lhs_aval.dtype
-    )
+    if lhs_aval.dtype != acc_dtype:
+      if acc_dtype != jnp.float32:
+        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
+      x = arith.extf(ctx.aval_to_ir_type(lhs_aval.update(dtype=acc_dtype)), x)
+    if rhs_aval.dtype != acc_dtype:
+      if acc_dtype != jnp.float32:
+        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
+      y = arith.extf(ctx.aval_to_ir_type(rhs_aval.update(dtype=acc_dtype)), y)
+    if lhs_aval.shape != rhs_aval.shape:
+      y = vector.broadcast(x.type, y)
+
     red_type = ctx.aval_to_ir_type(
-        lhs_aval.update(shape=(lhs_aval.shape[0],), dtype=red_dtype),
+        lhs_aval.update(shape=(lhs_aval.shape[0],), dtype=acc_dtype),
     )
-
-    if lhs_aval.dtype != red_dtype:
-      lhs_type = ctx.aval_to_ir_type(
-          lhs_aval.update(shape=lhs_aval.shape, dtype=red_dtype),
-      )
-      if red_dtype == jnp.float32:
-        x = arith.extf(lhs_type, x)
-      else:
-        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
-
-    if rhs_aval.dtype != red_dtype:
-      rhs_type = ctx.aval_to_ir_type(
-          rhs_aval.update(shape=rhs_aval.shape, dtype=red_dtype),
-      )
-      if red_dtype == jnp.float32:
-        y = arith.extf(rhs_type, y)
-      else:
-        raise NotImplementedError(f"Unsupported {preferred_element_type=}")
-
     acc = arith.constant(
         red_type, ir.DenseElementsAttr.get_splat(red_type, val)
     )
@@ -3296,38 +3332,34 @@ def _dot_general_lowering_rule(
         ir.Attribute.parse("#vector.kind<add>"),
         arith.mulf(x, y),
         acc,
-        [1]
+        [1],
     )
-    return vector.shape_cast(out_type, red)
+    res = vector.shape_cast(acc_type, red)
+    return arith.truncf(out_type, res) if acc_type != out_type else res
 
   tpu_dot_dims = jax_dot_dims_to_tpu_dot_dot_dims(
       dimension_numbers, lhs_aval.shape, rhs_aval.shape
   )
+  # Multi-pass contraction (bf16x3 / fp32 / bf16x9) requires both operands to be
+  # f32 in LowerToLLO; upcasting bf16 -> f32 is exact.
+  if precision_attr is not None:
+    if lhs_aval.dtype == jnp.bfloat16:
+      x = arith.extf(
+          ctx.aval_to_ir_type(lhs_aval.update(dtype=jnp.float32)), x
+      )
+    if rhs_aval.dtype == jnp.bfloat16:
+      y = arith.extf(
+          ctx.aval_to_ir_type(rhs_aval.update(dtype=jnp.float32)), y
+      )
 
-  if precision is not None:
-    if precision[0] != precision[1]:
-      raise NotImplementedError("Per-operand dot precision unsupported")
-    precision = precision[0]
-  if precision is None or precision == lax.Precision.DEFAULT:
-    precision_attr = None  # That's the default in Mosaic.
-  elif precision == lax.Precision.HIGH:
-    precision_attr = ir.Attribute.parse(
-        "#tpu.contract_precision<bf16x3>"
-    )
-  elif precision == lax.Precision.HIGHEST:
-    precision_attr = ir.Attribute.parse(
-        "#tpu.contract_precision<fp32>"
-    )
-  else:
-    raise NotImplementedError(f"Unsupported dot precision: {precision}")
   out_tile = arith.constant(
-      out_type, ir.DenseElementsAttr.get_splat(out_type, val)
+      acc_type, ir.DenseElementsAttr.get_splat(acc_type, val)
   )
   # Contracting second minor is to transpose the lhs. Only try fusing if it's
   # an implicit transpose.
-  implicit_transpose = (ctx.avals_in[0].ndim - 2) in lhs_dims
-  return tpu.matmul(
-      out_type,
+  implicit_transpose = (lhs_aval.ndim - 2) in lhs_dims
+  res = tpu.matmul(
+      acc_type,
       x,
       y,
       out_tile,
@@ -3337,6 +3369,7 @@ def _dot_general_lowering_rule(
       and ctx.lowering_context.fuse_transposed_lhs_in_matmul
       and implicit_transpose,
   )
+  return arith.truncf(out_type, res) if acc_type != out_type else res
 
 
 def jax_conv_dims_to_tpu_conv_dims(dimension_numbers):
