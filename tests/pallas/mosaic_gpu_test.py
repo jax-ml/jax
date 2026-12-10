@@ -3899,7 +3899,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec(in_shape)],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 # Note: this test exposes internals that we don't particularly
                 # want to phold for the sake of testing the functionality of the
                 # API. It's expected that this test might end up breaking in the
@@ -3956,14 +3956,14 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec(in_shape)],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.SMEM(in_shape, jnp.float32),
                 [
                     plgpu.SMEM((256,), jnp.bfloat16),
                     [plgpu.SMEM((128,), jnp.float32)]
                 ],
             ),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.SMEM(in_shape, jnp.float32),
                 [
                     plgpu.SMEM((256,), jnp.bfloat16),
@@ -4002,7 +4002,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec((128,))],
         out_specs=pl.BlockSpec((256,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 # Note: this test exposes internals that we don't particularly
                 # want to phold for the sake of testing the functionality of the
                 # API. It's expected that this test might end up breaking in the
@@ -4053,7 +4053,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     def kernel(x_gmem, o_gmem):
       return pl.run_scoped(
           functools.partial(scoped_kernel, x_gmem, o_gmem),
-          plgpu.RefUnion(
+          pl.RefUnion(
               plgpu.SMEM(shape, large_ty, transforms=self.default_transforms(dtype=large_ty)),
               plgpu.SMEM(shape, small_ty, transforms=self.default_transforms(dtype=small_ty, swizzle=32))
           ),
@@ -4098,11 +4098,11 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       pl.run_scoped(
           _scope,
-          plgpu.RefUnion(plgpu.SMEM((64, 32), jnp.float32)),
+          pl.RefUnion(plgpu.SMEM((64, 32), jnp.float32)),
       )
       pl.run_scoped(
           _scope,
-          plgpu.RefUnion(plgpu.SMEM((64, 64), jnp.float16)),
+          pl.RefUnion(plgpu.SMEM((64, 64), jnp.float16)),
       )
     of32, of16 = kernel()
     np.testing.assert_array_equal(of32, 1.0)
@@ -4137,12 +4137,12 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       transforms = self.default_transforms(dtype=dtype, swizzle=32)
       alloc = plgpu.SMEM(shape, dtype, transforms=transforms)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, o_ref0), alloc)
       transforms = self.default_transforms(dtype=dtype, swizzle=128)
       alloc = plgpu.SMEM(shape, dtype, transforms=transforms)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, o_ref1), alloc)
 
     src = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
@@ -4169,11 +4169,11 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       alloc = plgpu.TMEM(shape, dtype, packed=False)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, "ref0: {}"), alloc)
       alloc = plgpu.TMEM(shape, dtype, packed=True)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, "ref1: {}"), alloc)
 
     with self.capture_stdout() as output:
@@ -4202,11 +4202,20 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
   def test_ref_union_invalid_leaves_raises(self):
     ref = plgpu.SMEM((128,), jnp.float32)
     for bad_args in (
-        (plgpu.RefUnion(ref), ref),
+        (pl.RefUnion(ref), ref),
         (plgpu.Barrier(),),
     ):
       with self.assertRaisesRegex(TypeError, "MemoryRefs"):
-        plgpu.RefUnion(*bad_args)
+        pl.RefUnion(*bad_args)
+
+  def test_ref_union_deprecated_alias(self):
+    if self.is_wg_semantics():
+      self.skipTest("Does not depend on lowering semantics.")
+    for mod in (jax.pallas.mosaic_gpu, jax.experimental.pallas.mosaic_gpu):
+      with self.assertWarnsRegex(
+          DeprecationWarning, "jax.pallas.mosaic_gpu.RefUnion is deprecated"
+      ):
+        self.assertIs(mod.RefUnion, pl.RefUnion)
 
   @parameterized.parameters(
       ("assign", "can't be assigned to"),
@@ -4218,7 +4227,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct([128], jnp.float32),
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
-        scratch_shapes=[plgpu.RefUnion(plgpu.SMEM((128,), jnp.float32))],
+        scratch_shapes=[pl.RefUnion(plgpu.SMEM((128,), jnp.float32))],
     )
     def kernel(o_ref, aliased_ref):
       del o_ref
@@ -4238,7 +4247,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         out_shape=jax.ShapeDtypeStruct([128], jnp.float32),
         in_specs=[pl.BlockSpec((128,))] * 2,
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
-        scratch_shapes=[plgpu.RefUnion(plgpu.SMEM((128,), jnp.float32)),
+        scratch_shapes=[pl.RefUnion(plgpu.SMEM((128,), jnp.float32)),
                         plgpu.SMEM((128,), jnp.float32)],
     )
     def kernel(x_ref, y_ref, o_ref128, ref_union, o_smem):
@@ -6934,7 +6943,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((128, 64), jnp.float16, packed=False),
                 plgpu.TMEM((128, 128), jnp.float16, packed=True),
             ),
@@ -7067,7 +7076,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 [
                     plgpu.TMEM((128, 32), jnp.float32),
                     plgpu.TMEM((128, 32), jnp.float32),
@@ -7113,7 +7122,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((128, 32), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((2, 128, 16), jnp.float32),
                 plgpu.TMEM((128, 32), jnp.float32),
             ),
@@ -7135,7 +7144,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
             jax.ShapeDtypeStruct((64, 128), jnp.float32),
         ),
         scratch_types=[
-            plgpu.RefUnion([
+            pl.RefUnion([
                 plgpu.TMEM((128, 32), jnp.float32),
                 plgpu.TMEM((64, 128), jnp.float32),
             ]),
@@ -7165,7 +7174,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         out_type=jax.ShapeDtypeStruct((128, 512), jnp.float16),
         scratch_types=[
             plgpu.TMEM((128, 256), jnp.float16, packed=False),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((128, 256), jnp.float16, packed=False),
             ),
         ],
@@ -7198,7 +7207,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         cluster=(2,),
         cluster_names=("x",),
         scratch_types=dict(
-            acc_union=plgpu.RefUnion(
+            acc_union=pl.RefUnion(
                 plgpu.TMEM((128, 128), jnp.float32, collective=False)
             ),
             a_smem=plgpu.SMEM((128, 64), jnp.float16),
@@ -7271,7 +7280,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
             jax.ShapeDtypeStruct(shape, dtype),
             jax.ShapeDtypeStruct((shape[0],), dtype),
         ),
-        scratch_types=[plgpu.RefUnion(tmem) if use_ref_union else tmem],
+        scratch_types=[pl.RefUnion(tmem) if use_ref_union else tmem],
     )
     def kernel(x_ref, y_ref, red_y_ref, scratch):
       [tmem_ref] = scratch if use_ref_union else [scratch]
@@ -8511,7 +8520,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
                 jnp.uint8,
                 transforms=self.default_transforms(dtype=jnp.uint8, swizzle=64),
             ),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM(in_shape, jnp.uint8, packed=True),
                 plgpu.TMEM(out_shape, jnp.uint16, packed=True),
             ),
@@ -8919,11 +8928,11 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         out_type=[jax.ShapeDtypeStruct(shape, dtype),
                    jax.ShapeDtypeStruct(shape, dtype)],
         scratch_types=[
-          plgpu.RefUnion(   # aliased a_smem
+          pl.RefUnion(   # aliased a_smem
             plgpu.SMEM(shape, dtype, transforms=transforms),
             plgpu.SMEM((64, 128), dtype, transforms=transforms),
           ),
-          plgpu.RefUnion(   # aliased b_smem
+          pl.RefUnion(   # aliased b_smem
             plgpu.SMEM(shape, dtype, transforms=transforms),
             plgpu.SMEM((64, 128), dtype, transforms=transforms),
           ),
@@ -9005,7 +9014,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
             plgpu.SMEM(shape, dtype, transforms=transforms),  # b_smem
             plgpu.Barrier(),  # tma_barrier
             plgpu.Barrier(orders_tensor_core=True),  # mma_barrier
-            plgpu.RefUnion(  # aliased_refs
+            pl.RefUnion(  # aliased_refs
                 [
                     plgpu.TMEM((128, 128), jnp.float32),  # acc
                     plgpu.TMEM((128, 128), dtype, packed=True),  # lhs

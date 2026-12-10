@@ -37,6 +37,7 @@ Classes
   Indirect
   MemoryRef
   MemorySpace
+  RefUnion
   RevisitMode
   Slice
   Squeezed
