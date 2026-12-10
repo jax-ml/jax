@@ -479,13 +479,13 @@ nvidia-cusparse-cu12==12.5.10.65 ; sys_platform == 'linux' \
     # via
     #   -r build/nvidia-requirements.txt
     #   nvidia-cusolver-cu12
-nvidia-nccl-cu12==2.32.6 ; sys_platform == 'linux' \
-    --hash=sha256:2a6e6d5ddfc08970eca872be3dfa2650b24fa10a2043974465a9cae9c64ed6d8 \
-    --hash=sha256:7a458829e9d3168d7be2247f819991ffc12e65f1a05ba269f4f635b9451076bb
+nvidia-nccl-cu12==2.32.7 ; sys_platform == 'linux' \
+    --hash=sha256:814a4256857807a5031ef4929a02af8201ec9747ad2650f0ab09dc6852f719a9 \
+    --hash=sha256:bd5afed3ab97da24cfa7986abf061f84cb651f507d6b46ab12a0518f45cf5a4b
     # via -r build/nvidia-requirements.txt
-nvidia-nccl-cu13==2.32.6 ; sys_platform == 'linux' \
-    --hash=sha256:76e7aad00482092baf01e13e66f441d54c96b5cf1e3f143dee27db7f731d41ba \
-    --hash=sha256:ee63091d0c00f5a0419e04d7f59f6dd6ebd54b14931cb0f9e3a626b91243233d
+nvidia-nccl-cu13==2.32.7 ; sys_platform == 'linux' \
+    --hash=sha256:aeb74cd018c1825f5bd5a7c3420a288c648001368b85ac3c5569aa4e7658d4ca \
+    --hash=sha256:b0635c3c752847f063926726e872d6282ad7c2058ea725e53a482f1088155a28
     # via -r build/nvidia-requirements.txt
 nvidia-nvjitlink==13.5.37 ; sys_platform == 'linux' \
     --hash=sha256:280d7cb9649704145f074b8dbde500de04ce02d0872e066e20a83c17bcaa93eb \
