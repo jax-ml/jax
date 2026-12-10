@@ -2238,6 +2238,101 @@ class InterpretTest(jtu.JaxTestCase):
       ):
         run_kernel(lut)
 
+  @parameterized.product(
+      use_prim=[False, True],
+      mode=['interpret_true', 'interpret_params', 'tpu_lowering'],
+  )
+  def test_emit_pipeline_hbm_block_spec_neutral_ref(self, use_prim, mode):
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    interpret = (
+        True
+        if mode == 'interpret_true'
+        else (pltpu.InterpretParams() if mode == 'interpret_params' else False)
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    def body(step, x_r, y_hbm_win, o_r):
+      del step
+      pltpu.sync_copy(y_hbm_win, o_r)
+      o_r[...] = o_r[...] + x_r[...]
+
+    pipe = pltpu.emit_pipeline(
+        body,
+        grid=(2,),
+        in_specs=(
+            pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            pl.BlockSpec((8, 128), lambda i: (i, 0), memory_space=pltpu.HBM),
+        ),
+        out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+        _explicit_indices=True,
+    )
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+        mesh=mesh,
+        interpret=interpret,
+    )
+    def kernel(x_hbm, y_ref, o_hbm):
+      pipe(x_hbm, y_ref, o_hbm)
+
+    def run_staged(x, y):
+      y_ref = jax.new_ref(y)
+      return kernel(x, y_ref)
+
+    def run_transformed(x, y):
+      y2_ref = jax.new_ref(jnp.stack([y, y]))
+      return kernel(x, y2_ref.at[jnp.int32(0)])
+
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+    y = jnp.full((16, 128), 3.0, dtype=jnp.float32)
+    with (
+        config.use_emit_pipeline_primitive(use_prim),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      if mode == 'tpu_lowering':
+        jax.jit(run_staged).trace(x, y).lower(
+            lowering_platforms=('tpu',)
+        ).compiler_ir()
+        jax.jit(run_transformed).trace(x, y).lower(
+            lowering_platforms=('tpu',)
+        ).compiler_ir()
+      else:
+        np.testing.assert_allclose(jax.jit(run_staged)(x, y), x + y)
+        np.testing.assert_allclose(kernel(x, jax.new_ref(y)), x + y)
+
+  def test_written_device_ref_tpu_lowering(self):
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='tc', num_cores=1)
+
+    @pl.kernel(mesh=mesh)
+    def write_k(x_ref, y_ref):
+      pltpu.sync_copy(x_ref, y_ref)
+
+    def run_direct(x, y):
+      y_ref = jax.new_ref(y, memory_space=jax.memory.Space.Device)
+      write_k(x, y_ref)
+      return jax.freeze(y_ref)
+
+    def run_transformed(x, y):
+      y2_ref = jax.new_ref(
+          jnp.stack([y, y]), memory_space=jax.memory.Space.Device
+      )
+      write_k(x, y2_ref.at[jnp.int32(0)])
+      return jax.freeze(y2_ref)
+
+    x = jnp.zeros((8, 128), jnp.float32)
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+      jax.jit(run_direct).trace(x, x).lower(
+          lowering_platforms=('tpu',)
+      ).compiler_ir()
+      jax.jit(run_transformed).trace(x, x).lower(
+          lowering_platforms=('tpu',)
+      ).compiler_ir()
+
 
 
 if __name__ == '__main__':
