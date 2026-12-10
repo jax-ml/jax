@@ -1324,6 +1324,34 @@ class BCOOTest(sptu.SparseTestCase):
     if jnp.issubdtype(dtype, jnp.floating):
       self._CheckGradsSparse(dense_fun, sparse_fun, args_maker)
 
+  def test_bcoo_reduce_sum_shared_batch_indices(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43218
+    data = jnp.array([[1., 2.], [3., 4.]])
+    indices = jnp.array([[[0], [2]]], dtype=jnp.int32)
+    mat = sparse.BCOO((data, indices), shape=(2, 3))
+    expected = jnp.array([4., 0., 6.])
+
+    self.assertArraysEqual(mat.sum(axis=0).todense(), expected)
+    self.assertArraysEqual(
+      jit(lambda x: x.sum(axis=0))(mat).todense(), expected)
+    self.assertArraysEqual(
+      sparse.bcoo_reduce_sum(mat, axes=(0,)).todense(), expected)
+    self.assertArraysEqual(mat.sum(axis=-2).todense(), expected)
+
+    # with a dense dimension
+    data = jnp.array([[[1., 10.], [2., 20.]], [[3., 30.], [4., 40.]]])
+    mat = sparse.BCOO((data, indices), shape=(2, 3, 2))
+    expected = jnp.array([[4., 40.], [0., 0.], [6., 60.]])
+    self.assertArraysEqual(mat.sum(axis=0).todense(), expected)
+
+    # two batch dimensions; indices are broadcast along the reduced axis only
+    data = jnp.arange(2 * 3 * 2, dtype=jnp.float32).reshape(2, 3, 2)
+    indices = jnp.broadcast_to(
+      jnp.array([[[[0], [2]]]], dtype=jnp.int32), (2, 1, 2, 1))
+    mat = sparse.BCOO((data, indices), shape=(2, 3, 3))
+    expected = mat.todense().sum(axis=1)
+    self.assertArraysEqual(mat.sum(axis=1).todense(), expected)
+
   @jtu.sample_product(
       [
           dict(

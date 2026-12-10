@@ -2173,7 +2173,9 @@ def _bcoo_reduce_sum(data: Array, indices: Array, *, spinfo: SparseInfo, axes: S
         data = lax.broadcast_in_dim(data, _tuple_replace(data.shape, ax, shape[ax]), tuple(range(data.ndim)))
     else:
       if indices.shape[ax] == 1:
-        data = data.sum(ax)
+        # Indices are shared along this batch dimension. Keep the reduced
+        # (size-one) axis in data so it stays aligned with indices below.
+        data = data.sum(ax, keepdims=True)
     assert data.shape[ax] == indices.shape[ax]
 
   new_batch_dims = tuple(sorted(set(range(n_batch)) - batch_axes))
