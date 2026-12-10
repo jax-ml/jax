@@ -26,7 +26,6 @@ from jax import lax
 from jax import random
 import jax.numpy as jnp
 from jax._src import config
-from jax._src import reduction_order as ro
 import jax._src.test_util as jtu
 
 
@@ -358,22 +357,6 @@ class X64ContextTests(jtu.JaxTestCase):
             a, jnp.array(-np.inf, dtype=jnp.float64), lax.max, (2,), (1,), 'VALID'
         )
       return jvp(pool, (x,), (t,))
-    self._check_explicit_x64_matches_x64(fn)
-
-  def test_explicit_x64_dtypes_allow_reduction_order_pad(self):
-    pad_absent = ro.Pad(4, ro.ReductionOrder.linear, ro.PadVal.absent)
-    pad_zero = ro.Pad(4, ro.ReductionOrder.linear, ro.PadVal.zero)
-    def fn():
-      x = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float64)
-      y = jnp.array([4.0, 5.0, 6.0], dtype=jnp.float64)
-      z = jnp.array([1.0 + 2.0j, 3.0 + 4.0j, 5.0 + 6.0j], dtype=jnp.complex128)
-      return (
-          jnp.sum(x, reduction_order=pad_absent),
-          jnp.sum(x, reduction_order=pad_zero),
-          jnp.sum(z, reduction_order=pad_absent),
-          jnp.max(x, reduction_order=pad_absent),
-          jnp.dot(x, y, reduction_order=pad_absent),
-      )
     self._check_explicit_x64_matches_x64(fn)
 
   def test_explicit_x64_dtypes_allow_dawsn(self):

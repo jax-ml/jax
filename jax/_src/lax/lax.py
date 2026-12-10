@@ -61,7 +61,6 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters import remat
 from jax._src.lax import slicing
 from jax._src.lax import utils as lax_utils
-from jax._src.lax import _reduction_order
 from jax._src.layout import Layout
 from jax._src.mesh import get_abstract_mesh, get_concrete_mesh, use_abstract_mesh
 from jax._src.lax.utils import (
@@ -7479,11 +7478,7 @@ def _dot_general_sharding_rule(lhs, rhs, *, dimension_numbers, precision,
                                for i in lhs_contracting)
   rhs_contracting_spec = tuple(rhs.sharding.spec.partitions[i]
                                for i in rhs_contracting)
-  contract_axes = flatten_spec_no_none(
-      lhs_contracting_spec + rhs_contracting_spec)
-  _check_ordered_reduction_sharding(
-      'dot_general', reduction_order, contract_axes, out_sharding=out_sharding
-  )
+  del reduction_order
   if out_sharding is not None:
     assert isinstance(out_sharding, NamedSharding)
     if forbidden_axes := config.no_collectives.value:
@@ -7492,9 +7487,10 @@ def _dot_general_sharding_rule(lhs, rhs, *, dimension_numbers, precision,
       rhs_out_parts = _dot_general_sharding_computation(
           lhs.sharding.spec, rhs.sharding.spec, dimension_numbers,
           use_rhs_batch=True)
-      contract_axes_set = set(contract_axes)
+      contract_axes = set(flatten_spec_no_none(
+          lhs_contracting_spec + rhs_contracting_spec))
       for r in forbidden_axes:
-        if r in contract_axes_set and r not in out_sharding.spec.unreduced:
+        if r in contract_axes and r not in out_sharding.spec.unreduced:
           raise core.ForbiddenCollectiveError(
               f"Collective across axis '{r}' is forbidden by `no_collectives`,"
               f" but `dot_general` contracts over axis '{r}' without marking"
@@ -7690,11 +7686,11 @@ def _dot_batch_rule(
 ):
   lhs, rhs = unpack_args(batched_args)
   lbd, rbd = unpack_dims(batch_dims)
-  reduction_order_kw = {} if reduction_order is None else {'reduction_order': reduction_order}
   if lbd is None and rbd is None:
     out = invoke_prim(lhs, rhs, dimension_numbers, precision=precision,
                       preferred_element_type=preferred_element_type,
-                      out_sharding=out_sharding, **reduction_order_kw)
+                      out_sharding=out_sharding,
+                      **_reduction_order_kw(reduction_order))
     return out, None
   new_dimension_numbers, result_stack_dim = _dot_general_batch_dim_nums(
       (np.ndim(lhs), np.ndim(rhs)), (lbd, rbd),
@@ -7708,10 +7704,8 @@ def _dot_batch_rule(
   if out_sharding is not None:
     out_sharding = batching.get_sharding_for_vmap(
         axis_data, out_sharding, result_batch_dim)
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    shifted = _reduction_order.shift_order_for_vmap(
-        reduction_order, result_batch_dim, len(result_shape) - 1)
-    reduction_order_kw = {'reduction_order': shifted}
+  shifted = reduction_order_lib.shift_order_for_vmap(
+      reduction_order, result_batch_dim, len(result_shape) - 1)
 
   batched_out = invoke_prim(
       lhs,
@@ -7719,7 +7713,7 @@ def _dot_batch_rule(
       new_dimension_numbers,
       precision=precision,
       preferred_element_type=preferred_element_type,
-      out_sharding=out_sharding, **reduction_order_kw,
+      out_sharding=out_sharding, **_reduction_order_kw(shifted),
   )
   return batched_out, result_batch_dim
 
@@ -7885,23 +7879,16 @@ dot_general_p = standard_primitive(
 )
 
 
-def _dot_general_is_high(
-    *avals, out_sharding=None, reduction_order=None, **__):
-  return ((out_sharding is not None and bool(out_sharding.spec.unreduced))
-          or not reduction_order_lib.is_leaf_order(reduction_order))
+def _dot_general_is_high(*avals, out_sharding=None, **__):
+  return out_sharding is not None and bool(out_sharding.spec.unreduced)
 dot_general_p.is_high = _dot_general_is_high  # type: ignore[method-assign]
 
 
 def _dot_general_to_lojax(lhs, rhs, *, dimension_numbers, precision,
                           preferred_element_type, out_sharding,
                           reduction_order=None):
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    return _reduction_order.dot_general(
-        lhs, rhs, dimension_numbers, precision, preferred_element_type,
-        out_sharding, reduction_order)
   from jax._src import shard_map  # pyrefly: ignore[missing-import]
   assert out_sharding.spec.unreduced
-  assert reduction_order is None
   lhs_aval, rhs_aval = core.typeof(lhs), core.typeof(rhs)
   out_aval, _ = dot_general_p.abstract_eval(
       lhs_aval, rhs_aval, dimension_numbers=dimension_numbers,
@@ -7918,7 +7905,8 @@ def _dot_general_to_lojax(lhs, rhs, *, dimension_numbers, precision,
     out = dot(
         l, r, dimension_numbers=dimension_numbers, precision=precision,
         preferred_element_type=preferred_element_type,
-        out_sharding=P(*out_sharding.spec.partitions))
+        out_sharding=P(*out_sharding.spec.partitions),
+        reduction_order=reduction_order)
     return expand_dims(out, tuple(range(len(u_axes))))
 
   lo_out = shard_map.shard_map(
@@ -7962,19 +7950,8 @@ def _dot_general_batch_unpack_dims(batch_dims):
   return (lbd, rbd)
 
 
-def _tangent_ro_kw(kw: dict[str, Any]) -> dict[str, Any]:
-  if reduction_order_lib.is_leaf_order(kw.get('reduction_order')):
-    return kw
-  return {k: v for k, v in kw.items() if k != 'reduction_order'}
-
-
 ad.defbilinear(dot_general_p,
                _dot_general_transpose_lhs, _dot_general_transpose_rhs)
-ad.defjvp(
-    dot_general_p,
-    lambda g, x, y, **kw: dot_general_p.bind(g, y, **_tangent_ro_kw(kw)),
-    lambda g, x, y, **kw: dot_general_p.bind(x, g, **_tangent_ro_kw(kw)),
-)
 _dot_general_batch_rule = functools.partial(
     _dot_batch_rule, _dot_general_batch_unpack_args,
     _dot_general_batch_unpack_dims, dot_general)
@@ -8128,107 +8105,10 @@ def _handle_dot_precision(ctx, lhs, rhs, precision, platform):
   return lhs, rhs, accumulation_aval, algorithm_kwarg
 
 
-def _is_ordered(order: Any) -> bool:
-  return (order is not None
-          and order is not reduction_order_lib.ReductionOrder.unordered
-          and not isinstance(order, reduction_order_lib.Unordered))
-
-def _check_ordered_reduction_sharding(
-    name, reduction_order, sharded_axes, unreduced_axes=(), out_sharding=None
-):
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    return
-  if (
-      reduction_order is not None
-      and out_sharding is not None
-      and (u_overlap := set(sharded_axes) & set(out_sharding.spec.unreduced))
-  ):
-    raise core.ShardingTypeError(
-        f'{name} with explicit reduction_order={reduction_order!r} cannot leave'
-        f' reduced mesh axes {sorted(u_overlap)} unreduced in'
-        f' out_sharding={out_sharding}; use reduction_order="unreduced".'
-    )
-  if not _is_ordered(reduction_order):
-    return
-  if sharded_axes:
-    axes_tup = tuple(dict.fromkeys(sharded_axes))
-    raise core.ShardingTypeError(
-        f'{name} with ordered reduction_order={reduction_order!r} cannot reduce'
-        f' across Explicit-sharded mesh axes {axes_tup};'
-        " use reduction_order='unordered', ro.tiled(..., outer=ro.ring(...)),"
-        ' or jax.sharding.reshard first.'
-    )
-  if unreduced_axes:
-    raise core.ShardingTypeError(
-        f'{name} with ordered reduction_order={reduction_order!r} cannot'
-        f' operate on unreduced mesh axes {sorted(unreduced_axes)}; reduce via'
-        ' jax.sharding.reshard first.'
-    )
-
-def _lower_ordered(ctx, order, linear_fn, intr_kw, *args):
-  if order is reduction_order_lib.ReductionOrder.linear:
-    fn = linear_fn
-  else:
-    if (impl := reduction_order_lib._INTRINSIC_IMPLS.get(order.name)) is None:
-      raise NotImplementedError(f"No XLA lowering registered for {order!r}")
-    fn = partial(impl, **intr_kw)
-  out_s = ctx.avals_out[0].sharding
-  # `_linear_dot` / intrinsic decompositions lower `dot_general` via broadcast +
-  # `mul`, where shared Explicit axes on free dims or `out_sharding` resharding
-  # would error in Explicit mode.
-  if (axes := out_s.mesh.explicit_axes):
-    fn = pjit.auto_axes(fn, out_sharding=out_s, axes=axes)
-  return mlir.lower_fun(fn, multiple_results=False)(ctx, *args)
-
-_UINT_BY_BITS = {8: np.uint8, 16: np.uint16, 32: np.uint32, 64: np.uint64}
-
-def _bitexact_view(x, prep, step=lambda z: z):
-  dt = x.dtype
-  if dtypes.issubdtype(dt, np.complexfloating):
-    re_f = _bitexact_view(real(x), prep, step)
-    im_f = _bitexact_view(imag(x), prep, step)
-    return lambda *a: complex(re_f(*a), im_f(*a))
-  if dtypes.issubdtype(dt, np.floating) and (u_dt := _UINT_BY_BITS.get(dtypes.itemsize_bits(dt))) is not None:
-    ux = prep(bitcast_convert_type(x, u_dt))
-    return lambda *a: bitcast_convert_type(optimization_barrier(step(ux, *a)), dt)
-  px = prep(x)
-  return lambda *a: step(px, *a)
-
-def _linear_dot(out_dtype, lhs, rhs, *, dimension_numbers):
-  from jax._src.lax import control_flow
-  (lc, rc), (lb, rb) = dimension_numbers
-  lf = tuple(i for i in range(lhs.ndim) if i not in lc and i not in lb)
-  rf = tuple(i for i in range(rhs.ndim) if i not in rc and i not in rb)
-  b_sh, lf_sh, rf_sh = (tuple(lhs.shape[i] for i in lb),
-                        tuple(lhs.shape[i] for i in lf), tuple(rhs.shape[i] for i in rf))
-  out_sh = b_sh + lf_sh + rf_sh
-  if (k := math.prod(lhs.shape[i] for i in lc)) == 0:
-    return full(out_sh, 0, out_dtype)
-  la_sh = (k, *b_sh, *lf_sh, *((1,) * len(rf)))
-  ra_sh = (k, *b_sh, *((1,) * len(lf)), *rf_sh)
-  bcast = lambda z, sh: broadcast_in_dim(z, sh, tuple(range(len(sh))))
-  sl = partial(slicing.dynamic_index_in_dim, keepdims=False, allow_negative_indices=False)
-  lhs_c, rhs_c = convert_element_type(lhs, out_dtype), convert_element_type(rhs, out_dtype)
-  if math.prod(out_sh) * k * np.dtype(out_dtype).itemsize <= 8192:
-    full_sh = (k, *out_sh)
-    la = _bitexact_view(lhs_c, lambda z: bcast(reshape(transpose(z, (*lc, *lb, *lf)), la_sh), full_sh))()
-    ra = _bitexact_view(rhs_c, lambda z: bcast(reshape(transpose(z, (*rc, *rb, *rf)), ra_sh), full_sh))()
-    return _linear_reduce(add, _get_sum_identity, optimization_barrier(mul(la, ra)), axes=(0,))
-  la_at = _bitexact_view(lhs_c, lambda z: reshape(transpose(z, (*lc, *lb, *lf)), la_sh), lambda z, i: bcast(sl(z, i), out_sh))
-  ra_at = _bitexact_view(rhs_c, lambda z: reshape(transpose(z, (*rc, *rb, *rf)), ra_sh), lambda z, i: bcast(sl(z, i), out_sh))
-  prod = lambda i: optimization_barrier(mul(la_at(i), ra_at(i)))
-  return control_flow.fori_loop(1, k, lambda i, acc: add(acc, prod(i)), prod(0))
-
 def _dot_general_lower(ctx, lhs, rhs, *, dimension_numbers,
                        precision, preferred_element_type: np.dtype | None,
                        out_sharding, reduction_order=None, platform: str = "default"):
-  if _is_ordered(reduction_order):
-    dt = ctx.avals_out[0].dtype
-    return _lower_ordered(
-        ctx, reduction_order,
-        partial(_linear_dot, dt, dimension_numbers=dimension_numbers),
-        dict(dimension_numbers=dimension_numbers, preferred_element_type=dt),
-        lhs, rhs)
+  reduction_order_lib.check_xla_lowering('dot_general', reduction_order)
   del preferred_element_type  # Implied by the output aval
   lhs, rhs, accumulation_aval, algorithm_kwarg = _handle_dot_precision(
       ctx, lhs, rhs, precision, platform
@@ -8885,14 +8765,7 @@ def _ragged_dot_general_sharding_rule(
       'All argument meshes must be the same or unspecified, but got'
       f' lhs mesh = {lhs.sharding.mesh}, rhs mesh = {rhs.sharding.mesh},'
       f' group_sizes mesh = {group_sizes.sharding.mesh}')
-  (lc, rc), _ = ragged_dot_dimension_numbers.dot_dimension_numbers
-  contract_axes = flatten_spec_no_none(
-      tuple(lhs.sharding.spec.partitions[i] for i in lc)
-      + tuple(rhs.sharding.spec.partitions[i] for i in rc))
-  # No out_sharding: ragged_dot_general has no unreduced rule, so unreduced
-  # out_shardings raise NotImplementedError instead.
-  _check_ordered_reduction_sharding(
-      'ragged_dot_general', reduction_order, contract_axes)
+  del reduction_order
 
   if out_sharding is None:
     raise NotImplementedError(
@@ -8909,23 +8782,10 @@ ragged_dot_general_p = standard_primitive(
     sharding_rule=_ragged_dot_general_sharding_rule,
 )
 
-
-def _ragged_dot_general_is_high(*avals, reduction_order=None, **_):
-  return not reduction_order_lib.is_leaf_order(reduction_order)
-ragged_dot_general_p.is_high = (  # type: ignore[method-assign]
-    _ragged_dot_general_is_high)
-
-
-def _ragged_dot_general_to_lojax(lhs, rhs, group_sizes, **params):
-  return _reduction_order.ragged_dot_general(lhs, rhs, group_sizes, **params)
-ragged_dot_general_p.to_lojax = (  # type: ignore[method-assign]
-    _ragged_dot_general_to_lojax)
 ad.defjvp(
     ragged_dot_general_p,
-    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(
-        g, y, gs, **_tangent_ro_kw(kw)),
-    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(
-        x, g, gs, **_tangent_ro_kw(kw)), None)
+    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(g, y, gs, **kw),
+    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(x, g, gs, **kw), None)
 ad.primitive_transposes[ragged_dot_general_p] = _ragged_dot_general_transpose_rule
 batching.fancy_primitive_batchers[ragged_dot_general_p] = _ragged_dot_general_batch_rule
 
@@ -9050,9 +8910,7 @@ def _ragged_dot_general_lower(
 ):
   if group_offset is not None:
     raise NotImplementedError('Unimplemented group_offset support.')
-  if _is_ordered(reduction_order):
-    raise NotImplementedError(
-        f'ragged_dot has no XLA lowering for {reduction_order=}.')
+  reduction_order_lib.check_xla_lowering('ragged_dot', reduction_order)
 
   if (platform == 'default' or
       not config.jax_ragged_dot_use_ragged_dot_instruction.value):
@@ -11224,16 +11082,12 @@ def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, r
   axes = frozenset(axes)
   natural_parts = tuple(s for i, s in enumerate(operand.sharding.spec.partitions)
                         if i not in axes)
-  reduced_axes_list = flatten_spec_no_none(
-      s for i, s in enumerate(operand.sharding.spec.partitions) if i in axes
-  )
-  _check_ordered_reduction_sharding(
-      'reduce', reduction_order, reduced_axes_list, out_sharding=out_sharding
-  )
+  del reduction_order
   if out_sharding is not None:
     assert isinstance(out_sharding, NamedSharding)
     if (forbidden_axes := config.no_collectives.value):
-      reduced_axes = set(reduced_axes_list)
+      reduced_axes = set(flatten_spec_no_none(
+          s for i, s in enumerate(operand.sharding.spec.partitions) if i in axes))
       for r in forbidden_axes:
         if r in reduced_axes and r not in out_sharding.spec.unreduced:
           raise core.ForbiddenCollectiveError(
@@ -11246,10 +11100,8 @@ def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, r
     return out_sharding
   return operand.sharding.update(spec=P(*natural_parts))
 
-def _reduce_op_unreduced_rule(operand, axes, out_sharding, out_kind, name,
-                              reduction_order=None):
+def _reduce_op_unreduced_rule(operand, axes, out_sharding, out_kind, name):
   in_u, _ = getu(operand, out_kind)
-  _check_ordered_reduction_sharding(name, reduction_order, (), in_u)
   if out_sharding is not None and out_sharding.spec.unreduced:  # explicit mode
     if out_sharding.spec.unreduced_kind is not out_kind:
       raise core.ShardingTypeError(
@@ -11277,9 +11129,9 @@ def _reduce_op_reduced_rule(operand, out_sharding, name):
   return getr(operand)
 
 def _reduce_sum_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
+  del reduction_order
   out_unreduced, kind = _reduce_op_unreduced_rule(
-      operand, axes, out_sharding, UnreducedKind.sum, 'reduce_sum',
-      reduction_order)
+      operand, axes, out_sharding, UnreducedKind.sum, 'reduce_sum')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_sum')
   return out_unreduced, out_reduced, kind
 
@@ -11294,12 +11146,11 @@ def _reduce_sum_dtype_rule(operand, *, axes, **_):
 
 def _reduce_op_batcher(
     prim, axis_data, batched_args, batch_dims, *, axes, **params):
-  order = params.get('reduction_order')
   bdim, = batch_dims
-  if bdim is not None and not reduction_order_lib.is_leaf_order(order):
+  if bdim is not None and (order := params.get('reduction_order')) is not None:
     out_bdim = bdim - sum(a < bdim for a in axes)
     old_out_ndim = batched_args[0].ndim - 1 - len(axes)
-    shifted = _reduction_order.shift_order_for_vmap(
+    shifted = reduction_order_lib.shift_order_for_vmap(
         order, out_bdim, old_out_ndim, bool(axes and axes[0] < bdim))
     params = params | {'reduction_order': shifted}
   return batching.reducer_batcher(
@@ -11307,10 +11158,6 @@ def _reduce_op_batcher(
 
 
 def _reduce_op_to_lojax(prim, hi_operand, *, axes, out_sharding, **params):
-  order = params.get('reduction_order')
-  if not reduction_order_lib.is_leaf_order(order):
-    return _reduction_order.reduce_op(
-        prim, hi_operand, axes, out_sharding, order)
   from jax._src import shard_map  # pyrefly: ignore[missing-import]
 
   in_aval = core.typeof(hi_operand)
@@ -11351,20 +11198,10 @@ reduce_sum_p = standard_primitive(
   vma_rule=partial(core.standard_vma_rule, 'reduce_sum'),
   ur_rule=_reduce_sum_ur_rule)
 
-_unreduced_is_high = lax_utils.unreduced_is_high('out_sharding')
-
-def _reduce_op_is_high(*avals, reduction_order=None, **params):
-  return (_unreduced_is_high(*avals, **params)
-          or not reduction_order_lib.is_leaf_order(reduction_order))
-
 ad.deflinear2(reduce_sum_p, _reduce_sum_transpose_rule)
-ad.defjvp(
-    reduce_sum_p,
-    lambda g, _, **kw: reduce_sum_p.bind(g, **_tangent_ro_kw(kw)),
-)
 batching.fancy_primitive_batchers[reduce_sum_p] = partial(
     _reduce_op_batcher, reduce_sum_p)
-reduce_sum_p.is_high = _reduce_op_is_high  # type: ignore
+reduce_sum_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_sum_p.to_lojax = partial(_reduce_op_to_lojax, reduce_sum_p)  # type: ignore
 
 def _reduce_prod_jvp_rule(primals, tangents, *, axes):
@@ -11397,9 +11234,9 @@ def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_o
   return div(reduce_sum(mul(g, location_indicators), axes), counts)
 
 def _reduce_max_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
+  del reduction_order
   out_unreduced, kind = _reduce_op_unreduced_rule(
-      operand, axes, out_sharding, UnreducedKind.max, 'reduce_max',
-      reduction_order)
+      operand, axes, out_sharding, UnreducedKind.max, 'reduce_max')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_max')
   return out_unreduced, out_reduced, kind
 
@@ -11411,7 +11248,7 @@ reduce_max_p = standard_primitive(
 ad.defjvp2(reduce_max_p, _reduce_chooser_jvp_rule)
 batching.fancy_primitive_batchers[reduce_max_p] = partial(
     _reduce_op_batcher, reduce_max_p)
-reduce_max_p.is_high = _reduce_op_is_high  # type: ignore
+reduce_max_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_max_p.to_lojax = partial(_reduce_op_to_lojax, reduce_max_p)  # type: ignore
 
 
@@ -11600,23 +11437,8 @@ reduce_xor_p = standard_primitive(
 batching.defreducer(reduce_xor_p)
 
 
-def _linear_reduce(op, unit_factory, x, *, axes):
-  if not axes:
-    return x
-  from jax._src.lax import control_flow
-  kept = tuple(i for i in range(x.ndim) if i not in axes)
-  kept_shape = tuple(x.shape[i] for i in kept)
-  if (k := math.prod(x.shape[a] for a in axes)) == 0:
-    return full(kept_shape, unit_factory(x.dtype), x.dtype)
-  sl = partial(slicing.dynamic_index_in_dim, keepdims=False, allow_negative_indices=False)
-  at = _bitexact_view(x, lambda z: reshape(transpose(z, (*axes, *kept)), (k, *kept_shape)), sl)
-  return control_flow.fori_loop(1, k, lambda i, acc: op(acc, at(i)), at(0))
-
 def _unary_reduce_lower(reducer, unit_factory, ctx, x, *, axes, **kwargs):
-  if _is_ordered(reduction_order := kwargs.get('reduction_order')):
-    s = reducer is hlo.AddOp
-    return _lower_ordered(ctx, reduction_order, partial(_linear_reduce, add if s else max, unit_factory, axes=axes),
-                          dict(axes=axes, op='sum' if s else 'max'), x)
+  reduction_order_lib.check_xla_lowering('reduce', kwargs.get('reduction_order'))
   (aval_in,), (aval_out,) = ctx.avals_in, ctx.avals_out
   if all(core.definitely_equal(aval_in.shape[a], 1) for a in axes):
     out = mlir.reshape(ctx, x, aval_out) if axes else x

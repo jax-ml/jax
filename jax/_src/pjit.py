@@ -2409,7 +2409,7 @@ def _peeled_axes(src_p, dst_p, added_u) -> tuple[Any, ...]:
 
 def _lower_shaped_reshard(
     lo_val, in_aval: core.ShapedArray, out_aval: core.ShapedArray,
-    concrete_mesh, reduction_order):
+    concrete_mesh):
   from jax._src import shard_map  # type: ignore
   from jax._src.lax import lax, parallel as lax_parallel, slicing as lax_slicing  # type: ignore
 
@@ -2471,12 +2471,7 @@ def _lower_shaped_reshard(
 
     red_axes = tuple(i for i, a in enumerate(src_u) if a in removed_u)
     rem_s = dst_s.update(spec=P(*dst_u, *dst_s.spec.partitions))
-    if reduction_order is not None:
-      lo_out = reduce_fn(
-          lo_val, axes=red_axes, out_sharding=rem_s,
-          reduction_order=reduction_order)  # type: ignore
-    else:
-      lo_out = reduce_fn(lo_val, axes=red_axes, out_sharding=rem_s)
+    lo_out = reduce_fn(lo_val, axes=red_axes, out_sharding=rem_s)
     return out_aval.raise_val(lo_out)
 
   new_u_pos, new_u = util.unzip2((i, a) for i, a in enumerate(dst_u)
@@ -2524,6 +2519,7 @@ def _lower_shaped_reshard(
 
 def _reshard_to_lojax(
     hi_val, *, dst_sharding, concrete_mesh, reduction_order):
+  reduction_order_lib.check_xla_lowering('reshard', reduction_order)
   in_aval = core.typeof(hi_val)
   out_aval = _reshard_abstract_eval(
       in_aval, dst_sharding=dst_sharding, concrete_mesh=concrete_mesh,
@@ -2532,8 +2528,7 @@ def _reshard_to_lojax(
       isinstance(out_aval, core.ShapedArray) and
       in_aval.sharding.spec.unreduced != out_aval.sharding.spec.unreduced):
     lo_val, = in_aval.lower_val(hi_val)
-    return _lower_shaped_reshard(
-        lo_val, in_aval, out_aval, concrete_mesh, reduction_order)
+    return _lower_shaped_reshard(lo_val, in_aval, out_aval, concrete_mesh)
   lo_vals = in_aval.lower_val(hi_val)
   lo_out_avals = out_aval.lo_ty()
   lo_outs = [reshard_p.bind(lo_val, dst_sharding=lo_out_aval.sharding,  # type: ignore
@@ -2591,35 +2586,10 @@ def _reshard_shaped_array(aval: core.ShapedArray, dst_sharding
   return out_aval.update(layout=out_layout)
 core.reshard_aval_handlers[core.ShapedArray] = _reshard_shaped_array
 
-def _check_reshard_reduction_order(
-    aval, out_aval, dst_sharding, reduction_order):
-  from jax._src.lax import lax  # type: ignore
-  in_u, out_u = aval.sharding.spec.unreduced, out_aval.sharding.spec.unreduced
-  if (not (removed_u := in_u - out_u) or out_u - in_u
-      or reduction_order is reduction_order_lib.ReductionOrder.unreduced):
-    raise core.ShardingTypeError(
-        f'reshard with reduction_order={reduction_order!r} must reduce'
-        f' unreduced axes; got {aval} -> {dst_sharding}.')
-  src_s, dst_s = aval.sharding, out_aval.sharding
-  u_kind = src_s.spec.unreduced_kind
-  if u_kind is UnreducedKind.min:
-    raise ValueError('reshard reduction_order is not supported for min.')
-  src_u = core.order_wrt_mesh(src_s.mesh, src_s.spec.unreduced)
-  dst_u = core.order_wrt_mesh(dst_s.mesh, dst_s.spec.unreduced)
-  red_axes = tuple(i for i, a in enumerate(src_u) if a in removed_u)
-  rem_s = dst_s.update(spec=P(*dst_u, *dst_s.spec.partitions))
-  prim = (lax.reduce_max_p if u_kind is UnreducedKind.max
-          else lax.reduce_sum_p)
-  prim.abstract_eval(
-      aval.lo_ty()[0], axes=red_axes, out_sharding=rem_s,
-      reduction_order=reduction_order)
-
 def _reshard_abstract_eval(
     aval, *, dst_sharding, concrete_mesh, reduction_order):
-  out_aval = core.reshard_aval(aval, dst_sharding)
-  if reduction_order is not None:
-    _check_reshard_reduction_order(aval, out_aval, dst_sharding, reduction_order)
-  return out_aval
+  del concrete_mesh, reduction_order
+  return core.reshard_aval(aval, dst_sharding)
 reshard_p.def_abstract_eval(_reshard_abstract_eval)
 
 def _reshard_impl(x, *, dst_sharding, concrete_mesh, reduction_order):
@@ -2665,6 +2635,7 @@ ad.primitive_linearizations[reshard_p] = _reshard_linearize
 
 def _reshard_transpose_fancy(
     ct, x, *, dst_sharding, concrete_mesh, reduction_order):
+  del reduction_order
   assert isinstance(x, ad.GradAccum)
   if type(ct) is ad.Zero or isinstance(x, ad.NullAccum):
     return
@@ -2953,10 +2924,8 @@ def _reshard_batcher(
     return out, None
   vmapped_dst_sharding = batching.get_sharding_for_vmap(
       axis_data, dst_sharding, d)
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    from jax._src.lax import _reduction_order  # type: ignore
-    reduction_order = _reduction_order.shift_order_for_vmap(
-        reduction_order, d, x.ndim - 1)
+  reduction_order = reduction_order_lib.shift_order_for_vmap(
+      reduction_order, d, x.ndim - 1)
   y = reshard_p.bind(x, dst_sharding=vmapped_dst_sharding,
                      concrete_mesh=concrete_mesh,
                      reduction_order=reduction_order)
