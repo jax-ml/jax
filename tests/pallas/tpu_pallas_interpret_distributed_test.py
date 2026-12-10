@@ -706,7 +706,7 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     mesh = jtu.create_mesh((num_devices,), ('x',))
     sharding = jax.sharding.NamedSharding(mesh, partition)
 
-    jax.set_mesh(mesh)
+    self.enter_context(jax.set_mesh(mesh))
 
     def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
       """Performs a barrier with neighbors on the global barrier semaphore.

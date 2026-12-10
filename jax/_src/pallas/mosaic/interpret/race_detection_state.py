@@ -32,7 +32,7 @@ def _is_empty_slice(slice_or_idx: slice | int):
   # NOTE: All slices here will have known size.
   start = int(slice_or_idx.start) if slice_or_idx.start is not None else 0
   stop = int(slice_or_idx.stop)
-  return start < stop
+  return start >= stop
 
 
 def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
@@ -42,9 +42,9 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
     slice_or_idx2 = slice(slice_or_idx2, slice_or_idx2 + 1)
 
   if slice_or_idx1 == slice(None):
-    return _is_empty_slice(slice_or_idx2)
+    return not _is_empty_slice(slice_or_idx2)
   if slice_or_idx2 == slice(None):
-    return _is_empty_slice(slice_or_idx1)
+    return not _is_empty_slice(slice_or_idx1)
 
   # TODO(jburnim): Handle non-zero steps.
   assert (slice_or_idx1.step == 1) or (slice_or_idx1.step is None)

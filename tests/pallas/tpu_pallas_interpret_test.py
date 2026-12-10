@@ -1792,6 +1792,10 @@ class InterpretTest(jtu.JaxTestCase):
       ('int_inside_slice', 4, slice(2, 8), True),
       ('int_outside_slice', 1, slice(2, 8), False),
       ('int_vs_zero_length', 2, slice(2, 2), False),
+      ('full_slice_both', slice(None), slice(None), True),
+      ('full_slice_vs_nonempty', slice(None), slice(2, 8), True),
+      ('full_slice_vs_zero_length', slice(None), slice(2, 2), False),
+      ('full_slice_vs_int', slice(None), 4, True),
   )
   def test_slices_overlap(self, s1, s2, expected):
     self.assertEqual(race_detection_state._slices_overlap(s1, s2), expected)
