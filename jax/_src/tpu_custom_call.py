@@ -73,6 +73,7 @@ ir_version_override: Callable[[], int | None] | None = None
 # We should also add a TODO to remove the conditional one month later.
 # TODO(slebedev): Bump to 19 after 2026-11-21.
 # TODO(praveenbatra): Bump to 21 after 2026-12-30.
+# TODO(slebedev): Bump to 22 after 2027-01-09.
 _FWD_COMPAT_VERSION = 15
 def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
   backend = ctx.module_context.get_backend(optional=True)
@@ -80,7 +81,7 @@ def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
     return _FWD_COMPAT_VERSION
   if ir_version_override is not None:
     return ir_version_override()
-  if not cloud_tpu_init.is_libtpu_at_least("0.0.54"):
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.55"):
     return 20
   return None
 
@@ -1030,7 +1031,7 @@ def lowered_as_tpu_kernel(
     # We hardcode a specific version both here and below, since this path is
     # only used by some internal tests that don't need serialization, but we do
     # need a concrete version on the module.
-    current_ir_version = 21
+    current_ir_version = 22
     try:
       pipeline = PassManager.parse(
           "builtin.module(mosaic-serde{serialize=true"
