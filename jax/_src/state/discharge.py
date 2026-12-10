@@ -829,21 +829,33 @@ def _default_initialization(x):
     value = math.nan
   return lax.full(x.shape, value, dtype)
 
-def _run_state_impl(*args: Any, jaxpr: core.Jaxpr,
-                    which_linear: tuple[bool, ...],
-                    is_initialized: tuple[bool, ...]):
-  del which_linear
-  discharged_closed_jaxpr = discharge_state(jaxpr)
-  discharged_jaxpr, consts = discharged_closed_jaxpr, discharged_closed_jaxpr.consts
+def _eval_discharged_state(discharged_jaxpr: core.Jaxpr,
+                           is_initialized: tuple[bool, ...], *args: Any):
   # Initialize the args that are not initialized.
   args_it = iter(args)
   args = tuple(
       next(args_it) if is_init else _default_initialization(var.aval)
       for is_init, var in zip(is_initialized, discharged_jaxpr.invars)
   )
-  return core.eval_jaxpr(discharged_jaxpr, consts, *args)
+  return core.eval_jaxpr(discharged_jaxpr, discharged_jaxpr.consts, *args)
+
+def _run_state_impl(*args: Any, jaxpr: core.Jaxpr,
+                    which_linear: tuple[bool, ...],
+                    is_initialized: tuple[bool, ...]):
+  del which_linear
+  return _eval_discharged_state(discharge_state(jaxpr), is_initialized, *args)
 run_state_p.def_impl(_run_state_impl)
 mlir.register_lowering(run_state_p, mlir.lower_fun(_run_state_impl))
+
+def _run_state_partition_rule(in_avals, out_avals, *, jaxpr, which_linear,
+                              is_initialized):
+  del which_linear
+  from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+  discharged = pxla.partition_jaxpr(discharge_state(jaxpr))
+  return mlir.partition_fun(
+      partial(_eval_discharged_state, discharged, is_initialized)
+  )(in_avals, out_avals)
+core.collective_rules[run_state_p] = _run_state_partition_rule
 
 def _run_state_abstract_eval(*avals: core.AbstractValue, jaxpr: core.Jaxpr,
                              which_linear: tuple[bool, ...],

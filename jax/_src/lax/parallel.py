@@ -2839,7 +2839,7 @@ def _raise_valueerror(name, arg, *, axes):
 core.pvary_p.def_impl(partial(_raise_valueerror, 'pvary'))
 mlir.register_lowering(
     core.pvary_p, lambda ctx, x, *, axes: [x])
-core.collective_rules[core.pvary_p] = _local_manual_collective_rule
+core.noop_partition_primitives.add(core.pvary_p)
 
 def _pvary_abstract_eval(aval, *, axes):
   _check_axis_names(axes, 'pvary', check_no_collectives=False)
@@ -3159,7 +3159,7 @@ preduced_p = core.Primitive('preduced')
 preduced_p.def_impl(partial(_raise_valueerror, 'preduced'))
 mlir.register_lowering(
     preduced_p, lambda ctx, x, *, axes: [x])
-core.collective_rules[preduced_p] = _local_manual_collective_rule
+core.noop_partition_primitives.add(preduced_p)
 
 def _preduced_abstract_eval(aval, *, axes):
   assert isinstance(axes, tuple)
@@ -3248,8 +3248,7 @@ core.reduced_vary_cast_p.def_impl(
     partial(_raise_valueerror, 'reduced_vary_cast'))
 mlir.register_lowering(
     core.reduced_vary_cast_p, lambda ctx, x, *, axes: [x])
-core.collective_rules[core.reduced_vary_cast_p] = (
-    _local_manual_collective_rule)
+core.noop_partition_primitives.add(core.reduced_vary_cast_p)
 
 def _reduced_vary_cast_abstract_eval(aval, *, axes):
   assert isinstance(axes, tuple)

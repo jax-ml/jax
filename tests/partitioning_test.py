@@ -2990,7 +2990,10 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
       expected = f_jit(arg)
 
-    self.assertIn('sdy.manual_computation', f_jit.lower(arg).as_text())
+    if arg_kind == 'float_arr':
+      self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
+    else:
+      self.assertIn('sdy.manual_computation', f_jit.lower(arg).as_text())
     out = f_jit(arg)
     out_leaves, out_treedef = jax.tree.flatten(out)
     exp_leaves, exp_treedef = jax.tree.flatten(expected)
@@ -3178,6 +3181,70 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     out = f(True, x)
     self.assertEqual(out.sharding, expected.sharding)
     self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_drops_noop_primitives(self, mesh):
+    x = jax.device_put(np.arange(2, dtype=np.float32), P(None))
+
+    def body(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'inner'))
+      v = lax.pcast(a, 'x', to='varying')
+      r = lax.pcast(a, 'x', to='reduced')
+      rv = lax.pcast(r, 'x', to='varying')
+      return v, r, rv
+
+    def f(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'outer'))
+      return jax.shard_map(
+          body,
+          in_specs=P(None),
+          out_specs=(P('x'), P(None, reduced={'x'}), P('x')),
+      )(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    self.assertLen(partitioned.eqns, 1)
+    self.assertEmpty(partitioned.eqns[0].params['jaxpr'].eqns)
+    v, r, rv = jax.jit(f)(x)
+    self.assertArraysEqual(v, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
+    self.assertArraysEqual(r, np.array([0.0, 1.0], dtype=np.float32))
+    self.assertArraysEqual(rv, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_jaxpr_drops_noop_primitives_partial_manual(self, mesh):
+    x = jax.device_put(
+        np.arange(4, dtype=np.float32).reshape(2, 2), P(None, 'y')
+    )
+
+    def body(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'inner'))
+      v = lax.pcast(a, 'x', to='varying')
+      r = lax.pcast(a, 'x', to='reduced')
+      rv = lax.pcast(r, 'x', to='varying')
+      return v, r, rv
+
+    def f(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'outer'))
+      return jax.shard_map(
+          body,
+          in_specs=P(None, None),
+          out_specs=(
+              P('x', None),
+              P(None, None, reduced={'x'}),
+              P('x', None),
+          ),
+          axis_names={'x'},
+      )(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    self.assertLen(partitioned.eqns, 1)
+    self.assertEmpty(partitioned.eqns[0].params['jaxpr'].eqns)
+    v, r, rv = jax.jit(f)(x)
+    expected_v = np.array(
+        [[0.0, 1.0], [2.0, 3.0], [0.0, 1.0], [2.0, 3.0]], dtype=np.float32
+    )
+    self.assertArraysEqual(v, expected_v)
+    self.assertArraysEqual(r, x)
+    self.assertArraysEqual(rv, expected_v)
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_result_info_and_xla_metadata_isolation(self, mesh):
@@ -3397,6 +3464,34 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     x = jax.device_put(np.array([0, 1, 2, 4], dtype=np.int32), P(None))
     out = jax.jit(jax.vmap(step))(x)
     self.assertArraysEqual(out, np.array([3, 3, 3, 4], dtype=np.int32))
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_discharges_run_state(self, mesh):
+    def stateful(x_ref):
+      x_ref[...] = x_ref[...] + np.float32(1.0)
+
+    def f(x):
+      return jax._src.state.discharge.run_state(stateful)(x)
+
+    x = jax.device_put(np.array([1.0, 2.0], dtype=np.float32), P('x'))
+    shmap_f = jax.shard_map(f, out_specs=P('x'))
+    part = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    shmap_part = pxla.partition_jaxpr(jax.make_jaxpr(shmap_f)(x))
+    self.assertNotIn('run_state', str(part))
+    self.assertNotIn('run_state', str(shmap_part))
+    self.assertArraysEqual(jax.jit(f)(x), np.array([2.0, 3.0], np.float32))
+    self.assertArraysEqual(jax.jit(shmap_f)(x), np.array([2.0, 3.0], np.float32))
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_drops_all_manual_reshard(self, mesh):
+    def per_shard(x):
+      return x.at[-1].set(True)
+
+    fn = jax.shard_map(per_shard, out_specs=P('x'))
+    x = jax.device_put(np.array([False, False, False, False]), P('x'))
+    part = pxla.partition_jaxpr(jax.make_jaxpr(fn)(x))
+    self.assertNotIn('reshard', str(part))
+    self.assertArraysEqual(jax.jit(fn)(x), np.array([False, True, False, True]))
 
 
 if __name__ == '__main__':
