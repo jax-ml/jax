@@ -26,6 +26,7 @@ import numpy as np
 from jax._src import api
 from jax._src import core
 from jax._src import config
+from jax._src import deprecations
 from jax._src.custom_derivatives import custom_jvp
 from jax._src.lax import lax
 from jax._src.lax import linalg as lax_linalg
@@ -1331,6 +1332,24 @@ def norm(x: ArrayLike, ord: int | str | float | None = None,
       raise ValueError(f"Improper number of axes for norm: {axis=}. Pass one axis to"
                        " compute a vector-norm, or two axes to compute a matrix-norm.")
 
+@api.jit(static_argnames=('mode',))
+def _qr(a: Array, mode: str = "reduced") -> Array | QRResult:
+  a, = promote_dtypes_inexact(a)
+  if mode == "raw":
+    a, taus = lax_linalg.geqrf(a)
+    return QRResult(a.mT, taus)
+  if mode in ("reduced", "r"):
+    full_matrices = False
+  elif mode == "complete":
+    full_matrices = True
+  else:
+    raise ValueError(f"Unsupported QR decomposition mode '{mode}'")
+  q, r = lax_linalg.qr(a, pivoting=False, full_matrices=full_matrices)
+  if mode == "r":
+    return r
+  return QRResult(q, r)
+
+
 @overload
 def qr(a: ArrayLike,
        mode: Literal["reduced", "complete", "raw", "full"] = "reduced",
@@ -1341,7 +1360,6 @@ def qr(a: ArrayLike, mode: Literal["r"]) -> Array: ...
 def qr(a: ArrayLike, mode: str) -> Array | QRResult: ...
 
 @export
-@api.jit(static_argnames=('mode',))
 def qr(a: ArrayLike, mode: str = "reduced") -> Array | QRResult:
   """Compute the QR decomposition of an array
 
@@ -1408,20 +1426,15 @@ def qr(a: ArrayLike, mode: str = "reduced") -> Array | QRResult:
     Array(True, dtype=bool)
   """
   a = ensure_arraylike("jnp.linalg.qr", a)
-  a, = promote_dtypes_inexact(a)
-  if mode == "raw":
-    a, taus = lax_linalg.geqrf(a)
-    return QRResult(a.mT, taus)
-  if mode in ("reduced", "r", "full"):
-    full_matrices = False
-  elif mode == "complete":
-    full_matrices = True
-  else:
-    raise ValueError(f"Unsupported QR decomposition mode '{mode}'")
-  q, r = lax_linalg.qr(a, pivoting=False, full_matrices=full_matrices)
-  if mode == "r":
-    return r
-  return QRResult(q, r)
+  if mode == "full":
+    # Deprecated 2026-12-09 (removed in NumPy 2.6)
+    deprecations.warn(
+        "jax-numpy-linalg-qr-mode-full",
+        "jnp.linalg.qr: mode='full' is deprecated in favor of mode='reduced'.",
+        stacklevel=2,
+    )
+    mode = "reduced"
+  return _qr(a, mode=mode)
 
 
 @export
