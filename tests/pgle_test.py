@@ -422,6 +422,13 @@ class PgleTest(jtu.JaxTestCase):
       barrier = pxla._pgle_device_barrier(tuple(jax.devices()))
       self.assertEqual(barrier().block_until_ready(), 0)
 
+  def testDeviceBarrierUnderTransferGuard(self):
+    # Creating the barrier buffer must not trigger a host-to-device guard error.
+    with jax.transfer_guard('disallow'):
+      barrier = pxla._pgle_device_barrier(tuple(jax.devices()))
+      out = barrier().block_until_ready()
+    self.assertEqual(out, 0)
+
   def testPassingFDOProfile(self):
     mesh = jtu.create_mesh((2,), ('x',))
 

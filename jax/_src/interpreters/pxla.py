@@ -353,8 +353,11 @@ def _pgle_device_barrier(devices: tuple[xc.Device, ...]):
   mesh = Mesh(np.array(devices, dtype=object), ('devices',))
   in_sharding = NamedSharding(mesh, P('devices'))
 
-  # The barrier has its own mesh, even if the caller set a different one.
-  with sharding_impls.set_mesh(mesh):
+  # The barrier has its own mesh, even if the caller set a different one, and
+  # allocates its input buffer under any active transfer guard (e.g.
+  # `jax.transfer_guard('disallow')`).
+  with (sharding_impls.set_mesh(mesh),
+        config.transfer_guard_host_to_device('allow')):
     x = array.make_array_from_callback(
         (len(devices),), in_sharding, lambda _: np.zeros((1,), np.int32))
     # Compiled ahead of time, so that it never goes through PGLE itself.

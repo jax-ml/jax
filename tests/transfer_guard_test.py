@@ -19,6 +19,7 @@ import threading
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax._src.interpreters import pxla
 import jax._src.test_util as jtu
 import jax.numpy as jnp
 import numpy as np
@@ -306,6 +307,13 @@ class TransferGuardTest(jtu.JaxTestCase):
     compiled = f.lower().compile()
     with jax.transfer_guard("disallow"):
       compiled()
+
+  def test_pgle_device_barrier_under_transfer_guard(self):
+    for level in ("disallow", "disallow_explicit"):
+      with jax.transfer_guard(level):
+        barrier = pxla._pgle_device_barrier(tuple(jax.devices()))
+        out = barrier().block_until_ready()
+      self.assertEqual(out, 0)
 
 
 if __name__ == "__main__":
