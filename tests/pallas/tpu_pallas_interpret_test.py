@@ -2238,6 +2238,51 @@ class InterpretTest(jtu.JaxTestCase):
       ):
         run_kernel(lut)
 
+  def test_tagged_barrier_semaphore_validation_errors(self):
+    def _run(kernel, compiler_params=None):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          compiler_params=compiler_params,
+          interpret=pltpu.InterpretParams(),
+      )()
+
+    def multi_tag_kernel(o_ref):
+      bar_a = pltpu.get_barrier_semaphore('tag_a')
+      bar_b = pltpu.get_barrier_semaphore('tag_b')
+      pl.semaphore_signal(bar_a, 1)
+      pl.semaphore_wait(bar_a, 1)
+      pl.semaphore_signal(bar_b, 1)
+      pl.semaphore_wait(bar_b, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'multiple distinct'):
+      _run(multi_tag_kernel)
+
+    def tagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore('tag_a')
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'Conflicting collective_id'):
+      _run(tagged_kernel, compiler_params=pltpu.CompilerParams(collective_id=0))
+
+    with config.jax_pallas_auto_assign_collective_ids('override'):
+      out = _run(
+          tagged_kernel,
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+      )
+    np.testing.assert_array_equal(out, jnp.zeros((8, 128), jnp.float32))
+
+    def untagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'collective_id has to be specified'):
+      _run(untagged_kernel)
 
 
 if __name__ == '__main__':

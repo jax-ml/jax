@@ -45,7 +45,7 @@ from jax._src.lib.mlir import ir
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
-from jax._src.pallas.mosaic import pallas_call_registration
+from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
@@ -7420,7 +7420,7 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
     # Two kernels sharing the 12 inner jit jaxprs.
     jaxpr1 = jax.make_jaxpr(lambda x: f(x) + 1)(x).jaxpr
     jaxpr2 = jax.make_jaxpr(lambda x: f(x) * 2)(x).jaxpr
-    extract = pallas_call_registration._extract_single_barrier_semaphore_tag
+    extract = mosaic_primitives._extract_single_barrier_semaphore_tag
     jax.clear_caches()
     with mock.patch.object(
         jax_core, 'subjaxprs', wraps=jax_core.subjaxprs
@@ -7432,6 +7432,21 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
       jax.clear_caches()
       self.assertEqual(extract(jaxpr2), 'tag')
       self.assertEqual(subjaxprs.call_count, 27)
+
+  def test_extract_tag_ignores_untagged_barrier_semaphore(self):
+    def f(x):
+      pltpu.get_barrier_semaphore()
+      pltpu.get_barrier_semaphore('tag')
+      return x
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    self.assertEqual(
+        mosaic_primitives._barrier_semaphore_tags(jaxpr), frozenset({'tag'})
+    )
+    self.assertEqual(
+        mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr), 'tag'
+    )
 
 
 @jtu.with_config(jax_pallas_auto_assign_collective_ids='yes')

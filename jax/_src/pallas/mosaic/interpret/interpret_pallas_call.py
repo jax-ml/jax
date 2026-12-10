@@ -1753,7 +1753,10 @@ def _interpret_jaxpr(
         out = []
 
       elif prim is mosaic_primitives.get_barrier_semaphore_p:
-        # TODO(rdyro): Support barrier semaphore tags in interpret mode.
+        if ctx.mosaic_params.collective_id is None:
+          raise ValueError(
+              'collective_id has to be specified when using a custom barrier.'
+          )
         token, out = callback.io_callback(
             get_barrier_semaphore,
             (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
@@ -2023,6 +2026,21 @@ def interpret_pallas_call(
     assert isinstance(compiler_params, mosaic_core.CompilerParams)
     mosaic_params = compiler_params
   del compiler_params
+
+  barrier_tag = mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr)
+  if barrier_tag is not None:
+    if (
+        mosaic_params.collective_id is not None
+        and config.jax_pallas_auto_assign_collective_ids.value != 'override'
+    ):
+      raise ValueError(
+          'Conflicting collective_id specified: CompilerParams has'
+          f' {mosaic_params.collective_id!r} but get_barrier_semaphore has'
+          f' {barrier_tag!r}. Specify only one.'
+      )
+    # TODO(jburnim): Map distinct tags to distinct negative collective_ids
+    # when we support interpreting multiple kernels together.
+    mosaic_params = mosaic_params.replace(collective_id=-1)
 
   if isinstance(mesh, mosaic_core.TensorCoreMesh):
     # As a convenience for users, if we are interpreting a pl.core_map over a

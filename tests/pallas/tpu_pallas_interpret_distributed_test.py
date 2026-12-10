@@ -1346,6 +1346,39 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     res = sharded_fn(src)
     res.block_until_ready()
 
+  def test_tagged_barrier_semaphore(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+    src = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices)
+    )
+
+    def tagged_kernel(x_ref, o_ref):
+      my_id = lax.axis_index("x")
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      bar = pltpu.get_barrier_semaphore("barrier_tag")
+      pl.semaphore_signal(bar, 1, device_id=(right,))
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = x_ref[...]
+
+    pallas_fn = pl.pallas_call(
+        tagged_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    sharded = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    np.testing.assert_array_equal(sharded(src), src)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
