@@ -17,11 +17,19 @@ message MosaicGpuKernelProto {
   int32 smem_bytes = 10;
   int32 cluster_size = 11;
   repeated int64 xla_replica_ids = 12;
-  repeated bool symmetric_memory_parameters = 13;
+  repeated bool symmetric_memory_parameters = 13 [deprecated = true];
   bool uses_xla_collective_metadata = 14;
   bool skip_device_barrier = 15;
   optional int64 collective_id = 16;
   bool uses_pdl = 17;
+
+  enum ParameterMemoryMode {
+    PARAMETER_MEMORY_MODE_UNSPECIFIED = 0;
+    PARAMETER_MEMORY_MODE_LOCAL = 1;
+    PARAMETER_MEMORY_MODE_PEER = 2;
+    PARAMETER_MEMORY_MODE_SYMMETRIC = 3;
+  }
+  repeated ParameterMemoryMode parameter_memory_modes = 18;
 
   reserved 6;
   reserved "init_func_name";

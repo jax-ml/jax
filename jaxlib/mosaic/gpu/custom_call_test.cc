@@ -359,6 +359,100 @@ TEST_F(CustomCallTest, MetadataCopiedWhenBufferAddressChanges) {
   }
 }
 
+void ExpectLocalBufferSkipsMetadataRecopy(
+    xla::PjRtLoadedExecutable* executable) {
+  // Keep `held_result` alive so the next execution allocates a new output
+  // buffer address. Because buffer 0 is marked local, its address is not
+  // exchanged in collective metadata and the second run skips the copy.
+  std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> held_result;
+  {
+    InfoLogCollector collector;
+    std::vector<xla::PjRtBuffer*> no_buffers;
+    ASSERT_OK_AND_ASSIGN(held_result,
+                         executable->Execute({no_buffers}, /*options=*/{}));
+    ASSERT_THAT(held_result, SizeIs(1));
+    ASSERT_THAT(held_result[0], SizeIs(1));
+    EXPECT_THAT(held_result[0][0]->GetReadyFuture().Await(), IsOk());
+    std::vector<std::string> logs = collector.Stop();
+    EXPECT_THAT(logs, Contains(HasSubstr(kMetadataCopiedMessage)).Times(1));
+    EXPECT_THAT(logs, Not(Contains(HasSubstr("found peer [0] address"))));
+  }
+
+  {
+    InfoLogCollector collector;
+    EXPECT_THAT(ExecuteSync(executable), IsOk());
+    std::vector<std::string> logs = collector.Stop();
+    EXPECT_THAT(logs, Contains(HasSubstr(kMetadataSkippedMessage)).Times(1));
+    EXPECT_THAT(logs, Not(Contains(HasSubstr(kMetadataCopiedMessage))));
+  }
+}
+
+TEST_F(CustomCallTest, LocalParameterSkipsPeerAddressAndMetadataRecopy) {
+  std::string module_str = TestMGPUHloModule(
+      "uses_xla_collective_metadata = true, xla_replica_ids = \"0\", "
+      "parameter_memory_modes = \"1\"");
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       xla::ParseAndReturnUnverifiedModule(module_str));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                       xla::GetXlaPjrtGpuClient(/*options=*/{}));
+
+  SetVLogLevel("custom_call", 7);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(xla::XlaComputation(module->ToProto()),
+                             /*options=*/{}));
+  ExpectLocalBufferSkipsMetadataRecopy(executable.get());
+}
+
+TEST_F(CustomCallTest, SerializationPreservesLocalParameterMode) {
+  std::string kernel_hash = "serdes_local_mode_hash_012345678";
+  std::string module_str = TestMGPUHloModule(
+      "uses_xla_collective_metadata = true, xla_replica_ids = \"0\", "
+      "parameter_memory_modes = \"1\", "
+      "skip_device_barrier = true, collective_id = 0");
+  module_str = absl::StrReplaceAll(
+      module_str, {{"6f8a2b1d5e9c0f4a3b7d8e2c1a6b0f9e", kernel_hash}});
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       xla::ParseAndReturnUnverifiedModule(module_str));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                       xla::GetXlaPjrtGpuClient(/*options=*/{}));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> executable,
+      client->CompileAndLoad(xla::XlaComputation(module->ToProto()),
+                             xla::CompileOptions()));
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       executable->GetExecutable()->SerializeExecutable());
+
+  MosaicGpuClearKernelCache();
+  SetVLogLevel("custom_call", 7);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> deserialized,
+      client->LoadSerializedExecutable(serialized, std::nullopt, {}));
+  ExpectLocalBufferSkipsMetadataRecopy(deserialized.get());
+}
+
+TEST_F(CustomCallTest, InvalidParameterMemoryModesRejected) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                       xla::GetXlaPjrtGpuClient(/*options=*/{}));
+
+  for (absl::string_view bad_value : {"1,2", "0", "4"}) {
+    std::string module_str = TestMGPUHloModule(absl::StrCat(
+        "uses_xla_collective_metadata = true, xla_replica_ids = \"0\", "
+        "parameter_memory_modes = \"",
+        bad_value, "\""));
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         xla::ParseAndReturnUnverifiedModule(module_str));
+    auto status_or_exec = client->CompileAndLoad(
+        xla::XlaComputation(module->ToProto()), /*options=*/{});
+    EXPECT_FALSE(status_or_exec.ok()) << "Expected failure for: " << bad_value;
+  }
+}
+
 // This property is desirable for forward compatibility.
 TEST_F(CustomCallTest, IgnoresUnknownAttributes) {
   std::string module_str = TestMGPUHloModule("unknown_attribute = 1");
