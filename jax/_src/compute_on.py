@@ -51,13 +51,34 @@ def extend_compute_type(c_type: str | None):
   finally:
     config.compute_on_context_manager.set_local(prev)
 
-
 def _check_valid(c_type: str):
   if (c_type not in {'device_host', 'device', 'tpu_sparsecore'}
       and not c_type.startswith("gpu_stream:")):
     raise ValueError(
         f'Invalid compute type {c_type}. Current supported values '
         'are `device_host`, `device`, `tpu_sparsecore`, and `gpu_stream:#`.')
+
+
+def _normalize_gpu_stream_compute_type(compiler_options):
+  opts = compiler_options if isinstance(compiler_options, dict) else {}
+  selectors = [k for k in ("locality_domain", "stream_id") if k in opts]
+  if len(selectors) != 1:
+    raise ValueError(
+        "compute_type='gpu_stream' requires exactly one of `stream_id` or "
+        "`locality_domain` in compiler_options.")
+  selector = selectors[0]
+  if "localize_workspaces" in opts and selector != "locality_domain":
+    raise ValueError("`localize_workspaces` requires `locality_domain`.")
+
+  remaining = {k: v for k, v in opts.items()
+               if k not in (selector, "localize_workspaces")}
+  localize_workspaces = bool(opts.get("localize_workspaces", False))
+  prefix = "locality_domain:" if selector == "locality_domain" else ""
+  return (
+      f"gpu_stream:{prefix}{opts[selector]}",
+      remaining or None,
+      localize_workspaces,
+  )
 
 
 def compute_on(f=None, *, compute_type, out_memory_spaces, is_async=False,
@@ -73,6 +94,11 @@ def _compute_on(f, *, compute_type, out_memory_spaces, is_async,
                 compiler_options):
   if not isinstance(compute_type, str):
     raise TypeError("`compute_on`'s compute_type argument must be a string.")
+  localize_workspaces = False
+  if compute_type == "gpu_stream":
+    compute_type, compiler_options, localize_workspaces = (
+        _normalize_gpu_stream_compute_type(compiler_options)
+    )
   _check_valid(compute_type)
   if is_async and compute_type != 'tpu_sparsecore':
     raise NotImplementedError(
@@ -84,7 +110,15 @@ def _compute_on(f, *, compute_type, out_memory_spaces, is_async,
     dbg = debug_info('compute_on', f, args, kwargs)
     args_flat, in_tree = tracing_registry.flatten((args, kwargs))
     in_avals = tuple(core.shaped_abstractify(x) for x in args_flat)
-    with extend_compute_type(compute_type):
+    # Locality-domain execution is represented by the non-inlineable call
+    # boundary emitted below. Propagating the annotation into the body would
+    # create nested locality annotations, which XLA currently rejects.
+    body_compute_type = (
+        None if compute_type.startswith("gpu_stream:locality_domain:")
+        else compute_type
+    )
+
+    with extend_compute_type(body_compute_type):
       jaxpr, out_avals = pe.trace_to_jaxpr(
           f, ft.treedef_args_to_ft(in_tree, in_avals), dbg)
       out_tree = out_avals.tree
@@ -118,7 +152,8 @@ def _compute_on(f, *, compute_type, out_memory_spaces, is_async,
     outs_flat = compute_on_p.bind(
         *consts, *args_flat, jaxpr=jaxpr, compute_type=compute_type,
         out_memory_spaces=tuple(out_memory_spaces_flat),
-        is_async=is_async, compiler_options_json=compiler_options_json)
+        is_async=is_async, localize_workspaces=localize_workspaces,
+        compiler_options_json=compiler_options_json)
     return tree_unflatten(out_tree, outs_flat)
 
   return wrapped
@@ -127,19 +162,21 @@ compute_on_p = core.Primitive('compute_on')
 compute_on_p.multiple_results = True
 
 def _compute_on_impl(*args, jaxpr, compute_type, out_memory_spaces, is_async,
-                     compiler_options_json):
+                     localize_workspaces, compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True is only supported under jax.jit.')
   return dispatch.apply_primitive(
       compute_on_p, *args, jaxpr=jaxpr, compute_type=compute_type,
       out_memory_spaces=out_memory_spaces, is_async=is_async,
+      localize_workspaces=localize_workspaces,
       compiler_options_json=compiler_options_json)
 compute_on_p.def_impl(_compute_on_impl)
 
 
 def _compute_on_abstract_eval(*in_avals, jaxpr, compute_type, out_memory_spaces,
-                              is_async, compiler_options_json):
+                              is_async, localize_workspaces,
+                              compiler_options_json):
   out_avals = [a.update(memory_space=s) if isinstance(a, core.ShapedArray)
                else a for a, s in zip(jaxpr.out_avals, out_memory_spaces)]
   if is_async:
@@ -150,7 +187,8 @@ compute_on_p.def_effectful_abstract_eval(_compute_on_abstract_eval)
 
 
 def _compute_on_lowering(ctx, *args, jaxpr, compute_type, out_memory_spaces,
-                         is_async, compiler_options_json):
+                         is_async, localize_workspaces,
+                         compiler_options_json):
   if dispatch.jaxpr_has_primitive(jaxpr, 'compute_on'):
     raise ValueError("Nesting `compute_on` with different compute types is "
                      "not allowed.")
@@ -174,13 +212,15 @@ def _compute_on_lowering(ctx, *args, jaxpr, compute_type, out_memory_spaces,
   dict_attr: dict[str, ir.Attribute]
   if compute_type.startswith("gpu_stream:"):
     dict_attr = {
-        "_xla_stream_annotation": ir.StringAttr.get(compute_type.split(":")[1]),
+        "_xla_stream_annotation": ir.StringAttr.get(compute_type.split(":", 1)[1]),
         "inlineable": ir.StringAttr.get("false"),
     }
   else:
     ctype = mlir.map_compute_type(compute_type)
     dict_attr = {"_xla_compute_type": ir.StringAttr.get(ctype)}
 
+  if localize_workspaces:
+    dict_attr["_xla_localize_workspaces"] = ir.StringAttr.get("true")
   if compiler_options_json is not None:
     dict_attr |= {'backend_config': ir.StringAttr.get(compiler_options_json)}
   elif compute_type in {'device', 'tpu_sparsecore'}:
@@ -225,7 +265,8 @@ core.collective_rules[compute_on_p] = _compute_on_partition_rule
 
 
 def _compute_on_batcher(axis_data, vals_in, dims_in, *, jaxpr, compute_type,
-                        out_memory_spaces, is_async, compiler_options_json):
+                        out_memory_spaces, is_async, localize_workspaces,
+                        compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True does not support vmap.')
@@ -234,13 +275,15 @@ def _compute_on_batcher(axis_data, vals_in, dims_in, *, jaxpr, compute_type,
                            compute_type=compute_type,
                            out_memory_spaces=out_memory_spaces,
                            is_async=is_async,
+                           localize_workspaces=localize_workspaces,
                            compiler_options_json=compiler_options_json)
   return outs, dims_out
 batching.fancy_primitive_batchers[compute_on_p] = _compute_on_batcher
 
 
 def _compute_on_jvp(primals, tangents, *, jaxpr, compute_type,
-                    out_memory_spaces, is_async, compiler_options_json):
+                    out_memory_spaces, is_async, localize_workspaces,
+                    compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True does not support jvp.')
@@ -252,6 +295,7 @@ def _compute_on_jvp(primals, tangents, *, jaxpr, compute_type,
   outs = compute_on_p.bind(*primals, *nz_tangents, jaxpr=jaxpr_jvp,
                            compute_type=compute_type,
                            out_memory_spaces=spaces_jvp, is_async=is_async,
+                           localize_workspaces=localize_workspaces,
                            compiler_options_json=compiler_options_json)
   primals_out, nz_tangents_out = outs[:len(out_nzs)], outs[len(out_nzs):]
   nz_outs = iter(nz_tangents_out)
@@ -263,7 +307,8 @@ ad.primitive_jvps[compute_on_p] = _compute_on_jvp
 
 
 def _compute_on_lin(is_vjp, nzs, *primals, jaxpr, compute_type,
-                    out_memory_spaces, is_async, compiler_options_json):
+                    out_memory_spaces, is_async, localize_workspaces,
+                    compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True does not support linearize/vjp/grad.')
@@ -299,6 +344,7 @@ def _compute_on_lin(is_vjp, nzs, *primals, jaxpr, compute_type,
                         jaxpr=tangent_jaxpr, compute_type=compute_type,
                         out_memory_spaces=tangent_out_mem_spaces,
                         is_async=is_async,
+                        localize_workspaces=localize_workspaces,
                         compiler_options_json=compiler_options_json)
     nz_outs_ = iter(nz_outs)
     outs = [next(nz_outs_) if nz else ad.Zero(a)
@@ -310,6 +356,7 @@ def _compute_on_lin(is_vjp, nzs, *primals, jaxpr, compute_type,
   ans = compute_on_p.bind(*primals, jaxpr=primal_jaxpr, compute_type=compute_type,
                           out_memory_spaces=primal_out_mem_spaces,
                           is_async=is_async,
+                          localize_workspaces=localize_workspaces,
                           compiler_options_json=compiler_options_json)
   ans = subs_list(out_fwd, ans, ans)
   ans = subs_list(in_fwd, primals, ans)
@@ -322,7 +369,7 @@ ad.primitive_linearizations[compute_on_p] = _compute_on_lin
 
 def _compute_on_partial_eval(trace: pe.JaxprTrace, *in_tracers, jaxpr,
                              compute_type, out_memory_spaces, is_async,
-                             compiler_options_json):
+                             localize_workspaces, compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True does not support partial evaluation.')
@@ -344,6 +391,7 @@ def _compute_on_partial_eval(trace: pe.JaxprTrace, *in_tracers, jaxpr,
   known_params = dict(jaxpr=known_jaxpr, compute_type=compute_type,
                       out_memory_spaces=known_out_memory_spaces,
                       is_async=is_async,
+                      localize_workspaces=localize_workspaces,
                       compiler_options_json=compiler_options_json)
 
   known_inputs = [pv.get_known() for pv in in_pvals if pv.is_known()]
@@ -360,7 +408,8 @@ def _compute_on_partial_eval(trace: pe.JaxprTrace, *in_tracers, jaxpr,
   unknown_params = dict(
       jaxpr=unknown_jaxpr, compute_type=compute_type,
       out_memory_spaces=keep_where(out_memory_spaces, unknown_outs),
-      is_async=is_async, compiler_options_json=compiler_options_json)
+      is_async=is_async, localize_workspaces=localize_workspaces,
+      compiler_options_json=compiler_options_json)
 
   unknown_tracers_in = [*residual_tracers,
                         *(t for t in in_tracers if not t.pval.is_known())]
@@ -434,7 +483,8 @@ def _transpose_jaxpr(jaxpr, in_tree, in_avals, specs):
   return trans_jaxpr, cell.out_tree  # pyrefly: ignore[missing-attribute]
 
 def _compute_on_transpose(cts_in, *args, jaxpr, compute_type,
-                          out_memory_spaces, is_async, compiler_options_json):
+                          out_memory_spaces, is_async, localize_workspaces,
+                          compiler_options_json):
   if is_async:
     raise NotImplementedError(
         'compute_on with is_async=True does not support transpose.')
@@ -452,6 +502,7 @@ def _compute_on_transpose(cts_in, *args, jaxpr, compute_type,
                            compute_type=compute_type,
                            out_memory_spaces=trans_spaces,
                            is_async=is_async,
+                           localize_workspaces=localize_workspaces,
                            compiler_options_json=compiler_options_json)
   cts_out, logs = tree_unflatten(out_tree, outs)
   for x, ct in zip(args, cts_out):
@@ -462,7 +513,8 @@ ad.fancy_transposes[compute_on_p] = _compute_on_transpose
 
 
 def _compute_on_to_lojax(*hi_args, jaxpr, compute_type, out_memory_spaces,
-                         is_async, compiler_options_json):
+                         is_async, localize_workspaces,
+                         compiler_options_json):
   if is_async and any(a.is_high for a in jaxpr.out_avals):
     raise NotImplementedError(
         'compute_on with is_async=True does not support high-level outputs.')
@@ -476,6 +528,7 @@ def _compute_on_to_lojax(*hi_args, jaxpr, compute_type, out_memory_spaces,
   all_outs = compute_on_p.bind(*lo_args, jaxpr=lo_jaxpr,
                                compute_type=compute_type,
                                out_memory_spaces=lo_spaces, is_async=is_async,
+                               localize_workspaces=localize_workspaces,
                                compiler_options_json=compiler_options_json)
   lo_outs = out_avals.update(all_outs)
   return [a.raise_val2(y) for a, y in zip(jaxpr.out_avals, lo_outs.unpack())]
