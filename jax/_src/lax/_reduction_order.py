@@ -61,6 +61,9 @@ def shift_order_for_vmap(
 ) -> ro.Order:
   rec = lambda o, b=out_bdim, n=old_out_ndim: shift_order_for_vmap(
       o, b, n, shift_inner)
+  def shift(c: ro.Coord) -> ro.Coord:
+    ax = util.canonicalize_axis(c.axis, old_out_ndim)
+    return ro.Coord(ax + int(out_bdim <= ax), c.stride, c.size)
   match order:
     case ro.Ring(d, ax) if ax is not None:
       oax = util.canonicalize_axis(ax, old_out_ndim)
@@ -72,6 +75,12 @@ def shift_order_for_vmap(
     case ro.Tile(t, inner, outer, sp, pad):
       in_ord = rec(inner, out_bdim + int(shift_inner), old_out_ndim + 1)
       return ro.Tile(t, in_ord, rec(outer), sp, pad)
+    case ro.Cut(dom, thresh, lo, hi):
+      return ro.Cut(shift(dom), thresh, rec(lo), rec(hi))
+    case ro.Rot(m, dest, walk, offset, body):
+      return ro.Rot(m, shift(dest), walk, offset, rec(body))
+    case ro.Swap(m, a, b, body):
+      return ro.Swap(m, a, b, rec(body))
     case _:
       return order
 
@@ -101,6 +110,8 @@ def _eval_reduce(
         raise ValueError(
             "Ring reduction order is not supported for reduce_max.")
       return _eval_ring(x, ax, out_s, order)
+    case ro.Cut() | ro.Rot() | ro.Swap():
+      raise NotImplementedError(f"{type(order).__name__} has no JAX lowering.")
     case ro.ReductionOrder.unreduced:
       _check_unreduced_step(core.typeof(x), ax, out_s, op_name)
       return reduce_fn(x, (ax,), out_sharding=out_s)
@@ -139,6 +150,8 @@ def _eval_dot(
     case ro.Ring():
       tiled = ro.Tile(1, ro.ReductionOrder.linear, order, ro.Split.block, None)
       return _eval_dot(a, b, ca, cb, lb, rb, precision, pref_dt, out_s, tiled)
+    case ro.Cut() | ro.Rot() | ro.Swap():
+      raise NotImplementedError(f"{type(order).__name__} has no JAX lowering.")
     case ro.ReductionOrder.unreduced:
       _check_unreduced_step(core.typeof(a), ca, out_s, "dot_general")
       _check_unreduced_step(core.typeof(b), cb, out_s, "dot_general")
@@ -433,6 +446,8 @@ def _eval_ragged_dot(
     case ro.Ring():
       return rec(a, b, ro.Tile(1, ro.ReductionOrder.linear, order,
                                ro.Split.block, None))
+    case ro.Cut() | ro.Rot() | ro.Swap():
+      raise NotImplementedError(f"{type(order).__name__} has no JAX lowering.")
     case _:
       dnums = lax.RaggedDotDimensionNumbers(
           (((ca,), (cb,)), (lb, rb)), lr, rg)

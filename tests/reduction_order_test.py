@@ -441,9 +441,6 @@ class ReductionOrderTest(jtu.JaxTestCase):
       lambda a, _: lax.reduce_sum(a, (-1,), reduction_order=ro.tiled(4)),
       lambda a, _: lax.reduce_max(a, (0, 1), reduction_order=ro.padded(8)),
       lambda a, b: lax.dot(a, b, reduction_order=ro.tiled(4, pad=None)),
-      lambda a, _: jax.make_jaxpr(
-          lambda z: lax.reduce_sum(
-              z, (1,), reduction_order=ro.tiled(4, pad=None)))(a),
       lambda a, _: jnp.sum(a, axis=1, reduction_order=ro.padded(-4)),
   )
   def test_invalid_composite_orders_raise(self, fn):

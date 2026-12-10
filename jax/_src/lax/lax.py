@@ -7885,20 +7885,6 @@ dot_general_p = standard_primitive(
 )
 
 
-def _wrap_reduction_order_abstract_eval(prim):
-  # Composite reduction orders raise their (sharding) type errors at trace
-  # time: abstract_eval traces the same `to_lojax` lowering that runs later.
-  base_ae = prim.abstract_eval
-  def abstract_eval(*avals, **params):
-    out = base_ae(*avals, **params)
-    if not reduction_order_lib.is_leaf_order(params.get('reduction_order')):
-      dbg = api_util.debug_info(prim.name, prim.to_lojax, avals, {})
-      pe.abstract_eval_fun(prim.to_lojax, *avals, debug_info=dbg, **params)
-    return out
-  prim.def_effectful_abstract_eval(abstract_eval)
-_wrap_reduction_order_abstract_eval(dot_general_p)
-
-
 def _dot_general_is_high(
     *avals, out_sharding=None, reduction_order=None, **__):
   return ((out_sharding is not None and bool(out_sharding.spec.unreduced))
@@ -8922,7 +8908,6 @@ ragged_dot_general_p = standard_primitive(
     vma_rule=partial(core.standard_vma_rule, 'ragged_dot'),
     sharding_rule=_ragged_dot_general_sharding_rule,
 )
-_wrap_reduction_order_abstract_eval(ragged_dot_general_p)
 
 
 def _ragged_dot_general_is_high(*avals, reduction_order=None, **_):
@@ -11307,8 +11292,8 @@ def _reduce_sum_dtype_rule(operand, *, axes, **_):
                      "allowed when jax_allow_f16_reductions=False.")
   return dt
 
-def _reduce_sum_batcher(
-    axis_data, batched_args, batch_dims, *, axes, **params):
+def _reduce_op_batcher(
+    prim, axis_data, batched_args, batch_dims, *, axes, **params):
   order = params.get('reduction_order')
   bdim, = batch_dims
   if bdim is not None and not reduction_order_lib.is_leaf_order(order):
@@ -11318,7 +11303,7 @@ def _reduce_sum_batcher(
         order, out_bdim, old_out_ndim, bool(axes and axes[0] < bdim))
     params = params | {'reduction_order': shifted}
   return batching.reducer_batcher(
-      reduce_sum_p, axis_data, batched_args, batch_dims, axes=axes, **params)
+      prim, axis_data, batched_args, batch_dims, axes=axes, **params)
 
 
 def _reduce_op_to_lojax(prim, hi_operand, *, axes, out_sharding, **params):
@@ -11377,7 +11362,8 @@ ad.defjvp(
     reduce_sum_p,
     lambda g, _, **kw: reduce_sum_p.bind(g, **_tangent_ro_kw(kw)),
 )
-batching.fancy_primitive_batchers[reduce_sum_p] = _reduce_sum_batcher
+batching.fancy_primitive_batchers[reduce_sum_p] = partial(
+    _reduce_op_batcher, reduce_sum_p)
 reduce_sum_p.is_high = _reduce_op_is_high  # type: ignore
 reduce_sum_p.to_lojax = partial(_reduce_op_to_lojax, reduce_sum_p)  # type: ignore
 
@@ -11423,11 +11409,10 @@ reduce_max_p = standard_primitive(
     vma_rule=partial(core.standard_vma_rule, 'reduce_max'),
     ur_rule=_reduce_max_ur_rule)
 ad.defjvp2(reduce_max_p, _reduce_chooser_jvp_rule)
-batching.defreducer(reduce_max_p)
+batching.fancy_primitive_batchers[reduce_max_p] = partial(
+    _reduce_op_batcher, reduce_max_p)
 reduce_max_p.is_high = _reduce_op_is_high  # type: ignore
 reduce_max_p.to_lojax = partial(_reduce_op_to_lojax, reduce_max_p)  # type: ignore
-_wrap_reduction_order_abstract_eval(reduce_sum_p)
-_wrap_reduction_order_abstract_eval(reduce_max_p)
 
 
 def _reduce_min_ur_rule(operand, *, axes, out_sharding):

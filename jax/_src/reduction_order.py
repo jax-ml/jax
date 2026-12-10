@@ -142,7 +142,52 @@ class Ring:
     object.__setattr__(self, "direction", direction)
 
 
-Order = LeafOrder | Tile | Pad | Cast | Ring
+@dataclass(frozen=True)
+class Coord:
+  axis: int
+  stride: int
+  size: int
+
+
+@dataclass(frozen=True)
+class Cut:
+  dom: Coord
+  thresh: int
+  lo: OrderLike = ReductionOrder.linear
+  hi: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    object.__setattr__(self, "lo", normalize_order(self.lo))
+    object.__setattr__(self, "hi", normalize_order(self.hi))
+
+
+@dataclass(frozen=True)
+class Rot:
+  in_stride: int
+  dest: Coord
+  walk: RingDirection | tuple[int, ...] = RingDir.asc
+  offset: int = 1
+  order: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    if not isinstance(self.walk, tuple):
+      walk = _coerce_enum(self.walk, RingDir, _RING_DIR_STRS, "walk")
+      object.__setattr__(self, "walk", walk)
+    object.__setattr__(self, "order", normalize_order(self.order))
+
+
+@dataclass(frozen=True)
+class Swap:
+  in_stride: int
+  a: int
+  b: int
+  order: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    object.__setattr__(self, "order", normalize_order(self.order))
+
+
+Order = LeafOrder | Tile | Pad | Cast | Ring | Cut | Rot | Swap
 OrderLike = Order | Literal["unordered", "linear", "unreduced"]
 
 tiled = Tile
@@ -191,7 +236,8 @@ def is_leaf_order(order: Any) -> bool:
 
 def normalize_order(order: Any) -> Order:
   if order is None or isinstance(
-      order, (ReductionOrder, Intrinsic, Unordered, Tile, Pad, Cast, Ring)
+      order, (ReductionOrder, Intrinsic, Unordered, Tile, Pad, Cast, Ring,
+              Cut, Rot, Swap)
   ):
     return order
   if isinstance(order, str) and (res := _REDUCTION_ORDER_STRS.get(order)):

@@ -474,12 +474,11 @@ class ReductionOrderShardingTest(jtu.JaxTestCase):
       jax.eval_shape(lambda x, y, s: rd(x, y, s, out_s=u_s,
                                         reduction_order="unreduced"), a, b, gs)
     with self.assertRaisesRegex(NotImplementedError, "unreduced"):
-      jax.eval_shape(lambda x, y, s: rd(x, y, s, reduction_order="unreduced"),
-                     a, b, gs)
+      jax.jit(lambda x, y, s: rd(x, y, s, reduction_order="unreduced"))(
+          a, b, gs)
     tiled_u = ro.tiled(8, "linear", "unreduced")
     with self.assertRaisesRegex(NotImplementedError, "unreduced"):
-      jax.eval_shape(lambda x, y, s: rd(x, y, s, reduction_order=tiled_u),
-                     a, b, gs)
+      jax.jit(lambda x, y, s: rd(x, y, s, reduction_order=tiled_u))(a, b, gs)
 
     order = ro.tiled(8, "linear", ro.ring("asc"))
     ring = lambda x, y, s: rd(x, y, s, out_s=P("dp", "tp"),
