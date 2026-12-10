@@ -23,6 +23,7 @@ import os
 import pathlib
 import re
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 
 try:
@@ -165,8 +166,24 @@ import jaxlib.gpu_linalg as gpu_linalg  # noqa: F401
 import jaxlib.gpu_rnn as gpu_rnn  # noqa: F401
 import jaxlib.gpu_triton as gpu_triton  # noqa: F401
 
-import jaxlib.mosaic.python.mosaic_gpu as mosaic_gpu_dialect  # noqa: F401
-import jaxlib.thunky.python.thunky as thunky_dialect  # noqa: F401
+if TYPE_CHECKING:
+  import jaxlib.mosaic.python.mosaic_gpu as mosaic_gpu_dialect  # noqa: F401
+  import jaxlib.thunky.python.thunky as thunky_dialect  # noqa: F401
+else:
+  _LAZY_JAXLIB_SUBMODULES = {
+      'mosaic_gpu_dialect': 'mosaic.python.mosaic_gpu',
+      'thunky_dialect': 'thunky.python.thunky',
+  }
+
+  def __getattr__(name: str) -> ModuleType:
+    if (submodule := _LAZY_JAXLIB_SUBMODULES.get(name)) is not None:
+      module = importlib.import_module(f'{jaxlib.__name__}.{submodule}')
+      return globals().setdefault(name, module)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+  def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_JAXLIB_SUBMODULES.keys())
+
 
 import jaxlib.mosaic.python.tpu as tpu  # noqa: F401
 
