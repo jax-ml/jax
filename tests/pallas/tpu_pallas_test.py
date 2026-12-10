@@ -2956,6 +2956,90 @@ class PallasCallTest(ptu.PallasTPUTest):
         y_active, np.array([9, 26, 6, 14, 6, 14], dtype=np.int32)
     )
 
+  def test_bool_loop_carry(self):
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128) - 512
+    n = jnp.array([3], jnp.int32)
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    ]
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=in_specs,
+    )
+    def f_pl_loop(x_ref, n_ref, out_ref):
+      x = x_ref[...]
+
+      @pl.loop(0, n_ref[0], init_carry=x > 0)
+      def mask(i, mask):
+        return ~mask
+
+      out_ref[...] = jnp.where(mask, x, 0)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=in_specs,
+    )
+    def f_fori_loop(x_ref, n_ref, out_ref):
+      x = x_ref[...]
+      mask = lax.fori_loop(0, n_ref[0], lambda i, mask: ~mask, x > 0)
+      out_ref[...] = jnp.where(mask, x, 0)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=in_specs,
+    )
+    def f_while_loop(x_ref, n_ref, out_ref):
+      x = x_ref[...]
+      _, mask = lax.while_loop(
+          lambda c: c[0] < n_ref[0],
+          lambda c: (c[0] + 1, ~c[1]),
+          (0, x > 0),
+      )
+      out_ref[...] = jnp.where(mask, x, 0)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=in_specs,
+    )
+    def f_while_loop_scalar_bool_carry(x_ref, n_ref, out_ref):
+      x = x_ref[...]
+      _, mask, _ = lax.while_loop(
+          lambda c: (c[0] < n_ref[0]) & c[2],
+          lambda c: (c[0] + 1, ~c[1], c[0] < 1),
+          (0, x > 0, jnp.bool_(True)),
+      )
+      out_ref[...] = jnp.where(mask, x, 0)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=in_specs,
+    )
+    def f_int32_control(x_ref, n_ref, out_ref):
+      x = x_ref[...]
+      flag = lax.fori_loop(
+          0, n_ref[0], lambda i, flag: 1 - flag, jnp.where(x > 0, 1, 0)
+      )
+      out_ref[...] = jnp.where(flag == 1, x, 0)
+
+    # The mask is inverted three times, so it ends up as x <= 0.
+    expected = jnp.where(x <= 0, x, 0)
+    np.testing.assert_array_equal(f_pl_loop(x, n), expected)
+    np.testing.assert_array_equal(f_fori_loop(x, n), expected)
+    np.testing.assert_array_equal(f_while_loop(x, n), expected)
+    np.testing.assert_array_equal(f_int32_control(x, n), expected)
+    # The scalar-bool while loop inverts the mask twice, so it ends up
+    # as x > 0.
+    np.testing.assert_array_equal(
+        f_while_loop_scalar_bool_carry(x, n), jnp.where(x > 0, x, 0)
+    )
+
   @jtu.thread_unsafe_test()  # Patches ``sys.stdout``.
   def test_arg_name_locs(self):
     @functools.partial(
