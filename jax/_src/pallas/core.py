@@ -1864,18 +1864,13 @@ def core_map(
       and dict format. The space will be core-local unless the memory space type
       is specified to be shared (e.g., VMEM_SHARED).
   """
-  interpret = (
-      config.pallas_tpu_interpret_mode_context_manager.value or interpret)
-
   def wrapped(f: Callable):
     from jax._src.pallas import mpmd
     mpmd._mpmd_map(
         [(mesh, f)],
         scratch_types=scratch_shapes,
         compiler_params=compiler_params,
-        interpret=(
-            config.pallas_tpu_interpret_mode_context_manager.value or interpret
-        ),
+        interpret=interpret,
         debug=debug,
         cost_estimate=cost_estimate,
         name=name or util.fun_name(f),
