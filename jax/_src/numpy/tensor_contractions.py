@@ -22,7 +22,6 @@ import numpy as np
 
 from jax._src import api
 from jax._src import core
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src.lax import lax
 from jax._src.numpy import ufuncs
@@ -34,38 +33,9 @@ from jax._src.util import canonicalize_axis, set_module
 
 export = set_module('jax.numpy')
 
+@export
 @api.jit(static_argnames=('precision', 'preferred_element_type', 'out_sharding', 'reduction_order'),
          inline=api.Inline.JAX_EARLY)
-def _dot(a: Array, b: Array, *,
-         precision: lax.PrecisionLike = None,
-         preferred_element_type: DTypeLike | None = None,
-         out_sharding=None, reduction_order=None) -> Array:
-  if preferred_element_type is None:
-    preferred_element_type, output_weak_type = dtypes.result_type(
-        a, b, return_weak_type_flag=True)
-  else:
-    preferred_element_type = dtypes.check_and_canonicalize_user_dtype(
-        preferred_element_type, "dot")
-    output_weak_type = False
-
-  batch_dims = ((), ())
-  a_ndim, b_ndim = np.ndim(a), np.ndim(b)
-  if a_ndim == 0 or b_ndim == 0:
-    contract_dims: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
-  else:
-    if b_ndim == 1:
-      contract_dims = ((a_ndim - 1,), (0,))
-    else:
-      contract_dims = ((a_ndim - 1,), (b_ndim - 2,))
-  result = lax.dot_general(a, b, dimension_numbers=(contract_dims, batch_dims),
-                           precision=precision,
-                           preferred_element_type=preferred_element_type,
-                           out_sharding=out_sharding, reduction_order=reduction_order)
-  return lax._convert_element_type(result, preferred_element_type,
-                                   output_weak_type)
-
-
-@export
 def dot(a: ArrayLike, b: ArrayLike, *,
         precision: lax.PrecisionLike = None,
         preferred_element_type: DTypeLike | None = None,
@@ -80,12 +50,6 @@ def dot(a: ArrayLike, b: ArrayLike, *,
     :func:`jax.numpy.multiply`, while the result of ``matmul`` is an error.
   - if ``a`` and ``b`` have more than 2 dimensions, the batch indices are
     stacked rather than broadcast.
-
-  .. note::
-    Calling ``jnp.dot`` when ``a.ndim >= 2`` and ``b.ndim > 2`` is deprecated
-    (following NumPy 2.6). Use :func:`jax.numpy.tensordot` with
-    ``axes=(-1, -2)`` to preserve the stacking behavior, or
-    :func:`jax.numpy.matmul` for batched matrix multiplication.
 
   Args:
     a: first input array, of shape ``(*a_batch, N)``.
@@ -129,31 +93,40 @@ def dot(a: ArrayLike, b: ArrayLike, *,
            [ 96, 114,  62],
            [ 61,  78,  95]], dtype=int32)
 
-    For higher-dimensional matrix products, batch dimensions are stacked
-    (deprecated), whereas in :func:`~jax.numpy.matmul` they are broadcast.
-    For example:
+    For higher-dimensional matrix products, batch dimensions are stacked, whereas
+    in :func:`~jax.numpy.matmul` they are broadcast. For example:
 
     >>> a = jnp.zeros((3, 2, 4))
     >>> b = jnp.zeros((3, 4, 1))
-    >>> jnp.dot(a, b).shape  # doctest: +SKIP
+    >>> jnp.dot(a, b).shape
     (3, 2, 3, 1)
     >>> jnp.matmul(a, b).shape
     (3, 2, 1)
   """
   a, b = util.ensure_arraylike("dot", a, b)
-  if a.ndim >= 2 and b.ndim > 2:
-    # Deprecated 2026-12-09 (following NumPy 2.6)
-    deprecations.warn(
-        "jax-numpy-dot-ndim",
-        f"jnp.dot received arrays with {a.ndim=} >= 2 and {b.ndim=} > 2, "
-        "which is deprecated following NumPy 2.6. Use jnp.tensordot(a, b, axes=(-1, -2)) "
-        "to preserve the current behavior, or jnp.matmul(a, b) for batched matrix multiplication.",
-        stacklevel=2,
-    )
-  return _dot(
-      a, b, precision=precision,
-      preferred_element_type=preferred_element_type,
-      out_sharding=out_sharding, reduction_order=reduction_order)
+  if preferred_element_type is None:
+    preferred_element_type, output_weak_type = dtypes.result_type(
+        a, b, return_weak_type_flag=True)
+  else:
+    preferred_element_type = dtypes.check_and_canonicalize_user_dtype(
+        preferred_element_type, "dot")
+    output_weak_type = False
+
+  batch_dims = ((), ())
+  a_ndim, b_ndim = np.ndim(a), np.ndim(b)
+  if a_ndim == 0 or b_ndim == 0:
+    contract_dims: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
+  else:
+    if b_ndim == 1:
+      contract_dims = ((a_ndim - 1,), (0,))
+    else:
+      contract_dims = ((a_ndim - 1,), (b_ndim - 2,))
+  result = lax.dot_general(a, b, dimension_numbers=(contract_dims, batch_dims),
+                           precision=precision,
+                           preferred_element_type=preferred_element_type,
+                           out_sharding=out_sharding, reduction_order=reduction_order)
+  return lax._convert_element_type(result, preferred_element_type,
+                                   output_weak_type)
 
 
 @export
