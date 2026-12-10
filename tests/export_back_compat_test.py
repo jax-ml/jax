@@ -28,7 +28,7 @@ import numpy as np
 import jax
 from jax import lax
 from jax._src.export import _export
-from jax._src.lib import cpu_math, cuda_math, gpu_solver
+from jax._src.lib import cuda_math, gpu_solver
 
 from jax._src.internal_test_util import export_back_compat_test_util as bctu
 
@@ -971,8 +971,6 @@ class CompatTest(bctu.CompatTestBase):
       dict(testcase_name=f"_dtype={dtype_name}", dtype_name=dtype_name)
       for dtype_name in ("f32", "f64"))
   def test_cpu_lgamma(self, dtype_name):
-    if cpu_math is None:
-      self.skipTest("Test requires jaxlib with cpu._math")
     if not config.enable_x64.value and dtype_name == "f64":
       self.skipTest("Test disabled for x32 mode")
     data = self.load_testdata(cpu_lgamma.data_2026_10_26[dtype_name])
@@ -983,8 +981,6 @@ class CompatTest(bctu.CompatTestBase):
       dict(testcase_name=f"_dtype={dtype_name}", dtype_name=dtype_name)
       for dtype_name in ("f32", "f64"))
   def test_cpu_digamma(self, dtype_name):
-    if cpu_math is None:
-      self.skipTest("Test requires jaxlib with cpu._math")
     if not config.enable_x64.value and dtype_name == "f64":
       self.skipTest("Test disabled for x32 mode")
     data = self.load_testdata(cpu_digamma.data_2026_10_26[dtype_name])

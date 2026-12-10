@@ -129,11 +129,7 @@ else:
 from jaxlib._jax import ffi as ffi  # noqa: F401
 import jaxlib.plugin_support as plugin_support
 import jaxlib.cpu_sparse as cpu_sparse  # noqa: F401
-cpu_math: ModuleType | None
-try:
-  import jaxlib.cpu._math as cpu_math  # noqa: F401
-except ImportError:
-  cpu_math = None
+import jaxlib.cpu._math as cpu_math  # noqa: F401
 cuda_math: ModuleType | None = plugin_support.import_from_plugin('cuda', '_math')
 hip_math: ModuleType | None = plugin_support.import_from_plugin('rocm', '_math')
 

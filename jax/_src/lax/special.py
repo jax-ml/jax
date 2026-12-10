@@ -56,10 +56,9 @@ from jax._src.lib import cpu_math, cuda_math, hip_math
 from jax._src.lib.mlir.dialects import chlo
 from jax._src.typing import Array, ArrayLike
 
-if cpu_math is not None:
-  for _name, _value in cpu_math.registrations().items():
-    ffi.register_ffi_target(_name, _value, platform='cpu', api_version=1)
-    ffi.register_ffi_target_as_batch_partitionable(_name)
+for _name, _value in cpu_math.registrations().items():
+  ffi.register_ffi_target(_name, _value, platform='cpu', api_version=1)
+  ffi.register_ffi_target_as_batch_partitionable(_name)
 for _platform, _plugin_math in (('CUDA', cuda_math), ('ROCM', hip_math)):
   if _plugin_math is not None:
     for _name, _value in _plugin_math.registrations().items():
@@ -731,23 +730,11 @@ lgamma_p = standard_unop(_float, 'lgamma')
 ad.defjvp(lgamma_p, lambda g, x: mul(g, digamma(x)))
 mlir.register_lowering(lgamma_p, _lgamma_lowering, inline=False)
 mlir.register_lowering(lgamma_p, _gpu_lgamma_lowering, platform='gpu', inline=False)
-# TODO(phawkins): Make this unconditional after jax 0.12.1 is released.
-if cpu_math is not None:
-  mlir.register_lowering(
-      lgamma_p,
-      _unary_math_ffi_lowering('cpu_lgamma_ffi', _cpu_lgamma_lowering),
-      platform='cpu',
-  )
-else:
-  # Only CPU uses XLA_LATE; XLA:GPU does not inline XLA_LATE calls (turning each
-  # op inside into a separate kernel), and XLA:TPU's late CallInliner hits
-  # tile-layout mismatches inside fused loops.
-  mlir.register_lowering(
-      lgamma_p,
-      _cpu_lgamma_lowering,
-      platform='cpu',
-      inline=core.Inline.XLA_LATE,
-  )
+mlir.register_lowering(
+    lgamma_p,
+    _unary_math_ffi_lowering('cpu_lgamma_ffi', _cpu_lgamma_lowering),
+    platform='cpu',
+)
 if cuda_math is not None:
   mlir.register_lowering(
       lgamma_p,
@@ -795,20 +782,11 @@ mlir.register_lowering(digamma_p, _digamma_lowering, inline=False)
 mlir.register_lowering(
     digamma_p, _gpu_digamma_lowering, platform='gpu', inline=False
 )
-# TODO(phawkins): Make this unconditional after jax 0.12.1 is released.
-if cpu_math is not None:
-  mlir.register_lowering(
-      digamma_p,
-      _unary_math_ffi_lowering('cpu_digamma_ffi', _cpu_digamma_lowering),
-      platform='cpu',
-  )
-else:
-  mlir.register_lowering(
-      digamma_p,
-      _cpu_digamma_lowering,
-      platform='cpu',
-      inline=core.Inline.XLA_LATE,
-  )
+mlir.register_lowering(
+    digamma_p,
+    _unary_math_ffi_lowering('cpu_digamma_ffi', _cpu_digamma_lowering),
+    platform='cpu',
+)
 if cuda_math is not None:
   mlir.register_lowering(
       digamma_p,

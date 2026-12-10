@@ -8273,11 +8273,6 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
   @parameterized.parameters((False,), (True,))
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_tcgen05_commit_arrive_commit_a_read_only(self, collective):
-    # TODO(bchetioui): remove this check once minimum jaxlib version is >= 0.12.1.
-    if self.is_wg_semantics() and not hasattr(
-        mgpu.dialect.TcGen05CommitArriveOp, "commit_a_read_only"
-    ):
-      self.skipTest("Test requires jaxlib >= 0.12.1")
     in_dtype = jnp.float16
     out_dtype = jnp.float32
     num_ctas = 2 if collective else 1
