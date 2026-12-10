@@ -794,10 +794,8 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   num_consts, num_carry = len(const_nz), len(init_nz)
   num_ys = len(jaxpr.out_avals) - num_carry
   carry_nz = init_nz
-  c_ok, k_ok, xs_ok = ft_in.update(
-      [not isinstance(x, np.ndarray) for x in primals_in]).unpack()
-  allow_fwds = [True] * len(jaxpr.consts) + list(
-      ft.pack((c_ok, k_ok.map(lambda _: False), xs_ok)))
+  allow_fwds = ([True] * (len(jaxpr.consts) + num_consts) +
+                [False] * num_carry + [True] * len(xs_nz))
   for _ in range(1 + num_carry):
     nzs = const_nz + carry_nz + xs_nz
     primal_jaxpr, out_tree, nzs_out, in_fwd_res, tangent_jaxpr = \
@@ -821,8 +819,7 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   # loop-invariant hoisting treatment instead, and carries change every
   # iteration.)
   fwds = pe._jaxpr_forwarding(primal_jaxpr)
-  in_fwd_sres = [f if f is not None and f >= num_consts + num_carry and
-                 not isinstance(primals_in[f], np.ndarray) else None
+  in_fwd_sres = [f if f is not None and f >= num_consts + num_carry else None
                  for f in fwds[num_primals_out + len(ures_out_avals):]]
   primal_jaxpr = pe.prune_closed_jaxpr_outputs(
       primal_jaxpr, [True] * (num_primals_out + len(ures_out_avals))
@@ -938,10 +935,8 @@ def _scan_partial_eval(trace, *tracers, reverse: bool,
   # promotes at least one carry to unknown. We need at most len(carry)
   # iterations to decide carry_uk, plus one to prepare the jaxpr.
   carry_uk = init_uk
-  # Don't allow forwarding from the carry or numpy.ndarrays.
-  c_ok, k_ok, xs_ok = ft_in.update(
-      [not isinstance(t.pval.get_known(), np.ndarray) for t in tracers]).unpack()
-  fwd = list(ft.pack((c_ok, k_ok.map(lambda _: False), xs_ok)))
+  # Don't allow forwarding from the carry.
+  fwd = [True] * num_consts + [False] * num_carry + [True] * len(xs_uk)
   for _ in range(1 + len(carry_uk)):
     unknowns = const_uk + carry_uk + xs_uk
     jaxpr_known, jaxpr_unknown, out_uk, res_avals, in_fwd_res = \
