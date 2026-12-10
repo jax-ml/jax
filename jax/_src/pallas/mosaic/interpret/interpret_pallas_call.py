@@ -453,8 +453,8 @@ def _allocate_buffer(
       buffer_id == local_core_id_to_buffer_id[local_core_id_int]
       for buffer_id in local_core_id_to_buffer_id.values()
   )
-  # TODO(jburnim): Raise an error if buffer_id is too big for int16.
-  return token, np.int16(local_core_id_to_buffer_id[local_core_id_int])
+  # TODO(jburnim): Raise an error if buffer_id is too big for int32.
+  return token, np.int32(local_core_id_to_buffer_id[local_core_id_int])
 
 
 def _call_allocate_buffer(
@@ -479,7 +479,7 @@ def _call_allocate_buffer(
       functools.partial(
           _allocate_buffer, padded_shape=padded_shape, source_info=source_info
       ),
-      (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+      (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int32)),
       token,
       device_id,
       local_core_id,
@@ -574,14 +574,10 @@ def _allocate_semaphores(
       for semaphore_id in global_core_id_to_semaphore_id.values()
   )
 
-  # NOTE: For now, we use a relatively uncommon datatype (int16) for
-  # semaphore (and buffer) IDs, so these values are more easily identifiable
-  # in kernels.
-  #
-  # TODO(jburnim): Raise an error if any IDs are too big for int16.
+  # TODO(jburnim): Raise an error if any IDs are too big for int32.
   semaphore_id = global_core_id_to_semaphore_id[global_core_id]
   return token, np.arange(
-      semaphore_id, semaphore_id + num_semaphores, dtype=np.int16
+      semaphore_id, semaphore_id + num_semaphores, dtype=np.int32
   ).reshape(shape)
 
 
@@ -617,7 +613,7 @@ def get_barrier_semaphore(token, device_id, collective_id):
   collective_id = int(collective_id)
   shared_memory = _get_shared_memory()
   shared_memory.guarantee_semaphore_with_fixed_id(collective_id)
-  return token, np.int16(collective_id)
+  return token, np.int32(collective_id)
 
 
 def _to_int(x: int | Array | None) -> int | None:
@@ -1331,7 +1327,7 @@ class InterpretContext:
   mesh: pallas_core.Mesh | None
   axis_sizes: dict[str, int]
   axis_indices: dict[jax_core.AxisName, int | Array]
-  device_id: int
+  device_id: Any
   local_core_id: int
   mosaic_params: mosaic_core.CompilerParams
   interpret_params: InterpretParams
@@ -1443,6 +1439,10 @@ def _interpret_jaxpr(
         # not produce.
         out = []
 
+      elif prim is mosaic_primitives.touch_p:
+        # Scheduling barriers have no runtime effect in interpret mode.
+        out = []
+
       elif prim is mosaic_primitives.prng_random_bits_p:
         # TODO(jburnim): Implement this properly?
         out = jnp.zeros(eqn.params['shape'], jnp.int32)
@@ -1529,7 +1529,7 @@ def _interpret_jaxpr(
             token, alloc = callback.io_callback(
                 _allocate_semaphores,
                 (TOKEN_SHAPE_DTYPE,
-                 jax.ShapeDtypeStruct(v.aval.shape, jnp.int16)),
+                 jax.ShapeDtypeStruct(v.aval.shape, jnp.int32)),
                 token,
                 ctx.device_id,
                 ctx.local_core_id,
@@ -1759,7 +1759,7 @@ def _interpret_jaxpr(
           )
         token, out = callback.io_callback(
             get_barrier_semaphore,
-            (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+            (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int32)),
             token,
             ctx.device_id,
             ctx.mosaic_params.collective_id,
@@ -2195,7 +2195,7 @@ def interpret_pallas_call(
     if memory_space is _SEMAPHORE:
       token, sem_id = callback.io_callback(
           _allocate_semaphores,
-          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct(aval.shape, jnp.int16)),  # pyrefly: ignore[missing-attribute]
+          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct(aval.shape, jnp.int32)),  # pyrefly: ignore[missing-attribute]
           token,
           device_id,
           None,  # local_core_id
@@ -2231,7 +2231,7 @@ def interpret_pallas_call(
       )
       kernel_buffer_ids.append(buf_id)
 
-  if mosaic_params.collective_id is None:
+  if mosaic_params.collective_id is None and not mosaic_params.skip_device_barrier:
     # The kernel doesn't specify its own barrier semaphore, so we do a global
     # barrier before running the first iteration of the kernel.
     token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
