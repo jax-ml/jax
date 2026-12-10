@@ -6683,3 +6683,31 @@ def _matmul_pop_fifo_lowering_rule(
       ),
       mxu_index,
   )
+
+
+@register_lowering_rule(
+    tpu_primitives.sfence_p, kernel_types=[tpu_core.CoreType.TC]
+)
+def _sfence_lowering_rule(ctx: LoweringRuleContext):
+  """Lower `sfence_p` to a scoped SMEM `tpu.wait_dma2` emitting `tc:sfence`."""
+  kernel_type = ctx.lowering_context.kernel_type
+  region = tpu.RegionOp(())
+  with ir.InsertionPoint(region.body):
+    sem_memspace = _memory_space_to_mosaic_attribute(SEMAPHORE, kernel_type)
+    sem_type = ir.MemRefType.get(
+        (), ir.Type.parse("!tpu.dma_semaphore"), memory_space=sem_memspace
+    )
+    sem = tpu.sem_alloc(sem_type)
+    i32 = ir.IntegerType.get_signless(32)
+    vmem_space = _memory_space_to_mosaic_attribute(VMEM, kernel_type)
+    smem_space = _memory_space_to_mosaic_attribute(SMEM, kernel_type)
+    src = memref.alloca(
+        ir.MemRefType.get((1, 128), i32, memory_space=vmem_space), [], []
+    )
+    dst = memref.alloca(
+        ir.MemRefType.get((1, 128), i32, memory_space=smem_space), [], []
+    )
+    tpu.enqueue_dma(source=src, target=dst, target_semaphore=sem)
+    tpu.wait_dma2(sem, src, dst)
+    tpu.yield_([])
+  return []
