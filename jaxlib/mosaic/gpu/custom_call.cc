@@ -45,7 +45,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -1157,7 +1156,7 @@ CustomCallResources::Deserialize(absl::string_view data) {
             return CreateAndInitJIT(
                 llvm::MemoryBuffer::getMemBuffer(kernel_proto.object_file(),
                                                  "kernel"),
-                std::move(host_func_name), kernel_proto.is_nvshmem_used(),
+                std::move(host_func_name), /*is_nvshmem_used=*/false,
                 kernel_proto.is_multimem_used(), kernel_proto.uses_pdl(),
                 std::move(gpu_binary), std::move(kernel_name), smem_bytes,
                 cluster_size);
@@ -1521,16 +1520,6 @@ absl::Status MosaicGpuInitialize(
     // If the kernel does not use collective metadata, we can skip the
     // initialization.
     return absl::OkStatus();
-  }
-
-  const char* xla_flags = getenv("XLA_FLAGS");
-  if (xla_flags &&
-      absl::StrContains(xla_flags, "xla_gpu_experimental_enable_nvshmem") &&
-      !absl::StrContains(xla_flags,
-                         "xla_gpu_experimental_enable_nvshmem=false")) {
-    return absl::InvalidArgumentError(
-        "If you're using a single-process for multiple devices, you should "
-        "remove --xla_gpu_experimental_enable_nvshmem from your XLA flags.");
   }
 
   if (stream == nullptr || collective_params == nullptr ||

@@ -137,25 +137,6 @@ else:
     )
 
 
-def is_nvshmem_available():
-  try:
-    nvshmem_bc_path = os.environ["MOSAIC_GPU_NVSHMEM_BC_PATH"]
-  except KeyError:
-    return False
-  if nvshmem_so_path := os.environ.get("MOSAIC_GPU_NVSHMEM_SO_PATH", ""):
-    try:
-      # This both ensures that the file exists, and it populates the dlopen
-      # cache, helping XLA find the library even if the RPATH is not right...
-      ctypes.CDLL(nvshmem_so_path)
-    except OSError:
-      return False
-  xla_flags = os.environ.get("XLA_FLAGS", "")
-  return (
-      os.path.exists(nvshmem_bc_path)
-      and "--xla_gpu_experimental_enable_nvshmem" in xla_flags
-  )
-
-
 def is_single_process_multi_device_topology():
   return (jax.device_count() > 1
           and jax.device_count() == jax.local_device_count())
@@ -317,11 +298,8 @@ def _mosaic_gpu_lowering_rule(
 
   frontend_attributes: dict[str, ir.Attribute] = {}
 
-  # If NVSHMEM is available it will be used by default, otherwise we will use
-  # collective metadata.
-  if is_multi_device_module and (
-      is_single_process_multi_device_topology() or not is_nvshmem_available()
-  ):
+  # Multi-device modules use XLA collective metadata.
+  if is_multi_device_module:
     backend_config["xla_replica_ids"] = ir.StringAttr.get(
         ",".join(map(str, replica_ids))
     )
@@ -1043,14 +1021,7 @@ def _lower_as_gpu_kernel(
       num_peers = 0
       num_params = 0
 
-      if (
-          jax_mesh is not None
-          and jax_mesh.size > 1
-          and (
-              is_single_process_multi_device_topology()
-              or not is_nvshmem_available()
-          )
-      ):
+      if jax_mesh is not None and jax_mesh.size > 1:
         num_params = len(arg_refs) + len(inout_ref_tys)
         num_peers = jax_mesh.size
 
