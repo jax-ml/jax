@@ -145,6 +145,8 @@ def ref_ragged_paged_attention(
     out = jnp.einsum("hqk,khd->qhd", attn, v).astype(queries.dtype)
     outputs.append(out)
 
+  if not outputs:
+    return jnp.empty((0, num_q_heads, head_dim), dtype=queries.dtype)
   return jnp.concatenate(outputs, axis=0)
 
 
@@ -206,9 +208,9 @@ def dynamic_validate_inputs(
   for i in range(num_seqs[0]):
     q_len = cu_q_lens[i + 1] - cu_q_lens[i]
     kv_len = kv_lens[i]
-    if q_len > kv_len:
+    if not (0 < q_len <= kv_len):
       raise ValueError(
-          f"{q_len=} must be less or equal to {kv_len=} at sequence {i}."
+          f"{q_len=} must be in range (0, {kv_len}] at sequence {i}."
       )
 
 
@@ -401,7 +403,11 @@ def ragged_paged_attention_kernel(
       vec = vec.astype(jnp.float32)
     return vec.reshape(-1, last_dim)
 
-  @pl.when(heads_blk_idx + q_blk_idx == 0)
+  @pl.when(
+      (heads_blk_idx + q_blk_idx == 0)
+      & (num_seqs > 0)
+      & (cu_q_lens_ref[num_seqs] > 0)
+  )
   def prefetch_first_kv_blk():
     async_copy_kv = create_kv_async_copy_descriptors(
         heads_blk_idx, init_seq_idx, 0, init_buf_idx
