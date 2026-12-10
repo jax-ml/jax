@@ -1131,6 +1131,45 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
           a_dbg, b_dbg, c_dbg, x_dbg, log_gamma_ratio, sgn_gamma_ratio
       )
 
+  @jtu.sample_product(dtype=float_dtypes)
+  def testHyp2f1NearOne(self, dtype):
+    # For x close to 1 and non-integer c - a - b the Taylor series in x does not
+    # converge within its iteration limit.
+    rtol = {np.float32: 1e-3 if jtu.test_device_matches(["tpu"]) else 5e-5,
+            np.float64: 1e-12}[dtype]
+
+    # 2F1(1, 1; 3/2; x) = arcsin(sqrt(x)) / sqrt(x * (1 - x)).
+    x = np.array([0.999, 0.9999], dtype=dtype)
+    x64 = x.astype(np.float64)
+    expected = np.arcsin(np.sqrt(x64)) / np.sqrt(x64 * (1 - x64))
+    self.assertAllClose(lsp_special.hyp2f1(dtype(1), dtype(1), dtype(1.5), x),
+                        expected.astype(dtype), rtol=rtol, atol=0)
+
+    # The first one is summed better in x, as the 1 - x series loses digits.
+    # The last three have c - a - b <= -1 (Euler transformation first), and in
+    # the last two a negative integer a puts a pole in one of the gamma factors.
+    a_samples = np.array([12, 0.5, 1.5, 2, -0.5, 3.5, -1.5, 0.3, -1, -3],
+                         dtype=dtype)
+    b_samples = np.array([11, 1, 2.5, 3, 0.5, 1.5, 2.25, 0.4, 2.6, 4.75],
+                         dtype=dtype)
+    c_samples = np.array([46.3, 1.7, 4.3, 4.5, 0.75, 4.5, 1, -0.5, 0.5, 0.5],
+                         dtype=dtype)
+    x_samples = np.array([0.905, 0.9999, 0.999, 0.98, 0.999, 0.999, 0.99, 0.99,
+                          0.99, 0.995], dtype=dtype)
+    args_maker = lambda: (a_samples, b_samples, c_samples, x_samples)
+    self._CheckAgainstNumpy(osp_special.hyp2f1, lsp_special.hyp2f1, args_maker,
+                            rtol=rtol)
+    self._CompileAndCheck(lsp_special.hyp2f1, args_maker, rtol=rtol)
+
+  @jtu.sample_product(dtype=float_dtypes)
+  def testHyp2f1NearOneGrad(self, dtype):
+    a, b, c = dtype(1), dtype(1), dtype(1.5)
+    x = np.array([0.95, 0.99], dtype=dtype)
+    # In float32 the finite difference is limited by the spacing of x near 1.
+    tol = {np.float32: 1e-2, np.float64: 1e-4}[dtype]
+    jtu.check_grads(lambda x: lsp_special.hyp2f1(a, b, c, x), (x,), order=1,
+                    atol=tol, rtol=tol, eps=1e-4)
+
   @parameterized.parameters(
       (np.float16, 4000.0, 2.0, 1e-4),
       (np.float32, 1e8, 2e8, 1e-4),
