@@ -630,6 +630,31 @@ class PgleTest(jtu.JaxTestCase):
     api.clear_caches()
     pjit._pgle_profiler_dict.clear()
 
+  @jtu.thread_unsafe_test()
+  def testAutoPgleWithFloat0Output(self):
+    grad_mixed = jax.jit(
+        jax.grad(
+            lambda i, x: x * i.astype(x.dtype), argnums=(0, 1), allow_int=True
+        )
+    )
+    grad_float0_only = jax.jit(
+        jax.grad(lambda i: i.astype(np.float32), allow_int=True)
+    )
+    i = jnp.int32(2)
+    x = jnp.float32(3.0)
+
+    with config.pgle_profiling_runs(1), config.enable_pgle(True):
+      for _ in range(3):
+        di, dx = grad_mixed(i, x)
+        self.assertEqual(di.dtype, jax.dtypes.float0)
+        self.assertArraysEqual(dx, jnp.float32(2.0))
+
+        di_only = grad_float0_only(i)
+        self.assertEqual(di_only.dtype, jax.dtypes.float0)
+
+    api.clear_caches()
+    pjit._pgle_profiler_dict.clear()
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

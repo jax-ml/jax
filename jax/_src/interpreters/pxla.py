@@ -461,9 +461,8 @@ class ExecuteReplicated:
         handlers = [h.pre_wrap(special_check) for h in handlers]
       out = results.consume_with_handlers(handlers)
 
-      if (self.pgle_profiler is not None and self.pgle_profiler.is_running()
-          and len(out) > 0):
-        out[0].block_until_ready()
+      if self.pgle_profiler is not None and self.pgle_profiler.is_running():
+        api.block_until_ready(out)
 
     if self.mut is None:
       return out
