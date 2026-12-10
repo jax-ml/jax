@@ -1456,12 +1456,18 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
          pxla.SemanticallyEqualShardings(out_shardings, jaxpr.out_avals),
          in_layouts, out_layouts, tuple(mod_ctx.platforms), is_jax_late)
 
-  result = mod_ctx.cached_primitive_lowerings.get(key, None)
+  is_cacheable = not effects_lib.non_cacheable_effects.filter_in(jaxpr.effects)
+  result = (
+      mod_ctx.cached_primitive_lowerings.get(key, None)
+      if is_cacheable
+      else None
+  )
   if result is None:
     result = _pjit_lower_jaxpr_to_fun(
         ctx, name, jaxpr, in_shardings, out_shardings,
         in_layouts, out_layouts, detached=is_jax_late)
-    mod_ctx.cached_primitive_lowerings[key] = result
+    if is_cacheable:
+      mod_ctx.cached_primitive_lowerings[key] = result
 
   effects = result.effects
   hoisted_const_values, _ = mlir.ir_tree_registry.flatten([

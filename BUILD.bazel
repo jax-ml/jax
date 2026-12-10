@@ -77,6 +77,7 @@ wheel_sources(
         "//jax/_src:internal_test_util",
         "//jax/_src:test_multiprocess",
         "//jax/_src:test_util",
+        "//jax/_src:xla_debug_log",
         "//jax/_src/lib",
         "//jax/_src/pallas/fuser",
         "//jax/_src/pallas/mosaic_gpu",
