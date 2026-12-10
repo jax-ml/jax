@@ -1601,6 +1601,41 @@ def _filter_specs_and_refs(specs: Any, refs: Any):
   return filt_specs, filt_refs
 
 
+def _block_operands(specs: Any, refs: Any) -> list[Any]:
+  """Returns the operand each block spec windows, in flattened spec order.
+
+  An operand is usually a single ref, but can be any pytree of refs that a
+  custom `BufferedRef` copies its blocks from, e.g. a table and the indices to
+  gather from it.
+
+  Args:
+    specs: a pytree of block specs, with `None` for unwindowed refs.
+    refs: a pytree of refs, with `specs` as a prefix.
+  """
+  return tree_util.tree_structure(specs).flatten_up_to(refs)
+
+
+def _operand_refs(operand: Any) -> list[Any]:
+  """Returns the refs of a block operand, keeping `TransformedRef`s whole."""
+  return tracing_registry.flatten(operand, is_transformed_ref)[0]
+
+
+def _window_aval(bref: BufferedRefBase) -> Any | None:
+  """Returns the type of the window `bref` gives the body, if it allocates it.
+
+  Otherwise, the window aliases the source ref and has the block's type.
+  """
+  if not (bref.is_buffered or bref.has_allocated_buffer):
+    return None
+  ref_type = lambda r: (
+      r.type if isinstance(r, state.TransformedRef) else jax_core.typeof(r)
+  )
+  aval = jax.tree.map(ref_type, bref.initialize_slots().current_ref)
+  if len(_operand_refs(aval)) != 1:
+    raise ValueError("PyTree window views must have one leaf per source ref.")
+  return aval
+
+
 def _normalize_specs(specs: Any) -> tuple[pallas_core.BlockSpec, ...]:
   if not isinstance(specs, (list, tuple)):
     specs = (specs,)
@@ -2373,21 +2408,38 @@ def emit_pipeline(
 
     in_specs_flat, _ = tree_util.tree_flatten(in_specs_)
     out_specs_flat, _ = tree_util.tree_flatten(out_specs_)
-    in_refs_flat, _ = tracing_registry.flatten(in_refs, is_transformed_ref)
-    out_refs_flat, _ = tracing_registry.flatten(out_refs, is_transformed_ref)
+    in_operands = _block_operands(in_specs_, in_refs)
+    out_operands = _block_operands(out_specs_, out_refs)
+    operands = (*in_operands, *out_operands)
 
     flat_alloc_brefs = bref_leaves(allocations)
+    window_avals = [_window_aval(bref) for bref in flat_alloc_brefs]
 
     # Split the grid into static and dynamic parts the latter passed as args.
-    avals = [_ref_to_value_aval(r) for r in (*in_refs_flat, *out_refs_flat)]
-    for i, bref in enumerate(flat_alloc_brefs):
-      if bref.block_shape is not None and len(bref.block_shape) != len(
-          avals[i].shape
-      ):
-        avals[i] = jax_core.ShapedArray(
-            (1,) * len(bref.block_shape), avals[i].dtype
+    avals = []
+    for i, operand in enumerate(operands):
+      bref = flat_alloc_brefs[i] if i < len(flat_alloc_brefs) else None
+      refs = _operand_refs(operand)
+      if len(refs) == 1:
+        aval = _ref_to_value_aval(refs[0])
+      elif bref is not None and window_avals[i] is not None:
+        # There is no single array to window, so we only know the window dtype.
+        (window_aval,) = _operand_refs(window_avals[i])
+        aval = jax_core.ShapedArray((), window_aval.dtype)
+      else:
+        raise ValueError(
+            "emit_pipeline operands with multiple refs must be copied by an"
+            f" allocated BufferedRef, but got {len(refs)} refs for block spec"
+            f" {(*in_specs_flat, *out_specs_flat)[i]}."
         )
-    in_avals, out_avals = avals[: len(in_refs_flat)], avals[len(in_refs_flat) :]
+      if (
+          bref is not None
+          and bref.block_shape is not None
+          and len(bref.block_shape) != len(aval.shape)
+      ):
+        aval = jax_core.ShapedArray((1,) * len(bref.block_shape), aval.dtype)
+      avals.append(aval)
+    in_avals, out_avals = avals[: len(in_operands)], avals[len(in_operands) :]
 
     grid_spec = pallas_core.GridSpec(
         grid=grid, in_specs=in_specs_flat, out_specs=out_specs_flat)
@@ -2411,10 +2463,10 @@ def emit_pipeline(
       _, grid_mapping = pallas_core.get_grid_mapping(
           static_grid_spec,
           in_avals,
-          tree_util.tree_structure(tuple(in_refs_flat)),
+          tree_util.tree_structure(tuple(in_avals)),
           [""] * len(in_avals),
           out_avals,
-          tree_util.tree_structure(tuple(out_refs_flat)),
+          tree_util.tree_structure(tuple(out_avals)),
           [""] * len(out_avals),
           allow_captured_consts=True,
       )
@@ -2429,30 +2481,21 @@ def emit_pipeline(
         )
 
     # The body sees the allocated window buffer, or the default block buffer.
-    _ref_aval = lambda r: (
-        r.type if isinstance(r, state.TransformedRef) else jax_core.typeof(r)
-    )
     kernel_args = []
-    for bm, bref in itertools.zip_longest(
-        grid_mapping.block_mappings, flat_alloc_brefs
+    for bm, window_aval in itertools.zip_longest(
+        grid_mapping.block_mappings, window_avals
     ):
-      if bref is not None and (bref.is_buffered or bref.has_allocated_buffer):
-        aval = jax.tree.map(_ref_aval, bref.initialize_slots().current_ref)
-        if len(tracing_registry.flatten(aval, is_transformed_ref)[0]) != 1:
-          raise ValueError(
-              "PyTree window views must have one leaf per source ref."
-          )
-      else:
+      if window_aval is None:
         aval = bm.block_aval
         aval = aval.update(memory_space=_buffer_memory_space(aval.memory_space))
+      else:
+        aval = window_aval
       kernel_args.append(aval)
 
-    # Trace the kernel body to a jaxpr.
-    filtered_args = (*in_refs, *out_refs)
-    _, refs_tree = tracing_registry.flatten(
-        filtered_args, is_transformed_ref
+    # Trace the kernel body to a jaxpr. It gets one window per block spec.
+    kernel_args = tree_util.tree_structure((*in_specs_, *out_specs_)).unflatten(
+        kernel_args
     )
-    kernel_args = refs_tree.unflatten(kernel_args)
     flat_kernel_args, _ = tracing_registry.flatten(
         kernel_args, is_transformed_ref)
     # Ensure the get_grid_mapping didn't produce TransformedRefs for tracing.
@@ -2502,7 +2545,8 @@ def emit_pipeline(
     all_index_map_consts = tuple(itertools.chain.from_iterable(
         bm.index_map_jaxpr.consts for bm in grid_mapping.block_mappings))
 
-    refs_flat, refs_tree = tracing_registry.flatten(filtered_args)
+    # `refs_tree` unflattens to one (pytree) operand per block mapping.
+    refs_flat, refs_tree = tracing_registry.flatten(operands)
     prim_args = EmitPipelinePrimitiveArgs(
         all_index_map_consts=all_index_map_consts,
         dynamic_grid_spec=dynamic_grid_specs,
@@ -2544,12 +2588,10 @@ def _emit_pipeline_effectful_abstract_eval(
   all_args = args_tree.unflatten(avals)
   # Because we can have TransformedRefs as arguments to the body, but the flat
   # arguments are flattened Refs and transforms, we unflatten the positional
-  # indices to be able to identify the index of an n-th Ref from a positional
-  # index.
+  # indices to be able to identify the indices of the Refs in the n-th operand.
   indices_flat = list(range(all_args.refs_offset,
                             all_args.refs_offset + len(all_args.refs_flat)))
-  flat_refs_idx, _ = tracing_registry.flatten(
-      refs_tree.unflatten(indices_flat), is_transformed_ref)
+  operands_idx = [_operand_refs(x) for x in refs_tree.unflatten(indices_flat)]
   # Helper to resolve the underlying AbstractRef index in `avals` for any leaf.
   get_ref_idx = lambda x: x.ref if isinstance(x, state.TransformedRef) else x
   flat_alloc_brefs = bref_leaves(all_args.allocations)
@@ -2557,14 +2599,15 @@ def _emit_pipeline_effectful_abstract_eval(
   out_effects: set[effects.Effect] = set()
   num_inputs = grid_mapping.num_inputs
   # Attach base ReadEffect / WriteEffect instances for the logical references.
-  for i, x in enumerate(flat_refs_idx):
-    ref_idx = get_ref_idx(x)
-    if isinstance(avals[ref_idx], state.AbstractRef):
-      bref = flat_alloc_brefs[i] if i < len(flat_alloc_brefs) else None
-      if bref.is_input if bref is not None else i < num_inputs:
-        out_effects.add(ReadEffect(ref_idx))
-      if bref.is_output if bref is not None else i >= num_inputs:
-        out_effects.add(WriteEffect(ref_idx))
+  for i, operand_idx in enumerate(operands_idx):
+    bref = flat_alloc_brefs[i] if i < len(flat_alloc_brefs) else None
+    for x in operand_idx:
+      ref_idx = get_ref_idx(x)
+      if isinstance(avals[ref_idx], state.AbstractRef):
+        if bref.is_input if bref is not None else i < num_inputs:
+          out_effects.add(ReadEffect(ref_idx))
+        if bref.is_output if bref is not None else i >= num_inputs:
+          out_effects.add(WriteEffect(ref_idx))
 
   allocations_offset = all_args.refs_offset + len(all_args.refs_flat)
   for ref_idx in range(allocations_offset, len(avals)):
@@ -2572,7 +2615,8 @@ def _emit_pipeline_effectful_abstract_eval(
       out_effects.add(ReadEffect(ref_idx))
       out_effects.add(WriteEffect(ref_idx))
 
-  num_ps_leaves = len(body_jaxpr.invars) - len(flat_refs_idx)
+  # The body gets one window per operand.
+  num_ps_leaves = len(body_jaxpr.invars) - len(operands_idx)
 
   # Propagate effects from `body_jaxpr`, mapping them to the correct indices in
   # `avals`.
@@ -2591,21 +2635,22 @@ def _emit_pipeline_effectful_abstract_eval(
       if invar_idx < num_ps_leaves:
         continue
       ref_invar_idx = invar_idx - num_ps_leaves
-      ref_idx = get_ref_idx(flat_refs_idx[ref_invar_idx])
-      if ref_invar_idx < num_inputs and isinstance(e, WriteEffect):
-        # Writes to an input window only reach the source ref if the window
-        # aliases it, i.e. no buffer is allocated (see `BufferedRef.create`).
-        if ref_invar_idx < len(flat_alloc_brefs):
-          bref = flat_alloc_brefs[ref_invar_idx]
-          aliased = not (bref.is_buffered or bref.has_allocated_buffer)
-        else:
-          bm = grid_mapping.block_mappings[ref_invar_idx]
-          aliased = _window_aliases_source(
-              bm.block_aval.memory_space, avals[ref_idx].memory_space
-          )
-        if not aliased:
-          continue
-      out_effects.add(e.replace(ref_idx))
+      for x in operands_idx[ref_invar_idx]:
+        ref_idx = get_ref_idx(x)
+        if ref_invar_idx < num_inputs and isinstance(e, WriteEffect):
+          # Writes to an input window only reach the source ref if the window
+          # aliases it, i.e. no buffer is allocated (see `BufferedRef.create`).
+          if ref_invar_idx < len(flat_alloc_brefs):
+            bref = flat_alloc_brefs[ref_invar_idx]
+            aliased = not (bref.is_buffered or bref.has_allocated_buffer)
+          else:
+            bm = grid_mapping.block_mappings[ref_invar_idx]
+            aliased = _window_aliases_source(
+                bm.block_aval.memory_space, avals[ref_idx].memory_space
+            )
+          if not aliased:
+            continue
+        out_effects.add(e.replace(ref_idx))
   return (), frozenset(out_effects)
 
 # TODO(rdyro): Either generalize or merge with another primitive. This primitive
@@ -2862,8 +2907,7 @@ def emit_pipeline_to_jaxpr(
         grid_mapping, all_args.all_index_map_consts
     )
 
-    refs_flat, _ = tracing_registry.flatten(  # flatten to TransformedRefs
-        refs_tree.unflatten(all_args.refs_flat), is_transformed_ref)
+    operands = refs_tree.unflatten(all_args.refs_flat)
     grid = _zip_grid(all_args.dynamic_grid_spec, grid_mapping.grid)
     local_grid, _ = _partition_grid(
         grid, dimension_semantics, num_cores, all_args.core_id
@@ -2935,7 +2979,7 @@ def emit_pipeline_to_jaxpr(
           num_cores=num_cores, core_id=all_args.core_id,
           dimension_semantics=dimension_semantics, _explicit_indices=True,
           **params)
-      pipeline_fun(*refs_flat, allocations=allocations)
+      pipeline_fun(*operands, allocations=allocations)
     return ()
 
   dbg = api_util.debug_info(
@@ -3007,13 +3051,22 @@ def _emit_pipeline_to_lojax(
   with config._check_vma(False):
     closed_lo_jaxpr = pe.lower_jaxpr2(closed_hi_jaxpr)
 
-  refs_avals = [jax.typeof(x) for x in all_args.refs_flat]
+  lo_operands = []
+  for operand in refs_tree.unflatten(all_args.refs_flat):
+    leaves, tree = tracing_registry.flatten(operand)
+    lo_leaves = [jax.typeof(x).lower_val(x) for x in leaves]
+    if len(_operand_refs(operand)) == 1:
+      # A hi ref lowers to several lo refs, each windowed by its own lo block
+      # mapping (see `GridMapping.to_lojax`).
+      lo_operands.extend(_operand_refs(tree.unflatten(lo_leaves)))
+    elif all(len(lo) == 1 for lo in lo_leaves):
+      lo_operands.append(tree.unflatten([lo for lo, in lo_leaves]))
+    else:
+      raise NotImplementedError(
+          "emit_pipeline operands with multiple refs cannot contain hi refs."
+      )
   lo_flat_refs, new_refs_tree = tracing_registry.flatten(
-      refs_tree.unflatten([
-          aval.lower_val(x)
-          for aval, x in zip(refs_avals, all_args.refs_flat, strict=True)
-      ]),
-      is_transformed_ref,
+      tuple(lo_operands), is_transformed_ref
   )
   grid_mapping = _rebind_grid_mapping_consts(
       grid_mapping, all_args.all_index_map_consts
@@ -3069,6 +3122,13 @@ def _emit_pipeline_batching_rule(
   if any(d is not None for d in alloc_dims):
     raise NotImplementedError(
         "Batching over custom allocations is not supported yet."
+    )
+
+  operands = params["refs_tree"].unflatten(all_args.refs_flat)
+  if any(len(_operand_refs(operand)) != 1 for operand in operands):
+    raise NotImplementedError(
+        "Batching emit_pipeline operands with multiple refs is not supported"
+        " yet."
     )
 
   batch_size = axis_data.size

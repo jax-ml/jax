@@ -2238,6 +2238,89 @@ class InterpretTest(jtu.JaxTestCase):
       ):
         run_kernel(lut)
 
+  @parameterized.product(
+      use_prim=[False, True],
+      mode=['interpret_true', 'interpret_params', 'tpu_lowering'],
+  )
+  def test_emit_pipeline_multi_ref_operand(self, use_prim, mode):
+    # A custom BufferedRef can copy its block from a pytree of refs, here a
+    # table and the SMEM ids of the blocks to gather from it.
+    @jax.tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class GatherBufferedRef(pltpu.BufferedRef):
+
+      def copy_in(self, src_ref, grid_indices):
+        table_ref, block_ids_ref = src_ref
+        slot = self.current_copy_in_slot
+        rows = self.window_ref.shape[1]  # (slots, rows, lanes)
+        start = block_ids_ref[grid_indices[0]] * rows
+        pltpu.make_async_copy(
+            table_ref.at[pl.ds(start, rows)],
+            self.window_ref.at[slot],
+            self.sem_recvs.at[slot],
+        ).start()
+
+      def wait_in(self, src_ref, grid_indices):
+        del src_ref, grid_indices
+        window_ref = self.window_ref.at[self.current_wait_in_slot]
+        pltpu.make_async_copy(
+            window_ref, window_ref, self.sem_recvs.at[self.current_wait_in_slot]
+        ).wait()
+
+    def body(step, x_ref, o_ref):
+      del step  # Unused.
+      o_ref[...] = x_ref[...] + 1.0
+
+    def kernel(block_ids_ref, table_hbm, o_hbm):
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      allocs = (
+          GatherBufferedRef.input(spec, jnp.float32),
+          pltpu.BufferedRef.output(spec, jnp.float32),
+      )
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              body,
+              grid=(4,),
+              in_specs=[spec],
+              out_specs=[spec],
+              _explicit_indices=True,
+          )((table_hbm, block_ids_ref), o_hbm, allocations=a),
+          allocs,
+      )
+
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
+    )
+    interpret = (
+        True
+        if mode == 'interpret_true'
+        else (pltpu.InterpretParams() if mode == 'interpret_params' else False)
+    )
+    block_ids = jnp.array([3, 0, 5, 1], dtype=jnp.int32)
+    table = jnp.arange(6 * 8 * 128, dtype=jnp.float32).reshape(6 * 8, 128)
+    with (
+        config.use_emit_pipeline_primitive(use_prim),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      fn = pl.pallas_call(
+          kernel,
+          in_specs=[
+              pl.BlockSpec(memory_space=pltpu.SMEM),
+              pl.BlockSpec(memory_space=pltpu.HBM),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          out_shape=jax.ShapeDtypeStruct((4 * 8, 128), jnp.float32),
+          interpret=interpret,
+      )
+      if mode == 'tpu_lowering':
+        jax.jit(fn).trace(block_ids, table).lower(
+            lowering_platforms=('tpu',)
+        ).compiler_ir()
+      else:
+        expected = table.reshape(6, 8, 128)[block_ids].reshape(4 * 8, 128)
+        np.testing.assert_array_equal(fn(block_ids, table), expected + 1.0)
 
 
 if __name__ == '__main__':
