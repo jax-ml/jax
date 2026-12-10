@@ -38,8 +38,8 @@ from jax._src.lax.erf import (
     exp_neg_half_sq,
 )
 from jax._src.lax.lax import AccuracyMode, nextafter, optimization_barrier
-from jax._src.numpy.util import promote_args_inexact
 from jax._src.scipy import special
+from jax._src.scipy.stats._util import prepare_args
 from jax._src.tree_util import register_dataclass, tree_map
 from jax._src.typing import Array, ArrayLike
 import numpy as np
@@ -1263,18 +1263,7 @@ def _ppf_cached_primal_jvp(
 
 
 def _prepare_args(name: str, *args: ArrayLike) -> tuple[list[Array], np.dtype]:
-  """Promotes inputs to a common float dtype; upcasts bf16/f16 to f32.
-
-  Returns the promoted arrays (at their input shapes, without upfront
-  broadcasting) and the original promoted dtype so callers can cast back once.
-  """
-  promoted = promote_args_inexact(f"truncnorm.{name}", *args)
-  dtype = promoted[0].dtype
-  if dtypes.issubdtype(dtype, np.complexfloating):
-    raise TypeError(f"{name} does not support complex-valued inputs.")
-  if dtypes.finfo(dtype).bits < 32:
-    promoted = [v.astype(np.float32) for v in promoted]
-  return promoted, dtype
+  return prepare_args(f"truncnorm.{name}", *args, reject_complex=True)
 
 
 # Wrapper avoids a custom_jvp debug_info assertion when passing a nondiff_argnum

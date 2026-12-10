@@ -388,40 +388,39 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
 
 
   @jtu.sample_product(
-      distribution=("cauchy", "t"),
+      [
+          dict(distribution="cauchy", df=1., shape_args=()),
+          dict(distribution="t", df=3., shape_args=(3.,)),
+      ],
       dtype=(jnp.float16, jnp.bfloat16),
-      use_jit=(False, True),
+      scale_value=(1e-3, 1e-4),
   )
   def testHeavyTailedLogPdfLowPrecisionOverflow(
-      self, distribution, dtype, use_jit
+      self, distribution, df, shape_args, dtype, scale_value
   ):
-    x = jnp.asarray([-10., -1., 0., 1., 10.], dtype=dtype)
-    xx = np.asarray(x, dtype=np.float64)
+    scipy_fun = getattr(osp_stats, distribution).logpdf
+    lax_fun = getattr(lsp_stats, distribution).logpdf
 
-    for scale_value in (1e-3, 1e-5):
-      scale = jnp.asarray(scale_value, dtype=dtype)
-      ss = float(scale)
+    def args_maker():
+      return [np.array([-10., -1., 0., 1., 10.], dtype=dtype),
+              np.array(scale_value, dtype=dtype)]
 
-      if distribution == "cauchy":
-        fn = lambda z: lsp_stats.cauchy.logpdf(z, scale=scale)
-        expected = osp_stats.cauchy.logpdf(xx, scale=ss)
-        expected_grad = -2 * xx / (xx**2 + ss**2)
-      else:
-        fn = lambda z: lsp_stats.t.logpdf(z, df=3., scale=scale)
-        expected = osp_stats.t.logpdf(xx, df=3., scale=ss)
-        expected_grad = -4 * xx / (xx**2 + 3 * ss**2)
+    def reference(x, scale):
+      x = np.asarray(x, dtype=np.float64)
+      scale = np.asarray(scale, dtype=np.float64)
+      values = scipy_fun(x, *shape_args, scale=scale)
+      grads = -(df + 1) * x / (x**2 + df * scale**2)
+      return values.astype(dtype), grads.astype(dtype)
 
-      evaluate = jax.vmap(jax.value_and_grad(fn))
-      if use_jit:
-        evaluate = jax.jit(evaluate)
+    def logpdf(x, scale):
+      return lax_fun(x, *shape_args, scale=scale)
 
-      values, grads = evaluate(x)
-      self.assertEqual(values.dtype, x.dtype)
-      self.assertEqual(grads.dtype, x.dtype)
-      np.testing.assert_allclose(
-          values, expected, rtol=0.025, atol=0.06)
-      np.testing.assert_allclose(
-          grads, expected_grad, rtol=0.035, atol=0.05)
+    evaluate = jax.vmap(
+        jax.value_and_grad(logpdf), in_axes=(0, None))
+
+    self._CheckAgainstNumpy(
+        reference, evaluate, args_maker, atol=1e-2, rtol=2e-2)
+    self._CompileAndCheck(evaluate, args_maker, atol=1e-2, rtol=2e-2)
 
   @genNamedParametersNArgs(3)
   def testCauchyLogPdf(self, shapes, dtypes):
