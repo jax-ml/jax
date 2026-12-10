@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "jaxlib/thunky/proto_to_thunks.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registration.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -29,7 +30,6 @@ limitations under the License.
 #include "xla/ffi/ffi.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/shape_util.h"
 
 namespace xla::gpu {

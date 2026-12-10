@@ -21,7 +21,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 
 namespace xla::gpu {
 

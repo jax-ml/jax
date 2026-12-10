@@ -210,7 +210,7 @@ nanobind_pywrap_extension(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:MLIRBindingsPythonNanobindHeadersAndDeps",
         "@nanobind",
-        "@xla//xla/service/gpu:gpu_executable_proto_cc",
+        "@xla//xla/backends/gpu/executable:gpu_executable_proto_cc",
     ],
 )
 

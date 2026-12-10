@@ -30,7 +30,7 @@ limitations under the License.
 #include "nanobind/nanobind.h"
 #include "jaxlib/thunky/dialect/capi.h"
 #include "jaxlib/thunky/mlir_to_proto.h"
-#include "xla/service/gpu/gpu_executable.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 
 namespace nb = nanobind;
 
