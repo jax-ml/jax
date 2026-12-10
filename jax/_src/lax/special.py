@@ -280,7 +280,7 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
   return state["h"]
 
 
-def regularized_incomplete_beta_impl(a, b, x, *, dtype):
+def regularized_incomplete_beta_impl(a, b, x, *, dtype, log_output=False):
   shape = a.shape
 
   def nth_partial_betainc_numerator(iteration, a, b, x):
@@ -360,14 +360,25 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
   very_small = (dtypes.finfo(dtype).tiny * 2).astype(dtype)
   lbeta_ab_small_a = lgamma(b) - lgamma(a + b)
   lbeta_ab = lgamma(a) + lbeta_ab_small_a
-  factor = select(lt(a, full_like(a, very_small)),
-                  exp(log1p(-x) * b - lbeta_ab_small_a),
-                  exp(log(x) * a + log1p(-x) * b - lbeta_ab) / a)
-  result = continued_fraction * factor
-  result = select(converges_rapidly, result, sub(full_like(result, 1), result))
+  if log_output:
+    # Returns log(betainc(a, b, x)). The factor is kept in log space, so that
+    # the result does not underflow to -inf in the tails.
+    log_factor = select(lt(a, full_like(a, very_small)),
+                        log1p(-x) * b - lbeta_ab_small_a,
+                        log(x) * a + log1p(-x) * b - lbeta_ab - log(a))
+    result = log(continued_fraction) + log_factor
+    result = select(converges_rapidly, result, log1p(-exp(result)))
+    zero, one = -np.inf, 0
+  else:
+    factor = select(lt(a, full_like(a, very_small)),
+                    exp(log1p(-x) * b - lbeta_ab_small_a),
+                    exp(log(x) * a + log1p(-x) * b - lbeta_ab) / a)
+    result = continued_fraction * factor
+    result = select(converges_rapidly, result, sub(full_like(result, 1), result))
+    zero, one = 0, 1
 
-  result = select(result_is_zero, full_like(a, 0), result)
-  result = select(result_is_one, full_like(a, 1), result)
+  result = select(result_is_zero, full_like(a, zero), result)
+  result = select(result_is_one, full_like(a, one), result)
   result = select(result_is_nan, full_like(a, float('nan')), result)
   return result
 
@@ -618,6 +629,55 @@ def igammac_impl(a, x, *, dtype):
   output = select(use_igamma, _const(a, 1) - igamma_call, igammac_cf_call)
   output = select(a_is_infinity, full_like(a, 1), output)
   output = select(bitwise_or(x_is_infinity, a_is_zero), full_like(output, 0), output)
+  output = select(domain_error, full_like(a, float('nan')), output)
+  return output
+
+def log_igamma_impl(a, x, *, dtype, complement=False):
+  """Computes log(igamma(a, x)), or log(igammac(a, x)) if complement is True.
+
+  The series and the continued fraction are combined with log(ax) instead of
+  ax, so that the result does not underflow to -inf in the tails.
+  """
+  is_nan = bitwise_or(_isnan(a), _isnan(x))
+  a_is_zero = eq(a, _const(a, 0))
+  x_is_zero = eq(x, _const(x, 0))
+  x_is_infinity = eq(x, _const(x, float('inf')))
+  a_is_infinity = eq(a, _const(a, float('inf')))
+  domain_error = _reduce(
+      bitwise_or,
+      [
+          lt(x, _const(x, 0)),
+          lt(a, _const(a, 0)),
+          bitwise_and(a_is_zero, x_is_zero),
+          bitwise_and(a_is_infinity, x_is_infinity),
+          is_nan,
+      ],
+  )
+  igamma_is_zero = bitwise_or(x_is_zero, a_is_infinity)
+  igamma_is_one = bitwise_or(x_is_infinity, a_is_zero)
+  enabled = bitwise_not(
+      _reduce(bitwise_or, [domain_error, igamma_is_zero, igamma_is_one]))
+
+  use_igammac = bitwise_and(ge(x, _const(x, 1)), gt(x, a))
+  log_ax = a * log(x) - x - lgamma(a)
+  ones = full_like(a, 1)
+  # log(igammac) in the continued fraction region, log(igamma) otherwise.
+  log_direct = log_ax + log(select(
+    use_igammac,
+    _igammac_continued_fraction(ones, x, a, bitwise_and(enabled, use_igammac),
+                                dtype, IgammaMode.VALUE, None),
+    _igamma_series(ones, x, a, bitwise_and(enabled, bitwise_not(use_igammac)),
+                   dtype, IgammaMode.VALUE, None)))
+  log_other = log1p(-exp(log_direct))
+
+  if complement:
+    output = select(use_igammac, log_direct, log_other)
+    output = select(igamma_is_zero, full_like(a, 0), output)
+    output = select(igamma_is_one, full_like(a, -np.inf), output)
+  else:
+    output = select(use_igammac, log_other, log_direct)
+    output = select(igamma_is_zero, full_like(a, -np.inf), output)
+    output = select(igamma_is_one, full_like(a, 0), output)
   output = select(domain_error, full_like(a, float('nan')), output)
   return output
 
