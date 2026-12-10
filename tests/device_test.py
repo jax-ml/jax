@@ -120,6 +120,10 @@ class DeviceTest(jtu.JaxTestCase):
       proceed.set()
       t.join()
 
+  @jtu.ignore_warning(
+      category=RuntimeWarning,
+      message='nanobind: attempted to access an uninitialized instance',
+  )
   def test_device_list_from_tuple(self):
     devs = tuple(jax.devices())
     dl = xc.DeviceList(devs)
