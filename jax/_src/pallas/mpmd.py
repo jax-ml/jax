@@ -205,6 +205,8 @@ jax_core.custom_typechecks[mpmd_map_p] = _mpmd_map_typecheck_rule
 
 def _default_memory_space(meshes: Sequence[pallas_core.Mesh]):
   defaults = {mesh.default_memory_space for mesh in meshes}
+  if len(defaults) > 1:
+    defaults.discard(pallas_core.MemorySpace.ANY)
   if len(defaults) != 1:
     raise ValueError(
         "Multiple meshes with different default memory spaces are not"

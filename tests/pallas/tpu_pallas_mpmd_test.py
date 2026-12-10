@@ -686,6 +686,257 @@ class MpmdTest(PallasSCTest):
     np.testing.assert_array_equal(out[:x.size], x + 2 * x)
     np.testing.assert_array_equal(out[x.size:], x + 3 * x)
 
+  @parameterized.parameters([SCS, SCV])
+  def test_parallel_tc_and_sc_subkernels(self, sc_core_type):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc_core", num_cores=1)
+    sc_mesh = from_core_type(sc_core_type)
+    sc_device_id = (
+        {"s_core": 0, "subcore": 0} if sc_core_type == SCV else {"s_core": 0}
+    )
+    sc_mem = pltpu.VMEM if sc_core_type == SCV else pltpu.SMEM
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    def tc_fn(x_ref, buf_ref, tc_sem_ref, sc_sem_ref, out_ref):
+      vmem_ref = jax.empty_ref(jax.typeof(x), memory_space=pltpu.VMEM)
+      pltpu.sync_copy(x_ref, vmem_ref)
+      vmem_ref[...] = vmem_ref[...] + 1
+      pltpu.sync_copy(vmem_ref, buf_ref)
+      pl.semaphore_signal(sc_sem_ref, 1, device_id=sc_device_id)
+      pl.semaphore_wait(tc_sem_ref, 1)
+      pltpu.sync_copy(buf_ref, vmem_ref)
+      vmem_ref[...] = vmem_ref[...] + 4
+      pltpu.sync_copy(vmem_ref, out_ref)
+
+    def sc_fn(x_ref, buf_ref, tc_sem_ref, sc_sem_ref, out_ref):
+      del x_ref, out_ref
+      pl.semaphore_wait(sc_sem_ref, 1)
+      local_ref = jax.empty_ref(jax.typeof(x), memory_space=sc_mem)
+      pltpu.sync_copy(buf_ref, local_ref)
+      if sc_core_type == SCV:
+
+        @pl.loop(0, x.shape[0])
+        def _(r):
+          @pl.loop(0, x.shape[1], step=self.num_lanes)
+          def _(c):
+            s = pl.ds(c, self.num_lanes)
+            local_ref[r, s] += 2
+
+      else:
+
+        @pl.loop(0, x.shape[0])
+        def _(r):
+          @pl.loop(0, x.shape[1])
+          def _(c):
+            local_ref[r, c] += 2
+
+      pltpu.sync_copy(local_ref, buf_ref)
+      pl.semaphore_signal(tc_sem_ref, 1, device_id={"tc_core": 0})
+
+    @jax.jit(
+        compiler_options=dict(
+            xla_msa_enable=False,
+            xla_tpu_vmem_scavenging_mode="NONE",
+        )
+    )
+    def f(x):
+      buf_ref = jax.new_ref(jnp.empty(x.shape, x.dtype))
+      tc_sem = pl.kernel(
+          lambda *_: None,
+          mesh=tc_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ tc_mesh,
+          name="alloc_tc_sem",
+      )()
+      sc_sem = pl.kernel(
+          lambda *_: None,
+          mesh=sc_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ sc_mesh,
+          name="alloc_sc_sem",
+      )()
+      tc_sem_ref = jax.new_ref(tc_sem, memory_space=pltpu.SEMAPHORE @ tc_mesh)
+      sc_sem_ref = jax.new_ref(sc_sem, memory_space=pltpu.SEMAPHORE @ sc_mesh)
+      return pl.kernel(
+          body=(tc_fn, sc_fn),
+          mesh=(tc_mesh, sc_mesh),
+          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+          name="tc_sc_mpmd",
+      )(x, buf_ref, tc_sem_ref, sc_sem_ref)
+
+    np.testing.assert_array_equal(f(x), x + 7)
+
+  def test_parallel_tc_scs_tec_three_way(self):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc_core", num_cores=1)
+    s_mesh = from_core_type(SCS)
+    v_mesh = from_core_type(SCV)
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    def tc_fn(x_ref, buf_ref, tc_sem, scs_sem, tec_sem, out_ref):
+      del tec_sem
+      vmem_ref = jax.empty_ref(jax.typeof(x), memory_space=pltpu.VMEM)
+      pltpu.sync_copy(x_ref, vmem_ref)
+      vmem_ref[...] = vmem_ref[...] + 1
+      pltpu.sync_copy(vmem_ref, buf_ref)
+      pl.semaphore_signal(scs_sem, 1, device_id={"s_core": 0})
+      pl.semaphore_wait(tc_sem, 1)
+      pltpu.sync_copy(buf_ref, out_ref)
+
+    def scs_fn(x_ref, buf_ref, tc_sem, scs_sem, tec_sem, out_ref):
+      del x_ref, tc_sem, out_ref
+      pl.semaphore_wait(scs_sem, 1)
+      smem_ref = jax.empty_ref(jax.typeof(x), memory_space=pltpu.SMEM)
+      pltpu.sync_copy(buf_ref, smem_ref)
+
+      @pl.loop(0, x.shape[0])
+      def _(r):
+        @pl.loop(0, x.shape[1])
+        def _(c):
+          smem_ref[r, c] += 10
+
+      pltpu.sync_copy(smem_ref, buf_ref)
+      pl.semaphore_signal(tec_sem, 1, device_id={"s_core": 0, "subcore": 0})
+
+    def tec_fn(x_ref, buf_ref, tc_sem, scs_sem, tec_sem, out_ref):
+      del x_ref, scs_sem, out_ref
+      pl.semaphore_wait(tec_sem, 1)
+      vmem_ref = jax.empty_ref(jax.typeof(x), memory_space=pltpu.VMEM)
+      pltpu.sync_copy(buf_ref, vmem_ref)
+
+      @pl.loop(0, x.shape[0])
+      def _(r):
+        @pl.loop(0, x.shape[1], step=self.num_lanes)
+        def _(c):
+          s = pl.ds(c, self.num_lanes)
+          vmem_ref[r, s] += 100
+
+      pltpu.sync_copy(vmem_ref, buf_ref)
+      pl.semaphore_signal(tc_sem, 1, device_id={"tc_core": 0})
+
+    @jax.jit(
+        compiler_options=dict(
+            xla_msa_enable=False,
+            xla_tpu_vmem_scavenging_mode="NONE",
+        )
+    )
+    def f(x):
+      buf_ref = jax.new_ref(jnp.empty(x.shape, x.dtype))
+      tc_sem = pl.kernel(
+          lambda *_: None,
+          mesh=tc_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ tc_mesh,
+          name="alloc_tc_sem",
+      )()
+      scs_sem = pl.kernel(
+          lambda *_: None,
+          mesh=s_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ s_mesh,
+          name="alloc_scs_sem",
+      )()
+      tec_sem = pl.kernel(
+          lambda *_: None,
+          mesh=v_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ v_mesh,
+          name="alloc_tec_sem",
+      )()
+      return pl.kernel(
+          body=(tc_fn, scs_fn, tec_fn),
+          mesh=(tc_mesh, s_mesh, v_mesh),
+          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+          name="tc_scs_tec_mpmd",
+      )(
+          x,
+          buf_ref,
+          jax.new_ref(tc_sem, memory_space=pltpu.SEMAPHORE @ tc_mesh),
+          jax.new_ref(scs_sem, memory_space=pltpu.SEMAPHORE @ s_mesh),
+          jax.new_ref(tec_sem, memory_space=pltpu.SEMAPHORE @ v_mesh),
+      )
+
+    np.testing.assert_array_equal(f(x), x + 111)
+
+  def test_tc_sc_mpmd_rejects_scratch_types(self):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc_core", num_cores=1)
+    sc_mesh = from_core_type(SCS)
+    x = jnp.zeros((8, 128), dtype=jnp.int32)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "scratch_types are not supported"
+    ):
+      jax.jit(
+          pl.kernel(
+              body=(lambda *_: None, lambda *_: None),
+              mesh=(tc_mesh, sc_mesh),
+              out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+              scratch_types=[pltpu.HBM(x.shape, x.dtype)],
+          )
+      ).lower(x)
+
+  @jtu.with_explicit_mesh((2,), "x")
+  def test_parallel_tc_and_sc_multichip_barrier(self, mesh):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc_core", num_cores=1)
+    s_mesh = from_core_type(SCS)
+    x = jnp.arange(2 * 8 * 128, dtype=jnp.int32).reshape(2, 8, 128)
+    x_sharded = jax.device_put(x, jax.P("x"))
+
+    @jax.jit(
+        compiler_options=dict(
+            xla_msa_enable=False,
+            xla_tpu_vmem_scavenging_mode="NONE",
+        )
+    )
+    @jax.shard_map(
+        mesh=mesh, in_specs=jax.P("x"), out_specs=jax.P("x"), check_vma=False
+    )
+    def f(x_local):
+      def tc_fn(x_ref, tc_sem, sc_sem, send_sem, recv_sem, out_ref):
+        pl.semaphore_wait(tc_sem, 1)
+        peer = 1 - jax.lax.axis_index("x")
+        pltpu.async_remote_copy(
+            x_ref, out_ref, send_sem, recv_sem, device_id={"x": peer}
+        ).wait()
+        pl.semaphore_signal(sc_sem, 1, device_id={"s_core": 0})
+
+      def sc_fn(x_ref, tc_sem, sc_sem, send_sem, recv_sem, out_ref):
+        del x_ref, send_sem, recv_sem, out_ref
+        barrier_sem = pltpu.get_barrier_semaphore()
+        for dev in range(2):
+          pl.semaphore_signal(barrier_sem, 1, device_id={"x": dev})
+        pl.semaphore_wait(barrier_sem, 2)
+        pl.semaphore_signal(tc_sem, 1, device_id={"tc_core": 0})
+        pl.semaphore_wait(sc_sem, 1)
+
+      tc_sem, send_sem, recv_sem = pl.kernel(
+          lambda *_: None,
+          mesh=tc_mesh,
+          out_type=(
+              pltpu.SemaphoreType.REGULAR(()) @ tc_mesh,
+              pltpu.SemaphoreType.DMA(()) @ tc_mesh,
+              pltpu.SemaphoreType.DMA(()) @ tc_mesh,
+          ),
+          name="alloc_tc_sems",
+      )()
+      sc_sem = pl.kernel(
+          lambda *_: None,
+          mesh=s_mesh,
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ s_mesh,
+          name="alloc_sc_sem",
+      )()
+      return pl.kernel(
+          body=(tc_fn, sc_fn),
+          mesh=(tc_mesh, s_mesh),
+          out_type=jax.ShapeDtypeStruct(x_local.shape, x_local.dtype),
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+          name="tc_sc_multichip_barrier",
+      )(
+          x_local,
+          jax.new_ref(tc_sem, memory_space=pltpu.SEMAPHORE @ tc_mesh),
+          jax.new_ref(sc_sem, memory_space=pltpu.SEMAPHORE @ s_mesh),
+          jax.new_ref(send_sem, memory_space=pltpu.SEMAPHORE @ tc_mesh),
+          jax.new_ref(recv_sem, memory_space=pltpu.SEMAPHORE @ tc_mesh),
+      )
+
+    out = np.asarray(f(x_sharded))
+    expected = np.asarray(x)
+    np.testing.assert_array_equal(out[0], expected[1])
+    np.testing.assert_array_equal(out[1], expected[0])
+
   @parameterized.parameters([TC, SCS, SCV])
   def test_passing_in_refs(self, core_type):
     mesh = from_core_type(core_type)
