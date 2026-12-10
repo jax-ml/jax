@@ -46,7 +46,7 @@ from jax._src.lax.erf import (
 )
 from jax._src.lax.lax import AccuracyMode, _const as _lax_const
 from jax._src.lax.special import (
-    _up_and_broadcast, igamma_grad_a, log_igamma_impl, random_gamma_grad,
+    igamma_grad_a, log_igamma_impl, random_gamma_grad,
     regularized_incomplete_beta_impl)
 from jax._src.numpy import einsum as jnp_einsum
 from jax._src.numpy import lax_numpy
@@ -576,10 +576,14 @@ def _log_gammainc(a: Array, x: Array, complement: bool) -> Array:
   return _log_gammainc_impl(a, x, complement)
 
 
-@partial(jit, static_argnums=(2,))
+@jit(static_argnums=(2,))
 def _log_gammainc_impl(a: Array, x: Array, complement: bool) -> Array:
-  return _up_and_broadcast(partial(log_igamma_impl, complement=complement))(
-      a, x)
+  a, x = jnp.broadcast_arrays(a, x)
+  if dtypes.finfo(a.dtype).bits < 32:
+    return log_igamma_impl(
+        a.astype(np.float32), x.astype(np.float32), dtype=np.float32,
+        complement=complement).astype(a.dtype)
+  return log_igamma_impl(a, x, dtype=a.dtype, complement=complement)
 
 
 @partial(_log_gammainc.defjvp, symbolic_zeros=True)
@@ -588,14 +592,23 @@ def _log_gammainc_jvp(complement, primals, tangents):
   out = _log_gammainc(a, x, complement)
   out_dot = jnp.zeros_like(out)
   sign = -1 if complement else 1
+  # The derivatives below hold on the open support 0 < x < inf. At x = 0 and
+  # x = inf, where gamma and chi2 clamp their out-of-support inputs, they are
+  # inf or NaN, and would make the tangent NaN even with a zero x_dot. The
+  # result is constant in x and a there, so both derivatives are set to 0.
+  valid = (x > 0) & jnp.isfinite(x)
+  safe_x = jnp.where(valid, x, 1)
+  safe_out = jnp.where(valid, out, 0)
   if type(x_dot) is not custom_derivatives.SymbolicZero:
     # d/dx gammainc(a, x) is the pdf of the gamma distribution. Dividing by
     # gammainc in log space keeps this finite in the tails.
-    log_pdf = xlogy(a - 1, x) - x - gammaln(a)
-    out_dot = out_dot + sign * jnp.exp(log_pdf - out) * x_dot
+    log_pdf = xlogy(a - 1, safe_x) - safe_x - gammaln(a)
+    dx = jnp.where(valid, sign * jnp.exp(log_pdf - safe_out), 0)
+    out_dot = out_dot + dx * x_dot
   if type(a_dot) is not custom_derivatives.SymbolicZero:
-    grad_a = igamma_grad_a(*jnp.broadcast_arrays(a, x))
-    out_dot = out_dot + sign * grad_a / jnp.exp(out) * a_dot
+    grad_a = igamma_grad_a(*jnp.broadcast_arrays(a, safe_x))
+    da = jnp.where(valid, sign * grad_a / jnp.exp(safe_out), 0)
+    out_dot = out_dot + da * a_dot
   return out, out_dot
 
 
@@ -610,8 +623,13 @@ def _log_betainc(a: Array, b: Array, x: Array) -> Array:
 
 @jit
 def _log_betainc_impl(a: Array, b: Array, x: Array) -> Array:
-  return _up_and_broadcast(
-      partial(regularized_incomplete_beta_impl, log_output=True))(a, b, x)
+  a, b, x = jnp.broadcast_arrays(a, b, x)
+  if dtypes.finfo(a.dtype).bits < 32:
+    return regularized_incomplete_beta_impl(
+        a.astype(np.float32), b.astype(np.float32), x.astype(np.float32),
+        dtype=np.float32, log_output=True).astype(a.dtype)
+  return regularized_incomplete_beta_impl(a, b, x, dtype=a.dtype,
+                                          log_output=True)
 
 
 @partial(_log_betainc.defjvp, symbolic_zeros=True)
@@ -623,8 +641,14 @@ def _log_betainc_jvp(primals, tangents):
   out = _log_betainc(a, b, x)
   out_dot = jnp.zeros_like(out)
   if type(x_dot) is not custom_derivatives.SymbolicZero:
-    log_pdf = xlogy(a - 1, x) + xlog1py(b - 1, -x) - betaln(a, b)
-    out_dot = out_dot + jnp.exp(log_pdf - out) * x_dot
+    # As for _log_gammainc, restrict the derivative to the open support
+    # 0 < x < 1, so that x = 0 and x = 1 from beta's clamping give 0, not NaN.
+    valid = (x > 0) & (x < 1)
+    safe_x = jnp.where(valid, x, 0.5)
+    safe_out = jnp.where(valid, out, 0)
+    log_pdf = xlogy(a - 1, safe_x) + xlog1py(b - 1, -safe_x) - betaln(a, b)
+    dx = jnp.where(valid, jnp.exp(log_pdf - safe_out), 0)
+    out_dot = out_dot + dx * x_dot
   return out, out_dot
 
 

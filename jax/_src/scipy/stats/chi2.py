@@ -19,6 +19,7 @@ from jax._src import numpy as jnp
 from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
 from jax._src.scipy.special import gammainc, gammaincc, xlogy, _log_gammainc
+from jax._src.scipy.stats.gamma import _clamp_to_support
 from jax._src.typing import Array, ArrayLike
 
 
@@ -186,14 +187,7 @@ def logcdf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1
   """
   x, df, loc, scale = promote_args_inexact("chi2.logcdf", x, df, loc, scale)
   two = _lax_const(scale, 2)
-  y = lax.clamp(
-    _lax_const(x, 0),
-    lax.div(
-      lax.sub(x, loc),
-      lax.mul(scale, two),
-    ),
-    _lax_const(x, np.inf),
-  )
+  y = _clamp_to_support(x, loc, lax.mul(scale, two))
   return _log_gammainc(lax.div(df, two), y, False)
 
 
@@ -276,12 +270,5 @@ def logsf(x: ArrayLike, df: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1)
   """
   x, df, loc, scale = promote_args_inexact("chi2.logsf", x, df, loc, scale)
   two = _lax_const(scale, 2)
-  y = lax.clamp(
-    _lax_const(x, 0),
-    lax.div(
-      lax.sub(x, loc),
-      lax.mul(scale, two),
-    ),
-    _lax_const(x, np.inf),
-  )
+  y = _clamp_to_support(x, loc, lax.mul(scale, two))
   return _log_gammainc(lax.div(df, two), y, True)

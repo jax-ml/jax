@@ -181,15 +181,7 @@ def logcdf(x: ArrayLike, a: ArrayLike, b: ArrayLike,
     - :func:`jax.scipy.stats.beta.logsf`
   """
   x, a, b, loc, scale = promote_args_inexact("beta.logcdf", x, a, b, loc, scale)
-  return _log_betainc(
-    a,
-    b,
-    lax.clamp(
-      _lax_const(x, 0),
-      lax.div(lax.sub(x, loc), scale),
-      _lax_const(x, 1),
-    )
-  )
+  return _log_betainc(a, b, _clamp_to_support(x, loc, scale))
 
 
 def sf(x: ArrayLike, a: ArrayLike, b: ArrayLike,
@@ -269,12 +261,16 @@ def logsf(x: ArrayLike, a: ArrayLike, b: ArrayLike,
     - :func:`jax.scipy.stats.beta.logpdf`
   """
   x, a, b, loc, scale = promote_args_inexact("beta.logsf", x, a, b, loc, scale)
-  return _log_betainc(
-    b,
-    a,
-    1 - lax.clamp(
-      _lax_const(x, 0),
-      lax.div(lax.sub(x, loc), scale),
-      _lax_const(x, 1),
-    )
-  )
+  return _log_betainc(b, a, 1 - _clamp_to_support(x, loc, scale))
+
+
+def _clamp_to_support(x: Array, loc: Array, scale: Array) -> Array:
+  """Returns (x - loc) / scale clamped to [0, 1].
+
+  The double where keeps x = +-inf from making the gradients with respect to
+  loc and scale NaN.
+  """
+  x_is_inf = jnp.isinf(x)
+  y = lax.div(lax.sub(jnp.where(x_is_inf, loc, x), loc), scale)
+  return lax.clamp(_lax_const(x, 0), jnp.where(x_is_inf, x, y),
+                   _lax_const(x, 1))

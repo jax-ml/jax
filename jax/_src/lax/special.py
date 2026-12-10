@@ -39,8 +39,9 @@ from jax._src.lax.erf import (
 from jax._src.lax.lax import (AccuracyMode, Tolerance, add, bitwise_and,
                               bitwise_not, bitwise_or, broadcast_in_dim,
                               broadcast_shapes, convert_element_type, div, eq,
-                              exp, full_like, ge, gt, le, log, log1p, lt, mul,
-                              ne, neg, reciprocal, reduce, select, sign,
+                              exp, expm1, full_like, ge, gt, le, log, log1p, lt,
+                              min as lax_min, mul, ne, neg, reciprocal, reduce,
+                              select, sign,
                               standard_naryop, standard_unop, sub,
                               _const, _dtype, _float, _nary_lower_hlo, _ones,
                               _isnan, _unary_with_accuracy_pp_rule)
@@ -277,6 +278,17 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
   return state["h"]
 
 
+def _log1mexp(x):
+  """Computes log(1 - exp(x)) for x <= 0.
+
+  log(-expm1(x)) is accurate for x near 0 and log1p(-exp(x)) for large negative
+  x; the switch at -log(2) is the one recommended by Maechler (2012).
+  """
+  return select(gt(x, _const(x, -np.log(2))),
+                log(neg(expm1(x))),
+                log1p(neg(exp(x))))
+
+
 def regularized_incomplete_beta_impl(a, b, x, *, dtype, log_output=False):
   shape = a.shape
 
@@ -362,7 +374,9 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype, log_output=False):
                         log1p(-x) * b - lbeta_ab_small_a,
                         log(x) * a + log1p(-x) * b - lbeta_ab - log(a))
     result = log(continued_fraction) + log_factor
-    result = select(converges_rapidly, result, log1p(-exp(result)))
+    # Rounding can push result slightly above 0.
+    result = lax_min(result, _const(result, 0))
+    result = select(converges_rapidly, result, _log1mexp(result))
     zero, one = -np.inf, 0
   else:
     factor = select(lt(a, full_like(a, very_small)),
@@ -663,7 +677,9 @@ def log_igamma_impl(a, x, *, dtype, complement=False):
                                 dtype, IgammaMode.VALUE, None),
     _igamma_series(ones, x, a, bitwise_and(enabled, bitwise_not(use_igammac)),
                    dtype, IgammaMode.VALUE, None)))
-  log_other = log1p(-exp(log_direct))
+  # Rounding in the sum above can push log_direct slightly above 0.
+  log_direct = lax_min(log_direct, _const(log_direct, 0))
+  log_other = _log1mexp(log_direct)
 
   if complement:
     output = select(use_igammac, log_direct, log_other)

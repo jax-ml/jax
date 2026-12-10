@@ -1621,6 +1621,96 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
                             dtype(sign * np.exp(logpdf - expected)),
                             atol=0, rtol=grad_tol)
 
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testGammaChi2BetaLogCdfLogSfNearOne(self, dtype):
+    # For small a and x < 1, the series gives a cdf close to 1: rounding can
+    # push its log above 0, and the sf comes from log(-expm1(log(cdf))).
+    # The expected values were computed with mpmath.
+    cases = [
+        ("logsf", (.5, 1e-2), -5.1802221673589263, -2.1532062235463256),
+        ("logcdf", (.5, 1e-2), -0.0056426460200850018, 0.012184123547869011),
+    ]
+    if dtype == np.float64:
+      # In float32, log(cdf) is a difference of two numbers near 14 here, so
+      # its absolute error (about 1e-6) is more than log(cdf) itself.
+      cases += [
+          ("logsf", (.5, 1e-6), -14.395732905905389, -2.1670556709765126),
+          ("logcdf", (.5, 1e-6), -5.5977404482909593e-7,
+           1.2130618578325926e-6),
+      ]
+    tol = {np.float32: 1e-4, np.float64: 1e-8}
+    for fun, args, expected, expected_grad in cases:
+      with self.subTest(fun=fun, args=args):
+        lax_fun = getattr(lsp_stats.gamma, fun)
+        args = [dtype(arg) for arg in args]
+        self.assertAllClose(lax_fun(*args), dtype(expected), atol=0, rtol=tol)
+        self.assertAllClose(jax.grad(lax_fun)(*args), dtype(expected_grad),
+                            atol=0, rtol=tol)
+    # With small shape parameters, logcdf and logsf are never NaN or above 0.
+    x = np.linspace(.5, 1., 501, dtype=dtype)[:, None]
+    a = np.array([1e-7, 1e-6, 1e-5], dtype)
+    y = np.linspace(.01, .99, 99, dtype=dtype)[:, None, None]
+    p = np.geomspace(1e-8, 1e-2, 7).astype(dtype)[:, None]
+    q = np.array([1e-8, 1e-4, .5, 5.], dtype)
+    for fun in ["logcdf", "logsf"]:
+      for dist, args in [("gamma", (x, a)), ("chi2", (2 * x, 2 * a)),
+                         ("beta", (y, p, q)), ("beta", (y, q, p))]:
+        with self.subTest(dist=dist, fun=fun):
+          out = getattr(getattr(lsp_stats, dist), fun)(*args)
+          self.assertTrue(np.all(out <= 0), msg=out)
+
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testGammaChi2BetaLogCdfLogSfBoundaryGrads(self, dtype):
+    # logcdf and logsf are constant at and beyond the edges of the support and
+    # at x = +-inf, so the gradients there are 0, in forward and reverse mode.
+    cases = []
+    for a in [.5, 1., 3.]:
+      for x in [-np.inf, -1., 0., np.inf]:
+        cases += [("gamma", (x, a, 0., 1.)), ("gamma", (x + 2., a, 2., 3.)),
+                  ("chi2", (x, 2 * a, 0., 1.)), ("chi2", (x + 2., 2 * a, 2., 3.))]
+    for a, b in [(.5, .5), (2., .5), (.5, 3.), (2., 3.)]:
+      for x in [-np.inf, -.5, 0., 1., 1.5, np.inf]:
+        cases += [("beta", (x, a, b, 0., 1.)),
+                  ("beta", (2. * x + 1., a, b, 1., 2.))]
+    for (dist, args), fun in itertools.product(cases, ["logcdf", "logsf"]):
+      with self.subTest(dist=dist, fun=fun, args=args):
+        lax_fun = getattr(getattr(lsp_stats, dist), fun)
+        args = tuple(dtype(arg) for arg in args)
+        # The beta gradients with respect to a and b are not implemented.
+        argnums = (0, 3, 4) if dist == "beta" else (0, 1, 2, 3)
+        zeros = tuple(dtype(0) for _ in argnums)
+        self.assertAllClose(jax.grad(lax_fun, argnums)(*args), zeros)
+        self.assertAllClose(jax.jacfwd(lax_fun, argnums)(*args), zeros)
+
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testGammaChi2BetaLogCdfLogSfJitBroadcast(self, dtype):
+    # Broadcast array inputs under jit, including out-of-support points, x at
+    # the boundaries and in both tails, agree with scalar calls.
+    gamma_x = np.array([-1., 0., 1e-20, .5, 3., 150., np.inf], dtype)[:, None]
+    beta_x = np.array([-.5, 0., 1e-20, .3, .9, 1 - 2.**-20, 1., 1.5],
+                      dtype)[:, None, None]
+    cases = [
+        ("gamma", (gamma_x, np.array([.5, 1., 4.], dtype))),
+        ("chi2", (gamma_x, np.array([1., 3., 10.], dtype))),
+        ("beta", (beta_x, np.array([.5, 2., 20.], dtype)[:, None],
+                  np.array([.5, 3.], dtype))),
+    ]
+    tol = {np.float32: 1e-5, np.float64: 1e-12}
+    for (dist, args), fun in itertools.product(cases, ["logcdf", "logsf"]):
+      with self.subTest(dist=dist, fun=fun):
+        lax_fun = getattr(getattr(lsp_stats, dist), fun)
+        out = jax.jit(lax_fun)(*args)
+        grad = jax.jit(jnp.vectorize(jax.grad(lax_fun)))(*args)
+        shape = np.broadcast_shapes(*(arg.shape for arg in args))
+        self.assertEqual(out.shape, shape)
+        self.assertEqual(grad.shape, shape)
+        self.assertTrue(np.all(np.isfinite(grad)), msg=grad)
+        scalar_args = zip(*(np.broadcast_to(arg, shape).ravel() for arg in args))
+        expected, expected_grad = zip(*(
+            (lax_fun(*s), jax.grad(lax_fun)(*s)) for s in scalar_args))
+        self.assertAllClose(out, np.reshape(expected, shape), rtol=tol)
+        self.assertAllClose(grad, np.reshape(expected_grad, shape), rtol=tol)
+
   @genNamedParametersNArgs(5)
   def testBetaBinomLogPmf(self, shapes, dtypes):
     rng = jtu.rand_positive(self.rng())
