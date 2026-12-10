@@ -12898,7 +12898,9 @@ core.collective_rules[optimization_barrier_p] = (
     _optimization_barrier_collective_rule)
 
 def _optimization_barrier_batcher(batched_args, batch_dims, **params):
-  return optimization_barrier_p.bind(*batched_args, **params), batch_dims
+  out_dims = [d for x, d in zip(batched_args, batch_dims)
+              if not isinstance(core.typeof(x), AbstractRef)]
+  return optimization_barrier_p.bind(*batched_args, **params), out_dims
 batching.primitive_batchers[optimization_barrier_p] = _optimization_barrier_batcher
 
 def _opt_barrier_jvp(primals, tangents):
@@ -12917,14 +12919,18 @@ ad.primitive_jvps[optimization_barrier_p] = _opt_barrier_jvp
 def _opt_barrier_fancy_transpose(cts, *accums):
   nzs = [not isinstance(ct, ad.Zero) for ct in cts]
   nz_cts = [ct for ct, nz in zip(cts, nzs) if nz]
-  ct_refs = [x.ref for x in accums if isinstance(x, ad.RefAccum)]
+  ct_refs = [x.ref for x in accums
+             if isinstance(x, ad.RefAccum) and x.ref is not None]
   if not nz_cts and not ct_refs:
     return
   out = iter(optimization_barrier_p.bind(*nz_cts, *ct_refs))
   cts_out = (next(out) if nz else ct for ct, nz in zip(cts, nzs))
   for x in accums:
-    if not isinstance(x, ad.RefAccum):
-      x.accum(next(cts_out))
+    if not isinstance(x, ad.RefAccum) and not isinstance(
+        x.aval if isinstance(x, ad.GradAccum) else core.typeof(x), AbstractRef):
+      ct = next(cts_out)
+      if isinstance(x, ad.GradAccum):
+        x.accum(ct)
   assert next(cts_out, None) is None
 ad.fancy_transposes[optimization_barrier_p] = _opt_barrier_fancy_transpose
 

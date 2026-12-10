@@ -981,10 +981,15 @@ class AbstractRefUnion(state.AbstractRef):
     if kind is not None:
       refs = tree.map(lambda r: r.update(kind=kind), refs)
     self.refs = tuple(refs)
+    union_kind = (
+        ref_leaves[0].kind
+        if kind is None and all(r.kind == ref_leaves[0].kind for r in ref_leaves)
+        else kind
+    )
     super().__init__(
         jax_core.AbstractValue(),
         memory_space=memory_space,
-        kind=kind,
+        kind=union_kind,
     )
 
   @property
@@ -1012,13 +1017,11 @@ class AbstractRefUnion(state.AbstractRef):
   def update_weak_type(self, weak_type):
     return AbstractRefUnion(
         tree.map(lambda r: r.update_weak_type(weak_type), self.refs),
-        kind=self.kind,
     )
 
   def update_manual_axis_type(self, mat):
     return AbstractRefUnion(
         tree.map(lambda r: r.update_manual_axis_type(mat), self.refs),
-        kind=self.kind,
     )
 
   def update(self, inner_aval=None, memory_space=None, kind=None):
@@ -1031,7 +1034,6 @@ class AbstractRefUnion(state.AbstractRef):
             lambda r: r.update(memory_space=memory_space), self.refs
         )
     )
-    kind = self.kind if kind is None else kind
     return AbstractRefUnion(refs, kind=kind)
 
   def str_short(self, short_dtypes=False, mesh_axis_types=False) -> str:

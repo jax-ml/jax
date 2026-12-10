@@ -24,8 +24,9 @@ from jax._src.util import (safe_map, safe_zip, unzip2, weakref_lru_cache,
                            partition_list)
 from jax._src.interpreters import partial_eval as pe
 from jax._src import flattree as ft
+from jax._src.state.types import AbstractRef
 from jax._src.tree_util import (
-    Partial, tree_unflatten, tree_leaves_checked)
+    Partial, tree_map, tree_unflatten, tree_leaves_checked)
 from jax._src import source_info_util
 from jax._src.core import typeof
 
@@ -103,6 +104,9 @@ class RematTrace(core.Trace):
     if prim in rules:
       with core.set_current_trace(self.parent_trace):
         out_primal, res, rem = rules[prim](self, *in_vals, **params)
+      if refs := {id(v): t for v, t in zip(in_vals, in_vals2)
+                  if isinstance(typeof(v), AbstractRef)}:
+        res = tree_map(lambda r: refs.get(id(r), r), res)
       with core.set_current_trace(self.jaxpr_trace):
         out_primal2 = rem(res, *in_vals2)
     else:  # default: full remat

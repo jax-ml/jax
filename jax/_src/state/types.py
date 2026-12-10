@@ -497,7 +497,7 @@ class AbstractRef(core.AbstractValue):
       # Hide the inner_aval memory space.
       self.inner_aval = inner_aval.update(memory_space=core.MemorySpace.Device)
     self.memory_space = memory_space
-    self.kind = kind
+    self.kind: core.RefKind = core._normalize_ref_kind(kind)
 
   @property
   def is_high(self):
@@ -649,8 +649,11 @@ class AbstractRef(core.AbstractValue):
         short_dtypes=short_dtypes,
         mesh_axis_types=mesh_axis_types,
     )
-    if self.memory_space is not None:
-      return f'Ref<{self.memory_space}>{{{inner_aval_str}}}'
+    attrs = ([*([] if self.memory_space is None else [str(self.memory_space)]),
+              *([] if self.kind.grad else ['grad=False']),
+              *(['reread=True'] if self.kind.reread else [])])
+    if attrs:
+      return f"Ref<{','.join(attrs)}>{{{inner_aval_str}}}"
     return f'Ref{{{inner_aval_str}}}'
 
   def __repr__(self) -> str:
@@ -658,19 +661,18 @@ class AbstractRef(core.AbstractValue):
   __str__ = __repr__
 
   def to_tangent_aval(self):
-    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space)
 
   def to_ct_aval(self):
-    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space)
 
   def __eq__(self, other):
     return (type(self) is type(other) and self.inner_aval == other.inner_aval
-            and self.memory_space == other.memory_space)
+            and self.memory_space == other.memory_space
+            and self.kind == other.kind)
 
   def __hash__(self):
-    return hash((self.__class__, self.inner_aval, self.memory_space))
+    return hash((self.__class__, self.inner_aval, self.memory_space, self.kind))
 
 def _map_ref(size, axis, ref_aval):
   return AbstractRef(core.mapped_aval(size, axis, ref_aval.inner_aval),
