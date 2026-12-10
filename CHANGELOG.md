@@ -93,6 +93,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     same layout as in SciPy ({jax-issue}`#42599`).
   * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
     default `rcond` ({jax-issue}`#43102`).
+  * Differentiating {func}`jax.lax.atan` and {func}`jax.numpy.arctan` no longer
+    returns zero for arguments whose derivative is representable. The rule
+    formed `1 + x**2`, which overflows float16 for every `|x| > 256`; it now
+    factors out `hypot(x, 1)` as the {func}`jax.lax.atan2` rule already does,
+    so the two agree.
 
 ## JAX 0.12.1 (November 18, 2026)
 
