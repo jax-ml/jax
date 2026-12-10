@@ -3999,6 +3999,7 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     ]
 
     @parameterized.parameters(_DEFAULT_INT_TYPES)
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
       return func(*args, **kwargs)
 
