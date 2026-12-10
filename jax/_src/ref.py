@@ -17,8 +17,9 @@ from jax._src import core
 
 
 def new_ref(
-    init_val: Any, *, memory_space: Any = None, kind: str | None = None,
-    pin: bool = False
+    init_val: Any, *, memory_space: Any = None,
+    grad: bool = True, reread: bool = False, pin: bool = False,
+    kind: Any = None,
 ) -> core.Ref:
   """Create a mutable array reference with initial value ``init_val``.
 
@@ -28,14 +29,19 @@ def new_ref(
     init_val: A :class:`jax.Array` representing the initial state
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
-    kind: An optional string indicating the mutation semantics under
-      rematerialization. Currently only supports ``'no_grad_no_remat'`` or
-      ``None``.
+    grad: If False, the Ref carries no derivatives (operations on it stop
+      gradients and no tangent Ref is allocated).
+    reread: If True, promises nothing writes the Ref during or between a
+      rematted computation's forward and backward passes, allowing ``jax.remat``
+      to re-read the live Ref instead of saving an entry snapshot.
     pin: Whether to lower the ref to a pinned buffer in HLO.
+    kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
+      ``grad=False``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
 
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
-  return core.new_ref(init_val, memory_space=memory_space, kind=kind, pin=pin)
+  return core.new_ref(init_val, memory_space=memory_space, grad=grad,
+                      reread=reread, pin=pin, kind=kind)

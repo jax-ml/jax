@@ -2942,8 +2942,28 @@ class InternalMutableArrayEffect(effects.Effect):
 array_ref_effect = internal_mutable_array_effect = InternalMutableArrayEffect()
 effects.control_flow_allowed_effects.add_type(InternalMutableArrayEffect)
 effects.remat_allowed_effects.add_type(InternalMutableArrayEffect)
-def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
-            pin: bool = False):
+@dataclass(frozen=True)
+class RefKind:
+  grad: bool = True
+  reread: bool = False
+
+  def __repr__(self) -> str:
+    args = ([*([] if self.grad else ['grad=False']),
+             *(['reread=True'] if self.reread else [])])
+    return f"RefKind({', '.join(args)})"
+
+def _normalize_ref_kind(kind: Any) -> RefKind:
+  if kind is None:
+    return RefKind()
+  if isinstance(kind, RefKind):
+    return kind
+  if kind == 'no_grad_no_remat':
+    return RefKind(grad=False)
+  raise ValueError(f"Unsupported Ref kind: {kind!r}")
+
+def new_ref(init_val: Any, *, memory_space: Any = None,
+            grad: bool = True, reread: bool = False, pin: bool = False,
+            kind: Any = None):
   """Create a mutable array reference with initial value ``init_val``.
 
   For more discussion, see the `Ref guide`_.
@@ -2952,16 +2972,27 @@ def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
     init_val: A :class:`jax.Array` representing the initial state
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
-    kind: An optional string indicating the mutation semantics under
-      rematerialization.
+    grad: If False, the Ref carries no derivatives (operations on it stop
+      gradients and no tangent Ref is allocated).
+    reread: If True, promises nothing writes the Ref during or between a
+      rematted computation's forward and backward passes, allowing ``jax.remat``
+      to re-read the live Ref instead of saving an entry snapshot.
     pin: Whether to lower the ref to a pinned buffer in HLO.
+    kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
+      ``grad=False``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
 
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
-  return ref_p.bind(init_val, memory_space=memory_space, kind=kind, pin=pin)
+  if kind is not None:
+    if not grad or reread:
+      raise ValueError("Cannot pass `kind` together with `grad` or `reread`.")
+    ref_kind = _normalize_ref_kind(kind)
+  else:
+    ref_kind = RefKind(bool(grad), bool(reread))
+  return ref_p.bind(init_val, memory_space=memory_space, kind=ref_kind, pin=pin)
 ref_p = Primitive('new_ref')
 ref_p.is_effectful = lambda params: True
 ref_p.ref_primitive = True
@@ -2971,8 +3002,10 @@ ref_p.is_high = lambda aval, *, memory_space, kind, pin: aval.is_high
 def _ref_to_lojax(init_val, *, memory_space, kind, pin):
   from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   val_ty = typeof(init_val)
-  hival_of_refs = val_ty.raise_val(*map(new_ref, val_ty.lower_val(init_val)))
-  return Ref(AbstractRef(val_ty), hival_of_refs)
+  mk = partial(ref_p.bind, memory_space=memory_space, kind=kind, pin=pin)
+  hival_of_refs = val_ty.raise_val(*map(mk, val_ty.lower_val(init_val)))
+  return Ref(AbstractRef(val_ty, memory_space=memory_space, kind=kind),
+             hival_of_refs)
 ref_p.to_lojax = _ref_to_lojax
 
 @ref_p.def_effectful_abstract_eval

@@ -3177,6 +3177,17 @@ class PallasDeviceIdTest(jtu.JaxTestCase):
     with self.assertRaises(ValueError):
       pallas_primitives.canonicalize_device_id({"x": 0, ("x",): 1})
 
+  def test_abstract_ref_union_update_preserves_leaf_kinds(self):
+    from jax._src import core
+    from jax._src.pallas import core as pallas_core
+
+    sa = core.ShapedArray((4,), jnp.float32)
+    a = jax.ref.AbstractRef(sa, kind=core.RefKind(grad=False))
+    b = jax.ref.AbstractRef(sa)
+    union = pallas_core.AbstractRefUnion(((a,), (b,)))
+    self.assertEqual(union.update(), union)
+    self.assertEqual(union.update_weak_type(False), union)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

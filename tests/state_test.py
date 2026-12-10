@@ -515,10 +515,17 @@ class StatePrimitivesTest(jtu.JaxTestCase):
     in_avals = [shaped_array_ref((), jnp.dtype('float32')),
                 shaped_array_ref((), jnp.dtype('float32'))]
     jaxpr, _ = trace_to_jaxpr(g, *in_avals)
-    self.assertEqual(jaxpr.eqns[0].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[1].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[2].primitive, get_p)
-    self.assertEqual(jaxpr.eqns[3].primitive, get_p)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, get_p, get_p])
+
+    def g_nz(r, rdot, x, xdot):
+      return jax.jvp(lambda a, v: (ref_addupdate(a, (), v), a[()])[1],
+                     (r, x), (rdot, xdot))
+
+    x_aval = core.ShapedArray((), jnp.dtype('float32'))
+    jaxpr, _ = trace_to_jaxpr(g_nz, *in_avals, x_aval, x_aval)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, addupdate_p, get_p, get_p])
 
   @jtu.sample_product(
     [dict(ref_shape=ref_shape, ref_bdim=ref_bdim, idx_shape=idx_shape,
@@ -2324,14 +2331,19 @@ class PinnedBuffersTest(jtu.JaxTestCase):
     ref_aval = AbstractRef(
         core.ShapedArray((4,), jnp.int32),
         memory_space=core.MemorySpace.Host,
-        kind="custom_kind",
+        kind=core.RefKind(grad=False, reread=True),
     )
     sharded = core.shard_aval(
         mesh, frozenset({"x"}), False, jax.sharding.PartitionSpec(), ref_aval
     )
     self.assertIsInstance(sharded, AbstractRef)
     self.assertEqual(sharded.memory_space, core.MemorySpace.Host)
-    self.assertEqual(sharded.kind, "custom_kind")
+    self.assertEqual(sharded.kind, core.RefKind(grad=False, reread=True))
+    self.assertEqual(
+        str(sharded), "Ref<MemorySpace.Host,grad=False,reread=True>{int32[4]}"
+    )
+    self.assertEqual(sharded.to_tangent_aval().kind, core.RefKind())
+    self.assertEqual(sharded.to_ct_aval().kind, core.RefKind())
 
     with jax.set_mesh(mesh):
 

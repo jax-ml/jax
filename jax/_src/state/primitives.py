@@ -35,7 +35,6 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
-from jax._src.interpreters import remat
 from jax._src.lax import lax
 from jax._src.state import indexing
 from jax._src.state.types import (
@@ -635,7 +634,7 @@ def _get_jvp(primals: list[Any], tangents: list[Any], **params: Any):
   ref_primal, *idx = primals
   ref_tangent, *_ = tangents
   out_primal = get_p.bind(ref_primal, *idx, **params)
-  if isinstance(ref_tangent, ad_util.Zero):
+  if isinstance(ref_tangent, ad_util.Zero) or not core.typeof(ref_primal).kind.grad:
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
   else:
     out_tangent = get_p.bind(ref_tangent, *idx, **params)
@@ -648,7 +647,7 @@ def _swap_jvp(primals: list[Any], tangents: list[Any], **params: Any):
   out_primal = swap_p.bind(ref_primal, x_primal, *idx, **params)
   if isinstance(ref_tangent, ad_util.Zero) and isinstance(x_tangent, ad_util.Zero):
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
-  elif ref_tangent.aval.kind == "no_grad_no_remat":
+  elif not core.typeof(ref_primal).kind.grad:
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
   else:
     if isinstance(ref_tangent, ad_util.Zero):
@@ -664,9 +663,13 @@ ad.primitive_jvps[swap_p] = _swap_jvp
 def addupdate_jvp_rule(primals: list[Any], tangents: list[Any], **params: Any):
   ref_primal, x_primal, *idx = primals
   ref_tangent, x_tangent, *_ = tangents
-  x_tangent = ad_util.instantiate(x_tangent)
-  if ref_tangent.aval.kind != "no_grad_no_remat":
-    addupdate_p.bind(ref_primal, x_primal, *idx, **params)
+  addupdate_p.bind(ref_primal, x_primal, *idx, **params)
+  if type(x_tangent) is not ad_util.Zero and core.typeof(ref_primal).kind.grad:
+    if type(ref_tangent) is ad_util.Zero:
+      raise Exception("performing an addupdate operation with a differentiated "
+                      "value on a non-differentiated array reference of type "
+                      f"{core.typeof(ref_primal)}. Move the array reference "
+                      "to be an argument of the differentiated function?")
     addupdate_p.bind(ref_tangent, x_tangent, *idx, **params)
   return [], []
 ad.primitive_jvps[addupdate_p] = addupdate_jvp_rule
@@ -734,7 +737,7 @@ batching.fancy_primitive_batchers[core.freeze_p] = _freeze_batched
 
 def _state_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   del saveable  # ignored, always full remat state ops on known inputs
-                # (except for no_grad_no_remat)
+                # (except for grad=False without reread)
   ref_unk, *val_unks = unks_in
   ref_inst, *inst_in = inst_in
   _, *val_vars = eqn.invars
@@ -756,7 +759,7 @@ def _state_partial_eval_custom(saveable, unks_in, inst_in, eqn):
         " differentiated, e.g.:\n\n"
         "      ref = jax.new_ref(x * 0.0)  # instead of zeros_like(x)"
     )
-  elif eqn.invars[0].aval.kind == "no_grad_no_remat":
+  elif not (k := eqn.invars[0].aval.kind).grad and not k.reread:
     return eqn, None, [False], [False], res
   else:
     return eqn, eqn, [False], [True], res  # full remat
@@ -786,24 +789,11 @@ def _addupdate_partial_eval_custom(saveable, unks_in, inst_in, eqn):
         " differentiated, e.g.:\n\n"
         "      ref = jax.new_ref(x * 0.0)  # instead of zeros_like(x)"
     )
+  elif not (k := eqn.invars[0].aval.kind).grad and not k.reread:
+    return eqn, None, [], [], res
   else:
     return eqn, eqn, [], [], res  # full remat
 pe.partial_eval_jaxpr_custom_rules[addupdate_p] = _addupdate_partial_eval_custom
-
-##  get/swap/addupdate remat rules
-
-def _state_remat(prim, trace, ref, *args, **params):
-  del trace
-  out = prim.bind(ref, *args, **params)
-  if core.typeof(ref).kind == "no_grad_no_remat":
-    # Run only in the fwd computation; any read value reaching the remnant
-    # computation is saved as a residual rather than re-read.
-    return out, out, lambda out, *_: out
-  return out, (), lambda _, ref_, *args_: prim.bind(ref_, *args_, **params)
-
-remat.rules[get_p] = partial(_state_remat, get_p)
-remat.rules[swap_p] = partial(_state_remat, swap_p)
-remat.rules[addupdate_p] = partial(_state_remat, addupdate_p)
 
 ##  get/swap/addupdate batching rules
 
@@ -1211,31 +1201,37 @@ def _ref_jvp(primals, tangents, *, memory_space, kind, pin):
   (init_val,), (init_dot,) = primals, tangents
   primal_out = core.ref_p.bind(init_val, memory_space=memory_space, kind=kind,
                                pin=pin)
+  if not kind.grad:
+    return primal_out, ad_util.Zero(core.typeof(primal_out).to_tangent_aval())
   if type(init_dot) is ad_util.Zero:
-    zero = ad_util.zeros_like_aval(init_dot.aval)
-    tangent_out = core.ref_p.bind(zero, memory_space=memory_space, kind=kind,
-                                  pin=pin)
-  else:
-    tangent_out = core.ref_p.bind(init_dot, memory_space=memory_space,
-                                  kind=kind, pin=pin)
-  return primal_out, tangent_out
+    init_dot = ad_util.zeros_like_aval(init_dot.aval)
+  return primal_out, core.ref_p.bind(
+      init_dot, memory_space=memory_space, kind=core.RefKind(), pin=pin)
 
 def _ref_lin(_is_vjp, nzs, x, *, memory_space, kind, pin):
   nz, = nzs
   x_ref = core.ref_p.bind(x, memory_space=memory_space, kind=kind, pin=pin)
   def mut_lin(_, __, x_dot):
-    if kind == 'no_grad_no_remat':
-      aval = x_dot.aval if type(x_dot) is ad.Zero else core.typeof(x_dot)
-      return ad.Zero(AbstractRef(aval))
+    if not kind.grad:
+      return ad.Zero(core.typeof(x_ref).to_tangent_aval())
     zero = ad_util.instantiate(x_dot)
-    return core.ref_p.bind(zero, memory_space=memory_space, kind=kind, pin=pin)
-  return x_ref, kind != 'no_grad_no_remat', None, None, mut_lin
+    return core.ref_p.bind(
+        zero, memory_space=memory_space, kind=core.RefKind(), pin=pin)
+  return x_ref, kind.grad, None, None, mut_lin
 
 ad.primitive_jvps[core.ref_p] = _ref_jvp
 ad.primitive_linearizations[core.ref_p] = _ref_lin
 ad.linearize_on_zero_tangents.add(core.ref_p)
 # TODO(mattjj): lin rule for freeze and accum_grad_in_ref?
-ad.defjvp(core.freeze_p, lambda g, _: core.freeze(g))
+def _freeze_jvp(primals, tangents):
+  [ref_primal], [ref_tangent] = primals, tangents
+  out_primal = core.freeze(ref_primal)
+  if isinstance(ref_tangent, ad_util.Zero) or not core.typeof(ref_primal).kind.grad:
+    out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
+  else:
+    out_tangent = core.freeze(ref_tangent)
+  return out_primal, out_tangent
+ad.primitive_jvps[core.freeze_p] = _freeze_jvp
 ad.defjvp(core.accum_grad_in_ref_p, lambda g, _: core.accum_grad_in_ref_p.bind(g))
 
 
@@ -1258,7 +1254,8 @@ ad.linearize_on_zero_tangents.add(core.empty_ref_p)
 def _free_ref_jvp(primals, tangents):
   [primal_ref], [tangent_ref] = primals, tangents
   core.free_ref(primal_ref)
-  core.free_ref(tangent_ref)
+  if not isinstance(tangent_ref, ad_util.Zero):
+    core.free_ref(tangent_ref)
   return (), ()
 
 ad.primitive_jvps[core.free_ref_p] = _free_ref_jvp
