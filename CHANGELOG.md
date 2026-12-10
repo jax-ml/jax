@@ -17,6 +17,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * Added {func}`jax.scipy.fft.dst`, {func}`jax.scipy.fft.dstn`,
+    {func}`jax.scipy.fft.idst`, and {func}`jax.scipy.fft.idstn`, the type 2
+    discrete sine transform and its inverse.
   * Setting configuration option `jax_embedded_constants_max_bytes=-1` now
     embeds all closed-over constants in the lowered HLO code (disabling hoisting
     constants as executable arguments). Use this instead of
