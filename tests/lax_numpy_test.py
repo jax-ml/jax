@@ -47,7 +47,6 @@ from jax._src import array
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src import config
 from jax._src import core
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
@@ -579,37 +578,9 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
       x = x.astype(np.float32) if lhs_dtype == jnp.bfloat16 else x
       y = y.astype(np.float32) if rhs_dtype == jnp.bfloat16 else y
       return np.dot(x, y).astype(jnp.promote_types(lhs_dtype, rhs_dtype))
-    jnp_dot = jnp.dot
-    if len(lhs_shape) >= 2 and len(rhs_shape) > 2:
-      if deprecations.is_accelerated("jax-numpy-dot-ndim"):
-        self.skipTest("jnp.dot ndim deprecation is accelerated")
-      jnp_dot = jtu.ignore_warning(
-          category=DeprecationWarning,
-          message="jnp.dot received arrays with.*",
-      )(jnp_dot)
     with jtu.strict_promotion_if_dtypes_match([lhs_dtype, rhs_dtype]):
-      self._CheckAgainstNumpy(np_dot, jnp_dot, args_maker, tol=tol)
-      self._CompileAndCheck(jnp_dot, args_maker, atol=tol, rtol=tol)
-
-  @parameterized.parameters(
-      ((5, 2), (3, 2, 4)),
-      ((2, 3, 4), (5, 4, 1)),
-  )
-  def testDotNdimDeprecation(self, lhs_shape, rhs_shape):
-    a = jnp.zeros(lhs_shape)
-    b = jnp.zeros(rhs_shape)
-    with self.assertDeprecationWarnsOrRaises(
-        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
-    ):
-      jnp.dot(a, b)
-    with self.assertDeprecationWarnsOrRaises(
-        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
-    ):
-      a.dot(b)
-    with self.assertDeprecationWarnsOrRaises(
-        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
-    ):
-      jax.jit(jnp.dot)(a, b)
+      self._CheckAgainstNumpy(np_dot, jnp.dot, args_maker, tol=tol)
+      self._CompileAndCheck(jnp.dot, args_maker, atol=tol, rtol=tol)
 
   @jtu.sample_product(
       lhs_dtype=number_dtypes,
@@ -6641,7 +6612,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     jtu.assert_dot_precision(
         HIGHEST,
         partial(jnp.dot, precision=HIGHEST),
-        ones_3d, ones_2d)
+        ones_3d, ones_3d)
     jtu.assert_dot_precision(
         HIGHEST,
         partial(jnp.matmul, precision=HIGHEST),

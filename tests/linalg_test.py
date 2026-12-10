@@ -29,7 +29,6 @@ from jax import lax
 from jax import numpy as jnp
 from jax import scipy as jsp
 from jax._src import config
-from jax._src import deprecations
 from jax._src.lax import linalg as lax_linalg
 from jax._src.lib import cuda_versions
 from jax._src import test_util as jtu
@@ -934,30 +933,10 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     jnp_func = partial(jax.numpy.linalg.qr, mode=mode)
     np_mode = "reduced" if mode == "full" else mode
     np_func = partial(np.linalg.qr, mode=np_mode)
-    if mode == "full":
-      if deprecations.is_accelerated("jax-numpy-linalg-qr-mode-full"):
-        self.skipTest("jnp.linalg.qr mode='full' deprecation is accelerated")
-      jnp_func = jtu.ignore_warning(
-          category=DeprecationWarning,
-          message="jnp.linalg.qr: mode='full' is deprecated.*",
-      )(jnp_func)
     args_maker = lambda: [rng(shape, dtype)]
     self._CheckAgainstNumpy(np_func, jnp_func, args_maker, rtol=1e-5, atol=1e-5,
                             check_dtypes=(mode != "raw"))
     self._CompileAndCheck(jnp_func, args_maker)
-
-  def testQrModeFullDeprecation(self):
-    a = jnp.ones((3, 4), dtype=jnp.float32)
-    with self.assertDeprecationWarnsOrRaises(
-        "jax-numpy-linalg-qr-mode-full",
-        "jnp.linalg.qr: mode='full' is deprecated.*",
-    ):
-      jnp.linalg.qr(a, mode="full")
-    with self.assertDeprecationWarnsOrRaises(
-        "jax-numpy-linalg-qr-mode-full",
-        "jnp.linalg.qr: mode='full' is deprecated.*",
-    ):
-      jax.jit(jnp.linalg.qr, static_argnames=("mode",))(a, mode="full")
 
   @jtu.sample_product(
     shape=[(0, 0), (2, 0), (0, 2), (3, 3), (3, 4), (2, 10, 5),
