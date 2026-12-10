@@ -1224,6 +1224,7 @@ jax_py_test(
         "//jax/pallas:mosaic_gpu",
         "//jax/pallas:tpu",
         "//jax/pallas:tpu_sc",
+        "//jax/thunky",
     ] + py_deps("absl/testing"),
 )
 

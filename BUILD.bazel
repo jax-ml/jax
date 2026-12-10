@@ -97,6 +97,7 @@ wheel_sources(
         "//jax/pallas:mosaic_gpu",
         "//jax/pallas:tpu",
         "//jax/pallas:tpu_sc",
+        "//jax/thunky",
         "//jax/tools:jax_to_ir",
         "//jax/tools:pgo_nsys_converter",
     ],

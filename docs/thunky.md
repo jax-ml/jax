@@ -3,7 +3,7 @@ orphan: true
 ---
 # Thunky User Guide
 
-`thunky` is an experimental JAX execution mode for programming the **GPU runtime command schedule** directly from Python.
+`thunky` is a JAX execution mode for programming the **GPU runtime command schedule** directly from Python.
 
 When programming GPUs in JAX, you can work at three composable levels of control:
 
@@ -32,7 +32,7 @@ Let's write a simple `thunky` program that zeroes a buffer, fills a slice with a
 ```python
 import jax
 import jax.numpy as jnp
-from jax.experimental import thunky
+from jax import thunky
 import numpy as np
 
 @thunky.jit
@@ -559,7 +559,7 @@ Rather than allocating $$N - 1$$ temporary buffers, we double-buffer using a fix
 import functools
 import jax
 from jax import shard_map
-from jax.experimental import thunky
+from jax import thunky
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 
