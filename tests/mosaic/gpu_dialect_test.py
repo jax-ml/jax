@@ -1756,6 +1756,35 @@ ir.MLIRError,
       ):
         mgpu.dialect.vector_concat([x, y], 0)
 
+  def test_mulf_mixed_dtypes(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([128], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E5M2Type.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    self.assertTrue(self.module.operation.verify())
+
+  def test_mulf_shape_mismatch(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([64], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E4M3FNType.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    with self.assertRaisesRegex(
+        ir.MLIRError, "lhs, rhs, and result must have the same shape"
+    ):
+      self.module.operation.verify()
+
   def test_custom_primitive_op_args_must_match_args_of_terminator(self):
     with ir.InsertionPoint(self.module.body):
       shape = (128,)
