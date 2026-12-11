@@ -2270,5 +2270,210 @@ class MpmdPhysicalizeTest(jtu.JaxTestCase):
     np.testing.assert_allclose(res, x + y)
 
 
+class _MpmdLoweringTestCase(jtu.JaxTestCase):
+  """Shared AOT TPU lowering test setup using an abstract TPU mesh."""
+
+  _X_SPEC = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.test_device_matches(["tpu", "cpu"]):
+      self.skipTest("Test only works on TPU or CPU.")
+    self.enter_context(self._abstract_tpu_mesh())
+    self.tc_mesh = from_core_type(TC)
+    self.scs_mesh = from_core_type(SCS)
+    self.scv_mesh = from_core_type(SCV)
+
+  def _abstract_tpu_mesh(
+      self, device_kind="TPU7x", *, shape=(), axis_names=()
+  ):
+    device = jax.sharding.AbstractDevice(device_kind, 1, "tpu")
+    return jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh(shape, axis_names, abstract_device=device)
+    )
+
+  def _lower_tpu(self, fn, *args):
+    return jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",))
+
+
+class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
+  """AOT lowering tests for cross-core ref, semaphore, and DMA validation."""
+
+  @parameterized.parameters(
+      (False, "loading from"),
+      (True, "storing to"),
+  )
+  def test_sc_direct_access_to_foreign_memory_rejected(
+      self, is_store, expected
+  ):
+    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    def kernel(foreign_ref):
+      if is_store:
+        foreign_ref[...] = jnp.zeros((8, 128), jnp.float32)
+      else:
+        _ = foreign_ref[...]
+
+    def run():
+      kernel(jax.empty_ref(self._X_SPEC, pltpu.VMEM @ self.tc_mesh))
+
+    with self.assertRaisesRegex(NotImplementedError, expected):
+      self._lower_tpu(run)
+
+  @parameterized.parameters(
+      (TC, SCV, "Cannot allocate a Ref in"),
+      (SCV, TC, "Cannot allocate a Ref in"),
+      (
+          TC,
+          None,
+          r"Cannot allocate a semaphore in .*; expected SEMAPHORE\.",
+      ),
+  )
+  def test_invalid_empty_ref_rejected(
+      self, kernel_core_type, foreign, expected
+  ):
+    @pl.kernel(mesh=from_core_type(kernel_core_type), out_type=())
+    def kernel():
+      if foreign is None:
+        sem_spec = jax.ShapeDtypeStruct((), pltpu.SemaphoreType.REGULAR.dtype)
+        jax.empty_ref(sem_spec, pltpu.VMEM)
+      else:
+        jax.empty_ref(self._X_SPEC, pltpu.VMEM @ from_core_type(foreign))
+
+    with self.assertRaisesRegex(ValueError, expected):
+      self._lower_tpu(kernel)
+
+  @parameterized.parameters(
+      (False, "Cannot read semaphore in"),
+      (True, "Cannot wait on semaphore in"),
+  )
+  def test_foreign_semaphore_read_or_wait_rejected(self, is_wait, expected):
+    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    def kernel(sem_ref):
+      if is_wait:
+        pl.semaphore_wait(sem_ref, 1)
+      else:
+        pl.semaphore_read(sem_ref)
+
+    sem_type = pltpu.SemaphoreType.REGULAR(()) @ self.scs_mesh
+
+    def run():
+      kernel(pl.empty_ref_like(sem_type))
+
+    with self.assertRaisesRegex(ValueError, expected):
+      self._lower_tpu(run)
+
+  @parameterized.parameters(
+      (TC, SCV, False, "Indices .* must be in VMEM"),
+      (
+          SCV,
+          TC,
+          False,
+          r"Scatter/gather to or from a remote device or different core"
+          r" via `pltpu\.async_copy` is not supported\.",
+      ),
+      (
+          SCV,
+          TC,
+          True,
+          r"Scatter/gather to or from a remote device or different core"
+          r" via `pltpu\.async_copy` is not supported\.",
+      ),
+  )
+  def test_sc_scatter_gather_errors(
+      self, idx_core, sem_core, wait_only, expected
+  ):
+    x_spec = jax.ShapeDtypeStruct((128,), jnp.int32)
+    idx_spec = jax.ShapeDtypeStruct(
+        (plsc.get_sparse_core_info().num_lanes,), jnp.int32
+    )
+    idx_mesh = from_core_type(idx_core)
+    sem_mesh = from_core_type(sem_core)
+
+    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    def kernel(x_ref, idx_ref, sem_ref):
+      dst_ref = jax.empty_ref(idx_spec, pltpu.VMEM)
+      copy = pltpu.make_async_copy(x_ref.at[idx_ref], dst_ref, sem_ref)
+      if wait_only:
+        copy.wait()
+      else:
+        copy.start()
+
+    def run(x):
+      kernel(
+          x,
+          jax.empty_ref(idx_spec, pltpu.VMEM @ idx_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ sem_mesh),
+      )
+
+    with self.assertRaisesRegex(NotImplementedError, expected):
+      self._lower_tpu(run, x_spec)
+
+  def test_tc_cross_core_wait_recv_omits_source_semaphore(self):
+    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    def kernel(src_ref, dst_ref, sc_send_sem, tc_recv_sem):
+      pltpu.make_async_remote_copy(
+          src_ref,
+          dst_ref,
+          sc_send_sem.at[0],
+          tc_recv_sem,
+          device_id={"tc_core": jnp.int32(0)},
+      ).wait_recv()
+
+    def run(src):
+      kernel(
+          src,
+          jax.empty_ref(self._X_SPEC, pltpu.VMEM @ self.tc_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA((1,)) @ self.scs_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ self.tc_mesh),
+      )
+
+    self._lower_tpu(run, self._X_SPEC)
+
+  def test_tc_cross_core_wait_read_requires_source_semaphore(self):
+    @pl.kernel(mesh=self.tc_mesh, out_type=())
+    def kernel(src_ref, dst_ref, sc_recv_sem):
+      pltpu.make_async_copy(src_ref, dst_ref, sem=sc_recv_sem).wait_read()
+
+    def run(src):
+      kernel(
+          src,
+          jax.empty_ref(self._X_SPEC, pltpu.HBM),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ self.scs_mesh),
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        r"Source semaphore \(`src_sem`\) cannot be None"
+        r".*`wait_read`/`wait_send`\.",
+    ):
+      self._lower_tpu(run, self._X_SPEC)
+
+  @parameterized.parameters(
+      ("TPU7x", False),
+      ("TPU8i", True),
+  )
+  def test_scv_to_tc_vmem_copy_push_stream_warning(
+      self, device_kind, expect_warning
+  ):
+    @pl.kernel(mesh=self.scv_mesh, out_type=())
+    def kernel(tc_vmem_ref):
+      sem_ref = jax.empty_ref(
+          pltpu.SemaphoreType.DMA(()).get_array_aval(), pltpu.SEMAPHORE
+      )
+      local_ref = jax.empty_ref(self._X_SPEC, pltpu.VMEM)
+      pltpu.async_copy(local_ref, tc_vmem_ref, sem_ref).wait()
+
+    def run():
+      kernel(jax.empty_ref(self._X_SPEC, pltpu.VMEM @ self.tc_mesh))
+
+    with self._abstract_tpu_mesh(device_kind):
+      if expect_warning:
+        with self.assertWarns(plsc.SparseCorePushStreamWarning):
+          self._lower_tpu(run)
+      else:
+        with self.assertNoWarnings():
+          self._lower_tpu(run)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

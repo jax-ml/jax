@@ -35,6 +35,7 @@ from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import lowering as tc_lowering
 from jax._src.pallas.mosaic import primitives as tpu_primitives
 from jax._src.pallas.mosaic import sc_core
+from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax.experimental.mosaic.dialects import tpu
@@ -160,17 +161,20 @@ def _load_lowering_rule(
   tref_aval = state.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state.AbstractRef)
 
+  kernel_type = ctx.lowering_context.kernel_type
   ref_memory_space = tpu_core.memory_space_to_tpu_memory_space(
-      tref_aval.memory_space, ctx.lowering_context.kernel_type
+      tref_aval.memory_space, kernel_type
   )
-  if (
-      ref_memory_space is MemorySpace.HBM
-      or ref_memory_space is MemorySpace.VMEM_SHARED
-  ):
+  allowed_spaces = (
+      (MemorySpace.SMEM, MemorySpace.VMEM)
+      if kernel_type == tpu_core.CoreType.SC_VECTOR_SUBCORE
+      else (MemorySpace.SMEM,)
+  )
+  if ref_memory_space not in allowed_spaces:
     raise NotImplementedError(
-        f"Get does not support loading from {ref_memory_space!r}."
-        " Copy the data to a core-local memory space, e.g. VMEM,"
-        " via `pltpu.async_copy`."
+        f"Get does not support loading from {ref_memory_space!r} on"
+        f" {kernel_type!r}. Copy the data to a core-local memory space, e.g."
+        " VMEM, via `pltpu.async_copy`."
     )
 
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
@@ -280,17 +284,20 @@ def _store_lowering_rule(
   tref_aval = state.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state.AbstractRef)
 
+  kernel_type = ctx.lowering_context.kernel_type
   ref_memory_space = tpu_core.memory_space_to_tpu_memory_space(
-      tref_aval.memory_space, ctx.lowering_context.kernel_type
+      tref_aval.memory_space, kernel_type
   )
-  if (
-      ref_memory_space is MemorySpace.HBM
-      or ref_memory_space is MemorySpace.VMEM_SHARED
-  ):
+  allowed_spaces = (
+      (MemorySpace.SMEM, MemorySpace.VMEM)
+      if kernel_type == tpu_core.CoreType.SC_VECTOR_SUBCORE
+      else (MemorySpace.SMEM,)
+  )
+  if ref_memory_space not in allowed_spaces:
     raise NotImplementedError(
-        f"Swap does not support storing to {ref_memory_space!r}."
-        " Copy the data to a core-local memory space, e.g. VMEM,"
-        " via `pltpu.async_copy`."
+        f"Swap does not support storing to {ref_memory_space!r} on"
+        f" {kernel_type!r}. Copy the data to a core-local memory space, e.g."
+        " VMEM, via `pltpu.async_copy`."
     )
 
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
@@ -620,14 +627,34 @@ def _is_push_stream(
 ) -> bool:
   """Returns whether a transfer is a SparseCore push stream (DMA)."""
   core_type = ctx.lowering_context.kernel_type
+  if not is_local or core_type != tpu_core.CoreType.SC_VECTOR_SUBCORE:
+    return False
   src = tpu_core.memory_space_to_tpu_memory_space(
       src_aval.memory_space, core_type)
   dst = tpu_core.memory_space_to_tpu_memory_space(
       dst_aval.memory_space, core_type)
-  if not is_local:
+  if src != MemorySpace.VMEM:
     return False
-  if core_type == tpu_core.CoreType.SC_VECTOR_SUBCORE:
-    return src == MemorySpace.VMEM and dst != MemorySpace.VMEM
+  if dst in (
+      pallas_core.MemorySpace.ANY,
+      MemorySpace.HBM,
+      MemorySpace.VMEM_SHARED,
+      MemorySpace.SMEM,
+  ):
+    return True
+  if isinstance(dst, CoreMemorySpace):
+    if (
+        dst.memory_space == MemorySpace.SMEM
+        and dst.mesh.core_type == tpu_core.CoreType.SC_SCALAR_SUBCORE
+    ):
+      return True
+    # Direct SparseCore-to-TensorCore VMEM streams require TPU gen 8+.
+    if (
+        dst.memory_space == MemorySpace.VMEM
+        and dst.mesh.core_type == tpu_core.CoreType.TC
+        and tpu_info.get_tpu_info().generation >= 8
+    ):
+      return True
   return False
 
 
@@ -667,28 +694,25 @@ def _dma_start_lowering_rule(
         "`pltpu.async_copy(..., dst_ref=ref.at[jnp.arange(vec_dim)], ...)` or "
         "`pltpu.async_copy(..., dst_ref=ref.at[iota_ref], ...)`."
     )
-  is_local = device_id is None
-  core_index = None
-  subcore_index = None
-  if device_id is not None:
-    if sem_aval is not None and isinstance(
-        sem_aval.memory_space, pallas_core.CoreMemorySpace
-    ):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
-    device_id, core_index, subcore_index = tc_lowering._device_id_to_logical(
-        ctx, device_id, device_id_type, device_id_aval, dest_mesh
-    )
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = tc_lowering._resolve_dest_mesh(
+      sem_aval, kernel_type
+  )
+  is_local = device_id is None and dest_kernel_type == kernel_type
 
   # If not ``None``, we lower to an indirect DMA instead.
   if indirect_offsets is None:
+    core_index = subcore_index = None
+    if not is_local:
+      device_id, core_index, subcore_index = tc_lowering._device_id_to_logical(
+          ctx, device_id, device_id_type, device_id_aval, dest_mesh
+      )
     is_push = _is_push_stream(ctx, src_aval, dst_aval, is_local)
     if is_push and sem is not None:
       warnings.warn(
           "Destination semaphore is ignored for push streams (VMEM to HBM, "
-          "VMEM_SHARED or SMEM) on SparseCore; pass `sem=None` to "
-          "`async_copy` to suppress this warning.",
+          "VMEM_SHARED, SMEM, or TensorCore VMEM on TPU gen 8+) on SparseCore; "
+          "pass `sem=None` to `async_copy` to suppress this warning.",
           sc_core.SparseCorePushStreamWarning,
       )
     if is_local and not is_push and src_sem is not None:
@@ -696,9 +720,9 @@ def _dma_start_lowering_rule(
       # would have no effect, we reject it instead of silently ignoring it.
       raise ValueError(
           "Source semaphore (`src_sem`) on a local copy is only supported for "
-          "push streams (VMEM to HBM, VMEM_SHARED or SMEM) on SparseCore; pass "
-          "`src_sem=None` and use `wait()`, which already guarantees "
-          "completion of this transfer."
+          "push streams (VMEM to HBM, VMEM_SHARED, SMEM, or TensorCore VMEM "
+          "on TPU gen 8+) on SparseCore; pass `src_sem=None` and use `wait()`, "
+          "which already guarantees completion of this transfer."
       )
 
     def _dma_start(src_ref, dst_ref, sem, src_sem):
@@ -718,13 +742,13 @@ def _dma_start_lowering_rule(
         _dma_start,
         [src_ref, dst_ref, sem, src_sem],
         [src_aval, dst_aval, sem_aval, src_sem_aval],
-        kernel_type=ctx.lowering_context.kernel_type,
+        kernel_type=kernel_type,
     )
 
-  if device_id is not None:
+  if not is_local:
     raise NotImplementedError(
-        "Scatter/gather to or from a remote device via `pltpu.async_copy` is"
-        " not supported"
+        "Scatter/gather to or from a remote device or different core via"
+        " `pltpu.async_copy` is not supported."
     )
   if sem is None or src_sem is not None:
     raise NotImplementedError(
@@ -783,39 +807,39 @@ def _dma_wait_lowering_rule(
       dst_aval,
       ctx.lowering_context.kernel_type,
   )
-  is_local = device_id is None
-  core_id = None
-  subcore_id = None
-  if device_id is not None:
-    if sem_aval is not None and isinstance(
-        sem_aval.memory_space, pallas_core.CoreMemorySpace
-    ):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
-    device_id, core_id, subcore_id = tc_lowering._device_id_to_logical(
-        ctx, device_id, device_id_type, device_id_aval, dest_mesh
-    )
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = tc_lowering._resolve_dest_mesh(
+      sem_aval, kernel_type
+  )
+  is_local = device_id is None and dest_kernel_type == kernel_type
 
   # If not ``None``, we lower to an indirect DMA instead of a regular DMA.
   if indirect_offsets is None:
+    core_id = subcore_id = None
+    if not is_local:
+      device_id, core_id, subcore_id = tc_lowering._device_id_to_logical(
+          ctx, device_id, device_id_type, device_id_aval, dest_mesh
+      )
     if is_local and is_wait_send and not _is_push_stream(
         ctx, src_aval, dst_aval, is_local
     ):
       raise ValueError(
           "`wait_read()` on a local copy is only supported for push streams "
-          "(VMEM to HBM, VMEM_SHARED or SMEM) on SparseCore; use `wait()` to "
-          "await this transfer and guarantee both read and write completion."
+          "(VMEM to HBM, VMEM_SHARED, SMEM, or TensorCore VMEM on TPU gen 8+) "
+          "on SparseCore; use `wait()` to await this transfer and guarantee "
+          "both read and write completion."
+      )
+    if not is_local and is_wait_send and src_sem is None:
+      raise NotImplementedError(
+          "Source semaphore (`src_sem`) cannot be None on SparseCore for"
+          " `wait_read`/`wait_send`."
       )
 
     def _dma_wait(src_ref, dst_ref, sem, src_sem):
-      # Mosaic's verifier temporarily requires any source semaphore passed to a
-      # wait to live on the issuing core, which only holds for the enqueue.
-      # TODO(rdyro): Always pass it once that is relaxed.
       tpu.wait_dma(
           source=src_ref,
           target=dst_ref,
-          source_semaphore=src_sem if is_wait_send else None,
+          source_semaphore=src_sem,
           target_semaphore=sem,
           device_id=device_id,
           core_id=core_id,
@@ -823,17 +847,19 @@ def _dma_wait_lowering_rule(
           wait_target=not is_wait_send,
       )
       return []
+
+    # source_semaphore is on the sending core and unused when wait_target=True.
     return tc_lowering.lower_with_transformed_refs(
         _dma_wait,
-        [src_ref, dst_ref, sem, src_sem],
-        [src_aval, dst_aval, sem_aval, src_sem_aval],
-        kernel_type=ctx.lowering_context.kernel_type,
+        [src_ref, dst_ref, sem, src_sem if is_wait_send else None],
+        [src_aval, dst_aval, sem_aval, src_sem_aval if is_wait_send else None],
+        kernel_type=kernel_type,
     )
 
-  if device_id is not None:
+  if not is_local:
     raise NotImplementedError(
-        "Scatter/gather to or from a remote device via `pltpu.async_copy` is"
-        " not supported"
+        "Scatter/gather to or from a remote device or different core via"
+        " `pltpu.async_copy` is not supported."
     )
   if sem is None:
     raise NotImplementedError(
@@ -929,8 +955,6 @@ def _extract_indirect_offsets_from_indices(
     offsets_memory_space = tpu_core.memory_space_to_tpu_memory_space(
         offsets_aval.memory_space, core_type=core_type
     )
-    if isinstance(offsets_memory_space, CoreMemorySpace):
-      offsets_memory_space = offsets_memory_space.memory_space
     if offsets_memory_space is not MemorySpace.VMEM:
       raise NotImplementedError(
           "Indices for scatter/gather via `pltpu.async_copy` must be in VMEM,"

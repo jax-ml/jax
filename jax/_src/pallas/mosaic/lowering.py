@@ -5613,21 +5613,38 @@ def _alloc_value(
     aval: jax_core.AbstractValue | ShapedAbstractValue, *, ctx: LoweringRuleContext
 ) -> ir.Value | AccRef:
   if isinstance(aval, state.AbstractRef):
-    if isinstance(aval.memory_space, tpu_core.AccMemorySpace):
-      return ctx.lowering_context.alloc_accumulator(aval)
-    elif jnp.issubdtype(aval.dtype, pallas_core.semaphore_dtype):
-      assert aval.memory_space == SEMAPHORE
+    kernel_type = ctx.lowering_context.kernel_type
+    memory_space = tpu_core.memory_space_to_tpu_memory_space(
+        aval.memory_space, kernel_type
+    )
+    if isinstance(memory_space, pallas_core.CoreMemorySpace):
+      raise ValueError(
+          f"Cannot allocate a Ref in {aval.memory_space!r} on {kernel_type!r}."
+      )
+    if isinstance(memory_space, tpu_core.AccMemorySpace):
+      if kernel_type != tpu_core.CoreType.TC:
+        raise ValueError(
+            f"Cannot allocate accumulator memory space on {kernel_type!r}."
+        )
+      return ctx.lowering_context.alloc_accumulator(
+          aval.update(memory_space=memory_space)
+      )
+    if jnp.issubdtype(aval.dtype, pallas_core.semaphore_dtype):
+      if memory_space != SEMAPHORE:
+        raise ValueError(
+            f"Cannot allocate a semaphore in {memory_space!r};"
+            " expected SEMAPHORE."
+        )
       memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
       return tpu.sem_alloc(memref_type)
-    else:
-      memref_type = ctx.aval_to_ir_type(
-          aval, is_kernel_boundary=True, memory_space=aval.memory_space
-      )
-      assert isinstance(memref_type, ir.MemRefType)
-      res = memref.alloca(memref_type, [], [])
-      if pallas_core.poison_buffers_enabled():
-        _poison_memref(res)
-      return res
+    memref_type = ctx.aval_to_ir_type(
+        aval, is_kernel_boundary=True, memory_space=memory_space
+    )
+    assert isinstance(memref_type, ir.MemRefType)
+    res = memref.alloca(memref_type, [], [])
+    if pallas_core.poison_buffers_enabled():
+      _poison_memref(res)
+    return res
   elif isinstance(aval, tpu_core.AbstractSemaphore):
     memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
     return tpu.sem_alloc(memref_type)
@@ -5781,6 +5798,18 @@ def _device_id_to_logical(
     return lower_fun(jax_fn, in_avals=(device_id_aval,))(ctx, device_id)
 
 
+def _resolve_dest_mesh(
+    sem_aval: state.AbstractRef | state.TransformedRef | None,
+    kernel_type: tpu_core.CoreType,
+) -> tuple[pallas_core.Mesh | None, tpu_core.CoreType]:
+  if sem_aval is not None and isinstance(
+      sem_aval.memory_space, pallas_core.CoreMemorySpace
+  ):
+    mesh = sem_aval.memory_space.mesh
+    return mesh, mesh.core_type
+  return None, kernel_type
+
+
 @register_lowering_rule(
     primitives.semaphore_read_p, kernel_types=[*tpu_core.CoreType]
 )
@@ -5801,13 +5830,20 @@ def _semaphore_read_lowering_rule(
           pallas_core.SEMAPHORE_INTERPRET_DTYPE,
       },
   )
+  kernel_type = ctx.lowering_context.kernel_type
+  _, sem_core_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if sem_core_type != kernel_type:
+    raise ValueError(
+        f"Cannot read semaphore in {sem_aval.memory_space!r} from"
+        f" {kernel_type!r}."
+    )
   sem, transforms = tree_util.tree_unflatten(args_tree, args)
   sem, _ = _transform_ref(
       sem,
       sem_aval,
       sem_aval.shape,
       transforms,
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
   return tpu.sem_read(sem)
 
@@ -5831,12 +5867,7 @@ def _semaphore_signal_lowering_rule(
   sem, _ = _transform_ref(
       sem, sem_aval, sem_aval.shape, transforms, kernel_type=kernel_type
   )
-  if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-    dest_mesh = sem_aval.memory_space.mesh
-    dest_kernel_type = dest_mesh.core_type
-  else:
-    dest_mesh = None
-    dest_kernel_type = kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
   subcore_index = None
   if device_id is not None or dest_kernel_type != kernel_type:
     # TODO(rdyro): Unify the `core_index` argument to use core meshes instead.
@@ -5869,12 +5900,19 @@ def _semaphore_wait_lowering_rule(
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   if not decrement:
     raise NotImplementedError("Non-decrementing wait is not supported.")
+  kernel_type = ctx.lowering_context.kernel_type
+  _, sem_core_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if sem_core_type != kernel_type:
+    raise ValueError(
+        f"Cannot wait on semaphore in {sem_aval.memory_space!r} from"
+        f" {kernel_type!r}."
+    )
   sem, _ = _transform_ref(
       sem,
       sem_aval,
       sem_aval.shape,
       transforms,
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
   tpu.sem_wait(sem, value)
   return []
@@ -5902,12 +5940,7 @@ def _dma_start_lowering_rule(
   )
   block_shapes = _dma_unflatten(tree, ctx.block_shapes)
   kernel_type = ctx.lowering_context.kernel_type
-  if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-    dest_mesh = sem_aval.memory_space.mesh
-    dest_kernel_type = dest_mesh.core_type
-  else:
-    dest_mesh = None
-    dest_kernel_type = kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
   if (device_id is None and dest_kernel_type == kernel_type
       and src_sem is not None):
     raise NotImplementedError(
@@ -5950,13 +5983,6 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
                             _unsafe_no_write_effect: bool = False):
   del _unsafe_no_write_effect
   src, dst, sem, src_sem, device_id = _dma_unflatten(tree, args)
-  if is_wait_send and device_id is None:
-    raise NotImplementedError(
-        "`wait_read` on a local copy without device_id is not implemented on"
-        " TensorCore."
-    )
-  if sem is None:
-    raise NotImplementedError("DMA semaphore cannot be None on TensorCore.")
   src_aval, dst_aval, sem_aval, src_sem_aval, device_id_aval = _dma_unflatten(
       tree, ctx.avals_in
   )
@@ -5969,13 +5995,24 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
     sem, src_sem, sem_aval, src_sem_aval = src_sem, sem, src_sem_aval, sem_aval
     block_shapes = [block_shapes[i] for i in (1, 0, 3, 2, 4)]
 
+  if sem is None:
+    raise NotImplementedError("DMA semaphore cannot be None on TensorCore.")
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = _resolve_dest_mesh(sem_aval, kernel_type)
+  if is_wait_send:
+    if device_id is None and dest_kernel_type == kernel_type:
+      raise NotImplementedError(
+          "`wait_read` on a local copy without device_id is not implemented on"
+          " TensorCore."
+      )
+    if src_sem is None:
+      raise NotImplementedError(
+          "Source semaphore (`src_sem`) cannot be None on TensorCore for"
+          " `wait_read`/`wait_send`."
+      )
   core_id = None
   subcore_id = None
-  if device_id is not None:
-    if isinstance(sem_aval.memory_space, pallas_core.CoreMemorySpace):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
+  if device_id is not None or dest_kernel_type != kernel_type:
     device_id, core_id, subcore_id = _device_id_to_logical(
         ctx, device_id, device_id_type, device_id_aval, dest_mesh=dest_mesh
     )
@@ -5993,12 +6030,13 @@ def _dma_wait_lowering_rule(ctx: LoweringRuleContext, *args, tree,
     )
     return []
 
+  # source_semaphore is on the sending core and unused when wait_target=True.
   return lower_with_transformed_refs(
       _dma_wait,
-      [src, dst, sem, src_sem],
-      [src_aval, dst_aval, sem_aval, src_sem_aval],
+      [src, dst, sem, src_sem if is_wait_send else None],
+      [src_aval, dst_aval, sem_aval, src_sem_aval if is_wait_send else None],
       block_shapes[:4],
-      kernel_type=ctx.lowering_context.kernel_type,
+      kernel_type=kernel_type,
   )
 
 
