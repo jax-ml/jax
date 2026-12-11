@@ -499,6 +499,71 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
           soft_cap=0.0,
       )
 
+  @parameterized.product(
+      dtype=[jnp.float32, jnp.bfloat16],
+  )
+  def test_ragged_paged_attention_empty_batch(self, dtype):
+    if not jtu.is_device_tpu_at_least(version=4):
+      self.skipTest("Expect TPUv4+")
+    max_num_seqs = 4
+    pages_per_seq = 4
+    num_q_tokens = 16
+    num_q_heads = 32
+    num_kv_heads = 8
+    head_dim = 128
+    page_size = 16
+    num_pages = 4
+
+    q = jnp.zeros((num_q_tokens, num_q_heads, head_dim), dtype=dtype)
+    kv_pages = jnp.zeros(
+        (num_pages, page_size, num_kv_heads * 2, head_dim), dtype=dtype
+    )
+    kv_lens = jnp.zeros((max_num_seqs,), dtype=jnp.int32)
+    page_indices = jnp.zeros((max_num_seqs, pages_per_seq), dtype=jnp.int32)
+    cu_q_lens = jnp.zeros((max_num_seqs + 1,), dtype=jnp.int32)
+    num_seqs = jnp.array([0], dtype=jnp.int32)
+
+    dynamic_validate_inputs(
+        q, kv_pages, kv_lens, page_indices, cu_q_lens, num_seqs
+    )
+
+    output = jax.block_until_ready(
+        ragged_paged_attention(
+            q,
+            kv_pages,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            num_seqs=num_seqs,
+            num_kv_pages_per_block=2,
+            num_queries_per_block=8,
+        )
+    )
+    expected = ref_ragged_paged_attention(
+        q, kv_pages, kv_lens, page_indices, cu_q_lens, num_seqs=num_seqs
+    )
+    self.assertEqual(output.shape, q.shape)
+    self.assertEqual(output.dtype, q.dtype)
+    self.assertArraysEqual(output[: cu_q_lens[num_seqs[0]]], expected)
+
+  @parameterized.parameters((0, 0), (0, 16), (-1, 16))
+  def test_dynamic_validate_inputs_rejects_non_positive_q_len(
+      self, q_len, kv_len
+  ):
+    max_num_seqs = 4
+    pages_per_seq = 4
+    q = jnp.zeros((8, 8, 128), dtype=jnp.float32)
+    kv_pages = jnp.zeros((4, 16, 2, 128), dtype=jnp.float32)
+    kv_lens = jnp.array([kv_len, 0, 0, 0], dtype=jnp.int32)
+    page_indices = jnp.zeros((max_num_seqs, pages_per_seq), dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, q_len, q_len, q_len, q_len], dtype=jnp.int32)
+    num_seqs = jnp.array([1], dtype=jnp.int32)
+
+    with self.assertRaisesRegex(ValueError, "must be in range"):
+      dynamic_validate_inputs(
+          q, kv_pages, kv_lens, page_indices, cu_q_lens, num_seqs
+      )
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

@@ -387,6 +387,22 @@ def _is_namedtuple(nodetype: type) -> bool:
           isinstance(nodetype._fields, Sequence) and
           all(isinstance(f, str) for f in nodetype._fields))
 
+
+def _is_custom_registered_pytree_node(nodetype: type[Any]) -> bool:
+  if not tree_util.is_tree_node(nodetype):
+    return False
+  if not _is_namedtuple(nodetype):
+    return True
+  sentinel = object()
+  try:
+    td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+        tree_util.default_registry, (nodetype, sentinel), ()
+    )
+  except (TypeError, ValueError):
+    return True
+  node_data = td.node_data()
+  return node_data is not None and node_data[1] is sentinel
+
 def register_pytree_node_serialization[T](
     nodetype: type[T],
     *,
@@ -444,11 +460,37 @@ def register_pytree_node_serialization[T](
         "Previous registration was for type "
         f"`{deserialization_registry[serialized_name][0]}`.")
   if from_children is None:
-    if nodetype not in tree_util._registry:
+    if not _is_custom_registered_pytree_node(nodetype):
       raise ValueError(
           f"If `from_children` is not present, you must call first"
           f"`jax.tree_util.register_pytree_node` for `{nodetype}`")
-    from_children = tree_util._registry[nodetype].from_iter
+    leaf_td = tree_util.tree_structure(0)
+    def _from_children(aux_data: PyTreeAuxData, children: Sequence[Any]) -> Any:
+      # TODO(b/499100223): Drop cast once minimum jaxlib includes fixed pytree.pyi.
+      leaf_children = [leaf_td] * len(children)
+      try:
+        td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+            tree_util.default_registry,
+            (nodetype, aux_data),
+            leaf_children,
+        )
+      except ValueError as err:
+        # `register_dataclass` previously accepted any iterable `aux_data` via
+        # `zip(meta_fields, aux_data)`, while `from_node_data_and_children`
+        # requires a tuple or list for dataclass metadata.
+        if isinstance(aux_data, (tuple, list)):
+          raise
+        try:
+          aux_tuple = tuple(aux_data)
+        except TypeError:
+          raise err from None
+        td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+            tree_util.default_registry,
+            (nodetype, aux_tuple),
+            leaf_children,
+        )
+      return td.unflatten(children)
+    from_children = _from_children
 
   serialization_registry[nodetype] = (
       serialized_name, serialize_auxdata)
@@ -1149,18 +1191,24 @@ _GPU_FFI_KERNELS = [
     # lu on GPU
     "cu_lu_pivots_to_permutation", "cusolver_getrf_ffi",
     "hip_lu_pivots_to_permutation", "hipsolver_getrf_ffi",
+    "oneapi_lu_pivots_to_permutation", "oneapisolver_getrf_ffi",
     # qr on GPU
     "cusolver_geqrf_ffi", "cusolver_orgqr_ffi",
     "hipsolver_geqrf_ffi", "hipsolver_orgqr_ffi",
+    "oneapisolver_geqrf_ffi", "oneapisolver_orgqr_ffi",
     # cholesky on GPU
     "cusolver_potrf_ffi", "hipsolver_potrf_ffi",
+    "oneapisolver_potrf_ffi",
     # eigh on GPU
     "cusolver_syevd_ffi", "hipsolver_syevd_ffi",
+    "oneapisolver_syevd_ffi",
     # svd on GPU
     "cusolver_gesvd_ffi", "cusolver_gesvdj_ffi",
     "hipsolver_gesvd_ffi", "hipsolver_gesvdj_ffi", "hipsolver_gesdd_ffi",
+    "oneapisolver_gesvd_ffi",
     # tridiagonal on GPU
     "cusolver_sytrd_ffi", "hipsolver_sytrd_ffi",
+    "oneapisolver_sytrd_ffi",
     # tridiagonal_solve on GPU
     "cusparse_gtsv2_ffi",
 ]
@@ -1173,8 +1221,7 @@ _CUSTOM_CALL_TARGETS_GUARANTEED_STABLE = {
     "annotate_device_placement",
     "cu_threefry2x32_ffi",
     "hip_threefry2x32_ffi",
-    # Triton IR does not guarantee stability.
-    # "__gpu$xla.gpu.triton",
+    "oneapi_threefry2x32_ffi",
     # eigh on TPU
     "Eigh",
     # qr and svd on TPU
@@ -1335,14 +1382,82 @@ def _get_vjp_fun(
 
 ### Calling the exported function
 
+def _prune_unused_inputs(exported: Exported) -> Exported:
+  """Returns an Exported with unused inputs (outside module_kept_var_idx) dropped."""
+  kept_idx = exported.module_kept_var_idx
+  _, new_in_tree = tree_util.tracing_registry.flatten(
+      (tuple(0 for _ in kept_idx), {})
+  )
+  return dataclasses.replace(
+      exported,
+      in_avals=tuple(exported.in_avals[i] for i in kept_idx),
+      _in_named_shardings=tuple(
+          exported._in_named_shardings[i] for i in kept_idx
+      ),
+      in_shardings_hlo=tuple(exported.in_shardings_hlo[i] for i in kept_idx),
+      in_tree=new_in_tree,
+      module_kept_var_idx=tuple(range(len(kept_idx))),
+      _get_vjp=None,
+  )
+
+
+def _check_exported_in_avals(
+    exported: Exported, in_avals: Sequence[core.AbstractValue]
+) -> None:
+  assert len(in_avals) == len(exported.in_avals)  # since the pytrees have the same structure
+  # Check that the expected shapes match the actual ones
+  for arg_idx, (exp_aval, actual_aval) in enumerate(zip(exported.in_avals, in_avals)):
+    if not isinstance(actual_aval, core.ShapedArray):
+      raise ValueError(f"Expected ShapedArray but got: {actual_aval}")
+    def pp_arg_dim(dim_idx: int | None) -> str:
+      return shape_poly.pretty_print_dimension_descriptor(exported.in_tree,
+                                                          arg_idx, dim_idx)
+    if len(exp_aval.shape) != len(actual_aval.shape):
+      raise ValueError(
+          f"Rank mismatch for {pp_arg_dim(None)}: expected {exp_aval.shape} "
+          f"and called with {actual_aval.shape}")
+    if exp_aval.dtype != actual_aval.dtype:
+      raise ValueError(
+          f"Dtype mismatch for {pp_arg_dim(None)}: expected {exp_aval.dtype} "
+          f"and called with {actual_aval.dtype}")
+    for dim_idx, aval_d in enumerate(exp_aval.shape):
+      # If the exp_aval has a constant dimension then the actual argument must have
+      # a matching constant dimension.
+      if core.is_constant_dim(aval_d):
+        if (not core.is_constant_dim(actual_aval.shape[dim_idx]) or
+            aval_d != actual_aval.shape[dim_idx]):
+          raise ValueError(
+              f"Shape mismatch for {pp_arg_dim(dim_idx)} "
+              "(expected same constant): "
+              f"expected {exp_aval.shape} and called with {actual_aval.shape}")
+
+
 def call(exported: Exported) -> Callable[..., typing.Array]:
   if not isinstance(exported, Exported):
     raise ValueError(
       "The exported argument must be an export.Exported. "
       f"Found {exported}.")
+  kept_idx = exported.module_kept_var_idx
+  # When no VJP is attached and unused inputs are not needed for shape
+  # polymorphism or input effects, bind call_exported_p with only the kept
+  # inputs so outer jax.jit(..., keep_unused=False) prunes unused arguments
+  # via standard DCE (while keep_unused=True still preserves them).
+  # Note: uses_global_constants=True without dim vars in in_avals (e.g. inner
+  # polymorphic or multi-platform calls) does not read pruned inputs.
+  prune_unused = (
+      not exported.has_vjp()
+      and len(kept_idx) < len(exported.in_avals)
+      and not shape_poly.all_dim_vars(exported.in_avals)
+      and not any(
+          isinstance(e, effects.JaxprInputEffect)
+          for e in (*exported.ordered_effects, *exported.unordered_effects)
+      )
+  )
+  bound_exported = _prune_unused_inputs(exported) if prune_unused else exported
+
   @custom_derivatives.custom_vjp
   def f_flat(*args_flat):
-    return call_exported_p.bind(*args_flat, exported=exported)
+    return call_exported_p.bind(*args_flat, exported=bound_exported)
 
   def f_flat_vjp_fwd(*args_flat):
     # Return the primal arguments as the residual
@@ -1386,7 +1501,13 @@ def call(exported: Exported) -> Callable[..., typing.Array]:
              in tree_util.equality_errors(in_args, exp_in_args))))
       raise ValueError(msg)
 
-    res_flat = f_flat(*args_flat)
+    if prune_unused:
+      _check_exported_in_avals(
+          exported, tuple(core.shaped_abstractify(a) for a in args_flat)
+      )
+      res_flat = f_flat(*(args_flat[i] for i in kept_idx))
+    else:
+      res_flat = f_flat(*args_flat)
     return exported.out_tree.unflatten(res_flat)
   return f_imported
 
@@ -1403,32 +1524,7 @@ def _call_exported_abstract_eval(
     exported: Exported
 ) -> tuple[tuple[core.AbstractValue, ...], set[effects.Effect]]:
   exported_dim_vars = shape_poly.all_dim_vars(exported.in_avals)
-  assert len(in_avals) == len(exported.in_avals)  # since the pytrees have the same structure
-  # Check that the expected shapes match the actual ones
-  for arg_idx, (exp_aval, actual_aval) in enumerate(zip(exported.in_avals, in_avals)):
-    if not isinstance(actual_aval, core.ShapedArray):
-      raise ValueError(f"Expected ShapedArray but got: {actual_aval}")
-    def pp_arg_dim(dim_idx: int | None) -> str:
-      return shape_poly.pretty_print_dimension_descriptor(exported.in_tree,
-                                                          arg_idx, dim_idx)
-    if len(exp_aval.shape) != len(actual_aval.shape):
-      raise ValueError(
-          f"Rank mismatch for {pp_arg_dim(None)}: expected {exp_aval.shape} "
-          f"and called with {actual_aval.shape}")
-    if exp_aval.dtype != actual_aval.dtype:
-      raise ValueError(
-          f"Dtype mismatch for {pp_arg_dim(None)}: expected {exp_aval.dtype} "
-          f"and called with {actual_aval.dtype}")
-    for dim_idx, aval_d in enumerate(exp_aval.shape):
-      # If the exp_aval has a constant dimension then the actual argument must have
-      # a matching constant dimension.
-      if core.is_constant_dim(aval_d):
-        if (not core.is_constant_dim(actual_aval.shape[dim_idx]) or
-            aval_d != actual_aval.shape[dim_idx]):
-          raise ValueError(
-              f"Shape mismatch for {pp_arg_dim(dim_idx)} "
-              "(expected same constant): "
-              f"expected {exp_aval.shape} and called with {actual_aval.shape}")
+  _check_exported_in_avals(exported, in_avals)
 
   # Must express the exported_dim_vars in terms of the shapes in in_avals.
   solution, shape_constraints, synth_dim_vars = shape_poly.solve_dim_vars(
@@ -1670,9 +1766,8 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
           results, out_avals, exported._out_named_shardings))
   return results
 
-mlir.register_lowering(
-    call_exported_p, _call_exported_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(call_exported_p, _call_exported_lowering)
+core.collective_rules[call_exported_p] = lambda *_, **__: None
 
 def _ensure_backends_initialized(platforms: tuple[str,...]):
   """Ensure FFI handlers are initialized for the given platforms"""

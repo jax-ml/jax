@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import jax
 from jax._src import api_util
 from jax import numpy as jnp
+from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 
 jax.config.parse_flags_with_absl()
@@ -70,6 +71,49 @@ class ApiUtilTest(jtu.JaxTestCase):
   def test_rebase_donate_argnums(self, donate, static, expected):
     self.assertEqual(expected,
                      api_util.rebase_donate_argnums(donate, static))
+
+  @parameterized.parameters(
+      ((0, 0),),
+      ((1, 1),),
+      ((0, 1, 0),),
+      ((1, -1),),  # Negative index aliasing a non-negative one.
+      ((-2, 0),),
+  )
+  def test_argnums_partial2_rejects_duplicate_argnums(self, argnums):
+    # https://github.com/jax-ml/jax/issues/42952
+    def f(x, y):
+      raise AssertionError("f should not be called.")
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api_util.argnums_partial2(f, argnums, (1.0, 2.0), {})
+
+  @parameterized.parameters(
+      ((0, 0),),
+      ((1, -1),),
+  )
+  def test_argnums_partial_rejects_duplicate_argnums(self, argnums):
+    def f(x, y):
+      raise AssertionError("f should not be called.")
+
+    args = (1.0, 2.0)
+    wrapped = lu.wrap_init(
+        f, debug_info=api_util.debug_info("test", f, args, {}))
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api_util.argnums_partial(wrapped, argnums, args)
+
+  @parameterized.parameters(
+      (0, (1.0,)),
+      ((1, 0), (2.0, 1.0)),
+      ((-1, 0), (2.0, 1.0)),
+  )
+  def test_argnums_partial2_unique_argnums(self, argnums, expected_dyn_args):
+    def f(x, y, *, z):
+      return (x, y, z)
+
+    f_partial, dyn_args = api_util.argnums_partial2(
+        f, argnums, (1.0, 2.0), {"z": 3.0})
+    self.assertEqual(dyn_args, expected_dyn_args)
+    self.assertEqual(f_partial(*dyn_args), (1.0, 2.0, 3.0))
 
   def test_resolve_kwargs(self):
     def fun(x, y, z=3):

@@ -98,7 +98,7 @@ pytype_strict_library(
         "//jaxlib/mosaic/python:gpu_dialect",
         "//jaxlib/mosaic/python:tpu_dialect",
         "//jaxlib/thunky/python:thunky_dialect",
-        "//jaxlib/triton",
+        "@xla//xla/python:_gpu_spec",
         "@xla//xla/python:_hlo",
         "@xla//xla/python:_profile_data",
         "@xla//xla/python:_profiler",
@@ -189,7 +189,7 @@ pywrap_library(
         "//jaxlib/mlir/_mlir_libs:_stablehlo",
         "//jaxlib/mlir/_mlir_libs:_thunky_ext",
         "//jaxlib/mlir/_mlir_libs:_tpu_ext",
-        "//jaxlib/mlir/_mlir_libs:_triton_ext",
+        "@xla//xla/python:_gpu_spec",
         "@xla//xla/python:_hlo",
         "@xla//xla/python:_profile_data",
         "@xla//xla/python:_profiler",
@@ -222,7 +222,6 @@ cc_library(
     features = ["-use_header_modules"],
     deps = [
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
@@ -267,7 +266,6 @@ cc_library(
     ],
     features = ["-use_header_modules"],
     deps = [
-        "@com_google_absl//absl/base",
         "@nanobind",
         "@xla//xla/ffi/api:c_api",
         "@xla//xla/tsl/python/lib/core:numpy",
@@ -309,7 +307,10 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:private"],
     deps = [
+        ":free_threading",
         ":nb_class_ptr",
+        ":py_compat",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log:check",
         "@nanobind",
@@ -330,6 +331,7 @@ nanobind_pywrap_extension(
     ],
     deps = [
         ":nb_class_ptr",
+        ":py_compat",
         ":pytree",
         ":reentrant_hash_map",
         ":weak_key_weak_value_cache",
@@ -409,6 +411,8 @@ nanobind_pywrap_extension(
         "jax.jaxlib._jax.Array$": "Array: Any",
         "jax.jaxlib._jax.ArrayImpl$": "ArrayImpl: Any",
         "jax.jaxlib._jax.dlpack_version$": "dlpack_version: tuple[int, int] = ...",
+        "jax.jaxlib._jax.bytes_dtype$": "bytes_dtype: numpy.dtype = ...",
+        "jax.jaxlib._jax._unpickle_bytes_dtype$": "def _unpickle_bytes_dtype() -> numpy.dtype: ...",
     },
     visibility = jax_visibility("jaxlib/_jax"),
     deps = [
@@ -416,6 +420,7 @@ nanobind_pywrap_extension(
         ":config",
         ":custom_call_sharding",
         ":dlpack",
+        ":execution_options",
         ":ffi",
         ":guard_lib",
         ":hash_util",
@@ -430,7 +435,6 @@ nanobind_pywrap_extension(
         ":traceback",
         ":util",
         ":xla_compiler",
-        "@com_google_absl//absl/base",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/hash",
@@ -477,6 +481,7 @@ nanobind_pywrap_extension(
         "@xla//xla/pjrt/distributed/preemption:preemption_sync_manager",
         "@xla//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+        "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:logging",
         "@xla//xla/python:nb_absl_flat_hash_map",
         "@xla//xla/python:nb_absl_span",
@@ -534,6 +539,7 @@ nanobind_pywrap_extension(
     ],
     pytype_srcs = ["_xla.pyi"],
     deps = [
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@nanobind",
@@ -543,6 +549,7 @@ nanobind_pywrap_extension(
         "@xla//xla/pjrt/c:pjrt_c_api_status_utils",
         "@xla//xla/pjrt/c:pjrt_c_api_xla_transform_extension_hdrs",
         "@xla//xla/python:version",
+        "@xla//xla/service:hlo_module_config",
         "@xla//xla/service:hlo_proto_cc",
         "@xla//xla/service:xla_transform",
         "@xla//xla/tsl/lib/strings:proto_serialization",
@@ -605,6 +612,28 @@ cc_library(
         "@xla//xla/python:nb_numpy",
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/python/lib/core:numpy",
+    ],
+)
+
+cc_library(
+    name = "execution_options",
+    srcs = ["execution_options.cc"],
+    hdrs = ["execution_options.h"],
+    compatible_with = [],
+    copts = [
+        "-fexceptions",
+        "-fno-strict-aliasing",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":config",
+        ":nb_class_ptr",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
+        "@nanobind",
+        "@xla//third_party/python_runtime:headers",
+        "@xla//xla/python/ifrt",
+        "@xla//xla/python/ifrt:attribute_map",
     ],
 )
 
@@ -709,6 +738,7 @@ cc_library(
         ":python_ref_manager",
         ":util",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -726,6 +756,7 @@ cc_library(
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_common",
         "@xla//xla/pjrt:pjrt_compiler",
+        "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:dlpack_types",
         "@xla//xla/python:nb_numpy",
         "@xla//xla/python:types",
@@ -748,7 +779,6 @@ cc_library(
     ],
     features = ["-use_header_modules"],
     deps = [
-        "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -850,7 +880,10 @@ nanobind_pywrap_extension(
         "@com_google_absl//absl/types:span",
         "@nanobind",
         "@xla//third_party/python_runtime:headers",
+        "@xla//xla:shape_util",
         "@xla//xla:util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:pjrt_layout",
         "@xla//xla/pjrt:status_casters",
         "@xla//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
@@ -959,6 +992,17 @@ cc_library(
 )
 
 cc_library(
+    name = "py_compat",
+    hdrs = ["py_compat.h"],
+    copts = ["-fexceptions"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@nanobind",
+        "@xla//third_party/python_runtime:headers",
+    ],
+)
+
+cc_library(
     name = "nb_class_ptr",
     hdrs = ["nb_class_ptr.h"],
     copts = ["-fexceptions"],
@@ -971,7 +1015,6 @@ cc_library(
     name = "hash_util",
     hdrs = ["hash_util.h"],
     deps = [
-        "@com_google_absl//absl/base",
         "@xla//third_party/python_runtime:headers",
     ],
 )
@@ -989,6 +1032,7 @@ cc_library(
     deps = [
         ":call_location",
         ":config",
+        ":execution_options",
         ":free_threading",
         ":guard_lib",
         ":jax_jit",
@@ -1019,10 +1063,12 @@ cc_library(
         "@xla//xla:util",
         "@xla//xla/pjrt:exceptions",
         "@xla//xla/pjrt:lru_cache",
+        "@xla//xla/pjrt:pjrt_layout",
         "@xla//xla/python:nb_helpers",
         "@xla//xla/python:nb_numpy",
         "@xla//xla/python:safe_static_init",
         "@xla//xla/python:types",
+        "@xla//xla/python:version",
         "@xla//xla/python/ifrt",
         "@xla//xla/python/ifrt:user_context",
         "@xla//xla/python/pjrt_ifrt:pjrt_dtype",
@@ -1059,6 +1105,7 @@ cc_library(
     deps = [
         "@nanobind",
         "@xla//third_party/python_runtime:headers",
+        "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:nb_numpy",
         "@xla//xla/python:safe_static_init",
         "@xla//xla/tsl/python/lib/core:numpy",
@@ -1066,8 +1113,31 @@ cc_library(
 )
 
 cc_library(
+    name = "hlo_sharding_spec_cache",
+    srcs = ["hlo_sharding_spec_cache.cc"],
+    hdrs = ["hlo_sharding_spec_cache.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/hash",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@xla//xla:array",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/ir:hlo_sharding",
+        "@xla//xla/hlo/ir:tile_assignment",
+        "@xla//xla/pjrt:lru_cache",
+        "@xla//xla/python/ifrt",
+        "@xla//xla/python/pjrt_ifrt:xla_ifrt",
+    ],
+)
+
+cc_library(
     name = "py_client",
     srcs = [
+        "donation_recovery.cc",
         "partition_spec.cc",
         "py_array.cc",
         "py_client.cc",
@@ -1077,11 +1147,13 @@ cc_library(
         "py_executable.cc",
         "py_memory_space.cc",
         "py_program.cc",
+        "py_relocatable.cc",
         "py_values.cc",
         "sharding.cc",
         "to_ifrt_sharding.cc",
     ],
     hdrs = [
+        "donation_recovery.h",
         "partition_spec.h",
         "py_array.h",
         "py_client.h",
@@ -1091,6 +1163,7 @@ cc_library(
         "py_executable.h",
         "py_memory_space.h",
         "py_program.h",
+        "py_relocatable.h",
         "py_values.h",
         "sharding.h",
         "to_ifrt_sharding.h",
@@ -1106,9 +1179,11 @@ cc_library(
         ":cached_py_object",
         ":call_location",
         ":config",
+        ":execution_options",
         ":free_threading",
         ":guard_lib",
         ":hash_util",
+        ":hlo_sharding_spec_cache",
         ":nb_class_ptr",
         ":numpy",
         ":pprof_profile_builder",
@@ -1120,7 +1195,6 @@ cc_library(
         ":util",
         ":weak_key_weak_value_cache",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/cleanup",
@@ -1132,7 +1206,6 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -1165,10 +1238,13 @@ cc_library(
         "@xla//xla/pjrt:pjrt_compiler",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt:pjrt_layout",
+        "@xla//xla/pjrt:pjrt_relocatable",
         "@xla//xla/pjrt:raw_buffer",
         "@xla//xla/pjrt:status_casters",
         "@xla//xla/pjrt/c_api_client:pjrt_c_api_client",
+        "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:nb_absl_flat_hash_map",
+        "@xla//xla/python:nb_absl_inlined_vector",
         "@xla//xla/python:nb_absl_span",
         "@xla//xla/python:nb_helpers",
         "@xla//xla/python:nb_numpy",
@@ -1301,6 +1377,7 @@ cc_library(
     ],
     features = ["-use_header_modules"],
     deps = [
+        ":execution_options",
         ":jax_jit",
         ":nb_class_ptr",
         ":py_client",
@@ -1613,11 +1690,13 @@ cc_library(
         ":dlpack",
         ":hash_util",
         ":py_client",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
@@ -1642,7 +1721,9 @@ cc_library(
         "@xla//xla/python:nb_absl_span",
         "@xla//xla/python:nb_numpy",
         "@xla//xla/python:types",
+        "@xla//xla/python/ifrt",
         "@xla//xla/service:computation_placer",
+        "@xla//xla/service:device_assignment",
         "@xla//xla/service:hlo_graph_dumper",
         "@xla//xla/service:hlo_module_config",
         "@xla//xla/service:hlo_proto_cc",
@@ -1697,7 +1778,6 @@ cc_library(
     name = "reentrant_hash_set",
     hdrs = ["reentrant_hash_set.h"],
     deps = [
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log:check",
     ],
@@ -1709,6 +1789,28 @@ cc_library(
     deps = [
         ":reentrant_hash_set",
         "@com_google_absl//absl/hash",
+    ],
+)
+
+cc_test(
+    name = "hlo_sharding_spec_cache_test",
+    srcs = ["hlo_sharding_spec_cache_test.cc"],
+    deps = [
+        ":hlo_sharding_spec_cache",
+        "@com_google_absl//absl/hash:hash_testing",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:array",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/ir:hlo_sharding",
+        "@xla//xla/hlo/ir:mesh_and_axis",
+        "@xla//xla/hlo/ir:named_sharding",
+        "@xla//xla/hlo/ir:tile_assignment",
+        "@xla//xla/python/ifrt",
+        "@xla//xla/python/ifrt:rtti",
+        "@xla//xla/python/pjrt_ifrt:xla_ifrt",
     ],
 )
 

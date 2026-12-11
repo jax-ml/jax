@@ -179,11 +179,11 @@ _SENTINEL = jnp.inf
 
 
 def union_members(
-    aval: mosaic_gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
 ) -> tuple[pallas_core.TransformedRef, ...]:
   return tuple(
       jax.tree.leaves(
-          mosaic_gpu_core.flatten_ref_union(aval),
+          pallas_core.flatten_ref_union(aval),
           is_leaf=lambda x: isinstance(x, pallas_core.TransformedRef),
       )
   )
@@ -192,8 +192,11 @@ def union_members(
 def _member_inner_aval(member: pallas_core.TransformedRef) -> jax_core.ShapedArray:
   """The logical aval of a `RefUnion` member."""
   (extract,) = member.transforms
-  assert isinstance(extract, mosaic_gpu_core.ExtractAliasedRef), extract
-  return jax_core.ShapedArray(tuple(extract.shape), extract.dtype)
+  assert isinstance(extract, pallas_core.ExtractAliasedRef), extract
+  member_ref = member.type
+  assert isinstance(member_ref, state_types.AbstractRef)
+  assert isinstance(member_ref.inner_aval, jax_core.ShapedArray)
+  return member_ref.inner_aval
 
 
 def resolve_ref(
@@ -207,17 +210,20 @@ def resolve_ref(
   with the `ExtractAliasedRef` of the member meant. Any other ref is returned
   untouched.
   """
-  if not isinstance(aval, mosaic_gpu_core.AbstractRefUnion):
+  if not isinstance(aval, pallas_core.AbstractRefUnion):
     return allocation_key_as_array, transforms
+  if not transforms or not isinstance(
+      transforms[0], pallas_core.ExtractAliasedRef
+  ):
+    raise ValueError("RefUnion must be unpacked before use.")
   extract, *rest = transforms
-  assert isinstance(extract, mosaic_gpu_core.ExtractAliasedRef), transforms
   slot = [m.transforms[0] for m in union_members(aval)].index(extract)
   return allocation_key_as_array[slot], tuple(rest)
 
 
 def allocate_ref_union(
     token: jax.Array,
-    aval: mosaic_gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
     allocate_buffer: Callable[..., tuple[jax.Array, jax.Array]],
 ) -> tuple[jax.Array, jax.Array]:
   """Allocates a `RefUnion` as one independent buffer per member.
@@ -236,8 +242,8 @@ def allocate_ref_union(
     )
     keys.append(key)
   keys = jnp.stack(keys)
-  def ensure_alias_transform(member) -> mosaic_gpu_core.ExtractAliasedRef:
-    assert isinstance(member, mosaic_gpu_core.ExtractAliasedRef)
+  def ensure_alias_transform(member) -> pallas_core.ExtractAliasedRef:
+    assert isinstance(member, pallas_core.ExtractAliasedRef)
     return member
 
   token = gpu_callbacks.call_tag_ref_union(
@@ -532,7 +538,7 @@ class JaxprInterpreter:
 
       match aval:
         # Must precede the `AbstractRef` case below, which this subclasses.
-        case mosaic_gpu_core.AbstractRefUnion():
+        case pallas_core.AbstractRefUnion():
           return allocate_ref_union(token, aval, _allocate_buffer)
         case state_types.AbstractRef(
             inner_aval=inner, memory_space=memory_space, kind=_
@@ -596,7 +602,7 @@ class JaxprInterpreter:
     def _deallocate_for_aval(token, allocation, aval):
       match aval:
         # One buffer per member was allocated above; free them all.
-        case mosaic_gpu_core.AbstractRefUnion():
+        case pallas_core.AbstractRefUnion():
           _raise_if_unsupported_memory_space(aval.memory_space)
           for slot in range(len(union_members(aval))):
             token = gpu_callbacks.call_deallocate_buffer(

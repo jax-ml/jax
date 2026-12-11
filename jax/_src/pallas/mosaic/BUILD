@@ -162,6 +162,7 @@ pytype_strict_library(
         ":pipeline",
         ":primitives",
         ":sc_core",
+        ":tpu_info",
         "//jax/_src:core",
         "//jax/_src:debugging",
         "//jax/_src:lax",

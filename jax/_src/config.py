@@ -30,7 +30,6 @@ from jax._src import logging_config
 from jax._src.lib import _jax
 from jax._src.lib import guard_lib
 from jax._src.lib import jax_jit
-from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client
 
 config_ext = _jax.config
@@ -210,28 +209,10 @@ register_trace_context_callback = []
 trace_context = config_ext.trace_context
 trace_context_names = config_ext.trace_context_names
 
-if jaxlib_extension_version >= 509:
-  jaxpr_eqn_ctx_vals = config_ext.jaxpr_eqn_ctx_vals
-  jaxpr_eqn_ctx_names = config_ext.jaxpr_eqn_ctx_names
-  swap_local_jaxpr_eqn_ctx = config_ext.swap_local_jaxpr_eqn_ctx
-  set_local_jaxpr_eqn_ctx = config_ext.set_local_jaxpr_eqn_ctx
-else:
-  _jaxpr_eqn_ctx_configs: list[config_ext.Config] = []
-
-  def jaxpr_eqn_ctx_vals():
-    return tuple(c.value for c in _jaxpr_eqn_ctx_configs)
-
-  def jaxpr_eqn_ctx_names():
-    return tuple(c.name for c in _jaxpr_eqn_ctx_configs)
-
-  def swap_local_jaxpr_eqn_ctx(values):
-    return tuple(
-        c.swap_local(v) for c, v in zip(_jaxpr_eqn_ctx_configs, values)
-    )
-
-  def set_local_jaxpr_eqn_ctx(values):
-    for c, v in zip(_jaxpr_eqn_ctx_configs, values):
-      c.set_local(v)
+jaxpr_eqn_ctx_vals = config_ext.jaxpr_eqn_ctx_vals
+jaxpr_eqn_ctx_names = config_ext.jaxpr_eqn_ctx_names
+swap_local_jaxpr_eqn_ctx = config_ext.swap_local_jaxpr_eqn_ctx
+set_local_jaxpr_eqn_ctx = config_ext.set_local_jaxpr_eqn_ctx
 
 
 config = Config()
@@ -269,17 +250,10 @@ class State(config_ext.Config[_T]):
   ):
     if parser is not None:
       default = parser(default)
-    if TYPE_CHECKING or jaxlib_extension_version >= 509:
-      super().__init__(
-          name, default, include_in_jit_key=include_in_jit_key,
-          include_in_trace_context=include_in_trace_context,
-          include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
-    else:
-      super().__init__(
-          name, default, include_in_jit_key=include_in_jit_key,
-          include_in_trace_context=include_in_trace_context)
-      if include_in_jaxpr_eqn_ctx:
-        _jaxpr_eqn_ctx_configs.append(self)
+    super().__init__(
+        name, default, include_in_jit_key=include_in_jit_key,
+        include_in_trace_context=include_in_trace_context,
+        include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
     self._name = name
     self.__name__ = name[4:] if name.startswith('jax_') else name
     self.__doc__ = (f"Context manager for `{name}` config option"
@@ -1044,22 +1018,13 @@ mesh_context_manager = config_ext.Config[Any](
     include_in_jit_key=True,
     include_in_trace_context=True,
 )
-if TYPE_CHECKING or jaxlib_extension_version >= 509:
-  compute_on_context_manager = config_ext.Config[Any](
-      'compute_on_context_manager',
-      None,
-      include_in_jit_key=True,
-      include_in_trace_context=True,
-      include_in_jaxpr_eqn_ctx=True,
-  )
-else:
-  compute_on_context_manager = config_ext.Config[Any](
-      'compute_on_context_manager',
-      None,
-      include_in_jit_key=True,
-      include_in_trace_context=True,
-  )
-  _jaxpr_eqn_ctx_configs.append(compute_on_context_manager)
+compute_on_context_manager = config_ext.Config[Any](
+    'compute_on_context_manager',
+    None,
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
 xla_metadata_context_manager = config_ext.Config[Any](
     'xla_metadata_context_manager',
     None,
@@ -1290,10 +1255,9 @@ check_static_indices = bool_state(
 
 captured_constants_warn_bytes = int_state(
     name='jax_captured_constants_warn_bytes',
-    default=2 * 10 ** 9,
+    default=-1,
     help=('The number of bytes of parameters that may be captured as constants '
-          'before a warning is issued. Defaults to approximately 2GB. '
-          'Set to -1 to disable issuing a warning.'
+          'before a warning is issued. Set to -1 to disable issuing a warning.'
     )
 )
 
@@ -1505,12 +1469,27 @@ use_simplified_jaxpr_constants = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
+allowed_constants_max_bytes = int_state(
+    name='jax_allowed_constants_max_bytes',
+    default=-1,
+    help=('Maximum size in bytes of a constant that is allowed to be '
+          'closed over. Closed-over constants larger than this result in an '
+          'error citing their first use site. Closed-over constants at most '
+          'this size are handled according to jax_embedded_constants_max_bytes.'
+          ' A special value of -1 indicates no limit, allowing constants of '
+          'any size. '
+          'See https://docs.jax.dev/en/latest/internals/constants.html.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
+
 embedded_constants_max_bytes = int_state(
     name='jax_embedded_constants_max_bytes',
     default=1024,
     help=('Maximum size in bytes of a constant that is allowed to be '
           'embedded in the lowered HLO. Constants larger than this '
           'are hoisted as additional arguments to the executable. '
+          'A special value of -1 indicates no limit, embedding all '
+          'closed-over constants. '
           'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
@@ -1792,7 +1771,9 @@ numpy_dtype_promotion = enum_class_state(
     help=('Specify the rules used for implicit type promotion in operations '
           'between arrays. Options are "standard" or "strict"; in strict-mode, '
           'binary operations between arrays of differing strongly-specified '
-          'dtypes will result in an error.'),
+          'dtypes will result in an error, except for promotions between '
+          'floating-point and complex dtypes of matching element precision '
+          '(float32 with complex64, or float64 with complex128).'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -1982,6 +1963,21 @@ use_emit_pipeline_primitive = bool_state(
     help="Controls whether to use the emit_pipeline primitive.",
     include_in_jit_key=True,
     include_in_trace_context=True)
+
+pallas_tpu_pipeline_explicit_indices = bool_state(
+    name='jax_pallas_tpu_pipeline_explicit_indices',
+    default=False,
+    help=(
+        'If True, pltpu.emit_pipeline* passes a pltpu.PipelineStep as the '
+        'first argument to `body` by default.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+# Temporary allowlist of file path suffixes whose pltpu.emit_pipeline* calls
+# still default to _explicit_indices=False.
+pallas_tpu_emit_pipeline_legacy_files: tuple[str, ...] = ()
 
 
 # This flag is for internal use.
@@ -2561,17 +2557,6 @@ jax_accurate_logistic = bool_state(
     include_in_trace_context=True,
 )
 
-jax_accurate_default_erfc = bool_state(
-    name='jax_accurate_default_erfc',
-    default=True,
-    help=(
-        'Temporary flag enabling single-branch polynomial default lowering'
-        ' for ``lax.erfc`` with subnormal support.'
-    ),
-    include_in_jit_key=True,
-    include_in_trace_context=True,
-)
-
 jax_partitioning = bool_state(
     name='jax_partitioning',
     default=False,
@@ -2579,4 +2564,24 @@ jax_partitioning = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True,
     include_in_jaxpr_eqn_ctx=True,
+)
+
+jax_to_pallas = bool_state(
+    name='jax_to_pallas',
+    default=False,
+    help='Lower per-shard TPU primitives to Pallas via jaxpr passes.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
+
+cpu_flush_subnormals = bool_state(
+    name='jax_cpu_flush_subnormals',
+    default=True,
+    help=(
+        'If True (the default), flushes subnormal floating-point inputs and'
+        ' outputs to zero on CPU.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
 )

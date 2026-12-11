@@ -26,12 +26,16 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "jaxlib/gpu/triton.pb.h"
 #include "jaxlib/gpu/vendor.h"
+#include "xla/ffi/api/kernel_api.h"
+#include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/ffi.h"
+#include "xla/ffi/kernel_registry_ffi.h"
 #include "xla/service/custom_call_status.h"
 
 namespace xla::ffi {
@@ -58,10 +62,29 @@ class KernelCall;
 //
 // This is the structure that is serialized during AOT compilation in XLA.
 struct TritonKernelInstantiateResult {
+  // A kernel candidate (1 entry for non-autotuned calls, N for autotuned).
+  // `call` and `image` are set once by `InitCandidates`; `kernel` is its handle
+  // in XLA's kernel registry, set during Initialize.
+  struct Candidate {
+    const jax_triton::TritonKernelCall* call = nullptr;
+    const ModuleImage* image = nullptr;
+    std::atomic<const XLA_FFI_Kernel*> kernel{nullptr};
+  };
+
   jax_triton::TritonCustomCallStateProto proto;
   std::atomic<KernelCall*> cached_kernel_call{nullptr};
+  // Owns the fallback KernelCall created when Record runs before Execute
+  // autotunes, so `cached_kernel_call` stays pinned locally without touching
+  // the process-global cache. Written at most once by the thread that wins the
+  // `cached_kernel_call` CAS.
+  std::unique_ptr<KernelCall> owned_fallback_call;
+  // One entry per kernel candidate in `proto` (size 1 when not autotuned).
+  std::vector<Candidate> candidates;
 
   TritonKernelInstantiateResult() { proto.set_version(2); }
+  ~TritonKernelInstantiateResult();
+
+  absl::Status InitCandidates();
 
   static absl::StatusOr<std::string> Serialize(
       const TritonKernelInstantiateResult& instantiate_result) {
@@ -79,6 +102,10 @@ struct TritonKernelInstantiateResult {
       return absl::InvalidArgumentError(
           "Unsupported TritonCustomCallStateProto version");
     }
+    if (absl::Status status = instantiate_result->InitCandidates();
+        !status.ok()) {
+      return status;
+    }
     return instantiate_result;
   }
 };
@@ -92,7 +119,6 @@ class Kernel {
          std::optional<uint32_t> global_scratch_align = std::nullopt,
          ModuleImage* module_image = nullptr);
 
-  absl::Status Initialize(gpuStream_t stream);
   absl::StatusOr<gpuFunction_t> GetFunction(gpuStream_t stream);
   absl::Status Launch(gpuStream_t stream, uint32_t grid[3], void** params);
 
@@ -115,6 +141,7 @@ class Kernel {
   std::optional<uint32_t> global_scratch_align() const {
     return global_scratch_align_;
   }
+  const ModuleImage* module_image() const { return module_image_; }
 
  private:
   std::string kernel_name_;
@@ -159,9 +186,14 @@ class KernelCall {
   KernelCall(Kernel kernel, uint32_t grid_0, uint32_t grid_1, uint32_t grid_2,
              std::vector<Parameter> parameters);
 
-  absl::Status Initialize(gpuStream_t stream);
+  // Loads and launches the module without XLA's kernel registry (legacy custom
+  // call).
   absl::Status Launch(gpuStream_t stream, void** buffers);
-  absl::Status Record(gpuStream_t stream, void** buffers,
+  // Launches `kernel`, registered during Initialize, through `kernel_registry`.
+  absl::Status Launch(gpuStream_t stream, void** buffers,
+                      ::xla::ffi::ExecuteKernelRegistry& kernel_registry,
+                      const XLA_FFI_Kernel* kernel);
+  absl::Status Record(void** buffers, const XLA_FFI_Kernel* kernel,
                       ::xla::ffi::RecordContext& record_ctx);
 
   static absl::StatusOr<KernelCall> FromProto(
@@ -174,6 +206,13 @@ class KernelCall {
   const Kernel& kernel() const { return kernel_; }
 
  private:
+  // Packs the kernel args, adds the global scratch and profiling buffers, and
+  // passes the args to `launch`.
+  absl::Status LaunchImpl(
+      gpuStream_t stream, void** buffers,
+      absl::FunctionRef<absl::Status(std::vector<::xla::ffi::KernelArg>&)>
+          launch);
+
   Kernel kernel_;
   uint32_t grid_[3];
   std::vector<Parameter> parameters_;
@@ -190,9 +229,13 @@ class AutotunedKernelCall {
       std::string name, std::vector<Config> configs,
       std::vector<std::tuple<size_t, size_t, size_t>> input_output_aliases);
 
-  static absl::StatusOr<KernelCall> Autotune(AutotunedKernelCall kernel_call,
-                                             gpuStream_t stream,
-                                             void** buffers);
+  // Benchmarks each launchable config by calling `launch` on it and returns the
+  // fastest one. `launch` must enqueue the kernel on `stream` using `buffers`:
+  // timing events are recorded on `stream`, and aliased inputs in `buffers` are
+  // restored after autotuning.
+  static absl::StatusOr<KernelCall> Autotune(
+      AutotunedKernelCall kernel_call, gpuStream_t stream, void** buffers,
+      absl::FunctionRef<absl::Status(KernelCall&)> launch);
 
   static absl::StatusOr<AutotunedKernelCall> FromProto(
       const jax_triton::TritonAutotunedKernelCall& proto);

@@ -178,6 +178,25 @@ def copy(src: ir.Value, dst: ir.Value, swizzle: int | None = None):
   nvvm.fence_proxy(nvvm.ProxyKind.async_)
 
 
+def _load_and_wait(src, dst, barrier, shape, dtype, indices=None):
+  """Synchronously loads `src` into `dst` via `mgpu_dialect.async_load`."""
+  transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
+  assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
+  barrier.arrive_expect_tx(transfer_size_bits // 8)
+  if indices is None:
+    zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
+    indices = [zero_i32] * len(shape)
+  mgpu_dialect.async_load(
+      source=src,
+      destination=dst,
+      barrier=barrier.as_barrier_memref(),
+      indices=indices,
+      slice_lengths=shape,
+      collective=ir.ArrayAttr.get([]),
+  )
+  barrier.wait()
+
+
 def iota_tensor(m, n, dtype, layout=mgpu.WGMMA_LAYOUT):
   """A tensor with given layout where arr[i, j] = i * N + j."""
   index = ir.IndexType.get()
@@ -526,6 +545,34 @@ class MemRefTest(TestCase):
         uses_pdl=True,
     )
     self.assertIn("mosaic_gpu.uses_pdl", str(module))
+
+  @parameterized.parameters(
+      (jnp.float16, 1, 16),
+      (jnp.bfloat16, 1, 16),
+      (jnp.int16, 1, 16),
+      (jnp.int8, 2, 16),
+      (jnp.float16, 2, 32),
+      (jnp.bfloat16, 2, 32),
+      (jnp.int16, 2, 32),
+      (jnp.int8, 4, 32),
+      (jnp.float32, 1, 32),
+      (jnp.int32, 1, 32),
+  )
+  def test_inline_ptx_vector_operands(self, dtype, vec_size, ptx_bits):
+    def kernel(ctx, inp, out, _):
+      del ctx
+      zero = c(0, ir.IndexType.get())
+      vec_ty = ir.VectorType.get((vec_size,), utils.dtype_to_ir_type(dtype))
+      v = vector.load(vec_ty, inp, [zero])
+      v = utils.inline_ptx(
+          f"mov.b{ptx_bits} $0, $1;", v, result_types=vec_ty
+      )
+      with mgpu.single_thread():
+        vector.store(v, out, [zero])
+
+    x = jnp.arange(1, vec_size + 1, dtype=dtype)
+    res = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
+    np.testing.assert_array_equal(res, x)
 
   @parameterized.parameters(gpu.Dimension.x, gpu.Dimension.y)
   def test_cluster_ref_read(self, dim):
@@ -2065,7 +2112,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   @parameterized.product(
       lhs_transpose=(False, True),
       rhs_transpose=(False, True),
-      in_jax_dtype=(jnp.float16, jnp.bfloat16, jnp.float8_e5m2, jnp.float8_e4m3fn),  # TODO(apaszke): f32
+      # TODO(apaszke): f32 with M- or N-fastest operands (K-fastest f32 is
+      # covered by test_mma_basic_tf32).
+      in_jax_dtype=(jnp.float16, jnp.bfloat16, jnp.float8_e5m2, jnp.float8_e4m3fn),
       out_jax_dtype=(jnp.float16, jnp.float32,),
       m=(64, 128,),  # TODO(apaszke): 64, 192, 256
       n=(64, 128, 192, 224, 256, 512),
@@ -2089,6 +2138,35 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         lhs_transpose_tiles=False,
         rhs_transpose_tiles=False,
     )
+
+  def test_mma_basic_tf32(self):
+    # MMA only supports K-fastest f32 operands.
+    self._basic_mma_test(
+        m=128,
+        n=128,
+        k_steps=2,  # Reducing to 1 can be helpful while debugging.
+        swizzle=128,
+        lhs_transpose=False,
+        rhs_transpose=True,
+        in_jax_dtype=jnp.float32,
+        out_jax_dtype=jnp.float32,
+    )
+
+  @parameterized.parameters((True, True), (False, False), (True, False))
+  def test_mma_mn_fastest_f32_unsupported(self, lhs_transpose, rhs_transpose):
+    with self.assertRaisesRegex(
+        NotImplementedError, "only supports K-fastest operands"
+    ):
+      self._basic_mma_test(
+          m=128,
+          n=128,
+          k_steps=1,
+          swizzle=128,
+          lhs_transpose=lhs_transpose,
+          rhs_transpose=rhs_transpose,
+          in_jax_dtype=jnp.float32,
+          out_jax_dtype=jnp.float32,
+      )
 
   @parameterized.product(
       lhs_transpose=(False, True),
@@ -2157,6 +2235,60 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         **kwargs,
     )
 
+  @parameterized.product(n=(8, 24, 40), swizzle=(64, 128))
+  def test_mma_fp8_n_multiple_of_8(self, n, swizzle):
+    self._basic_mma_test(
+        m=128,
+        n=n,
+        k_steps=2,
+        swizzle=swizzle,
+        lhs_transpose=False,
+        rhs_transpose=True,
+        in_jax_dtype=jnp.float8_e4m3fn,
+        out_jax_dtype=jnp.float32,
+    )
+
+  @parameterized.product(
+      in_jax_dtype=(jnp.float16, jnp.float8_e4m3fn),
+      k_instrs=(1, 3, 5),
+      lhs_swizzle=(64, 128),
+      rhs_swizzle=(64, 128),
+  )
+  def test_mma_k_not_multiple_of_swizzle(
+      self, in_jax_dtype, k_instrs, lhs_swizzle, rhs_swizzle
+  ):
+    # K only needs to be a multiple of the instruction K. This is only
+    # observable with M- and N-fastest operands: K-fastest operands are tiled by
+    # the swizzle along K, so their K is always a multiple of the swizzle.
+    # On sm_107f, FP8 MMAs mix K=64 and K=32 steps (see `tcgen05.mma`).
+    self._basic_mma_test(
+        m=128,
+        n=256,
+        k_steps=None,
+        k=k_instrs * 32 // jnp.dtype(in_jax_dtype).itemsize,
+        swizzle=None,
+        lhs_swizzle=lhs_swizzle,
+        rhs_swizzle=rhs_swizzle,
+        lhs_transpose=True,  # M-fastest.
+        rhs_transpose=False,  # N-fastest.
+        in_jax_dtype=in_jax_dtype,
+        out_jax_dtype=jnp.float32,
+    )
+
+  def test_mma_k_not_multiple_of_instr_k(self):
+    with self.assertRaisesRegex(ValueError, "K must be a multiple of 16"):
+      self._basic_mma_test(
+          m=128,
+          n=128,
+          k_steps=None,
+          k=24,
+          swizzle=128,
+          lhs_transpose=True,  # M-fastest.
+          rhs_transpose=False,  # N-fastest.
+          in_jax_dtype=jnp.float16,
+          out_jax_dtype=jnp.float32,
+      )
+
   def _basic_mma_test(
       self,
       m,
@@ -2171,6 +2303,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       lhs_transpose_tiles=False,
       lhs_swizzle=None,
       rhs_swizzle=None,
+      k=None,
   ):
     if lhs_swizzle is None:
       lhs_swizzle = swizzle
@@ -2184,7 +2317,10 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
 
     in_mlir_dtype = utils.dtype_to_ir_type(in_jax_dtype)
     swizzle_elems = swizzle // bytewidth(in_mlir_dtype)
-    k = swizzle_elems * k_steps
+    # K is either given explicitly or as a number of swizzle-sized steps.
+    assert (k is None) != (k_steps is None)
+    if k is None:
+      k = swizzle_elems * k_steps
     lhs_tiling = (8, lhs_swizzle // bytewidth(in_mlir_dtype))
     rhs_tiling = (8, rhs_swizzle // bytewidth(in_mlir_dtype))
 
@@ -2233,6 +2369,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     x = self.prng.uniform(-1, 1, x_shape).astype(in_jax_dtype)
     y_shape = (n, k) if rhs_transpose else (k, n)
     y = self.prng.uniform(-1, 1, y_shape).astype(in_jax_dtype)
+    if in_jax_dtype == jnp.float32:
+      # The MMA computes with TF32, so the inputs are exact in TF32.
+      x, y = (np.asarray(jax.lax.reduce_precision(a, 8, 10)) for a in (x, y))
     out_shape = jax.ShapeDtypeStruct((m, n), out_jax_dtype)
     if y_shape[0] % rhs_tiling[0] != 0 or y_shape[1] % rhs_tiling[1] != 0:
       self.skipTest("rhs tiling must divide y_shape")
@@ -2269,7 +2408,9 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     np.testing.assert_allclose(z, ref, atol=atol, rtol=rtol)
 
   @parameterized.product(
-      in_jax_dtype=(jnp.float16, jnp.bfloat16),  # TODO(apaszke): f32
+      # TODO(apaszke): f32 with N-fastest B (K-fastest f32 is covered by
+      # test_mma_lhs_tmem_tf32).
+      in_jax_dtype=(jnp.float16, jnp.bfloat16),
       out_jax_dtype=(jnp.float16, jnp.float32,),
       m=(128,),  # TODO(apaszke): 64, 192, 256
       n=(64, 160, 128, 256),
@@ -2277,6 +2418,18 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   def test_mma_lhs_tmem_float(self, m, n, in_jax_dtype, out_jax_dtype):
     self._basic_mma_lhs_tmem_test(
         m, n, in_jax_dtype, out_jax_dtype, tcgen05.LAYOUT, swizzle=128
+    )
+
+  def test_mma_lhs_tmem_tf32(self):
+    # MMA only supports K-fastest f32 operands.
+    self._basic_mma_lhs_tmem_test(
+        m=128,
+        n=128,
+        in_jax_dtype=jnp.float32,
+        out_jax_dtype=jnp.float32,
+        lhs_layout=tcgen05.LAYOUT,
+        swizzle=128,
+        rhs_transpose=True,
     )
 
   @parameterized.product(
@@ -2292,8 +2445,32 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         swizzle=math.gcd(n, 128)
     )
 
+  @parameterized.product(
+      in_jax_dtype=(jnp.float8_e5m2, jnp.float8_e4m3fn),
+      n=(128, 256),
+      rhs_transpose=(False, True),
+  )
+  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose):
+    # On sm_107f, these MMAs use K=64 instructions (see `tcgen05.mma`).
+    self._basic_mma_lhs_tmem_test(
+        m=128,
+        n=n,
+        in_jax_dtype=in_jax_dtype,
+        out_jax_dtype=jnp.float32,
+        lhs_layout=fa.tmem_native_layout(vector_length=4),
+        swizzle=128,
+        rhs_transpose=rhs_transpose,
+    )
+
   def _basic_mma_lhs_tmem_test(
-      self, m, n, in_jax_dtype, out_jax_dtype, lhs_layout, swizzle
+      self,
+      m,
+      n,
+      in_jax_dtype,
+      out_jax_dtype,
+      lhs_layout,
+      swizzle,
+      rhs_transpose=False,
   ):
     k_steps = 2  # Reducing to 1 can be helpful while debugging.
     if out_jax_dtype == jnp.float16 and in_jax_dtype != jnp.float16:
@@ -2325,6 +2502,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       )
       tcgen05.commit_tmem()
       with mgpu.single_thread():
+        if rhs_transpose:
+          rhs_smem = memref_transpose(rhs_smem, (1, 0, 3, 2))
         tcgen05.mma(
             acc, lhs_tmem, rhs_smem, a_swizzle=swizzle, b_swizzle=swizzle, accumulate=False,
         )
@@ -2334,8 +2513,11 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
 
     x_shape = (m, k)
     x = self.prng.uniform(-1, 1, x_shape).astype(in_jax_dtype)
-    y_shape = (k, n)
+    y_shape = (n, k) if rhs_transpose else (k, n)
     y = self.prng.uniform(-1, 1, y_shape).astype(in_jax_dtype)
+    if in_jax_dtype == jnp.float32:
+      # The MMA computes with TF32, so the inputs are exact in TF32.
+      x, y = (np.asarray(jax.lax.reduce_precision(a, 8, 10)) for a in (x, y))
     out_shape = jax.ShapeDtypeStruct((m, n), out_jax_dtype)
     if y_shape[0] % rhs_tiling[0] != 0 or y_shape[1] % rhs_tiling[1] != 0:
       self.skipTest("rhs tiling must divide y_shape")
@@ -2350,7 +2532,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         kernel, (1, 1, 1), (128, 1, 1), (x, y), out_shape, scratch_shape
     )(x, y)
     x32, y32 = x.astype(np.float32), y.astype(np.float32)
-    ref = jnp.matmul(x32, y32, precision="high")
+    ref = jnp.matmul(x32, y32.T if rhs_transpose else y32, precision="high")
     atol = 2e-2 if out_jax_dtype == jnp.float16 else 2e-5
     rtol = 8e-4 if out_jax_dtype == jnp.float16 else 1e-7
     np.testing.assert_allclose(z, ref, atol=atol, rtol=rtol)
@@ -2542,7 +2724,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       block_size=(16, 32),
       m=(128,),  # TODO(apaszke): 256
       n=(8, 32, 64, 128, 192, 256),
-      swizzle=(32, 128),
+      swizzle=(32, 64, 128),
       lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_basic(
@@ -2578,12 +2760,15 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       ),
       block_size=(16, 32),
       k_steps=(1, 2, 3),
+      lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_fp4_k_steps(
-      self, n, scale_jax_dtype, block_size, k_steps
+      self, n, scale_jax_dtype, block_size, k_steps, lhs_in_tmem
   ):
     # On sm_103 and sm_107, these MMAs mix K=96 and K=64 instructions, and each
     # K (256, 512, 768) exercises a different decomposition (see `_do_mma`).
+    if lhs_in_tmem and n > 128 and block_size == 16 and k_steps == 3:
+      self.skipTest("D, A and the scales don't fit in TMEM.")
     self._run_mma_block_scaled(
         m=128,
         n=n,
@@ -2591,7 +2776,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         scale_jax_dtype=scale_jax_dtype,
         block_size=block_size,
         swizzle=128,
-        lhs_in_tmem=False,
+        lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=False,
         k_steps=k_steps,
     )
@@ -2612,21 +2797,23 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         b_scale_rows=256,
     )
 
-  def test_mma_block_scaled_128_lane_a_scales(self):
+  @parameterized.parameters(jnp.float4_e2m1fn, jnp.float8_e4m3fn)
+  def test_mma_block_scaled_128_lane_a_scales(self, in_jax_dtype):
     self.skip_unless_sm107f()  # 128-lane A scales are only supported on sm_107f.
-    # With f4 inputs and swizzle=128, K=512, so A has 16 scales per row. That's
-    # exactly the 16 bytes per row that tcgen05.cp needs, so no padding is
-    # required. K=512 also mixes K=96 and K=64 instructions (see `_do_mma`).
+    # With swizzle=128, K=512 (2 steps for f4 inputs, 4 steps for f8 inputs), so
+    # A has 16 scales per row. That's exactly the 16 bytes per row that
+    # tcgen05.cp needs, so no padding is required. With f4 inputs, K=512 also
+    # mixes K=96 and K=64 instructions (see `_do_mma`).
     self._run_mma_block_scaled(
         m=128,
         n=128,
-        in_jax_dtype=jnp.float4_e2m1fn,
+        in_jax_dtype=in_jax_dtype,
         scale_jax_dtype=jnp.float8_e8m0fnu,
         block_size=32,
         swizzle=128,
         lhs_in_tmem=False,
         a_scale_128_lane=True,
-        k_steps=2,
+        k_steps=2 if in_jax_dtype == jnp.float4_e2m1fn else 4,
     )
 
   def _run_mma_block_scaled(
@@ -2998,20 +3185,24 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       scale_jax_dtype=(jnp.float8_e8m0fnu, jnp.float8_e4m3fn),
       block_size=(16, 32),
       k_steps=(1, 2, 3),
+      lhs_in_tmem=(False, True),
   )
   def test_mma_block_scaled_collective_fp4_k_steps(
-      self, n, scale_jax_dtype, block_size, k_steps
+      self, n, scale_jax_dtype, block_size, k_steps, lhs_in_tmem
   ):
-    # On sm_103 and sm_107, these MMAs mix K=96 and K=64 instructions, and each
-    # K (256, 512, 768) exercises a different decomposition (see `_do_mma`).
+    # On sm_103, these MMAs mix K=96 and K=64 instructions, and each K (256,
+    # 512, 768) exercises a different decomposition. On sm_107f, they only use
+    # K=128 instructions (see `_do_mma`).
     if scale_jax_dtype == jnp.float8_e4m3fn and block_size != 16:
       self.skip_unless_sm107f()
+    if lhs_in_tmem and n > 128 and block_size == 16 and k_steps == 3:
+      self.skipTest("D, A and the scales don't fit in TMEM.")
     self._run_mma_block_scaled_collective(
         m=256,
         n=n,
         scale_jax_dtype=scale_jax_dtype,
         block_size=block_size,
-        lhs_in_tmem=False,
+        lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=False,
         k_steps=k_steps,
     )
@@ -3025,8 +3216,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       self, scale_jax_dtype, block_size, lhs_in_tmem
   ):
     self.skip_unless_sm107f()  # 128-lane A scales are only supported on sm_107f.
-    # With k_steps=2, K=512, which mixes K=96 and K=64 instructions when A is in
-    # SMEM (see `_do_mma`).
+    # With k_steps=2, K=512, which uses K=128 instructions (see `_do_mma`).
     self._run_mma_block_scaled_collective(
         m=256,
         n=128,
@@ -3035,6 +3225,20 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         lhs_in_tmem=lhs_in_tmem,
         a_scale_128_lane=True,
         k_steps=2,
+    )
+
+  @parameterized.parameters(False, True)
+  def test_mma_block_scaled_collective_fp8(self, lhs_in_tmem):
+    # On sm_107f, this uses K=64 instructions (see `tcgen05.mma`).
+    self._run_mma_block_scaled_collective(
+        m=256,
+        n=256,
+        scale_jax_dtype=jnp.float8_e8m0fnu,
+        block_size=32,
+        lhs_in_tmem=lhs_in_tmem,
+        a_scale_128_lane=False,
+        k_steps=2,
+        in_jax_dtype=jnp.float8_e4m3fn,
     )
 
   def _run_mma_block_scaled_collective(
@@ -3046,8 +3250,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       lhs_in_tmem,
       a_scale_128_lane,
       k_steps,
+      in_jax_dtype=jnp.float4_e2m1fn,
   ):
-    in_jax_dtype = jnp.float4_e2m1fn
     out_jax_dtype = jnp.float32
     scale_block = block_size
     swizzle = 128
@@ -3892,7 +4096,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
   @parameterized.product(
       lhs_transpose=(False, True),
       rhs_transpose=(False, True),
-      in_jax_dtype=(jnp.float16,),
+      in_jax_dtype=(jnp.float16, jnp.float8_e5m2, jnp.float8_e4m3fn),
       out_jax_dtype=(jnp.float32,),
       m=(128, 256),  # TODO(apaszke): 192, 256
       n=(128, 160, 256),
@@ -6038,6 +6242,118 @@ class FragmentedArrayTest(TestCase, jtu.CudaArchSpecificTest):
 
     y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
     np.testing.assert_array_equal(y.astype(np.float32), 1 / x.astype(jnp.float32))
+
+  @parameterized.product(
+      operand_dtypes=[
+          (jnp.float4_e2m1fn, jnp.float8_e4m3fn),
+          (jnp.float4_e2m1fn, jnp.float8_e5m2),
+          (jnp.float4_e2m1fn, jnp.float8_e8m0fnu),
+          (jnp.float8_e4m3fn, jnp.float4_e2m1fn),
+          (jnp.float8_e5m2, jnp.float4_e2m1fn),
+          (jnp.float8_e8m0fnu, jnp.float4_e2m1fn),
+          (jnp.float8_e4m3fn, jnp.float8_e5m2),
+      ],
+      out_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_qmul4(self, operand_dtypes, out_dtype):
+    a_dtype, b_dtype = operand_dtypes
+    vec_size = 8
+    shape = (128 * vec_size,)
+    out_mlir_dtype = utils.dtype_to_ir_type(out_dtype)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=vec_size)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=vec_size)
+      out = fa.mul(a, b, out_dtype=out_mlir_dtype)
+      out.store_untiled(o_ref, optimized=False)
+
+    a_ty = jax.ShapeDtypeStruct(shape, a_dtype)
+    b_ty = jax.ShapeDtypeStruct(shape, b_dtype)
+    out_ty = jax.ShapeDtypeStruct(shape, out_dtype)
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        mgpu.as_gpu_kernel(
+            kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), out_ty, ()
+        )
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    f = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), out_ty, ()
+    )
+    lo_a = 0.5 if a_dtype == jnp.float8_e8m0fnu else -6.0
+    lo_b = 0.5 if b_dtype == jnp.float8_e8m0fnu else -6.0
+    a = jnp.asarray(self.prng.uniform(lo_a, 6.0, shape), dtype=a_dtype)
+    b = jnp.asarray(self.prng.uniform(lo_b, 6.0, shape), dtype=b_dtype)
+    # Force an overflow case to verify non-saturating overflow behavior.
+    a = a.at[0].set(jnp.finfo(a_dtype).max)
+    b = b.at[0].set(jnp.finfo(b_dtype).max)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(f(a, b))
+
+    ptx_names = {
+        jnp.float4_e2m1fn: "e2m1x4",
+        jnp.float8_e4m3fn: "e4m3x4",
+        jnp.float8_e5m2: "e5m2x4",
+        jnp.float8_e8m0fnu: "ue8m0x4",
+    }
+    expected_instr = (
+        f"mul.{ptx_names[out_dtype]}."
+        f"{ptx_names[a_dtype]}.{ptx_names[b_dtype]}"
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+
+    expected = (a.astype(jnp.float32) * b.astype(jnp.float32)).astype(out_dtype)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), expected.astype(jnp.float32)
+    )
+
+  def test_mul_unsupported_out_dtype(self):
+    shape = (128 * 4,)
+    ty = jax.ShapeDtypeStruct(shape, jnp.float16)
+    out_ty = jax.ShapeDtypeStruct(shape, jnp.float32)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=4)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=4)
+      fa.mul(a, b, out_dtype=ir.F32Type.get()).store_untiled(
+          o_ref, optimized=False
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Mixed-dtype mul is not supported"
+    ):
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), (ty, ty), out_ty, ()
+      )
+
+  def test_mul_mismatched_dtypes_without_out_dtype(self):
+    shape = (128 * 4,)
+    a_ty = jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn)
+    b_ty = jax.ShapeDtypeStruct(shape, jnp.float8_e5m2)
+
+    def kernel(ctx, a_ref, b_ref, o_ref, _):
+      del ctx
+      a = fa.FragmentedArray.load_strided(a_ref, vec_size=4)
+      b = fa.FragmentedArray.load_strided(b_ref, vec_size=4)
+      fa.mul(a, b).store_untiled(o_ref, optimized=False)
+
+    with self.assertRaisesRegex(
+        ValueError, "Operand dtypes must match when out_dtype is None"
+    ):
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), (a_ty, b_ty), a_ty, ()
+      )
 
   def test_untiled_dim_indexing(self):
     shape = (2, 3, 64, 8)
@@ -10302,22 +10618,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     meta_shape = (m // 128, k // 128, 128, 64)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10331,9 +10631,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_shape, sparse_meta_dtype
+      )
 
       mgpu_dialect.async_store_sparse_metadata_smem_to_tmem(meta_smem, meta_tmem)
       mgpu_dialect.tcgen05_mma(
@@ -10434,21 +10736,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     acc_shape = (m, n)
     acc_block_shape = (m // 2, n)
 
-    def cp(src, dst, barrier, shape, dtype, indices):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=indices,
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, meta_gmem, result_gmem, scratch):
       (
           a_smem,
@@ -10472,9 +10759,19 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       n_index_i32 = arith.muli(block_id_i32, arith.constant(i32_type, n // 2))
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_block_shape, ab_type, indices=[zero_i32, n_index_i32])
-      cp(a_gmem, a_smem, tma_barrier, a_block_shape, ab_type, indices=[m_index_i32, zero_i32])
-      cp(meta_gmem, meta_smem, tma_barrier, meta_block_shape, sparse_meta_dtype, indices=[block_id_i32, zero_i32, zero_i32, zero_i32])
+      _load_and_wait(
+          b_gmem, b_smem, tma_barrier, b_block_shape, ab_type,
+          indices=[zero_i32, n_index_i32],
+      )
+      _load_and_wait(
+          a_gmem, a_smem, tma_barrier, a_block_shape, ab_type,
+          indices=[m_index_i32, zero_i32],
+      )
+      _load_and_wait(
+          meta_gmem, meta_smem, tma_barrier, meta_block_shape,
+          sparse_meta_dtype,
+          indices=[block_id_i32, zero_i32, zero_i32, zero_i32],
+      )
 
       cluster_barrier.arrive(orders_tensor_core=True)
       cluster_barrier.wait(orders_tensor_core=True)
@@ -10734,23 +11031,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    # TODO(olechwierowicz): Move these sync cp helpers in the top of the file.
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      transfer_size_bytes = transfer_size_bits // 8
-      barrier.arrive_expect_tx(transfer_size_bytes)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10766,10 +11046,14 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
       ) = scratch
 
       # GMEM -> SMEM
-      cp(b_gmem, b_smem, tma_barrier, b_shape, b_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, a_type)
-      cp(a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, b_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, a_type)
+      _load_and_wait(
+          a_scale_gmem, a_scale_smem, tma_barrier, scale_shape_a, scale_type
+      )
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
 
       mgpu_dialect.async_store_scales_smem_to_tmem(a_scale_smem, a_scale_tmem)
       mgpu_dialect.async_store_scales_smem_to_tmem(b_scale_smem, b_scale_tmem)
@@ -10883,21 +11167,6 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
     scale_shape_b = (n // 128, k_scales // 4, 32, 16)
     acc_shape = (m, n)
 
-    def cp(src, dst, barrier, shape, dtype):
-      transfer_size_bits = dtypes.itemsize_bits(dtype) * math.prod(shape)
-      assert transfer_size_bits % 8 == 0, f"{transfer_size_bits=} not byte aligned"
-      barrier.arrive_expect_tx(transfer_size_bits // 8)
-      zero_i32 = arith.constant(ir.IntegerType.get_signless(32), 0)
-      mgpu_dialect.async_load(
-          source=src,
-          destination=dst,
-          barrier=barrier.as_barrier_memref(),
-          indices=[zero_i32] * len(shape),
-          slice_lengths=shape,
-          collective=ir.ArrayAttr.get([]),
-      )
-      barrier.wait()
-
     def matmul(ctx, a_gmem, b_gmem, a_scale_gmem, b_scale_gmem, result_gmem, scratch):
       del ctx
       (
@@ -10911,9 +11180,11 @@ class MosaicGpuDialectTCGen05Test(TestCase, jtu.JaxTestCase, jtu.CudaArchSpecifi
           b_scale_tmem,
       ) = scratch
 
-      cp(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
-      cp(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
-      cp(b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type)
+      _load_and_wait(b_gmem, b_smem, tma_barrier, b_shape, ab_type)
+      _load_and_wait(a_gmem, a_smem, tma_barrier, a_shape, ab_type)
+      _load_and_wait(
+          b_scale_gmem, b_scale_smem, tma_barrier, scale_shape_b, scale_type
+      )
       a_scale_tmem = mgpu_dialect.tmem_layout_cast(
           a_scale_tmem, layouts.to_layout_attr(tcgen05.scales_128_lane_layout())
       )
@@ -11300,6 +11571,15 @@ class UtilsTest(TestCase):
       with self.subTest(s=s):
         with self.assertRaisesRegex(NotImplementedError, "has dynamic bounds"):
           utils.parse_indices(s, (2, 3, 4))
+
+  @parameterized.named_parameters(
+      ("negative_base", -1, 64, "base must be non-negative"),
+      ("negative_bound", 0, -1, "bound must be non-negative"),
+  )
+  def test_bounded_dynamic_slice_validation(self, base, bound, pattern):
+    length = c(4, ir.IntegerType.get_signless(32))
+    with self.assertRaisesRegex(ValueError, pattern):
+      bds(base, length, bound)
 
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_assert(self):

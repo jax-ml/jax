@@ -63,15 +63,15 @@ PyDeviceList::PyDeviceList(nb::tuple py_device_assignment)
   absl::InlinedVector<xla::ifrt::Device*, 1> devices;
   devices.reserve(py_device_assignment.size());
   for (nb::handle obj : py_device_assignment) {
-    if (!nb::isinstance<PyDevice>(obj.ptr())) {
+    PyDevice* py_device = nullptr;
+    if (!nb::try_cast(obj, py_device) || py_device == nullptr) {
       // Non-`PyDevice` is used on an alternative JAX backend with device
       // duck typing. Use Python device objects already set in `device_list_`.
       return;
     }
-    auto py_device = nb::cast<PyDevice*>(obj);
-    if (py_client_.get() == nullptr) {
+    if (py_client_.ptr() == nullptr) {
       py_client_ = py_device->client();
-    } else if (py_device->client().get() != py_client_.get()) {
+    } else if (py_device->client().ptr() != py_client_.ptr()) {
       // If the list contains multiple clients, fall back to device duck typing.
       return;
     }
@@ -345,25 +345,29 @@ bool PyDeviceList::IsFullyAddressable() {
 }
 
 const std::set<int>& PyDeviceList::ProcessIndices() {
-  if (!process_indices_.has_value()) {
-    process_indices_ = std::set<int>{};
-    switch (device_list_.index()) {
-      case 0: {
-        for (const xla::ifrt::Device* device :
-             std::get<0>(device_list_)->devices()) {
-          process_indices_->insert(device->ProcessIndex());
-        }
-        break;
+  if (process_indices_.has_value()) {
+    return *process_indices_;
+  }
+  std::set<int> process_indices;
+  switch (device_list_.index()) {
+    case 0: {
+      for (const xla::ifrt::Device* device :
+           std::get<0>(device_list_)->devices()) {
+        process_indices.insert(device->ProcessIndex());
       }
-      case 1: {
-        for (nb::handle device : std::get<1>(device_list_)) {
-          process_indices_->insert(nb::cast<int>(device.attr("process_index")));
-        }
-        break;
-      }
-      default:
-        throw nb::value_error("Unrecognized DeviceList type");
+      break;
     }
+    case 1: {
+      for (nb::handle device : std::get<1>(device_list_)) {
+        process_indices.insert(nb::cast<int>(device.attr("process_index")));
+      }
+      break;
+    }
+    default:
+      throw nb::value_error("Unrecognized DeviceList type");
+  }
+  if (!process_indices_.has_value()) {
+    process_indices_ = std::move(process_indices);
   }
   return *process_indices_;
 }

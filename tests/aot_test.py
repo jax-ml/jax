@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import contextlib
-import functools
 import io
 import re
 import unittest
@@ -24,7 +23,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import monitoring
 from jax._src import test_util as jtu
-from jax._src.lib import jaxlib_extension_version
+from jax._src.state.types import AbstractRef
 from jax._src.lib import xla_client as xc
 from jax.experimental import topologies
 from jax.experimental.serialize_executable import (
@@ -134,11 +133,10 @@ class JaxAotTest(jtu.JaxTestCase):
         topo.platform_version, aot_topo.devices[0].client.platform_version
     )
     self.assertEqual(topo.platform_version, ref_topo.platform_version)
-    if jax.devices()[0].platform != 'gpu' or jaxlib_extension_version >= 512:
-      self.assertEqual(
-          aot_topo.devices[0].client.platform_version,
-          jax.devices()[0].client.platform_version,
-      )
+    self.assertEqual(
+        aot_topo.devices[0].client.platform_version,
+        jax.devices()[0].client.platform_version,
+    )
     self.assertEqual(topo.fingerprint(), ref_topo.fingerprint())
 
   @jtu.run_on_devices('tpu')
@@ -222,7 +220,14 @@ class JaxAotTest(jtu.JaxTestCase):
         hlo, r'sine.*metadata=.*[stack_frame_id|source_file]=.*'
     )
 
-  def test_constants_in_lowering_in_aot(self):
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist_constants}',
+           hoist_constants=hoist_constants)
+      for hoist_constants in (True, False)
+  )
+  def test_constants_in_lowering_in_aot(self, hoist_constants):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist_constants else -1))
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -232,7 +237,7 @@ class JaxAotTest(jtu.JaxTestCase):
 
     lowered = jax.jit(my_function).lower(np.full_like(const, 42., dtype=const.dtype))
     stablehlo = lowered.as_text("stablehlo")
-    if config.use_simplified_jaxpr_constants.value:
+    if hoist_constants:
       self.assertNotRegex(stablehlo, rf"stablehlo.constant dense.*tensor<{const_size}x")
       self.assertLen(lowered._lowering.const_args, 1)
       self.assertIs(lowered._lowering.const_args[0], const)
@@ -240,7 +245,14 @@ class JaxAotTest(jtu.JaxTestCase):
       self.assertRegex(stablehlo, rf"stablehlo.constant dense.*tensor<{const_size}x")
       self.assertLen(lowered._lowering.const_args, 0)
 
-  def test_with_constants(self):
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist_constants}',
+           hoist_constants=hoist_constants)
+      for hoist_constants in (True, False)
+  )
+  def test_with_constants(self, hoist_constants):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist_constants else -1))
     const = jnp.arange(512.) + 42.  # A distinctive shape and value
 
     @jax.jit
@@ -255,7 +267,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertEqual(compiled.in_avals[0][0].shape, inp.shape)
     self.assertLen(compiled.input_shardings[0], 1)
     self.assertLen(compiled.input_formats[0], 1)
-    if config.use_simplified_jaxpr_constants.value:
+    if hoist_constants:
       self.assertLen(compiled._params.const_args, 1)
       self.assertIs(compiled._params.const_args[0], const)
     else:
@@ -263,19 +275,110 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertArraysEqual(compiled(inp), const[0:8] + inp)
     self.assertCacheMisses(lambda: compiled(inp), cpp=0, aot_call=0)
 
-  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", False)
-  def test_with_small_constants(self):
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist_constants}',
+           hoist_constants=hoist_constants)
+      for hoist_constants in (True, False)
+  )
+  def test_with_small_constants(self, hoist_constants):
     const1 = np.ones((4,), dtype=np.int32)  # Will be embedded
     const2 = jnp.ones((16,), dtype=np.int32)
+    self.enter_context(
+        config.embedded_constants_max_bytes(const1.nbytes if hoist_constants else -1))
     @jax.jit
     def f():
       return const1 + const2[:const1.shape[0]]
-    with config.embedded_constants_max_bytes(const1.nbytes):
-      compiled = f.lower().compile()
-    self.assertLen(compiled._params.const_args, 1)
-    self.assertIs(compiled._params.const_args[0], const2)
 
-  def test_with_constants_and_dce(self):
+    compiled = f.lower().compile()
+    if hoist_constants:
+      self.assertLen(compiled._params.const_args, 1)
+      self.assertIs(compiled._params.const_args[0], const2)
+    else:
+      self.assertLen(compiled._params.const_args, 0)
+
+  def test_allowed_constants_max_bytes_tiers(self):
+    const1 = np.ones((4,), dtype=np.int32)  # 16 bytes
+    const2 = jnp.ones((16,), dtype=np.int32)  # 64 bytes
+    const3 = jnp.ones((64,), dtype=np.int32)  # 256 bytes
+
+    @jax.jit
+    def f():
+      return const1 + const2[:4] + const3[:4]
+
+    with config.allowed_constants_max_bytes(-1), config.embedded_constants_max_bytes(32):
+      compiled_unlimited = f.lower().compile()
+      self.assertLen(compiled_unlimited._params.const_args, 2)
+
+    # allowed=256 (all allowed), embedded=32 (const1 embedded, const2 & const3 hoisted)
+    with config.allowed_constants_max_bytes(256), config.embedded_constants_max_bytes(32):
+      compiled = f.lower().compile()
+      self.assertLen(compiled._params.const_args, 2)
+      self.assertIs(compiled._params.const_args[0], const2)
+      self.assertIs(compiled._params.const_args[1], const3)
+
+    # const3 (256 bytes) exceeds allowed limit of 100 bytes -> raises ValueError
+    with config.allowed_constants_max_bytes(100), config.embedded_constants_max_bytes(32):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
+    # allowed < embedded:
+    @jax.jit
+    def g():
+      return const1
+
+    with config.allowed_constants_max_bytes(16), config.embedded_constants_max_bytes(300):
+      compiled_g = g.lower().compile()
+      self.assertLen(compiled_g._params.const_args, 0)
+
+    @jax.jit
+    def h():
+      return const2
+
+    with config.allowed_constants_max_bytes(50), config.embedded_constants_max_bytes(300):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 50 bytes"):
+        h.lower().compile()
+
+    # Dynamic config change on the same jitted function invalidates cache
+    @jax.jit
+    def f_jit():
+      return const3
+
+    with config.allowed_constants_max_bytes(-1):
+      self.assertEqual(f_jit().shape, (64,))
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaises(ValueError):
+        f_jit()
+
+    # Sub-jaxpr where constant is used inside a cond branch
+    @jax.jit
+    def f_inside_cond():
+      return jax.lax.cond(True, lambda: const3, lambda: jnp.zeros_like(const3))
+
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f_inside_cond.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
+    # Sub-jaxpr where earlier sub-jaxpr does not use the constant
+    @jax.jit
+    def f_sub():
+      _ = jax.lax.cond(True, lambda: 1, lambda: 0)
+      return const3
+
+    with config.allowed_constants_max_bytes(100):
+      with self.assertRaisesRegex(ValueError, r"exceeds jax_allowed_constants_max_bytes limit of 100 bytes") as cm:
+        f_sub.lower().compile()
+      self.assertIn("aot_test.py", str(cm.exception))
+
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist_constants}',
+           hoist_constants=hoist_constants)
+      for hoist_constants in (True, False)
+  )
+  def test_with_constants_and_dce(self, hoist_constants):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist_constants else -1))
     const = jnp.arange(512.) + 42.  # A distinctive shape and value
 
     @jax.jit
@@ -295,7 +398,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertEqual(compiled.in_avals[0][1].shape, y_dead.shape)
     self.assertLen(compiled.input_shardings[0], 2)
     self.assertLen(compiled.input_formats[0], 2)
-    if config.use_simplified_jaxpr_constants.value:
+    if hoist_constants:
       self.assertLen(compiled._params.const_args, 1)
       self.assertIs(compiled._params.const_args[0], const)
     else:
@@ -305,15 +408,18 @@ class JaxAotTest(jtu.JaxTestCase):
 
   @jtu.parameterized_filterable(
       kwargs=[
-          dict(use_np=use_np, lower=lower, compile=compile, exec=exec)
+          dict(hoist=hoist, use_np=use_np, lower=lower, compile=compile, exec=exec)
+            for hoist in (False, True)
             for use_np in (False, True)
             for lower in (False, True)
             for compile in (False, True)
             for exec in (False, True)
   ])
-  def test_with_constants_enable_x64(self, *, use_np, lower, compile, exec):
+  def test_with_constants_enable_x64(self, *, hoist, use_np, lower, compile, exec):
     # Closed-over constant is 64-bit. Each of lowering, compilation, and
     # execution can be run in 64-bit or 32-bit mode.
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     with config.enable_x64(True):
       arange = np.arange if use_np else jnp.arange
       const = arange(512, dtype=np.int64) + 42
@@ -336,7 +442,7 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertLen(compiled.in_avals[0], 1)
     self.assertLen(compiled.input_shardings[0], 1)
     self.assertLen(compiled.input_formats[0], 1)
-    if config.use_simplified_jaxpr_constants.value:
+    if hoist:
       self.assertLen(compiled._params.const_args, 1)
       self.assertLen(compiled._executable.in_avals, 2)
       expected_dtype = np.int64
@@ -400,6 +506,8 @@ class JaxAotTest(jtu.JaxTestCase):
     from jax._src.interpreters import mlir
     arange = np.arange if use_np else jnp.arange
     const = arange(1024, dtype=np.float32) + 42.
+    self.enterContext(
+      config.embedded_constants_max_bytes(0 if hoist_constants else -1))
 
     @jax.jit
     def f(x):
@@ -413,7 +521,7 @@ class JaxAotTest(jtu.JaxTestCase):
         serialized, in_tree, out_tree, execution_devices=jax.devices()[:1]
     )
 
-    if hoist_constants and config.use_simplified_jaxpr_constants.value:
+    if hoist_constants:
       self.assertLen(reloaded._params.const_args, 1)
     else:
       self.assertLen(reloaded._params.const_args, 0)
@@ -425,7 +533,14 @@ class JaxAotTest(jtu.JaxTestCase):
     # Test repeated invocation (cached execution path)
     self.assertCacheMisses(lambda: reloaded(inp), cpp=0, aot_call=0)
 
-  def test_serialize_with_sharded_constants(self):
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist_constants}',
+           hoist_constants=hoist_constants)
+      for hoist_constants in (True, False)
+  )
+  def test_serialize_with_sharded_constants(self, hoist_constants: bool):
+    self.enterContext(
+      config.embedded_constants_max_bytes(0 if hoist_constants else -1))
     nr_devices = 2
     if len(jax.devices()) < nr_devices:
       self.skipTest(f"Need at least {nr_devices} devices")
@@ -435,7 +550,7 @@ class JaxAotTest(jtu.JaxTestCase):
 
     const = jax.device_put(jnp.arange(512, dtype=np.float32) + 42., sharding)
 
-    @functools.partial(jax.jit, in_shardings=sharding, out_shardings=sharding)
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
     def f(x):
       return const + x
 
@@ -447,7 +562,7 @@ class JaxAotTest(jtu.JaxTestCase):
     reloaded = deserialize_and_load(
         serialized, in_tree, out_tree, execution_devices=devices)
 
-    if config.use_simplified_jaxpr_constants.value:
+    if hoist_constants:
       self.assertLen(reloaded._params.const_args, 1)
     else:
       self.assertLen(reloaded._params.const_args, 0)
@@ -635,6 +750,37 @@ class JaxAotTest(jtu.JaxTestCase):
     self.assertGreater(stats.temp_size_in_bytes, 0)
     self.assertLessEqual(stats.temp_size_in_bytes, stats.total_allocation_bytes)
     self.assertEqual(stats.temp_size_in_bytes % (16 * 1024), 0)
+
+  def test_lojax_finalize_dce(self):
+    @jax.jit
+    def f(x, y):
+      _ = jnp.cos(x)
+      return jnp.sin(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    lo = f.trace(x, x).lojax
+    self.assertLen(lo.jaxpr.invars, 2)
+    self.assertLen(lo.jaxpr.eqns, 2)
+
+    fin = lo.finalize()
+    self.assertLen(fin.jaxpr.invars, 1)
+    self.assertLen(fin.jaxpr.eqns, 1)
+    self.assertEqual(fin.jaxpr.eqns[0].primitive.name, 'sin')
+
+  def test_lojax_finalize_discharge_refs(self):
+    @jax.jit
+    def f(r):
+      r[...] = r[...] + 1.0
+
+    r = jax.new_ref(jnp.array(2.0, dtype=jnp.float32))
+    lo = f.trace(r).lojax
+    self.assertIsInstance(lo.jaxpr.in_avals[0], AbstractRef)
+    self.assertNotEmpty(lo.jaxpr.effects)
+
+    fin = lo.finalize()
+    self.assertIsInstance(fin.jaxpr.in_avals[0], core.ShapedArray)
+    self.assertEmpty(fin.jaxpr.effects)
+    self.assertLen(fin.jaxpr.outvars, 1)
 
 
 if __name__ == '__main__':

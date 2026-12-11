@@ -332,7 +332,7 @@ def householder_product(a: ArrayLike, taus: ArrayLike) -> Array:
   Args:
     a: A matrix with shape ``[..., m, n]``, whose lower triangle contains
       elementary Householder reflectors.
-    taus: A vector with shape ``[..., k]``, where ``k < min(m, n)``, containing
+    taus: A vector with shape ``[..., k]``, where ``k <= min(m, n)``, containing
       the scalar factors of the elementary Householder reflectors.
 
   Returns:
@@ -425,8 +425,8 @@ def qr(x: ArrayLike, *, pivoting: bool = False, full_matrices: bool = True,
     x: A batch of matrices with shape ``[..., m, n]``.
     pivoting: Allows the QR decomposition to be rank-revealing. If ``True``,
       compute the column pivoted decomposition ``A[:, P] = Q @ R``, where ``P``
-      is chosen such that the diagonal of ``R`` is non-increasing. Currently
-      supported on CPU and GPU backends only.
+      is chosen such that the absolute values of the diagonal of ``R`` are
+      non-increasing. Currently supported on CPU and GPU backends only.
     full_matrices: Determines if full or reduced matrices are returned; see
       below.
     use_magma: Locally override the ``jax_use_magma`` flag. If ``True``, the
@@ -476,13 +476,13 @@ def schur(
   Computes the Schur decomposition:
 
   .. math::
-    A = Q \, U \, Q^{-H}
+    A = Q \, U \, Q^H
 
   for a square matrix :math:`A`.
 
   Args:
     x: A batch of square matrices with shape ``[..., m, m]``.
-    compute_schur_vectors: If ``True``, compute the Schur vectors ::math:`Q`,
+    compute_schur_vectors: If ``True``, compute the Schur vectors :math:`Q`,
       otherwise only :math:`U` is computed.
     sort_eig_vals: Unused.
     select_callable: Unused.
@@ -800,6 +800,9 @@ def linalg_sharding_rule(
     multiple_results, shape_rule, ranks, name, *avals, **kwargs
 ):
   output_shapes = shape_rule(*avals, **kwargs)
+  if all(a.sharding.mesh.empty for a in avals):
+    s = core.get_cur_mesh_sharding()
+    return [s] * len(output_shapes) if multiple_results else s
   batch_specs = []
   for i, (rank, aval) in enumerate(zip(ranks, avals)):
     spec = aval.sharding.spec
@@ -840,7 +843,7 @@ def linalg_primitive(result_dtype, accepted_dtypes, ranks, result_shape, name,
   shape_rule = partial(
       linalg_shape_rule, multiple_results, supports_batching, ranks,
       result_shape, name)
-  if sharding_rule is None and supports_batching:
+  if sharding_rule is None:
     sharding_rule = partial(
         linalg_sharding_rule, multiple_results, shape_rule, ranks, name)
   vma_rule = partial(linalg_vma_rule, multiple_results, shape_rule, name)
@@ -969,8 +972,8 @@ def _cholesky_update_jax_fn(R, z):
       rh = 1 / lax.sqrt(x ** 2 + y ** 2)
       return x * rh, -y * rh
     one_and_zero = (
-        np.array(1., dtype=x.dtype),
-        np.array(0., dtype=x.dtype),
+        lax._const(x, 1.),
+        lax._const(x, 0.),
     )
     return control_flow.cond(
         y == 0, lambda x, y: one_and_zero, _drotg_nonzero, x, y)
@@ -1080,7 +1083,7 @@ def _unpack_conjugate_pairs(w: Array, vr: Array) -> Array:
   if w.size == 0:
     return lax.complex(vr, lax.full_like(vr, 0))
 
-  is_real = ((w.imag == 0) | (w.imag == np.nan))
+  is_real = (w.imag == 0) | lax._isnan(w.imag)
   # Finds the positions at which each conjugate pair starts, via the parity of
   # the count of the number of complex numbers seen.
   conj_pair_start = control_flow.cumsum((~is_real).astype(int),
@@ -1421,7 +1424,7 @@ def _hessenberg_cpu_lowering(ctx, a):
   n = a_aval.shape[-1]
   if not core.is_constant_dim(n):
     raise ValueError("hessenberg requires the last dimension of a to be "
-                     f"constant, got a.shape of {a.shape}.")
+                     f"constant, got a.shape of {a_aval.shape}.")
   target_name = lapack.prepare_lapack_call("gehrd_ffi", a_aval.dtype)
   avals_out = [*ctx.avals_out, ShapedArray(batch_dims, np.int32)]
   rule = _linalg_ffi_lowering(target_name, avals_out=avals_out,
@@ -2054,8 +2057,8 @@ def geqp3(a: ArrayLike, jpvt: ArrayLike, *,
   Returns:
     A ``(a, jpvt, taus)`` triple, where ``r`` is in the upper triangle of ``a``,
     ``q`` is represented in the lower triangle of ``a`` and in ``taus`` as
-    elementary Householder reflectors, and ``jpvt`` is the column-pivot indices
-    such that ``a[:, jpvt] = q @ r``.
+    elementary Householder reflectors, and ``jpvt`` holds the 1-based
+    column-pivot indices such that ``a[:, jpvt - 1] = q @ r``.
   """
   a, jpvt = core.auto_insert_reshard(a, jpvt)
   a_out, jpvt_out, taus = geqp3_p.bind(a, jpvt, use_magma=use_magma)
@@ -2630,7 +2633,10 @@ def _svd_gpu_sub_lowering(ctx, operand, *, full_matrices, compute_uv,
     kwargs = {"transposed": False}
   elif impl in (_GpuSvdImpl.QR_GESVD, _GpuSvdImpl.GESVD):
     target_name = f"{target_name_prefix}solver_gesvd_ffi"
-    transposed = m < n
+    try:
+      transposed = m < n
+    except core.InconclusiveDimensionOperation:
+      transposed = m <= n
     kwargs = {"transposed": transposed}
     if transposed:
       column_major = False

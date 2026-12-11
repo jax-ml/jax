@@ -2798,23 +2798,52 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     x = jnp.asarray(rng.randn(32, 2, 32).astype('float32'))
     _, vjp_fun = jax.vjp(cumprod, x)
 
-    # TODO(mattjj): should we re-enable this check? The constants are now
-    # inlined in the Jaxprs, not easy to find them.
-    # ==> Yes, we don't want to change autodiff const behavior. We must make
-    # these tessts pass under use_simplified_jaxpr_constants.
-    if not config.use_simplified_jaxpr_constants.value:
-      ext_res, = vjp_fun.args_res
-      self.assertIs(ext_res, x)
-
-    if remat is not None:
-      # TODO(mattjj): make the numpy.ndarray test pass w/ remat
-      raise unittest.SkipTest("new-remat-of-scan doesn't convert numpy.ndarray")
+    ext_res, = vjp_fun.args_res
+    self.assertIs(ext_res, x)
 
     x = rng.randn(32, 2, 32).astype('float32')  # numpy.ndarray, not Array
     _, vjp_fun = jax.vjp(cumprod, x)
-    if not config.use_simplified_jaxpr_constants.value:
-      ext_res, *_ = vjp_fun.opaque_residuals
-      self.assertIsInstance(ext_res, jax.Array)
+    ext_res, = vjp_fun.args_res
+    self.assertIsInstance(ext_res, np.ndarray)
+    self.assertAllClose(ext_res, x)
+
+  def test_scan_vjp_forwards_numpy_residuals(self):
+    w_f64 = np.ones((16, 4), dtype=np.float64)
+    w_f32 = np.ones((16, 4), dtype=np.float32)
+    xs_np = np.ones((8, 16), dtype=np.float32)
+
+    def f_asarray(x):
+      def body(_, xi):
+        return None, xi @ jnp.asarray(w_f64, xi.dtype)
+      _, ys = lax.scan(body, None, x)
+      return jnp.sum(ys)
+
+    def f_raw(x):
+      def body(_, xi):
+        return None, xi @ w_f32
+      _, ys = lax.scan(body, None, x)
+      return jnp.sum(ys)
+
+    def g_xs(w):
+      def body(_, xi):
+        return None, xi @ w
+      _, ys = lax.scan(body, None, xs_np)
+      return jnp.sum(ys)
+
+    for fn in (f_asarray, f_raw):
+      jaxpr = jax.make_jaxpr(jax.value_and_grad(fn))(xs_np)
+      fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+      self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+      self.assertAllClose(jax.grad(fn)(xs_np), np.full((8, 16), 4.0, np.float32))
+
+    jaxpr = jax.make_jaxpr(jax.value_and_grad(g_xs))(w_f32)
+    fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+    self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+    self.assertAllClose(jax.grad(g_xs)(w_f32), np.full((16, 4), 8.0, np.float32))
+
+    # Primal scan outputs forwarded from a numpy.ndarray remain jax.Array.
+    _, y = lax.scan(lambda c, x: (c, x), 0, xs_np)
+    self.assertIsInstance(y, jax.Array)
 
   def test_scan_vmap_collectives(self):
     def scan_f(state, x):

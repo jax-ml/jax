@@ -46,7 +46,6 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters.remat import remat_transform
 from jax._src import linear_util as lu
 from jax._src import tree_util
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax.custom_derivatives import SymbolicZero
 import jax.numpy as jnp
 
@@ -409,8 +408,6 @@ class ShardMapTest(jtu.JaxTestCase):
     self.assertAllClose(c[1, :], a[0, :])
 
   def test_collective_permute_in_loop_and_after_loop(self):
-    if xla_version < 79:
-      self.skipTest('Requires xla_version >= 79')
     n = jax.device_count()
     if n < 2:
       self.skipTest('Requires at least 2 devices')
@@ -456,8 +453,6 @@ class ShardMapTest(jtu.JaxTestCase):
         self.assertArraysEqual(c, np.roll(b_np, shift=k + 1, axis=0))
 
   def test_psum_in_cond_and_after_cond(self):
-    if xla_version < 79:
-      self.skipTest('Requires xla_version >= 79')
     n = jax.device_count()
     if n < 2:
       self.skipTest('Requires at least 2 devices')
@@ -2864,13 +2859,8 @@ class ShardMapTest(jtu.JaxTestCase):
   )
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_fma_and_fmuladd_mixed_vma(self, fma_op, varying_c, mesh):
-    if fma_op is lax.fma and (
-        jaxlib_extension_version < 515
-        or not jtu.stablehlo_version_at_least('1.24.0')
-    ):
-      self.skipTest(
-          'fma requires jaxlib_extension_version >= 515 and StableHLO >= 1.24.0'
-      )
+    if fma_op is lax.fma and not jtu.stablehlo_version_at_least('1.24.0'):
+      self.skipTest('fma requires StableHLO >= 1.24.0')
     a = jax.device_put(np.linspace(-0.5, 0.5, 8, dtype=np.float32), P('x'))
     c = jax.device_put(
         np.linspace(0.5, 1.5, 8 if varying_c else 4, dtype=np.float32),
@@ -2902,13 +2892,8 @@ class ShardMapTest(jtu.JaxTestCase):
   @parameterized.named_parameters(('fma', lax.fma), ('fmuladd', lax.fmuladd))
   @jtu.with_explicit_mesh((2,), 'i')
   def test_fma_and_fmuladd_derivatives_vma(self, fma_op, mesh):
-    if fma_op is lax.fma and (
-        jaxlib_extension_version < 515
-        or not jtu.stablehlo_version_at_least('1.24.0')
-    ):
-      self.skipTest(
-          'fma requires jaxlib_extension_version >= 515 and StableHLO >= 1.24.0'
-      )
+    if fma_op is lax.fma and not jtu.stablehlo_version_at_least('1.24.0'):
+      self.skipTest('fma requires StableHLO >= 1.24.0')
     x = jax.device_put(np.linspace(-0.5, 0.5, 8, dtype=np.float32), P('i'))
     grad = jax.grad(lambda x: fma_op(x, x, np.float32(1.5)).sum())
     grad2 = jax.grad(lambda x: grad(x).sum())
@@ -4019,7 +4004,7 @@ class ShardMapTest(jtu.JaxTestCase):
     @partial(jax.remat, policy=lambda *_, **__: True)
     @shard_map(mesh=mesh, in_specs=(P('j'), P('i')), out_specs=P('i', 'j'))
     def f(x, y):
-      return jnp.dot(x, y)
+      return jnp.tensordot(x, y, axes=(-1, -2))
     jax.grad(lambda x, y: f(x, y).sum())(*args)
 
   def test_vmap_grad_shmap_spmd_axis_name_residuals(self):
@@ -4332,7 +4317,7 @@ class ShardMapTest(jtu.JaxTestCase):
     arr = jax.device_put(np.arange(16).reshape(4, 4), P('x', 'y'))
     u_spec = P(None, unreduced={'y'}, unreduced_kind=u_kind)
 
-    @partial(jax.jit, in_shardings=u_spec, out_shardings=u_spec)
+    @jax.jit(in_shardings=u_spec, out_shardings=u_spec)
     def g(z):
       return z
 
@@ -6893,6 +6878,39 @@ class ShardMapTest(jtu.JaxTestCase):
         "Unreduced axes can only refer to mesh axes that is of type `Explicit`"):
       g(np.arange(4))
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_token(self, mesh):
+    x = jax.device_put(np.arange(16, dtype=np.float32).reshape(4, 4), P('x', 'y'))
+
+    @jax.jit
+    def f(a):
+      tok = lax.create_token()
+      def body(t, a_local):
+        return lax.optimization_barrier((t, a_local * 2.0))
+      _, out = jax.shard_map(body, out_specs=(P(), P('x', 'y')))(tok, a)
+      return out
+
+    out = f(x)
+    self.assertArraysEqual(out, x * 2.0)
+
+    def tok_id(t):
+      return t
+
+    @jax.jit
+    def bad_in():
+      return jax.shard_map(tok_id, in_specs=P('x'), out_specs=P())(
+          lax.create_token())
+
+    @jax.jit
+    def bad_out():
+      return jax.shard_map(tok_id, in_specs=P(), out_specs=P('x'))(
+          lax.create_token())
+
+    with self.assertRaisesRegex(ValueError, 'in_specs for token'):
+      bad_in.lower()
+    with self.assertRaisesRegex(ValueError, 'out_specs for token'):
+      bad_out.lower()
+
 
 class FunSpec(NamedTuple):
   name: str
@@ -6909,6 +6927,7 @@ fun_specs = [
     FunSpec(
         'dot', 2, jnp.dot, lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0]),
              ),
     FunSpec(
@@ -6916,6 +6935,7 @@ fun_specs = [
         lambda x1, x2: jnp.sin(jnp.dot(jnp.sin(x1), x2)),
         lambda r1, r2: r1 & r2,
         lambda x1, x2: (x1.shape and x2.shape and
+                        not (x1.ndim >= 2 and x2.ndim > 2) and
                         x1.shape[-1] == x2.shape[-2 if x2.ndim > 1 else 0])),
     FunSpec('relu', 1, lambda x: jax.nn.relu(x + 1) - 1, lambda r: r),
 ]

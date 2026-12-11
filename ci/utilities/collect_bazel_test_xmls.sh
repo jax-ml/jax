@@ -67,16 +67,24 @@ if [[ ! -d "$TESTLOGS_DIR" ]]; then
   exit 0
 fi
 
+# Use /usr/bin/find when available to avoid Windows System32's find.exe under
+# MSYS2 (`bash --noprofile --norc` inherits System32 ahead of /usr/bin).
+FIND_BIN="find"
+if [[ -x "/usr/bin/find" ]]; then
+  FIND_BIN="/usr/bin/find"
+fi
+
 if [[ "$VERBOSE" == "1" ]]; then
   echo "DEBUG: TESTLOGS_DIR=$TESTLOGS_DIR"
+  echo "DEBUG: FIND_BIN=$FIND_BIN"
   echo "DEBUG: ls -la $TESTLOGS_DIR:"
   ls -la "$TESTLOGS_DIR" 2>/dev/null | head -20 || true
   echo "DEBUG: readlink bazel-testlogs:"
   readlink -f "$TESTLOGS_DIR" 2>/dev/null || echo "  (not a symlink)"
-  echo "DEBUG: find $TESTLOGS_DIR -name 'test.xml' | head -10:"
-  find -L "$TESTLOGS_DIR" -name "test.xml" 2>/dev/null | head -10 || true
-  echo "DEBUG: find $TESTLOGS_DIR -type f | head -20:"
-  find -L "$TESTLOGS_DIR" -type f 2>/dev/null | head -20 || true
+  echo "DEBUG: $FIND_BIN $TESTLOGS_DIR -name 'test.xml' | head -10:"
+  "$FIND_BIN" -L "$TESTLOGS_DIR" -name "test.xml" 2>/dev/null | head -10 || true
+  echo "DEBUG: $FIND_BIN $TESTLOGS_DIR -type f | head -20:"
+  "$FIND_BIN" -L "$TESTLOGS_DIR" -type f 2>/dev/null | head -20 || true
 fi
 
 count=0
@@ -85,6 +93,6 @@ while IFS= read -r -d '' xml_file; do
   mangled_name="${relative_path//\//__}"
   cp "$xml_file" "$OUTPUT_DIR/$mangled_name"
   count=$((count + 1))
-done < <(find -L "$TESTLOGS_DIR" -name "test.xml" -print0 2>/dev/null || true)
+done < <("$FIND_BIN" -L "$TESTLOGS_DIR" -name "test.xml" -print0 2>/dev/null || true)
 
 echo "Collected $count test XML file(s) into $OUTPUT_DIR/"

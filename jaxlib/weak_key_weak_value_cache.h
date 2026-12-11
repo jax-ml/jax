@@ -21,8 +21,10 @@ limitations under the License.
 #include <functional>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "nanobind/nanobind.h"
+#include "jaxlib/free_threading.h"
 #include "jaxlib/nb_class_ptr.h"
 
 namespace jax {
@@ -62,7 +64,8 @@ class WeakKeyWeakValueCache {
   // Callback when a weakref is destroyed.
   void OnWeakrefDestroyed(PyObject* weakref_obj);
 
-  static int tp_traverse(PyObject* self_obj, visitproc visit, void* arg);
+  static int tp_traverse(PyObject* self_obj, visitproc visit,
+                         void* arg) ABSL_NO_THREAD_SAFETY_ANALYSIS;
   static int tp_clear(PyObject* self_obj);
   static PyType_Slot slots_[];
 
@@ -70,14 +73,17 @@ class WeakKeyWeakValueCache {
   nanobind::callable py_fn_;  // For GC traversal if created from Python
   nanobind::callable weakref_callback_;
 
+  ft_mutex mu_;
+
   // Maps id(key) -> (weakref(key), weakref(value))
   absl::flat_hash_map<PyObject*,
                       std::pair<nanobind::weakref, nanobind::weakref>>
-      entries_;
+      entries_ ABSL_GUARDED_BY(mu_);
 
   // Reverse map for efficient eviction. Maps the address of a weakref object to
   // the address of a key object that is present in entries_.
-  absl::flat_hash_map<PyObject*, PyObject*> weakref_to_key_;
+  absl::flat_hash_map<PyObject*, PyObject*> weakref_to_key_
+      ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace jax

@@ -24,23 +24,32 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "nanobind/nanobind.h"
+#include "jaxlib/free_threading.h"
 #include "jaxlib/nb_class_ptr.h"
+#include "jaxlib/py_compat.h"
 
 namespace nb = nanobind;
 
 namespace jax {
 
 void WeakKeyWeakValueCache::OnWeakrefDestroyed(PyObject* weakref_obj) {
-  auto it = weakref_to_key_.find(weakref_obj);
-  if (it != weakref_to_key_.end()) {
-    PyObject* x_id = it->second;
-    auto entry_it = entries_.find(x_id);
-    CHECK(entry_it != entries_.end());
-    PyObject* first = entry_it->second.first.ptr();
-    PyObject* second = entry_it->second.second.ptr();
-    weakref_to_key_.erase(it);
-    weakref_to_key_.erase(first == weakref_obj ? second : first);
-    entries_.erase(entry_it);
+  nb::object first_ref;
+  nb::object second_ref;
+  {
+    ft_lock_guard lock(mu_);
+    auto it = weakref_to_key_.find(weakref_obj);
+    if (it != weakref_to_key_.end()) {
+      PyObject* x_id = it->second;
+      auto entry_it = entries_.find(x_id);
+      CHECK(entry_it != entries_.end());
+      PyObject* first = entry_it->second.first.ptr();
+      PyObject* second = entry_it->second.second.ptr();
+      weakref_to_key_.erase(it);
+      weakref_to_key_.erase(first == weakref_obj ? second : first);
+      first_ref = std::move(entry_it->second.first);
+      second_ref = std::move(entry_it->second.second);
+      entries_.erase(entry_it);
+    }
   }
 }
 
@@ -51,7 +60,6 @@ nb_class_ptr<WeakKeyWeakValueCache> WeakKeyWeakValueCache::Create(
       [this_weak = nb::weakref(self)](nb::handle dying_weakref) {
         nb::object py_cache = this_weak();
         if (py_cache.is_none()) return;
-        nb::ft_object_guard lock(py_cache);
         nb::cast<WeakKeyWeakValueCache*>(py_cache)->OnWeakrefDestroyed(
             dying_weakref.ptr());
       }));
@@ -71,16 +79,20 @@ nb_class_ptr<WeakKeyWeakValueCache> WeakKeyWeakValueCache::Create(
 nanobind::object WeakKeyWeakValueCache::Call(nanobind::handle self_obj,
                                              nanobind::handle x) {
   {
-    nb::ft_object_guard lock(self_obj);
-    auto it = entries_.find(x.ptr());
-    if (it != entries_.end()) {
-      nb::object x_ref = it->second.first();
-      nb::object ans = it->second.second();
-      // Another thread might have freed one or both of the weakrefs, so
-      // check they are valid.
-      if (!ans.is_none() && x_ref.ptr() == x.ptr()) {
-        return ans;
+    nb::object x_ref;
+    nb::object ans;
+    {
+      ft_lock_guard lock(mu_);
+      auto it = entries_.find(x.ptr());
+      if (it != entries_.end()) {
+        x_ref = WeakrefGetRef(it->second.first);
+        ans = WeakrefGetRef(it->second.second);
       }
+    }
+    // Another thread might have freed one or both of the weakrefs, so
+    // check they are valid.
+    if (ans.is_valid() && x_ref.ptr() == x.ptr()) {
+      return ans;
     }
   }
 
@@ -89,8 +101,11 @@ nanobind::object WeakKeyWeakValueCache::Call(nanobind::handle self_obj,
 
   nb::weakref xref(x, weakref_callback_);
   nb::weakref ansref(result, weakref_callback_);
+  nb::object existing_ans;
+  nb::object old_ansref;
+  nb::object old_result;
   {
-    nb::ft_object_guard lock(self_obj);
+    ft_lock_guard lock(mu_);
     auto [it, inserted] =
         entries_.try_emplace(x.ptr(), std::move(xref), std::move(ansref));
     if (inserted) {
@@ -99,18 +114,20 @@ nanobind::object WeakKeyWeakValueCache::Call(nanobind::handle self_obj,
     } else {
       // Because we hold a strong reference to `x`, we know the entry we have
       // found refers to our object.
-      nb::object existing_ans = it->second.second();
-      if (existing_ans.is_none()) {
+      existing_ans = WeakrefGetRef(it->second.second);
+      if (!existing_ans.is_valid()) {
         // There is already an entry, but its value is dead. This can happen
         // if the weakref has died but the weakref's callback has not yet
         // run. Replace the old entry with our new one.
         PyObject* old_ans_ptr = it->second.second.ptr();
         weakref_to_key_.erase(old_ans_ptr);
+        old_ansref = std::move(it->second.second);
         it->second.second = std::move(ansref);
         weakref_to_key_[it->second.second.ptr()] = x.ptr();
       } else {
         // Another thread has populated the cache for this key.
-        result = existing_ans;
+        old_result = std::move(result);
+        result = std::move(existing_ans);
       }
     }
   }
@@ -152,6 +169,7 @@ PyObject* WeakKeyWeakValueCache::VectorCall(PyObject* self_obj,
     return 0;
   }
   WeakKeyWeakValueCache* self = nb::inst_ptr<WeakKeyWeakValueCache>(self_obj);
+  // Python GC is stop-the-world even under free-threading; do not lock mu_.
   Py_VISIT(self->py_fn_.ptr());
   Py_VISIT(self->weakref_callback_.ptr());
   for (const auto& kv : self->entries_) {
@@ -166,11 +184,16 @@ PyObject* WeakKeyWeakValueCache::VectorCall(PyObject* self_obj,
     return 0;
   }
   WeakKeyWeakValueCache* self = nb::inst_ptr<WeakKeyWeakValueCache>(self_obj);
+  absl::flat_hash_map<PyObject*, std::pair<nb::weakref, nb::weakref>>
+      old_entries;
+  {
+    ft_lock_guard lock(self->mu_);
+    old_entries.swap(self->entries_);
+    self->weakref_to_key_.clear();
+  }
   self->fn_ = nullptr;
   self->py_fn_.reset();
   self->weakref_callback_.reset();
-  self->entries_.clear();
-  self->weakref_to_key_.clear();
   return 0;
 }
 

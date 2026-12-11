@@ -30,7 +30,7 @@ from jax._src import pretty_printer as pp
 from jax._src import traceback_util
 from jax._src import tree
 from jax._src import tree_util
-from jax._src.tree_util import tracing_registry, _registry, _RegistryEntry
+from jax._src.tree_util import tracing_registry
 from jax._src.typing import Array
 from jax._src.util import safe_map, safe_zip
 import numpy as np
@@ -424,6 +424,10 @@ class TransformedRef:
     from jax._src.state.primitives import ref_get  # pyrefly: ignore[missing-import]
     return ref_get(self, idx)
 
+  def addupdate(self, value, idx=()):
+    from jax._src.state.primitives import ref_addupdate  # pyrefly: ignore[missing-import]
+    ref_addupdate(self, idx, value)
+
   @property
   def memory_space(self):
     if not hasattr(self.type, "memory_space"):
@@ -454,11 +458,8 @@ core.pytype_aval_mappings[TransformedRef] = disallow_transformed_ref_avals
 # We register the TransformedRefs with the tracing registry here, but not other
 # registries. This allows us to treat TransformedRefs as pytree nodes
 # internally, but as leaves in user code.
-unflatten_func = lambda meta, data: TransformedRef(*data)
-flatten_func = lambda x: ((x.ref, x.transforms), None)
 tracing_registry.register_dataclass_node(TransformedRef,
                                          ["ref", "transforms"], [])
-_registry[TransformedRef] = _RegistryEntry(flatten_func, unflatten_func)
 
 
 def transform_type(
@@ -496,7 +497,7 @@ class AbstractRef(core.AbstractValue):
       # Hide the inner_aval memory space.
       self.inner_aval = inner_aval.update(memory_space=core.MemorySpace.Device)
     self.memory_space = memory_space
-    self.kind = kind
+    self.kind: core.RefKind = core._normalize_ref_kind(kind)
 
   @property
   def is_high(self):
@@ -537,7 +538,7 @@ class AbstractRef(core.AbstractValue):
   ndim = property(lambda self: len(self.shape))
   size = property(lambda self: math.prod(self.shape))
 
-  def _len(self, ignored_tracer) -> int:
+  def _len(self, ignored_tracer, /) -> int:
     try:
       return self.shape[0]
     except IndexError as err:
@@ -648,8 +649,11 @@ class AbstractRef(core.AbstractValue):
         short_dtypes=short_dtypes,
         mesh_axis_types=mesh_axis_types,
     )
-    if self.memory_space is not None:
-      return f'Ref<{self.memory_space}>{{{inner_aval_str}}}'
+    attrs = ([*([] if self.memory_space is None else [str(self.memory_space)]),
+              *([] if self.kind.grad else ['grad=False']),
+              *(['reread=True'] if self.kind.reread else [])])
+    if attrs:
+      return f"Ref<{','.join(attrs)}>{{{inner_aval_str}}}"
     return f'Ref{{{inner_aval_str}}}'
 
   def __repr__(self) -> str:
@@ -657,19 +661,18 @@ class AbstractRef(core.AbstractValue):
   __str__ = __repr__
 
   def to_tangent_aval(self):
-    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space)
 
   def to_ct_aval(self):
-    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space)
 
   def __eq__(self, other):
     return (type(self) is type(other) and self.inner_aval == other.inner_aval
-            and self.memory_space == other.memory_space)
+            and self.memory_space == other.memory_space
+            and self.kind == other.kind)
 
   def __hash__(self):
-    return hash((self.__class__, self.inner_aval, self.memory_space))
+    return hash((self.__class__, self.inner_aval, self.memory_space, self.kind))
 
 def _map_ref(size, axis, ref_aval):
   return AbstractRef(core.mapped_aval(size, axis, ref_aval.inner_aval),

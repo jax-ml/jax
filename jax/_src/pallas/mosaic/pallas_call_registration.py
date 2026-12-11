@@ -29,7 +29,6 @@ from jax._src import frozen_dict
 from jax._src import sharding_impls
 from jax._src import state
 from jax._src import tpu_custom_call
-from jax._src import util
 from jax._src import xla_metadata
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
@@ -402,34 +401,6 @@ def _lower_to_custom_call(
   return mlir.lower_fun(_maybe_cast_outputs)(cast_ctx, *out_nodes)
 
 
-# Memoized per jaxpr because inner-jit jaxprs are shared within and across
-# kernels, and re-walking them at every reference dominates lowering time.
-@util.weakref_lru_cache(trace_context_in_key=False)
-def _barrier_semaphore_tags(jaxpr: jax_core.Jaxpr) -> frozenset[Hashable]:
-  tags = {
-      eqn.params["tag"]
-      for eqn in jaxpr.eqns
-      if eqn.primitive is tpu_primitives.get_barrier_semaphore_p
-      and eqn.params.get("tag") is not None
-  }
-  for subjaxpr in jax_core.subjaxprs(jaxpr):
-    tags |= _barrier_semaphore_tags(subjaxpr)
-  return frozenset(tags)
-
-
-def _extract_single_barrier_semaphore_tag(
-    jaxpr: jax_core.Jaxpr,
-) -> Hashable | None:
-  tags = set(_barrier_semaphore_tags(jaxpr))
-  if len(tags) > 1:
-    raise ValueError(
-        "Cannot specify multiple distinct barrier semaphore tags within a"
-        f" single kernel: {tags}. XLA only supports one collective_id per"
-        " kernel."
-    )
-  return next(iter(tags)) if tags else None
-
-
 def pallas_call_tpu_lowering_rule(
     ctx: mlir.LoweringRuleContext,
     *in_nodes,
@@ -459,7 +430,13 @@ def pallas_call_tpu_lowering_rule(
     assert isinstance(compiler_params, tpu_core.CompilerParams)
     mosaic_params = compiler_params
 
-  tag = _extract_single_barrier_semaphore_tag(jaxpr)
+  if mosaic_params.use_compiler_pipeline_emitter:
+    raise ValueError(
+        "pallas_call does not support use_compiler_pipeline_emitter= in"
+        " compiler_params="
+    )
+
+  tag = tpu_primitives._extract_single_barrier_semaphore_tag(jaxpr)
 
   jax_mesh = None
   axis_context = ctx.module_context.axis_context
@@ -643,7 +620,9 @@ def mpmd_map_tpu_lowering_rule(
 
   all_tags: set[Hashable] = set()
   for j in jaxprs:
-    if (tag := _extract_single_barrier_semaphore_tag(j)) is not None:
+    if (
+        tag := tpu_primitives._extract_single_barrier_semaphore_tag(j)
+    ) is not None:
       all_tags.add(tag)
   if len(all_tags) > 1:
     raise ValueError(
@@ -675,8 +654,23 @@ def mpmd_map_tpu_lowering_rule(
       isinstance(v.aval, jax_core.ShapedArray) and not v.aval.shape
       for v in some_jaxpr.invars
   ]
+  if mosaic_params.use_compiler_pipeline_emitter:
+    if len(meshes) != 1:
+      raise NotImplementedError(
+          "use_compiler_pipeline_emitter does not support multi-kernel"
+          " mpmd_map."
+      )
+    if any(is_scalar_input):
+      raise NotImplementedError(
+          "Closed-over scalar inputs are not supported with"
+          " use_compiler_pipeline_emitter."
+      )
 
-  with mlir_ctx, ir.Location.unknown(mlir_ctx):
+  with (
+      mlir_ctx,
+      ir.Location.unknown(mlir_ctx),
+      xla_metadata.clear_xla_metadata(),
+  ):
     mosaic_module = ir.Module.create()
     for mesh, jaxpr in zip(meshes, jaxprs, strict=True):
       if not hasattr(mesh, "core_type") or not hasattr(
@@ -734,17 +728,32 @@ def mpmd_map_tpu_lowering_rule(
             jaxpr, mesh, (*meshes, *external_meshes)
         )
 
-      lowering.lower_jaxpr_into_unpipelined_module(
-          ctx,
-          mosaic_module,
-          jaxpr,
-          jax_mesh=jax_mesh,
-          pallas_mesh=mesh,
-          name=mlir.sanitize_name(jaxpr.debug_info.func_name),
-          dynamic_shape_replacement_enabled=pallas_core.dynamic_shapes_export_enabled(),
-          num_scratch=num_scratch,
-          needs_layout_passes=mosaic_params.needs_layout_passes,
-      )
+      if mosaic_params.use_compiler_pipeline_emitter:
+        lowering.lower_emit_pipeline_into_pipelined_module(
+            ctx,
+            mosaic_module,
+            jaxpr,
+            name=mlir.sanitize_name(jaxpr.debug_info.func_name),
+            pallas_mesh=mesh,
+            jax_mesh=jax_mesh,
+            dynamic_shape_replacement_enabled=pallas_core.dynamic_shapes_export_enabled(),
+            num_inputs=len(in_nodes),
+            num_scratch=num_scratch,
+            fuse_transposed_lhs_in_matmul=mosaic_params.fuse_transposed_lhs_in_matmul,
+        )
+      else:
+        lowering.lower_jaxpr_into_unpipelined_module(
+            ctx,
+            mosaic_module,
+            jaxpr,
+            jax_mesh=jax_mesh,
+            pallas_mesh=mesh,
+            name=mlir.sanitize_name(jaxpr.debug_info.func_name),
+            dynamic_shape_replacement_enabled=pallas_core.dynamic_shapes_export_enabled(),
+            num_scratch=num_scratch,
+            needs_layout_passes=mosaic_params.needs_layout_passes,
+            fuse_transposed_lhs_in_matmul=mosaic_params.fuse_transposed_lhs_in_matmul,
+        )
 
   if debug:
     pm = passmanager.PassManager.parse("builtin.module(canonicalize)", mlir_ctx)

@@ -28,7 +28,6 @@ from jax._src import core
 from jax._src import test_util as jtu
 from jax._src import xla_bridge as xb
 from jax._src.lib import _jax
-from jax._src.lib import jaxlib_extension_version
 from jax._src.layout import Layout as DLL, Format
 from jax._src import config
 from jax.ad_checkpoint import checkpoint_name, Recompute
@@ -176,8 +175,6 @@ class ShardingMemoriesTest(jtu.JaxTestCase):
     self.assertEqual(dev.default_memory().kind, self._default_memory_kind)
 
   def test_uninitialized_memory_gc_clear(self):
-    if jaxlib_extension_version < 517:
-      self.skipTest("Requires jaxlib_extension_version >= 517")
     mem = _jax.Memory.__new__(_jax.Memory)
     cycle = [mem]
     cycle.append(cycle)
@@ -417,7 +414,7 @@ class DevicePutTest(jtu.JaxTestCase):
       self.skipTest("This test is only for TPU")
     np_inp = np.arange(1)
 
-    @functools.partial(jax.jit)
+    @jax.jit
     def f(x: jax.Array) -> jax.Array:
       return jax.lax.broadcast(x, (1024, 1024, 1024, 1024))
 
@@ -935,8 +932,7 @@ class ComputeOffload(jtu.BufferDonationTestCase):
       out2 = (x ** 2) * (y ** 2)
       return out1, out2
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=(host_sharding, device_sharding),
         donate_argnums=(0),
     )
@@ -1379,8 +1375,7 @@ class ComputeOffload(jtu.BufferDonationTestCase):
     self.assertArraysEqual(out, np.sum(np_inp))
     self._check_mem_kind(executable_kind[0], out.sharding, "device")
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=s,
         out_shardings=out_s.with_memory_kind("pinned_host"),
     )
@@ -2036,7 +2031,7 @@ class SparsecoreOffloadTest(jtu.JaxTestCase):
     @compute_on(compute_type="tpu_sparsecore",
                  out_memory_spaces=jax.memory.Space.Device)
     def f_sc(operand, indices, updates):
-      return jax.lax.scatter(operand, indices, updates, dnums)
+      return jax.lax.scatter_mul(operand, indices, updates, dnums)
 
     inputs = (
         np.linspace(0, 1, 15677312).reshape(15677312),

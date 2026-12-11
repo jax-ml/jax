@@ -45,7 +45,7 @@ from jax._src.lib.mlir import ir
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
-from jax._src.pallas.mosaic import pallas_call_registration
+from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
@@ -287,11 +287,6 @@ class PallasCallScalarPrefetchTest(ptu.PallasTPUTest):
       scratch: bool, vmap: bool, dyn_grid: bool):
     # Tests what we process correctly all the various inputs and outputs:
     # dynamic_grid_dims, index, inputs, outputs, scratch.
-    if jtu.test_device_matches(['cpu']) and jax.config.x64_enabled:
-      self.skipTest(
-          'TODO: dslice(start, 1) raises error about slice inputs being int32'
-          ' and int64'
-      )
     to_store = np.arange(128, dtype=np.float32).reshape((1, 128))
     if vmap:
       x_shape = (4, 16, 128)
@@ -1596,8 +1591,11 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     np.testing.assert_allclose(y, x)
 
   def test_dma_with_regular_semaphore(self):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('Regular semaphores in DMAs require TPU v6+')
+    if not (
+        jtu.is_device_tpu(version=5, variant='p')
+        or jtu.is_device_tpu_at_least(6)
+    ):
+      self.skipTest('Regular semaphores in DMAs require TPU v5p or TPU v6+')
 
     def kernel(x_hbm_ref, y_hbm_ref):
       def body(x_ref, y_ref, sem):
@@ -1644,8 +1642,11 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       )(x)
 
   def test_unrolled_dma_with_regular_semaphore_raises(self):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('Regular semaphores in DMAs require TPU v6+')
+    if not (
+        jtu.is_device_tpu(version=5, variant='p')
+        or jtu.is_device_tpu_at_least(6)
+    ):
+      self.skipTest('Regular semaphores in DMAs require TPU v5p or TPU v6+')
 
     def kernel(x_hbm_ref, y_hbm_ref):
       def body(x_ref, sem):
@@ -2520,11 +2521,6 @@ class PallasCallTest(ptu.PallasTPUTest):
   def test_replicated_broadcast_reduction(
       self, m, replicated, reduced_dims, dty, reduce_func
   ):
-    if not jtu.is_device_tpu_at_least(4) and len(replicated) == 2:
-      self.skipTest(
-          'Brodcast in both sublanes and lanes not supported on this hardware'
-      )
-
     in_shape = (1 if replicated[0] else m, 1 if replicated[1] else m)
     red_shape = [m, m]
     for d in reduced_dims:
@@ -3756,6 +3752,42 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(y_p, f(x) * 2)
     np.testing.assert_array_equal(dx, dy * 2)
 
+  def test_custom_jvp_symbolic_zeros(self):
+    @jax.custom_jvp
+    def f(x):
+      return jnp.tanh(x)
+
+    def f_jvp(primals, tangents):
+      (x,), (dx,) = primals, tangents
+      return jnp.tanh(x), dx * 2
+
+    f.defjvp(f_jvp, symbolic_zeros=True)
+
+    def kernel(x_ref, dx_ref, y_ref, dy_ref, c_ref):
+      @jax.custom_vjp
+      def g(v):
+        return v + x_ref[...]
+
+      g.defvjp(lambda v: (g(v), None), lambda _, ct: (ct,))
+
+      y_ref[...] = f(x_ref[...])
+      _, dy_ref[...] = jax.jvp(f, (x_ref[...],), (dx_ref[...],))
+      c_ref[...] = g(dx_ref[...])
+
+    x = jax.random.normal(jax.random.key(0), (8, 128), dtype=jnp.float32)
+    dx = jax.random.normal(jax.random.key(1), (8, 128), dtype=jnp.float32)
+    y, dy, c = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        ),
+    )(x, dx)
+    np.testing.assert_array_equal(y, f(x))
+    np.testing.assert_array_equal(dy, dx * 2)
+    np.testing.assert_array_equal(c, dx + x)
+
   @parameterized.parameters([
       jnp.int4,
       jnp.int8,
@@ -3967,6 +3999,7 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     ]
 
     @parameterized.parameters(_DEFAULT_INT_TYPES)
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
       return func(*args, **kwargs)
 
@@ -4516,8 +4549,6 @@ class TPUBooleanTest(ptu.PallasTPUTest):
 
   @parameterized.parameters((False,), (True,))
   def test_scalar_bool_run_scoped(self, value):
-    if self.INTERPRET:
-      self.skipTest('run_scoped not supported in non-interpret mode.')
     def kernel(x_ref, o_ref):
       def inner_scope(scoped_ref):
         scoped_ref[0, 0] = jnp.logical_not(x_ref[0, 0])
@@ -4679,9 +4710,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
   """Tests for reported bugs. Only pass in interpret mode unless fixed."""
 
   def test_casting_bool_to_i8(self):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Operation not supported on this TPU version.')
-
     def greater_than(x: jax.Array, y: jax.Array):
       def kernel(x_ref, y_ref, out_ref):
         cmp = (x_ref[...] > y_ref[...]).astype(jnp.int8)
@@ -5248,9 +5276,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
   def test_reshape_small_last_two_dims(
       self, input_output_major_dims, input_minor_dims, dtype
   ):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('TPU v5+ required.')
-
     input_major_dims, output_major_dims = input_output_major_dims
     output_minor_dims = (input_minor_dims[1], input_minor_dims[0])
     input_shape = input_major_dims + input_minor_dims
@@ -6172,9 +6197,7 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       if r % m == 0
   )
   def test_manual_dma_reshape_tc(self, n, m):
-    if self.INTERPRET:
-      self.skipTest('Interpret not supported for manual DMA test')
-    if not jtu.is_device_tpu_at_least(4):
+    if not self.INTERPRET and not jtu.is_device_tpu_at_least(4):
       self.skipTest('DMAs not supported on TPU generations <= 3')
 
     def kernel(x_hbm, y_hbm):
@@ -6591,24 +6614,6 @@ class MosaicLoweringForLoopTest(jtu.JaxTestCase):
     x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
     jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
 
-  @jtu.thread_unsafe_test()
-  def test_tc_float_ne_cmpf_predicate_libtpu_fallback(self):
-    def kernel(x_ref, y_ref, out_ref):
-      out_ref[...] = jnp.where(x_ref[...] != y_ref[...], 1, 0)
-
-    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    f = pl.pallas_call(
-        kernel,
-        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
-        debug=True,
-    )
-    on_tpu = jtu.test_device_matches(['tpu'])
-    lower_kwargs = {} if on_tpu else {'lowering_platforms': ('tpu',)}
-    with jtu.capture_stdout() as get_ir:
-      jax.jit(f).trace(x, x).lower(**lower_kwargs)
-    expected = 'arith.cmpf une' if on_tpu else 'arith.cmpf one'
-    self.assertIn(expected, get_ir())
-
 
 class PallasKernelMetadataTest(ptu.PallasTPUTest):
 
@@ -6752,9 +6757,6 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       ('f32_transpose', jnp.float32, True),
   )
   def test_basic(self, dtype, transpose):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('TPU generation too old')
-
     if not jtu.is_device_tpu_at_least(7):
       expect_ctx = self.assertRaisesRegex(
           ValueError, 'Accumulators are not available on TPU'
@@ -7418,7 +7420,7 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
     # Two kernels sharing the 12 inner jit jaxprs.
     jaxpr1 = jax.make_jaxpr(lambda x: f(x) + 1)(x).jaxpr
     jaxpr2 = jax.make_jaxpr(lambda x: f(x) * 2)(x).jaxpr
-    extract = pallas_call_registration._extract_single_barrier_semaphore_tag
+    extract = mosaic_primitives._extract_single_barrier_semaphore_tag
     jax.clear_caches()
     with mock.patch.object(
         jax_core, 'subjaxprs', wraps=jax_core.subjaxprs
@@ -7430,6 +7432,21 @@ class BarrierSemaphoreTagTest(jtu.JaxTestCase):
       jax.clear_caches()
       self.assertEqual(extract(jaxpr2), 'tag')
       self.assertEqual(subjaxprs.call_count, 27)
+
+  def test_extract_tag_ignores_untagged_barrier_semaphore(self):
+    def f(x):
+      pltpu.get_barrier_semaphore()
+      pltpu.get_barrier_semaphore('tag')
+      return x
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    self.assertEqual(
+        mosaic_primitives._barrier_semaphore_tags(jaxpr), frozenset({'tag'})
+    )
+    self.assertEqual(
+        mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr), 'tag'
+    )
 
 
 @jtu.with_config(jax_pallas_auto_assign_collective_ids='yes')
@@ -7943,7 +7960,6 @@ def _get_cache_key(lowered: jax.stages.Lowered) -> str:
       out_shardings=out_shardings,
       num_ordered_effects=len(lowering.compile_args['ordered_effects']),
   )
-  dev = np.array(device_list)
   backend = lowering.compile_args['backend']
   compile_options = pxla.create_compile_options(
       computation=lowering._hlo,
@@ -7951,11 +7967,11 @@ def _get_cache_key(lowered: jax.stages.Lowered) -> str:
       allow_prop_to_inputs=allow_prop_to_inputs,
       allow_prop_to_outputs=allow_prop_to_outputs,
       backend=backend,
-      np_dev=dev,
+      device_assignment=device_list,
       compiler_options=dict(lowering._compiler_options_kvs),
   )
   return compilation_cache.get_cache_key(
-      lowering._hlo, dev, compile_options, backend
+      lowering._hlo, device_list, compile_options, backend
   )
 
 

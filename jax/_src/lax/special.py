@@ -38,7 +38,8 @@ from jax._src.lax.erf import (
 )
 from jax._src.lax.lax import (AccuracyMode, Tolerance, add, bitwise_and,
                               bitwise_not, bitwise_or, broadcast_in_dim,
-                              broadcast_shapes, convert_element_type, div, eq,
+                              broadcast_shapes, broadcast_shardings,
+                              convert_element_type, div, eq,
                               exp, full_like, ge, gt, le, log, log1p, lt, mul,
                               ne, neg, reciprocal, reduce, select, sign,
                               standard_naryop, standard_unop, sub,
@@ -51,14 +52,13 @@ from jax._src.lax.lgamma import lgamma_impl
 from jax._src import dtypes
 from jax._src.interpreters import ad
 from jax._src.interpreters import mlir
-from jax._src.lib import cpu_math, cuda_math, hip_math, xla_version
+from jax._src.lib import cpu_math, cuda_math, hip_math
 from jax._src.lib.mlir.dialects import chlo
 from jax._src.typing import Array, ArrayLike
 
-if cpu_math is not None:
-  for _name, _value in cpu_math.registrations().items():
-    ffi.register_ffi_target(_name, _value, platform='cpu', api_version=1)
-    ffi.register_ffi_target_as_batch_partitionable(_name)
+for _name, _value in cpu_math.registrations().items():
+  ffi.register_ffi_target(_name, _value, platform='cpu', api_version=1)
+  ffi.register_ffi_target_as_batch_partitionable(_name)
 for _platform, _plugin_math in (('CUDA', cuda_math), ('ROCM', hip_math)):
   if _plugin_math is not None:
     for _name, _value in _plugin_math.registrations().items():
@@ -69,7 +69,9 @@ for _platform, _plugin_math in (('CUDA', cuda_math), ('ROCM', hip_math)):
 def _up_and_broadcast(doit):
   def up_and_broadcast(*args):
     broadcasted_shape = broadcast_shapes(*(a.shape for a in args))
-    args = [broadcast_in_dim(a, broadcasted_shape, list(range(a.ndim))) for a in args]
+    out_sharding = broadcast_shardings(*(core.typeof(a) for a in args))
+    args = [broadcast_in_dim(a, broadcasted_shape, list(range(a.ndim)),
+                             out_sharding=out_sharding) for a in args]
 
     a_dtype = args[0].dtype
     needs_upcast = a_dtype == dtypes.bfloat16 or a_dtype == np.float16
@@ -264,7 +266,7 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
 
   partial_denominator = nth_partial_denominator(0, *inputs)
   h = select(lt(abs(partial_denominator), small),
-             broadcast_in_dim(small, partial_denominator.shape, ()),
+             full_like(partial_denominator, small),
              partial_denominator)
   state = {
       "iteration": 1,
@@ -286,7 +288,8 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     here: http://dlmf.nist.gov/8.17.E23 Note that there is a special
     case: the partial numerator for the first iteration is one.
     """
-    iteration_bcast = broadcast_in_dim(iteration, shape, [])
+    iteration_bcast = broadcast_in_dim(
+        iteration, shape, [], out_sharding=core.typeof(a).sharding)
     iteration_is_even = eq(iteration_bcast % full_like(iteration_bcast, 2),
                            full_like(iteration_bcast, 0))
     iteration_is_one = eq(iteration_bcast, full_like(iteration_bcast, 1))
@@ -310,7 +313,8 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype):
     return select(iteration_is_one, one_numerator, numerator)
 
   def nth_partial_betainc_denominator(iteration, a, b, x):
-    iteration_bcast = broadcast_in_dim(iteration, shape, [])
+    iteration_bcast = broadcast_in_dim(
+        iteration, shape, [], out_sharding=core.typeof(a).sharding)
     return select(eq(iteration_bcast, full_like(iteration_bcast, 0)),
                   full_like(x, 0), full_like(x, 1))
 
@@ -726,23 +730,11 @@ lgamma_p = standard_unop(_float, 'lgamma')
 ad.defjvp(lgamma_p, lambda g, x: mul(g, digamma(x)))
 mlir.register_lowering(lgamma_p, _lgamma_lowering, inline=False)
 mlir.register_lowering(lgamma_p, _gpu_lgamma_lowering, platform='gpu', inline=False)
-# TODO(phawkins): Make this unconditional after jax 0.12.1 is released.
-if cpu_math is not None:
-  mlir.register_lowering(
-      lgamma_p,
-      _unary_math_ffi_lowering('cpu_lgamma_ffi', _cpu_lgamma_lowering),
-      platform='cpu',
-  )
-else:
-  # Only CPU uses XLA_LATE; XLA:GPU does not inline XLA_LATE calls (turning each
-  # op inside into a separate kernel), and XLA:TPU's late CallInliner hits
-  # tile-layout mismatches inside fused loops.
-  mlir.register_lowering(
-      lgamma_p,
-      _cpu_lgamma_lowering,
-      platform='cpu',
-      inline=core.Inline.XLA_LATE,
-  )
+mlir.register_lowering(
+    lgamma_p,
+    _unary_math_ffi_lowering('cpu_lgamma_ffi', _cpu_lgamma_lowering),
+    platform='cpu',
+)
 if cuda_math is not None:
   mlir.register_lowering(
       lgamma_p,
@@ -790,20 +782,11 @@ mlir.register_lowering(digamma_p, _digamma_lowering, inline=False)
 mlir.register_lowering(
     digamma_p, _gpu_digamma_lowering, platform='gpu', inline=False
 )
-# TODO(phawkins): Make this unconditional after jax 0.12.1 is released.
-if cpu_math is not None:
-  mlir.register_lowering(
-      digamma_p,
-      _unary_math_ffi_lowering('cpu_digamma_ffi', _cpu_digamma_lowering),
-      platform='cpu',
-  )
-else:
-  mlir.register_lowering(
-      digamma_p,
-      _cpu_digamma_lowering,
-      platform='cpu',
-      inline=core.Inline.XLA_LATE,
-  )
+mlir.register_lowering(
+    digamma_p,
+    _unary_math_ffi_lowering('cpu_digamma_ffi', _cpu_digamma_lowering),
+    platform='cpu',
+)
 if cuda_math is not None:
   mlir.register_lowering(
       digamma_p,
@@ -875,20 +858,13 @@ ad.defjvp(
     ),
 )
 def _erfc_lowering(ctx, x, *, accuracy=None, use_exp2=True):
-  dtype = ctx.avals_in[0].dtype
-  if config.jax_accurate_default_erfc.value:
-    if accuracy is AccuracyMode.HIGHEST:
-      return mlir.lower_fun(erfc_impl, multiple_results=False)(ctx, x)
-    has_exp2 = not ctx.is_forward_compat() and xla_version >= 80
-    return mlir.lower_fun(
-        partial(erfc_default_impl, use_exp2=use_exp2 and has_exp2),
-        multiple_results=False,
-    )(ctx, x)
-  if dtype == dtypes.bfloat16 or (
-      accuracy is AccuracyMode.HIGHEST and dtype in (np.float32, np.float64)
-  ):
+  if accuracy is AccuracyMode.HIGHEST:
     return mlir.lower_fun(erfc_impl, multiple_results=False)(ctx, x)
-  return _nary_lower_hlo(chlo.erfc, ctx, x)
+  has_exp2 = not ctx.is_forward_compat()
+  return mlir.lower_fun(
+      partial(erfc_default_impl, use_exp2=use_exp2 and has_exp2),
+      multiple_results=False,
+  )(ctx, x)
 mlir.register_lowering(erfc_p, _erfc_lowering)
 # TODO(phawkins): Switch CPU to `erfc_default_impl` (`use_exp2=True`) once
 # XLA:CPU vectorizes and inlines `exp2` like `exp`.

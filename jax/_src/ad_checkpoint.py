@@ -35,13 +35,13 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters.remat import remat_transform, reduce_precision as remat_reduce_precision
 from jax._src.hijax import HiPrim, call_hi_primitive_p, Static
 from jax._src.lax import lax as lax_internal
 from jax._src.lax import convolution as lax_convolution
-from jax._src.lib.mlir.dialects import hlo
 from jax._src.state import discharge
-from jax._src.state.types import AbstractRef
+from jax._src.state.types import AbstractRef, AccumEffect, RefEffect, WriteEffect
 from jax._src.traceback_util import api_boundary
 from jax._src import flattree as ft
 from jax._src.tree_util import (
@@ -593,6 +593,13 @@ def remat_partial_eval(trace: pe.JaxprTrace, *tracers: core.Tracer,
         f'Effects not supported in AD of `checkpoint`/`remat`: {disallowed_effects}')
   policy = params['policy'] or nothing_saveable
   in_unknowns = [not t.is_known() for t in tracers]
+  grad_refs = {v for v, unk in zip(jaxpr.invars, in_unknowns)
+               if not unk and isinstance(v.aval, AbstractRef) and v.aval.kind.grad}
+  if grad_refs and any(isinstance(e, RefEffect) and e.input in grad_refs
+                       for e in jaxpr.effects):
+    raise NotImplementedError(
+        "Differentiating `jax.remat` with an external `grad=True` Ref requires "
+        "`jax_remat3=True` (or `jax.new_ref(..., grad=False)`).")
   jaxpr_known, jaxpr_staged, out_unknowns, out_inst, num_res = \
       pe.partial_eval_jaxpr_custom(
           jaxpr, in_unknowns, [True] * len(in_unknowns), False, False, policy)
@@ -832,13 +839,11 @@ def _remat_lowering(
   if differentiated and any(prevent_cse):
     _, barrier_avals = partition_list(prevent_cse, ctx.avals_in)
     other_args, barrier_args = partition_list(prevent_cse, args)
-    flat_barrier_args, _ = mlir.ir_tree_registry.flatten(barrier_args)
-    barrier_op = hlo.OptimizationBarrierOp(flat_barrier_args)
-    _, barrier_treedef = mlir.ir_tree_registry.flatten(
-        [mlir._aval_to_ir_types(ctx.module_context, a) for a in barrier_avals])
-    res = [mlir.lower_with_sharding_in_types(ctx, op, aval)
-           for op, aval in zip(barrier_op.results, barrier_avals)]
-    barrier_results = barrier_treedef.unflatten(res)
+    barrier_lowering = mlir.lower_fun(
+        lax_internal.optimization_barrier_p.bind, multiple_results=True)
+    barrier_results = barrier_lowering(
+        ctx.replace(avals_in=barrier_avals, avals_out=barrier_avals),
+        *barrier_args)
     args = merge_lists(prevent_cse, other_args, barrier_results)
   outs, tokens_out = mlir.jaxpr_subcomp(
       ctx.module_context, jaxpr, ctx.name_stack.extend('checkpoint'),
@@ -847,8 +852,32 @@ def _remat_lowering(
   ctx.set_tokens_out(tokens_out)
   return outs
 
-mlir.register_lowering(
-    remat_p, _remat_lowering, shard_map_collective_rule=lambda *_, **__: None)
+def _remat_partition_rule(in_avals, out_avals, *, jaxpr, prevent_cse,
+                          differentiated, policy):
+  del out_avals
+  def partition(*args):
+    cse = ((prevent_cse,) * len(args)
+           if isinstance(prevent_cse, bool) else prevent_cse)
+    new_cse = prevent_cse
+    if differentiated and any(cse):
+      _, barred_avals = partition_list(cse, in_avals)
+      other, barred = partition_list(cse, args)
+      barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
+      barred = barrier(barred_avals, barred_avals)(*barred)
+      args = merge_lists(cse, other, barred)
+      new_cse = False
+    new_jaxpr = pxla.partition_jaxpr(jaxpr)
+    if consts := new_jaxpr.consts:
+      new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
+      if isinstance(new_cse, tuple):
+        new_cse = (False,) * len(consts) + new_cse
+    return remat_p.bind(
+        *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
+        differentiated=differentiated, policy=policy)
+  return partition
+
+mlir.register_lowering(remat_p, _remat_lowering)
+core.collective_rules[remat_p] = _remat_partition_rule
 
 
 def _remat_is_high(*_, jaxpr, **__) -> bool:
@@ -928,9 +957,9 @@ def name_jvp(primals, tangents, *, name):
   return name_p.bind(x, name=name), xdot  # don't name the tangent value
 ad.primitive_jvps[name_p] = name_jvp
 
-mlir.register_lowering(
-    name_p, lambda ctx, x, *, name: [x],
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(name_p, lambda ctx, x, *, name: [x])
+core.collective_rules[name_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def name_batcher(args, dims, *, name):
   (x,), (d,) = args, dims
@@ -1027,8 +1056,24 @@ def _static_argnums(f, argnums, argnames) -> tuple[int, ...]:
       argnums |= set(api_util.infer_argnums_and_argnames(sig, None, argnames)[0])
   return tuple(argnums)
 
-def dce(traced, policy):
+def _read_snapshot(r):
+  s = r[...]
+  if (typeof(r).memory_space is core.MemorySpace.Host and
+      isinstance(typeof(s), core.ShapedArray)):
+    s = api.device_put(s, core.MemorySpace.Host, src=core.MemorySpace.Device)
+  return s
+
+def dce(traced, policy, snaps=None):
   jaxpr_, attached = pe.separate_consts(traced.jaxpr)
+  consts = [*attached, *traced._consts]
+  if snaps is not None:
+    non_in = {v for c, v in zip(consts, jaxpr_.invars[:len(consts)])
+              if isinstance(v.aval, AbstractRef) and id(c) not in snaps}
+    if non_in and any(isinstance(e, (WriteEffect, AccumEffect)) and
+                      e.input in non_in for e in jaxpr_.effects):
+      raise NotImplementedError(
+          "a custom derivative rule inside `jax.remat` writes to a closed-over "
+          "Ref that is not used in the primal computation")
   in_fwd = pe._jaxpr_forwarding(jaxpr_)
   jaxpr = pe.prune_jaxpr_outputs(jaxpr_, [f is None for f in in_fwd])
   for v in jaxpr.outvars:
@@ -1037,21 +1082,40 @@ def dce(traced, policy):
           "the rematted computation's closure contains a mutable array "
           f"reference of type {v.aval.str_short()} that is not one of the "
           "rematted function's inputs, but such refs cannot be saved")
-  jaxpr, used = pe.dce_jaxpr(jaxpr, True)
-  keep = [u or i in {*in_fwd} for i, u in enumerate(used)]
+  jaxpr, used = pe.dce_jaxpr(jaxpr, True, live_inputs=False)
+  fwds = {*in_fwd}
+  keep = [u or i in fwds for i, u in enumerate(used)]
   kept_idx = {i: p for p, i in enumerate(i for i, k in enumerate(keep) if k)}
   in_fwd = tuple(kept_idx[f] if f is not None else None for f in in_fwd)
   take = tuple(kept_idx[i] for i, u in enumerate(used) if u)
-  keep_res, keep_primals = split_list(keep, [len(attached) + traced._num_consts])
-  res = [r for r, u in zip([*attached, *traced._consts], keep_res) if u]
+  keep_res, keep_primals = split_list(keep, [len(consts)])
+  snap = [snaps is not None and isinstance(v.aval, AbstractRef)
+          and not v.aval.kind.reread for v in jaxpr_.invars]
+  snap_avals = tuple(jaxpr_.invars[i].aval if snap[i] else None
+                     for i, u in enumerate(used) if u)
+  both = frozenset(kept_idx[i] for i, (u, s) in enumerate(zip(used, snap))
+                   if u and s and i in fwds)
+  def pack(i, r):
+    if not (used[i] and snap[i]) or snaps is None: return r
+    s = _read_snapshot(r) if (s := snaps.get(id(r))) is None else s
+    return (s, r) if i in fwds else s
+  res = [pack(i, r) for i, (r, k) in enumerate(zip(consts, keep_res)) if k]
   return keep_primals, Partial(
-      partial(_dced, jaxpr, in_fwd, take, traced.out_tree, policy), res)
+      partial(_dced, jaxpr, in_fwd, take, snap_avals, both, traced.out_tree,
+              policy), res)
 
 @source_info_util.extend_name_stack('rematted_computation')
-def _dced(jaxpr, in_fwd, take, out_tree, policy, res, *args):
+def _dced(jaxpr, in_fwd, take, snap_avals, both, out_tree, policy, res, *args):
   ins = [*res, *args]
-  outs = RematTraced(jaxpr, policy)(*[ins[i] for i in take])
-  return tree_unflatten(out_tree, subs_list(in_fwd, ins, outs))
+  def bind(i, a):
+    x = ins[i][0] if i in both else ins[i]
+    if a is None: return x
+    if a.memory_space is core.MemorySpace.Host and isinstance(typeof(x), core.ShapedArray):
+      x = api.device_put(x, core.MemorySpace.Device, src=core.MemorySpace.Host)
+    return core.new_ref(x, memory_space=a.memory_space, kind=a.kind)
+  outs = RematTraced(jaxpr, policy)(*map(bind, take, snap_avals))
+  fwd_ins = [x[1] if i in both else x for i, x in enumerate(ins)]
+  return tree_unflatten(out_tree, subs_list(in_fwd, fwd_ins, outs))
 
 
 class RematTraced(HiPrim):
@@ -1076,6 +1140,25 @@ class RematTraced(HiPrim):
           'Effects not supported in partial-eval of `checkpoint`/`remat`: '
           f'{disallowed}')
 
+  def _trace_replay(self, ad_fn, in_nzs, primals):
+    is_ref = [isinstance(typeof(p), AbstractRef) for p in primals]
+    vals, refs = partition_list(is_ref, primals)
+    snaps = {id(r): None if typeof(r).kind.reread else _read_snapshot(r)
+             for r in refs}
+    primals_out, fwd2 = remat_transform(self.policy, core.jaxpr_as_fun(self.jaxpr),
+                                        *primals, custom_vjp_rules=True)
+    out_nzs_cell = []
+    def make_bwd(*xs):  # close over refs so tracing dedups them with rule closures
+      _, fn = ad_fn(fwd2, *merge_lists(is_ref, xs, refs), in_nzs=in_nzs)
+      out_nzs_cell.append(fn.out_nzs)  # pyrefly: ignore[missing-attribute]
+      return fn
+    with config.mutable_array_checks(False):
+      traced_bwd = api.jit(make_bwd).trace(*vals)
+    used, rem = dce(traced_bwd, self.policy, snaps)
+    primals_ = [x for x, u in zip(vals, used) if u]
+    out_nzs, = out_nzs_cell
+    return primals_out, is_ref, used, primals_, rem, out_nzs
+
   @source_info_util.extend_name_stack('checkpoint')
   def expand(self, *args):
     return core.eval_jaxpr_p.bind(*args, call_jaxpr=self.jaxpr)
@@ -1088,34 +1171,28 @@ class RematTraced(HiPrim):
   def vjp_fwd(self, nzs_in, *primals):
     # TODO eval_jaxpr_p trace time
     self._check_differentiable()
-    traced = core.jaxpr_as_fun(self.jaxpr)
     in_nzs = tuple(tree_leaves(nzs_in))
     if self.policy is everything_saveable:
-      primals_out, f_vjp = api.vjp(traced, *primals, in_nzs=in_nzs)
+      primals_out, f_vjp = api.vjp(
+          core.jaxpr_as_fun(self.jaxpr), *primals, in_nzs=in_nzs)
       out_nzs = f_vjp.out_nzs  # pyrefly: ignore[missing-attribute]
       rem = Partial(lambda res, *_: res, f_vjp)
       return primals_out, ([], Static(False), rem), list(out_nzs)
-    primals_out, fwd2 = remat_transform(self.policy, traced, *primals,
-                                        custom_vjp_rules=True)
-    out_nzs_cell = []
-    def make_vjp(*xs):
-      _, f_vjp = api.vjp(fwd2, *xs, in_nzs=in_nzs)
-      out_nzs_cell.append(f_vjp.out_nzs)  # pyrefly: ignore[missing-attribute]
-      return f_vjp
-    with config.mutable_array_checks(False):
-      traced_vjp = api.jit(make_vjp).trace(*primals)
-    used, rem = dce(traced_vjp, self.policy)
-    primals_ = [x for x, u in zip(tree_leaves(primals), used) if u]
+    primals_out, is_ref, used, primals_, rem, out_nzs = self._trace_replay(
+        api.vjp, in_nzs, primals)
     if isinstance(self.prevent_cse, bool):
       prevent_cse = self.prevent_cse
     else:
-      prevent_cse = tuple(f for f, u in zip(self.prevent_cse, used) if u)
-    out_nzs, = out_nzs_cell
+      val_cse, _ = partition_list(is_ref, self.prevent_cse)
+      prevent_cse = tuple(f for f, u in zip(val_cse, used) if u)
     return primals_out, (primals_, Static(prevent_cse), rem), list(out_nzs)
 
   def vjp_bwd(self, primals_rem, outgrad, *arg_accums):
-    if all(isinstance(x, (ad_util.Zero, ad_util.SymbolicZero))
-           for x in tree_leaves(outgrad)):
+    if (all(isinstance(x, (ad_util.Zero, ad_util.SymbolicZero))
+            for x in tree_leaves(outgrad)) and
+        not any(isinstance(acc := arg_accums[e.input], ad.RefAccum) and
+                acc.ref is not None for e in self.effects
+                if isinstance(e, (WriteEffect, AccumEffect)))):
       return None
     primals, prevent_cse, rem = primals_rem
     prevent_cse = prevent_cse.val
@@ -1143,25 +1220,15 @@ class RematTraced(HiPrim):
 
   def lin(self, nzs_in, *primals):
     self._check_differentiable()
-    traced = core.jaxpr_as_fun(self.jaxpr)
     in_nzs = tuple(tree_leaves(nzs_in))
     if self.policy is everything_saveable:
-      primals_out, f_lin = api.linearize(traced, *primals, in_nzs=in_nzs)
+      primals_out, f_lin = api.linearize(
+          core.jaxpr_as_fun(self.jaxpr), *primals, in_nzs=in_nzs)
       out_nzs = f_lin.out_nzs  # pyrefly: ignore[missing-attribute]
       rem = Partial(lambda res, *_: res, f_lin)
       return primals_out, ([], rem, tuple(out_nzs)), list(out_nzs)
-    primals_out, fwd2 = remat_transform(self.policy, traced, *primals,
-                                        custom_vjp_rules=True)
-    out_nzs_cell = []
-    def make_lin(*xs):
-      _, f_jvp = api.linearize(fwd2, *xs, in_nzs=in_nzs)
-      out_nzs_cell.append(f_jvp.out_nzs)  # pyrefly: ignore[missing-attribute]
-      return f_jvp
-    with config.mutable_array_checks(False):
-      traced_lin = api.jit(make_lin).trace(*primals)
-    used, rem = dce(traced_lin, self.policy)
-    primals_ = [x for x, u in zip(tree_leaves(primals), used) if u]
-    out_nzs, = out_nzs_cell
+    primals_out, _, _, primals_, rem, out_nzs = self._trace_replay(
+        api.linearize, in_nzs, primals)
     return primals_out, (primals_, rem, tuple(out_nzs)), list(out_nzs)
 
   def linearized(self, primals_rem, *tangents):  # pyrefly: ignore[bad-param-name-override]

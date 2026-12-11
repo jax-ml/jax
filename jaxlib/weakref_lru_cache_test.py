@@ -22,7 +22,6 @@ import weakref
 from absl.testing import absltest
 from absl.testing import parameterized
 from jax.jaxlib import weakref_lru_cache
-from jax.jaxlib import xla_client
 
 
 def _dummy_context_fn():
@@ -590,8 +589,6 @@ class WeakrefLRUCacheTest(parameterized.TestCase):
       ("weak_key_weak_value_cache", weakref_lru_cache.WeakKeyWeakValueCache),
   )
   def testCallUninitialized(self, cls):
-    if xla_client._version < 517:
-      self.skipTest("Requires jaxlib_extension_version >= 517")
     cache = cls.__new__(cls)
     with self.assertRaises(TypeError):
       cache(object())
@@ -600,6 +597,124 @@ class WeakrefLRUCacheTest(parameterized.TestCase):
     cycle.append(cycle)
     del cache, cycle
     gc.collect()
+
+  def _run_with_brc_hook(self, on_del, worker_fn):
+    # Queues `on_del` on this thread's BRC merge queue so the first cross-thread
+    # Py_DECREF in `worker_fn` drains it synchronously under free-threading.
+    class OnDel:
+
+      def __del__(self):
+        on_del()
+
+    box = [OnDel()]
+    attached = []
+    go = threading.Lock()
+    go.acquire()
+    done = threading.Lock()
+    done.acquire()
+    pad = (0,) * 100000
+
+    def worker():
+      try:
+        go.release()
+        while not attached:
+          pass
+        box.clear()
+        time.sleep(0.02)
+        worker_fn()
+      finally:
+        done.release()
+
+    t = threading.Thread(target=worker)
+    t.start()
+    go.acquire()
+    attached.append(True)
+    _ = 1 in pad
+    done.acquire()
+    t.join()
+
+  def testMultiThreadedEvictWeakref(self):
+    class Key:
+      pass
+
+    def worker_owned_key():
+      box = []
+      t = threading.Thread(target=lambda: box.append(Key()))
+      t.start()
+      t.join()
+      return box
+
+    # Rehash of `entries_` triggered by inner StrongKey decref in EvictWeakref.
+    cache = weakref_lru_cache.weakref_lru_cache(
+        lambda: None, lambda wk, sk: None, 2048
+    )
+    pinned = [Key() for _ in range(32)]
+    wk = worker_owned_key()
+    cache(wk[0], Key())
+    self._run_with_brc_hook(lambda: [cache(k, 0) for k in pinned], wk.clear)
+
+    # Clear triggered by inner StrongKey decref in EvictWeakKey (evict_weakref).
+    cache = weakref_lru_cache.weakref_lru_cache(
+        lambda: None, lambda wk, sk: None, 2048
+    )
+    k = Key()
+    cache(k, Key())
+    self._run_with_brc_hook(cache.cache_clear, lambda: cache.evict_weakref(k))
+
+    # Freeing an in-flight LRU-evicted entry mid-loop in EvictWeakref when
+    # dropping the outer WeakKey triggers a cross-thread weakref decref.
+    class EqKey:
+
+      def __hash__(self):
+        return 0
+
+      def __eq__(self, other):
+        return isinstance(other, EqKey)
+
+    k2, k3 = Key(), Key()
+    for _ in range(8):
+      entered = []
+      release = threading.Lock()
+      release.acquire()
+      pad = (0,) * 100000
+
+      def slow_fn(_a, _b, sk, ent=entered, rel=release, p=pad):
+        if sk == 0:
+          ent.append(True)
+          _ = 1 in p
+          rel.acquire()
+
+      mcache = weakref_lru_cache.weakref_lru_cache(
+          lambda: None, slow_fn, 2, num_weakrefs=2
+      )
+      wk = [EqKey()]
+      hook = []
+      released = []
+
+      class OnDel:
+
+        def __del__(self):
+          released.append(True)
+          release.release()
+          t_slow.join()
+
+      def owner():
+        mcache(wk[0], k2, 1)
+        hook.append(OnDel())
+        mcache(EqKey(), k2, 0)  # Shares wr(wk[0]) without pinning wk[0].
+
+      t_slow = threading.Thread(target=owner)
+      t_slow.start()
+      while not entered:
+        pass
+      hook.clear()
+      time.sleep(0.02)
+      mcache(wk[0], k2, 1)  # Refresh sk=1 so sk=0 is least recently used.
+      mcache(k3, k3, 2)  # LRU-evict sk=0 while t_slow still holds it.
+      wk.clear()
+      if not released:
+        release.release()
+      t_slow.join()
 
 
 class WeakKeyWeakValueCacheTest(absltest.TestCase):
@@ -710,6 +825,65 @@ class WeakKeyWeakValueCacheTest(absltest.TestCase):
           gc.collect()
 
     threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+
+  def testMultiThreadedCrossThreadEviction(self):
+    # Under free-threaded Python, Py_DECREF on an object created by another
+    # thread queues it onto the owning thread's biased-reference-counting (BRC)
+    # bucket, acquiring a bucket lock that suspends active critical sections if
+    # contended. If the cache decrefs weakrefs inside its critical section,
+    # eviction and insertion can interleave mid-update and corrupt the maps.
+    class WeakObj:
+      pass
+
+    keys = [WeakObj() for _ in range(32)]
+    val_slots: list[object] = [None] * len(keys)
+    cache = weakref_lru_cache.weak_key_weak_value_cache(lambda _: WeakObj())
+    stop = threading.Event()
+    hammer_lists: list[list[object]] = [[] for _ in range(8)]
+    barrier = threading.Barrier(1 + len(hammer_lists) + 4)
+
+    def producer():
+      # Allocate dummy objects on this thread so hammer threads contend this
+      # thread's BRC bucket lock when they drop them below.
+      for i in range(len(hammer_lists)):
+        hammer_lists[i] = [object() for _ in range(100000)]
+      barrier.wait()
+      for _ in range(4000):
+        for i, k in enumerate(keys):
+          val_slots[i] = cache(k)
+      stop.set()
+
+    def hammer(idx):
+      # Drop producer-owned objects in a tight loop to keep producer's BRC
+      # bucket lock contended.
+      barrier.wait()
+      objs = hammer_lists[idx]
+      hammer_lists[idx] = []
+      while objs and not stop.is_set():
+        del objs[-64:]
+
+    def worker(idx):
+      # Evict and re-populate cache entries from non-producer threads so
+      # producer-owned weakrefs are decref'd against the contended bucket lock.
+      barrier.wait()
+      while not stop.is_set():
+        slot = idx % len(keys)
+        idx += 1
+        val_slots[slot] = None
+        _ = cache(keys[slot])
+
+    threads = [
+        threading.Thread(target=producer),
+        *(
+            threading.Thread(target=hammer, args=(i,))
+            for i in range(len(hammer_lists))
+        ),
+        *(threading.Thread(target=worker, args=(i,)) for i in range(4)),
+    ]
     for t in threads:
       t.start()
     for t in threads:

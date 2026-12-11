@@ -65,6 +65,7 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
+from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -1592,6 +1593,27 @@ class JitTest(jtu.BufferDonationTestCase):
       _ = f(x)
     self.assertEqual(f._cache_size(), 1)
 
+  @jtu.sample_product(dtype=jtu.dtypes.numeric)
+  @unittest.skipIf(
+      xla_version < 96,
+      "Requires xla_version >= 96",
+  )
+  def test_jit_non_native_byte_order(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42712
+    native = np.array([1, 3], dtype=dtype)
+    swapped = native.astype(native.dtype.newbyteorder('S'))
+
+    f_cold = jit(lambda x: x)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_cold(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
+    f_warm = jit(lambda x: x)
+    _ = f_warm(native)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_warm(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
   def test_jit_nan_times_zero(self):
     # https://github.com/jax-ml/jax/issues/4780
     def f(x):
@@ -1636,6 +1658,37 @@ class JitTest(jtu.BufferDonationTestCase):
 
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
+
+
+  @unittest.skipIf(
+      jaxlib_extension_version < 533,
+      "Requires jaxlib_extension_version >= 533",
+  )
+  def test_execution_options_custom_options(self):
+    traces = 0
+
+    @jax.jit
+    def f(x):
+      nonlocal traces
+      traces += 1
+      return x + 1
+
+    compiled = f.lower(1).compile()
+    self.assertEqual(f(1), 2)
+    with jax.execution_options(custom_options={"scale": 2.5, "count": 7,
+                                               "mode": "fast", "flag": True,
+                                               "ids": [1, 2, 3]}):
+      self.assertEqual(f(1), 2)
+      self.assertEqual(compiled(1), 2)
+      with jax.execution_options(custom_options={"count": 8}):
+        self.assertEqual(f(1), 2)
+        self.assertEqual(compiled(1), 2)
+    self.assertEqual(f(1), 2)
+    self.assertEqual(traces, 1)
+
+    with self.assertRaisesRegex(TypeError, "Unsupported custom option"):
+      with jax.execution_options(custom_options={"bad": object()}):
+        f(1)
 
 
 class APITest(jtu.JaxTestCase):
@@ -1699,6 +1752,49 @@ class APITest(jtu.JaxTestCase):
     assert api.value_and_grad(f)(1.0, 1.0, 1.0, flag=True) == (y, 1.0)
     assert api.value_and_grad(f, argnums=1)(1.0, 1.0, 1.0, flag=True) == (y, 2.0)
     assert api.value_and_grad(f, argnums=(2, 0))(1.0, 1.0, 1.0, flag=True) == (y, (3.0, 1.0))
+
+  @parameterized.named_parameters(
+      ("grad", lambda f, argnums: api.grad(f, argnums=argnums)),
+      ("value_and_grad",
+       lambda f, argnums: api.value_and_grad(f, argnums=argnums)),
+      ("fwd_and_bwd",
+       lambda f, argnums: api.fwd_and_bwd(f, argnums=argnums)[0]),
+      ("jacfwd", lambda f, argnums: api.jacfwd(f, argnums=argnums)),
+      ("jacrev", lambda f, argnums: api.jacrev(f, argnums=argnums)),
+      ("hessian", lambda f, argnums: api.hessian(f, argnums=argnums)),
+  )
+  def test_duplicate_argnums_error(self, transform):
+    # https://github.com/jax-ml/jax/issues/42952
+    def f(x, y):
+      if x is None or y is None:
+        raise AssertionError("f should not be called with a None argument.")
+      return 2.0 * x + y
+
+    x = jnp.array(4.0)
+    y = jnp.array(1.0)
+    msg = "must not contain duplicates"
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (0, 0))(x, y)
+    # Negative indices that alias a non-negative index are also duplicates.
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (1, -1))(x, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (-2, 0))(x, y)
+    # Unique argnums (in any order) still work.
+    transform(f, (1, 0))(x, y)
+    transform(f, (-1, 0))(x, y)
+
+  def test_value_and_grad_duplicate_argnums_does_not_call_fun(self):
+    # https://github.com/jax-ml/jax/issues/42952
+    calls = []
+
+    def f(x):
+      calls.append(x)
+      return 2 * x
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api.value_and_grad(f, argnums=(0, 0))(jnp.array(4.0))
+    self.assertEmpty(calls)
 
   @jtu.thread_unsafe_test()  # Concurrent cache eviction means we may retrace.
   def test_grad_of_jit(self):
@@ -3423,8 +3519,6 @@ class APITest(jtu.JaxTestCase):
     self.assertIn("stablehlo.sine", stablehlo)
 
   def test_constants_not_in_lowering_jit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3449,8 +3543,6 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(g, jnp.cos(jnp.sin(1.)) * jnp.cos(1.), check_dtypes=False)
 
   def test_constants_not_in_lowering_scan(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -3471,8 +3563,6 @@ class APITest(jtu.JaxTestCase):
           f"stablehlo.constant dense.*tensor<{const_size}x")
 
   def test_constants_not_in_lowering_cond(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
     const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
@@ -4877,9 +4967,7 @@ class APITest(jtu.JaxTestCase):
     self.assertNotIn("call(", get_hlo(jax.Inline.XLA_EARLY))
     # For xla_late, we expect XLA to preserve the call on CPU, but it
     # will be inlined/flattened on TPU and GPU.
-    if jtu.device_under_test() == 'tpu' or (
-        jtu.device_under_test() == 'gpu' and lib.jaxlib_extension_version >= 513
-    ):
+    if jtu.device_under_test() in ('tpu', 'gpu'):
       self.assertNotIn("call(", get_hlo(jax.Inline.XLA_LATE))
     else:
       self.assertIn("call(", get_hlo(jax.Inline.XLA_LATE))
@@ -4915,9 +5003,7 @@ class APITest(jtu.JaxTestCase):
     mlir_text, hlo_text = lower_and_compile(jax.Inline.XLA_LATE)
     self.assertIn("func.func private @inline_mode_test", mlir_text)
     self.assertIn('inlineable = "xla_late"', mlir_text)
-    if jtu.device_under_test() == 'tpu' or (
-        jtu.device_under_test() == 'gpu' and lib.jaxlib_extension_version >= 512
-    ):
+    if jtu.device_under_test() in ('tpu', 'gpu'):
       self.assertNotIn("call(", hlo_text)
     else:
       self.assertIn("call(", hlo_text)
@@ -6171,10 +6257,7 @@ class APITest(jtu.JaxTestCase):
     #   return jax.lax.cond(True,
     #                       lambda: (c, jnp.sum(c), c),
     #                       lambda: (c, jnp.sum(d), d))
-    # if config.use_simplified_jaxpr_constants.value:
-    #   consts = uniq(find_constants(g()))
-    # else:
-    #   consts = g().consts
+    # consts = uniq(find_constants(g()))
     # self.assertLen(consts, 2)
 
   # TODO(mattjj,dougalm): this test was flakey on CI; figure out how to enable?
@@ -8347,6 +8430,116 @@ class RematTest(jtu.JaxTestCase):
     y_, = vjp(jnp.ones_like(y))
     self.assertAllClose(y, y_, atol=0, rtol=0)
 
+  def test_excess_precision_hell_narrow_float(self):
+    # Like test_excess_precision_hell, with a saved float8_e4m3fn product read
+    # through a float16 convert: unless remat pins the saved residual, XLA:CPU
+    # computes the product in float16 and hands the reader its unrounded value.
+    @jax.custom_vjp
+    def square(x):
+      return x * x
+
+    square.defvjp(lambda x: (square(x), None), lambda _, g: (g,))
+
+    @jax.custom_vjp
+    def foo(x):
+      return jnp.float32(1.0) * x.astype('float16').astype('float32')
+
+    def foo_fwd(x):
+      return foo(x), x
+
+    def foo_bwd(x, _):
+      return (
+          (jnp.float32(1.0) * x.astype('float16').astype('float32')).astype(
+              x.dtype
+          ),
+      )
+
+    foo.defvjp(foo_fwd, foo_bwd)
+
+    @jax.jit
+    @partial(
+        jax.remat, policy=jax.checkpoint_policies.save_only_these_names('y')
+    )
+    def f(x):
+      return foo(checkpoint_name(square(x), 'y'))
+
+    x = jnp.array([1.125, 3.0], jnp.float8_e4m3fn)  # 1.125**2 rounds to 1.25
+    y, vjp = jax.vjp(f, x)
+    (y_,) = vjp(jnp.ones_like(y))
+    self.assertArraysEqual(y, y_.astype(y.dtype))
+
+  def test_saved_narrow_float_residual(self):
+    # Remat pins saved residuals with reduce_precision(x, finfo.nexp,
+    # finfo.nmant). If XLA lowers an identity reduce_precision as an IEEE-style
+    # bit-fiddle in a wider type (with infinities and without subnormals), for
+    # float8_e4m3fn it turns the saved values 256..448 into NaN, in the forward
+    # value and in the gradient.
+    def f(x):
+      c = checkpoint_name(x.astype(jnp.float8_e4m3fn), 'c')
+      return jnp.sum(c.astype(jnp.float32) * x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    g = jax.checkpoint(f, policy=policy)
+    x = jnp.array([448.0, 1.0], jnp.float32)
+    for g_ in [g, jax.jit(g)]:
+      y, dx = jax.value_and_grad(g_)(x)
+      self.assertArraysEqual(y, np.float32(200705.0))
+      self.assertArraysEqual(dx, np.array([896.0, 2.0], np.float32))
+
+  @parameterized.named_parameters(
+      {'testcase_name': f'_{np.dtype(dtype).name}', 'dtype': dtype}
+      for dtype in [
+          dtypes.float8_e3m4,
+          dtypes.float8_e4m3,
+          dtypes.float8_e4m3b11fnuz,
+          dtypes.float8_e4m3fn,
+          dtypes.float8_e4m3fnuz,
+          dtypes.float8_e5m2,
+          dtypes.float8_e5m2fnuz,
+          dtypes.float8_e8m0fnu,
+          dtypes.float4_e2m1fn,
+      ]
+  )
+  def test_saved_narrow_float_residual_all_values(self, dtype):
+    # XLA:CPU computes all of these types, other backends only some of them.
+    if (
+        not jtu.test_device_matches(['cpu'])
+        and dtype not in jtu.supported_dtypes()
+    ):
+      self.skipTest(f'{np.dtype(dtype).name} is not supported on this backend')
+    # Every finite value of dtype (sub-byte floats take a byte each), except
+    # float8_e8m0fnu's 2**-127, a float32 denormal that XLA may flush.
+    x = np.arange(2 ** dtypes.finfo(dtype).bits, dtype=np.uint8).view(dtype)
+    x = x[np.isfinite(x)].astype(np.float32)
+    x = x[(x == 0) | (np.abs(x) >= np.finfo(np.float32).tiny)]
+
+    def f(x, w):
+      c = checkpoint_name(x.astype(dtype), 'c')
+      return c.astype(jnp.float32) * w
+
+    @jax.jit(static_argnums=0)
+    def value_and_cotangent(f, x, w):
+      y, f_vjp = jax.vjp(partial(f, x), w)
+      return y, *f_vjp(jnp.ones_like(y))
+
+    # The casts are exact, so both the value and its cotangent are x.
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    for f_ in [f, jax.checkpoint(f, policy=policy)]:
+      y, dw = value_and_cotangent(f_, x, np.ones_like(x))
+      self.assertArraysEqual(y, x)
+      self.assertArraysEqual(dw, x)
+
+  def test_saved_residuals_narrow_float(self):
+    def f(x):
+      c = checkpoint_name(x.astype(jnp.float8_e4m3fn), 'c')
+      return jnp.sum(c.astype(jnp.float32) * x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    res = saved_residuals(
+        jax.checkpoint(f, policy=policy), np.ones(3, np.float32)
+    )
+    self.assertTrue(any(src.startswith("named 'c'") for _, src in res), res)
+
   def test_concreteness_error_includes_user_code(self):
     @jax.remat
     def f(x):
@@ -8499,7 +8692,7 @@ class RematTest(jtu.JaxTestCase):
   def test_remat_grad_accum_refs(self):
     @jax.remat
     def f(param: jax.Array) -> jax.Array:
-        return jnp.sin(param)
+      return jnp.sin(param)
 
 
     param = jnp.array(2.0, dtype=jnp.float32)
@@ -9147,7 +9340,6 @@ class JaxprTest(jtu.JaxTestCase):
     jaxpr = api.make_jaxpr(fun)(jnp.float32(0.))
     self.assertMultiLineStrippedEqual(expected, str(jaxpr))
 
-  @config.use_simplified_jaxpr_constants(True)
   def test_non_scalar_const(self):
     def fun(x):
       return (x, np.zeros(3, dtype=jnp.float32))

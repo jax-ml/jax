@@ -706,7 +706,7 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     mesh = jtu.create_mesh((num_devices,), ('x',))
     sharding = jax.sharding.NamedSharding(mesh, partition)
 
-    jax.set_mesh(mesh)
+    self.enter_context(jax.set_mesh(mesh))
 
     def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
       """Performs a barrier with neighbors on the global barrier semaphore.
@@ -1307,6 +1307,78 @@ class InterpretDistributedTest(jtu.JaxTestCase):
       res = sharded_run(in_arr)
       expected = jnp.arange(num_devices, dtype=jnp.int32) * 2
       np.testing.assert_array_equal(res, expected)
+
+  def test_semaphore_wait_uninitialized_clock_no_assertion_error(self):
+    """Verifies that waiting on semaphore with count >= value when clock is None doesn't raise AssertionError."""
+    num_devices = jax.device_count()
+    if num_devices < 2:
+      self.skipTest("requires at least 2 devices")
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def body_fn(x_ref, out_ref, sem_wait, sem_sig):
+      out_ref[...] = x_ref[...]
+      my_id = lax.axis_index("x")
+      peer = lax.rem(my_id + 1, jnp.int32(num_devices))
+      pl.semaphore_signal(sem_sig, 1, device_id=(peer,))
+      pl.semaphore_wait(sem_wait, 0)
+      pl.semaphore_wait(sem_sig, 1)
+
+    pallas_fn = pl.pallas_call(
+        body_fn,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.REGULAR],
+        interpret=pltpu.InterpretParams(
+            detect_races=True,
+        ),
+    )
+    src = jnp.zeros((8, 128 * num_devices), dtype=jnp.float32)
+    sharded_fn = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    res = sharded_fn(src)
+    res.block_until_ready()
+
+  def test_tagged_barrier_semaphore(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+    src = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices)
+    )
+
+    def tagged_kernel(x_ref, o_ref):
+      my_id = lax.axis_index("x")
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      bar = pltpu.get_barrier_semaphore("barrier_tag")
+      pl.semaphore_signal(bar, 1, device_id=(right,))
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = x_ref[...]
+
+    pallas_fn = pl.pallas_call(
+        tagged_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    sharded = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    np.testing.assert_array_equal(sharded(src), src)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

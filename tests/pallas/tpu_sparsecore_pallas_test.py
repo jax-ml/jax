@@ -664,21 +664,24 @@ class VectorSubcoreTest(PallasSCTest):
         kernel(x, indices), jnp.empty_like(x).at[indices].set(x)
     )
 
-  def test_scatter_1d_array(self):
+  @parameterized.parameters(0, -3, 3)
+  def test_scatter_1d_array(self, delta):
+    if delta and not jtu.is_libtpu_at_least("0.0.54"):
+      self.skipTest("Requires libtpu >= 0.0.54")
     if jtu.is_device_tpu(8, "i"):
       self.skipTest("HBM4B is not supported on TPU v8i.")
-    x = jnp.arange(self.num_lanes)
-    indices = jax.random.permutation(jax.random.key(42), jnp.arange(self.num_lanes))
+    nl = self.num_lanes
+    n = nl + delta
+    x = jnp.arange(2 * nl if delta else nl, dtype=jnp.int32)
+    indices = jax.random.permutation(jax.random.key(42), x)
 
     @self.vector_subcore_kernel(
         out_shape=x, out_specs=pl.BlockSpec(memory_space=pltpu.HBM)
     )
     def kernel(x_ref, indices_ref, o_hbm_ref):
-      pltpu.sync_copy(x_ref, o_hbm_ref.at[indices_ref[...]])
+      pltpu.sync_copy(x_ref.at[:n], o_hbm_ref.at[indices_ref[:n]])
 
-    np.testing.assert_array_equal(
-        kernel(x, indices), jnp.empty_like(x).at[indices].set(x)
-    )
+    np.testing.assert_array_equal(kernel(x, indices)[indices[:n]], x[:n])
 
   def test_addupdate_scatter_core_memory_space(self):
 
@@ -720,11 +723,17 @@ class VectorSubcoreTest(PallasSCTest):
         kernel(x, indices), jnp.empty_like(x[0]).at[indices].set(x[0])
     )
 
-  @parameterized.product(kind=["ref", "array"])
-  def test_gather_1d(self, kind):
+  @parameterized.parameters(
+      ("ref", 0), ("array", 0), ("array", -3), ("array", 3)
+  )
+  def test_gather_1d(self, kind, delta):
+    if delta and not jtu.is_libtpu_at_least("0.0.54"):
+      self.skipTest("Requires libtpu >= 0.0.54")
     if jtu.is_device_tpu(8, "i"):
       self.skipTest("HBM4B is not supported on TPU v8i.")
-    x = jnp.arange(self.num_lanes)
+    nl = self.num_lanes
+    n = nl + delta
+    x = jnp.arange(2 * nl if delta else nl, dtype=jnp.int32)
     indices = jax.random.permutation(jax.random.key(42), x)
 
     @self.vector_subcore_kernel(
@@ -735,10 +744,10 @@ class VectorSubcoreTest(PallasSCTest):
         ),
     )
     def kernel(x_hbm_ref, indices_ref, o_ref):
-      indices = indices_ref if kind == "ref" else indices_ref[...]
-      pltpu.sync_copy(x_hbm_ref.at[indices], o_ref)
+      indices = indices_ref if kind == "ref" else indices_ref[:n]
+      pltpu.sync_copy(x_hbm_ref.at[indices], o_ref.at[:n])
 
-    np.testing.assert_array_equal(kernel(x, indices), x[indices])
+    np.testing.assert_array_equal(kernel(x, indices)[:n], x[indices[:n]])
 
   def test_gather_1d_with_filter(self):
     if jtu.is_device_tpu(8, "i"):
@@ -1062,15 +1071,25 @@ class VectorSubcoreTest(PallasSCTest):
     with self.assertRaisesRegex(NotImplementedError, "must be in VMEM, got HBM"):
       kernel(x, indices)
 
-  def test_load_gather_1d(self):
+  @parameterized.parameters(False, True)
+  def test_load_gather_1d(self, use_core_memory_space):
     x = jnp.arange(self.num_lanes)
     indices = jax.random.permutation(
         jax.random.key(42), jnp.arange(self.num_lanes)
     )
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+    )
+    scratch = pltpu.VMEM.like(x)
+    if use_core_memory_space:
+      scratch = scratch @ mesh
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, indices_ref, o_ref):
-      o_ref[...] = plsc.load_gather(x_ref, [indices_ref[...]])
+    @self.vector_subcore_kernel(
+        out_shape=x, mesh=mesh, scratch_shapes=[scratch]
+    )
+    def kernel(x_ref, indices_ref, o_ref, scratch_ref):
+      scratch_ref[...] = x_ref[...]
+      o_ref[...] = plsc.load_gather(scratch_ref, [indices_ref[...]])
 
     np.testing.assert_array_equal(kernel(x, indices), x[indices])
 
@@ -1757,8 +1776,14 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       _ = kernel()
 
-  @parameterized.parameters("mixed", "all_zero", "all_one")
-  def test_ffs(self, case):
+  @parameterized.product(
+      case=["mixed", "all_zero", "all_one"],
+      needs_layout_passes=[False, True],
+  )
+  def test_ffs(self, case, needs_layout_passes):
+    if needs_layout_passes:
+      if not jtu.is_libtpu_at_least("0.0.55"):
+        self.skipTest("Requires libtpu >= 0.0.55")
     nl = self.num_lanes
     if case == "mixed":
       data = [0, 0, 1] + [0] * (nl - 3)
@@ -1775,7 +1800,9 @@ class VectorSubcoreTest(PallasSCTest):
 
     @self.vector_subcore_kernel(
         out_shape=x,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
     )
     def kernel(x_ref, o_ref):
       mask = x_ref[...] == 1
@@ -1783,6 +1810,48 @@ class VectorSubcoreTest(PallasSCTest):
       o_ref[...] = plsc.all_reduce_ffs(mask)
 
     np.testing.assert_array_equal(kernel(x), np.broadcast_to(expected, x.shape))
+
+  @parameterized.parameters(
+      (2, 0, 1),
+      (3, 0, 1),
+      (0, 5, 1),
+      (2, 3, 1),
+      (3, 3, 1),
+      (2, 0, 2),
+      (2, 2, 2),
+  )
+  def test_ffs_multi_vreg(self, num_vregs, remainder, reduce):
+    if not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("Requires libtpu >= 0.0.55")
+    size = num_vregs * self.num_lanes + remainder
+    out_size = size // reduce
+    in_block_size = math.ceil(size / self.num_lanes) * self.num_lanes
+    out_block_size = math.ceil(out_size / self.num_lanes) * self.num_lanes
+    rows = size + 1
+    r = np.arange(rows, dtype=np.int32)[:, None]
+    # Row i has its first set bit at i. The last row has no set bits within
+    # [:size] and expects size. Padding columns past size are set and must be
+    # ignored. E.g. for num_lanes=8, size=5 (in_block_size=8, rows=6):
+    #   [[1 1 1 1 1 | 1 1 1]   -> 0
+    #    [0 1 1 1 1 | 1 1 1]   -> 1
+    #    [0 0 1 1 1 | 1 1 1]   -> 2
+    #    [0 0 0 1 1 | 1 1 1]   -> 3
+    #    [0 0 0 0 1 | 1 1 1]   -> 4
+    #    [0 0 0 0 0 | 1 1 1]]  -> 5
+    data = (np.arange(in_block_size) >= r).astype(np.int32)
+    expected = np.broadcast_to(r, (rows, out_size))
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct((rows, out_block_size), jnp.int32),
+        grid=(rows,),
+        in_specs=[pl.BlockSpec((None, in_block_size), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((None, out_block_size), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[:out_size] = plsc.all_reduce_ffs(x_ref[:size] > 0, reduce=reduce)
+
+    np.testing.assert_array_equal(kernel(data)[:, :out_size], expected)
 
   def test_fetch_and_add(self):
     self.skip_if_tc_tiling("Needs a rewrite to support TC tiling")
@@ -2479,6 +2548,7 @@ class VectorSubcoreTest(PallasSCTest):
       plsc.subcore_barrier()
       pltpu.sync_copy(o_ref.at[(subcore_id + 1) % mesh.num_subcores],
                       vmem_ref.at[subcore_id])
+      plsc.subcore_barrier()
       pltpu.sync_copy(vmem_ref.at[subcore_id], o_ref.at[subcore_id])
     expected = 2 * jnp.roll(jnp.arange(mesh.num_subcores), -1)
     expected = jnp.broadcast_to(expected[:, None], (mesh.num_subcores, vec_dim))
@@ -3404,7 +3474,7 @@ class ScalarSubcoreTest(PallasSCTest):
         memory_kind="pinned_host",
     )
 
-    @functools.partial(jax.jit, out_shardings=host_sharding)
+    @jax.jit(out_shardings=host_sharding)
     def foo(x):
       sc_mesh = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=1)
 

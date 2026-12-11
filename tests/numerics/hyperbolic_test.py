@@ -21,7 +21,6 @@ import jax
 from jax import lax
 from jax._src import config
 from jax._src import test_util as jtu
-from jax._src.lib import jaxlib_extension_version, xla_version
 import jax.numpy as jnp
 from jax.tests.numerics import numerics_test_util as util
 import mpmath
@@ -108,33 +107,14 @@ class SinhTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_sinh_accuracy(self, dtype):
-    if jaxlib_extension_version >= 507:
-      bounds = [
-          ("cpu", {f16: 1.0, f32: 1.0, f64: 2.0}),
-          ("gpu", {f32: 3.0, f64: 2.5}),
-          ([*TPU_EUPV1, "tpu_v5p"], {f16: 1.0, f32: 1.0}),
-          (["tpu_v6e", "tpu_7x"], {f32: 1.0}),
-      ]
-      ignore_inputs = []
-      check_signed_zeros = True
-    else:
-      bounds = [
-          ("cpu", {f16: 1.0, f32: 25.0, f64: 496.0}),
-          ("gpu", {f32: 3.0, f64: 2.5}),
-          (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 1794.0}),
-          ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 1332.5}),
-          ("tpu_v6e", {bf16: 1.0, f16: 1.0, f32: 59.0}),
-          ("tpu_7x", {bf16: 1.0, f16: 1.0, f32: 59.5}),
-      ]
-      # Ignore x = +-89.415985: near the float32 overflow threshold, where the
-      # true value is finite (~3.40282e+38) but XLA's lowering on CPU/TPU
-      # computes 0.5 * exp(x), where exp(x) overflows float32 to inf.
-      ignore_inputs = [
-          (["cpu", "tpu"], {f32: [0x42B2D4FC, 0xC2B2D4FC]}),
-      ]
-      check_signed_zeros = [
-          ("tpu", False),
-      ]
+    bounds = [
+        ("cpu", {f16: 1.0, f32: 1.0, f64: 2.0}),
+        ("gpu", {f32: 3.0, f64: 2.5}),
+        ([*TPU_EUPV1, "tpu_v5p"], {f16: 1.0, f32: 1.0}),
+        (["tpu_v6e", "tpu_7x"], {f32: 1.0}),
+    ]
+    ignore_inputs = []
+    check_signed_zeros = True
     interesting_points = [
         *_sinh_cosh_interesting_points(dtype),
         # Worst-case inputs across math libraries from Gladman et al.:
@@ -157,8 +137,7 @@ class SinhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sinh,
-        np.sinh,
-        mpmath.sinh,
+        util.mpmath_reference(mpmath.sinh, np.sinh),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -172,28 +151,12 @@ class CoshTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_cosh_accuracy(self, dtype):
-    if jaxlib_extension_version >= 511:
-      bounds = [
-          ("cpu", {f16: 1.0, f32: 1.0, f64: 2.0}),
-          ("gpu", {f16: 1.0, f32: 2.5, f64: 2.5}),
-          ("tpu", {f16: 1.0, f32: 1.0}),
-      ]
-      ignore_inputs = []
-    else:
-      bounds = [
-          ("cpu", {f16: 1.0, f32: 25.0, f64: 496.0}),
-          ("gpu", {f16: 1.0, f32: 2.5, f64: 2.5}),
-          (TPU_EUPV1, {f16: 1.0, f32: 93.5}),
-          ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 99.0}),
-          ("tpu_v6e", {bf16: 1.0, f16: 1.0, f32: 59.0}),
-          ("tpu_7x", {bf16: 1.0, f16: 1.0, f32: 59.5}),
-      ]
-      # Ignore x = +-89.415985: near the float32 overflow threshold, where the
-      # true value is finite (~3.40282e+38) but XLA's lowering on CPU/TPU
-      # computes 0.5 * exp(x), where exp(x) overflows float32 to inf.
-      ignore_inputs = [
-          (["cpu", "tpu"], {f32: [0x42B2D4FC, 0xC2B2D4FC]}),
-      ]
+    bounds = [
+        ("cpu", {f16: 1.0, f32: 1.0, f64: 2.0}),
+        ("gpu", {f16: 1.0, f32: 2.5, f64: 2.5}),
+        ("tpu", {f16: 1.0, f32: 1.0}),
+    ]
+    ignore_inputs = []
     interesting_points = [
         *_sinh_cosh_interesting_points(dtype),
         # Worst-case inputs across math libraries from Gladman et al.:
@@ -217,8 +180,7 @@ class CoshTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.cosh,
-        np.cosh,
-        mpmath.cosh,
+        util.mpmath_reference(mpmath.cosh, np.cosh),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -244,8 +206,7 @@ class TanhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.tanh,
-        np.tanh,
-        mpmath.tanh,
+        util.mpmath_reference(mpmath.tanh, np.tanh),
         dtype,
         bounds=bounds,
         input_ftz=input_ftz,
@@ -288,8 +249,10 @@ class TanhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         tanh_grad,
-        lambda x: np.square(np.reciprocal(np.cosh(x))),
-        lambda x: 1 / mpmath.cosh(x) ** 2,
+        util.mpmath_reference(
+            lambda x: 1 / mpmath.cosh(x) ** 2,
+            lambda x: np.square(np.reciprocal(np.cosh(x))),
+        ),
         dtype,
         bounds=bounds,
         interesting_points=_tanh_interesting_points(dtype),
@@ -313,8 +276,10 @@ class TanhGradTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           tanh_grad_highest,
-          lambda x: np.square(np.reciprocal(np.cosh(x))),
-          lambda x: 1 / mpmath.cosh(x) ** 2,
+          util.mpmath_reference(
+              lambda x: 1 / mpmath.cosh(x) ** 2,
+              lambda x: np.square(np.reciprocal(np.cosh(x))),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_tanh_interesting_points(dtype),
@@ -377,12 +342,8 @@ class AcoshTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_acosh_accuracy(self, dtype):
-    if xla_version >= 88:
-      cpu_bounds = ("cpu", {bf16: 2.0, f16: 2.0, f32: 3.5, f64: 3.5})
-    else:
-      cpu_bounds = ("cpu", {bf16: 2.0, f16: 2.0, f32: 4.5, f64: 3.5})
     bounds = [
-        cpu_bounds,
+        ("cpu", {bf16: 2.0, f16: 2.0, f32: 3.5, f64: 3.5}),
         ("gpu", {f16: 1.0, f32: 2.5, f64: 3.0}),
         (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 4031.0}),
         ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 61.0}),
@@ -411,8 +372,7 @@ class AcoshTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.acosh,
-        np.arccosh,
-        mpmath.acosh,
+        util.mpmath_reference(mpmath.acosh, np.arccosh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -435,11 +395,13 @@ class AcoshGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         acosh_grad,
-        lambda x: np.reciprocal(np.sqrt(x - 1.0) * np.sqrt(x + 1.0)),
-        lambda x: (
-            mpmath.nan
-            if x < 1
-            else (mpmath.inf if x == 1 else 1 / mpmath.sqrt(x * x - 1))
+        util.mpmath_reference(
+            lambda x: (
+                mpmath.nan
+                if x < 1
+                else (mpmath.inf if x == 1 else 1 / mpmath.sqrt(x * x - 1))
+            ),
+            lambda x: np.reciprocal(np.sqrt(x - 1.0) * np.sqrt(x + 1.0)),
         ),
         dtype,
         bounds=bounds,
@@ -451,12 +413,8 @@ class AsinhTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_asinh_accuracy(self, dtype):
-    if xla_version >= 88:
-      cpu_bounds = ("cpu", {bf16: 1.5, f16: 1.5, f32: 2.0, f64: 2.5})
-    else:
-      cpu_bounds = ("cpu", {bf16: 1.5, f16: 1.5, f32: 3.5, f64: 2.5})
     bounds = [
-        cpu_bounds,
+        ("cpu", {bf16: 1.5, f16: 1.5, f32: 2.0, f64: 2.5}),
         ("gpu", {f16: 1.0, f32: 2.0, f64: 2.5}),
         (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 4034.5}),
         ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 62.5}),
@@ -485,8 +443,7 @@ class AsinhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.asinh,
-        np.arcsinh,
-        mpmath.asinh,
+        util.mpmath_reference(mpmath.asinh, np.arcsinh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -509,8 +466,10 @@ class AsinhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         asinh_grad,
-        lambda x: np.reciprocal(np.sqrt(np.square(x) + 1.0)),
-        lambda x: 1 / mpmath.sqrt(x * x + 1),
+        util.mpmath_reference(
+            lambda x: 1 / mpmath.sqrt(x * x + 1),
+            lambda x: np.reciprocal(np.sqrt(np.square(x) + 1.0)),
+        ),
         dtype,
         bounds=bounds,
     )
@@ -521,12 +480,8 @@ class AtanhTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_atanh_accuracy(self, dtype):
-    if xla_version >= 88:
-      cpu_bounds = ("cpu", {bf16: 1.5, f16: 1.5, f32: 2.0, f64: 2.5})
-    else:
-      cpu_bounds = ("cpu", {bf16: 1.5, f16: 1.5, f32: 3.0, f64: 2.5})
     bounds = [
-        cpu_bounds,
+        ("cpu", {bf16: 1.5, f16: 1.5, f32: 2.0, f64: 2.5}),
         ("gpu", {f32: 3.5, f64: 3.5}),
         (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 2183.5}),
         ("tpu_v5p", {f16: 1.0, f32: 43.0}),
@@ -555,8 +510,7 @@ class AtanhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.atanh,
-        np.arctanh,
-        mpmath.atanh,
+        util.mpmath_reference(mpmath.atanh, np.arctanh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -576,8 +530,10 @@ class AtanhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         atanh_grad,
-        lambda x: np.reciprocal((1.0 - x) * (1.0 + x)),
-        lambda x: mpmath.inf if abs(x) == 1 else 1 / (1 - x * x),
+        util.mpmath_reference(
+            lambda x: mpmath.inf if abs(x) == 1 else 1 / (1 - x * x),
+            lambda x: np.reciprocal((1.0 - x) * (1.0 + x)),
+        ),
         dtype,
         bounds=bounds,
         domain=lambda dt: (

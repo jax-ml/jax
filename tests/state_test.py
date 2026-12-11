@@ -36,6 +36,8 @@ from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 from jax._src import flattree as ft
 from jax._src.interpreters import partial_eval as pe
+from jax._src.state import discharge
+from jax._src.state import indexing
 from jax._src.state import types as state_types
 from jax._src.state.discharge import (
     discharged_aval,
@@ -513,10 +515,17 @@ class StatePrimitivesTest(jtu.JaxTestCase):
     in_avals = [shaped_array_ref((), jnp.dtype('float32')),
                 shaped_array_ref((), jnp.dtype('float32'))]
     jaxpr, _ = trace_to_jaxpr(g, *in_avals)
-    self.assertEqual(jaxpr.eqns[0].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[1].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[2].primitive, get_p)
-    self.assertEqual(jaxpr.eqns[3].primitive, get_p)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, get_p, get_p])
+
+    def g_nz(r, rdot, x, xdot):
+      return jax.jvp(lambda a, v: (ref_addupdate(a, (), v), a[()])[1],
+                     (r, x), (rdot, xdot))
+
+    x_aval = core.ShapedArray((), jnp.dtype('float32'))
+    jaxpr, _ = trace_to_jaxpr(g_nz, *in_avals, x_aval, x_aval)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, addupdate_p, get_p, get_p])
 
   @jtu.sample_product(
     [dict(ref_shape=ref_shape, ref_bdim=ref_bdim, idx_shape=idx_shape,
@@ -2322,14 +2331,19 @@ class PinnedBuffersTest(jtu.JaxTestCase):
     ref_aval = AbstractRef(
         core.ShapedArray((4,), jnp.int32),
         memory_space=core.MemorySpace.Host,
-        kind="custom_kind",
+        kind=core.RefKind(grad=False, reread=True),
     )
     sharded = core.shard_aval(
         mesh, frozenset({"x"}), False, jax.sharding.PartitionSpec(), ref_aval
     )
     self.assertIsInstance(sharded, AbstractRef)
     self.assertEqual(sharded.memory_space, core.MemorySpace.Host)
-    self.assertEqual(sharded.kind, "custom_kind")
+    self.assertEqual(sharded.kind, core.RefKind(grad=False, reread=True))
+    self.assertEqual(
+        str(sharded), "Ref<MemorySpace.Host,grad=False,reread=True>{int32[4]}"
+    )
+    self.assertEqual(sharded.to_tangent_aval().kind, core.RefKind())
+    self.assertEqual(sharded.to_ct_aval().kind, core.RefKind())
 
     with jax.set_mesh(mesh):
 
@@ -2600,6 +2614,21 @@ class RefTransformTest(jtu.JaxTestCase):
     ty = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=P('x'))
     out = jax.jit(lambda: jax.freeze(jax.empty_ref(ty)))()
     self.assertEqual(out.sharding.spec, P('x'))
+
+  def test_discharge_dynamic_slice_static_start_bounds(self):
+    # Static int32-range starts stay NumPy int32 literals during discharge,
+    # while out-of-range int64/bool starts fall back without OverflowError.
+    for start in (2**31, np.int64(2**31), True):
+      idx = indexing.NDIndexer((indexing.Slice(start, 2),), (4,), ())
+      converted = discharge._maybe_convert_to_dynamic_slice(idx)
+      self.assertIsNotNone(converted)
+      (start_out,), sizes, _ = converted
+      self.assertEqual(sizes, (2,))
+      self.assertIsInstance(start_out, jax.Array)
+    idx_ok = indexing.NDIndexer((indexing.Slice(1, 2),), (4,), ())
+    (start_ok,), _, _ = discharge._maybe_convert_to_dynamic_slice(idx_ok)
+    self.assertIsInstance(start_ok, np.int32)
+    self.assertEqual(int(start_ok), 1)
 
 
 if __name__ == '__main__':

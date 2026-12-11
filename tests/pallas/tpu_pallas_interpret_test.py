@@ -27,8 +27,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import config
+from jax._src import deprecations
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
+from jax._src.pallas.mosaic.interpret import race_detection_state
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -752,6 +754,32 @@ class InterpretTest(jtu.JaxTestCase):
     lowered = jax.jit(matmul).lower(x, y).as_text(dialect='stablehlo')
     self.assertNotIn('dot_general', lowered)
 
+  @parameterized.parameters('jit', 'cond', 'fori_loop')
+  def test_skip_floating_point_ops_with_float_literal_in_nested_jaxpr(
+      self, nesting
+  ):
+    # The float literal 1.0 is passed into the nested jaxpr as a Python scalar,
+    # which has a dtype but no shape.
+    def fn(x):
+      return jnp.where(x == 0, 1.0, x)
+
+    def kernel(x_ref, o_ref):
+      x = x_ref[...]
+      if nesting == 'jit':
+        o_ref[...] = jax.jit(fn)(x)
+      elif nesting == 'cond':
+        o_ref[...] = jax.lax.cond(x[0, 0] > 1.0, fn, lambda x: x, x)
+      else:
+        o_ref[...] = jax.lax.fori_loop(0, 2, lambda i, x: fn(x), x)
+
+    x = jnp.zeros((8, 128), jnp.float32)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        interpret=pltpu.InterpretParams(skip_floating_point_ops=True),
+    )(x)
+    np.testing.assert_array_equal(y, jnp.full_like(y, jnp.inf))
+
   def test_trace_value(self):
     def kernel(s_ref, x_ref, o_ref):
       pltpu.trace_value('s', s_ref[0])
@@ -1019,6 +1047,23 @@ class InterpretTest(jtu.JaxTestCase):
     # the original exception out of a thread_map.
     with self.assertRaises(jax.errors.JaxRuntimeError):
       kernel(x).block_until_ready()
+
+  def test_kernel_under_disable_jit(self):
+    disable_jit_seen = []
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+        interpret=pltpu.InterpretParams(),
+    )
+    def kernel(x_ref, o_ref):
+      disable_jit_seen.append(config.disable_jit.value)
+      pltpu.sync_copy(x_ref, o_ref)
+
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    with jax.disable_jit():
+      np.testing.assert_array_equal(kernel(x), x)
+    self.assertEqual(set(disable_jit_seen), {False})
 
   @parameterized.parameters(pltpu.HBM, pl.ANY)
   def test_hbm_allocation_in_run_scoped_raises(self, hbm_memory_space):
@@ -1737,6 +1782,40 @@ class InterpretTest(jtu.JaxTestCase):
     self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
 
   @parameterized.named_parameters(
+      ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
+      ('overlapping', slice(0, 3), slice(2, 8), True),
+      ('contained', slice(3, 4), slice(2, 8), True),
+      ('zero_length_at_start_of_other', slice(2, 2), slice(2, 8), False),
+      ('zero_length_inside_other', slice(5, 5), slice(0, 8), False),
+      ('other_zero_length', slice(0, 8), slice(5, 5), False),
+      ('both_zero_length', slice(3, 3), slice(3, 3), False),
+      ('int_inside_slice', 4, slice(2, 8), True),
+      ('int_outside_slice', 1, slice(2, 8), False),
+      ('int_vs_zero_length', 2, slice(2, 2), False),
+      ('full_slice_both', slice(None), slice(None), True),
+      ('full_slice_vs_nonempty', slice(None), slice(2, 8), True),
+      ('full_slice_vs_zero_length', slice(None), slice(2, 2), False),
+      ('full_slice_vs_int', slice(None), 4, True),
+  )
+  def test_slices_overlap(self, s1, s2, expected):
+    self.assertEqual(race_detection_state._slices_overlap(s1, s2), expected)
+    self.assertEqual(race_detection_state._slices_overlap(s2, s1), expected)
+
+  def test_ranges_overlap_ignores_zero_length_dma_rows(self):
+    # Two DMAs into consecutive rows of one buffer, where the first copies zero
+    # rows (a source that sent 0 tokens): these must not be reported as racing.
+    empty_write = (2, slice(2, 2, 1), slice(0, 8, 1), slice(0, 384, 1))
+    next_write = (2, slice(2, 8, 1), slice(0, 8, 1), slice(0, 384, 1))
+    self.assertFalse(
+        race_detection_state._ranges_overlap(empty_write, next_write)
+    )
+    self.assertTrue(
+        race_detection_state._ranges_overlap(
+            (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
+        )
+    )
+
+  @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),
       ('interpret_true', True),
   )
@@ -1952,9 +2031,12 @@ class InterpretTest(jtu.JaxTestCase):
       use_prim=[False, True],
       mode=['interpret_true', 'interpret_params', 'tpu_lowering'],
   )
+  @jtu.ignore_warning(category=DeprecationWarning)
   def test_emit_pipeline_dynamic_and_megacore_num_programs(
       self, use_prim, mode
   ):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     abstract_mesh = jax.sharding.AbstractMesh(
         (),
         (),
@@ -2114,6 +2196,97 @@ class InterpretTest(jtu.JaxTestCase):
               out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
               interpret=interpret,
           )(x)
+
+  @parameterized.named_parameters(
+      ('interpret_params', pltpu.InterpretParams()),
+      ('interpret_true', True),
+  )
+  def test_emit_pipeline_index_map_concrete_consts(self, interpret):
+    # BufferedRef.get_dma_slice calls tpu_info.infer_tiling, which requires a
+    # TPU AbstractDevice when running on a CPU test backend.
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+
+    def run_kernel(lut):
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          mesh=mesh,
+          interpret=interpret,
+      )
+      def kernel(x_hbm, o_hbm):
+        pltpu.emit_pipeline(
+            lambda _, a, b: b.__setitem__(..., a[...]),
+            grid=(2,),
+            in_specs=pl.BlockSpec((8, 128), lambda i: (lut[i], 0)),
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
+        )(x_hbm, o_hbm)
+
+      return kernel(x)
+
+    with (
+        config.use_emit_pipeline_primitive(True),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      lut = jnp.array([1, 0], dtype=jnp.int32)
+      if interpret is True:
+        out = run_kernel(jax.new_ref(lut))
+        np.testing.assert_array_equal(out[:8], x[8:])
+        np.testing.assert_array_equal(out[8:], x[:8])
+
+      with self.assertRaisesRegex(
+          ValueError, 'captures non-scalar array constants'
+      ):
+        run_kernel(lut)
+
+  def test_tagged_barrier_semaphore_validation_errors(self):
+    def _run(kernel, compiler_params=None):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          compiler_params=compiler_params,
+          interpret=pltpu.InterpretParams(),
+      )()
+
+    def multi_tag_kernel(o_ref):
+      bar_a = pltpu.get_barrier_semaphore('tag_a')
+      bar_b = pltpu.get_barrier_semaphore('tag_b')
+      pl.semaphore_signal(bar_a, 1)
+      pl.semaphore_wait(bar_a, 1)
+      pl.semaphore_signal(bar_b, 1)
+      pl.semaphore_wait(bar_b, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'multiple distinct'):
+      _run(multi_tag_kernel)
+
+    def tagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore('tag_a')
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'Conflicting collective_id'):
+      _run(tagged_kernel, compiler_params=pltpu.CompilerParams(collective_id=0))
+
+    with config.jax_pallas_auto_assign_collective_ids('override'):
+      out = _run(
+          tagged_kernel,
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+      )
+    np.testing.assert_array_equal(out, jnp.zeros((8, 128), jnp.float32))
+
+    def untagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'collective_id has to be specified'):
+      _run(untagged_kernel)
 
 
 if __name__ == '__main__':

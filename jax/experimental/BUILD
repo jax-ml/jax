@@ -23,7 +23,6 @@ load(
     "pallas_fuser_users",
     "pallas_sc_internal_users",
     "pallas_tpu_ops_users",
-    "pallas_triton_internal_users",
     "py_deps",
     "py_library_providing_imports_info",
     "pytype_strict_library",
@@ -65,12 +64,6 @@ package_group(
     name = "pallas_fuser_users",
     includes = ["//jax:internal"],
     packages = pallas_fuser_users,
-)
-
-package_group(
-    name = "pallas_triton_users",
-    includes = ["//jax:internal"],
-    packages = pallas_triton_internal_users,
 )
 
 package_group(
@@ -359,7 +352,6 @@ pytype_strict_library(
             "pallas/ops/tpu/**/*.py",
             "pallas/tpu.py",
             "pallas/fuser.py",
-            "pallas/triton.py",
         ],
     ),
     visibility = ["//visibility:public"],
@@ -454,24 +446,6 @@ pytype_strict_library(
         "//jax/_src:shard_map",
         "//jax/_src:util",
     ] + py_deps("numpy"),
-)
-
-pytype_strict_library(
-    name = "pallas_triton",
-    srcs = [
-        "pallas/triton.py",
-    ],
-    visibility = [
-        ":pallas_triton_users",
-    ],
-    deps = [
-        "//jax/_src:deprecations",
-        "//jax/_src:gpu_info",
-        "//jax/_src/pallas",
-        "//jax/_src/pallas/triton:core",
-        "//jax/_src/pallas/triton:pallas_call_registration",  # build_cleaner: keep
-        "//jax/_src/pallas/triton:primitives",
-    ],
 )
 
 pytype_strict_library(
@@ -714,6 +688,16 @@ py_library_providing_imports_info(
     ],
 )
 
+pytype_strict_library(
+    name = "donation_recovery",
+    srcs = ["donation_recovery.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//jax/_src:tree_util",
+        "//jax/_src/lib",
+    ],
+)
+
 # TODO(dsuo): Remove these filegroups once experimental aliases from jax/BUILD
 # are removed.
 filegroup(
@@ -724,6 +708,7 @@ filegroup(
         "compilation_cache/**/*.py",
     ]) + [
         "checkify.py",
+        "donation_recovery.py",
         "fused.py",
         "multihost_utils.py",
         "pjit.py",

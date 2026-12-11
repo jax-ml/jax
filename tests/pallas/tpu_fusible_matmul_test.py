@@ -355,8 +355,6 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
   @parameterized.parameters(KernelImpl)
   def test_matmul_reduce_sum_broadcast(self, impl):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Only works with TPU v5+')
     dtype = jnp.float32
     k0, k1 = jax.random.split(jax.random.key(0))
     x = jax.random.normal(k0, (512, 512), dtype)
@@ -422,8 +420,6 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
   @parameterized.product(dtype=['float32', 'bfloat16'], impl=list(KernelImpl))
   def test_matmul_with_bias(self, dtype, impl):
-    if dtype == 'bfloat16' and not jtu.is_device_tpu_at_least(5):
-      self.skipTest('bfloat16 bcast not supported on TPU generations < 5')
     k0, k1, k2 = jax.random.split(jax.random.key(0), 3)
     x = jax.random.normal(k0, (512, 512), dtype)
     y = jax.random.normal(k1, (512, 512), dtype)
@@ -620,8 +616,6 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
   @parameterized.product(dtype=['float32', 'bfloat16'], impl=list(KernelImpl))
   def test_matmul_with_multiple_mixed_slices_and_bias(self, dtype, impl):
-    if dtype == 'bfloat16' and not jtu.is_device_tpu_at_least(5):
-      self.skipTest('bfloat16 bcast not supported on TPU generations < 5')
     k0, k1, k2 = jax.random.split(jax.random.key(0), 3)
     x = jax.random.normal(k0, (4, 4, 512, 512), dtype)
     y = jax.random.normal(k1, (4, 2, 3, 512, 512), dtype)
@@ -649,8 +643,6 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
   @parameterized.product(dtype=['float32', 'bfloat16'], impl=list(KernelImpl))
   def test_matmul_input_concat_output(self, dtype, impl):
-    self.skipTest('select_n does not support more than 3 elements')
-    # TODO(sharadmv): fix this test
     k0, k1, k2, k3 = jax.random.split(jax.random.key(0), 4)
     x = jax.random.normal(k0, (128, 128), dtype)
     y1 = jax.random.normal(k1, (128, 256), dtype)
@@ -1048,6 +1040,32 @@ class FusibleMatmulTest(jtu.JaxTestCase):
         atol=5e-5,
     )
 
+  def test_matmul_out_custom_jvp_symbolic_zeros(self):
+    k0, k1 = jax.random.split(jax.random.key(0), 2)
+    x = jax.random.normal(k0, (256, 256), jnp.float32)
+    y = jax.random.normal(k1, (256, 512), jnp.float32)
+
+    @jax.custom_jvp
+    def act(z):
+      return jnp.tanh(z)
+
+    def act_jvp(primals, tangents):
+      (z,), (dz,) = primals, tangents
+      return jnp.tanh(z), dz * 2.0
+
+    act.defjvp(act_jvp, symbolic_zeros=True)
+
+    def matmul(impl_fn, a, b):
+      return act(impl_fn(a, b))
+
+    impl_fused = fuser.fuse(functools.partial(
+        matmul, functools.partial(fusible_matmul, bn=256)
+    ))
+    ref = functools.partial(matmul, mm_ref)
+    self.assertAllClose(
+        jax.jit(impl_fused)(x, y), jax.jit(ref)(x, y), atol=5e-5
+    )
+
   @parameterized.product(dtype=['float32', 'bfloat16'], impl=list(KernelImpl))
   def test_matmul_out_custom_vjp_bwd(self, dtype, impl):
     k0, k1, k2 = jax.random.split(jax.random.key(0), 3)
@@ -1248,6 +1266,80 @@ class FusibleMatmulTest(jtu.JaxTestCase):
     ):
       fused_fn(x, w)
 
+  @parameterized.named_parameters(
+      ('transpose', 'ab->ba', (512, 512), (128, 128), {}),
+      (
+          'bn_ct_to_bcnt',
+          '(bn)(ct)->bcnt',
+          (256, 512),
+          (128, 128),
+          {'b': 2, 'n': 128, 'c': 4, 't': 128},
+      ),
+      (
+          'split_dims',
+          'a(bc)->(ab)c',
+          (1, 16384),
+          (1, 128),
+          {'b': 128, 'c': 128},
+      ),
+      (
+          'merge_dims',
+          '(ab)c->abc',
+          (512, 512),
+          (128, 128),
+          {'a': 4, 'b': 128},
+      ),
+      (
+          'split_transpose_merge',
+          'c(ba)->a(bc)',
+          (128, 128),
+          (128, 128),
+          {'b': 2, 'a': 64},
+      ),
+      (
+          'multi_split_merge',
+          '(ac)(bd)->(ab)(cd)',
+          (16, 512),
+          (2, 512),
+          {'a': 2, 'b': 4, 'c': 8, 'd': 128},
+      ),
+  )
+  def test_einshape_in_output_fusion(
+      self, equation, matmul_out_shape, in_block_shape, sizes
+  ):
+    @jax.jit
+    @fuser.fuse
+    def fused_fn(x, w):
+      z = fusible_matmul(
+          x, w, bm=in_block_shape[0], bk=128, bn=in_block_shape[1]
+      )
+      return pltpu.einshape(equation, z, **sizes)
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    x = jax.random.normal(k0, (matmul_out_shape[0], 128), jnp.float32)
+    w = jax.random.normal(k1, (128, matmul_out_shape[1]), jnp.float32)
+
+    out = fused_fn(x, w)
+    ref_z = mm_ref(x, w)
+    ref_out = pltpu.einshape(equation, ref_z, **sizes)
+    np.testing.assert_allclose(out, ref_out, atol=0.5, rtol=1e-2)
+
+  def test_einshape_in_output_fusion_non_contiguous_raises(self):
+    @jax.jit
+    @fuser.fuse
+    def fused_fn(x, w):
+      z = fusible_matmul(x, w, bm=128, bk=128, bn=128)
+      return pltpu.einshape('a(bc)->(ab)c', z, b=4, c=128)
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    x = jax.random.normal(k0, (128, 128), jnp.float32)
+    w = jax.random.normal(k1, (128, 512), jnp.float32)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, 'SplitDims slice .* is non-contiguous'
+    ):
+      fused_fn(x, w)
+
   @parameterized.product(impl=list(KernelImpl))
   def test_matmul_with_dynamic_update_slice_raises(self, impl):
     k0, k1 = jax.random.split(jax.random.key(0))
@@ -1304,8 +1396,6 @@ class ExcessPrecisionTest(jtu.JaxTestCase):
 
   @parameterized.parameters(KernelImpl)
   def test_matmul_bf16_out(self, impl):
-    if not jtu.is_device_tpu_at_least(4):
-      self.skipTest('TPU v4+ required')
     dtype = jnp.bfloat16
     k0, k1 = jax.random.split(jax.random.key(0), 2)
     x = jax.random.normal(k0, (512, 256), dtype)
@@ -1419,8 +1509,6 @@ class ExcessPrecisionTest(jtu.JaxTestCase):
 
   @parameterized.parameters(KernelImpl)
   def test_matmul_out_bf16_with_f32_activation(self, impl):
-    if not jtu.is_device_tpu_at_least(4):
-      self.skipTest('TPU v4+ required')
     dtype = jnp.bfloat16
     k0, k1 = jax.random.split(jax.random.key(0), 2)
     x = jax.random.normal(k0, (2048, 2048), dtype)

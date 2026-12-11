@@ -632,8 +632,8 @@ def _view(self: Array, dtype: DTypeLike | None = None, type: None = None) -> Arr
     return _view(self, np.uint8).astype(bool)
 
   if lax_numpy.issubdtype(dtype, np.complexfloating):
-    out = _view(self, lax_numpy.finfo(dtype).dtype).astype(dtype)
-    return out[..., 0::2] + 1j * out[..., 1::2]
+    out = _view(self, lax_numpy.finfo(dtype).dtype)
+    return lax.complex(out[..., 0::2], out[..., 1::2])
 
   # lax.bitcast_convert_type adds or subtracts dimensions depending on the
   # relative bitwidths of the dtypes; we account for that with reshapes.

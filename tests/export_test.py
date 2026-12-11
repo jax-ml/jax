@@ -39,6 +39,7 @@ from jax._src import lib
 from jax._src import test_util as jtu
 from jax._src import xla_bridge as xb
 from jax._src.interpreters import mlir
+from jax._src.interpreters import partial_eval as pe
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.shard_map import shard_map
 from jax._src.sharding_impls import GSPMDSharding, make_single_device_sharding
@@ -303,6 +304,234 @@ class JaxExportTest(jtu.JaxTestCase):
 
     self.assertAllClose(f(x, y), exp_f.call(x, y))
 
+  def test_unused_args_dce_basic(self):
+    f = jax.jit(lambda a, b, c: jnp.sin(a) + jnp.cos(c))
+    a = np.arange(4, dtype=np.float32)
+    b = np.arange(7, dtype=np.float32)
+    c = np.arange(4, dtype=np.float32)
+    exp_f = get_exported(f)(a, b, c)
+    self.assertEqual(exp_f.module_kept_var_idx, (0, 2))
+
+    # Unused middle input `b` is eliminated by DCE under jit(keep_unused=False).
+    lowered = jax.jit(exp_f.call).lower(a, b, c)
+    self.assertNotIn("tensor<7xf32>", lowered.as_text())
+    self.assertAllClose(f(a, b, c), lowered.compile()(a, b, c))
+
+    # Nested jit around exp_f.call also eliminates the unused input.
+    nested_lowered = jax.jit(
+        lambda x, y, z: jax.jit(exp_f.call)(x, y, z)
+    ).lower(a, b, c)
+    self.assertNotIn("tensor<7xf32>", nested_lowered.as_text())
+    self.assertAllClose(f(a, b, c), nested_lowered.compile()(a, b, c))
+
+    # All inputs unused (module_kept_var_idx == ()).
+    f_const = jax.jit(lambda x, y: jnp.zeros((2,), dtype=np.float32))
+    exp_const = get_exported(f_const)(a, b)
+    self.assertEqual(exp_const.module_kept_var_idx, ())
+    lowered_const = jax.jit(exp_const.call).lower(a, b)
+    self.assertNotIn("tensor<4xf32>", lowered_const.as_text())
+    self.assertNotIn("tensor<7xf32>", lowered_const.as_text())
+    self.assertAllClose(f_const(a, b), lowered_const.compile()(a, b))
+
+    # The pruned Exported maintains a valid in_tree matching its kept in_avals,
+    # and calling exp_f.call still validates shapes/dtypes of unused inputs.
+    closed_jaxpr = jax.make_jaxpr(exp_f.call)(a, b, c)
+    call_jaxpr = closed_jaxpr.jaxpr.eqns[0].params["call_jaxpr"]
+    bound_exported = call_jaxpr.eqns[0].params["exported"]
+    self.assertEqual(bound_exported.in_tree.num_leaves, 2)
+    self.assertEqual(bound_exported.module_kept_var_idx, (0, 1))
+    with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+      exp_f.call(a, np.arange(5, dtype=np.float32), c)
+    with self.assertRaisesRegex(ValueError, "Dtype mismatch"):
+      exp_f.call(a, np.arange(7, dtype=np.int32), c)
+
+    # Unused input is preserved when keep_unused=True.
+    lowered_kept = jax.jit(exp_f.call, keep_unused=True).lower(a, b, c)
+    self.assertIn("tensor<7xf32>", lowered_kept.as_text())
+    self.assertAllClose(f(a, b, c), lowered_kept.compile()(a, b, c))
+
+    # An effect-free call whose outputs are all unused is eliminated completely.
+    dead_lowered = jax.jit(lambda x, y, z: (exp_f.call(x, y, z), x)[1]).lower(
+        a, b, c
+    )
+    self.assertNotIn("call_exported", dead_lowered.as_text())
+    self.assertNotIn("tensor<7xf32>", dead_lowered.as_text())
+    self.assertAllClose(a, dead_lowered.compile()(a, b, c))
+
+    # Unused extended-dtype input (e.g. typed PRNG key) is also pruned.
+    key = jax.random.key(0)
+    f_key = jax.jit(lambda x, k: jnp.sin(x))
+    exp_key = get_exported(f_key)(a, key)
+    self.assertEqual(exp_key.module_kept_var_idx, (0,))
+    lowered_key = jax.jit(exp_key.call).lower(a, key)
+    self.assertNotIn("tensor<2xui32>", lowered_key.as_text())
+    self.assertAllClose(jnp.sin(a), lowered_key.compile()(a, key))
+
+  def test_unused_args_dce_control_flow(self):
+    f = jax.jit(lambda a, b, c: jnp.sin(a) + jnp.cos(c))
+    a = np.arange(4, dtype=np.float32)
+    b = np.arange(7, dtype=np.float32)
+    c = np.arange(4, dtype=np.float32)
+    exp_f = get_exported(f)(a, b, c)
+    mesh = Mesh(jax.local_devices(), ("i",))
+
+    lowered_remat = jax.jit(jax.remat(exp_f.call)).lower(a, b, c)
+    self.assertNotIn("tensor<7xf32>", lowered_remat.as_text())
+    self.assertAllClose(f(a, b, c), lowered_remat.compile()(a, b, c))
+
+    lowered_cond = jax.jit(
+        lambda pred, x, y, z: lax.cond(
+            pred, exp_f.call, lambda x, y, z: x + z, x, y, z
+        )
+    ).lower(True, a, b, c)
+    self.assertNotIn("tensor<7xf32>", lowered_cond.as_text())
+    self.assertAllClose(f(a, b, c), lowered_cond.compile()(True, a, b, c))
+
+    lowered_smap = jax.jit(
+        jax.shard_map(
+            exp_f.call,
+            mesh=mesh,
+            in_specs=(P(), P(), P()),
+            out_specs=P(),
+        )
+    ).lower(a, b, c)
+    self.assertNotIn("tensor<7xf32>", lowered_smap.as_text())
+    self.assertAllClose(f(a, b, c), lowered_smap.compile()(a, b, c))
+
+  def test_unused_args_dce_sharding_and_donation(self):
+    mesh = Mesh(jax.local_devices(), ("i",))
+    sharding = NamedSharding(mesh, P("i"))
+    a_host = np.arange(jax.local_device_count(), dtype=np.float32)
+    a_sharded = jax.device_put(a_host, sharding)
+    b_unused = jax.device_put(
+        np.arange(jax.local_device_count() * 3, dtype=np.float32), sharding
+    )
+    unused_sharded_type = f"tensor<{jax.local_device_count() * 3}xf32>"
+    exp_sharded = get_exported(
+        jax.jit(lambda x, y: jnp.sin(x), in_shardings=(sharding, sharding))
+    )(a_sharded, b_unused)
+    lowered_sharded = jax.jit(
+        exp_sharded.call, in_shardings=(sharding, sharding)
+    ).lower(a_sharded, b_unused)
+    self.assertNotIn(unused_sharded_type, lowered_sharded.as_text())
+    self.assertAllClose(
+        jnp.sin(a_sharded), lowered_sharded.compile()(a_sharded, b_unused)
+    )
+
+    # Replicated multi-device export under set_mesh also prunes unused inputs.
+    rep_sharding = NamedSharding(mesh, P())
+    a_rep = jax.device_put(a_host, rep_sharding)
+    exp_rep = get_exported(
+        jax.jit(lambda x, y: jnp.sin(x), in_shardings=(rep_sharding, sharding))
+    )(a_rep, b_unused)
+    with jax.set_mesh(mesh):
+      lowered_rep = jax.jit(exp_rep.call).lower(a_host, b_unused)
+      self.assertNotIn(unused_sharded_type, lowered_rep.as_text())
+      self.assertAllClose(
+          jnp.sin(a_host), lowered_rep.compile()(a_host, b_unused)
+      )
+
+    # donate_argnums on pruned and shifted kept arguments aliases the right
+    # @main parameter index.
+    f = jax.jit(lambda a, b, c: jnp.sin(a) + jnp.cos(c))
+    a = np.arange(4, dtype=np.float32)
+    b = np.arange(7, dtype=np.float32)
+    c = np.arange(4, dtype=np.float32)
+    exp_f = get_exported(f)(a, b, c)
+    lowered_donate = jax.jit(
+        exp_f.call, donate_argnums=(1, 2)
+    ).lower(a, b, c)
+    donate_mlir = lowered_donate.as_text()
+    self.assertNotIn("tensor<7xf32>", donate_mlir)
+    # After pruning arg 1 (b), arg 2 (c) becomes @main %arg1 with aliasing.
+    self.assertIn("tf.aliasing_output = 0 : i32", donate_mlir)
+    self.assertAllClose(
+        f(a, b, c),
+        lowered_donate.compile()(
+            jax.device_put(a), jax.device_put(b), jax.device_put(c)
+        ),
+    )
+
+  def test_unused_args_dce_poly_and_multi_platform(self):
+    f = jax.jit(lambda a, b, c: jnp.sin(a) + jnp.cos(c))
+    a = np.arange(4, dtype=np.float32)
+    b = np.arange(7, dtype=np.float32)
+    c = np.arange(4, dtype=np.float32)
+
+    # Multi-platform export without shape polymorphism eliminates unused inputs.
+    cur_platform = export.default_export_platform()
+    other_platform = "cpu" if cur_platform != "cpu" else "tpu"
+    exp_multi = get_exported(f, platforms=(cur_platform, other_platform))(
+        a, b, c
+    )
+    lowered_multi = jax.jit(exp_multi.call).lower(a, b, c)
+    self.assertNotIn("tensor<7xf32>", lowered_multi.as_text())
+    self.assertAllClose(f(a, b, c), lowered_multi.compile()(a, b, c))
+
+    # Polymorphic shapes with unused arguments continue to work.
+    a_sym, b_sym = export.symbolic_shape("a, b")
+    exp_poly = get_exported(jax.jit(lambda x, y: jnp.sin(x) + y.shape[0]))(
+        jax.ShapeDtypeStruct((a_sym,), np.float32),
+        jax.ShapeDtypeStruct((b_sym,), np.float32),
+    )
+    self.assertAllClose(
+        jnp.sin(a) + b.shape[0], jax.jit(exp_poly.call)(a, b)
+    )
+
+  def test_unused_args_dce_ad(self):
+    f = jax.jit(lambda a, b, c: jnp.sin(a) + jnp.cos(c))
+    a = np.arange(4, dtype=np.float32)
+    b = np.arange(7, dtype=np.float32)
+    c = np.arange(4, dtype=np.float32)
+
+    # Exports with a VJP continue to differentiate properly under grad(jit(...)).
+    exp_with_vjp = export.export(f)(a, b, c)
+    self.assertTrue(exp_with_vjp.has_vjp())
+    self.assertAllClose(f(a, b, c), jax.jit(exp_with_vjp.call)(a, b, c))
+    grad_fn = jax.grad(
+        jax.jit(lambda x, y, z: jnp.sum(exp_with_vjp.call(x, y, z))),
+        argnums=(0, 1, 2),
+    )
+    ga, gb, gc = grad_fn(a, b, c)
+    self.assertAllClose(ga, jnp.cos(a))
+    self.assertAllClose(gb, jnp.zeros_like(b))
+    self.assertAllClose(gc, -jnp.sin(c))
+
+    # Serialized export with vjp_order=1: its VJP has vjp_order=0 so
+    # jit(grad(...)) prunes unused inputs from @main.
+    exp_vjp1 = get_exported(f, vjp_order=1)(a, b, c)
+    jitted_grad = jax.jit(
+        jax.grad(
+            lambda x, y, z: jnp.sum(exp_vjp1.call(x, y, z)),
+            argnums=(0, 2),
+        )
+    )
+    lowered_jitted_grad = jitted_grad.lower(a, b, c)
+    self.assertIn(
+        "func.func public @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>)",
+        lowered_jitted_grad.as_text(),
+    )
+    ga2, gc2 = lowered_jitted_grad.compile()(a, b, c)
+    self.assertAllClose(ga2, jnp.cos(a))
+    self.assertAllClose(gc2, -jnp.sin(c))
+
+    # AD behavior on an Exported without a VJP is unchanged: stop_gradient and
+    # deferred vjp still succeed on the forward pass, calling the VJP raises
+    # ValueError, and jvp raises TypeError.
+    exp_f = get_exported(f)(a, b, c)
+    if not exp_f.has_vjp():
+      g_stop = jax.grad(
+          lambda x, y, z: jnp.sum(x + jax.lax.stop_gradient(exp_f.call(x, y, z)))
+      )(a, b, c)
+      self.assertAllClose(g_stop, jnp.ones_like(a))
+
+      out_vjp, vjp_fn = jax.vjp(exp_f.call, a, b, c)
+      self.assertAllClose(out_vjp, f(a, b, c))
+      with self.assertRaisesRegex(ValueError, "No VJP is available"):
+        vjp_fn(jnp.ones_like(out_vjp))
+      with self.assertRaises(TypeError):
+        jax.jvp(exp_f.call, (a, b, c), (a, b, c))
+
   def test_dict_non_string_key(self):
     @jax.jit
     def f(x_dict):
@@ -418,6 +647,73 @@ class JaxExportTest(jtu.JaxTestCase):
           collections.namedtuple("SomeOtherType", ("a", "b")),
           serialized_name="test_pytree_namedtuple_error.SomeType",
       )
+
+    if jax._src.lib.jaxlib_extension_version >= 528:
+      CustomNT = collections.namedtuple("CustomNT", ("a", "meta"))
+      tree_util.register_pytree_node(
+          CustomNT,
+          lambda o: ((o.a,), o.meta),
+          lambda meta, children: CustomNT(children[0], meta),
+      )
+      export.register_pytree_node_serialization(
+          CustomNT,
+          serialized_name="test_pytree_namedtuple_error.CustomNT",
+          serialize_auxdata=lambda m: m.encode("utf-8"),
+          deserialize_auxdata=lambda b: b.decode("utf-8"),
+      )
+      ser = export.export(jax.jit(lambda x: x))(CustomNT(jnp.int32(3), "tag")).serialize()
+      exp2 = export.deserialize(ser)
+      res = exp2.call(CustomNT(jnp.int32(5), "tag"))
+      self.assertEqual(res, CustomNT(jnp.int32(5), "tag"))
+
+  def test_pytree_dataclass_iterable_auxdata(self):
+    if not CAN_SERIALIZE: raise unittest.SkipTest("test requires flatbuffers")
+
+    @functools.partial(
+        tree_util.register_dataclass,
+        data_fields=("x",),
+        meta_fields=("tag",),
+    )
+    @dataclasses.dataclass
+    class CustomDC:
+      x: jax.Array
+      tag: int
+
+    export.register_pytree_node_serialization(
+        CustomDC,
+        serialized_name="test_pytree_dataclass_iterable_auxdata.CustomDC",
+        serialize_auxdata=lambda aux: str(int(aux[0])).encode("utf-8"),
+        # Return a non-tuple/non-list iterable (ndarray) as dataclass auxdata.
+        deserialize_auxdata=lambda b: np.array([int(b.decode("utf-8"))]),
+    )
+    x = CustomDC(jnp.int32(3), 17)
+    exp = export.export(jax.jit(lambda v: v))(x)
+    exp2 = export.deserialize(exp.serialize())
+    res = exp2.call(CustomDC(jnp.int32(5), 17))
+    self.assertEqual(res, CustomDC(jnp.int32(5), 17))
+
+    if lib.jaxlib_extension_version >= 528:
+      @functools.partial(
+          tree_util.register_dataclass,
+          data_fields=("x",),
+          meta_fields=("tag",),
+      )
+      @dataclasses.dataclass
+      class BadDC:
+        x: jax.Array
+        tag: int
+
+      export.register_pytree_node_serialization(
+          BadDC,
+          serialized_name="test_pytree_dataclass_iterable_auxdata.BadDC",
+          serialize_auxdata=lambda aux: str(int(aux[0])).encode("utf-8"),
+          deserialize_auxdata=lambda b: np.array(int(b.decode("utf-8"))),
+      )
+      bad_ser = export.export(jax.jit(lambda v: v))(
+          BadDC(jnp.int32(3), 17)
+      ).serialize()
+      with self.assertRaises(ValueError):
+        export.deserialize(bad_ser)
 
   def test_pytree_custom_types(self):
     if not CAN_SERIALIZE: raise unittest.SkipTest("test requires flatbuffers")
@@ -687,19 +983,18 @@ class JaxExportTest(jtu.JaxTestCase):
     self.assertAllClose(res, a + a)
     self.assertEqual(context,
                      dict(for_export=False,
-                          hoist_constants_as_args=config.use_simplified_jaxpr_constants.value,
+                          hoist_constants_as_args=True,
                           export_ignore_forward_compatibility=False))
 
     res = f(a)  # Works with JIT
     self.assertAllClose(res, a + a)
     self.assertEqual(context,
                      dict(for_export=False,
-                          hoist_constants_as_args=config.use_simplified_jaxpr_constants.value,
+                          hoist_constants_as_args=True,
                           export_ignore_forward_compatibility=False))
     context.clear()
-    if config.use_simplified_jaxpr_constants.value:
-      f.lower(a)  # Works with most AOT
-      self.assertEqual(context, {})  # hit the cache
+    f.lower(a)  # Works with most AOT
+    self.assertEqual(context, {})  # hit the cache
     _ = export.export(f)(a)
     self.assertEqual(context,
                      dict(for_export=True,
@@ -1280,8 +1575,7 @@ class JaxExportTest(jtu.JaxTestCase):
     export_devices = jax.devices()[0:nr_devices]
     export_mesh = Mesh(export_devices, axis_names=("x",))
     a = np.arange(16 * 4, dtype=np.float32).reshape((16, 4))
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=(jax.sharding.NamedSharding(export_mesh, P("x", None),),),
         out_shardings=jax.sharding.NamedSharding(export_mesh, P(None, "x")))
     def f_jax(b):  # b: f32[16 // DEVICES, 4]
@@ -1619,8 +1913,7 @@ class JaxExportTest(jtu.JaxTestCase):
     mesh = Mesh(devices, axis_names=("x",))
     a = np.arange(4 * 4, dtype=np.float32).reshape((4, 4))
 
-    @functools.partial(
-      jax.jit,
+    @jax.jit(
       in_shardings=NamedSharding(mesh, P("x", None),),
       out_shardings=NamedSharding(mesh, P("x", None)))
     @functools.partial(
@@ -2071,8 +2364,7 @@ class JaxExportTest(jtu.JaxTestCase):
     export_devices = jax.devices()[0:2]
     export_mesh = Mesh(export_devices, axis_names=("x",))
     a = np.arange(16 * 4, dtype=np.float32).reshape((16, 4))
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=(jax.sharding.NamedSharding(export_mesh, P("x", None),),),
         out_shardings=jax.sharding.NamedSharding(export_mesh, P(None, "x")))
     def f_jax(b):  # b: f32[16 // DEVICES, 4]
@@ -2456,8 +2748,7 @@ class JaxExportTest(jtu.JaxTestCase):
       (jax.sharding.NamedSharding(mesh_weights, P("y2", None),),) * TUPLE_SIZE)
     out_shardings = (
       (jax.sharding.NamedSharding(mesh_inputs, P(None, "x1")),) * TUPLE_SIZE)
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=in_shardings,
         out_shardings=out_shardings)
     def f(inputs, weights):

@@ -13,7 +13,6 @@
 # limitations under the License.
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 import enum
 from typing import Any, Literal
@@ -62,29 +61,10 @@ class Intrinsic:
           f"Intrinsic.name must be a non-empty str, got {self.name!r}")
 
 
-@dataclass(frozen=True)
-class Unordered:
-  scope: str | None = None
-
-  def __post_init__(self):
-    if self.scope is not None and (
-        not isinstance(self.scope, str) or not self.scope
-    ):
-      raise ValueError(
-          "Unordered.scope must be None or non-empty str, got"
-          f" {self.scope!r}")
-
-
-LeafOrder = ReductionOrder | Unordered | Intrinsic | None
-SplitKind = Split | Literal["block", "lanes", "strided"]
+LeafOrder = ReductionOrder | Intrinsic | None
+SplitKind = Split | Literal["block", "strided"]
 PadMode = PadVal | Literal["zero", "absent"] | None
-RingDirection = RingDir | Literal["asc", "desc", "bidir", "bidi"]
-_INTRINSIC_IMPLS: dict[str, Callable[..., Any]] = {}
-
-
-def register_intrinsic(name: str, impl: Callable[..., Any]) -> None:
-  Intrinsic(name)
-  _INTRINSIC_IMPLS[name] = impl
+RingDirection = RingDir | Literal["asc", "desc", "bidir"]
 
 
 ### Composite order combinators
@@ -98,10 +78,10 @@ class Tile:
   pad: PadMode = PadVal.zero
 
   def __post_init__(self):
-    sp = _coerce_enum(self.split, Split, _SPLIT_STRS, "split")
+    sp = _coerce_enum(self.split, Split, "split")
     pv = (
         None if self.pad is None
-        else _coerce_enum(self.pad, PadVal, _PAD_STRS, "pad")
+        else _coerce_enum(self.pad, PadVal, "pad")
     )
     object.__setattr__(self, "split", sp)
     object.__setattr__(self, "pad", pv)
@@ -116,7 +96,7 @@ class Pad:
   pad: PadVal | Literal["zero", "absent"] = PadVal.zero
 
   def __post_init__(self):
-    pad = _coerce_enum(self.pad, PadVal, _PAD_STRS, "pad")
+    pad = _coerce_enum(self.pad, PadVal, "pad")
     object.__setattr__(self, "pad", pad)
     object.__setattr__(self, "order", normalize_order(self.order))
 
@@ -137,71 +117,118 @@ class Ring:
   split_axis: int | None = None
 
   def __post_init__(self):
-    direction = _coerce_enum(
-        self.direction, RingDir, _RING_DIR_STRS, "direction")
+    direction = _coerce_enum(self.direction, RingDir, "direction")
     object.__setattr__(self, "direction", direction)
 
 
-Order = LeafOrder | Tile | Pad | Cast | Ring
+@dataclass(frozen=True)
+class Coord:
+  axis: int
+  stride: int
+  size: int
+
+
+@dataclass(frozen=True)
+class Cut:
+  dom: Coord
+  thresh: int
+  lo: OrderLike = ReductionOrder.linear
+  hi: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    object.__setattr__(self, "lo", normalize_order(self.lo))
+    object.__setattr__(self, "hi", normalize_order(self.hi))
+
+
+@dataclass(frozen=True)
+class Rot:
+  in_stride: int
+  dest: Coord
+  walk: RingDirection | tuple[int, ...] = RingDir.asc
+  offset: int = 1
+  order: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    if not isinstance(self.walk, tuple):
+      walk = _coerce_enum(self.walk, RingDir, "walk")
+      object.__setattr__(self, "walk", walk)
+    object.__setattr__(self, "order", normalize_order(self.order))
+
+
+@dataclass(frozen=True)
+class Swap:
+  in_stride: int
+  a: int
+  b: int
+  order: OrderLike = ReductionOrder.linear
+
+  def __post_init__(self):
+    object.__setattr__(self, "order", normalize_order(self.order))
+
+
+Order = LeafOrder | Tile | Pad | Cast | Ring | Cut | Rot | Swap
 OrderLike = Order | Literal["unordered", "linear", "unreduced"]
 
-tiled = Tile
-padded = Pad
-cast = Cast
-ring = Ring
-
-
-def xlane(
-    lane_order: OrderLike = ReductionOrder.unordered,
-    cross_lane_order: OrderLike = ReductionOrder.linear, *,
-    num_lanes: int = 128, pad: PadMode = PadVal.zero,
-) -> Tile:
-  return Tile(
-      tile=num_lanes, inner=lane_order, outer=cross_lane_order,
-      split=Split.strided, pad=pad,
-  )
-
-
 ### Normalization & validation helpers
-
-_REDUCTION_ORDER_STRS = {
-    "unordered": ReductionOrder.unordered,
-    "linear": ReductionOrder.linear,
-    "unreduced": ReductionOrder.unreduced,
-}
-_SPLIT_STRS = {
-    "block": Split.block, "strided": Split.strided, "lanes": Split.strided,
-}
-_PAD_STRS = {"zero": PadVal.zero, "absent": PadVal.absent}
-_RING_DIR_STRS = {
-    "asc": RingDir.asc,
-    "desc": RingDir.desc,
-    "bidir": RingDir.bidir,
-    "bidi": RingDir.bidir,
-}
-
 
 def is_leaf_order(order: Any) -> bool:
   return (
       order is None
       or order in (ReductionOrder.unordered, ReductionOrder.linear)
-      or isinstance(order, (Intrinsic, Unordered))
+      or isinstance(order, Intrinsic)
   )
+
+
+def check_xla_lowering(name: str, order: Any) -> None:
+  if order is not None and order is not ReductionOrder.unordered:
+    raise NotImplementedError(
+        f"{name} has no XLA lowering for reduction_order={order!r}.")
 
 
 def normalize_order(order: Any) -> Order:
   if order is None or isinstance(
-      order, (ReductionOrder, Intrinsic, Unordered, Tile, Pad, Cast, Ring)
+      order, (ReductionOrder, Intrinsic, Tile, Pad, Cast, Ring, Cut, Rot, Swap)
   ):
     return order
-  if isinstance(order, str) and (res := _REDUCTION_ORDER_STRS.get(order)):
+  if isinstance(order, str) and (res := ReductionOrder.__members__.get(order)):
     return res
   raise ValueError(f"Invalid reduction order: {order!r}")
 
 
-def _coerce_enum(val: Any, cls: type, table: dict[str, Any], field: str):
+def _coerce_enum(val: Any, cls: type[enum.Enum], field: str):
   if isinstance(val, cls):
     return val
-  if isinstance(val, str) and (res := table.get(val)) is not None:
+  if isinstance(val, str) and (res := cls.__members__.get(val)) is not None:
     return res
   raise ValueError(f"Invalid {field}={val!r}.")
+
+
+def shift_order_for_vmap(
+    order: Order, out_bdim: int, old_out_ndim: int, shift_inner: bool = True
+) -> Order:
+  rec = lambda o, b=out_bdim, n=old_out_ndim: shift_order_for_vmap(
+      o, b, n, shift_inner)
+  def shift_ax(ax: int) -> int:
+    if ax < 0:
+      ax += old_out_ndim
+    return ax + int(out_bdim <= ax)
+  def shift_coord(c: Coord) -> Coord:
+    return Coord(shift_ax(c.axis), c.stride, c.size)
+  match order:
+    case Ring(d, ax) if ax is not None:
+      return Ring(d, shift_ax(ax))
+    case Cast(dt, body):
+      return Cast(dt, rec(body))
+    case Pad(mult, body, pad):
+      return Pad(mult, rec(body), pad)
+    case Tile(t, inner, outer, sp, pad):
+      in_ord = rec(inner, out_bdim + int(shift_inner), old_out_ndim + 1)
+      return Tile(t, in_ord, rec(outer), sp, pad)
+    case Cut(dom, thresh, lo, hi):
+      return Cut(shift_coord(dom), thresh, rec(lo), rec(hi))
+    case Rot(m, dest, walk, offset, body):
+      return Rot(m, shift_coord(dest), walk, offset, rec(body))
+    case Swap(m, a, b, body):
+      return Swap(m, a, b, rec(body))
+    case _:
+      return order

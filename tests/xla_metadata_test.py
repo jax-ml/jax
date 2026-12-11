@@ -27,6 +27,7 @@ from jax.experimental.xla_metadata import must_fuse_call
 from jax.experimental.xla_metadata import set_xla_metadata
 from jax.experimental.xla_metadata import xla_metadata_call
 from jax.experimental.xla_metadata import xla_metadata_call2
+from jax._src.xla_metadata import clear_xla_metadata
 import jax.numpy as jnp
 import numpy as np
 
@@ -674,6 +675,42 @@ class XlaMetadataTest(jtu.JaxTestCase):
       must_fuse_call("333", integer_config=64, kernel_window_bounds=[1, 2, 3])
     with self.assertRaises(ValueError):
       must_fuse_call("333", integer_config=64, output_window_bounds=[4, 5, 6])
+
+  def test_while_loop_ref_discharge_preserves_metadata_scoping(self):
+    @jax.jit
+    def f(x):
+      ref = jax.new_ref(x)
+
+      def cond(i):
+        with clear_xla_metadata():
+          return i < 4
+
+      def body(i):
+        with clear_xla_metadata():
+          ref[...] = ref[...] + 1.0
+          return i + 1
+
+      with set_xla_metadata(loop_only_tag="yes"):
+        jax.lax.while_loop(cond, body, jnp.int32(0))
+      return jax.freeze(ref)
+
+    mlir_str = f.lower(jnp.float32(0.0)).as_text()
+    self.assertEqual(mlir_str.count('loop_only_tag = "yes"'), 1)
+
+  def test_dce_sink_preserves_metadata(self):
+    @jax.jit
+    def f(x):
+      y = x + 1.0
+      with set_xla_metadata(tag="first"):
+        jax.lax.dce_sink(y, prevent_mlir_dce=True)
+      return y
+
+    mlir_str = f.lower(jnp.float32(1.0)).as_text()
+    dce_lines = [
+        l for l in mlir_str.splitlines() if "custom_call @dce_sink" in l
+    ]
+    self.assertLen(dce_lines, 1)
+    self.assertIn('mhlo.frontend_attributes = {tag = "first"}', dce_lines[0])
 
 
 if __name__ == "__main__":

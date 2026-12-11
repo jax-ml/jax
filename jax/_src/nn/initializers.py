@@ -30,6 +30,7 @@ from jax._src import core
 from jax._src import dtypes
 from jax._src import numpy as jnp
 from jax._src import random
+from jax._src.lax import lax
 from jax._src.lax import special as lax_special
 from jax._src.named_sharding import NamedSharding
 from jax._src.partition_spec import PartitionSpec
@@ -154,8 +155,11 @@ def _scaled_normal(key: Array,
                    out_sharding: OutShardingType = None) -> Array:
   dtype = dtypes.check_and_canonicalize_user_dtype(dtype)
   if dtypes.issubdtype(dtype, np.floating):
-    lo = np.nextafter(np.array(-1., dtype), np.array(0., dtype), dtype=dtype)
-    hi = np.array(1., dtype)
+    lo = lax._const(
+        dtype,
+        np.nextafter(np.array(-1., dtype), np.array(0., dtype), dtype=dtype),
+    )
+    hi = lax._const(dtype, 1.)
     u = random.uniform(key, shape, dtype, lo, hi, out_sharding=out_sharding)
     return (jnp.array(np.sqrt(2), dtype) * scale) * lax_special.erf_inv(u)
   return random.normal(key, shape, dtype, out_sharding=out_sharding) * scale

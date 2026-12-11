@@ -534,15 +534,7 @@ class GPUMemoryRef(pallas_core.MemoryRef):
       )
     return state.AbstractRef(aval, memory_space=self.memory_space)
 
-  # Return type is a union because `RefUnion` subclasses `GPUMemoryRef` and
-  # overrides this method to return one `tuple[Transform, ...]` per aliased
-  # member ref (while keeping `RefUnion.transforms == ()` for its backing ref).
-  def get_ref_transforms(
-      self,
-  ) -> (
-      tuple[state_types.Transform, ...]
-      | tuple[tuple[state_types.Transform, ...], ...]
-  ):
+  def get_ref_transforms(self) -> tuple[state_types.Transform, ...]:
     return tuple(self.transforms)
 
 
@@ -550,51 +542,6 @@ def align_to(x: int, alignment: int):
   if rem := x % alignment:
     return x + alignment - rem
   return x
-
-
-# A tree of `GPUMemoryRef`s.
-_GPUMemoryRefTree = Any
-
-
-def _ref_group_size(refs: _GPUMemoryRefTree) -> int:
-  size = 0
-  for ref in jax.tree.leaves(refs):
-    # Make sure that the start of each ref is aligned with `SMEM_ALIGNMENT`.
-    size = align_to(size, SMEM_ALIGNMENT)
-    if jnp.issubdtype(ref.dtype, jnp.integer):
-      nbits = jnp.iinfo(ref.dtype).bits
-    elif jnp.issubdtype(ref.dtype, jnp.floating):
-      nbits = jnp.finfo(ref.dtype).bits
-    else:
-      raise NotImplementedError(f"Unsupported dtype: {ref.dtype}")
-    ref_bits = math.prod(ref.shape) * nbits
-    if ref_bits % 8:
-      raise ValueError(
-          "Only byte-aligned shapes are supported. Got shape:"
-          f" {ref.dtype}{ref.shape}"
-      )
-    size += ref_bits // 8
-  return size
-
-
-def _tmem_cols_for_ref(ref: GPUMemoryRef | AbstractTMEMRef) -> int:
-  # Refs with leading batch dimensions are collapsed to 2D in TMEM (see
-  # `CollapseLeadingBatchDimensionsTransform`), so we compute the column count
-  # on the collapsed shape.
-  shape = ref.shape
-  if len(shape) > 2:
-    shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
-  assert ref.layout is not None
-  return ref.layout.cols_in_shape(shape, dtypes.itemsize_bits(ref.dtype))
-
-
-def _ref_group_tmem_col_size(refs: _GPUMemoryRefTree) -> int:
-  """Returns the total number of TMEM columns used by a group of aliased Refs.
-  """
-  ncols = 0
-  for ref in jax.tree.leaves(refs):
-    ncols += align_to(_tmem_cols_for_ref(ref), TMEM_COL_ALIGNMENT)
-  return ncols
 
 
 def infer_tmem_layout(
@@ -609,186 +556,6 @@ def infer_tmem_layout(
   else:
     packing = 1
   return tcgen05._infer_tmem_layout(shape, collective=collective, packing=packing)
-
-
-def flatten_ref_union(ref_union: AbstractRefUnion) -> tuple[_Ref, ...]:
-  """Flattens a union of trees of references into a tuple of references.
-
-  This is the moral equivalent of `jax.tree.leaves` for aliased references.
-  """
-  flat_refs = []
-  ref_union_mem_space = (ref_union.memory_space
-                         if isinstance(ref_union, AbstractRefUnion) else
-                         jax_core.typeof(ref_union).memory_space)
-  if ref_union_mem_space == SMEM:
-    union_bytes = 0
-    for group_idx, ref_group in enumerate(ref_union.refs):
-      byte_offset = 0
-      def unflatten(ref):
-        nonlocal byte_offset
-        byte_offset = align_to(byte_offset, SMEM_ALIGNMENT)
-        assert isinstance(ref, state.AbstractRef)
-        transform = ExtractAliasedRef.from_ref(ref, byte_offset, group_idx)
-        result = pallas_core.TransformedRef(ref_union, transforms=(transform,))
-        if jnp.issubdtype(ref.dtype, jnp.integer):
-          nbits = jnp.iinfo(ref.dtype).bits
-        elif jnp.issubdtype(ref.dtype, jnp.floating):
-          nbits = jnp.finfo(ref.dtype).bits
-        else:
-          raise NotImplementedError(f"Unsupported dtype: {ref.dtype}")
-        ref_bits = math.prod(ref.shape) * nbits
-        if ref_bits % 8:
-          raise ValueError(
-              "Only byte-aligned shapes are supported. Got shape:"
-              f" {ref.dtype}{ref.shape}"
-          )
-        byte_offset += ref_bits // 8
-        return result
-      flat_refs.append(jax.tree.map(unflatten, ref_group))
-      union_bytes = max(union_bytes, byte_offset)
-    assert union_bytes == ref_union.shape[0]
-  elif ref_union_mem_space == TMEM:
-    union_cols = 0
-    for group_idx, ref_group in enumerate(ref_union.refs):
-      col_offset = 0
-      def unflatten(ref):
-        nonlocal col_offset
-        col_offset = align_to(col_offset, TMEM_COL_ALIGNMENT)
-        assert isinstance(ref, AbstractTMEMRef)
-        transform = ExtractAliasedRef.from_ref(ref, col_offset, group_idx)
-        result = pallas_core.TransformedRef(ref_union, transforms=(transform,))
-        col_offset += _tmem_cols_for_ref(ref)
-        return result
-      flat_refs.append(jax.tree.map(unflatten, ref_group))
-      union_cols = max(union_cols, col_offset)
-    assert union_cols == ref_union.shape[1], (union_cols, ref_union.shape[1])
-  else:
-    raise NotImplementedError("Only SMEM and TMEM refs are supported.")
-  return tuple(flat_refs)
-
-
-class AbstractRefUnion(state.AbstractRef):
-  refs: Sequence[_GPUMemoryRefTree]
-
-  def __init__(
-      self,
-      aval,
-      refs: Sequence[_GPUMemoryRefTree],
-      memory_space,
-  ):
-    self.refs = refs
-    super().__init__(aval, memory_space=memory_space)
-
-  def _iter(self, tracer):
-    return iter(flatten_ref_union(tracer))
-
-  def _getitem(self, tracer, idx):
-    return list(iter(tracer))[idx]
-
-  def _setitem(self, tracer, idx, value):
-    del tracer, idx, value  # Unused.
-    raise ValueError("Ref unions can't be assigned to.")
-
-  def update(self, inner_aval=None, memory_space=None, kind=None):
-    ref = super().update(inner_aval, memory_space, kind)
-    return AbstractRefUnion(ref.inner_aval, self.refs, self.memory_space)
-
-  @functools.cached_property
-  def layout(self) -> tcgen05.TMEMLayout:
-    if self.memory_space != TMEM:
-      raise ValueError("layout attribute is only defined for TMEM refs")
-    return tcgen05.tmem_default_layout(packing=1)
-
-  @functools.cached_property
-  def collective(self) -> bool:
-    if self.memory_space != TMEM:
-      raise ValueError("collective attribute is only defined for TMEM refs")
-    ref_leaves = jax.tree.leaves(self.refs)
-    first_ref = ref_leaves[0]
-    assert all(ref.collective == first_ref.collective for ref in ref_leaves)
-    return first_ref.collective
-
-  def __eq__(self, other):
-    return (
-        type(self) is type(other)
-        and self.inner_aval == other.inner_aval
-        and self.memory_space == other.memory_space
-        and self.refs == other.refs
-    )
-
-  def __hash__(self):
-    # `flatten_ref_union(self)` creates `TransformedRef`s that refer to `self`,
-    # so we extract the transforms from the `TransformedRef`s in order to avoid
-    # infinite recursion.
-    all_transforms = tuple(
-        ref.transforms if isinstance(ref, pallas_core.TransformedRef) else ()
-        for ref in flatten_ref_union(self)
-    )
-    return hash((self.inner_aval, self.memory_space, all_transforms))
-
-
-@dataclasses.dataclass(init=False, frozen=True)
-class RefUnion(GPUMemoryRef):
-  """A sequence of trees of refs that are allowed to reuse the same memory.
-
-  One should not make assumptions as to how each ref will map to the underlying
-  memory region, since arbitrary padding may be applied in between different
-  refs.
-
-  As such, ref unions are only safe to use when the groups of refs that we
-  intend to alias have disjoint lifetimes (i.e. one should never attempt to read
-  data using a different ref than the one that was used to write the data).
-  """
-  refs: Sequence[_GPUMemoryRefTree] = ()
-
-  def __init__(self, *refs: _GPUMemoryRefTree):
-    ref_leaves = jax.tree.leaves(refs)
-    if all(ref.memory_space == SMEM for ref in ref_leaves):
-      object.__setattr__(self, "refs", refs)
-      num_bytes = max(map(_ref_group_size, self.refs))
-      super().__init__(
-          inner_aval=jax_core.ShapedArray(
-              (num_bytes,), jnp.int8
-          ),
-          memory_space=SMEM,
-          transforms=(),
-      )
-    elif all(ref.memory_space == TMEM for ref in ref_leaves):
-      object.__setattr__(self, "refs", refs)
-      max_cols = max(map(_ref_group_tmem_col_size, self.refs))
-      is_collective = ref_leaves[0].collective
-      if any(r.collective != is_collective for r in ref_leaves):
-        raise ValueError(
-            "Some aliased TMEM references are collective and some are not."
-        )
-      super().__init__(
-          inner_aval=jax_core.ShapedArray(
-              shape=(128, max_cols,),
-              dtype=jnp.int32,
-          ),
-          memory_space=TMEM,
-          transforms=(),
-          layout=tcgen05.tmem_default_layout(packing=1),
-          collective=all(ref.collective for ref in ref_leaves),
-      )
-    else:
-      raise NotImplementedError(
-          "All aliased Refs must have the same memory space (SMEM or TMEM). "
-          f"Got {(ref.memory_space for ref in ref_leaves)}.")
-
-  def get_ref_aval(self) -> AbstractRefUnion:
-    inner_aval = jax.core.ShapedArray(self.shape, self.dtype)
-    refs_aval = jax.tree.map(lambda ref: ref.get_ref_aval(), self.refs)
-    return AbstractRefUnion(inner_aval, refs_aval,
-                            memory_space=self.memory_space)
-
-  def get_ref_transforms(
-      self,
-  ) -> tuple[tuple[state_types.Transform, ...], ...]:
-    # Flatten via `jax.tree.leaves` rather than preserving the PyTree structure
-    # with `jax.tree.map` because `self.refs` may contain unhashable containers
-    # (e.g. `list` or `dict`), whereas `run_scoped_p` params must be hashable.
-    return tuple(tuple(ref.transforms) for ref in jax.tree.leaves(self.refs))
 
 
 Index = mgpu.DynamicSlice | slice | int | ir.Value
@@ -812,7 +579,11 @@ class TilingTransform(state_types.Transform):
           return x
         leading_dims = shape[: -len(self.tiling) :]
         tiled_dims = shape[-len(self.tiling) :]
-        assert all(d % t == 0 for d, t in zip(tiled_dims, self.tiling))
+        if not all(d % t == 0 for d, t in zip(tiled_dims, self.tiling)):
+          raise ValueError(
+              f"Input shape {shape} has tiled dimensions {tiled_dims} "
+              f"which are not divisible by tiling sizes: {self.tiling}"
+          )
         num_tiles = [d // t for d, t in zip(tiled_dims, self.tiling)]
         new_shape = (*leading_dims, *num_tiles, *self.tiling)
         return x.update(shape=new_shape)
@@ -835,7 +606,11 @@ class UntilingTransform(state_types.Transform):
         shape = x.shape
         if shape is None:
           return x
-        assert shape[-len(self.tiling) :] == self.tiling, (shape, self.tiling)
+        if shape[-len(self.tiling) :] != self.tiling:
+          raise ValueError(
+              f"Input shape {shape} has tiled dimensions {shape[-len(self.tiling) :]} "
+              f"which should be equal to tiling sizes: {self.tiling}"
+          )
         shape = shape[: -len(self.tiling)]  # Drop tiling
         new_shape = shape[: -len(self.tiling)] + tuple(
             block_dim * tiling_dim
@@ -1353,42 +1128,6 @@ def im2col_ref(
   return res
 
 
-@tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class ExtractAliasedRef(state_types.Transform):
-  """Bitcasts the underlying ref at the given offset to the given shape and dtype."""
-  dtype: dtypes.DType = jax.tree.static()
-  shape: tuple[int, ...] = jax.tree.static()
-  offset: int = jax.tree.static()
-
-  # The index of the group of this aliased ref within the input RefUnion.
-  alias_group_idx: int = jax.tree.static()
-
-  # TMEM-specific params
-  layout: tcgen05.TMEMLayout | None = jax.tree.static()
-
-  @classmethod
-  def from_ref(
-      cls,
-      ref: state.AbstractRef,
-      offset: int,
-      alias_group_idx: int,
-  ) -> ExtractAliasedRef:
-    layout = ref.layout if isinstance(ref, AbstractTMEMRef) else None
-    return cls(
-        dtypes.dtype(ref.dtype), ref.shape, offset, alias_group_idx, layout
-    )
-
-  def transform_type(self, x):
-    match x:
-      case state_types.AbstractRef():
-        return x.update(inner_aval=self.transform_type(x.inner_aval))
-      case jax_core.ShapedArray():
-        return x.update(shape=self.shape, dtype=self.dtype)
-      case _:
-        raise TypeError(f"Unsupported type: {x}")
-
-
 @dataclasses.dataclass(frozen=True)
 class SwizzleTransform(state_types.Transform):
   swizzle: int
@@ -1823,20 +1562,34 @@ class WGMMAAbstractAccumulatorRef(state.AbstractRef):
 
 
 class AbstractTMEMRef(state.AbstractRef):
-  __slots__ = ["inner_aval", "memory_space", "layout", "collective"]
+  __slots__ = ["layout", "collective"]
 
-  def __init__(self, inner_aval, memory_space, layout, collective):
-    super().__init__(inner_aval, memory_space)
+  def __init__(self, inner_aval, memory_space, layout, collective, kind=None):
+    super().__init__(inner_aval, memory_space, kind=kind)
     self.layout = layout
     self.collective = collective
 
   def __repr__(self) -> str:
     return f'TMEM({self.inner_aval.str_short()}, layout={self.layout}, collective={self.collective})'
 
+  def __eq__(self, other):
+    return (
+        super().__eq__(other)
+        and self.layout == other.layout
+        and self.collective == other.collective
+    )
+
+  def __hash__(self):
+    return hash((super().__hash__(), self.layout, self.collective))
+
   def update(self, inner_aval=None, memory_space=None, kind=None):
-    ref = super().update(inner_aval, memory_space, kind)
+    ref: state.AbstractRef = super().update(inner_aval, memory_space, kind)
     return AbstractTMEMRef(
-        ref.inner_aval, ref.memory_space, self.layout, self.collective
+        ref.inner_aval,
+        ref.memory_space,
+        self.layout,
+        self.collective,
+        ref.kind,
     )
 
 

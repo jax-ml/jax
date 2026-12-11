@@ -231,7 +231,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.SMEM((128,), jnp.float32),
                 plgpu.SMEM((128,), jnp.float32),
             ),
@@ -256,7 +256,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 (plgpu.SMEM((128,), jnp.float32),
                  plgpu.SMEM((128,), jnp.float32)),
             ),
@@ -285,7 +285,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128, 64), jnp.float16),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.SMEM(
                     (128, 64),
                     jnp.float16,
@@ -314,7 +314,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((32,), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.SMEM((4, 32), jnp.float32),
                 plgpu.SMEM((128,), jnp.float32),
             ),
@@ -338,7 +338,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128, 64), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.TMEM((128, 64), jnp.float32),
                 (plgpu.TMEM((128, 128), jnp.bfloat16, packed=True),
                  plgpu.TMEM((128, 64), jnp.float32)),
@@ -370,7 +370,7 @@ class InterpretTest(jtu.JaxTestCase):
         scratch_types=dict(
             a_smem=plgpu.SMEM((128, 128), jnp.float16),
             b_smem=plgpu.SMEM((128, 128), jnp.float16),
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.TMEM((128, 128), jnp.float32),
                 plgpu.TMEM((128, 128), jnp.float32),
             ),
@@ -642,7 +642,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(member, member),
+            union=pl.RefUnion(member, member),
             done=plgpu.Barrier(num_arrivals=1),
         ),
         num_threads=2,
@@ -676,7 +676,7 @@ class InterpretTest(jtu.JaxTestCase):
         plgpu.kernel,
         out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
         scratch_types=dict(
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.SMEM((128,), jnp.float32),
                 plgpu.SMEM((128,), jnp.float32),
             ),
@@ -2969,7 +2969,7 @@ class InterpretTest(jtu.JaxTestCase):
         ),
         scratch_types=dict(
             tmem_ref=plgpu.TMEM((2, 128, 64), jnp.int32),
-            union=plgpu.RefUnion(
+            union=pl.RefUnion(
                 plgpu.TMEM((2, 128, 64), jnp.int32),
                 plgpu.TMEM((128, 128), jnp.int32),
             ),

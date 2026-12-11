@@ -737,10 +737,7 @@ class ShardMapFusionBlockContainmentTest(jtu.JaxTestCase):
           (8,),
           P("x"),
           lambda y: y.sum(keepdims=True),
-          (
-              "Scalar prefetch values in a fusion cannot depend on the fusion"
-              " inputs"
-          ),
+          "unblocked value .* is sharded",
       ),
       (
           "2d_sharded_axis",
@@ -879,6 +876,91 @@ class ShardMapFusionBlockContainmentTest(jtu.JaxTestCase):
           NotImplementedError, "lies outside local shard"
       ):
         jax.make_jaxpr(fuser.fuse(invalid_fn))(x_sds)
+
+  @staticmethod
+  @fuser.fusible
+  def _plain_fusible(x_fn, out_fn):
+    v = x_fn()
+    return v if out_fn is None else out_fn(v)
+
+  def test_sharded_unblocked_input_rejected_and_replicated_allowed(self):
+    def fn(a, b):
+      return jax.shard_map(
+          self._plain_fusible,
+          mesh=self.mesh_1d,
+          in_specs=P("x"),
+          out_specs=P("x"),
+          check_vma=True,
+      )(a + jnp.sum(b))
+
+    def fn_epilogue(a):
+      z = jax.shard_map(
+          self._plain_fusible,
+          mesh=self.mesh_1d,
+          in_specs=P("x"),
+          out_specs=P("x"),
+          check_vma=True,
+      )(a)
+      return a + jnp.sum(z)
+    with jax.set_mesh(self.mesh_1d):
+      x = jax.device_put(jnp.arange(8, dtype=jnp.float32), P("x"))
+      y_sharded = jax.device_put(jnp.arange(10, 18, dtype=jnp.float32), P("x"))
+      y_rep = jax.device_put(jnp.arange(10, 18, dtype=jnp.float32), P())
+      with self.assertRaisesRegex(
+          NotImplementedError, "unblocked value .* is sharded"
+      ):
+        jax.jit(fuser.fuse(fn))(x, y_sharded)
+      with self.assertRaisesRegex(
+          NotImplementedError, "unblocked value .* is sharded"
+      ):
+        jax.jit(fuser.fuse(fn_epilogue))(x)
+      self.assertAllClose(
+          jax.jit(fuser.fuse(fn))(x, y_rep), jax.jit(fn)(x, y_rep)
+      )
+
+  def test_nested_shard_map_fusion(self):
+    def inner(b):
+      return jax.shard_map(
+          lambda v: _id_fusible(v + 1.0),
+          in_specs=P(None, "y"),
+          out_specs=P(None, "y"),
+          axis_names=frozenset(("y",)),
+      )(b)
+    def fn(a):
+      return jax.shard_map(
+          inner,
+          in_specs=P("x", None),
+          out_specs=P("x", None),
+          axis_names=frozenset(("x",)),
+      )(a * 2.0)
+    with jax.set_mesh(self.mesh):
+      x = jax.device_put(
+          jnp.arange(16, dtype=jnp.float32).reshape(4, 4), P("x", "y")
+      )
+      self.assertAllClose(jax.jit(fuser.fuse(fn))(x), jax.jit(fn)(x))
+
+    # Outer vmap NamedAxisEffect on unused shard_map output must not reject.
+    def per_batch(ai, bi):
+      _ = jax.shard_map(
+          lambda v: self._plain_fusible(
+              v + lax.axis_index("batch").astype(v.dtype)
+          ),
+          mesh=self.mesh_1d,
+          in_specs=P("x"),
+          out_specs=P("x"),
+          check_vma=False,
+      )(ai)
+      return bi + 1.0
+
+    with jax.set_mesh(self.mesh_1d):
+      a2 = jax.device_put(
+          jnp.arange(16, dtype=jnp.float32).reshape(2, 8), P(None, "x")
+      )
+      b2 = jax.device_put(jnp.ones((2, 8), dtype=jnp.float32), P(None, "x"))
+      self.assertAllClose(
+          jax.jit(jax.vmap(fuser.fuse(per_batch), axis_name="batch"))(a2, b2),
+          b2 + 1.0,
+      )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ import logging
 from typing import Any, TypedDict
 
 from jax._src import api
+from jax._src import cloud_tpu_init
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
@@ -71,6 +72,8 @@ ir_version_override: Callable[[], int | None] | None = None
 #
 # We should also add a TODO to remove the conditional one month later.
 # TODO(slebedev): Bump to 19 after 2026-11-21.
+# TODO(praveenbatra): Bump to 21 after 2026-12-30.
+# TODO(slebedev): Bump to 22 after 2027-01-09.
 _FWD_COMPAT_VERSION = 15
 def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
   backend = ctx.module_context.get_backend(optional=True)
@@ -78,6 +81,8 @@ def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
     return _FWD_COMPAT_VERSION
   if ir_version_override is not None:
     return ir_version_override()
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.55"):
+    return 20
   return None
 
 
@@ -176,13 +181,19 @@ class OptLevel(enum.Enum):
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class SparseCoreConfig:
+  tiling: Tiling
+  opt_level: OptLevel | None
+  active_core_count: int | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class CustomCallBackendConfig:
   """Represents an unserialized backend config for custom calls."""
   lowered_module_asm: bytes
   lowered_module_asm_version: int | None
   has_communication: bool
   collective_id: int | None
-  device_type: str | None
   cost_estimate: CostEstimate | None
   needs_hlo_passes: bool
   needs_layout_passes: bool
@@ -194,12 +205,10 @@ class CustomCallBackendConfig:
   output_memory_spaces: tuple[MemorySpace | None, ...] | None
   disable_bounds_checks: bool
   disable_semaphore_checks: bool
-  active_core_count: int | None
   input_memory_spaces: tuple[MemorySpace | None, ...] | None
   skip_device_barrier: bool
   shape_invariant_numerics: bool
-  tiling: Tiling | None = None  # Only used for SparseCore.
-  opt_level: OptLevel | None = None  # Only used for SparseCore.
+  sparse_core_config: SparseCoreConfig | None = None
   debug_locations: bytes | None = None
 
   def __post_init__(self):
@@ -346,23 +355,18 @@ class CustomCallBackendConfig:
       config.write(base64.b64encode(self.debug_locations))
       config.write(b'"')
     config.write(b"}")  # End of custom_call_config.
-    if self.device_type == "sparsecore":
+    sc_config = self.sparse_core_config
+    if sc_config is not None:
       config.write(b', "sparse_core_config": ')
       sparse_core_config: dict[str, Any] = {}
-      if use_core_ids and self.active_core_count == 1:
+      if use_core_ids and sc_config.active_core_count == 1:
         sparse_core_config["core_ids"] = ["0"]
-      tiling = self.tiling if self.tiling is not None else Tiling.COMPACT
-      sparse_core_config["tiling"] = tiling.value
-      if self.opt_level is not None:
+      sparse_core_config["tiling"] = sc_config.tiling.value
+      if sc_config.opt_level is not None:
         sparse_core_config["comp_env"] = {
-            "backend_opt_level": self.opt_level.value
+            "backend_opt_level": sc_config.opt_level.value
         }
       config.write(_compact_json_object(**sparse_core_config))
-    if self.device_type is not None:
-      config.write(b', "device_type": ')
-      config.write(
-          ('"DEVICE_TYPE_' + self.device_type.upper() + '"').encode("ascii")
-      )
     if self.vmem_limit_bytes is not None:
       config.write(
           b', "scoped_memory_configs": [{"memory_space":1, "offset": 0,'
@@ -393,8 +397,8 @@ class CustomCallBackendConfig:
       config.write(b"]")
     if (
         not use_core_ids
-        and self.device_type == "sparsecore"
-        and self.active_core_count == 1
+        and sc_config is not None
+        and sc_config.active_core_count == 1
     ):
       config.write(b', "megachip_parallelism_config": {"cores": ["0"]}')
     config.write(b"}")
@@ -544,45 +548,27 @@ def _lower_mosaic_module_to_asm(
     )
 
 
-def _get_device_type(module: ir.Module) -> str | None:
-  """Determines the device type based on the core_type annotations."""
-  sparsecore_func_found = False
-  tensorcore_func_found = False
-
-  def assign_device_type_based_on_core_type(op: ir.Operation) -> ir.WalkResult:
-    nonlocal sparsecore_func_found
-    nonlocal tensorcore_func_found
-    if op.name == "func.func":
-      if "tpu.core_type" in op.attributes:
-        core_type = op.attributes["tpu.core_type"]
-        if str(core_type) in [
-            f"#tpu.core_type<{c}>"
-            for c in ["sc_scalar_subcore", "sc_vector_subcore"]
-        ]:
-          sparsecore_func_found = True
-          if tensorcore_func_found:
-            return ir.WalkResult.INTERRUPT
-          return ir.WalkResult.SKIP
-        if str(core_type) == "#tpu.core_type<tc>":
-          tensorcore_func_found = True
-          return ir.WalkResult.SKIP
-        raise ValueError(f"Unknown core type: {core_type}")
-    return ir.WalkResult.ADVANCE
-
-  module.operation.walk(
-      assign_device_type_based_on_core_type, walk_order=ir.WalkOrder.PRE_ORDER
-  )
-  if tensorcore_func_found and sparsecore_func_found:
-    raise ValueError(
-        "A single Mosaic kernel cannot contain both TensorCore and SparseCore"
-        " functions."
-    )
-  if sparsecore_func_found:
-    return "sparsecore"
-  return None
+_TC_CORE_TYPE = "#tpu.core_type<tc>"
+_SC_CORE_TYPES = frozenset((
+    "#tpu.core_type<sc_scalar_subcore>",
+    "#tpu.core_type<sc_vector_subcore>",
+))
 
 
-def _get_active_core_count(module: ir.Module) -> int | None:
+def _get_core_types(module: ir.Module) -> set[str]:
+  """Returns the set of ``tpu.core_type`` attributes on top-level funcs."""
+  seen_core_types: set[str] = set()
+  for op in module.body.operations:
+    if op.operation.name != "func.func" or "tpu.core_type" not in op.attributes:
+      continue
+    core_type = str(op.attributes["tpu.core_type"])
+    if core_type != _TC_CORE_TYPE and core_type not in _SC_CORE_TYPES:
+      raise ValueError(f"Unknown core type: {core_type}")
+    seen_core_types.add(core_type)
+  return seen_core_types
+
+
+def _get_active_sparsecore_count(module: ir.Module) -> int | None:
 
   def get_core_parallel_dim_size(
       dim_semantics: ir.ArrayAttr,
@@ -628,7 +614,11 @@ def _get_active_core_count(module: ir.Module) -> int | None:
   core_parallel_dim_size = None
 
   for op in module.body.operations:
-    if op.operation.name != "func.func":
+    if (
+        op.operation.name != "func.func"
+        or "tpu.core_type" not in op.attributes
+        or str(op.attributes["tpu.core_type"]) not in _SC_CORE_TYPES
+    ):
       continue
 
     if (
@@ -648,11 +638,13 @@ def _get_active_core_count(module: ir.Module) -> int | None:
       e.add_note("The dimension semantics attribute must be an array.")
       raise
 
-    core_parallel_dim_size = get_core_parallel_dim_size(
+    func_core_count = get_core_parallel_dim_size(
         dim_semantics=dim_semantics,
         iter_bounds=iter_bounds,
         other_subkernel_core_dim_size=core_parallel_dim_size,
     )
+    if func_core_count is not None:
+      core_parallel_dim_size = func_core_count
 
   return core_parallel_dim_size
 
@@ -681,10 +673,17 @@ def _lower_to_custom_call_config(
     opt_level: OptLevel | None = None,
     ctx: mlir.LoweringRuleContext | None = None,
 ) -> CustomCallBackendConfig:
-  device_type = _get_device_type(module)
+  seen_core_types = _get_core_types(module)
+  has_tc_func = _TC_CORE_TYPE in seen_core_types
+  has_sc_func = bool(_SC_CORE_TYPES & seen_core_types)
+  if has_tc_func and has_sc_func and needs_layout_passes is False:
+    raise ValueError(
+        "needs_layout_passes=False is not supported for kernels with both"
+        " TensorCore and SparseCore subkernels."
+    )
   needs_hlo_passes = config.jax_mosaic_allow_hlo.value
-  # TC kernels always require layout passes.
-  needs_layout_passes = needs_layout_passes or not device_type
+  # TC kernels (including unannotated modules) always require layout passes.
+  needs_layout_passes = needs_layout_passes or has_tc_func or not has_sc_func
   unzip_debug_locations = (
       config.jax_mosaic_unzip_debug_locations.value
       and (ctx is None or not ctx.is_forward_compat())
@@ -701,7 +700,9 @@ def _lower_to_custom_call_config(
       ir_version=ir_version,
       unzip_debug_locations=unzip_debug_locations,
   )
-  active_core_count = _get_active_core_count(module)
+  active_core_count = (
+      _get_active_sparsecore_count(module) if has_sc_func else None
+  )
   return _lowered_to_custom_call_config(
       lowered_module_asm,
       lowered_module_asm_version=ir_version,
@@ -712,7 +713,8 @@ def _lower_to_custom_call_config(
       internal_scratch_in_bytes=internal_scratch_in_bytes,
       collective_id=collective_id,
       collective_id_tag=collective_id_tag,
-      device_type=device_type,
+      has_tc_func=has_tc_func,
+      has_sc_func=has_sc_func,
       serialization_format=serialization_format,
       has_custom_barrier=has_custom_barrier,
       has_communication=has_communication,
@@ -749,7 +751,8 @@ def _lowered_to_custom_call_config(
     has_communication: bool,
     needs_hlo_passes: bool,
     needs_layout_passes: bool,
-    device_type: str | None,
+    has_tc_func: bool,
+    has_sc_func: bool,
     output_memory_spaces: tuple[MemorySpace | None, ...] | None = None,
     disable_bounds_checks: bool = False,
     disable_semaphore_checks: bool = False,
@@ -837,20 +840,32 @@ def _lowered_to_custom_call_config(
         "vmem_limit_bytes must be an int: provided with a"
         f" {type(vmem_limit_bytes)}."
     )
-  if tiling is not None and  device_type != "sparsecore":
-    raise ValueError(
-        "explicit tiling is only supported for SparseCore kernels."
+  if has_sc_func:
+    if tiling is Tiling.SPARSE_CORE and has_tc_func:
+      raise ValueError(
+          "Tiling.SPARSE_CORE is not supported for kernels with TensorCore"
+          " subkernels."
+      )
+    sparse_core_config = SparseCoreConfig(
+        tiling=tiling if tiling is not None else Tiling.COMPACT,
+        opt_level=opt_level,
+        active_core_count=active_core_count,
     )
-  if opt_level is not None and device_type != "sparsecore":
-    raise ValueError(
-        "explicit opt_level is only supported for SparseCore kernels."
-    )
+  else:
+    if tiling is not None:
+      raise ValueError(
+          "explicit tiling is only supported for SparseCore kernels."
+      )
+    if opt_level is not None:
+      raise ValueError(
+          "explicit opt_level is only supported for SparseCore kernels."
+      )
+    sparse_core_config = None
   return CustomCallBackendConfig(
       lowered_module_asm,
       lowered_module_asm_version,
       has_communication,
       collective_id,
-      device_type,
       cost_estimate,
       needs_hlo_passes,
       needs_layout_passes,
@@ -862,12 +877,10 @@ def _lowered_to_custom_call_config(
       output_memory_spaces,
       disable_bounds_checks,
       disable_semaphore_checks,
-      active_core_count=active_core_count,
       input_memory_spaces=input_memory_spaces,
       skip_device_barrier=skip_device_barrier,
       shape_invariant_numerics=shape_invariant_numerics,
-      tiling=tiling,
-      opt_level=opt_level,
+      sparse_core_config=sparse_core_config,
       debug_locations=debug_locations,
   )
 
@@ -1021,7 +1034,9 @@ def lowered_as_tpu_kernel(
     tiling: Tiling | None = None,
     opt_level: OptLevel | None = None,
 ) -> Callable[..., Any]:
-  device_type = _get_device_type(lowered_module)
+  seen_core_types = _get_core_types(lowered_module)
+  has_tc_func = _TC_CORE_TYPE in seen_core_types
+  has_sc_func = bool(_SC_CORE_TYPES & seen_core_types)
   ctx = lowered_module.context
   with ctx, lowered_module.operation.location as _:
     module_op = lowered_module.operation.clone(ip=False)
@@ -1031,7 +1046,7 @@ def lowered_as_tpu_kernel(
     # We hardcode a specific version both here and below, since this path is
     # only used by some internal tests that don't need serialization, but we do
     # need a concrete version on the module.
-    current_ir_version = 20
+    current_ir_version = 22
     try:
       pipeline = PassManager.parse(
           "builtin.module(mosaic-serde{serialize=true"
@@ -1060,7 +1075,8 @@ def lowered_as_tpu_kernel(
       allow_input_fusion=allow_input_fusion,
       internal_scratch_in_bytes=internal_scratch_in_bytes,
       collective_id=collective_id,
-      device_type=device_type,
+      has_tc_func=has_tc_func,
+      has_sc_func=has_sc_func,
       serialization_format=serialization_format,
       has_custom_barrier=has_custom_barrier,
       has_communication=has_communication,

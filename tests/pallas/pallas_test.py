@@ -34,6 +34,7 @@ from jax._src import dtypes
 from jax._src import hijax
 from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
+from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
 from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
@@ -702,6 +703,29 @@ class PallasCallTest(ptu.PallasTPUTest):
       result = add_one(x)
       np.testing.assert_array_equal(result, x + 1.)
 
+  def test_pallas_call_fori_loop_over_refs_under_disable_jit(self):
+    if jtu.test_device_matches(["tpu"]) and not self.INTERPRET:
+      self.skipTest("TODO: error on TPU")
+
+    @functools.partial(
+        self.pallas_call, out_shape=jax.ShapeDtypeStruct((), jnp.int32),
+    )
+    def sum_range(n_ref, o_ref):
+      o_ref[...] = 0
+      def body(i, o_ref):
+        o_ref[...] += i
+        return o_ref
+      lax.fori_loop(0, n_ref[...], body, o_ref)
+
+    n = jnp.array(5, dtype=jnp.int32)
+
+    result = sum_range(n)
+    self.assertEqual(result, 10)
+
+    with jax.disable_jit():
+      result = sum_range(n)
+      self.assertEqual(result, 10)
+
   @parameterized.parameters(
       ("float32", None),
       ("float32", jax.lax.Precision.DEFAULT),
@@ -723,8 +747,34 @@ class PallasCallTest(ptu.PallasTPUTest):
       ("bfloat16", jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
   )
   def test_dot_precision(self, dtype, precision):
-    if not jtu.test_device_matches(["gpu"]):
-      self.skipTest("`DotAlgorithmPreset` only supported on GPU.")
+    if not jtu.test_device_matches(["gpu", "tpu"]):
+      self.skipTest("`DotAlgorithmPreset` only supported on GPU and TPU.")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and dtype == "bfloat16"
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest("bf16 matmul operands require TPU v4 or newer.")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and isinstance(precision, jax.lax.DotAlgorithmPreset)
+        and precision
+        not in (
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+        )
+    ):
+      self.skipTest(f"{precision} is not supported on TPU.")
+    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    if (
+        jtu.test_device_matches(["tpu"])
+        and precision == jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9
+        and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"))
+    ):
+      self.skipTest(
+          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
+      )
 
     @functools.partial(
         self.pallas_call,
@@ -3126,6 +3176,17 @@ class PallasDeviceIdTest(jtu.JaxTestCase):
 
     with self.assertRaises(ValueError):
       pallas_primitives.canonicalize_device_id({"x": 0, ("x",): 1})
+
+  def test_abstract_ref_union_update_preserves_leaf_kinds(self):
+    from jax._src import core
+    from jax._src.pallas import core as pallas_core
+
+    sa = core.ShapedArray((4,), jnp.float32)
+    a = jax.ref.AbstractRef(sa, kind=core.RefKind(grad=False))
+    b = jax.ref.AbstractRef(sa)
+    union = pallas_core.AbstractRefUnion(((a,), (b,)))
+    self.assertEqual(union.update(), union)
+    self.assertEqual(union.update_weak_type(False), union)
 
 
 if __name__ == "__main__":

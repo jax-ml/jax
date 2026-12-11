@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import builtins
 from collections import Counter, defaultdict, deque, namedtuple
 from collections.abc import (Callable, Collection, Hashable, Iterable, Iterator,
                              Sequence, MutableSet, MutableMapping)
@@ -55,7 +56,7 @@ from jax._src.util import (safe_zip, safe_map, curry, tuple_insert,
                            tuple_delete, cache, HashableWrapper,
                            weakref_lru_cache, partition_list, StrictABCMeta,
                            foreach, weakref_cache_key_types, set_module,
-                           weak_value_interner, immutable)
+                           weak_value_interner, immutable, pprint_bytes)
 import jax._src.pretty_printer as pp
 from jax._src.named_sharding import NamedSharding, get_replicated_axes
 from jax._src import named_sharding as ns
@@ -574,23 +575,52 @@ def is_literalable(x: Any) -> bool:
       return not np.ndim(x)
   return False
 
-def is_hoistable(val: Any) -> bool:
-  return (not isinstance(val, Tracer) and
-          np.ndim(val) > 0 and
-          getattr(val, "nbytes", 4) > config.embedded_constants_max_bytes.value)
+def _find_first_use_loc(jaxpr: Jaxpr, var: Var) -> str | None:
+  for eqn in jaxpr.eqns:
+    if var in eqn.invars:
+      loc = source_info_util.summarize(eqn.source_info)
+      if loc:
+        return loc
+      break
+  if jaxpr.debug_info and jaxpr.debug_info.func_src_info:
+    return jaxpr.debug_info.func_src_info
+  return None
 
-@partial(weakref_lru_cache, trace_context_in_key=False)
+def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
+  if isinstance(val, Tracer) or np.ndim(val) == 0:
+    return False
+  nbytes = getattr(val, "nbytes", 4)
+  max_allowed = config.allowed_constants_max_bytes.value
+  if max_allowed >= 0 and nbytes > max_allowed:
+    loc = _find_first_use_loc(jaxpr, var)
+    loc_msg = f" First used at:\n  {loc}" if loc is not None else ""
+    raise ValueError(
+        f"Constant of size {nbytes} bytes ({pprint_bytes(nbytes)}) exceeds "
+        f"jax_allowed_constants_max_bytes limit of {max_allowed} bytes ({pprint_bytes(max_allowed)})."
+        f"{loc_msg}"
+    )
+  max_embedded = config.embedded_constants_max_bytes.value
+  if max_embedded < 0:
+    return False
+  return nbytes > max_embedded
+
+@partial(weakref_lru_cache,
+         trace_context_in_key=(
+             lambda: (config.embedded_constants_max_bytes.value,
+                      config.allowed_constants_max_bytes.value,
+                      config.use_simplified_jaxpr_constants.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
-  # The non-scalar constants in jaxpr.consts, in the entire Jaxpr,
-  # uniquified by id. These will be hoisted as const arguments to the functions
-  # in which they appear.
+  # The non-scalar constants in jaxpr.consts, to be hoisted as const arguments
+  # in the entire Jaxpr, uniquified by id.
   # See https://docs.jax.dev/en/latest/internals/constants.html
-  if not config.use_simplified_jaxpr_constants.value:
+  if (not config.use_simplified_jaxpr_constants.value or
+      (config.embedded_constants_max_bytes.value < 0 and
+       config.allowed_constants_max_bytes.value < 0)):
     return []
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
 
   for c, var in zip(jaxpr.consts, jaxpr.constvars):
-    if is_hoistable(c):
+    if is_hoistable(c, var, jaxpr):
       consts_by_id[id(c)] = (c, var.aval)
 
   for eqn in jaxpr.eqns:
@@ -1870,7 +1900,7 @@ def valid_jaxtype(x) -> bool:
   except TypeError:
     return False
   else:
-    if hasattr(aval, "dtype") and aval.dtype == dtypes.string_dtype:
+    if hasattr(aval, "dtype") and dtypes.is_string_or_bytes_dtype(aval.dtype):
       return False
     else:
       return True
@@ -2519,7 +2549,7 @@ class ShapedArray(AbstractValue):
         self.shape, dtype, self.weak_type, sharding, ct_mat, self.memory_space,
         self.layout)
 
-  def _len(self, ignored_tracer):
+  def _len(self, ignored_tracer, /):
     try:
       return self.shape[0]
     except IndexError as err:
@@ -2829,7 +2859,7 @@ class bint(dtypes.ExtendedDType):
   bound: int
 
   @property
-  def type(self) -> type:
+  def type(self) -> builtins.type:
     return dtypes.extended
 
   @property
@@ -2912,8 +2942,28 @@ class InternalMutableArrayEffect(effects.Effect):
 array_ref_effect = internal_mutable_array_effect = InternalMutableArrayEffect()
 effects.control_flow_allowed_effects.add_type(InternalMutableArrayEffect)
 effects.remat_allowed_effects.add_type(InternalMutableArrayEffect)
-def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
-            pin: bool = False):
+@dataclass(frozen=True)
+class RefKind:
+  grad: bool = True
+  reread: bool = False
+
+  def __repr__(self) -> str:
+    args = ([*([] if self.grad else ['grad=False']),
+             *(['reread=True'] if self.reread else [])])
+    return f"RefKind({', '.join(args)})"
+
+def _normalize_ref_kind(kind: Any) -> RefKind:
+  if kind is None:
+    return RefKind()
+  if isinstance(kind, RefKind):
+    return kind
+  if kind == 'no_grad_no_remat':
+    return RefKind(grad=False)
+  raise ValueError(f"Unsupported Ref kind: {kind!r}")
+
+def new_ref(init_val: Any, *, memory_space: Any = None,
+            grad: bool = True, reread: bool = False, pin: bool = False,
+            kind: Any = None):
   """Create a mutable array reference with initial value ``init_val``.
 
   For more discussion, see the `Ref guide`_.
@@ -2922,16 +2972,27 @@ def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
     init_val: A :class:`jax.Array` representing the initial state
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
-    kind: An optional string indicating the mutation semantics under
-      rematerialization.
+    grad: If False, the Ref carries no derivatives (operations on it stop
+      gradients and no tangent Ref is allocated).
+    reread: If True, promises nothing writes the Ref during or between a
+      rematted computation's forward and backward passes, allowing ``jax.remat``
+      to re-read the live Ref instead of saving an entry snapshot.
     pin: Whether to lower the ref to a pinned buffer in HLO.
+    kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
+      ``grad=False``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
 
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
-  return ref_p.bind(init_val, memory_space=memory_space, kind=kind, pin=pin)
+  if kind is not None:
+    if not grad or reread:
+      raise ValueError("Cannot pass `kind` together with `grad` or `reread`.")
+    ref_kind = _normalize_ref_kind(kind)
+  else:
+    ref_kind = RefKind(bool(grad), bool(reread))
+  return ref_p.bind(init_val, memory_space=memory_space, kind=ref_kind, pin=pin)
 ref_p = Primitive('new_ref')
 ref_p.is_effectful = lambda params: True
 ref_p.ref_primitive = True
@@ -2941,8 +3002,10 @@ ref_p.is_high = lambda aval, *, memory_space, kind, pin: aval.is_high
 def _ref_to_lojax(init_val, *, memory_space, kind, pin):
   from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   val_ty = typeof(init_val)
-  hival_of_refs = val_ty.raise_val(*map(new_ref, val_ty.lower_val(init_val)))
-  return Ref(AbstractRef(val_ty), hival_of_refs)
+  mk = partial(ref_p.bind, memory_space=memory_space, kind=kind, pin=pin)
+  hival_of_refs = val_ty.raise_val(*map(mk, val_ty.lower_val(init_val)))
+  return Ref(AbstractRef(val_ty, memory_space=memory_space, kind=kind),
+             hival_of_refs)
 ref_p.to_lojax = _ref_to_lojax
 
 @ref_p.def_effectful_abstract_eval
@@ -3426,6 +3489,17 @@ def dim_constant(ct: int):
 
 def dim_value_aval() -> AbstractValue:
   return ShapedArray((), dim_value_dtype(), weak_type=True, sharding=None)
+
+# ------------------- Partitioning -------------------
+
+@dataclass(frozen=True, slots=True)
+class PartitioningRule:
+  in_collective: Callable | None = None
+  out_collective: Callable | None = None
+  per_shard_params: dict[str, Any] | None = None
+
+collective_rules: dict[Primitive, Callable[..., Any]] = {}
+
 
 # ------------------- Call -------------------
 

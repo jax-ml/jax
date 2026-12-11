@@ -24,7 +24,7 @@ jobs:
     if: github.repository_owner == 'jax-ml'
     runs-on: linux-x86-n4-64
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:ea67e8453d8b09c2ba48853da5e79efef4b65804b4a48dfae4b4da89ffd38405 # ml-build container (based on Ubuntu 22.04)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ml-build container (based on Ubuntu 22.04)
     strategy:
       fail-fast: false
     defaults:
@@ -130,6 +130,7 @@ jobs:
           EOF
 
           # Build JAX and run tests
+          bazel_status=0
           bazel test \
               --repo_env=HERMETIC_PYTHON_VERSION=3.14 \
               --verbose_failures \
@@ -146,4 +147,17 @@ jobs:
               --config=tsan_shared \
               --test_tag_filters=-notsan \
               --run_under=//tests/config:oss_tsan_wrapper_sh \
-              //tests:cpu_tests
+              --remote_download_regex='.*test\.xml$' \
+              //tests:cpu_tests || bazel_status=$?
+
+          ci/utilities/collect_bazel_test_xmls.sh test-artifacts || true
+
+          exit "${bazel_status}"
+      - name: Upload test artifacts
+        if: always()
+        continue-on-error: true
+        uses: ./jax/.github/actions/upload-test-artifacts
+        with:
+          test-artifacts-dir: jax/test-artifacts
+          artifact-name: bazel-test-artifacts-tsan-py3.14t
+          custom_json: '{"python": "3.14t", "enable-x64": true}'

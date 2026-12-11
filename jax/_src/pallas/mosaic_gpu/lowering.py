@@ -343,6 +343,70 @@ def _run_state_resource_estimator(
   return _estimate_resources(ctx, jaxpr)
 
 
+def _smem_ref_bytes(ref: state_types.AbstractRef) -> int:
+  ref_bits = math.prod(ref.shape) * dtypes.itemsize_bits(ref.dtype)
+  if ref_bits % 8:
+    raise ValueError(
+        "Only byte-aligned shapes are supported. Got shape:"
+        f" {ref.dtype}{ref.shape}"
+    )
+  return ref_bits // 8
+
+
+def _smem_ref_union_layout(
+    aval: pallas_core.AbstractRefUnion,
+) -> tuple[int, tuple[int, ...]]:
+  union_bytes = 0
+  offsets: list[int] = []
+  for ref_group in aval.refs:
+    byte_offset = 0
+    for ref in jax.tree.leaves(ref_group):
+      # Make sure that the start of each ref is aligned with `SMEM_ALIGNMENT`.
+      byte_offset = gpu_core.align_to(byte_offset, gpu_core.SMEM_ALIGNMENT)
+      offsets.append(byte_offset)
+      byte_offset += _smem_ref_bytes(ref)
+    union_bytes = max(union_bytes, byte_offset)
+  return union_bytes, tuple(offsets)
+
+
+def _tmem_cols_for_ref(ref: gpu_core.AbstractTMEMRef) -> int:
+  # Refs with leading batch dimensions are collapsed to 2D in TMEM (see
+  # `CollapseLeadingBatchDimensionsTransform`), so we compute the column count
+  # on the collapsed shape.
+  shape = ref.shape
+  if len(shape) > 2:
+    shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
+  assert ref.layout is not None
+  return ref.layout.cols_in_shape(shape, dtypes.itemsize_bits(ref.dtype))
+
+
+def _tmem_ref_union_layout(
+    aval: pallas_core.AbstractRefUnion,
+) -> tuple[int, bool, tuple[int, ...]]:
+  """Returns `(total_cols, collective, member_col_offsets)` for a TMEM union."""
+  union_cols = 0
+  offsets: list[int] = []
+  collective: bool | None = None
+  for ref_group in aval.refs:
+    col_offset = 0
+    for ref in jax.tree.leaves(ref_group):
+      assert isinstance(ref, gpu_core.AbstractTMEMRef)
+      if collective is None:
+        collective = ref.collective
+      elif ref.collective != collective:
+        raise ValueError(
+            "Some aliased TMEM references are collective and some are not."
+        )
+      col_offset = gpu_core.align_to(col_offset, gpu_core.TMEM_COL_ALIGNMENT)
+      offsets.append(col_offset)
+      col_offset += _tmem_cols_for_ref(ref)
+    union_cols = max(
+        union_cols, gpu_core.align_to(col_offset, gpu_core.TMEM_COL_ALIGNMENT)
+    )
+  assert collective is not None
+  return union_cols, collective, tuple(offsets)
+
+
 @_register_resource_estimator(primitives.run_scoped_p)
 def _run_scoped_resource_estimator(
     ctx: ResourceEstimatorContext,
@@ -360,6 +424,21 @@ def _run_scoped_resource_estimator(
   for v, transforms in zip(jaxpr.invars, ref_transforms):
     aval = v.aval
     assert isinstance(aval, state_types.AbstractRef)
+    if isinstance(aval, pallas_core.AbstractRefUnion):
+      if aval.memory_space == gpu_core.TMEM:
+        cols_used, is_collective, _ = _tmem_ref_union_layout(aval)
+        if is_collective:
+          rs += Resources(tmem_collective_scratch_cols=cols_used)
+        else:
+          rs += Resources(tmem_scratch_cols=cols_used)
+      elif aval.memory_space == gpu_core.SMEM:
+        smem_bytes, _ = _smem_ref_union_layout(aval)
+        rs += Resources(smem_scratch_bytes=smem_bytes)
+      else:
+        raise NotImplementedError(
+            f"Unsupported memory space for RefUnion: {aval.memory_space}"
+        )
+      continue
     if isinstance(aval.dtype, gpu_core.BarrierType):
       barrier = _get_barrier(aval, ctx.arrival_multiplier)
       rs += Resources(barrier_counts=collections.Counter([barrier]))
@@ -370,24 +449,18 @@ def _run_scoped_resource_estimator(
       continue
     if aval.memory_space == gpu_core.TMEM:
       # Estimate columns used.
-      if isinstance(aval, gpu_core.AbstractRefUnion):
-        # `AbstractRefUnion` is canonicalized to a 2D `(128, max_cols)` shape at
-        # creation time, even when wrapping nD refs.
-        assert len(aval.shape) == 2 and aval.shape[0] == 128
-        cols_used = aval.shape[1]
-      else:
-        physical_aval = cast(
-            state_types.AbstractRef,
-            state_types.transform_type(transforms, aval),
+      physical_aval = cast(
+          state_types.AbstractRef,
+          state_types.transform_type(transforms, aval),
+      )
+      if len(physical_aval.shape) != 2:
+        raise ValueError(
+            f"TMEM allocations must be 2D. Got {physical_aval.shape}"
         )
-        if len(physical_aval.shape) != 2:
-          raise ValueError(
-              f"TMEM allocations must be 2D. Got {physical_aval.shape}"
-          )
-        # pyrefly: ignore[missing-attribute]
-        cols_used = aval.layout.cols_in_shape(
-            physical_aval.shape, dtypes.itemsize_bits(aval.dtype)
-        )
+      # pyrefly: ignore[missing-attribute]
+      cols_used = aval.layout.cols_in_shape(
+          physical_aval.shape, dtypes.itemsize_bits(aval.dtype)
+      )
       if aval.collective:  # pyrefly: ignore[missing-attribute]
         rs += Resources(tmem_collective_scratch_cols=cols_used)
       else:
@@ -447,7 +520,7 @@ AnyBarrierRef = (
 )
 ScratchTransforms = (
     Sequence[state_types.Transform]
-    | dict[gpu_core.ExtractAliasedRef, Sequence[state_types.Transform]]
+    | dict[pallas_core.ExtractAliasedRef, Sequence[state_types.Transform]]
 )
 
 
@@ -967,7 +1040,9 @@ def lower_jaxpr_to_module(
       in_shapes=tuple(
           _to_physical_shape(s) for s in (*in_shapes, *scoped_semaphores_shape)
       ),
-      out_shape=(*out_shapes, *scoped_semaphores_shape),
+      out_shape=tuple(
+          _to_physical_shape(s) for s in (*out_shapes, *scoped_semaphores_shape)
+      ),
       inout_shape=(),
       smem_scratch_shape=scratch_buffers,
       lowering_semantics=lowering_semantics,
@@ -1342,43 +1417,41 @@ def _extract_aliased_ref(
   # Ref there, updating the transforms.
   match transforms:
     case (
-        gpu_core.ExtractAliasedRef(dtype, transformed_shape, offset, alias_group_idx, layout) as t,
+        pallas_core.ExtractAliasedRef(alias_group_idx, idx) as t,
         *other_transforms,
     ):
+      assert isinstance(ref_aval, pallas_core.AbstractRefUnion)
+      if ref_aval.memory_space == gpu_core.TMEM:
+        _, _, offsets = _tmem_ref_union_layout(ref_aval)
+      elif ref_aval.memory_space == gpu_core.SMEM:
+        _, offsets = _smem_ref_union_layout(ref_aval)
+      else:
+        raise NotImplementedError("Unsupported memory space.")
+      offset = offsets[idx]
       ref_aval = t.transform_type(ref_aval)
-      mlir_dtype = mgpu_utils.dtype_to_ir_type(dtype)
+      mlir_dtype = mgpu_utils.dtype_to_ir_type(ref_aval.dtype)
       if isinstance(ref, tcgen05.TMEMRef):
-        assert layout is not None
+        assert isinstance(ref_aval, gpu_core.AbstractTMEMRef)
+        assert ref_aval.layout is not None
         physical_shape = cast(
             state_types.AbstractRef,
             state_types.transform_type(scratch_transforms, ref_aval),
         ).shape
-        if ref.shape[0] != physical_shape[0]:
-          raise ValueError(
-              "TMEM aliasing only supported for Refs with the same first"
-              f" dimension, got {ref.shape[0]} != {physical_shape[0]}."
-          )
         address = arith_dialect.addi(ref.address, _i32_constant(offset))
         ref = tcgen05.TMEMRef(
             address=address,
             shape=cast(tuple[int, int], physical_shape),
             dtype=mlir_dtype,
-            layout=layout,
+            layout=ref_aval.layout,
         )
       else:
         assert isinstance(ref, ir.Value)  # make pyrefly happy
         input_ref_ty = ir.MemRefType(ref.type)
         if input_ref_ty.memory_space == mgpu_utils.smem():
-          assert layout is None
-          ref_bits = math.prod(transformed_shape) * mgpu_utils.bitwidth(
-              mlir_dtype
-          )
-          if ref_bits % 8:
-            raise NotImplementedError("Only byte-aligned bitcasts are supported.")
           assert offset % gpu_core.SMEM_ALIGNMENT == 0
 
           ref_ty = ir.MemRefType.get(
-              transformed_shape, mlir_dtype, memory_space=mgpu_utils.smem()
+              ref_aval.shape, mlir_dtype, memory_space=mgpu_utils.smem()
           )
           if lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
             if not isinstance(ref.owner, mgpu.dialect.SliceSMEMOp):
@@ -1444,8 +1517,9 @@ def _extract_aliased_ref(
           i64 = ir.IntegerType.get_signless(64)
           slice_op.attributes["alias_id"] = ir.IntegerAttr.get(i64, alias_id)
           ref = slice_op.result
-          assert layout is not None
-          layout_attr = mgpu.layouts.to_layout_attr(layout)
+          assert isinstance(ref_aval, gpu_core.AbstractTMEMRef)
+          assert ref_aval.layout is not None
+          layout_attr = mgpu.layouts.to_layout_attr(ref_aval.layout)
           ref = mgpu.dialect.tmem_layout_cast(ref, layout_attr)
         else:
           raise NotImplementedError("Unsupported memory space.")
@@ -1675,7 +1749,10 @@ def _handle_transforms[T: (ir.Value, tcgen05.TMEMRef)](
 ) -> tuple[T, state_types.AbstractRef, Sequence[state_types.Transform]]:
   scratch_transforms = ctx.module_ctx.scratch_transforms.get(ref, ())
   if isinstance(scratch_transforms, dict):
-    assert isinstance(transforms[0], gpu_core.ExtractAliasedRef)
+    if not transforms or not isinstance(
+        transforms[0], pallas_core.ExtractAliasedRef
+    ):
+      raise ValueError("RefUnion must be unpacked before use.")
     scratch_transforms = scratch_transforms[transforms[0]]
 
   # Before we handle other transforms, we resolve any possible leading
@@ -2551,6 +2628,38 @@ def _binary_op_lowering_rule(ctx: LoweringRuleContext, x, y, *, impl, out_dtype=
   return impl(x, y)
 
 
+def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  [out_aval] = ctx.avals_out
+  if out_dtype is not None:
+    ir_out_dtype = mgpu_utils.dtype_to_ir_type(out_aval.dtype)
+    x_aval, y_aval = ctx.avals_in
+    x_dtype, y_dtype = x_aval.dtype, y_aval.dtype
+    if not isinstance(x, mgpu.FragmentedArray) and x_aval.weak_type:
+      x = _ensure_fa(x, out_aval.dtype)
+      x_dtype = out_aval.dtype
+    if not isinstance(y, mgpu.FragmentedArray) and y_aval.weak_type:
+      y = _ensure_fa(y, out_aval.dtype)
+      y_dtype = out_aval.dtype
+    if (
+        x_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(x_dtype) == ir_out_dtype
+    ) or (
+        y_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(y_dtype) == ir_out_dtype
+    ):
+      # We raise for the case where we loose the signedness and out_dtype is
+      # defined.
+      raise NotImplementedError(
+          f"lax.mul with mixed dtypes ({x_dtype}, {y_dtype}) ->"
+          f" {out_aval.dtype} is not supported."
+      )
+  else:
+    ir_out_dtype = None
+  return _binary_op_lowering_rule(
+      ctx, x, y, impl=partial(fa.mul, out_dtype=ir_out_dtype)
+  )
+
+
 def _div(x, y):
   return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
 
@@ -2559,7 +2668,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
   mosaic_lowering_rules[semantics].update({
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
-    lax.mul_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x * y),
+    lax.mul_p: _mul_lowering_rule,
     lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
@@ -2611,10 +2720,52 @@ def _binary_op_lowering_rule_wg(
     )
 
 
+def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  [out_aval] = ctx.avals_out
+  f_impl = arith_dialect.mulf
+  if out_dtype is not None:
+    x_aval, y_aval = ctx.avals_in
+    if not isinstance(x, ir.Value) and x_aval.weak_type:
+      x = _ensure_ir_value(x, out_aval.dtype)
+      x_aval = x_aval.update(dtype=out_aval.dtype, weak_type=False)
+    if not isinstance(y, ir.Value) and y_aval.weak_type:
+      y = _ensure_ir_value(y, out_aval.dtype)
+      y_aval = y_aval.update(dtype=out_aval.dtype, weak_type=False)
+    ctx = ctx.replace(avals_in=(x_aval, y_aval))
+    if x_aval.dtype != out_aval.dtype or y_aval.dtype != out_aval.dtype:
+      if (
+          not out_aval.shape
+          or not jnp.issubdtype(x_aval.dtype, jnp.floating)
+          or not jnp.issubdtype(y_aval.dtype, jnp.floating)
+          or not jnp.issubdtype(out_aval.dtype, jnp.floating)
+      ):
+        raise NotImplementedError(
+            f"lax.mul with mixed dtypes ({x_aval.dtype}, {y_aval.dtype}) ->"
+            f" {out_aval.dtype} is not supported."
+        )
+      # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+      if (mulf := getattr(mgpu.dialect, "mulf", None)) is None:
+        raise NotImplementedError(
+            "lax.mul with mixed dtypes in Warpgroup lowering requires"
+            " jaxlib >= 0.12.2."
+        )
+      out_ty = ir.VectorType.get(
+          out_aval.shape, mgpu_utils.dtype_to_ir_type(out_aval.dtype)
+      )
+      f_impl = partial(mulf, out_ty)
+  return _binary_op_lowering_rule_wg(
+      ctx,
+      x,
+      y,
+      si_impl=arith_dialect.muli,
+      ui_impl=arith_dialect.muli,
+      f_impl=f_impl,
+  )
+
+
 for op, si_impl, ui_impl, f_impl in [
     (lax.add_p, arith_dialect.addi, arith_dialect.addi, arith_dialect.addf),
     (lax.sub_p, arith_dialect.subi, arith_dialect.subi, arith_dialect.subf),
-    (lax.mul_p, arith_dialect.muli, arith_dialect.muli, arith_dialect.mulf),
     (
         lax.div_p,
         arith_dialect.divsi,
@@ -2646,6 +2797,9 @@ for op, si_impl, ui_impl, f_impl in [
   )
   mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][op] = rule
   mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][op] = rule
+
+mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
 
 
 def _binary_boolean_op_lowering_rule_wg(
@@ -3533,6 +3687,7 @@ def _run_scoped_lowering_rule(
         continue
       if (
           isinstance(aval, state_types.AbstractRef)
+          and not isinstance(aval, pallas_core.AbstractRefUnion)
           and aval.memory_space == gpu_core.GMEM
           and jnp.issubdtype(aval.dtype, pallas_core.semaphore)
       ):
@@ -3554,6 +3709,42 @@ def _run_scoped_lowering_rule(
             " run_scoped if you intend all threads to share the same"
             f" allocation (currently collective_axes={collective_axes})."
         )
+      if isinstance(aval, pallas_core.AbstractRefUnion):
+        # Despite its name, `flatten_ref_union` preserves each ref group's
+        # PyTree structure (for `AbstractRefUnion._iter`).
+        extracted_refs = jax.tree.leaves(
+            pallas_core.flatten_ref_union(aval),
+            is_leaf=lambda x: isinstance(x, pallas_core.TransformedRef),
+        )
+        union_transforms = {}
+        for r, t in zip(extracted_refs, transform):
+          (extract,) = r.transforms
+          assert isinstance(extract, pallas_core.ExtractAliasedRef)
+          union_transforms[extract] = t
+        if aval.memory_space == gpu_core.SMEM:
+          smem_bytes, _ = _smem_ref_union_layout(aval)
+          input_ref = alloc_stack.enter_context(
+              ctx.module_ctx.scratch_view(
+                  jax.ShapeDtypeStruct((smem_bytes,), jnp.int8),
+                  transforms=union_transforms,
+              )
+          )
+        elif aval.memory_space == gpu_core.TMEM:
+          max_cols, _, _ = _tmem_ref_union_layout(aval)
+          input_ref = alloc_stack.enter_context(
+              ctx.module_ctx.alloc_tmem(
+                  jax.ShapeDtypeStruct((128, max_cols), jnp.int32),
+                  layout=tcgen05.tmem_default_layout(packing=1),
+                  transforms=union_transforms,
+              )
+          )
+        else:
+          raise NotImplementedError(
+              f"Unsupported memory space for RefUnion: {aval.memory_space}"
+          )
+        input_refs.append(input_ref)
+        should_discharge.append(False)
+        continue
       if isinstance(aval.dtype, gpu_core.BarrierType):
         barrier = _get_barrier(aval, ctx.estimator_ctx.arrival_multiplier)
         barrier_ctx = ctx.module_ctx.reserve_barrier(barrier)
@@ -3567,19 +3758,6 @@ def _run_scoped_lowering_rule(
         should_discharge.append(False)
         continue
 
-      if isinstance(aval, gpu_core.AbstractRefUnion):
-        # Despite its name, `flatten_ref_union` preserves each ref group's
-        # PyTree structure (for `AbstractRefUnion._iter`).
-        extracted_refs = jax.tree.leaves(
-            gpu_core.flatten_ref_union(aval),
-            is_leaf=lambda x: isinstance(x, pallas_core.TransformedRef),
-        )
-        union_transforms = {}
-        for r, t in zip(extracted_refs, transform):
-          (extract,) = r.transforms
-          assert isinstance(extract, gpu_core.ExtractAliasedRef)
-          union_transforms[extract] = t
-        transform = union_transforms
       if aval.memory_space == gpu_core.SMEM:
         input_ref = alloc_stack.enter_context(
             ctx.module_ctx.scratch_view(
@@ -3748,7 +3926,7 @@ def _lower_jaxpr_to_for_loop(
     consts,
     *args,
     has_loop_index: bool,
-    unroll: int | None = None,
+    unroll: int = 1,
 ):
   _consts_avals, arg_avals = util.split_list(ctx.avals_in, [len(consts)])
   arg_avals = arg_avals[has_loop_index:]
@@ -3771,19 +3949,15 @@ def _lower_jaxpr_to_for_loop(
         for a, v, av in zip(is_acc, vals, avals)
     ]
 
-  def loop(base_loop_index, body_args):
+  def const(v: int) -> ir.Value:
+    return _ir_constant(v, start.type)
+
+  def unroll_body(base_idx: ir.Value, body_args, num_steps: int):
     outs = body_args
-    if unroll is not None:
-      base_loop_index = arith_dialect.muli(
-          base_loop_index, _ir_constant(unroll, start.type)
-      )
-    base_loop_index = arith_dialect.addi(base_loop_index, start)
-    for step in range(unroll or 1):
+    for step in range(num_steps):
       if has_loop_index:
-        loop_index = arith_dialect.addi(
-            base_loop_index, _ir_constant(step, start.type)
-        )
-        jaxpr_args = [*consts, loop_index, *outs]
+        idx = arith_dialect.addi(base_idx, const(step)) if step else base_idx
+        jaxpr_args = [*consts, idx, *outs]
       else:
         jaxpr_args = [*consts, *outs]
       outs = lower_jaxpr_to_mosaic_gpu(
@@ -3791,27 +3965,40 @@ def _lower_jaxpr_to_for_loop(
       )
     return as_values(outs, out_avals)
 
-  if unroll is not None:
-    if not isinstance(length, int):
+  if isinstance(length, ir.Value):
+    if unroll != 1:
       raise NotImplementedError(
-          "``length`` must be an integer when ``unroll` is specified, got"
+          "``length`` must be an integer when ``unroll`` is specified, got"
           f" {length}"
       )
-    if length % unroll:
-      # TODO(slebedev): Emit an epilogue taking care of the remaining steps.
-      raise NotImplementedError(
-          f"``unroll`` must divide ``length``, got {unroll=} and {length=}"
-      )
-    if unroll == length:
-      # Special-case: the loop is fully unrolled.
-      return loop(_ir_constant(0, start.type), as_values(args, arg_avals))
-    return mgpu.fori(
-        _ir_constant(length // unroll, start.type), as_values(args, arg_avals)
-    )(loop).results
+    trip_count = length
+    main_steps = remainder = 0
+  elif unroll == 0 or length // unroll <= 1:
+    trip_count = None
+    main_steps = 0
+    remainder = length
   else:
-    if not isinstance(length, ir.Value):
-      length = _ir_constant(length, start.type)
-    return mgpu.fori(length, as_values(args, arg_avals))(loop).results
+    num_trips, remainder = divmod(length, unroll)
+    trip_count = const(num_trips)
+    main_steps = num_trips * unroll
+
+  carry = as_values(args, arg_avals)
+  if trip_count is not None:
+    def main_loop(i, body_args):
+      base_idx = start
+      if has_loop_index:
+        if unroll > 1:
+          i = arith_dialect.muli(i, const(unroll))
+        base_idx = arith_dialect.addi(start, i)
+      return unroll_body(base_idx, body_args, unroll)
+
+    carry = mgpu.fori(trip_count, carry)(main_loop).results
+
+  if remainder:
+    if has_loop_index and main_steps:
+      start = arith_dialect.addi(start, const(main_steps))
+    carry = unroll_body(start, carry, remainder)
+  return carry
 
 
 @register_lowering_rule(lax.scan_p, mgpu.LoweringSemantics.Lane)
@@ -4655,9 +4842,19 @@ def _delay_lowering(ctx: LoweringRuleContext, nanos):
 
 
 @register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Lane)
-@register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Warpgroup)
 def _reshard_lowering_rule(
     ctx, x, dst_sharding, concrete_mesh, reduction_order
 ):
-  del ctx, dst_sharding, concrete_mesh
+  del ctx, dst_sharding, concrete_mesh, reduction_order
+  return x
+
+
+@register_lowering_rule(pjit.reshard_p, mgpu.LoweringSemantics.Warpgroup)
+def _reshard_lowering_rule_wg(
+    ctx, x, dst_sharding, concrete_mesh, reduction_order
+):
+  del dst_sharding, concrete_mesh, reduction_order
+  if not isinstance(x, ir.Value):
+    [x_aval] = ctx.avals_in
+    return _ensure_ir_value(x, x_aval.dtype)
   return x

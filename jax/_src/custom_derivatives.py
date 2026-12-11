@@ -39,6 +39,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.tree_util import (
     tree_flatten, tree_unflatten, tree_map, treedef_is_leaf, treedef_tuple,
     register_pytree_node_class, tree_leaves, tree_flatten_with_path,
@@ -450,9 +451,18 @@ def _custom_jvp_vjp_call_lowering(ctx: mlir.LoweringRuleContext, *args,
                                    outer_traceback=ctx.traceback)
   ctx.set_tokens_out(tokens)
   return out
-mlir.register_lowering(
-    custom_jvp_call_p, _custom_jvp_vjp_call_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(custom_jvp_call_p, _custom_jvp_vjp_call_lowering)
+
+
+def _custom_jvp_vjp_call_partition_rule(
+    in_avals, out_avals, *, call_jaxpr: core.Jaxpr, **params):
+  del in_avals, out_avals, params
+  def partition(*args):
+    return core.eval_jaxpr_p.bind(
+        *args, call_jaxpr=pxla.partition_jaxpr(call_jaxpr))
+  return partition
+core.collective_rules[custom_jvp_call_p] = _custom_jvp_vjp_call_partition_rule
+
 
 def _custom_jvp_call_transpose_fancy(cts, *args, call_jaxpr, **_):
   return ad.backward_pass3(call_jaxpr, False, call_jaxpr.consts, args, cts)
@@ -1244,8 +1254,8 @@ class _PrependCtsBwdWithAccums(ad.CustomBwdWithAccums):
 custom_vjp_call_p = CustomVJPCallPrimitive('custom_vjp_call')
 # TODO(phawkins,mattjj): make this primitive cacheable.
 mlir.register_lowering(
-    custom_vjp_call_p, _custom_jvp_vjp_call_lowering, cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None)
+    custom_vjp_call_p, _custom_jvp_vjp_call_lowering, cacheable=False)
+core.collective_rules[custom_vjp_call_p] = _custom_jvp_vjp_call_partition_rule
 
 def _custom_vjp_call_typecheck(_, *in_avals, call_jaxpr, **kwargs):
   core.check_distinct_refs(custom_vjp_call_p, in_avals)
@@ -1949,8 +1959,9 @@ linear_call_p.def_abstract_eval(_linear_call_abstract_eval)
 ad.primitive_jvps[linear_call_p] = _linear_call_jvp_rule
 ad.primitive_transposes[linear_call_p] = _linear_call_transpose_rule
 mlir.register_lowering(
-    linear_call_p, mlir.lower_fun(_linear_call_impl, multiple_results=True),
-    shard_map_collective_rule=lambda *_, **__: None)
+    linear_call_p, mlir.lower_fun(_linear_call_impl, multiple_results=True))
+core.collective_rules[linear_call_p] = mlir.partition_fun(
+    _linear_call_impl, multiple_results=True)
 
 
 # A stageable primitive that fails when evaluated
@@ -2260,8 +2271,9 @@ remat_opt_p.to_lojax = _remat_opt_to_lojax
 remat_opt_p.def_impl(_remat_opt_impl)
 remat_opt_p.def_effectful_abstract_eval(_remat_opt_abstract_eval)
 mlir.register_lowering(
-    remat_opt_p, mlir.lower_fun(_remat_opt_impl, multiple_results=True),
-    shard_map_collective_rule=lambda *_, **__: None)
+    remat_opt_p, mlir.lower_fun(_remat_opt_impl, multiple_results=True))
+core.collective_rules[remat_opt_p] = mlir.partition_fun(
+    _remat_opt_impl, multiple_results=True)
 
 
 batching.fancy_primitive_batchers[remat_opt_p] = _remat_opt_vmap

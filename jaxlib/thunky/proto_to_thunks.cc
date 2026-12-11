@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <vector>
 
@@ -47,7 +48,7 @@ absl::Status RebaseBufferAllocations(
     absl::Span<const BufferAllocation::Slice> operand_slices) {
   return ForEachBufferSlice(thunk, [&](auto* slice) {
     int64_t idx = slice->buffer_allocation_index();
-    if (idx >= 0 && idx < static_cast<int64_t>(operand_slices.size())) {
+    if (idx >= 0 && idx < std::ssize(operand_slices)) {
       const BufferAllocation::Slice& base = operand_slices[idx];
       slice->set_buffer_allocation_index(base.allocation()->index());
       slice->set_offset(base.offset() + slice->offset());
@@ -195,12 +196,17 @@ absl::StatusOr<ThunkSequence> LowerGpuExecutableProtoToThunkSequence(
     AssignThunkInfoRecursively(tp, make_thunk_info);
   }
 
-  return DeserializeThunkSequenceProto(
-      seq_proto, buffer_allocations,
-      /*hlo_module=*/nullptr,
-      gpu_compute_capability.IsRocm() ? "ROCM" : "CUDA",
-      gpu_compute_capability,
-      /*gpu_topology=*/std::nullopt);
+  const char* platform_name = "CUDA";
+  if (gpu_compute_capability.IsRocm()) {
+    platform_name = "ROCM";
+  } else if (gpu_compute_capability.IsOneAPI()) {
+    platform_name = "ONEAPI";
+  }
+
+  return DeserializeThunkSequenceProto(seq_proto, buffer_allocations,
+                                       /*hlo_module=*/nullptr, platform_name,
+                                       gpu_compute_capability,
+                                       /*gpu_topology=*/std::nullopt);
 }
 
 }  // namespace xla::gpu

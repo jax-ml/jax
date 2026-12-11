@@ -26,10 +26,10 @@ import scipy.special as osp_special
 
 import jax
 import jax.numpy as jnp
+from jax._src import config
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
-from jax._src.lib import jaxlib_extension_version
 from jax._src.scipy import special as special_internal
 from jax.scipy import special as lsp_special
 
@@ -69,11 +69,18 @@ JAX_SPECIAL_FUNCTION_RECORDS = [
         "betainc", 3, float_dtypes, jtu.rand_positive, False
     ),
     op_record(
+        "betaincinv", 3, float_dtypes,
+        functools.partial(jtu.rand_uniform, low=0.2, high=0.9), False
+    ),
+    op_record(
         "boxcox", 2, float_dtypes, jtu.rand_positive, True
     ),
     op_record(
         "boxcox1p", 2, float_dtypes,
         functools.partial(jtu.rand_uniform, low=-0.5, high=5.0), True
+    ),
+    op_record(
+        "cosm1", 1, float_dtypes, jtu.rand_default, True
     ),
     op_record(
         "gamma", 1, float_dtypes, jtu.rand_default, True
@@ -350,8 +357,6 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
   @jtu.sample_product(dtype=float_dtypes)
   @jax.numpy_dtype_promotion('standard')  # polygamma mixes int n with float x.
   def testZetaLargeQ(self, dtype):
-    if jaxlib_extension_version < 510:
-      self.skipTest("Requires jaxlib_extension_version >= 510")
     # Regression test for https://github.com/jax-ml/jax/issues/38637,
     # https://github.com/jax-ml/jax/issues/38608 and
     # https://github.com/jax-ml/jax/issues/41366.
@@ -364,6 +369,16 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self.assertAllClose(lsp_special.zeta(x, q), expected, rtol=rtol)
     self.assertAllClose(lsp_special.polygamma(np.array([1, 2]), q[:2]),
                         np.zeros(2, dtype))
+
+  @jtu.sample_product(dtype=float_dtypes)
+  def testPochLargeZ(self, dtype):
+    # gamma(z) and gamma(z + m) overflow for these z, but poch(z, m) does not.
+    z = np.array([40., 200., 171., 1e3, 1e5, 1e5], dtype=dtype)
+    m = np.array([2., 2., 1., -3., 0.5, -0.5], dtype=dtype)
+    expected = osp_special.poch(z.astype(np.float64), m.astype(np.float64))
+    rtol = {np.float32: 1e-5, np.float64: 1e-12}
+    self.assertAllClose(lsp_special.poch(z, m), expected.astype(dtype),
+                        rtol=rtol)
 
   def testWofzAccuracy(self):
     # Verify wofz agrees with scipy over the full complex plane (float32).
@@ -545,15 +560,22 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     dtype = jnp.zeros(0).dtype  # default float dtype.
     finfo = jnp.finfo(dtype)
     big = finfo.max / 4  # p * log(p) overflows for p this large.
+    # Include (3 * big, 2 * big) so p + q = 1.25 * finfo.max > finfo.max inside
+    # the 0.5 < p / q < 2 near-one branch (catches p + q overflow and TPU FTZ).
     args_maker = lambda: [
-        np.array([2 ** 20 * (1 + finfo.eps), big, big], dtype=dtype),
-        np.array([2 ** 20, big, big / 2], dtype=dtype),
+        np.array([2 ** 20 * (1 + finfo.eps), big, big, 3 * big], dtype=dtype),
+        np.array([2 ** 20, big, big / 2, 2 * big], dtype=dtype),
     ]
     if op == "rel_entr":
       expected_fn = osp_special.rel_entr
     else:
       expected_fn = lambda p, q: np.array(
-          [0.5 * 2 ** 20 * finfo.eps ** 2, 0.0, big * (np.log(2.0) - 0.5)],
+          [
+              0.5 * 2 ** 20 * finfo.eps ** 2,
+              0.0,
+              big * (np.log(2.0) - 0.5),
+              big * (3.0 * np.log(1.5) - 1.0),
+          ],
           dtype=dtype,
       )
     lax_op = getattr(lsp_special, op)
@@ -577,6 +599,48 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
           else np.float64(7.972806512934917e15)
       )
       self.assertAllClose(lax_op(p64, q64), expected64, atol=0, rtol=1e-15)
+
+      if op == "kl_div":
+        # Verify full float64 precision across the entire near-one regime
+        # (including near |u| = 0.049 where a 5-term Taylor series loses ~8
+        # digits, and near the 0.5 and 2.0 branch boundaries).
+        q_vals = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+        p_vals = np.array(
+            [1.049, 0.951, 1.3, 0.7, 1.999, 0.501], dtype=np.float64
+        )
+        expected = np.array(
+            [
+                0.0011813585554539658,
+                0.0012206031686538463,
+                0.04107354380773838,
+                0.050327539242887354,
+                0.38560146398100786,
+                0.1527342618734666,
+            ],
+            dtype=np.float64,
+        )
+        self.assertAllClose(
+            lax_op(p_vals, q_vals), expected, atol=0, rtol=1e-15
+        )
+    if op == "kl_div":
+      # Verify non-negativity and accuracy in bfloat16/float16 near 0.5 < p/q < 2,
+      # including p + q > finfo.max.
+      for low_dtype in (jnp.bfloat16, jnp.float16):
+        low_big = float(jnp.finfo(low_dtype).max) / 4.0
+        q_low = jnp.array(
+            [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0 * low_big], dtype=low_dtype
+        )
+        p_low = jnp.array(
+            [1.06, 0.94, 1.008, 0.992, 1.99, 0.51, 3.0 * low_big],
+            dtype=low_dtype,
+        )
+        vals = jax.jit(lax_op)(p_low, q_low)
+        self.assertTrue(bool(jnp.all(vals >= 0)))
+        ref = osp_special.kl_div(
+            np.asarray(p_low, dtype=np.float64),
+            np.asarray(q_low, dtype=np.float64),
+        ).astype(low_dtype)
+        self.assertAllClose(vals, ref, atol=0, rtol=2e-2)
 
   @jtu.sample_product(
       op=["rel_entr", "kl_div"],
@@ -842,6 +906,180 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self._CheckAgainstNumpy(osp_special.betainc, lsp_special.betainc, args_maker, rtol=rtol)
     self._CompileAndCheck(lsp_special.betainc, args_maker, rtol=rtol)
 
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testBetaIncInvAccuracy(self, dtype):
+    # Checks a grid that spans the tails of the distribution, for parameters
+    # for which lax.betainc is accurate.
+    finfo = jnp.finfo(dtype)
+    if dtype == np.float64:
+      a = np.logspace(-1.5, 2, 8)
+    else:
+      a = np.logspace(-1, 1, 8)
+    y = np.concatenate([
+        np.logspace(-20, -1, 8),
+        np.linspace(0.1, 0.9, 9)[1:-1],
+        1 - np.logspace(-1, np.log10(finfo.eps), 8),
+    ])
+    a, b, y = (v.astype(dtype).ravel() for v in np.meshgrid(a, a, y))
+    expected = osp_special.betaincinv(
+        a.astype(np.float64), b.astype(np.float64), y.astype(np.float64))
+    # Skip points whose result underflows in `dtype`.
+    keep = expected > 1e3 * float(finfo.tiny)
+    a, b, y = a[keep], b[keep], y[keep]
+    args_maker = lambda: [a, b, y]
+    if jtu.test_device_matches(["cpu"]):
+      rtol = {dtypes.bfloat16: 1e-2, np.float16: 1e-3, np.float32: 1e-4,
+              np.float64: 1e-11}
+    else:
+      rtol = {dtypes.bfloat16: 1e-2, np.float16: 1e-3, np.float32: 1e-2,
+              np.float64: 1e-9}
+    self._CheckAgainstNumpy(
+        lambda a, b, y: osp_special.betaincinv(
+            a.astype(np.float64), b.astype(np.float64), y.astype(np.float64)),
+        lsp_special.betaincinv, args_maker, check_dtypes=False, atol=0,
+        rtol=rtol)
+    self._CompileAndCheck(lsp_special.betaincinv, args_maker, rtol=rtol)
+
+  @jtu.sample_product(dtype=[np.float32, np.float64])
+  def testBetaIncInvRoundTrip(self, dtype):
+    if not config.enable_x64.value and dtype == np.float64:
+      self.skipTest("float64 requires jax_enable_x64.")
+    rng = jtu.rand_uniform(self.rng(), low=0.0, high=1.0)
+    # b >= 1 so that the density, which multiplies the rounding error of x in the
+    # error of betainc(a, b, x), is bounded as x approaches 1.
+    a = jtu.rand_uniform(self.rng(), low=0.3, high=8.0)((200,), dtype)
+    b = jtu.rand_uniform(self.rng(), low=1.0, high=8.0)((200,), dtype)
+    y = rng((200,), dtype)
+    x = lsp_special.betaincinv(a, b, y)
+    self.assertTrue(np.all((x >= 0) & (x <= 1)))
+    tol = {
+        np.float32: 1e-3 if jtu.test_device_matches(["tpu"]) else 1e-5,
+        np.float64: 1e-12,
+    }[dtype]
+    self.assertAllClose(lsp_special.betainc(a, b, x), y, atol=tol, rtol=tol)
+
+  def testBetaIncInvSpecialValues(self):
+    dtype = dtypes.default_float_dtype()
+    nan = np.nan
+    inf = np.inf
+    # (a, b, y, expected)
+    cases = [
+        (2.0, 3.0, 0.0, 0.0),
+        (2.0, 3.0, 1.0, 1.0),
+        (0.5, 0.5, 0.5, 0.5),
+        (1.0, 1.0, 0.3, 0.3),  # Uniform distribution.
+        (1.0, 2.0, 0.75, 0.5),  # 1 - sqrt(1 - y).
+        (2.0, 1.0, 0.25, 0.5),  # sqrt(y).
+        (2.0, 3.0, -0.1, nan),
+        (2.0, 3.0, 1.1, nan),
+        (2.0, 3.0, nan, nan),
+        (nan, 3.0, 0.5, nan),
+        (2.0, nan, 0.5, nan),
+        (0.0, 3.0, 0.5, nan),
+        (2.0, 0.0, 0.5, nan),
+        (-1.0, 3.0, 0.5, nan),
+        (2.0, -1.0, 0.5, nan),
+        (0.0, 3.0, 0.0, nan),
+        (2.0, 3.0, -inf, nan),
+        (2.0, 3.0, inf, nan),
+        # Infinite parameters, like scipy.
+        (inf, 1.0, 0.5, 1.0),
+        (1.0, inf, 0.5, 0.0),
+        (inf, 2.0, 0.5, nan),
+        (2.0, inf, 0.5, nan),
+        (inf, inf, 0.5, nan),
+        (inf, 2.0, 0.0, 0.0),
+        (inf, 2.0, 1.0, 1.0),
+        (2.0, inf, 0.0, 0.0),
+        (2.0, inf, 1.0, 1.0),
+    ]
+    a, b, y, expected = (np.array(v, dtype=dtype) for v in zip(*cases))
+    args_maker = lambda: [a, b, y]
+    rtol = 1e-3 if jtu.test_device_matches(["tpu"]) else 1e-5
+    self._CheckAgainstNumpy(
+        lambda a, b, y: expected, lsp_special.betaincinv, args_maker, rtol=rtol)
+    self._CompileAndCheck(lsp_special.betaincinv, args_maker, rtol=rtol)
+
+  def testBetaIncInvUnderflow(self):
+    # The result is 0 if it is smaller than the smallest normal number.
+    dtype = dtypes.default_float_dtype()
+    fi = jnp.finfo(dtype)
+    a = np.array([0.01, 0.01, 1.0, 5.0, 1e4, 5.0], dtype=dtype)
+    b = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 2.0], dtype=dtype)
+    y = np.array([fi.tiny, 1e-10] + [fi.tiny] * 4, dtype=dtype)
+    x = lsp_special.betaincinv(a, b, y)
+    self.assertArraysEqual(x[:2], np.zeros(2, dtype=dtype))
+    # betainc(a, 1, x) = x^a, so x = y^(1 / a), and betainc(5, 2, x) =
+    # 6 x^5 - 5 x^6, so x ~= (y / 6)^(1 / 5). The roots are normal, but the tail
+    # that is evaluated underflows on one side of them: above the root of
+    # (1e4, 1), which is near 1, and below that of (5, 2), where the initial
+    # approximation is.
+    expected = y[2:] ** (1 / a[2:]) / np.array([1.0, 1.0, 1.0, 6.0 ** 0.2],
+                                               dtype=dtype)
+    self.assertAllClose(x[2:], expected, rtol=1e-4, atol=0)
+
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testBetaIncInvGrads(self, dtype):
+    a = np.array([0.5, 1.0, 1.7, 5.0, 12.0, 0.3, 2.0], dtype=dtype)
+    b = np.array([0.7, 1.0, 3.0, 2.0, 12.0, 4.0, 0.9], dtype=dtype)
+    y = np.array([0.6, 0.2, 0.5, 0.8, 0.9, 0.05, 0.3], dtype=dtype)
+    tol = {dtypes.bfloat16: 2e-1, np.float16: 1e-1, np.float32: 5e-2,
+           np.float64: 1e-5}
+    eps = {dtypes.bfloat16: 1e-1, np.float16: 1e-2, np.float32: 1e-3,
+           np.float64: 1e-6}[dtype]
+    f = lambda y: lsp_special.betaincinv(a, b, y)
+    jtu.check_grads(f, (y,), order=1, modes=["fwd", "rev"],
+                    atol=tol, rtol=tol, eps=eps)
+    if dtype == np.float64:
+      # Finite differences of lower precision JVPs are too noisy for order 2.
+      jtu.check_grads(f, (y,), order=2, modes=["fwd", "rev"],
+                      atol=tol, rtol=tol, eps=eps)
+    # Implicit function theorem: dx/dy = 1 / pdf(x).
+    x = lsp_special.betaincinv(a, b, y)
+    pdf = jax.vmap(jax.grad(lsp_special.betainc, argnums=2))(a, b, x)
+    dx_dy = jax.jvp(f, (y,), (np.ones_like(y),))[1]
+    self.assertAllClose(dx_dy, 1 / pdf, rtol=10 * tol[dtype], atol=0)
+
+  def testBetaIncInvGradsAtEndpoints(self):
+    # dx/dy = 1 / pdf(x), which is the limit at y = 0 and y = 1.
+    a = jnp.array([0.5, 1.0, 2.0, 0.5, 2.0, 2.0])
+    b = jnp.array([2.0, 3.0, 2.5, 2.0, 1.0, 0.5])
+    y = jnp.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    dy = jax.grad(lambda y: lsp_special.betaincinv(a, b, y).sum())(y)
+    # At x = 0: 0 for a < 1, 1 / b for a = 1, inf for a > 1. At x = 1: the same
+    # with a and b swapped, 0 for b < 1, 1 / a for b = 1, inf for b > 1.
+    expected = jnp.array([0.0, 1.0 / 3.0, np.inf, np.inf, 0.5, 0.0])
+    self.assertAllClose(dy, expected.astype(dy.dtype))
+
+  def testBetaIncInvNoGradsInAAndB(self):
+    a, b, y = jnp.array(2.0), jnp.array(3.0), jnp.array(0.4)
+    msg = "Betaincinv gradient with respect to a and b not supported."
+    with self.assertRaisesRegex(ValueError, msg):
+      jax.grad(lsp_special.betaincinv, argnums=0)(a, b, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      jax.grad(lsp_special.betaincinv, argnums=1)(a, b, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      jax.jvp(lsp_special.betaincinv, (a, b, y), (a, b, y))
+    # The gradient with respect to y alone works.
+    self.assertTrue(np.isfinite(jax.grad(lsp_special.betaincinv, argnums=2)(a, b, y)))
+
+  @jtu.sample_product(dtype=float_dtypes)
+  def testBetaIncInvResultDoesNotDependOnBatch(self, dtype):
+    # Each element should stop iterating once it has converged, so the result
+    # for an element must not depend on the other elements in the batch.
+    n = 20
+    a = jtu.rand_uniform(self.rng(), low=0.3, high=10.)((n,), dtype)
+    b = jtu.rand_uniform(self.rng(), low=0.3, high=10.)((n,), dtype)
+    y = jtu.rand_uniform(self.rng(), low=0.001, high=0.999)((n,), dtype)
+    betaincinv = jax.jit(lsp_special.betaincinv)
+    expected = np.concatenate(
+        [betaincinv(a[i:i + 1], b[i:i + 1], y[i:i + 1]) for i in range(n)])
+    rtol = {dtypes.bfloat16: 1e-2, np.float16: 2e-3, np.float32: 1e-6,
+            np.float64: 1e-14}
+    self.assertAllClose(betaincinv(a, b, y), expected, rtol=rtol, atol=0)
+    self.assertAllClose(jax.vmap(betaincinv)(a, b, y), expected, rtol=rtol,
+                        atol=0)
+
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp2f1SpecialCases(self, dtype):
     eps = np.finfo(dtype).eps
@@ -892,6 +1130,48 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
       jax.vmap(special_internal._hyp2f1_digamma_transform)(
           a_dbg, b_dbg, c_dbg, x_dbg, log_gamma_ratio, sgn_gamma_ratio
       )
+
+  @parameterized.parameters(
+      (np.float16, 4000.0, 2.0, 1e-4),
+      (np.float32, 1e8, 2e8, 1e-4),
+      (np.float32, np.inf, 2.0, 1e-4),
+  )
+  def testHyp2f1LargeATerminates(self, dtype, a, c, x):
+    # The terminating-series branch is evaluated for every input, so its loop
+    # must not use a floating-point counter: once |a| exceeds the largest
+    # integer the dtype counts exactly, `i + 1 == i` and the loop never ends.
+    args = [np.array(v, dtype=dtype) for v in (a, 1.0, c, x)]
+    out = lsp_special.hyp2f1(*args)
+    self.assertEqual(out.dtype, dtype)
+    self.assertAllClose(jax.jit(lsp_special.hyp2f1)(*args), out)
+
+  @parameterized.parameters(
+      (np.float16, 4000, 1e-4, 5e-3),
+      (np.float32, 40000, 1e-5, 1e-4),
+  )
+  def testHyp2f1TerminatingLargeA(self, dtype, n, x, rtol):
+    # a = -n selects the terminating series itself. Past 2048 a float16 loop
+    # counter stops advancing, so the float16 case never returned before.
+    # 2F1(-n, 1; 2; x) = (1 - (1 - x)**(n + 1)) / ((n + 1) * x).
+    args = [np.array(v, dtype=dtype) for v in (-n, 1.0, 2.0, x)]
+    x64 = np.float64(args[3])
+    expected = (1 - (1 - x64) ** (n + 1)) / ((n + 1) * x64)
+    for fn in (lsp_special.hyp2f1, jax.jit(lsp_special.hyp2f1)):
+      self.assertAllClose(fn(*args), np.array(expected, dtype=dtype),
+                          rtol=rtol, atol=0)
+
+  def testHyp2f1TerminatingNearNegativeInteger(self):
+    # a is within the integer tolerance of -1, so the series has two terms;
+    # truncating |a| to an int instead of rounding it would drop the second.
+    args = [np.array(v, dtype=np.float32) for v in (-1.0 + 1e-6, 1.0, 2.0, 0.5)]
+    self.assertAllClose(lsp_special.hyp2f1(*args), np.float32(0.75), rtol=1e-5)
+
+  def testHyp2f1TerminatingTooLongIsNan(self):
+    # A terminating series longer than int32 can count is not computed. Its
+    # trip count must not wrap around to zero terms and return 1.0 instead
+    # (the exact value is ~0.9985).
+    args = [np.array(v, dtype=np.float32) for v in (-3e9, 1.0, 2.0, 1e-12)]
+    self.assertTrue(np.isnan(lsp_special.hyp2f1(*args)))
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp2f1ParameterDerivatives(self, dtype):
@@ -2942,6 +3222,263 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         atol=tol,
         rtol=tol,
     )
+
+  @jtu.sample_product(dtype=float_dtypes)
+  @jax.numpy_dtype_promotion("standard")
+  def test_owens_t_h_zero(self, dtype):
+    a = np.array([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0], dtype=dtype)
+    actual = lsp_special.owens_t(dtype(0.0), a)
+    self.assertAllClose(
+        actual,
+        osp_special.owens_t(0.0, a.astype(np.float64)),
+        check_dtypes=False,
+        rtol=2 * np.finfo(dtype).eps,
+        atol=0,
+    )
+    self.assertAllClose(
+        actual[1::2],
+        np.array([-0.125, 0.0, 0.125]),
+        check_dtypes=False,
+        rtol=0,
+        atol=0,
+    )
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testCosm1(self, dtype):
+    udt = np.dtype(f"u{np.dtype(dtype).itemsize}")
+    finfo = jnp.finfo(dtype)
+    tiny = float(finfo.tiny)
+
+    # Test small values (where cos(x) - 1 suffers catastrophic cancellation)
+    # and moderate/large values away from non-zero multiples of 2*pi against
+    # scipy.special.cosm1.
+    if dtype == np.float64:
+      pos = np.array([
+          1e-150, 1e-100, 1e-50, 1e-20, 1e-12, 1e-8, 1e-5, 1e-3, 1e-1,
+          0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 1e-14
+    elif dtype == np.float32:
+      pos = np.array([
+          1e-18, 1e-15, 1e-12, 1e-8, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1,
+          0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 1e-5
+    elif dtype == np.float16:
+      pos = np.array([
+          1e-3, 1e-2, 0.1, 0.5, 0.785, 1.0, np.pi / 2, 2.0, np.pi, 4.0, 10.0,
+          100.0,
+      ], dtype=dtype)
+      rtol = 1e-2
+    else:  # bfloat16
+      pos = np.array([
+          1e-18, 1e-15, 1e-10, 1e-5, 1e-3, 1e-2, 0.1, 0.5, 0.785, 1.0,
+          np.pi / 2, 2.0, np.pi, 4.0, 10.0, 100.0,
+      ], dtype=dtype)
+      rtol = 2e-2
+    x = np.concatenate([np.array([0.0, -0.0], dtype=dtype), pos, -pos])
+    actual = lsp_special.cosm1(x)
+    expected = osp_special.cosm1(x.astype(np.float64)).astype(dtype)
+    self.assertDtypesMatch(actual, expected)
+    self.assertAllClose(actual, expected, rtol=rtol, atol=0)
+
+    # Near non-zero multiples of 2*pi, scipy.special.cosm1 falls back to
+    # cos(x) - 1 and loses precision; verify JAX remains accurate against
+    # the half-angle identity evaluated in float64.
+    two_pi_mults = np.array(
+        [2 * np.pi, -2 * np.pi, 4 * np.pi, -4 * np.pi, 100 * np.pi],
+        dtype=dtype,
+    )
+    two_pi_actual = lsp_special.cosm1(two_pi_mults)
+    s64 = np.sin(0.5 * two_pi_mults.astype(np.float64))
+    two_pi_expected = ((-2.0 * s64) * s64).astype(dtype)
+    self.assertAllClose(two_pi_actual, two_pi_expected, rtol=rtol, atol=0)
+
+    # Exact +0.0 at x = +-0.0.
+    zeros_in = np.array([0.0, -0.0], dtype=dtype)
+    zeros_out = np.asarray(lsp_special.cosm1(zeros_in))
+    self.assertDtypesMatch(zeros_out, zeros_in)
+    self.assertArraysEqual(
+        zeros_out.view(udt), np.array([0.0, 0.0], dtype=dtype).view(udt)
+    )
+
+    # Non-finite inputs return NaN.
+    non_finite = lsp_special.cosm1(
+        np.array([np.inf, -np.inf, np.nan], dtype=dtype)
+    )
+    self.assertTrue(np.all(np.isnan(np.asarray(non_finite))))
+
+    # Even symmetry, range [-2, 0], and FTZ boundary protection across finite
+    # inputs including tiny, underflow boundary, multiples of pi/2*pi, and fmax.
+    special_pos = np.array([
+        tiny,
+        math.sqrt(2.0 * tiny),
+        math.sqrt(3.0 * tiny),
+        math.sqrt(4.0 * tiny),
+        1e-4,
+        0.25,
+        math.pi / 4.0,
+        math.pi / 2.0,
+        math.pi,
+        2.0 * math.pi,
+        4.0 * math.pi,
+        100.0,
+        float(finfo.max),
+    ], dtype=dtype)
+    pos_out = np.asarray(lsp_special.cosm1(special_pos))
+    neg_out = np.asarray(lsp_special.cosm1(-special_pos))
+    self.assertArraysEqual(neg_out.view(udt), pos_out.view(udt))
+    self.assertTrue(np.all((pos_out >= -2.0) & (pos_out <= 0.0)))
+    # For |x| >= sqrt(3 * tiny), |cosm1(x)| is strictly above tiny (even after
+    # rounding to narrow dtypes) and must not flush to zero under FTZ.
+    self.assertTrue(
+        np.all(
+            pos_out[special_pos >= np.dtype(dtype).type(math.sqrt(3.0 * tiny))]
+            < 0.0
+        )
+    )
+
+    # Empty array preserves shape and dtype.
+    empty = np.empty((0,), dtype=dtype)
+    empty_out = lsp_special.cosm1(empty)
+    self.assertEqual(empty_out.shape, (0,))
+    self.assertEqual(empty_out.dtype, dtype)
+
+  def testCosm1DtypePromotionAndComplex(self):
+    # Integer, unsigned, and bool inputs promote to float matching jnp.cos.
+    for in_arr in [
+        np.array([0, 1, -2, 3], dtype=np.int32),
+        np.array([0, 1, 2, 3], dtype=np.uint8),
+        np.array([0, 1, 2, 3], dtype=np.uint32),
+        np.array([False, True], dtype=np.bool_),
+    ]:
+      out = lsp_special.cosm1(in_arr)
+      expected_dtype = jnp.cos(in_arr).dtype
+      self.assertEqual(out.dtype, expected_dtype)
+      self.assertAllClose(
+          out,
+          osp_special.cosm1(in_arr.astype(np.float64)).astype(expected_dtype),
+          rtol=1e-5,
+          atol=0,
+      )
+
+    # Weak-typed Python scalars under strict dtype promotion.
+    with jax.numpy_dtype_promotion("strict"):
+      for scalar in (0.5, 1):
+        out = lsp_special.cosm1(scalar)
+        self.assertEqual(out.dtype, jnp.cos(scalar).dtype)
+        self.assertAllClose(
+            out,
+            np.asarray(osp_special.cosm1(float(scalar)), dtype=out.dtype),
+            rtol=1e-5,
+            atol=0,
+        )
+
+    # Complex inputs are rejected (matching scipy.special.cosm1).
+    for complex_dtype in jtu.dtypes.complex:
+      with self.assertRaisesRegex(ValueError, "complex"):
+        lsp_special.cosm1(complex_dtype(1.0 + 1.0j))
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testCosm1Grads(self, dtype):
+    udt = np.dtype(f"u{np.dtype(dtype).itemsize}")
+    finfo = jnp.finfo(dtype)
+    tiny = float(finfo.tiny)
+
+    if dtype in (np.float32, np.float64):
+      x = np.array([-2.5, -0.5, 0.0, 0.25, 1.5, 3.0], dtype=dtype)
+      tol = 1e-2 if dtype == np.float32 else 1e-5
+      jtu.check_grads(
+          lsp_special.cosm1,
+          (x,),
+          order=2,
+          modes=["fwd", "rev"],
+          atol=tol,
+          rtol=tol,
+      )
+
+    grad_fn = jax.jit(jax.grad(lsp_special.cosm1))
+    hess_fn = jax.jit(jax.hessian(lsp_special.cosm1))
+    d3_fn = jax.jit(jax.grad(jax.grad(jax.grad(lsp_special.cosm1))))
+    jvp_fn = jax.jit(lambda x, t: jax.jvp(lsp_special.cosm1, (x,), (t,)))
+
+    # At +-0.0: d1 == -+0.0 (matching jnp.cos), d2 == -1, d3 == +-0.0.
+    for z, expected_d1, expected_d3 in (
+        (0.0, -0.0, 0.0),
+        (-0.0, 0.0, -0.0),
+    ):
+      xz = jnp.array(z, dtype=dtype)
+      self.assertArraysEqual(
+          np.asarray(grad_fn(xz)).view(udt),
+          np.array(expected_d1, dtype=dtype).view(udt),
+      )
+      self.assertEqual(float(hess_fn(xz)), -1.0)
+      self.assertArraysEqual(
+          np.asarray(d3_fn(xz)).view(udt),
+          np.array(expected_d3, dtype=dtype).view(udt),
+      )
+
+    # Verify exact 1st, 2nd, and 3rd derivatives (-sin(x), -cos(x), sin(x)),
+    # including at tiny x and x = pi/2 (no cancellation in 2nd deriv).
+    pts = [
+        tiny,
+        math.sqrt(tiny),
+        1e-4,
+        0.25,
+        math.pi / 4.0,
+        math.pi / 2.0,
+        math.pi,
+        2.0 * math.pi,
+        10.0,
+    ]
+    all_pts = jnp.array([*pts, *(-v for v in pts)], dtype=dtype)
+    d1 = np.asarray(jax.jit(jax.vmap(grad_fn))(all_pts))
+    d2 = np.asarray(jax.jit(jax.vmap(hess_fn))(all_pts))
+    d3 = np.asarray(jax.jit(jax.vmap(d3_fn))(all_pts))
+    if dtype in (dtypes.bfloat16, np.float16):
+      # Narrow floats evaluate and differentiate internally in float32; compare
+      # against float32 sin/cos cast back to dtype (exact and portable to ARM
+      # where sin(f32(+-2^-126)) flushes to +-0.0).
+      pts32 = all_pts.astype(jnp.float32)
+      self.assertAllClose(
+          d1, np.asarray((-jnp.sin(pts32)).astype(dtype)), rtol=0, atol=0
+      )
+      self.assertAllClose(
+          d2, np.asarray((-jnp.cos(pts32)).astype(dtype)), rtol=0, atol=0
+      )
+      self.assertAllClose(
+          d3, np.asarray(jnp.sin(pts32).astype(dtype)), rtol=0, atol=0
+      )
+    else:
+      self.assertAllClose(d1, np.asarray(-jnp.sin(all_pts)), rtol=0, atol=0)
+      self.assertAllClose(d2, np.asarray(-jnp.cos(all_pts)), rtol=0, atol=0)
+      self.assertAllClose(d3, np.asarray(jnp.sin(all_pts)), rtol=0, atol=0)
+
+    # Finite inputs must not trigger NaNs/Infs in forward or reverse mode.
+    finite_probe = jnp.array(
+        [0.0, -0.0, tiny, -tiny, 1.0, float(finfo.max), -float(finfo.max)],
+        dtype=dtype,
+    )
+    with jax.debug_nans(True), jax.debug_infs(True):
+      _ = jax.jit(lsp_special.cosm1)(finite_probe)
+      _ = jvp_fn(finite_probe, jnp.ones_like(finite_probe))
+      _ = jax.jit(jax.vmap(grad_fn))(finite_probe)
+      _ = jax.jit(jax.vmap(hess_fn))(finite_probe)
+      _ = jax.jit(jax.vmap(d3_fn))(finite_probe)
+
+    # Non-finite derivatives return NaN (matching jnp.cos), including concrete
+    # zero tangents, while symbolic-zero AD wrt unrelated args stays finite.
+    sym_grad = jax.jit(
+        jax.grad(lambda a, b: lsp_special.cosm1(a) + b, argnums=1)
+    )
+    for v in (np.inf, -np.inf, np.nan):
+      xv = jnp.array(v, dtype=dtype)
+      self.assertTrue(np.isnan(float(grad_fn(xv))))
+      self.assertTrue(np.isnan(float(hess_fn(xv))))
+      primal, tangent = jvp_fn(xv, jnp.array(0.0, dtype=dtype))
+      self.assertTrue(np.isnan(float(primal)))
+      self.assertTrue(np.isnan(float(tangent)))
+      self.assertEqual(float(sym_grad(xv, jnp.array(1.0, dtype=dtype))), 1.0)
 
 
 if __name__ == "__main__":

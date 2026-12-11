@@ -64,6 +64,8 @@ def _add_jaxvals_to_lojax(hi_x, hi_y):
   assert core.typematch(lo_x, lo_y), (lo_x, lo_y)
   return aval.raise_val(add_jaxvals_p.bind(lo_x, lo_y))
 add_jaxvals_p.to_lojax = _add_jaxvals_to_lojax  # type: ignore
+core.collective_rules[add_jaxvals_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def zeros_like_aval(aval: core.AbstractValue) -> Array:
   from jax._src.hijax import HiType  # pyrefly: ignore[missing-import]
@@ -118,6 +120,8 @@ def _stop_gradient_impl[T](x: T) -> T:
 stop_gradient_p : Primitive = Primitive('stop_gradient')
 stop_gradient_p.def_impl(_stop_gradient_impl)
 stop_gradient_p.def_abstract_eval(lambda x: x)
+core.collective_rules[stop_gradient_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 # User-facing version of `Zero`

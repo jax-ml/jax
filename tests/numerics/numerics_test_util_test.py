@@ -102,13 +102,9 @@ class UlpDiffTest(jtu.JaxTestCase):
     )
 
     for ftz, expected in [(True, expected_ftz), (False, expected_no_ftz)]:
-      _, top_k = util.eval_ulp_stats(
-          x_arr,
-          x_arr,
-          y_arr,
-          dtype,
-          ftz=ftz,
-          k=len(cases),
+      signed_ulps = util.ulp_diff(x_arr, y_arr, dtype, ftz=ftz)
+      _, top_k = util.ulp_stats_from_signed_ulps(
+          (x_arr,), x_arr, signed_ulps, k=len(cases)
       )
       self.assertAlmostEqual(top_k[0][0], float(np.max(expected)))
 
@@ -125,8 +121,9 @@ class UlpDiffTest(jtu.JaxTestCase):
     )
     ref = np.full(64, 1.5, dtype=np.float64)
 
-    counts_dict, top_k = util.eval_ulp_stats(
-        comp, comp, ref, dtype, ftz=False, k=5
+    signed_ulps = util.ulp_diff(comp, ref, dtype, ftz=False)
+    counts_dict, top_k = util.ulp_stats_from_signed_ulps(
+        (comp,), comp, signed_ulps, k=5
     )
     self.assertEqual(
         counts_dict,
@@ -167,12 +164,12 @@ class UlpDiffTest(jtu.JaxTestCase):
     ]
     self.assertEqual(labels, expected)
 
-  def test_eval_ulp_stats_large_k_fallback(self):
+  def test_ulp_stats_large_k(self):
     n = 16384 * 20
     x = np.ones(n, dtype=np.float32)
-    ref = np.ones(n, dtype=np.float64)
-    counts_dict, top_k = util.eval_ulp_stats(
-        x, x, ref, jnp.float32, ftz=True, k=20000
+    signed_ulps = np.zeros(n, dtype=np.float64)
+    counts_dict, top_k = util.ulp_stats_from_signed_ulps(
+        (x,), x, signed_ulps, k=20000
     )
     self.assertEqual(counts_dict, {"0 ULP": n})
     self.assertLen(top_k, 20000)
@@ -185,12 +182,12 @@ class UlpDiffTest(jtu.JaxTestCase):
           jnp.signbit(x) & (x == 0.0), jnp.asarray(0.0, dtype=x.dtype), x
       )
 
+    identity_err = util.mpmath_reference(lambda x: x, lambda x: x)
     with self.assertRaises(AssertionError) as ctx:
       util.check_unary_precision(
           self,
           bad_neg_zero,
-          lambda x: x,
-          lambda x: x,
+          identity_err,
           jnp.float16,
       )
     self.assertIn("Signed zero mismatch", str(ctx.exception))
@@ -199,16 +196,14 @@ class UlpDiffTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         bad_neg_zero,
-        lambda x: x,
-        lambda x: x,
+        identity_err,
         jnp.float16,
         check_signed_zeros=False,
     )
     util.check_unary_precision(
         self,
         bad_neg_zero,
-        lambda x: x,
-        lambda x: x,
+        identity_err,
         jnp.float16,
         check_signed_zeros=[(jtu.device_under_test(), {f16: False})],
     )
@@ -225,12 +220,66 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           bad_f64_subnormal_ftz,
-          lambda x: x,
-          lambda x: x,
+          identity_err,
           jnp.float64,
           input_ftz=True,
       )
     self.assertIn("Signed zero mismatch", str(ctx_f64.exception))
+
+    # Returning +0.0 when a negative nonzero reference underflows a narrow dtype
+    # to -0.0 must also be caught (because ref has dtype, not float64).
+    with self.assertRaises(AssertionError) as ctx_udf:
+      util.check_unary_precision(
+          self,
+          jax.jit(lambda x: jnp.zeros_like(x)),
+          util.float64_reference(lambda x: np.full_like(x, -1e-50)),
+          jnp.float32,
+          bounds=np.inf,
+          max_samples=64,
+      )
+    self.assertIn("Signed zero mismatch", str(ctx_udf.exception))
+
+    # Exact mpmath.mpf(0) has no sign bit, so _MpmathReference consults fast_fn
+    # on float64 to enforce the expected zero sign.
+    with self.assertRaises(AssertionError) as ctx_fast_z:
+      util.check_unary_precision(
+          self,
+          jax.jit(lambda x: jnp.zeros_like(x)),
+          util.mpmath_reference(
+              lambda x: mpmath.mpf(0), lambda x: np.full_like(x, -0.0)
+          ),
+          jnp.float64,
+          bounds=np.inf,
+          max_samples=64,
+      )
+    self.assertIn("Signed zero mismatch", str(ctx_fast_z.exception))
+
+    # If fast_fn returns a non-zero or NaN value where mpmath_fn returned exact
+    # mpf(0), fast_fn's sign bit must not be enforced as a zero-sign mismatch.
+    for bad_fast_val in (-1.0, -np.nan):
+      util.check_unary_precision(
+          self,
+          jax.jit(lambda x: jnp.zeros_like(x)),
+          util.mpmath_reference(
+              lambda x: mpmath.mpf(0), lambda x, v=bad_fast_val: np.full_like(x, v)
+          ),
+          jnp.float64,
+          bounds=np.inf,
+          max_samples=64,
+      )
+
+    # A non-zero negative mpf that underflows float64 to -0.0 must also be
+    # caught when computed returns +0.0 (without relying on fast_fn).
+    with self.assertRaises(AssertionError) as ctx_mpf_udf:
+      util.check_unary_precision(
+          self,
+          jax.jit(lambda x: jnp.zeros_like(x)),
+          util.mpmath_reference(lambda x: -mpmath.mpf("1e-400")),
+          jnp.float64,
+          bounds=np.inf,
+          max_samples=64,
+      )
+    self.assertIn("Signed zero mismatch", str(ctx_mpf_udf.exception))
 
   @parameterized.parameters(True, False)
   def test_ulp_diff_jax_vs_mpmath_cross_check(self, ftz: bool):
@@ -304,13 +353,32 @@ class UlpDiffTest(jtu.JaxTestCase):
     np.testing.assert_allclose(ulp_jax, ulp_mp, rtol=1e-12, atol=1e-12)
 
   def test_format_worst_cases_overflow(self):
-    # When y_ref in float64 exceeds float32 max (e.g. lgamma(large_f32)),
-    # _format_worst_cases must not raise RuntimeWarning: overflow in cast.
-    top_k = [(0.0, float("3.4e38"), float("inf"), 1e40)]
-    out = util._format_worst_cases(
-        top_k, np.dtype("u4"), lambda x: mpmath.mpf("1e40"), jnp.float32
+    # Verify overflowing reference values formatted via Reference.format_ref
+    # render cleanly in the worst-cases table for both float64 and mpmath refs.
+    x_f32 = np.array([np.float32("3.4e38")], dtype=np.float32)
+    f64_ref_strs = util.float64_reference(
+        lambda x: np.full_like(x, 1e40)
+    ).format_ref(x_f32)
+    out_f32 = util._format_worst_cases(
+        [(0.0, (x_f32[0],), np.float32("inf"), f64_ref_strs[0])],
+        np.dtype("u4"),
+        jnp.float32,
     )
-    self.assertIn("inf (0x7f800000)", out)
+    self.assertIn("inf (0x7f800000)", out_f32)
+    self.assertIn("Expected y*", out_f32)
+    self.assertIn("1e+40", out_f32)
+
+    x_f64 = np.array([np.float64("1e308")], dtype=np.float64)
+    mp_ref_strs = util.mpmath_reference(
+        lambda x: mpmath.mpf("1e400")
+    ).format_ref(x_f64)
+    out_f64 = util._format_worst_cases(
+        [(0.0, (x_f64[0],), np.float64("inf"), mp_ref_strs[0])],
+        np.dtype("u8"),
+        jnp.float64,
+    )
+    self.assertIn("inf (0x7ff0000000000000)", out_f64)
+    self.assertIn("1.0e+400", out_f64)
 
   def test_class_sharded_test_loader(self):
     loader = util.ClassShardedTestLoader()
@@ -392,8 +460,7 @@ class UlpDiffTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jnp.add,
-        np.add,
-        lambda x, y: x + y,
+        util.mpmath_reference(lambda x, y: x + y, np.add),
         jnp.float32,
         nargs=2,
         bounds=0.5,
@@ -447,8 +514,7 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.check_nary_precision(
           self,
           bad_binary_neg_zero,
-          lambda x, y: np.full_like(x, -0.0),
-          lambda x, y: mpmath.mpf(0.0),
+          util.float64_reference(lambda x, y: np.full_like(x, -0.0)),
           jnp.float16,
           nargs=2,
           max_samples=1000,
@@ -458,12 +524,7 @@ class UlpDiffTest(jtu.JaxTestCase):
 
   def test_format_worst_cases_nary(self):
     top_k = [(1.5, (1.0, 2.0), 3.0, 3.0)]
-    out = util._format_worst_cases(
-        top_k,
-        np.dtype("u4"),
-        lambda x, y: x + y,
-        jnp.float32,
-    )
+    out = util._format_worst_cases(top_k, np.dtype("u4"), jnp.float32)
     self.assertIn("Inputs", out)
     self.assertIn("(1, 2)", out)
 
@@ -492,13 +553,13 @@ class UlpDiffTest(jtu.JaxTestCase):
     def faulty_add(x, y):
       return jnp.where(x > 1.0, x + y + 10.0, x + y)
 
+    add_err = util.mpmath_reference(lambda x, y: x + y, np.add)
     # Without ignore_inputs, it fails.
     with self.assertRaises(AssertionError):
       util.check_nary_precision(
           self,
           faulty_add,
-          np.add,
-          lambda x, y: x + y,
+          add_err,
           jnp.float32,
           nargs=2,
           bounds=0.5,
@@ -509,8 +570,7 @@ class UlpDiffTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         faulty_add,
-        np.add,
-        lambda x, y: x + y,
+        add_err,
         jnp.float32,
         nargs=2,
         bounds=0.5,
@@ -529,8 +589,7 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.check_nary_precision(
           self,
           jnp.add,
-          np.add,
-          lambda x, y: x + y,
+          util.mpmath_reference(lambda x, y: x + y, np.add),
           jnp.float32,
           nargs=2,
           bounds=0.5,
@@ -540,50 +599,11 @@ class UlpDiffTest(jtu.JaxTestCase):
           max_samples=1000,
       )
 
-  def test_check_precision_omitted_mpmath_fn(self):
-
-    # Verify that check_unary_precision and check_nary_precision succeed when
-    # mpmath_fn is omitted (falling back to ref_fn across all dtypes).
-    util.check_unary_precision(
-        self,
-        jnp.negative,
-        np.negative,
-        dtype=jnp.float64,
-        bounds=0.5,
-        max_samples=100,
-    )
-    util.check_unary_precision(
-        self,
-        jnp.negative,
-        np.negative,
-        jnp.float64,
-        bounds=0.5,
-        max_samples=100,
-    )
-    util.check_nary_precision(
-        self,
-        jnp.add,
-        np.add,
-        dtype=jnp.float64,
-        nargs=2,
-        bounds=0.5,
-        max_samples=100,
-    )
-    util.check_nary_precision(
-        self,
-        jnp.add,
-        np.add,
-        jnp.float64,
-        nargs=2,
-        bounds=0.5,
-        max_samples=100,
-    )
-
   def test_ulp_diff_mismatch_signs(self):
     cases = [
         # (computed, ref_f32, ref_mpf, expected)
-        (-1.0, np.nan, np.nan, np.inf),
-        (np.nan, -1.0, -1.0, np.inf),
+        (-1.0, np.nan, np.nan, np.nan),
+        (np.nan, -1.0, -1.0, np.nan),
         (np.nan, np.nan, np.nan, 0.0),
         (1.0, np.inf, np.inf, -np.inf),
         (1.0, -np.inf, -np.inf, np.inf),
@@ -602,6 +622,179 @@ class UlpDiffTest(jtu.JaxTestCase):
     mp_err = util.ulp_diff(c, r_mpf, np.float64, ftz=False)
     np.testing.assert_array_equal(jax_err, expected)
     np.testing.assert_array_equal(mp_err, expected)
+
+  @parameterized.parameters(jnp.float32, jnp.float64)
+  def test_mpmath_and_float64_reference_helpers(self, dt):
+    # Verify mpmath_reference (with and without fast_fn) and float64_reference.
+    util.check_unary_precision(
+        self,
+        jnp.negative,
+        util.mpmath_reference(lambda x: -x, np.negative),
+        dt,
+        bounds=0.5,
+        max_samples=100,
+    )
+    util.check_unary_precision(
+        self,
+        jnp.negative,
+        util.mpmath_reference(lambda x: -float(x) if x == 0 else -x),
+        dt,
+        bounds=0.5,
+        max_samples=100,
+    )
+    util.check_unary_precision(
+        self,
+        jnp.negative,
+        util.float64_reference(np.negative),
+        dt,
+        bounds=0.5,
+        max_samples=100,
+    )
+    util.check_nary_precision(
+        self,
+        jnp.add,
+        util.mpmath_reference(
+            lambda x, y: float(x) + float(y) if x == 0 and y == 0 else x + y
+        ),
+        dt,
+        nargs=2,
+        bounds=0.5,
+        max_samples=100,
+    )
+    util.check_nary_precision(
+        self,
+        jnp.add,
+        util.float64_reference(np.add),
+        dt,
+        nargs=2,
+        bounds=0.5,
+        max_samples=100,
+    )
+
+  def test_ulp_error_nan_mismatch(self):
+    # Returning NaN in ulp_error signals a NaN mismatch and fails precision
+    # unless masked by ignore_inputs.
+    class _NanAtZeroRef:
+
+      def ulp_error(self, comp, x, *, ftz=False):
+        del ftz
+        err = np.where(x == 0, np.nan, 0.0)
+        return err, np.zeros(comp.shape, dtype=bool)
+
+      def format_ref(self, x):
+        return ["nan_ref" for _ in np.asarray(x).ravel()]
+
+    nan_ref = _NanAtZeroRef()
+    with self.assertRaises(AssertionError) as ctx:
+      util.check_unary_precision(
+          self, jax.jit(lambda x: x), nan_ref, jnp.float16
+      )
+    self.assertIn("nan_ref", str(ctx.exception))
+    self.assertIn("nan", str(ctx.exception))
+
+    # A NaN mismatch must still fail even when bounds=np.inf and earlier inputs
+    # have infinite ULP errors.
+    class _InfThenNanRef:
+
+      def ulp_error(self, comp, x, *, ftz=False):
+        del ftz
+        err = np.full(comp.shape, np.inf, dtype=np.float64)
+        err[x == 1.0] = np.nan
+        return err, np.zeros(comp.shape, dtype=bool)
+
+      def format_ref(self, x):
+        return ["nan_ref" for _ in np.asarray(x).ravel()]
+
+    with self.assertRaises(AssertionError) as ctx_inf:
+      util.check_unary_precision(
+          self,
+          jax.jit(lambda x: x),
+          _InfThenNanRef(),
+          jnp.float16,
+          bounds=np.inf,
+      )
+    self.assertIn("nan_ref", str(ctx_inf.exception))
+    self.assertIn("nan", str(ctx_inf.exception))
+
+    util.check_unary_precision(
+        self,
+        jax.jit(lambda x: x),
+        nan_ref,
+        jnp.float16,
+        ignore_inputs=[(["cpu", "gpu", "tpu"], {jnp.float16: lambda x: x == 0})],
+    )
+
+  def test_nan_histogram_bin_and_top_k_ranking(self):
+    # Small kernel: NaN must be counted in the "NaN" bin and ranked strictly
+    # ahead of +/-inf and finite errors even when preceded by >= k inf entries.
+    x_small = np.arange(10, dtype=np.float32)
+    signed_small = np.array(
+        [np.inf, -np.inf, np.inf, -np.inf, np.inf, 1.0, 0.0, np.nan, 0.0, np.nan],
+        dtype=np.float64,
+    )
+    counts_small, top_k_small = util.ulp_stats_from_signed_ulps(
+        (x_small,), x_small, signed_small, k=4
+    )
+    self.assertEqual(
+        counts_small,
+        {
+            "<=-100000 ULP": 2,
+            "0 ULP": 2,
+            "(+0.5, +1] ULP": 1,
+            ">=+100000 ULP": 3,
+            "NaN": 2,
+        },
+    )
+    self.assertTrue(np.isnan(top_k_small[0][0]))
+    self.assertTrue(np.isnan(top_k_small[1][0]))
+    self.assertEqual({top_k_small[0][1][0], top_k_small[1][1][0]}, {7.0, 9.0})
+    self.assertEqual(top_k_small[2][0], np.inf)
+    self.assertEqual(top_k_small[3][0], np.inf)
+
+    # Pruned kernel: NaN in a late block must still beat > k earlier inf blocks.
+    n = 16384 * 20
+    x_large = np.arange(n, dtype=np.float32)
+    signed_large = np.zeros(n, dtype=np.float64)
+    for blk in range(10):
+      signed_large[blk * 20] = np.inf
+    nan_idx = n - 1
+    signed_large[nan_idx] = np.nan
+    counts_large, top_k_large = util.ulp_stats_from_signed_ulps(
+        (x_large,), x_large, signed_large, k=5
+    )
+    self.assertEqual(counts_large["NaN"], 1)
+    self.assertEqual(counts_large[">=+100000 ULP"], 10)
+    self.assertTrue(np.isnan(top_k_large[0][0]))
+    self.assertEqual(top_k_large[0][1][0], float(nan_idx))
+    self.assertEqual(top_k_large[1][0], np.inf)
+
+    # Rendering a histogram with "0 ULP" and "NaN" must omit the 17 empty
+    # positive ULP bins between them.
+    hist_lines = util.render_histogram_from_counts(
+        {"0 ULP": 10, "NaN": 2}, 12
+    ).splitlines()
+    self.assertLen(hist_lines, 2)
+    self.assertIn("0 ULP:", hist_lines[0])
+    self.assertIn("NaN:", hist_lines[1])
+
+    nan_only_lines = util.render_histogram_from_counts({"NaN": 3}, 3).splitlines()
+    self.assertLen(nan_only_lines, 1)
+    self.assertIn("NaN:", nan_only_lines[0])
+
+  def test_check_precision_at_points_reports_nan_mismatch(self):
+    # When both finite errors and a NaN mismatch are present, the failure
+    # message must report the NaN-mismatched input rather than a finite error.
+    xs = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+
+    def jax_fn(x):
+      return jnp.where(x == 2.0, jnp.nan, x)
+
+    with self.assertRaises(AssertionError) as ctx:
+      util.check_precision_at_points(
+          self, jax_fn, lambda x: x, xs, max_ulp=0.5
+      )
+    self.assertIn("at input 2.0", str(ctx.exception))
+    self.assertIn("ULP error nan", str(ctx.exception))
 
   def test_register_benchmark_nary(self):
     util.register_benchmark(jnp.add, nargs=2, name="test_add_nary")
@@ -676,12 +869,12 @@ class UlpDiffTest(jtu.JaxTestCase):
     def buggy_at_pi_neighbor(x):
       return jnp.where(x == pi_next, x + 1e-12, x)
 
+    identity_err = util.mpmath_reference(lambda x: x, lambda x: x)
     with self.assertRaises(AssertionError):
       util.check_unary_precision(
           self,
           buggy_at_pi_neighbor,
-          lambda x: x,
-          lambda x: x,
+          identity_err,
           jnp.float64,
           bounds=0.5,
           max_samples=4096,
@@ -698,8 +891,7 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           buggy_at_custom_point,
-          lambda x: x,
-          lambda x: x,
+          identity_err,
           jnp.float64,
           bounds=0.5,
           max_samples=4096,
@@ -720,8 +912,7 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.check_nary_precision(
           self,
           buggy_binary,
-          np.add,
-          lambda x, y: x + y,
+          util.mpmath_reference(lambda x, y: x + y, np.add),
           jnp.float32,
           nargs=2,
           bounds=0.5,
@@ -732,17 +923,20 @@ class UlpDiffTest(jtu.JaxTestCase):
   def test_f16_default_non_ftz(self):
     # float16 defaults to non-FTZ mode across all platforms, and GPU defaults to
     # non-FTZ mode across all floating-point dtypes.
-    self.assertFalse(util._default_ftz(jnp.float16))
-    self.assertFalse(util._default_ftz(np.float16))
-    expected_non_f16 = jtu.device_under_test() != "gpu"
-    self.assertEqual(util._default_ftz(jnp.bfloat16), expected_non_f16)
-    self.assertEqual(util._default_ftz(jnp.float32), expected_non_f16)
-    self.assertEqual(util._default_ftz(jnp.float64), expected_non_f16)
+    self.assertFalse(util.default_ftz(jnp.float16))
+    self.assertFalse(util.default_ftz(np.float16))
+    dut = jtu.device_under_test()
+    expected_non_f16 = dut != "gpu" and (
+        dut != "cpu" or jax.config.jax_cpu_flush_subnormals
+    )
+    self.assertEqual(util.default_ftz(jnp.bfloat16), expected_non_f16)
+    self.assertEqual(util.default_ftz(jnp.float32), expected_non_f16)
+    self.assertEqual(util.default_ftz(jnp.float64), expected_non_f16)
 
-    # _resolve_override falls back to _default_ftz for float16 when omitted.
+    # _resolve_override falls back to default_ftz for float16 when omitted.
     self.assertFalse(
         util._resolve_override(
-            None, "tpu", jnp.float16, util._default_ftz(jnp.float16)
+            None, "tpu", jnp.float16, util.default_ftz(jnp.float16)
         )
     )
     self.assertFalse(
@@ -750,13 +944,13 @@ class UlpDiffTest(jtu.JaxTestCase):
             [("gpu", {jnp.bfloat16: False})],
             "gpu",
             jnp.float16,
-            util._default_ftz(jnp.float16),
+            util.default_ftz(jnp.float16),
         )
     )
     # Explicit scalar override is respected.
     self.assertTrue(
         util._resolve_override(
-            True, "tpu", jnp.float16, util._default_ftz(jnp.float16)
+            True, "tpu", jnp.float16, util.default_ftz(jnp.float16)
         )
     )
 
@@ -773,8 +967,8 @@ class UlpDiffTest(jtu.JaxTestCase):
     seen_finite = []
     util.check_unary_precision(
         self,
-        jnp.negative,
-        lambda x: (seen_finite.append(x.copy()), -x)[1],
+        lambda x: (seen_finite.append(np.asarray(x).copy()), jnp.negative(x))[1],
+        util.float64_reference(lambda x: -x),
         dtype=jnp.bfloat16,
         bounds=0.5,
         domain=util.Domain.interval(jnp.bfloat16, -1.0, 1.0),
@@ -798,8 +992,8 @@ class UlpDiffTest(jtu.JaxTestCase):
       seen = []
       util.check_unary_precision(
           self,
-          jnp.negative,
-          lambda x, s=seen: (s.append(x.copy()), -x)[1],
+          lambda x, s=seen: (s.append(np.asarray(x).copy()), jnp.negative(x))[1],
+          util.float64_reference(lambda x: -x),
           dtype=dt,
           bounds=0.5,
           domain=dom,
@@ -818,8 +1012,11 @@ class UlpDiffTest(jtu.JaxTestCase):
     seen_xy = []
     util.check_nary_precision(
         self,
-        jnp.add,
-        lambda x, y: (seen_xy.append((x.copy(), y.copy())), x + y)[1],
+        lambda x, y: (
+            seen_xy.append((np.asarray(x).copy(), np.asarray(y).copy())),
+            jnp.add(x, y),
+        )[1],
+        util.float64_reference(lambda x, y: x + y),
         dtype=jnp.bfloat16,
         nargs=2,
         bounds=0.5,
@@ -840,7 +1037,12 @@ class UlpDiffTest(jtu.JaxTestCase):
       util.Domain.interval(jnp.float32, 2.0, 1.0)
     with self.assertRaises(ValueError):
       util.check_nary_precision(
-          self, jnp.add, np.add, dtype=jnp.bfloat16, nargs=2, domains=[dom]
+          self,
+          jnp.add,
+          util.float64_reference(np.add),
+          dtype=jnp.bfloat16,
+          nargs=2,
+          domains=[dom],
       )
 
     # Negative float64 bit patterns (>= 1 << 63) and 2^64-sized Domain.at.

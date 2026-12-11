@@ -53,11 +53,11 @@ def custom_root(f: Callable,
 
   Args:
     f: function for which to find a root. Should accept a single argument,
-      return a tree of arrays with the same structure as its input.
+      return a tree of arrays with the same structure and shapes as its input.
     initial_guess: initial guess for a zero of f.
     solve: function to solve for the roots of f. Should take two positional
       arguments, f and initial_guess, and return a solution with the same
-      structure as initial_guess such that func(solution) = 0. In other words,
+      structure and shapes as initial_guess such that func(solution) = 0. In other words,
       the following is assumed to be true (but not checked)::
 
         solution = solve(f, initial_guess)
@@ -67,7 +67,7 @@ def custom_root(f: Callable,
     tangent_solve: function to solve the tangent system. Should take two
       positional arguments, a linear function ``g`` (the function ``f``
       linearized at its root) and a tree of array(s) ``y`` with the same
-      structure as initial_guess, and return a solution ``x`` such that
+      structure and shapes as initial_guess, and return a solution ``x`` such that
       ``g(x)=y``:
 
       - For scalar ``y``, use ``lambda g, y: y / g(1.0)``.
@@ -85,10 +85,13 @@ def custom_root(f: Callable,
   guess_tree = tree_structure(initial_guess)
   f_traced = api.jit(f).trace(initial_guess)
   _check_tree("f", "initial_guess", f_traced.out_tree, guess_tree, False)
+  _check_shapes("f", "initial_guess", tree_leaves(f_traced.out_avals), tree_leaves(guess_avals))
   f_consts, f = f_traced.closure_convert()
 
   solve_traced = api.jit(partial(solve, partial(f, f_consts))).trace(initial_guess)
   _check_tree("solve", "initial_guess", solve_traced.out_tree, guess_tree, has_aux)
+  solve_out = solve_traced.out_avals[0] if has_aux else solve_traced.out_avals
+  _check_shapes("solve", "initial_guess", tree_leaves(solve_out), tree_leaves(guess_avals))
   solve_consts, solve = solve_traced.closure_convert()
 
   # Capture tangent_solve's environment without constructing the derivative of f.
@@ -100,6 +103,7 @@ def custom_root(f: Callable,
     return tangent_solve(partial(f_jvp, f_consts, x), b)
   tangent_traced = api.jit(linearize_and_solve).trace(guess_avals, tangent_avals)
   _check_tree("tangent_solve", "x", tangent_traced.out_tree, guess_tree, False)
+  _check_shapes("tangent_solve", "initial_guess", tree_leaves(tangent_traced.out_avals), tree_leaves(tangent_avals))
   tangent_consts, tangent = tangent_traced.closure_convert()
 
   # Keep solve's operands first so its input effect indices carry over directly.
@@ -275,8 +279,12 @@ def _flatten(args):
 
 
 def _check_shapes(func_name, expected_name, actual, expected):
-  actual_shapes = _map(np.shape, actual)
-  expected_shapes = _map(np.shape, expected)
+  def _shape(x):
+    if isinstance(x, core.AbstractValue):
+      return x.shape if isinstance(x, core.ShapedArray) else x
+    return np.shape(x)
+  actual_shapes = _map(_shape, actual)
+  expected_shapes = _map(_shape, expected)
   if actual_shapes != expected_shapes:
     raise ValueError(
         f"{func_name}() output shapes must match {expected_name}, "
@@ -463,6 +471,12 @@ def _custom_linear_solve_jvp(primals, tangents, const_lengths, jaxprs):
         jaxprs.matvec.debug_info, *x_leaves)
     rhs = _map(ad.add_tangents, b_dot, _map(operator.neg, matvec_tangents))
 
+  if all(type(t) is ad_util.Zero for t in rhs):
+    # ∂x = A^{-1} 0 = 0, e.g. when only solve closes over values with tangents
+    return x, _map(ad_util.p2tz, x)
+  # the solve couples the leaves of rhs, so it needs a value for each of them:
+  # instantiate the symbolic zeros of leaves of b that have no tangent
+  rhs = _map(ad.instantiate_zeros, rhs)
   x_dot = linear_solve_p.bind(*(_flatten(params) + rhs), **kwargs)
 
   # split into x tangents and aux tangents (these become zero)
@@ -483,7 +497,6 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
   params, b = _split_linear_solve_args(primals, const_lengths)
   if any(ad.is_undefined_primal(x) for xs in params for x in xs):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
-  assert all(ad.is_undefined_primal(x) for x in b)  # TODO(mattjj): why?
   x_cotangent, other_cotangents = split_list(cotangent, [len(b)])
   if any(type(ct) is not ad_util.Zero for ct in other_cotangents):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
@@ -493,6 +506,10 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
       *_flatten(params.transpose()), *x_cotangent_,
       const_lengths=const_lengths.transpose(), jaxprs=jaxprs.transpose())
   cotangent_b, _ = split_list(cotangent_b_full, [len(b)])
+  # leaves of b that the JVP rule filled with instantiated zeros are constants
+  # here rather than linear inputs, so only the linear leaves get a cotangent
+  cotangent_b = [ct if ad.is_undefined_primal(x) else None
+                 for x, ct in zip(b, cotangent_b)]
   return [None] * sum(const_lengths) + cotangent_b
 
 

@@ -2348,7 +2348,7 @@ def _check_string_compatible_sharding(s):
   if isinstance(s, xc.Device) and s.device_kind == "cpu":
     return
   if (isinstance(s, Sharding)
-      and s._internal_device_list[0].device_kind == "cpu"):
+      and s._device_assignment[0].device_kind == "cpu"):
     return
   raise TypeError(
       "String arrays can only be sharded to CPU devices. Received"
@@ -2363,7 +2363,9 @@ def _check_sharding(aval, s):
         "`jax.device_put` only accepts `None`, `jax.sharding.Sharding`,"
         " `jax.Device`, `Format`, `jax.memory.Space` or a pytree of these"
         f" values. Received invalid value: {s}")
-  if isinstance(aval, core.ShapedArray) and aval.dtype == dtypes.string_dtype:
+  if isinstance(aval, core.ShapedArray) and dtypes.is_string_or_bytes_dtype(
+      aval.dtype
+  ):
     _check_string_compatible_sharding(s)
 
   if isinstance(s, Sharding):

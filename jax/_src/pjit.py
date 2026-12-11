@@ -19,6 +19,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from functools import partial
 import inspect
+import logging
 import math
 import weakref
 from typing import NamedTuple, Any
@@ -93,6 +94,8 @@ traceback_util.register_exclusion(__file__)
 
 PjitSharding = GSPMDSharding | UnspecifiedValue
 P = PartitionSpec
+
+logger = logging.getLogger(__name__)
 
 
 class PjitInfo(NamedTuple):
@@ -197,7 +200,7 @@ def _need_to_rebuild_with_fdo(pgle_profiler):
           and not pgle_profiler.is_fdo_consumed())
 
 def _get_fastpath_data(
-    executable, out_tree, args_flat, out_flat, effects, consts_for_constvars,
+    executable, out_tree, args_flat, out_flat, effects,
     pgle_profiler, const_args: Sequence[ArrayLike]
     ) -> pxla.MeshExecutableFastpathData | None:
   if (
@@ -276,7 +279,7 @@ def _cpp_pjit(fun: Callable, jit_info: PjitInfo):
          p, args_flat, fun, args, kwargs)
 
     maybe_fastpath_data = _get_fastpath_data(
-        executable, out_tree, args_flat, out_flat, jaxpr.effects, jaxpr.consts,
+        executable, out_tree, args_flat, out_flat, jaxpr.effects,
         pgle_profiler, const_args)
 
     return outs, maybe_fastpath_data, _need_to_rebuild_with_fdo(pgle_profiler)
@@ -363,10 +366,8 @@ def _split_layout_and_sharding(entries):
 def _canonicalize_inline(inline: bool | api.Inline) -> api.Inline:
   if isinstance(inline, api.Inline):
     return inline
-  if inline is True:
-    return api.Inline.JAX_LATE
-  if inline is False:
-    return api.Inline.AUTO
+  if isinstance(inline, bool):
+    return api.Inline.JAX_LATE if inline else api.Inline.AUTO
   raise ValueError(f"Invalid inline option: {inline!r}")
 
 
@@ -1093,19 +1094,44 @@ def _resolve_in_shardings(args, pjit_in_shardings: Sequence[PjitSharding]
   return tuple(resolved_in_shardings)
 
 
+def _finalize_lojax(
+    args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
+    out_layouts, donated_invars, keep_unused) -> stages.FinalizedLoJax:
+  in_shardings = _resolve_in_shardings(args, in_shardings)
+  in_layouts = _resolve_in_layouts(args, in_layouts, in_shardings,
+                                   jaxpr.in_avals)
+  out_layouts = _resolve_out_layouts(out_layouts, out_shardings, jaxpr.out_avals)
+
+  all_args_info = pxla.AllArgsInfo(tuple(jaxpr.in_avals), jaxpr._debug_info)
+
+  jaxpr, donated_invars, kept_var_idx = pxla._dce_jaxpr(
+      jaxpr, keep_unused, tuple(donated_invars))
+  in_shardings = tuple(s for i, s in enumerate(in_shardings) if i in kept_var_idx)
+  in_layouts = tuple(l for i, l in enumerate(in_layouts) if i in kept_var_idx)
+
+  (jaxpr, inout_aliases, mut, in_shardings, in_layouts,
+   donated_invars, out_shardings, out_layouts) = pxla._discharge_refs_jaxpr(
+       jaxpr, in_shardings, in_layouts, donated_invars, out_shardings,
+       out_layouts)
+  return stages.FinalizedLoJax(
+      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
+      donated_invars, kept_var_idx, inout_aliases, mut, all_args_info)
+
+
 def _resolve_and_lower(
     args, jaxpr: core.Jaxpr, in_shardings, out_shardings, in_layouts,
     out_layouts, donated_invars, ctx_mesh, name, keep_unused, inline,
     lowering_platforms, lowering_parameters, pgle_profiler,
     compiler_options_kvs) -> pxla.MeshComputation:
-  in_shardings = _resolve_in_shardings(args, in_shardings)
-  in_layouts = _resolve_in_layouts(args, in_layouts, in_shardings,
-                                   jaxpr.in_avals)
-  out_layouts = _resolve_out_layouts(out_layouts, out_shardings, jaxpr.out_avals)
+  fin = _finalize_lojax(
+      args, jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
+      donated_invars, keep_unused)
   return _pjit_lower(
-      jaxpr, in_shardings, out_shardings, in_layouts, out_layouts,
-      donated_invars, ctx_mesh, name, keep_unused, inline, compiler_options_kvs,
-      lowering_platforms=lowering_platforms,
+      fin.jaxpr, fin.in_shardings, fin.out_shardings, fin.in_layouts,
+      fin.out_layouts, fin.donated_invars, ctx_mesh, name, inline,
+      compiler_options_kvs, all_args_info=fin._all_args_info,
+      kept_var_idx=fin.kept_var_idx, inout_aliases=fin.inout_aliases,
+      mut=fin.mut, lowering_platforms=lowering_platforms,
       lowering_parameters=lowering_parameters,
       pgle_profiler=pgle_profiler)
 
@@ -1225,7 +1251,6 @@ def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
   def call_impl_cache_miss(*args_, **kwargs_):
     # args_ do not include the const args
     # See https://docs.jax.dev/en/latest/internals/constants.html.
-    # TODO(necula): remove num_const_args when fixing the C++ path
     out_flat, compiled, pgle_profiler, const_args = _pjit_call_impl_python(
         *args, jaxpr=jaxpr, in_shardings=in_shardings,
         out_shardings=out_shardings, in_layouts=in_layouts,
@@ -1234,8 +1259,7 @@ def _pjit_call_impl(*args, jaxpr: core.Jaxpr,
         inline=inline, compiler_options_kvs=compiler_options_kvs)
     fastpath_data = _get_fastpath_data(
         compiled, tree_structure(out_flat), args, out_flat,
-        jaxpr.effects, jaxpr.consts, pgle_profiler,
-        const_args)
+        jaxpr.effects, pgle_profiler, const_args)
     return out_flat, fastpath_data, _need_to_rebuild_with_fdo(pgle_profiler)
 
   f = _get_jaxpr_as_fun(
@@ -1273,17 +1297,22 @@ def _pjit_lower(
     donated_invars,
     ctx_mesh,
     name: str,
-    keep_unused: bool,
     inline: bool,
     compiler_options_kvs: tuple[tuple[str, Any], ...],
     *,
+    all_args_info: pxla.AllArgsInfo,
+    kept_var_idx: frozenset[int],
+    inout_aliases: tuple[int | None, ...] | None,
+    mut: pxla.MutationData | None,
     lowering_platforms: tuple[str, ...] | None,
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None) -> pxla.MeshComputation:
   return pxla.lower_sharding_computation(
       jaxpr, 'jit', name, in_shardings, out_shardings,
       in_layouts, out_layouts, tuple(donated_invars),
-      keep_unused=keep_unused, context_mesh=ctx_mesh,
+      all_args_info=all_args_info, kept_var_idx=kept_var_idx,
+      inout_aliases=inout_aliases, mut=mut,
+      context_mesh=ctx_mesh,
       compiler_options_kvs=compiler_options_kvs,
       lowering_platforms=lowering_platforms,
       lowering_parameters=lowering_parameters,
@@ -1291,15 +1320,11 @@ def _pjit_lower(
 
 
 def pjit_staging_rule(trace, source_info, *args, **params):
-  if params["compiler_options_kvs"]:
-    raise ValueError(
-        '`compiler_options` can only be passed to top-level `jax.jit`. Got'
-        f' compiler_options={dict(params["compiler_options_kvs"])} specified on'
-        f' a nested jit with name: {params["name"]} and source info:'
-        f' {source_info_util.summarize(source_info)}')
   # If we're inlining, no need to compute forwarding information; the inlined
-  # computation will in effect forward things.
+  # computation will in effect forward things. Don't inline jits with
+  # compiler_options, so top-level transformations (e.g. linearize) keep them.
   if (params["inline"] is api.Inline.JAX_EARLY and
+      not params["compiler_options_kvs"] and
       all(isinstance(i, UnspecifiedValue) for i in params["in_shardings"]) and
       all(isinstance(o, UnspecifiedValue) for o in params["out_shardings"]) and
       all(i is None for i in params["in_layouts"]) and
@@ -1405,6 +1430,19 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
                    jaxpr: core.Jaxpr, in_shardings,
                    out_shardings, in_layouts, out_layouts, donated_invars,
                    ctx_mesh, keep_unused, inline, compiler_options_kvs):
+  if compiler_options_kvs:
+    log_priority = logging.WARNING if config.log_compiles.value else logging.DEBUG
+    if logger.isEnabledFor(log_priority):
+      source_info = source_info_util.summarize(
+          source_info_util.SourceInfo(ctx.traceback, ctx.name_stack)
+      )
+      loc = f" ({source_info})" if source_info else ""
+      logger.log(
+          log_priority,
+          "Ignoring compiler_options=%s specified on nested jit '%s'%s; only"
+          " top-level jit compiler_options take effect.",
+          dict(compiler_options_kvs), name, loc,
+      )
   mod_ctx = ctx.module_context
   axis_ctx = ctx.module_context.axis_context
   num_devices = None
@@ -1444,7 +1482,7 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
     else:
       call = func_dialect.CallOp(
           result.flat_output_types, result.symbol_ref, flat_args)
-      if inline is not api.Inline.AUTO:
+      if inline in (api.Inline.XLA_EARLY, api.Inline.XLA_LATE):
         dict_attr = {'inlineable': ir.StringAttr.get(inline.value)}
         call.operation.attributes['mhlo.frontend_attributes'] = ir.DictAttr.get(dict_attr)  # type: ignore
       mlir.wrap_compute_type_in_place(ctx, call.operation)
@@ -1458,13 +1496,16 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
     tokens_out = ctx.tokens_in.update_tokens(mlir.TokenSet(dict(zip(effects, tokens))))
     ctx.set_tokens_out(tokens_out)
   return out_nodes
-
 # TODO(phawkins): this is marked uncacheable because it has its own cache and
 # because the cache breaks jaxpr metadata like source locations. We should fix
 # the metadata problem and consolidate the caches.
-mlir.register_lowering(
-    jit_p, _pjit_lowering, cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(jit_p, _pjit_lowering, cacheable=False)
+
+
+def _pjit_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+  del in_avals, out_avals
+  return partial(jit_p.bind, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+core.collective_rules[jit_p] = _pjit_partition_rule
 
 def const_args_shardings(
     const_args: Sequence[Array | np.ndarray],
@@ -1551,7 +1592,7 @@ def _pjit_batcher_for_sharding(
     tad = list(new_op.tile_assignment_dimensions)
     tad.insert(dim, 1)
     new_op.tile_assignment_dimensions = tad
-    new_gs = GSPMDSharding(s._internal_device_list, new_op)
+    new_gs = GSPMDSharding(s._device_assignment, new_op)
     return pxla._get_out_sharding_from_orig_sharding(
         [new_gs], [None], s, None, None)[0]
   else:
@@ -2368,7 +2409,7 @@ def _peeled_axes(src_p, dst_p, added_u) -> tuple[Any, ...]:
 
 def _lower_shaped_reshard(
     lo_val, in_aval: core.ShapedArray, out_aval: core.ShapedArray,
-    concrete_mesh, reduction_order):
+    concrete_mesh):
   from jax._src import shard_map  # type: ignore
   from jax._src.lax import lax, parallel as lax_parallel, slicing as lax_slicing  # type: ignore
 
@@ -2430,12 +2471,7 @@ def _lower_shaped_reshard(
 
     red_axes = tuple(i for i, a in enumerate(src_u) if a in removed_u)
     rem_s = dst_s.update(spec=P(*dst_u, *dst_s.spec.partitions))
-    if reduction_order is not None:
-      lo_out = reduce_fn(
-          lo_val, axes=red_axes, out_sharding=rem_s,
-          reduction_order=reduction_order)  # type: ignore
-    else:
-      lo_out = reduce_fn(lo_val, axes=red_axes, out_sharding=rem_s)
+    lo_out = reduce_fn(lo_val, axes=red_axes, out_sharding=rem_s)
     return out_aval.raise_val(lo_out)
 
   new_u_pos, new_u = util.unzip2((i, a) for i, a in enumerate(dst_u)
@@ -2483,6 +2519,7 @@ def _lower_shaped_reshard(
 
 def _reshard_to_lojax(
     hi_val, *, dst_sharding, concrete_mesh, reduction_order):
+  reduction_order_lib.check_xla_lowering('reshard', reduction_order)
   in_aval = core.typeof(hi_val)
   out_aval = _reshard_abstract_eval(
       in_aval, dst_sharding=dst_sharding, concrete_mesh=concrete_mesh,
@@ -2491,8 +2528,7 @@ def _reshard_to_lojax(
       isinstance(out_aval, core.ShapedArray) and
       in_aval.sharding.spec.unreduced != out_aval.sharding.spec.unreduced):
     lo_val, = in_aval.lower_val(hi_val)
-    return _lower_shaped_reshard(
-        lo_val, in_aval, out_aval, concrete_mesh, reduction_order)
+    return _lower_shaped_reshard(lo_val, in_aval, out_aval, concrete_mesh)
   lo_vals = in_aval.lower_val(hi_val)
   lo_out_avals = out_aval.lo_ty()
   lo_outs = [reshard_p.bind(lo_val, dst_sharding=lo_out_aval.sharding,  # type: ignore
@@ -2550,35 +2586,10 @@ def _reshard_shaped_array(aval: core.ShapedArray, dst_sharding
   return out_aval.update(layout=out_layout)
 core.reshard_aval_handlers[core.ShapedArray] = _reshard_shaped_array
 
-def _check_reshard_reduction_order(
-    aval, out_aval, dst_sharding, reduction_order):
-  from jax._src.lax import lax  # type: ignore
-  in_u, out_u = aval.sharding.spec.unreduced, out_aval.sharding.spec.unreduced
-  if (not (removed_u := in_u - out_u) or out_u - in_u
-      or reduction_order is reduction_order_lib.ReductionOrder.unreduced):
-    raise core.ShardingTypeError(
-        f'reshard with reduction_order={reduction_order!r} must reduce'
-        f' unreduced axes; got {aval} -> {dst_sharding}.')
-  src_s, dst_s = aval.sharding, out_aval.sharding
-  u_kind = src_s.spec.unreduced_kind
-  if u_kind is UnreducedKind.min:
-    raise ValueError('reshard reduction_order is not supported for min.')
-  src_u = core.order_wrt_mesh(src_s.mesh, src_s.spec.unreduced)
-  dst_u = core.order_wrt_mesh(dst_s.mesh, dst_s.spec.unreduced)
-  red_axes = tuple(i for i, a in enumerate(src_u) if a in removed_u)
-  rem_s = dst_s.update(spec=P(*dst_u, *dst_s.spec.partitions))
-  prim = (lax.reduce_max_p if u_kind is UnreducedKind.max
-          else lax.reduce_sum_p)
-  prim.abstract_eval(
-      aval.lo_ty()[0], axes=red_axes, out_sharding=rem_s,
-      reduction_order=reduction_order)
-
 def _reshard_abstract_eval(
     aval, *, dst_sharding, concrete_mesh, reduction_order):
-  out_aval = core.reshard_aval(aval, dst_sharding)
-  if reduction_order is not None:
-    _check_reshard_reduction_order(aval, out_aval, dst_sharding, reduction_order)
-  return out_aval
+  del concrete_mesh, reduction_order
+  return core.reshard_aval(aval, dst_sharding)
 reshard_p.def_abstract_eval(_reshard_abstract_eval)
 
 def _reshard_impl(x, *, dst_sharding, concrete_mesh, reduction_order):
@@ -2624,6 +2635,7 @@ ad.primitive_linearizations[reshard_p] = _reshard_linearize
 
 def _reshard_transpose_fancy(
     ct, x, *, dst_sharding, concrete_mesh, reduction_order):
+  del reduction_order
   assert isinstance(x, ad.GradAccum)
   if type(ct) is ad.Zero or isinstance(x, ad.NullAccum):
     return
@@ -2889,18 +2901,17 @@ def _reshard_collective_rule(
     raise NotImplementedError
 
   if in_s.spec.partitions == out_s.spec.partitions:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   steps = _plan_reshard(in_s.spec.partitions, out_s.spec.partitions, mesh)
 
   def in_collective(x):
     return (_apply_reshard_steps(x, steps, mesh),)
 
-  return mlir.PartitioningRule(in_collective=in_collective)
+  return core.PartitioningRule(in_collective=in_collective)
 
-mlir.register_lowering(
-    reshard_p, _reshard_hlo_lowering,
-    shard_map_collective_rule=_reshard_collective_rule)
+mlir.register_lowering(reshard_p, _reshard_hlo_lowering)
+core.collective_rules[reshard_p] = _reshard_collective_rule
 
 def _reshard_batcher(
     axis_data, vals_in, dims_in, dst_sharding, concrete_mesh, reduction_order):
@@ -2913,10 +2924,8 @@ def _reshard_batcher(
     return out, None
   vmapped_dst_sharding = batching.get_sharding_for_vmap(
       axis_data, dst_sharding, d)
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    from jax._src.lax import _reduction_order  # type: ignore
-    reduction_order = _reduction_order.shift_order_for_vmap(
-        reduction_order, d, x.ndim - 1)
+  reduction_order = reduction_order_lib.shift_order_for_vmap(
+      reduction_order, d, x.ndim - 1)
   y = reshard_p.bind(x, dst_sharding=vmapped_dst_sharding,
                      concrete_mesh=concrete_mesh,
                      reduction_order=reduction_order)
@@ -3136,11 +3145,9 @@ def _layout_constraint_hlo_lowering(ctx, x_node, *, layout):
   out_aval, = ctx.avals_out
   out = mlir.wrap_with_layout_op(ctx, x_node, out_aval, layout, aval)
   return [mlir.lower_with_sharding_in_types(ctx, out, out_aval)]
-mlir.register_lowering(
-    layout_constraint_p,
-    _layout_constraint_hlo_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule(),
-)
+mlir.register_lowering(layout_constraint_p, _layout_constraint_hlo_lowering)
+core.collective_rules[layout_constraint_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def _layout_constraint_batcher(axis_data, vals_in, dims_in, layout):
   x, = vals_in
@@ -3230,6 +3237,8 @@ def _relayout_hlo_lowering(ctx, x_node, *, dst_layout):
   aval_out, = ctx.avals_out
   return [mlir.lower_with_explicit_types(ctx, x_node, aval_out)]
 mlir.register_lowering(relayout_p, _relayout_hlo_lowering)
+core.collective_rules[relayout_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def _relayout_jvp_rule(primals, tangents, *, dst_layout):
   (p,), (t,) = primals, tangents

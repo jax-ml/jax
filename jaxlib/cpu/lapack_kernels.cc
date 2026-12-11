@@ -34,7 +34,6 @@ limitations under the License.
 #include "jaxlib/ffi_helpers.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/ffi.h"
-#include "tsl/platform/platform.h"
 
 namespace ffi = xla::ffi;
 
@@ -76,7 +75,6 @@ void CopyIfDiffBuffer(ffi::Buffer<dtype> x, ffi::ResultBuffer<dtype> x_out) {
 // cost_per_matrix is a FLOP estimate for each batch element.
 int64_t GetLapackBatchChunkSize(int64_t batch_size, int64_t cost_per_matrix,
                                 int64_t num_threads) {
-#ifdef PLATFORM_GOOGLE
   // We want the minimum chunk size to be at least as big as the cost of a
   // thread context switch. Let's assume that's about 2us and each core can do
   // 100 GFLOP/s. So our minimum chunk size is 2e-6 * 1e11 = 2e5 FLOP.
@@ -97,30 +95,6 @@ int64_t GetLapackBatchChunkSize(int64_t batch_size, int64_t cost_per_matrix,
       (kMinWorkPerTask + cost_per_matrix - 1) / cost_per_matrix;
 
   return std::max(chunk_for_even_division, chunk_for_min_work);
-#else
-  // Parallelizing LAPACK routines over a thread pool is disabled in open-source
-  // builds because it can lead to performance regressions or crashes due to
-  // interactions with external LAPACK/BLAS implementations (e.g.,
-  // OpenBLAS/MKL).
-  return batch_size;
-#endif  // PLATFORM_GOOGLE
-}
-
-// Divide batch_count elements into chunk_size pieces, and call run_chunk on
-// each. Use the thread pool if we have more than one chunk.
-static ffi::Error ParallelBatchMap(
-    ffi::ThreadPool thread_pool, int64_t batch_count, int64_t chunk_size,
-    absl::FunctionRef<void(int64_t, int64_t)> run_chunk) {
-#ifdef PLATFORM_GOOGLE
-  return ParallelFor(thread_pool, batch_count, chunk_size, run_chunk);
-#else
-  // Parallelizing LAPACK routines over a thread pool is disabled in open-source
-  // builds because it can lead to performance regressions or crashes due to
-  // interactions with external LAPACK/BLAS implementations (e.g.,
-  // OpenBLAS/MKL).
-  run_chunk(0, batch_count);
-  return ffi::Error::Success();
-#endif  // PLATFORM_GOOGLE
 }
 
 //== Triangular System Solver ==//
@@ -158,7 +132,7 @@ ffi::Error TriMatrixEquationSolver<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_y_out_data = y_out_data + i * y_out_step;
         const auto* local_x_data = x_data + i * x_step;
@@ -225,7 +199,7 @@ ffi::Error LuDecomposition<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_ipiv_data = ipiv_data + i * ipiv_step;
@@ -233,7 +207,7 @@ ffi::Error LuDecomposition<dtype, IntType>::Kernel(
 
         std::unique_ptr<IntType[]> ipiv_tmp;
         if constexpr (!std::is_same_v<IntType, int32_t>) {
-          ipiv_tmp = std::make_unique<IntType[]>(ipiv_step);
+          ipiv_tmp = std::make_unique_for_overwrite<IntType[]>(ipiv_step);
         }
 
         for (int64_t j = 0; j < count; ++j) {
@@ -246,6 +220,8 @@ ffi::Error LuDecomposition<dtype, IntType>::Kernel(
             CallLapackFn(LuDecomposition<dtype, IntType>::fn, &x_rows_v,
                          &x_cols_v, local_x_out_data, &x_leading_dim_v,
                          ipiv_tmp.get(), &info_v);
+            ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(ipiv_tmp.get(),
+                                                ipiv_step * sizeof(IntType));
             for (int64_t k = 0; k < ipiv_step; ++k) {
               local_ipiv_data[k] = static_cast<int32_t>(ipiv_tmp[k]);
             }
@@ -259,9 +235,6 @@ ffi::Error LuDecomposition<dtype, IntType>::Kernel(
           if constexpr (std::is_same_v<IntType, int32_t>) {
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(local_ipiv_data,
                                                 ipiv_step * sizeof(int32_t));
-          } else {
-            ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(ipiv_tmp.get(),
-                                                ipiv_step * sizeof(IntType));
           }
 
           local_x_out_data += x_out_step;
@@ -327,7 +300,7 @@ ffi::Error QrFactorization<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_tau_data = tau_data + i * tau_step;
@@ -423,7 +396,7 @@ ffi::Error PivotingQrFactorization<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_jpvt_out_data = jpvt_out_data + i * jpvt_step;
@@ -437,7 +410,7 @@ ffi::Error PivotingQrFactorization<dtype, IntType>::Kernel(
 
         std::unique_ptr<IntType[]> jpvt_tmp;
         if constexpr (!std::is_same_v<IntType, int32_t>) {
-          jpvt_tmp = std::make_unique<IntType[]>(jpvt_step);
+          jpvt_tmp = std::make_unique_for_overwrite<IntType[]>(jpvt_step);
         }
 
         for (int64_t j = 0; j < count; ++j) {
@@ -574,7 +547,7 @@ ffi::Error OrthogonalQr<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_tau_data = tau_data + i * tau_step;
@@ -680,7 +653,7 @@ ffi::Error OrthogonalQrMultiply<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_c_out_data = c_out_data + i * c_out_step;
         const auto* local_a_data = a_data + i * a_step;
@@ -761,7 +734,7 @@ ffi::Error CholeskyFactorization<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_info_data = info_data + i;
@@ -880,7 +853,7 @@ static ffi::Error SvdKernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_singular_values_data =
@@ -1035,7 +1008,7 @@ static ffi::Error SvdQRKernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_singular_values_data =
@@ -1318,7 +1291,7 @@ ffi::Error EigenvalueDecompositionSymmetric<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_eigenvalues_data = eigenvalues_data + i * eigenvalues_step;
@@ -1424,7 +1397,7 @@ ffi::Error EigenvalueDecompositionHermitian<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_out_step;
         auto* local_eigenvalues_data = eigenvalues_data + i * eigenvalues_step;
@@ -1523,7 +1496,7 @@ ffi::Error EigenvalueDecomposition<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         const auto* local_x_data = x_data + i * x_size;
         auto* local_eigvals_real_data = eigvals_real_data + i * x_cols;
@@ -1641,7 +1614,7 @@ ffi::Error EigenvalueDecompositionComplex<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_data = x_data + i * x_size;
         auto* local_eigvals_data = eigvals_data + i * x_cols;
@@ -1797,7 +1770,7 @@ ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_size;
         auto* local_eigvals_real_data = eigvals_real_data + i * x_cols;
@@ -1910,7 +1883,7 @@ ffi::Error SchurDecompositionComplex<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_size;
         auto* local_eigvals_data = eigvals_data + i * x_cols;
@@ -2038,7 +2011,7 @@ ffi::Error HessenbergDecomposition<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_size;
         auto* local_tau_data = tau_data + i * (x_cols - 1);
@@ -2133,7 +2106,7 @@ ffi::Error TridiagonalReduction<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_x_out_data = x_out_data + i * x_size;
         auto* local_diagonal_data = diagonal_data + i * x_cols;
@@ -2233,7 +2206,7 @@ ffi::Error TridiagonalSolver<dtype, IntType>::Kernel(
   int64_t chunk_size = GetLapackBatchChunkSize(batch_count, cost_per_matrix,
                                                thread_pool.num_threads());
 
-  return ParallelBatchMap(
+  return ParallelFor(
       thread_pool, batch_count, chunk_size, [&](int64_t i, int64_t count) {
         auto* local_dl_out_data = dl_out_data + i * d_step;
         auto* local_d_out_data = d_out_data + i * d_step;

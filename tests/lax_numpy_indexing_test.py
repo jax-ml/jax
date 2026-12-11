@@ -32,7 +32,6 @@ from jax._src import test_util as jtu
 from jax._src import util
 from jax._src.indexing import Slice
 from jax._src.lax import lax as lax_internal
-from jax._src.lib import jaxlib_extension_version
 from jax._src.numpy import indexing
 import numpy as np
 
@@ -1517,20 +1516,25 @@ class IndexingTest(jtu.JaxTestCase):
       _check_warns(jnp.float16, jnp.float32, msg)
       _check_warns(jnp.float32, jnp.complex64, msg)
 
-    # in strict promotion mode, strong types do not promote.
+    # in strict promotion mode, strong types do not promote (except float to
+    # complex of matching element precision).
+    warn_msg = "scatter inputs have incompatible types"
     msg = "Input dtypes .* have no available implicit dtype promotion path"
     with jax.numpy_dtype_promotion('strict'):
+      _check(jnp.complex64, jnp.float32)
+      _check_warns(jnp.float32, jnp.complex64, warn_msg)
+
       _check_raises(jnp.int32, jnp.int16, msg)
       _check_raises(jnp.float32, jnp.float16, msg)
       _check_raises(jnp.float32, jnp.int32, msg)
       _check_raises(jnp.complex64, jnp.int32, msg)
-      _check_raises(jnp.complex64, jnp.float32, msg)
+      _check_raises(jnp.complex64, jnp.float16, msg)
 
       _check_raises(jnp.int16, jnp.int32, msg)
       _check_raises(jnp.int32, jnp.float32, msg)
       _check_raises(jnp.int32, jnp.complex64, msg)
       _check_raises(jnp.float16, jnp.float32, msg)
-      _check_raises(jnp.float32, jnp.complex64, msg)
+      _check_raises(jnp.float16, jnp.complex64, msg)
 
   def testWrongNumberOfIndices(self):
     with self.assertRaisesRegex(
@@ -2061,8 +2065,6 @@ class IndexedUpdateTest(jtu.JaxTestCase):
 
   def testFullSliceSetFollowedByReverse(self):
     # Regression test for https://github.com/jax-ml/jax/issues/41497
-    if jaxlib_extension_version < 510:
-      self.skipTest("Requires jaxlib_extension_version >= 510")
     x = jnp.arange(4)
     f1 = jax.jit(lambda x: jnp.zeros_like(x).at[:].set(x)[::-1])
     self.assertArraysEqual(f1(x), x[::-1])
@@ -2172,8 +2174,6 @@ class IndexedUpdateTest(jtu.JaxTestCase):
   )
   def testFloat64ColumnScatterSet(self, rows, width, count):
     # Regression test for https://github.com/jax-ml/jax/issues/41888
-    if jaxlib_extension_version < 524:
-      self.skipTest("Requires jaxlib_extension_version >= 524")
     if not config.enable_x64.value:
       self.skipTest("Requires jax_enable_x64=True")
     out = np.zeros((rows, width), dtype=np.float64)

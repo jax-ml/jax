@@ -2315,6 +2315,103 @@ class HijaxTest(jtu.JaxTestCase):
     self.assertAllClose(logsj['pos'].branches[int(logsj['pos'].index)], 3.0)
     self.assertAllClose(jax.grad(f)(3.0), 6.0)
 
+  def test_backward_pass_logging_cond_matching_shapes(self):
+    from jax._src.lax.control_flow.conditionals import CondSum
+
+    class LogVal(HiPrim):
+      def __init__(self, in_aval, key, log_fn):
+        self.in_avals = (in_aval,)
+        self.out_aval = in_aval
+        self.params = dict(key=key, log_fn=log_fn)
+        super().__init__()
+
+      def expand(self, x):
+        return x ** 2
+
+      def vjp_fwd(self, nzs_in, x):
+        return self(x), x
+
+      def vjp_bwd(self, res, t, x_accum):
+        if isinstance(x_accum, ad.GradAccum):
+          x_accum.accum(t * 2.0 * res)
+        return {self.key: self.log_fn(res, t)}
+
+    def log_val(x, key, log_fn=lambda res, t: res):
+      return LogVal(jax.typeof(x), key, log_fn)(x)
+
+    # Matching scalar/array logs across both branches avoid CondSum.
+    def f(x):
+      return jax.lax.cond(
+          x > 0,
+          lambda x: log_val(x, 'shared') * 1.0,
+          lambda x: log_val(x, 'shared') * 2.0,
+          x)
+
+    _, f_vjp_pos = jax.vjp(f, 3.0)
+    cts_pos, logs_pos = f_vjp_pos.with_logs(1.0)
+    self.assertAllClose(cts_pos[0], 6.0)
+    self.assertNotIsInstance(logs_pos['shared'], CondSum)
+    self.assertAllClose(logs_pos['shared'], 3.0)
+
+    _, f_vjp_neg = jax.vjp(f, -3.0)
+    cts_neg, logs_neg = f_vjp_neg.with_logs(1.0)
+    self.assertAllClose(cts_neg[0], -12.0)
+    self.assertNotIsInstance(logs_neg['shared'], CondSum)
+    self.assertAllClose(logs_neg['shared'], -3.0)
+
+    # Works under jit as well.
+    _, fj_vjp = jax.vjp(jax.jit(f), 3.0)
+    _, logsj = fj_vjp.with_logs(1.0)
+    self.assertNotIsInstance(logsj['shared'], CondSum)
+    self.assertAllClose(logsj['shared'], 3.0)
+
+    # Matching pytree logs avoid CondSum, while non-matching keys in the same
+    # cond still use CondSum.
+    def g(x):
+      return jax.lax.cond(
+          x > 0,
+          lambda x: log_val(x, 'same', lambda r, t: (r, r * t)) + log_val(x, 'only_pos'),
+          lambda x: log_val(x, 'same', lambda r, t: (r * 2., r + t)) * 3.0,
+          x)
+
+    _, g_vjp = jax.vjp(g, -4.0)
+    _, glogs = g_vjp.with_logs(1.0)
+    self.assertNotIsInstance(glogs['same'], CondSum)
+    self.assertAllClose(glogs['same'], (-8.0, -1.0))
+    self.assertIsInstance(glogs['only_pos'], CondSum)
+
+    # Nested conds where all branches match avoid CondSum at every level.
+    def nested(x):
+      inner = lambda x: jax.lax.cond(
+          x > 1,
+          lambda x: log_val(x, 'deep'),
+          lambda x: log_val(x, 'deep') * 5.0,
+          x)
+      return jax.lax.cond(x > 0, inner, lambda x: log_val(x, 'deep') * 7.0, x)
+
+    _, n_vjp = jax.vjp(nested, 2.0)
+    _, nlogs = n_vjp.with_logs(1.0)
+    self.assertNotIsInstance(nlogs['deep'], CondSum)
+    self.assertAllClose(nlogs['deep'], 2.0)
+
+    # 3-branch lax.switch: matching across all branches avoids CondSum;
+    # mismatch in one branch still wraps in CondSum.
+    def sw(idx, x):
+      return jax.lax.switch(
+          idx,
+          [
+              lambda x: log_val(x, 'all') + log_val(x, 'mismatch'),
+              lambda x: log_val(x, 'all') + log_val(x, 'mismatch') * 2.0,
+              lambda x: log_val(x, 'all') + log_val(jnp.stack([x, x]), 'mismatch').sum(),
+          ],
+          x)
+
+    _, sw_vjp = jax.vjp(lambda x: sw(1, x), 5.0)
+    _, sw_logs = sw_vjp.with_logs(1.0)
+    self.assertNotIsInstance(sw_logs['all'], CondSum)
+    self.assertAllClose(sw_logs['all'], 5.0)
+    self.assertIsInstance(sw_logs['mismatch'], CondSum)
+
   def test_backward_pass_logging_shard_map(self):
     # Logs from inside a transposed shard_map come out mesh-stacked along
     # their leading axis (per-shard scalars come out with shape (num_shards,)).
@@ -3293,6 +3390,54 @@ class HijaxTest(jtu.JaxTestCase):
 
       self.assertAllClose(g(jnp.float32(2.0)), jnp.float32(2.0))
 
+  def test_asarray_hitype_jax_array(self):
+    @dataclass(frozen=True)
+    class Box:
+      val: jax.Array
+
+      def __jax_array__(self):
+        return self.val
+
+    class BoxGet(HiPrim):
+
+      def __init__(self, box_aval):
+        self.in_avals = (box_aval,)
+        self.out_aval = box_aval.val_aval
+        self.params = {}
+        super().__init__()
+
+      def expand(self, box):
+        return box.val
+
+    @dataclass(frozen=True)
+    class BoxTy(HiType):
+      val_aval: core.ShapedArray
+
+      def lo_ty(self):
+        return [self.val_aval]
+
+      def lower_val(self, hi_val: Box) -> list[jax.Array]:
+        return [hi_val.val]
+
+      def raise_val(self, val) -> Box:
+        return Box(val)
+
+      @core.aval_method
+      def __jax_array__(self):
+        return BoxGet(core.typeof(self))(self)
+
+    register_hitype(Box, lambda b: BoxTy(core.typeof(b.val)))
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    box = Box(x)
+    for fn in [jnp.asarray, jnp.array]:
+      out_eager = fn(box)
+      self.assertIsInstance(out_eager, jax.Array)
+      self.assertArraysEqual(out_eager, x)
+      out_jit = jax.jit(fn)(box)
+      self.assertIsInstance(out_jit, jax.Array)
+      self.assertArraysEqual(out_jit, x)
+
 
 class RefTest(jtu.JaxTestCase):
 
@@ -4051,6 +4196,505 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
     g_node, g_ys = jax.jit(jax.grad(loss, argnums=(0, 1)))(node, ys)
     self.assertAllClose(g_node.x, jnp.sum(ys, axis=0))
     self.assertAllClose(g_ys, jnp.broadcast_to(node.x, ys.shape))
+
+  @parameterized.named_parameters(
+      ('write_only', lambda r, x: (jax.ref.set(r, ..., jnp.sin(x)), 2. * x)[1]),
+      ('write_no_out', lambda r, x: jax.ref.set(r, ..., jnp.sin(x))),
+      ('addupdate_no_out', lambda r, x: jax.ref.addupdate(r, ..., jnp.sin(x))),
+      ('read_only', lambda r, x: jnp.sin(r[...] * x)),
+      ('rmw_no_out', lambda r, x: jax.ref.set(r, ..., jnp.sin(r[...] * x))),
+      ('rmw', lambda r, x: (jax.ref.set(r, ..., jnp.sin(r[...] * x)),
+                            jnp.sin(r[...]))[1]),
+      ('swap', lambda r, x: jnp.sin(jax.ref.swap(r, ..., jnp.float32(9.)) * x)),
+      ('stash_same_ref', 'stash_same_ref'),
+  )
+  def test_remat_ref_matches_no_remat(self, block):
+    if block == 'stash_same_ref':
+      @jax.custom_vjp
+      def stash(ref, x): return x
+      stash.defvjp(lambda ref, x: (x, ref),
+                   lambda ref, g: (jax.ref.addupdate(ref, ..., g), g))
+      def block(r, x):
+        r[...] = r[...] * x + 1.
+        y = stash(r, jnp.sin(r[...] * x))
+        r[...] += 10.
+        return y * 2.
+
+    one = jnp.float32(1.)
+    def run(fn, x):
+      r = jax.new_ref(jnp.float32(1.2))
+      y, bwd = jax.vjp(fn, r, x)
+      r_fwd = r[...]
+      r[...] += 100.
+      rg = jax.new_ref(jnp.float32(0.5))
+      _, gx = bwd.with_refs(rg, jax.ad.GradValue())(None if y is None else one)
+      return y, r_fwd, gx, r[...], rg[...]
+
+    x0 = jnp.float32(0.7)
+    want = run(block, x0)
+    for fn in [jax.remat(block), jax.remat(jax.remat(block)),
+               jax.remat(block, prevent_cse=(True, False))]:
+      self.assertAllClose(run(fn, x0), want)
+      self.assertAllClose(jax.jit(lambda x: run(fn, x))(x0), want)
+    xs = jnp.array([0.3, 0.7], jnp.float32)
+    self.assertAllClose(jax.vmap(lambda x: run(jax.remat(block), x))(xs),
+                        jax.vmap(lambda x: run(block, x))(xs))
+
+  def test_remat_ref_zero_outgrad_and_higher_order(self):
+    # Unused primal return (zero outgrad) still propagates Ref cotangent.
+    def f_aux(x):
+      ref = jax.new_ref(jnp.zeros_like(x))
+      z = jax.remat(lambda y: (jax.ref.set(ref, ..., jnp.sin(y)), y + 2)[1])(x)
+      return jax.freeze(ref), z
+    self.assertAllClose(jax.jit(jax.value_and_grad(f_aux, has_aux=True))(5.),
+                        ((jnp.sin(5.), 7.), jnp.cos(5.)), check_dtypes=False)
+    _, vjp_fn = jax.vjp(jax.jit(f_aux), jnp.ones(4, jnp.float32))
+    (x_bar,) = jax.jit(vjp_fn)((jnp.ones(4, jnp.float32), jnp.zeros(4, jnp.float32)))
+    self.assertAllClose(x_bar, jnp.cos(jnp.ones(4, jnp.float32)))
+
+    # Higher-order AD through nested remat with post-block overwrite.
+    @jax.remat
+    def inner(ref, x):
+      ref[...] = jnp.sin(ref[...] * x)
+      return jnp.sin(ref[...])
+    outer = jax.remat(lambda ref, x: jnp.sin(inner(ref, x)))
+    def f(x):
+      ref = jax.new_ref(x)
+      y = outer(ref, x)
+      ref[...] = jnp.float32(0.)
+      return y
+    x0, one = jnp.float32(0.7), jnp.float32(1.)
+    want = jax.grad(jax.grad(lambda x: jnp.sin(jnp.sin(jnp.sin(x * x)))))(x0)
+    self.assertAllClose(jax.grad(jax.grad(f))(x0), want)
+    self.assertAllClose(jax.jvp(jax.grad(f), (x0,), (one,))[1], want)
+
+  def test_remat_custom_vjp_fwd_with_ref_arg(self):
+    closed_ref = jax.new_ref(jnp.float32(2.))
+
+    @jax.custom_vjp
+    def f(x, ref):
+      ref[...] = jnp.sin(x)
+      return jnp.cos(closed_ref[...] * x)
+
+    def f_fwd(x, ref):
+      c = closed_ref[...]
+      ref[...] = jnp.sin(x)
+      return jnp.cos(c * x), (c, jnp.sin(c * x))
+
+    f.defvjp(f_fwd, lambda res, g: (-res[0] * res[1] * g, None))
+    block = jax.remat(lambda x, ref: f(jnp.sin(x), ref))
+
+    x0 = jnp.float32(0.7)
+    r = jax.new_ref(jnp.float32(0.))
+    _, vjp_fn = jax.vjp(block, x0, r)
+    r[...] = jnp.float32(3.)
+    closed_ref[...] = jnp.float32(0.)
+    x_grad, _ = vjp_fn.with_refs(jax.ad.GradValue(), jax.ad.DontWant())(
+        jnp.float32(1.))
+    expected = jax.grad(lambda x: jnp.cos(2. * jnp.sin(x)))(x0)
+    self.assertAllClose((r[...], x_grad), (jnp.float32(3.), expected))
+
+    # fwd mutating an arg Ref that the primal leaves untouched.
+    @jax.custom_vjp
+    def fwd_rmw(ref, x): return jnp.sin(x)
+    fwd_rmw.defvjp(
+        lambda ref, x: (jnp.sin(x), (c := ref[...], jax.ref.set(ref, ..., c + 1.), x)),
+        lambda res, g: (None, res[0] * jnp.cos(res[2]) * g))
+    r2 = jax.new_ref(jnp.float32(2.))
+    gx = jax.grad(lambda x: jax.remat(fwd_rmw)(r2, x * 1.5))(x0)
+    self.assertAllClose((gx, r2[...]), (3. * jnp.cos(1.5 * x0), jnp.float32(3.)))
+
+  def test_remat_ref_entry_snapshot_residuals(self):
+    one = jnp.float32(1.)
+    # Dead primal write and block-local scratch Ref save no extra residuals.
+    r_dead = jax.new_ref(jnp.ones(4, jnp.float32), grad=False)
+    _, bwd_dead = jax.vjp(
+        jax.remat(lambda r, x: (jax.ref.set(r, ..., r[...] + jnp.sin(x[:4])),
+                                2. * x)[1]),
+        r_dead, jnp.ones(8, jnp.float32))
+    self.assertEqual(jax.tree.leaves(bwd_dead), [])
+
+    def local_scratch(x):
+      buf = jax.new_ref(jnp.zeros_like(x))
+      for _ in range(4):
+        buf[...] = jnp.tanh(buf[...] + x)
+      return buf[...].sum()
+    _, bwd = jax.vjp(jax.remat(local_scratch), jnp.ones(8, jnp.float32))
+    self.assertEqual([l.shape for l in jax.tree.leaves(bwd)], [(8,)])
+    self.assertAllClose(bwd(one)[0],
+                        jax.grad(local_scratch)(jnp.ones(8, jnp.float32)))
+
+    # Multi-step in-place RMW saves a single entry snapshot, not one per step.
+    def multi_rmw(ref, x):
+      def step(c, _):
+        ref[...] = jnp.tanh(ref[...] * c)
+        return ref[...] + c, None
+      return jax.lax.scan(step, x, length=5)[0].sum()
+    r = jax.new_ref(jnp.full(6, 0.8, jnp.float32))
+    x = jnp.full(6, 0.5, jnp.float32)
+    y, bwd = jax.vjp(jax.remat(multi_rmw), r, x)
+    self.assertEqual([l.shape for l in jax.tree.leaves(bwd)], [(6,), (6,)])
+    r[...] = jnp.zeros_like(x)
+    rg = jax.new_ref(jnp.full(6, 0.3, jnp.float32))
+    _, gx = bwd.with_refs(rg, jax.ad.GradValue())(one)
+    r2 = jax.new_ref(jnp.full(6, 0.8, jnp.float32))
+    _, bwd2 = jax.vjp(multi_rmw, r2, x)
+    rg2 = jax.new_ref(jnp.full(6, 0.3, jnp.float32))
+    _, gx2 = bwd2.with_refs(rg2, jax.ad.GradValue())(one)
+    self.assertAllClose((gx, rg[...]), (gx2, rg2[...]))
+
+    # Ref inside scan(remat) stacks entry snapshots (default and legacy kind).
+    for kw in ({}, dict(kind='no_grad_no_remat')):
+      w = jax.new_ref(jnp.full(6, 1.2, jnp.float32), **kw)
+      _, bwd = jax.vjp(lambda x: jax.lax.scan(
+          jax.remat(lambda c, _: (jnp.tanh(w[...] * c), None)),
+          x, length=4)[0].sum(), x)
+      self.assertEqual([l.shape for l in jax.tree.leaves(bwd)], [(4, 6), (4, 6)])
+      w[...] = jnp.zeros_like(x)
+      self.assertAllClose(bwd(one)[0], jax.grad(lambda x: jax.lax.scan(
+          lambda c, _: (jnp.tanh(jnp.full(6, 1.2, jnp.float32) * c), None),
+          x, length=4)[0].sum())(x))
+
+    # Policy saving a slice drops the full-Ref snapshot.
+    policy = jax.checkpoint_policies.save_only_these_names('row')
+    table = jax.new_ref(jnp.full((10, 2), 0.5, jnp.float32))
+    def sparse(r, x):
+      def step(c, i):
+        row = jax.ad_checkpoint.checkpoint_name(r[i], 'row')
+        r[i] = row * c + 1.
+        return jnp.tanh(row * c), None
+      return jax.lax.scan(jax.remat(step, policy=policy), x, jnp.arange(3))[0].sum()
+    _, bwd = jax.jit(lambda r, x: jax.vjp(sparse, r, x))(
+        table, jnp.array([0.7, -0.4], jnp.float32))
+    self.assertEqual(sorted(l.shape for l in jax.tree.leaves(bwd)),
+                     [(3,), (3, 2), (3, 2)])
+
+    # Host-memory Ref keeps its saved snapshot in Host memory.
+    host = core.MemorySpace.Host
+    def host_loss(x):
+      r = jax.new_ref(x * 2., memory_space=host)
+      return jax.remat(lambda r, y: jnp.sin(r[...] * y).sum())(r, x)
+    xh = jnp.array([0.4, 0.9], jnp.float32)
+    jp = jax.make_jaxpr(jax.grad(host_loss))(xh)
+    bar_ms = [v.aval.memory_space for e in jp.jaxpr.eqns
+              if e.primitive.name == 'optimization_barrier' for v in e.invars]
+    self.assertIn(host, bar_ms)
+    want_h = jax.grad(lambda y: jnp.sin(2. * y * y).sum())(xh)
+    self.assertAllClose(jax.jit(jax.grad(host_loss))(xh), want_h)
+    self.assertAllClose(
+        jax.jit(jax.grad(lambda y: jax.grad(host_loss)(y).sum()))(xh),
+        jax.grad(lambda y: jax.grad(lambda z: jnp.sin(2. * z * z).sum())(y).sum())(xh))
+
+  def test_remat_ref_subcalls_linearize_and_custom_rules(self):
+    one, three = jnp.float32(1.), jnp.float32(3.)
+
+    # while_loop, custom_jvp, and linearize isolate replay from later mutations.
+    def with_while(use_remat):
+      r = jax.new_ref(jnp.float32(1.5))
+      def f(x):
+        _, s = jax.lax.while_loop(
+            lambda s: s[0] < 3, lambda s: (s[0] + 1, s[1] + r[...]), (0, 0.))
+        r[...] = 99.
+        return jnp.sin(s * x)
+      return jax.grad(jax.remat(f) if use_remat else f)(0.4), r[...]
+    self.assertAllClose(with_while(True), with_while(False))
+
+    @jax.custom_jvp
+    def cjvp(r, x):
+      return jnp.sin(r[...] * x)
+    @cjvp.defjvp
+    def _(primals, tangents):
+      (r, x), (dr, dx) = primals, tangents
+      return jnp.sin(r[...] * x), jnp.cos(r[...] * x) * (dr[...] * x + r[...] * dx)
+    def with_cjvp(use_remat):
+      r = jax.new_ref(jnp.float32(2.))
+      f = lambda r, x: (cjvp(r, x), jax.ref.set(r, ..., 99.))[0]
+      y, bwd = jax.vjp(jax.remat(f) if use_remat else f, r, jnp.float32(0.7))
+      rg = jax.new_ref(jnp.float32(0.))
+      _, gx = bwd.with_refs(rg, jax.ad.GradValue())(one)
+      return y, gx, r[...], rg[...]
+    self.assertAllClose(with_cjvp(True), with_cjvp(False))
+
+    def with_lin(use_remat):
+      r = jax.new_ref(jnp.float32(2.))
+      def f(r, x):
+        v = r[...]
+        r[...] = v * x + x ** 2
+        return jnp.sin(v * x)
+      y, f_lin = jax.linearize(
+          jax.remat(f) if use_remat else f, r, jnp.float32(0.8))
+      r[...] = 99.
+      r_dot = jax.new_ref(jnp.float32(0.3))
+      y_dot = f_lin(r_dot, jnp.float32(0.5))
+      return y, y_dot, r[...], r_dot[...]
+    self.assertAllClose(with_lin(True), with_lin(False))
+
+    # RematTrace forwards Ref residuals (input and local) without leaking grads
+    # through non-Ref input residuals.
+    @jax.custom_vjp
+    def op(ref, x): return ref[...] * x
+    op.defremat(
+        lambda ref, x: (ref[...] * x, ref),
+        lambda r_res, ref, x: (r_res[...] * x, (r_res, r_res[...])),
+        lambda res, g: (jax.ref.addupdate(res[0], ..., 100. * g), res[1] * g))
+    def run_dr(use_remat):
+      r = jax.new_ref(jnp.float32(2.))
+      blk = lambda ref, x: (jax.ref.addupdate(ref, ..., jnp.float32(10.)),
+                            op(ref, x),
+                            jax.ref.addupdate(ref, ..., jnp.float32(50.)))[1]
+      y, bwd = jax.vjp(jax.remat(blk) if use_remat else blk, r, three)
+      r[...] += 100.
+      rg = jax.new_ref(jnp.float32(0.5))
+      _, gx = bwd.with_refs(rg, jax.ad.GradValue())(one)
+      return y, gx, r[...], rg[...]
+    self.assertAllClose(run_dr(True), run_dr(False))
+
+    @jax.custom_vjp
+    def op_local(r, x): return r[...] * x
+    op_local.defremat(lambda r, x: (r[...] * x, r),
+                      lambda r_res, r2, x2: (r2[...] * x2, r_res[...]),
+                      lambda s, g: (None, g * s))
+    f_local = jax.remat(lambda x: (
+        r := jax.new_ref(x * 5.), op_local(r, x), jax.ref.set(r, ..., 999.))[1])
+    self.assertAllClose(jax.jit(jax.grad(f_local))(three), jnp.float32(15.))
+
+    class StopSave(HiPrim):
+      def __init__(self, aval):
+        self.in_avals, self.out_aval, self.params = (aval,), aval, {}
+        super().__init__()
+      def expand(self, x): return x
+      def remat(self, trace, x): return x, x, lambda x_res, _: x_res
+      def jvp(self, primals, tangents): return primals[0], tangents[0]
+      def transpose(self, out_ct, _): return (out_ct,)
+    self.assertAllClose(jax.jit(jax.grad(
+        jax.remat(lambda y: StopSave(jax.typeof(y))(y) * y)))(three), three)
+
+    # Closed-over Ref read in a custom rule sees prior in-block writes (and
+    # errors on writes to non-input Refs).
+    def check_closed_read(make_g):
+      def fn(x):
+        r = jax.new_ref(jnp.float32(2.), grad=False)
+        g = make_g(r)
+        y = jax.remat(lambda y: (jax.ref.addupdate(r, ..., jnp.float32(10.)),
+                                 g(y))[1])(x)
+        r[...] = jnp.float32(999.)
+        return y
+      self.assertAllClose(jax.grad(fn)(three), jnp.float32(12.))
+      self.assertAllClose(jax.jit(jax.grad(fn))(three), jnp.float32(12.))
+
+    def make_cjvp(r):
+      g = jax.custom_jvp(lambda y: y * 3.)
+      g.defjvp(lambda p, t: (p[0] * 3., t[0] * r[...]))
+      return g
+    check_closed_read(make_cjvp)
+    for vjp3 in (False, True):
+      with config.custom_vjp3(vjp3):
+        def make_cvjp(r, opt=vjp3):
+          g = jax.custom_vjp(lambda y: y * 3.)
+          g.defvjp(lambda y: (y * 3., r[...]), lambda s, ct: (ct * s,),
+                   optimize_remat=opt)
+          return g
+        check_closed_read(make_cvjp)
+
+        r_stash = jax.new_ref(jnp.float32(0.))
+        bad = jax.custom_vjp(jnp.sin)
+        bad.defvjp(lambda x: (jax.ref.set(r_stash, ..., jnp.cos(x)),
+                              (jnp.sin(x), None))[1],
+                   lambda _, g: (r_stash[...] * g,))
+        with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
+          jax.grad(jax.remat(lambda x: bad(x * 1.5)))(one)
+
+    # Zero-output custom_vjp writing a grad=True Ref raises on forward-mode AD.
+    no_out = jax.custom_vjp(lambda ref, x: jax.ref.set(ref, ..., jnp.sin(x)))
+    no_out.defvjp(lambda ref, x: (jax.ref.set(ref, ..., jnp.sin(x)), None),
+                  lambda _, g: (None, None))
+    with self.assertRaisesRegex(TypeError, "forward-mode autodiff"):
+      jax.jvp(lambda x: (no_out(r := jax.new_ref(jnp.float32(0.)), x),
+                         jax.freeze(r))[1],
+              (one,), (one,))
+
+    # custom_vjp3=False still supports snapshot + live forwarding on same Ref.
+    with config.custom_vjp3(False):
+      stash2 = jax.custom_vjp(lambda r, x: x * 2.)
+      stash2.defvjp(lambda r, x: (x * 2., r),
+                    lambda r, g: (jax.ref.addupdate(r, ..., g), g * 2.))
+      r_v2 = jax.new_ref(jnp.float32(2.), grad=False)
+      g_v2 = jax.grad(jax.remat(
+          lambda y: jnp.sin(r_v2[...] * y) +
+          (jax.ref.set(r_v2, ..., 10.), stash2(r_v2, y))[1]))(jnp.float32(0.5))
+      self.assertAllClose((g_v2, r_v2[...]),
+                          (2. * jnp.cos(one) + 2., jnp.float32(11.)))
+
+  def test_remat_ref_reread_and_grad_false(self):
+    w0 = jnp.array([1.5, -0.7], jnp.float32)
+    x0 = jnp.array([0.4, 0.9], jnp.float32)
+    one = jnp.float32(1.)
+    w = jax.new_ref(w0, reread=True)
+    self.assertEqual(jax.typeof(w).kind, core.RefKind(reread=True))
+    f = lambda w, x: jnp.sin(w[...] * x).sum()
+
+    # Live Ref retained without snapshot copy in eager and split vjp(jit(remat)).
+    for g in [jax.remat(f), jax.jit(jax.remat(f))]:
+      _, bwd = jax.vjp(g, w, x0)
+      leaves = jax.tree.leaves(bwd)
+      self.assertTrue(any(l is w for l in leaves))
+      self.assertEqual([l.shape for l in leaves if isinstance(l, jax.Array)],
+                       [(2,)])
+      wg = jax.new_ref(jnp.zeros_like(w0))
+      _, gx = jax.jit(bwd.with_refs(wg, jax.ad.GradValue()))(one)
+      self.assertAllClose((gx, wg[...]),
+                          (w0 * jnp.cos(w0 * x0), x0 * jnp.cos(w0 * x0)))
+      _, gx_dw = jax.jit(bwd.with_refs(jax.ad.DontWant(), jax.ad.GradValue()))(one)
+      self.assertAllClose(gx_dw, w0 * jnp.cos(w0 * x0))
+
+    # Orthogonal to AD (jvp, linearize, vmap, scan, higher-order remat) and
+    # mutable outside remat (e.g. optimizer update after bwd).
+    w_dot = jax.new_ref(jnp.array([0.2, 0.3], jnp.float32))
+    x_dot = jnp.array([0.1, -0.2], jnp.float32)
+    self.assertAllClose(jax.jvp(jax.remat(f), (w, x0), (w_dot, x_dot)),
+                        jax.jvp(f, (w, x0), (w_dot, x_dot)))
+    self.assertAllClose(jax.linearize(jax.remat(f), w, x0)[1](w_dot, x_dot),
+                        jax.linearize(f, w, x0)[1](w_dot, x_dot))
+    f1 = lambda x: jnp.sin(w[0] * x)
+    self.assertAllClose(jax.grad(jax.remat(jax.grad(jax.remat(f1))))(0.8),
+                        jax.grad(jax.grad(f1))(0.8))
+    self.assertAllClose(jax.vmap(jax.grad(jax.remat(f1)))(x0),
+                        jax.vmap(jax.grad(f1))(x0))
+    _, scan_bwd = jax.vjp(lambda x: jax.lax.scan(
+        jax.remat(lambda c, _: (jnp.tanh(w[...] * c), None)),
+        x, length=3)[0].sum(), x0)
+    self.assertTrue(any(l is w for l in jax.tree.leaves(scan_bwd)))
+    self.assertEqual([l.shape for l in jax.tree.leaves(scan_bwd)
+                      if isinstance(l, jax.Array)], [(3, 2)])
+    self.assertAllClose(
+        scan_bwd(one)[0],
+        jax.grad(lambda x: jax.lax.scan(
+            lambda c, _: (jnp.tanh(w0 * c), None), x, length=3)[0].sum())(x0))
+    w[...] -= 0.1 * w0
+    self.assertAllClose(w[...], 0.9 * w0)
+
+    # jit trace cache distinguishes RefKind values (reread and grad).
+    @jax.jit
+    def read_then_zero(ref, x):
+      def body(x):
+        y = jax.remat(lambda x: jnp.sin(ref[...] * x).sum())(x)
+        ref[...] = jnp.zeros_like(w0)
+        return y
+      return jax.grad(body)(x)
+    self.assertAllClose(read_then_zero(jax.new_ref(w0), x0),
+                        w0 * jnp.cos(w0 * x0))
+    self.assertAllClose(read_then_zero(jax.new_ref(w0, reread=True), x0),
+                        jnp.zeros_like(x0))
+    for mut in (lambda r, x: jax.ref.set(r, ..., x),
+                lambda r, x: jax.ref.addupdate(r, ..., x)):
+      fn = jax.jit(lambda r, x, mut=mut: jax.grad(lambda x: (mut(r, x), x.sum())[1])(x))
+      self.assertAllClose(fn(jax.new_ref(w0, grad=False), x0), jnp.ones_like(x0))
+      with self.assertRaisesRegex(Exception, "non-differentiated"):
+        fn(jax.new_ref(w0), x0)
+
+    # Orthogonal grad and reread bits, plus legacy kind='no_grad_no_remat'.
+    self.assertEqual(jax.typeof(jax.new_ref(1., kind='no_grad_no_remat')).kind,
+                     core.RefKind(grad=False))
+    self.assertEqual(
+        jax.typeof(jax.new_ref(1., grad=np.False_, reread=np.True_)).kind,
+        core.RefKind(grad=False, reread=True))
+    self.assertEqual(
+        jax.typeof(r_q := jax.new_ref(ToQ(jax.typeof(w0[None]))(w0[None]),
+                                      grad=False)).kind, core.RefKind(grad=False))
+    self.assertTrue(all(jax.typeof(lo).kind == core.RefKind(grad=False)
+                        for lo in jax.typeof(r_q).inner_aval.lower_val(r_q._refs)))
+    with self.assertRaisesRegex(ValueError, "Cannot pass `kind`"):
+      jax.new_ref(1., grad=False, kind='no_grad_no_remat')
+    with self.assertRaisesRegex(ValueError, "Unsupported Ref kind"):
+      jax.new_ref(1., kind='bogus')
+
+    # grad=False (without reread): snapshots under remat, stops grad on
+    # get/swap/addupdate, skips tangent Ref allocation (including int Refs).
+    r_ng = jax.new_ref(jnp.float32(2.), grad=False)
+    def step_ng(x):
+      y = jnp.sin(r_ng[...] * x)
+      jax.ref.addupdate(r_ng, ..., x)
+      return y
+    self.assertAllClose((jax.grad(jax.remat(step_ng))(jnp.float32(0.5)), r_ng[...]),
+                        (2. * jnp.cos(1.), 2.5), check_dtypes=False)
+    def local_ng(x):
+      cnt = jax.new_ref(jnp.int32(0), grad=False)
+      acc = jax.new_ref(x, grad=False)
+      jax.ref.addupdate(cnt, ..., jnp.int32(1))
+      jax.ref.addupdate(acc, ..., x)
+      return x * cnt[...].astype(jnp.dtype(x)) + acc[...]
+    self.assertAllClose(jax.jvp(local_ng, (3.,), (1.,)), (9., 1.))
+    self.assertAllClose(jax.grad(jax.remat(local_ng))(jnp.float32(3.)), one)
+
+    # grad=False, reread=True: neither tangent Ref nor snapshot copy.
+    w_frozen = jax.new_ref(w0, grad=False, reread=True)
+    _, bwd = jax.vjp(jax.remat(f), w_frozen, x0)
+    self.assertTrue(any(l is w_frozen for l in jax.tree.leaves(bwd)))
+    wg = jax.new_ref(jnp.zeros_like(w0))
+    _, gx = bwd.with_refs(wg, jax.ad.GradValue())(one)
+    self.assertAllClose((gx, wg[...]),
+                        (w0 * jnp.cos(w0 * x0), jnp.zeros_like(w0)))
+    self.assertAllClose(jax.jvp(jax.remat(f), (w_frozen, x0), (w_dot, x_dot)),
+                        (f(w_frozen, x0), (w0 * jnp.cos(w0 * x0) * x_dot).sum()))
+    self.assertAllClose(jax.grad(jax.grad(jax.remat(
+        lambda x: jnp.sin(w_frozen[0] * x))))(jnp.float32(0.8)),
+        -w0[0] ** 2 * jnp.sin(w0[0] * 0.8))
+    self.assertAllClose(
+        read_then_zero(jax.new_ref(w0, grad=False, reread=True), x0),
+        jnp.zeros_like(x0))
+
+    # freeze and free_ref on grad=False Refs.
+    _, fz_dot = jax.jvp(jax.freeze, (jax.new_ref(w0, grad=False),), (w_dot,))
+    self.assertAllClose(fz_dot, jnp.zeros_like(w0))
+    self.assertAllClose(jax.grad(lambda x: jax.freeze(
+        jax.new_ref(x, grad=False)).sum())(x0), jnp.zeros_like(x0))
+    _, fz_bwd = jax.vjp(jax.freeze, jax.new_ref(w0, grad=False))
+    wg_fz = jax.new_ref(jnp.zeros_like(w0))
+    fz_bwd.with_refs(wg_fz)(jnp.ones_like(w0))
+    self.assertAllClose(wg_fz[...], jnp.zeros_like(w0))
+    def with_free(x):
+      tmp = jax.new_ref(x, grad=False)
+      jax.lax.optimization_barrier((x, tmp))
+      core.free_ref(tmp)
+      return jnp.sin(x)
+    self.assertAllClose(jax.jvp(with_free, (one,), (one,)),
+                        (jnp.sin(one), jnp.cos(one)))
+    self.assertAllClose(jax.grad(with_free)(one), jnp.cos(one))
+
+    # Under jax_remat3=False, external grad=True Refs error (for both reads and
+    # writes, including reread=True), while block-local Refs and external
+    # grad=False Refs (save-reads, or live with reread=True) work.
+    with config.remat3(False):
+      three = jnp.float32(3.)
+      for rr in (False, True):
+        r_gt = jax.new_ref(jnp.float32(2.), reread=rr)
+        for blk in (lambda r, y: r[...] * y,
+                    lambda r, y: (jax.ref.set(r, ..., jnp.sin(y)), 2. * y)[1],
+                    lambda r, y: jax.ref.set(r, ..., jnp.sin(y))):
+          with self.assertRaisesRegex(NotImplementedError, "jax_remat3=True"):
+            jax.vjp(jax.remat(blk), r_gt, three)
+        with self.assertRaisesRegex(NotImplementedError, "jax_remat3=True"):
+          jax.grad(jax.remat(lambda y: r_gt[...] * y))(three)
+        with self.assertRaisesRegex(NotImplementedError, "jax_remat3=True"):
+          jax.linearize(jax.remat(lambda r, y: r[...] * y), r_gt, three)
+        self.assertAllClose(
+            jax.jvp(jax.remat(lambda r, y: r[...] * y), (r_gt, three),
+                    (jax.new_ref(one), one)), (jnp.float32(6.), jnp.float32(5.)))
+      self.assertAllClose(
+          jax.jit(jax.grad(jax.remat(lambda y: jax.new_ref(y)[...] * y)))(three),
+          jnp.float32(6.))
+      r_leg = jax.new_ref(jnp.float32(2.), grad=False)
+      _, bwd_leg = jax.vjp(jax.remat(
+          lambda y: (r_leg[...] * y, jax.ref.addupdate(r_leg, ..., one))[0]),
+          three)
+      self.assertAllClose(r_leg[...], three)
+      r_leg[...] = jnp.float32(9.)
+      self.assertAllClose((bwd_leg(one)[0], r_leg[...]),
+                          (jnp.float32(2.), jnp.float32(9.)))
+      r_rr = jax.new_ref(jnp.float32(2.), grad=False, reread=True)
+      _, bwd_rr = jax.vjp(jax.remat(lambda y: r_rr[...] * y), three)
+      self.assertTrue(any(l is r_rr for l in jax.tree.leaves(bwd_rr)))
+      self.assertAllClose(bwd_rr(one)[0], jnp.float32(2.))
 
 
 if __name__ == '__main__':

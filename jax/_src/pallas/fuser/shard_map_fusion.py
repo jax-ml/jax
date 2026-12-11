@@ -74,12 +74,17 @@ def _make_block_extractor(
     manual_axes: tuple[Any, ...],
 ):
   """Verifies per-shard block containment and returns a local-shard slicer."""
-  if not isinstance(pulled_bs, pallas_core.BlockSpec):
-    return lambda x, *_: x
   assert shard_bs.block_shape is not None and shard_bs.index_map is not None
   shard_sizes = pallas_core._get_block_shape(
       pallas_core._canonicalize_block_shape(shard_bs.block_shape)
   )
+  if not isinstance(pulled_bs, pallas_core.BlockSpec):
+    if shard_sizes != aval.shape:
+      raise NotImplementedError(
+          "Cannot fuse outer operation across shard_map: unblocked value with"
+          f" shape {aval.shape} is sharded (local shard shape {shard_sizes})."
+      )
+    return lambda x, *_: x
   block_shape = pallas_core._canonicalize_block_shape(
       aval.shape if pulled_bs.block_shape is None else pulled_bs.block_shape
   )
@@ -216,6 +221,18 @@ def _make_block_extractor(
   return _slice_dynamic
 
 
+def _non_fusible_effects(jaxpr: jax_core.Jaxpr) -> frozenset[jax_core.Effect]:
+  """Returns non-fusible effects, recursing into enclosing shard_maps."""
+  return frozenset().union(*(
+      _non_fusible_effects(eqn.params["jaxpr"])
+      if eqn.primitive is shard_map.shard_map_p
+      and jaxpr_fusion._fusible_eqns(eqn.params["jaxpr"])
+      else eqn.effects
+      for eqn in jaxpr.eqns
+      if not jaxpr_fusion._is_fusible_eqn(eqn)
+  ))
+
+
 def fuse_shard_map_jaxpr(
     jaxpr: jax_core.Jaxpr,
     consts: Sequence[Any],
@@ -261,13 +278,10 @@ def fuse_shard_map_jaxpr(
       eqns=outer_eqns,
       effects=jax_core.join_effects(*(eqn.effects for eqn in outer_eqns)),
   )
-  inner_non_fusible_effects = frozenset().union(*(
-      eqn.effects
-      for eqn in inner_jaxpr.eqns
-      if not jaxpr_fusion._is_fusible_eqn(eqn)
-  ))
-  if jaxpr_without_shmap.effects or jax_core.filter_named_axis_effects(
-      inner_non_fusible_effects, mesh.axis_names
+  inner_non_fusible_effects = _non_fusible_effects(inner_jaxpr)
+  if any(
+      not isinstance(e, jax_core.NamedAxisEffect)
+      for e in (jaxpr_without_shmap.effects | inner_non_fusible_effects)
   ):
     raise NotImplementedError(
         "fuse with shard_map does not support side effects outside the fusible."
@@ -328,8 +342,10 @@ def fuse_shard_map_jaxpr(
   # computed by the eqns before the `shard_map`. A Python scalar operand is
   # inlined as a `Literal`, which `pull_block_spec` can't pull through, so it's
   # passed as is.
+  prologue_eqns = jaxpr.eqns[:shmap_eqn_index]
   prologue = jaxpr.replace(
-      eqns=jaxpr.eqns[:shmap_eqn_index], effects=jax_core.no_effects
+      eqns=prologue_eqns,
+      effects=jax_core.join_effects(*(eqn.effects for eqn in prologue_eqns)),
   )
   pre_fns, pre_operands = [], []
   for v, spec in zip(
@@ -360,22 +376,26 @@ def fuse_shard_map_jaxpr(
     fn_jaxpr, fn_consts, *_ = jaxpr_fusion._construct_fusion_jaxpr(
         candidate_values, jaxpr_without_shmap, v, *shmap_eqn.outvars
     )
-    independent_jaxpr, used_shmap_outs = pe.dce_jaxpr(fn_jaxpr, [True])
+    used_jaxpr, used_shmap_outs = pe.dce_jaxpr(fn_jaxpr, [True])
     uses_shmap.append(any(used_shmap_outs))
     if not uses_shmap[-1]:
-      independent_outs.extend(
-          jax_core.eval_jaxpr(independent_jaxpr, fn_consts)
-      )
+      independent_outs.extend(jax_core.eval_jaxpr(used_jaxpr, fn_consts))
       continue
 
-    def fusion(*outs, j=fn_jaxpr, c=fn_consts):
-      return jax_core.eval_jaxpr(j, c, *outs)[0]
+    def fusion(*outs, j=used_jaxpr, c=fn_consts):
+      (out,) = jax_core.eval_jaxpr(j, c, *outs)
+      return out
 
-    post_fn, operands = _pull(fusion, _shard_bs(v.aval), *shmap_out_avals)
-    post_fns.append(post_fn)
+    used_avals = [
+        a for a, u in zip(shmap_out_avals, used_shmap_outs, strict=True) if u
+    ]
+    post_fn, operands = _pull(fusion, _shard_bs(v.aval), *used_avals)
+    post_fns.append((post_fn, used_shmap_outs))
     post_operands.append(operands)
   if not post_fns:
-    if shmap_eqn.effects:
+    if any(
+        not isinstance(e, jax_core.NamedAxisEffect) for e in shmap_eqn.effects
+    ):
       raise NotImplementedError(
           "fuse with shard_map does not support effectful fusibles with no"
           " dependent outputs."
@@ -390,8 +410,12 @@ def fuse_shard_map_jaxpr(
     ]
     outs = jax_core.eval_jaxpr(inner_jaxpr, inner_jaxpr.consts, *ins)
     return tuple(
-        fn(operands, axis_indices, *outs)
-        for fn, operands in zip(post_fns, post_operands, strict=True)
+        fn(
+            operands,
+            axis_indices,
+            *(o for o, u in zip(outs, used, strict=True) if u),
+        )
+        for (fn, used), operands in zip(post_fns, post_operands, strict=True)
     )
 
   shmap_outs = shard_map.shard_map(

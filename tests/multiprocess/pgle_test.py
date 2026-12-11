@@ -14,7 +14,6 @@
 
 """Multihost tests for pgle."""
 
-import functools
 import math
 import os
 import tempfile
@@ -48,8 +47,7 @@ class PgleTestMultiHost(jt_multiprocess.MultiProcessTest):
 
     with tempfile.TemporaryDirectory() as dump_dir:
 
-      @functools.partial(
-          jax.jit,
+      @jax.jit(
           in_shardings=NamedSharding(mesh, PartitionSpec('x')),
           out_shardings=NamedSharding(mesh, PartitionSpec('x')),
           compiler_options={

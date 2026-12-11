@@ -1203,11 +1203,12 @@ def _custom_lin_transpose_fancy(cts_out, *invals, num_res,
                                 symbolic_zeros, in_zeros):
   res, accums = split_list(invals, [num_res])
   cts_out = map(replace_internal_symbolic_zeros, cts_out)
-  if not bwd.transforms and isinstance(bwd.f, CustomBwdWithAccums):
-    accums_ = iter(accums)
-    all_accums = [None if z else next(accums_) for z in in_zeros]
-    return bwd.f.call_with_accums(res, cts_out, all_accums)
-  cts_in, logs = bwd.call_wrapped(*res, *cts_out)
+  with source_info_util.extend_traceback(), source_info_util.TracebackScope():
+    if not bwd.transforms and isinstance(bwd.f, CustomBwdWithAccums):
+      accums_ = iter(accums)
+      all_accums = [None if z else next(accums_) for z in in_zeros]
+      return bwd.f.call_with_accums(res, cts_out, all_accums)
+    cts_in, logs = bwd.call_wrapped(*res, *cts_out)
   cts_in = map(replace_rule_output_symbolic_zeros, cts_in)
   nz_cts_in, _ = partition_list(in_zeros, cts_in)
   for acc, ct in zip(accums, nz_cts_in):

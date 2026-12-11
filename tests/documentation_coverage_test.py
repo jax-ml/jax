@@ -51,7 +51,7 @@ def jax_docs_dir() -> str:
 
 
 UNDOCUMENTED_APIS = {
-  'jax': ['use_abstract_mesh', 'get_abstract_mesh', 'get_mesh', 'auto_pcast', 'empty_ref', 'memory', 'NamedSharding', 'P', 'Ref', 'Shard', 'reshard', 'ad_checkpoint', 'api_util', 'checkpoint_policies', 'core', 'custom_derivatives', 'custom_transpose', 'debug_key_reuse', 'device_put_replicated', 'device_put_sharded', 'effects_barrier', 'example_libraries', 'explain_cache_misses', 'experimental', 'extend', 'float0', 'free_ref', 'freeze', 'host_count', 'host_id', 'host_ids', 'interpreters', 'jax', 'jax2tf_associative_scan_reductions', 'legacy_prng_key', 'lib', 'make_user_context', 'new_ref', 'no_execution', 'numpy_dtype_promotion', 'remat', 'remove_size_one_mesh_axis_from_type', 'softmax_custom_jvp', 'threefry_partitionable', 'thread_guard', 'tools', 'transfer_guard_device_to_device', 'transfer_guard_device_to_host', 'transfer_guard_host_to_device', 'version', 'allow_f16_reductions'],
+  'jax': ['jax_to_pallas', 'use_abstract_mesh', 'get_abstract_mesh', 'get_mesh', 'auto_pcast', 'empty_ref', 'memory', 'NamedSharding', 'P', 'Ref', 'Shard', 'reshard', 'ad_checkpoint', 'api_util', 'checkpoint_policies', 'core', 'custom_derivatives', 'custom_transpose', 'debug_key_reuse', 'device_put_replicated', 'device_put_sharded', 'effects_barrier', 'example_libraries', 'explain_cache_misses', 'experimental', 'extend', 'float0', 'free_ref', 'freeze', 'host_count', 'host_id', 'host_ids', 'interpreters', 'jax', 'jax2tf_associative_scan_reductions', 'legacy_prng_key', 'lib', 'make_user_context', 'new_ref', 'no_execution', 'numpy_dtype_promotion', 'remat', 'remove_size_one_mesh_axis_from_type', 'softmax_custom_jvp', 'threefry_partitionable', 'thread_guard', 'tools', 'transfer_guard_device_to_device', 'transfer_guard_device_to_host', 'transfer_guard_host_to_device', 'version', 'allow_f16_reductions'],
   'jax.ref': ['empty_ref', 'free_ref'],
   'jax.ad_checkpoint': ['checkpoint', 'checkpoint_policies', 'checkpoint_name_fwd', 'name_p', 'print_saved_residuals', 'remat', 'Offloadable', 'Recompute', 'Saveable'],
   'jax.checkpoint_policies': ['save_anything_except_these_names'],
@@ -61,7 +61,7 @@ UNDOCUMENTED_APIS = {
   'jax.distributed': ['is_initialized'],
   'jax.dtypes': ['extended', 'finfo', 'iinfo'],
   'jax.ffi': ['build_ffi_lowering_function', 'include_dir', 'register_ffi_target_as_batch_partitionable', 'register_ffi_type_id'],
-  'jax.lax': ['psum_scatter_start', 'pcast', 'unreduced_psum', 'dce_sink', 'conv_transpose_shape_tuple', 'reduce_window_shape_tuple', 'conv_general_permutations', 'conv_general_shape_tuple', 'padtype_to_pads', 'conv_shape_tuple', 'unreduced_psum_scatter', 'create_token', 'dtype', 'shape_as_value', 'all_gather_reduced', 'pvary', *(name for name in dir(jax.lax) if name.endswith('_p'))],
+  'jax.lax': ['TpuPipelineParams', 'block_slice', 'block_update', 'nd_loop', 'psum_scatter_start', 'pcast', 'unreduced_psum', 'dce_sink', 'conv_transpose_shape_tuple', 'reduce_window_shape_tuple', 'conv_general_permutations', 'conv_general_shape_tuple', 'padtype_to_pads', 'conv_shape_tuple', 'unreduced_psum_scatter', 'create_token', 'dtype', 'shape_as_value', 'all_gather_reduced', 'pvary', *(name for name in dir(jax.lax) if name.endswith('_p'))],
   'jax.lax.linalg': [api for api in dir(jax.lax.linalg) if api.endswith('_p')],
   'jax.monitoring': ['clear_event_listeners', 'record_event', 'record_event_duration_secs', 'record_event_time_span', 'record_scalar', 'register_event_duration_secs_listener', 'register_event_listener', 'register_event_time_span_listener', 'register_scalar_listener', 'unregister_event_duration_listener', 'unregister_event_listener', 'unregister_event_time_span_listener', 'unregister_scalar_listener'],
   'jax.numpy': ['bcomplex32', 'bfloat16', 'bool', 'complex32', 'e', 'euler_gamma', 'float4_e2m1fn', 'float6_e2m3fn', 'float6_e3m2fn', 'float8_e3m4', 'float8_e4m3', 'float8_e4m3b11fnuz', 'float8_e4m3fn', 'float8_e4m3fnuz', 'float8_e5m2', 'float8_e5m2fnuz', 'float8_e5m3fnu', 'float8_e8m0fnu', 'inf', 'int1', 'int2', 'int4', 'nan', 'newaxis', 'pi', 'uint1', 'uint2', 'uint4'],
@@ -76,30 +76,31 @@ UNDOCUMENTED_APIS = {
 # A list of modules to skip entirely, either because they cannot be imported
 # or because they are not expected to be documented.
 MODULES_TO_SKIP = [
-  "jax.ad",
-  "jax.api_util",  # internal tools, not documented.
-  "jax.avals",
-  "jax.cloud_tpu_init",  # deprecated in JAX v0.8.1
-  "jax.collect_profile",  # fails when xprof is not available.
-  "jax.core",  # internal tools, not documented.
-  "jax.example_libraries",  # TODO(jakevdp): un-skip these.
-  "jax.extend.backend",
-  "jax.extend.core",
-  "jax.extend.core.primitives",
-  "jax.extend.ifrt_programs",
-  "jax.extend.mlir",
-  "jax.extend.mlir.dialects",
-  "jax.extend.mlir.ir",
-  "jax.extend.mlir.passmanager",
-  "jax.extend.sharding",
-  "jax.extend.source_info_util",
-  "jax.experimental",  # Many non-public submodules.
-  "jax.interpreters",  # internal tools, not documented.
-  "jax.jaxlib", # internal tools, not documented.
-  "jax.lib",  # deprecated in JAX v0.8.0
-  "jax.pallas",  # TODO(ivyzheng): currently documented as jax.experimental.pallas.
-  "jax.tools",  # internal tools, not documented.
-  "jax.version",  # no public APIs.
+    'jax.ad',
+    'jax.api_util',  # internal tools, not documented.
+    'jax.avals',
+    'jax.cloud_tpu_init',  # deprecated in JAX v0.8.1
+    'jax.collect_profile',  # fails when xprof is not available.
+    'jax.core',  # internal tools, not documented.
+    'jax.example_libraries',  # TODO(jakevdp): un-skip these.
+    'jax.extend.backend',
+    'jax.extend.core',
+    'jax.extend.core.primitives',
+    'jax.extend.dtypes',
+    'jax.extend.ifrt_programs',
+    'jax.extend.mlir',
+    'jax.extend.mlir.dialects',
+    'jax.extend.mlir.ir',
+    'jax.extend.mlir.passmanager',
+    'jax.extend.lowering',
+    'jax.extend.sharding',
+    'jax.extend.source_info_util',
+    'jax.experimental',  # Many non-public submodules.
+    'jax.interpreters',  # internal tools, not documented.
+    'jax.jaxlib',  # internal tools, not documented.
+    'jax.lib',  # deprecated in JAX v0.8.0
+    'jax.tools',  # internal tools, not documented.
+    'jax.version',  # no public APIs.
 ]
 
 

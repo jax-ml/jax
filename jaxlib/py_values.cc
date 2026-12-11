@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -51,6 +52,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "nanobind/nanobind.h"
 #include "nanobind/stl/complex.h"  // IWYU pragma: keep
+#include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "jaxlib/config.h"
 #include "jaxlib/free_threading.h"
@@ -62,6 +64,7 @@ limitations under the License.
 #include "jaxlib/to_ifrt_sharding.h"
 #include "jaxlib/weak_key_weak_value_cache.h"
 #include "xla/primitive_util.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/array_spec.h"
 #include "xla/python/ifrt/device.h"
@@ -74,6 +77,7 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
 #include "xla/python/safe_static_init.h"
 #include "xla/python/types.h"
+#include "xla/python/version.h"
 #include "xla/shape.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/statusor.h"
@@ -196,6 +200,47 @@ absl::StatusOr<std::vector<absl::Cord>> StringDTypeArrayToCords(
   return cords;
 }
 
+absl::StatusOr<std::vector<absl::Cord>> BytesDTypeArrayToCords(
+    PyArrayObject* py_array_obj) {
+  const npy_intp size = PyArray_SIZE(py_array_obj);
+  std::vector<absl::Cord> cords;
+  cords.reserve(size);
+
+  auto iter =
+      nb::steal(PyArray_IterNew(reinterpret_cast<PyObject*>(py_array_obj)));
+  if (!iter.is_valid()) {
+    PyErr_Clear();
+    return absl::InternalError("PyArray_IterNew failed");
+  }
+  while (PyArray_ITER_NOTDONE(iter.ptr())) {
+    auto* iter_data = PyArray_ITER_DATA(iter.ptr());
+    PyObject* item = nullptr;
+    std::memcpy(&item, iter_data, sizeof(PyObject*));
+    PyArray_ITER_NEXT(iter.ptr());
+    if (item == nullptr) {
+      cords.emplace_back();
+      continue;
+    }
+    char* ptr = nullptr;
+    Py_ssize_t len = 0;
+    if (PyBytes_AsStringAndSize(item, &ptr, &len) < 0) {
+      PyErr_Clear();
+      return absl::InvalidArgumentError(
+          "BytesDType element is not a valid bytes object.");
+    }
+    if (len == 0) {
+      cords.emplace_back();
+      continue;
+    }
+    auto managed_ref =
+        GlobalPyRefManager()->ManageReference(nb::borrow<nb::object>(item));
+    cords.push_back(absl::MakeCordFromExternal(
+        absl::string_view(ptr, len),
+        [managed_ref = std::move(managed_ref)](absl::string_view) {}));
+  }
+  return cords;
+}
+
 // Handler that creates a `Shard` from a Python object.
 using DevicePutHandler = std::function<absl::StatusOr<ShardFn>(
     nb::handle obj, ifrt::Client* client, ifrt::Device* to_device,
@@ -217,7 +262,11 @@ MakeIfrtArrayFromFullyReplicatedShard(ifrt::Client* ifrt_client,
       std::move(host_buffer_shard.shape),
       std::move(host_buffer_shard.byte_strides), std::move(ifrt_sharding),
       /*layout=*/nullptr, shard.host_buffer_semantics,
+#if JAX_XLA_VERSION_NUMBER >= 90
+      std::move(host_buffer_shard.hold));
+#else
       std::move(host_buffer_shard.on_done));
+#endif
 }
 
 // Shared logic that makes a single-device IFRT array from a `shard`. `shard`
@@ -240,7 +289,7 @@ absl::StatusOr<ifrt::ArrayRef> MakeSingleDeviceIfrtArrayFromShard(
 using HostBuffer = ifrt::Client::HostBuffer;
 
 struct HostBufferHash {
-  // We hash on everything except for on_done.
+  // We hash on everything except for hold.
   size_t operator()(const HostBuffer* h) const {
     return absl::Hash<
         std::tuple<const void*, xla::ifrt::DType, const xla::ifrt::Shape&,
@@ -368,10 +417,10 @@ absl::StatusOr<ShardFn> HandlePythonScalar(nb::handle obj, ifrt::Client* client,
   return [data, ifrt_dtype]() -> absl::StatusOr<Shard> {
     const void* ptr = std::visit(
         [](const auto& v) { return static_cast<const void*>(&v); }, data);
-    ifrt::Client::HostBuffer ifrt_host_buffer = {
-        ptr, ifrt_dtype, ifrt::Shape({}),
-        /*byte_strides=*/std::nullopt,
-        /*on_done=*/nullptr};
+    ifrt::Client::HostBuffer ifrt_host_buffer = {ptr, ifrt_dtype,
+                                                 ifrt::Shape({}),
+                                                 /*byte_strides=*/std::nullopt,
+                                                 /*hold=*/nullptr};
     return Shard(std::move(ifrt_host_buffer), /*weak_type=*/true,
                  ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall);
   };
@@ -413,10 +462,10 @@ absl::StatusOr<ShardFn> HandlePythonInt(nb::handle obj, ifrt::Client* client,
   return [data, ifrt_dtype]() -> absl::StatusOr<Shard> {
     const void* ptr = std::visit(
         [](const auto& v) { return static_cast<const void*>(&v); }, data);
-    ifrt::Client::HostBuffer ifrt_host_buffer = {
-        ptr, ifrt_dtype, ifrt::Shape({}),
-        /*byte_strides=*/std::nullopt,
-        /*on_done=*/nullptr};
+    ifrt::Client::HostBuffer ifrt_host_buffer = {ptr, ifrt_dtype,
+                                                 ifrt::Shape({}),
+                                                 /*byte_strides=*/std::nullopt,
+                                                 /*hold=*/nullptr};
     return Shard(std::move(ifrt_host_buffer), /*weak_type=*/true,
                  ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall);
   };
@@ -502,8 +551,8 @@ absl::StatusOr<ShardFn> HandleNumpyScalar(nb::handle h, ifrt::Client* client,
   return [data, py_buffer_ref = std::move(py_buffer_ref),
           ifrt_dtype]() mutable -> absl::StatusOr<Shard> {
     const void* ptr = std::visit(
-        [](const auto& v) -> const void* {
-          if constexpr (std::is_same_v<std::decay_t<decltype(v)>, void*>) {
+        []<typename U>(const U& v) -> const void* {
+          if constexpr (std::is_same_v<U, void*>) {
             return v;
           } else {
             return static_cast<const void*>(&v);
@@ -513,18 +562,22 @@ absl::StatusOr<ShardFn> HandleNumpyScalar(nb::handle h, ifrt::Client* client,
     ifrt::Client::HostBuffer ifrt_host_buffer = {
         ptr, ifrt_dtype, ifrt::Shape({}),
         /*byte_strides=*/std::nullopt,
-        /*on_done=*/std::move(py_buffer_ref)};
+        /*hold=*/std::move(py_buffer_ref)};
     return Shard(std::move(ifrt_host_buffer), /*weak_type=*/false,
                  ifrt::Client::HostBufferSemantics::kImmutableOnlyDuringCall);
   };
 }
 
-absl::StatusOr<ShardFn> HandleStringNumpyArray(
-    nb::handle h, ifrt::Client* client, ifrt::Device* to_device,
-    ifrt::MemoryKind to_memory_kind, const DevicePutOptions& options) {
+absl::StatusOr<ShardFn> HandleStringOrBytesNumpyArray(nb::handle h,
+                                                      ifrt::DType ifrt_dtype) {
   xla::nb_numpy_ndarray array = nb::cast<xla::nb_numpy_ndarray>(h);
   auto py_array_obj = reinterpret_cast<PyArrayObject*>(array.ptr());
-  ABSL_ASSIGN_OR_RETURN(auto cords, StringDTypeArrayToCords(py_array_obj));
+  std::vector<absl::Cord> cords;
+  if (ifrt_dtype.kind() == ifrt::DType::kBytes) {
+    ABSL_ASSIGN_OR_RETURN(cords, BytesDTypeArrayToCords(py_array_obj));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(cords, StringDTypeArrayToCords(py_array_obj));
+  }
 
   // Make an explicit copy of the shape elements so we won't run into complex
   // endianness and precision issues that might arise if we reinterpret-casted
@@ -541,11 +594,11 @@ absl::StatusOr<ShardFn> HandleStringNumpyArray(
       std::make_shared<std::vector<absl::Cord>>(std::move(cords));
   const void* data = host_buffer_hold->data();
 
-  return [data, shape = std::move(shape),
+  return [data, ifrt_dtype, shape = std::move(shape),
           host_buffer_hold =
               std::move(host_buffer_hold)]() mutable -> absl::StatusOr<Shard> {
     ifrt::Client::HostBuffer ifrt_host_buffer = {
-        data, ifrt::DType(ifrt::DType::kString), std::move(shape),
+        data, ifrt_dtype, std::move(shape),
         /*byte_strides=*/std::nullopt, std::move(host_buffer_hold)};
     return Shard(
         std::move(ifrt_host_buffer), /*weak_type=*/false,
@@ -559,10 +612,12 @@ absl::StatusOr<ShardFn> HandleNumpyArray(nb::handle h, ifrt::Client* client,
                                          const DevicePutOptions& options) {
   xla::nb_numpy_ndarray array = nb::cast<xla::nb_numpy_ndarray>(h);
 
-  // String numpy arrays require substantially different processing.
+  // String and bytes numpy arrays require substantially different processing.
   if (array.dtype().char_() == (int)'T' || array.dtype().kind() == 'T') {
-    return HandleStringNumpyArray(h, client, to_device, to_memory_kind,
-                                  options);
+    return HandleStringOrBytesNumpyArray(h, ifrt::DType(ifrt::DType::kString));
+  }
+  if (xla::IsBytesDType(array.dtype())) {
+    return HandleStringOrBytesNumpyArray(h, ifrt::DType(ifrt::DType::kBytes));
   }
 
   ABSL_ASSIGN_OR_RETURN(xla::PrimitiveType type,
@@ -1333,16 +1388,6 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   ifrt::Shape ifrt_shape(shape);
   ifrt::MemoryKind ifrt_memory_kind = GetMemoryKind(sharding);
 
-  std::vector<ShardFn> shard_fns;
-  shard_fns.reserve(src_shards.size());
-  for (int i = 0; i < src_shards.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(
-        ShardFn shard,
-        MakeShardFn(src_shards[i], ifrt_client, dst_devices->devices()[i],
-                    ifrt_memory_kind, options));
-    shard_fns.push_back(std::move(shard));
-  }
-
   ifrt::ShardingRef ifrt_sharding;
   ABSL_ASSIGN_OR_RETURN(ifrt_sharding,
                         GetIfrtHloSharding(sharding, ifrt_shape));
@@ -1352,6 +1397,26 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   // cases to reduce the number of host buffers to obtain.
   bool is_fully_replicated = ifrt_sharding->IsFullyReplicated();
 
+  // Only convert once when every shard is the same non-PyArray Python object.
+  bool single_shared_host_buffer =
+      is_fully_replicated && src_shards.size() > 1 &&
+      src_shards[0].type().ptr() != PyArray::type().ptr() &&
+      std::all_of(src_shards.begin() + 1, src_shards.end(),
+                  [first = src_shards[0].ptr()](nb::handle h) {
+                    return h.ptr() == first;
+                  });
+
+  std::vector<ShardFn> shard_fns;
+  int64_t num_shard_fns = single_shared_host_buffer ? 1 : src_shards.size();
+  shard_fns.reserve(num_shard_fns);
+  for (int64_t i = 0; i < num_shard_fns; ++i) {
+    ABSL_ASSIGN_OR_RETURN(
+        ShardFn shard,
+        MakeShardFn(src_shards[i], ifrt_client, dst_devices->devices()[i],
+                    ifrt_memory_kind, options));
+    shard_fns.push_back(std::move(shard));
+  }
+
   nb::gil_scoped_release gil_release;
 
   // Whether to build an IFRT array from host buffers as a single batch. We do
@@ -1359,18 +1424,27 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
   bool should_batch = true;
 
   std::vector<Shard> shards;
-  shards.reserve(shard_fns.size());
-  for (int64_t i = 0; i < shard_fns.size(); ++i) {
-    ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[i])());
-    if (shard.is_ifrt_array()) {
-      // If any shard is an IFRT array, we should assemble shards.
-      should_batch = false;
-    }
-    if (dst_devices->devices()[i]->IsAddressable()) {
+  if (single_shared_host_buffer) {
+    if (std::any_of(dst_devices->devices().begin(),
+                    dst_devices->devices().end(),
+                    [](ifrt::Device* d) { return d->IsAddressable(); })) {
+      ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[0])());
       shards.push_back(std::move(shard));
-      if (should_batch && is_fully_replicated) {
-        // We need only one host buffer for a fully-replicated array.
-        break;
+    }
+  } else {
+    shards.reserve(shard_fns.size());
+    for (int64_t i = 0; i < shard_fns.size(); ++i) {
+      ABSL_ASSIGN_OR_RETURN(Shard shard, std::move(shard_fns[i])());
+      if (shard.is_ifrt_array()) {
+        // If any shard is an IFRT array, we should assemble shards.
+        should_batch = false;
+      }
+      if (dst_devices->devices()[i]->IsAddressable()) {
+        shards.push_back(std::move(shard));
+        if (should_batch && is_fully_replicated) {
+          // We need only one host buffer for a fully-replicated array.
+          break;
+        }
       }
     }
   }

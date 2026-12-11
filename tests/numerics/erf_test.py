@@ -34,7 +34,6 @@ from jax._src.lax.erf import (
     _SQRT_HALF_PI_F32,
     _SQRT_HALF_PI_F64,
 )
-from jax._src.lib import xla_version
 from jax._src.scipy import special as jsp_special_impl
 import jax.numpy as jnp
 import jax.scipy as jsp
@@ -164,8 +163,7 @@ class ErfTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.erf,
-        scipy.special.erf,
-        mpmath.erf,
+        util.mpmath_reference(mpmath.erf, scipy.special.erf),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -224,48 +222,21 @@ class ErfcTest(jtu.JaxTestCase):
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_erfc_accuracy(self, dtype):
     bounds = [
-        ("cpu", {f16: 1.0, f32: 66.0, f64: 350.0}),
-        ("gpu", {f16: 1.0, f32: 66.5, f64: 350.0}),
-        (TPU_EUPV1, {f16: 1.0, f32: 145.0}),
-        ("tpu_v5p", {f16: 1.0, f32: 157.0}),
-        ("tpu_v6e", {f16: 1.0, f32: 124.5}),
-        ("tpu_7x", {f16: 1.0, f32: 125.0}),
-    ]
-    output_ftz = [
-        ("gpu", {bf16: True, f32: True, f64: True}),
+        ("cpu", {f16: 1.0, f32: 7.0, f64: 10.0}),
+        ("gpu", {f16: 1.0, f32: 7.5, f64: 10.0}),
+        (TPU_EUPV1, {f16: 1.0, f32: 69.0}),
+        ("tpu_v5p", {f16: 1.0, f32: 62.5}),
+        ("tpu_v6e", {f16: 1.0, f32: 9.5}),
+        ("tpu_7x", {f16: 1.0, f32: 9.0}),
     ]
     util.check_unary_precision(
         self,
         lax.erfc,
-        scipy.special.erfc,
-        _mpmath_erfc,
+        util.mpmath_reference(_mpmath_erfc, scipy.special.erfc),
         dtype,
         bounds=bounds,
-        output_ftz=output_ftz,
         interesting_points=_ERFC_INTERESTING_POINTS,
     )
-
-  @parameterized.named_parameters(*DTYPE_PARAMS)
-  def test_erfc_accurate_default_accuracy(self, dtype):
-    has_exp2 = xla_version >= 80
-    bounds = [
-        ("cpu", {f16: 1.0, f32: 7.0, f64: 10.0}),
-        ("gpu", {f16: 1.0, f32: 7.5, f64: 10.0}),
-        (TPU_EUPV1, {f16: 1.0, f32: 69.0 if has_exp2 else 79.0}),
-        ("tpu_v5p", {f16: 1.0, f32: 62.5 if has_exp2 else 70.5}),
-        ("tpu_v6e", {f16: 1.0, f32: 9.5 if has_exp2 else 60.0}),
-        ("tpu_7x", {f16: 1.0, f32: 9.0 if has_exp2 else 60.0}),
-    ]
-    with jtu.global_config_context(jax_accurate_default_erfc=True):
-      util.check_unary_precision(
-          self,
-          lax.erfc,
-          scipy.special.erfc,
-          _mpmath_erfc,
-          dtype,
-          bounds=bounds,
-          interesting_points=_ERFC_INTERESTING_POINTS,
-      )
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_erfc_highest_accuracy(self, dtype):
@@ -278,8 +249,7 @@ class ErfcTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _erfc_highest,
-        scipy.special.erfc,
-        _mpmath_erfc,
+        util.mpmath_reference(_mpmath_erfc, scipy.special.erfc),
         dtype,
         bounds=bounds,
         interesting_points=_ERFC_INTERESTING_POINTS,
@@ -291,10 +261,7 @@ class ErfcTest(jtu.JaxTestCase):
       self.skipTest("float64 on TPU is ef57 double-double")
     zeros = jnp.array([0.0, -0.0], dtype=dtype)
     ones = np.ones(2, dtype=dtype)
-    with jtu.global_config_context(jax_accurate_default_erfc=False):
-      self.assertArraysEqual(jax.jit(lax.erfc)(zeros), ones)
-    with jtu.global_config_context(jax_accurate_default_erfc=True):
-      self.assertArraysEqual(jax.jit(lax.erfc)(zeros), ones)
+    self.assertArraysEqual(jax.jit(lax.erfc)(zeros), ones)
     self.assertArraysEqual(_erfc_highest(zeros), ones)
 
   @parameterized.named_parameters(
@@ -357,19 +324,18 @@ class ErfcTest(jtu.JaxTestCase):
         jax.vmap(jax.grad(jax.grad(jsp.special.ndtri_exp))),
     ]
     neg_pts = [-1e20, -1000.0, -100.0, -10.0, -2.0, -0.7, -0.1, -1e-4, -1e-25]
-    with jtu.global_config_context(jax_accurate_default_erfc=True):
-      with jax.enable_x64(True):
-        x_ref = jnp.array(pts, dtype=jnp.float64)
-        neg_ref = jnp.array(neg_pts, dtype=jnp.float64)
-        expected = [jax.jit(fn)(x_ref) for fn in fns] + [
-            jax.jit(fn)(neg_ref) for fn in neg_fns
-        ]
-      with jax.enable_x64(False):
-        x = jnp.array(pts, dtype=jnp.float64)
-        neg_x = jnp.array(neg_pts, dtype=jnp.float64)
-        actual = [jax.jit(fn)(x) for fn in fns] + [
-            jax.jit(fn)(neg_x) for fn in neg_fns
-        ]
+    with jax.enable_x64(True):
+      x_ref = jnp.array(pts, dtype=jnp.float64)
+      neg_ref = jnp.array(neg_pts, dtype=jnp.float64)
+      expected = [jax.jit(fn)(x_ref) for fn in fns] + [
+          jax.jit(fn)(neg_ref) for fn in neg_fns
+      ]
+    with jax.enable_x64(False):
+      x = jnp.array(pts, dtype=jnp.float64)
+      neg_x = jnp.array(neg_pts, dtype=jnp.float64)
+      actual = [jax.jit(fn)(x) for fn in fns] + [
+          jax.jit(fn)(neg_x) for fn in neg_fns
+      ]
     for exp_val, act_val in zip(expected, actual):
       self.assertArraysEqual(act_val, exp_val)
 
@@ -406,8 +372,7 @@ class ErfcxTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.erfcx),
-        scipy.special.erfcx,
-        _mpmath_erfcx,
+        util.mpmath_reference(_mpmath_erfcx, scipy.special.erfcx),
         dtype,
         bounds=bounds,
         interesting_points=_ERFCX_INTERESTING_POINTS,
@@ -430,8 +395,7 @@ class ErfcxGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         erfcx_grad,
-        _erfcx_grad_reference,
-        _mpmath_erfcx_grad,
+        util.mpmath_reference(_mpmath_erfcx_grad, _erfcx_grad_reference),
         dtype,
         bounds=bounds,
         interesting_points=_ERFCX_INTERESTING_POINTS,
@@ -483,6 +447,13 @@ class ErfcxGradTest(jtu.JaxTestCase):
     self.assertLessEqual(
         np.max(np.abs(util.ulp_diff(d3, ref_d3, dtype))), 1500.0
     )
+
+    # Also check 2nd-order JVP directly on a 1D array (without vmap).
+    t = jnp.ones_like(x)
+    d1_jvp = lambda u: jax.jvp(jsp.special.erfcx, (u,), (t,))[1]
+    _, d2_jvp = jax.jvp(d1_jvp, (x,), (t,))
+    d2_jvp_ulp = np.abs(util.ulp_diff(np.asarray(d2_jvp), ref_d2, dtype))
+    self.assertLessEqual(np.max(d2_jvp_ulp), 35.0)
 
   @parameterized.named_parameters(
       {"testcase_name": "_float32", "dtype": f32},
@@ -643,8 +614,7 @@ class ErfinvTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.erf_inv,
-        _erfinv_reference,
-        _mpmath_erfinv,
+        util.mpmath_reference(_mpmath_erfinv, _erfinv_reference),
         dtype,
         bounds=bounds,
         interesting_points=_ERFINV_INTERESTING_POINTS,
@@ -663,8 +633,7 @@ class ErfinvTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           lax.erf_inv,
-          _erfinv_reference,
-          _mpmath_erfinv,
+          util.mpmath_reference(_mpmath_erfinv, _erfinv_reference),
           dtype,
           bounds=bounds,
           interesting_points=_ERFINV_INTERESTING_POINTS,
@@ -686,8 +655,7 @@ class ErfinvTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           erfinv_grad,
-          _erfinv_grad_reference,
-          _mpmath_erfinv_grad,
+          util.mpmath_reference(_mpmath_erfinv_grad, _erfinv_grad_reference),
           dtype,
           bounds=bounds,
           interesting_points=_ERFINV_INTERESTING_POINTS,
@@ -885,8 +853,7 @@ class ErfcInvTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jsp.special.erfcinv,
-        _erfcinv_reference,
-        _mpmath_erfcinv,
+        util.mpmath_reference(_mpmath_erfcinv, _erfcinv_reference),
         dtype,
         bounds=bounds,
         check_signed_zeros=False,
@@ -906,8 +873,7 @@ class ErfcInvTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         erfcinv_grad,
-        _erfcinv_grad_reference,
-        _mpmath_erfcinv_grad,
+        util.mpmath_reference(_mpmath_erfcinv_grad, _erfcinv_grad_reference),
         dtype,
         bounds=bounds,
         interesting_points=_ERFCINV_INTERESTING_POINTS,
@@ -1055,8 +1021,7 @@ class NdtriTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.ndtri),
-        _ndtri_reference,
-        _mpmath_ndtri,
+        util.mpmath_reference(_mpmath_ndtri, _ndtri_reference),
         dtype,
         bounds=bounds,
         interesting_points=_NDTRI_INTERESTING_POINTS,
@@ -1078,8 +1043,7 @@ class NdtriTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         ndtri_grad,
-        _ndtri_grad_reference,
-        _mpmath_ndtri_grad,
+        util.mpmath_reference(_mpmath_ndtri_grad, _ndtri_grad_reference),
         dtype,
         bounds=bounds,
         interesting_points=_NDTRI_INTERESTING_POINTS,
@@ -1350,8 +1314,7 @@ class NdtriExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.ndtri_exp),
-        _ndtri_exp_reference,
-        _mpmath_ndtri_exp,
+        util.mpmath_reference(_mpmath_ndtri_exp, _ndtri_exp_reference),
         dtype,
         bounds=bounds,
         interesting_points=_ndtri_exp_interesting_points(dtype),
@@ -1368,8 +1331,9 @@ class NdtriExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         ndtri_exp_grad,
-        _ndtri_exp_grad_reference,
-        _mpmath_ndtri_exp_grad,
+        util.mpmath_reference(
+            _mpmath_ndtri_exp_grad, _ndtri_exp_grad_reference
+        ),
         dtype,
         bounds=bounds,
         interesting_points=_ndtri_exp_interesting_points(dtype),
@@ -1518,8 +1482,7 @@ class NdtrTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.ndtr),
-        scipy.special.ndtr,
-        _mpmath_ndtr,
+        util.mpmath_reference(_mpmath_ndtr, scipy.special.ndtr),
         dtype,
         bounds=bounds,
         interesting_points=_NDTR_INTERESTING_POINTS,
@@ -1599,8 +1562,7 @@ class LogNdtrTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jax.jit(jsp.special.log_ndtr),
-        scipy.special.log_ndtr,
-        _mpmath_log_ndtr,
+        util.mpmath_reference(_mpmath_log_ndtr, scipy.special.log_ndtr),
         dtype,
         bounds=bounds,
         interesting_points=_LOG_NDTR_INTERESTING_POINTS,

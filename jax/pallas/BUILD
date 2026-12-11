@@ -56,8 +56,10 @@ pytype_strict_library(
     srcs = ["mosaic_gpu.py"],
     visibility = ["//jax/experimental:mosaic_gpu_users"],
     deps = [
+        "//jax/_src:deprecations",
         "//jax/_src:lax",
         "//jax/_src:state_types",
+        "//jax/_src/pallas",
         "//jax/_src/pallas/mosaic_gpu:core",
         "//jax/_src/pallas/mosaic_gpu:helpers",
         "//jax/_src/pallas/mosaic_gpu:layout_rules",  # build_cleaner: keep

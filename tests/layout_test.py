@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import math
 import re
 
@@ -22,13 +21,14 @@ import jax
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.layout import LayoutMode, use_layout_mode
+from jax._src.lib import xla_version
 from jax._src.pjit import relayout
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src.util import safe_zip
 from jax.experimental.layout import (Format, Layout, with_layout_constraint,
                                      explicit_layout)
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 config.parse_flags_with_absl()
@@ -578,7 +578,7 @@ class LayoutTest(jtu.JaxTestCase):
     self.assertTrue(arr.is_deleted())
 
   @jtu.skip_on_devices('cpu', 'gpu')
-  def test_layout_donation_mismatching_in_and_out_fails(self):
+  def test_layout_donation_mismatching_in_and_out(self):
     mesh = jtu.create_mesh((2, 2), ('x', 'y'))
     s = NamedSharding(mesh, P('x', 'y'))
     shape = (16*2, 32016*2)
@@ -595,7 +595,10 @@ class LayoutTest(jtu.JaxTestCase):
 
     sds = jax.ShapeDtypeStruct(np_inp.shape, np_inp.dtype, sharding=s)
     f.lower(sds).compile()(arr)
-    self.assertFalse(arr.is_deleted())
+    if xla_version >= 94:
+      self.assertTrue(arr.is_deleted())
+    else:
+      self.assertFalse(arr.is_deleted())
 
   def test_donation_error_on_auto(self):
     @jax.jit(donate_argnums=0, in_shardings=Format(Layout.AUTO))
@@ -884,12 +887,11 @@ class LayoutTest(jtu.JaxTestCase):
     host_sharding = device_sharding.with_memory_kind('pinned_host')
     host_format = Format(layout=layout, sharding=host_sharding)
 
-    @functools.partial(jax.jit, out_shardings=host_format)
+    @jax.jit(out_shardings=host_format)
     def test_fun(y):
       return with_layout_constraint(y * 2, host_format.layout)
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=Format(layout=Layout.AUTO, sharding=host_format.sharding),
     )
     def outer_fun(y):
@@ -2033,6 +2035,73 @@ class LayoutInTypesTest(jtu.JaxTestCase):
     y, x_bar = f(arr)
     self.assertEqual(y.shape, (16, 2, 16, 128))
     self.assertArraysEqual(x_bar, arr)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_explicit_layout_jax_partitioning(self, mesh):
+    np_inp = np.arange(256 * 256, dtype=np.float32).reshape(256, 256)
+    s = NamedSharding(mesh, P('x', 'y'))
+    arr = jax.device_put(np_inp, Format(Layout((1, 0)), s))
+    l = arr.format.layout
+    l_transposed = Layout(l.major_to_minor[::-1], l.tiling)
+
+    @jax.jit
+    def f(x):
+      @explicit_layout(in_layouts=l)
+      def impl(x):
+        y = relayout(x, l_transposed)
+        return y * 2
+
+      y, vjp_fn = jax.vjp(impl, x)
+      return y, vjp_fn(y)[0]
+
+    with mesh.jax_partitioning(False):
+      self.assertNotIn('sdy.manual_computation', f.lower(arr).as_text())
+      expected_y, expected_x_bar = f(arr)
+
+    with mesh.jax_partitioning(True):
+      hlo = f.lower(arr).as_text()
+      self.assertIn('sdy.manual_computation', hlo)
+      self.assertIn('LayoutConstraint', hlo)
+      y, x_bar = f(arr)
+
+    self.assertEqual(y.format, expected_y.format)
+    self.assertEqual(x_bar.format, expected_x_bar.format)
+    self.assertArraysEqual(y, expected_y)
+    self.assertArraysEqual(x_bar, expected_x_bar)
+
+    f_relayout = jax.jit(
+        explicit_layout(lambda x: relayout(x, l_transposed), in_layouts=l)
+    )
+    with mesh.jax_partitioning(True):
+      relayout_hlo = f_relayout.lower(arr).as_text()
+      self.assertIn('sdy.manual_computation', relayout_hlo)
+      self.assertIn('LayoutConstraint', relayout_hlo)
+      out_relayout = f_relayout(arr)
+    self.assertEqual(out_relayout.sharding, s)
+    self.assertArraysEqual(out_relayout, arr)
+
+  def test_abstract_mesh_custom_layout(self):
+    mesh = jtu.create_mesh((2, 2), ('x', 'y'))
+    abstract_mesh = AbstractMesh((2, 2), ('x', 'y'))
+    custom_layout = Layout((1, 0))
+    fmt = Format(custom_layout, NamedSharding(abstract_mesh, P('x', 'y')))
+    sds = jax.ShapeDtypeStruct((16, 128), jnp.float32, sharding=fmt)
+
+    # Lower on AbstractMesh and compile on a concrete mesh.
+    lowered = (
+        jax.jit(lambda x: x * 2.0, in_shardings=fmt, out_shardings=fmt)
+        .trace(sds)
+        .lower(lowering_platforms=(jax.default_backend(),))
+    )
+    compiled = lowered.compile(device_assignment=tuple(mesh.devices.flat))
+    self.assertEqual(
+        compiled.input_formats[0][0].layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
+    self.assertEqual(
+        compiled.output_formats.layout.major_to_minor,
+        custom_layout.major_to_minor,
+    )
 
 
 if __name__ == '__main__':

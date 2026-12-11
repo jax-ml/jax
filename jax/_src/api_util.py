@@ -178,6 +178,7 @@ def argnums_partial(f: lu.WrappedFun, dyn_argnums: int | Sequence[int],
                     args: Sequence, require_static_args_hashable=True):
   dyn_argnums = _ensure_index_tuple(dyn_argnums)
   dyn_argnums = _ensure_inbounds(False, len(args), dyn_argnums)
+  _ensure_no_duplicate_argnums(dyn_argnums)
   fixed_args: list
   if require_static_args_hashable:
     fixed_args = []
@@ -200,6 +201,7 @@ def argnums_partial2(f: Callable, dyn_argnums: int | Sequence[int],
   # like argnums_partial but works with callables instead of WrappedFun
   dyn_argnums = _ensure_index_tuple(dyn_argnums)
   dyn_argnums = _ensure_inbounds(False, len(args), dyn_argnums)
+  _ensure_no_duplicate_argnums(dyn_argnums)
   static_args = list(args)
   dyn_args = []
   for i in dyn_argnums:
@@ -240,6 +242,20 @@ def _ensure_inbounds(allow_invalid: bool, num_args: int, argnums: Sequence[int]
           f"but got value {i} for len(args) == {num_args}.")
     result.append(i % num_args)  # Resolve negative
   return tuple(result)
+
+
+def _ensure_no_duplicate_argnums(argnums: Sequence[int]) -> None:
+  """Raises a ValueError if ``argnums`` contains a repeated index.
+
+  ``argnums`` should already have negative indices resolved (e.g. by
+  ``_ensure_inbounds``), so that aliases like ``(0, -1)`` for a single argument
+  are also detected.
+  """
+  if len(set(argnums)) != len(argnums):
+    raise ValueError(
+        "Positional argument indices, e.g. for `argnums`, must not contain "
+        "duplicates (after resolving negative indices), but got resolved "
+        f"indices {tuple(argnums)}.")
 
 
 @lu.transformation2

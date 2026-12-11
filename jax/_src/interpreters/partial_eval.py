@@ -1656,18 +1656,6 @@ forwarding_rules: dict[Primitive, ForwardingRule] = {}
 def _cached_abstract_eval(primitive: core.Primitive, *avals, **params):
   return primitive.abstract_eval(*avals, **params)
 
-
-def _verify_params_are_hashable(
-    primitive: core.Primitive, params: dict[str, Any]) -> None:
-  for k, v in params.items():
-    try:
-      hash(v)
-    except TypeError as e:
-      raise TypeError(
-        "As of JAX v0.7, parameters to jaxpr equations must have __hash__ and "
-        f"__eq__ methods. In a call to primitive {primitive}, the value of "
-        f"parameter {k} was not hashable: {v}") from e
-
 # We use TracingEqn instead JaxprEqn during tracing to allow automatic
 # on-the-fly DCE based on Python refcounting. DynamicJaxprTracers point to
 # TracingEqns which point to DynamicJaxprTracers and unreachable constants can
@@ -1837,12 +1825,7 @@ class DynamicJaxprTrace(core.Trace):
                            "call_hi_primitive")):
       out_avals, effs = primitive.abstract_eval(*avals, **params)
     else:
-      try:
-        out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
-      except Exception:
-        # TODO(phawkins): remove this 3 months after the release of JAX v0.7.
-        _verify_params_are_hashable(primitive, params)
-        raise
+      out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
 
     if isinstance(out_avals, (tuple, list)) != primitive.multiple_results:
       raise ValueError(f"{primitive}.abstract_eval() method should return "
@@ -2167,7 +2150,7 @@ def trace_to_jaxpr_nocache(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     if requires_low:
       if debug_info.arg_names is not None:
@@ -2244,7 +2227,7 @@ def trace_to_jaxpr_dynamic(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     in_tracers = map(partial(trace.new_arg, source_info=source_info), in_avals)
     in_tracers = [t for t, keep in zip(in_tracers, keep_inputs) if keep]
@@ -2404,7 +2387,7 @@ def lower_jaxpr(hi_jaxpr: Jaxpr, lo_avals) -> tuple[Jaxpr, ft.FlatTree]:
     return tracer
 
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     src = source_info_util.current()
     invals = outs = maybe_invals = new_invars = xs = t = None
 

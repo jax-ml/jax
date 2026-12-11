@@ -173,6 +173,7 @@ cc_test(
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/backends/gpu/codegen/kernels:custom_kernel",
+        "@xla//xla/backends/gpu/core:launch_dimensions",
         "@xla//xla/backends/gpu/runtime:async_thunk",
         "@xla//xla/backends/gpu/runtime:collective_group_thunk",
         "@xla//xla/backends/gpu/runtime:conditional_thunk",
@@ -180,6 +181,7 @@ cc_test(
         "@xla//xla/backends/gpu/runtime:custom_kernel_thunk",
         "@xla//xla/backends/gpu/runtime:device_to_device_copy_thunk",
         "@xla//xla/backends/gpu/runtime:memset_thunk",
+        "@xla//xla/backends/gpu/runtime:rng_get_and_update_state_thunk",
         "@xla//xla/backends/gpu/runtime:thunk",
         "@xla//xla/backends/gpu/runtime:thunk_proto_cc",
         "@xla//xla/backends/gpu/runtime:while_thunk",
@@ -187,5 +189,6 @@ cc_test(
         "@xla//xla/service:buffer_assignment",
         "@xla//xla/service/gpu:gpu_executable_proto_cc",
         "@xla//xla/stream_executor:device_description",
+        "@xla//xla/stream_executor:launch_dim",
     ],
 )

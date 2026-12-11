@@ -137,25 +137,6 @@ else:
     )
 
 
-def is_nvshmem_available():
-  try:
-    nvshmem_bc_path = os.environ["MOSAIC_GPU_NVSHMEM_BC_PATH"]
-  except KeyError:
-    return False
-  if nvshmem_so_path := os.environ.get("MOSAIC_GPU_NVSHMEM_SO_PATH", ""):
-    try:
-      # This both ensures that the file exists, and it populates the dlopen
-      # cache, helping XLA find the library even if the RPATH is not right...
-      ctypes.CDLL(nvshmem_so_path)
-    except OSError:
-      return False
-  xla_flags = os.environ.get("XLA_FLAGS", "")
-  return (
-      os.path.exists(nvshmem_bc_path)
-      and "--xla_gpu_experimental_enable_nvshmem" in xla_flags
-  )
-
-
 def is_single_process_multi_device_topology():
   return (jax.device_count() > 1
           and jax.device_count() == jax.local_device_count())
@@ -300,9 +281,6 @@ def _mosaic_gpu_lowering_rule(
           launch_context.uses_collective_metadata(module)
       ),
   )
-  # TODO(patrios): Remove once the minimum jaxlib version is >= 0.12.1.
-  if lib.version < (0, 12, 1):
-    backend_config["use_custom_barrier"] = ir.BoolAttr.get(False)
   if cost_estimate is not None:
     backend_config["cost_estimate_json"] = ir.StringAttr.get(
         json.dumps(dataclasses.asdict(cost_estimate))
@@ -320,47 +298,69 @@ def _mosaic_gpu_lowering_rule(
 
   frontend_attributes: dict[str, ir.Attribute] = {}
 
-  # If NVSHMEM is available it will be used by default, otherwise we will use
-  # collective metadata.
-  if is_multi_device_module and (
-      is_single_process_multi_device_topology() or not is_nvshmem_available()
-  ):
+  # Multi-device modules use XLA collective metadata.
+  if is_multi_device_module:
     backend_config["xla_replica_ids"] = ir.StringAttr.get(
         ",".join(map(str, replica_ids))
     )
 
-    if launch_context.SYMMETRIC_MEMORY_ARGS_ATTR in module.operation.attributes:
-      symmetric_memory_args = np.array(
-          ir.DenseIntElementsAttr(
+    num_operands = len(ctx.avals_in)
+    num_params = num_operands + len(ctx.avals_out)
+    if (
+        launch_context.PARAMETER_MEMORY_MODES_ATTR
+        in module.operation.attributes
+    ):
+      param_modes = [
+          launch_context.ParameterMemoryMode(m)
+          for m in ir.DenseI8ArrayAttr(
               module.operation.attributes[
-                  launch_context.SYMMETRIC_MEMORY_ARGS_ATTR
+                  launch_context.PARAMETER_MEMORY_MODES_ATTR
               ]
-          ),
-          dtype=bool,
-      )
-      # The Mosaic runtime uses this to decide which buffers to exchange with
-      # the peers through the collective metadata.
-      backend_config["symmetric_memory_parameters"] = ir.StringAttr.get(
-          ",".join(map(str, map(int, symmetric_memory_args)))
-      )
-      # Mosaic kernel parameters are the flat list of the custom call buffers:
-      # all the operands first, followed by all the results. Ask the XLA
-      # compiler to allocate the symmetric ones in the collective memory space.
-      num_operands = len(ctx.avals_in)
-      operand_indices = [
-          i for i, s in enumerate(symmetric_memory_args[:num_operands]) if s
+          )
       ]
-      result_indices = [
-          i for i, s in enumerate(symmetric_memory_args[num_operands:]) if s
-      ]
-      if operand_indices:
-        frontend_attributes[_OPERANDS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
-            _memory_spaces_attr_value(operand_indices)
+    else:
+      param_modes = [launch_context.ParameterMemoryMode.LOCAL] * num_params
+
+    symmetric_memory_args = [
+        m == launch_context.ParameterMemoryMode.SYMMETRIC for m in param_modes
+    ]
+    if num_params > 0:
+      # The Mosaic runtime uses this to decide whether each buffer requires
+      # symmetric memory, peer-to-peer exchange, or local-only access.
+      backend_config["parameter_memory_modes"] = ir.StringAttr.get(
+          ",".join(str(int(m)) for m in param_modes)
+      )
+      # TODO(b/479768130): Stop emitting `symmetric_memory_parameters` after
+      # 2027-01-10, once the 1-month jaxlib forward-compatibility window has
+      # elapsed.
+      if any(symmetric_memory_args):
+        backend_config["symmetric_memory_parameters"] = ir.StringAttr.get(
+            ",".join(["1"] * num_params)
         )
-      if result_indices:
-        frontend_attributes[_RESULTS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
-            _memory_spaces_attr_value(result_indices)
-        )
+
+    # Mosaic kernel parameters are the flat list of the custom call buffers:
+    # all the operands first, followed by all the results. Ask the XLA
+    # compiler to allocate the symmetric ones in the collective memory space,
+    # keeping aliased operand/result pairs in matching memory spaces.
+    memory_space_args = list(symmetric_memory_args)
+    for in_idx, out_idx in input_output_aliases:
+      if memory_space_args[in_idx] or memory_space_args[num_operands + out_idx]:
+        memory_space_args[in_idx] = True
+        memory_space_args[num_operands + out_idx] = True
+    operand_indices = [
+        i for i, s in enumerate(memory_space_args[:num_operands]) if s
+    ]
+    result_indices = [
+        i for i, s in enumerate(memory_space_args[num_operands:]) if s
+    ]
+    if operand_indices:
+      frontend_attributes[_OPERANDS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
+          _memory_spaces_attr_value(operand_indices)
+      )
+    if result_indices:
+      frontend_attributes[_RESULTS_MEMORY_SPACES_ATTR] = ir.StringAttr.get(
+          _memory_spaces_attr_value(result_indices)
+      )
 
   extra_attributes: dict[str, ir.Attribute] | None = None
   if frontend_attributes:
@@ -891,13 +891,7 @@ def _launch(
       # TODO(apaszke): Skip fences if no barriers or TMEM is initialized.
       # TODO(apaszke): Only initialize cluster barriers before the cluster wait.
       if utils.get_arch() >= utils.HOPPER:
-        llvm.inline_asm(
-            ir.Type.parse("!llvm.void"),
-            [],
-            "fence.mbarrier_init.release.cluster;",
-            "",
-            has_side_effects=True,
-        )
+        utils.inline_ptx("fence.mbarrier_init.release.cluster;")
       if math.prod(cluster) != 1:
         _cluster_arrive_relaxed_aligned()
         _cluster_wait_aligned()
@@ -1052,14 +1046,7 @@ def _lower_as_gpu_kernel(
       num_peers = 0
       num_params = 0
 
-      if (
-          jax_mesh is not None
-          and jax_mesh.size > 1
-          and (
-              is_single_process_multi_device_topology()
-              or not is_nvshmem_available()
-          )
-      ):
+      if jax_mesh is not None and jax_mesh.size > 1:
         num_params = len(arg_refs) + len(inout_ref_tys)
         num_peers = jax_mesh.size
 
@@ -1172,7 +1159,9 @@ def lower_mgpu_module(
           dump_options.dump_path
       )
 
-    layout_inference.infer_layout(module, arch=utils._infer_arch())
+    with ir.InsertionPoint(module.body):
+      arch = utils.get_arch()
+    layout_inference.infer_layout(module, arch=arch)
 
     if dump_options.mlir_passes:
       utils.dump_to_file_or_stdout(

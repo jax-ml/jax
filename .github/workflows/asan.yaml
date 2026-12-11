@@ -80,7 +80,7 @@ jobs:
             && '1' || '0'
         }}
     container:
-      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:ea67e8453d8b09c2ba48853da5e79efef4b65804b4a48dfae4b4da89ffd38405 # ml-build container (based on Ubuntu 22.04)
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ml-build container (based on Ubuntu 22.04)
     strategy:
       fail-fast: false
     defaults:
@@ -166,8 +166,14 @@ jobs:
             --test_tag_filters=-noasan
           )
           if [[ "${USE_RBE}" != "1" ]]; then
-            # Publish local-execution results/logs to ResultStore.
-            bazel_args+=(--config=ci_rbe_cache)
+            # Publish local-execution results/logs to ResultStore, and cap
+            # local concurrency on gVisor runners so concurrent ASan processes
+            # do not wedge runsc or starve the node.
+            bazel_args+=(
+              --config=ci_rbe_cache
+              --local_resources=cpu=32
+              --local_test_jobs=16
+            )
           fi
 
           # Pass the custom ASAN-instrumented Python

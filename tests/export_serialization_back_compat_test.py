@@ -38,7 +38,6 @@ forward compatibility you'd have to check out an older version of the code
 and cherry pick a new version of the directory
 `jax._src.internal_test_util.export_back_compat_test_data`.
 """
-import functools
 import logging
 import os
 import re
@@ -240,8 +239,7 @@ class CompatTest(jtu.JaxTestCase):
     out_shardings = (
       (jax.sharding.NamedSharding(mesh_inputs, P(None, "x1")),) * TUPLE_SIZE)
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=in_shardings,
         out_shardings=out_shardings)
     def f(inputs, weights):

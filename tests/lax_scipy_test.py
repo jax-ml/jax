@@ -268,6 +268,24 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
 
     jtu.check_grads(lsp_special.xlogy, (x0, y0), order=2)
 
+  def testGradOfXlogyDoesNotOverflowCotangent(self):
+    # https://github.com/jax-ml/jax/issues/43242
+    # The pullback divided the cotangent by y before scaling it by x, so it
+    # overflowed float16 for primals whose derivative is nowhere near the
+    # maximum. Forward mode never had the problem, so the two disagreed.
+    x = jnp.float16(0.08416)
+    y = jnp.float16(0.06146)
+    cotangent = jnp.float16(8192.0)
+    expected = np.float16(np.float64(x) * np.float64(cotangent) / np.float64(y))
+
+    _, vjp = jax.vjp(lsp_special.xlogy, x, y)
+    _, d_xlogy_dy = vjp(cotangent)
+    self.assertAllClose(d_xlogy_dy, expected)
+
+    _, tangent = jax.jvp(lsp_special.xlogy, (x, y),
+                         (jnp.zeros_like(x), cotangent))
+    self.assertAllClose(d_xlogy_dy, tangent)
+
   def testXlog1pyShouldReturnZero(self):
     self.assertAllClose(lsp_special.xlog1py(0., -1.), 0., check_dtypes=False)
 
@@ -291,6 +309,22 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     self.assertAllClose(d_xlog1py_dy, 0.0)
 
     jtu.check_grads(lsp_special.xlog1py, (x0, y0), order=2)
+
+  def testGradOfXlog1pyDoesNotOverflowCotangent(self):
+    # https://github.com/jax-ml/jax/issues/43242
+    x = jnp.float16(0.0842)
+    y = jnp.float16(-0.9385)
+    cotangent = jnp.float16(8192.0)
+    expected = np.float16(
+        np.float64(x) * np.float64(cotangent) / (1.0 + np.float64(y)))
+
+    _, vjp = jax.vjp(lsp_special.xlog1py, x, y)
+    _, d_xlog1py_dy = vjp(cotangent)
+    self.assertAllClose(d_xlog1py_dy, expected)
+
+    _, tangent = jax.jvp(lsp_special.xlog1py, (x, y),
+                         (jnp.zeros_like(x), cotangent))
+    self.assertAllClose(d_xlog1py_dy, tangent)
 
   def testXLogX(self):
     scipy_op = lambda x: osp_special.xlogy(x, x)
@@ -469,11 +503,6 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
             "polar(method='svd') on ROCm requires a HIPSolver SVD FFI "
             "(gesvd / gesvdj / gesdd); none registered in this plugin build."
         )
-
-    m, n = shape
-    if (method == "qdwh" and ((side == "left" and m >= n) or
-                              (side == "right" and m < n))):
-      raise unittest.SkipTest("method=qdwh does not support these sizes")
 
     matrix, left_vecs, right_vecs = _initialize_polar_test(
       self.rng(), shape, n_zero_sv, degeneracy, geometric_spectrum, max_sv,

@@ -29,6 +29,7 @@ from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import mesh as mesh_lib
 from jax._src import numpy as jnp
+from jax._src import rng_order
 from jax._src import shard_map
 from jax._src.random import prng
 from jax._src.random import threefry2x32
@@ -623,7 +624,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array:
   ...
 
 @typing.overload
@@ -632,7 +634,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int,
-         out_sharding: NamedSharding | P | None = None) -> tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> tuple[Array, ...]:
   ...
 
 @typing.overload
@@ -641,7 +644,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   ...
 
 def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -649,7 +653,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   """Sample uniform bits in the form of unsigned integers.
 
   Args:
@@ -670,6 +675,11 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       sharding mode.
       See the `explicit sharding tutorial <https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time>`_
       for more details.
+    order: optional trace-time random-bit generation schedule annotation for
+      single-stream 32-bit output (``None``, ``"unordered"``, or a ``Tiled``
+      schedule from ``jax._src.rng_order``). Default ``None``. ``"unordered"``
+      falls through to standard sampling when executed; ``Tiled`` schedules are
+      trace-only annotations without eager or XLA lowering.
 
   Returns:
     A random array with the specified shape and dtype, or a tuple of
@@ -689,7 +699,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   out_sharding = canonicalize_sharding(out_sharding, "bits")
   bit_width = dtype.itemsize * 8
   num_s = 1 if num_streams is None else num_streams
-  out = prng.random_bits(key, bit_width, shape, num_s, out_sharding)
+  out = prng.random_bits(
+      key, bit_width, shape, num_s, out_sharding, order=order)
   return out[0] if num_streams is None else out
 
 
@@ -1122,8 +1133,10 @@ def choice(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   Args:
     key: a PRNG key used as the random key.
     a : array or int. If an ndarray, a random sample is generated from
-      its elements. If an int, the random sample is generated as if a were
-      arange(a).
+      its elements. If an int, ``a`` must be a static (concrete) value, and the random sample
+      is generated as if ``a`` were ``arange(a)``. For uniform sampling with replacement from
+      a dynamically-sized range, use :func:`jax.random.randint` instead, e.g.
+      ``jax.random.randint(key, shape, 0, n)``.
     shape : tuple of ints, optional. Output shape.  If the given shape is,
       e.g., ``(m, n)``, then ``m * n`` samples are drawn.  Default is (),
       in which case a single value is returned.
@@ -1267,20 +1280,20 @@ def _signed_midpoint_and_complement(
     input_bits = dtypes.iinfo(bits.dtype).bits
     if input_bits < w:
       bits_u = lax.shift_left(
-          bits_u, np.array(w - input_bits, dtype=uint_dtype)
+          bits_u, lax._const(uint_dtype, w - input_bits)
       )
     sign_bit = lax.bitwise_and(
-        bits_u, np.array(1 << (w - 1), dtype=uint_dtype)
+        bits_u, lax._const(uint_dtype, 1 << (w - 1))
     )
     # Shift left by 1 to drop `sign_bit`, leaving `2 * k` in bits `1 .. w-1`
     # (where `k` is the `(w - 1)`-bit integer in `0 .. 2^(w-1) - 1`).
-    two_k = lax.shift_left(bits_u, np.array(1, dtype=uint_dtype))
+    two_k = lax.shift_left(bits_u, lax._const(uint_dtype, 1))
 
     # Map `k` to `(k + 0.5) / 2^(w-1) = (2 * k + 1) * 2^-w`:
     # - at `k = 0`, `+x` and `-x` land at `+2^-w` and `-2^-w` instead of
     #   mapping both `+0` and `-0` to `0.0`;
     # - at `k = 2^(w-1) - 1`, `1 - |x| = 2^-w > 0`, avoiding `erfinv(1) = inf`.
-    abs_x_int = lax.bitwise_or(two_k, np.array(1, dtype=uint_dtype))
+    abs_x_int = lax.bitwise_or(two_k, lax._const(uint_dtype, 1))
 
     # Since `|x| = (2 * k + 1) * 2^-w`, `1 - |x| = ((2^w - 1) - 2 * k) * 2^-w`,
     # whose numerator `(2^w - 1) - two_k` is the bitwise complement `~two_k`.
@@ -1296,29 +1309,29 @@ def _signed_midpoint_and_complement(
     # - Near `x = 0`, `q` rounds up to `1.0`, giving `q * (1 + |x|) == 1.0`,
     #   while `erf_inv_core` scales its result by `x` so small values stay
     #   distinct.
-    scale = np.array(2.0 ** -w, compute_dtype)
+    scale = lax._const(compute_dtype, 2.0 ** -w)
     abs_x = lax.convert_element_type(abs_x_int, compute_dtype) * scale
     q = lax.convert_element_type(q_int, compute_dtype) * scale
   elif mode == "highest":
     assert isinstance(bits, tuple) and len(bits) == 2
     hi, lo = bits
-    sign_bit = lax.bitwise_and(hi, np.array(1 << (w - 1), dtype=uint_dtype))
+    sign_bit = lax.bitwise_and(hi, lax._const(uint_dtype, 1 << (w - 1)))
     # Same construction across two `w`-bit words `(hi, lo)`: shift left by 1
     # into `(two_k_hi, two_k_lo)` to drop `sign_bit`.
     two_k_hi = lax.bitwise_or(
-        lax.shift_left(hi, np.array(1, dtype=uint_dtype)),
-        lax.shift_right_logical(lo, np.array(w - 1, dtype=uint_dtype)),
+        lax.shift_left(hi, lax._const(uint_dtype, 1)),
+        lax.shift_right_logical(lo, lax._const(uint_dtype, w - 1)),
     )
-    two_k_lo = lax.shift_left(lo, np.array(1, dtype=uint_dtype))
+    two_k_lo = lax.shift_left(lo, lax._const(uint_dtype, 1))
     abs_x_hi = two_k_hi
-    abs_x_lo = lax.bitwise_or(two_k_lo, np.array(1, dtype=uint_dtype))
+    abs_x_lo = lax.bitwise_or(two_k_lo, lax._const(uint_dtype, 1))
     q_hi = lax.bitwise_not(two_k_hi)
     q_lo = lax.bitwise_not(two_k_lo)
     # Scale the high and low words separately by `2^-w` and `2^(-2*w)` before
     # adding in floating point so tail values down to `2^(-2*w)` do not round to
     # zero when `q_hi == 0`.
-    scale_hi = np.array(2.0 ** -w, compute_dtype)
-    scale_lo = np.array(2.0 ** (-2 * w), compute_dtype)
+    scale_hi = lax._const(compute_dtype, 2.0 ** -w)
+    scale_lo = lax._const(compute_dtype, 2.0 ** (-2 * w))
     abs_x = (
         lax.convert_element_type(abs_x_hi, compute_dtype) * scale_hi
         + lax.convert_element_type(abs_x_lo, compute_dtype) * scale_lo
@@ -1368,7 +1381,7 @@ def _normal(
     key: Key, shape, dtype, mode: str = "low", out_sharding=None
 ) -> Array:
   if dtypes.issubdtype(dtype, np.complexfloating):
-    sqrt2 = np.array(np.sqrt(2), dtype)
+    sqrt2 = lax._const(dtype, np.sqrt(2))
 
     key_re, key_im = _split(key)
     real_dtype = np.array(0, dtype).real.dtype
@@ -1390,10 +1403,14 @@ def _normal_real(
 ) -> Array:
   _check_shape("normal", shape)
   if mode == "low":
-    lo = np.nextafter(np.array(-1.0, dtype), np.array(0.0, dtype), dtype=dtype)
-    hi = np.array(1.0, dtype)
+    lo = lax._const(
+        dtype,
+        np.nextafter(np.array(-1.0, dtype), np.array(0.0, dtype), dtype=dtype),
+    )
+    hi = lax._const(dtype, 1.0)
     u = uniform(key, shape, dtype, lo, hi, out_sharding=out_sharding)
-    return lax.mul(np.array(np.sqrt(2), dtype), lax_special.erf_inv(u))
+    # lax._const fixes datatypes, np.array alone narrow to f32 unintentionally here
+    return lax.mul(lax._const(dtype, np.sqrt(2)), lax_special.erf_inv(u))
   compute_dtype = (
       dtype if dtype in (np.float32, np.float64) else np.dtype(np.float32)
   )
@@ -1697,8 +1714,8 @@ def _ndtr_and_erf_shifted(
   x_fin = jnp.where(jnp.isfinite(x), x, 0.0)
   xm = x + dx
   rem = dx - ((x_fin + dx) - x_fin)
-  sqrt_2_over_pi = np.array(math.sqrt(2.0 / math.pi), dtype=x.dtype)
-  inv_sqrt2 = np.array(1.0 / math.sqrt(2.0), dtype=x.dtype)
+  sqrt_2_over_pi = lax._const(x, math.sqrt(2.0 / math.pi))
+  inv_sqrt2 = lax._const(x, 1.0 / math.sqrt(2.0))
   corr = rem * sqrt_2_over_pi * jnp.exp(-0.5 * jnp.square(xm))
   return (
       2.0 * ndtr(xm) + corr,
@@ -1724,7 +1741,7 @@ def _truncated_normal(
   lower, upper = _align_params(shape, sample_s, lower, upper)
 
   if mode == "low":
-    sqrt2 = np.array(np.sqrt(2), dtype)
+    sqrt2 = lax._const(dtype, np.sqrt(2))
     a = lax_special.erf(lower / sqrt2)
     b = lax_special.erf(upper / sqrt2)
     u = uniform(key, shape, dtype, minval=a, maxval=b, out_sharding=sample_s)
@@ -1733,8 +1750,8 @@ def _truncated_normal(
     # rounding (or if we chose `a` for `u`) doesn't push us outside of the range.
     return jnp.clip(
         out,
-        lax.nextafter(lax.stop_gradient(lower), np.array(np.inf, dtype=dtype)),
-        lax.nextafter(lax.stop_gradient(upper), np.array(-np.inf, dtype=dtype)))
+        lax.nextafter(lax.stop_gradient(lower), lax._const(dtype, np.inf)),
+        lax.nextafter(lax.stop_gradient(upper), lax._const(dtype, -np.inf)))
 
   lower = lax.stop_gradient(lower)
   upper = lax.stop_gradient(upper)
@@ -1759,8 +1776,8 @@ def _truncated_normal(
         if core.typeof(lower).sharding != bound_s:
           lower = reshard(lower, bound_s)
           upper = reshard(upper, bound_s)
-  min_out = lax.nextafter(lower, np.array(np.inf, dtype=dtype))
-  max_out = lax.nextafter(upper, np.array(-np.inf, dtype=dtype))
+  min_out = lax.nextafter(lower, lax._const(dtype, np.inf))
+  max_out = lax.nextafter(upper, lax._const(dtype, -np.inf))
 
   # Compute in at least float32 so 16-bit dtypes get full 32-bit quantile
   # resolution and avoid underflow/rounding in the tails.
@@ -1796,8 +1813,9 @@ def _truncated_normal(
   neg = s < 0
   step = (0.5 * q_s) * delta_q
 
-  q_l = jnp.clip(jnp.where(neg, qa_l + step, qb_l - step), finfo.tiny, 2.0)
-  q_r = jnp.clip(jnp.where(neg, qa_r - step, qb_r + step), finfo.tiny, 2.0)
+  tiny = lax._const(compute_dtype, finfo.tiny)
+  q_l = jnp.clip(jnp.where(neg, qa_l + step, qb_l - step), tiny, 2.0)
+  q_r = jnp.clip(jnp.where(neg, qa_r - step, qb_r + step), tiny, 2.0)
   q_erf = jnp.minimum(q_l, q_r)
 
   x_end = jnp.where(neg, ea + step, eb - step)
@@ -2288,12 +2306,9 @@ def _gamma_grad_lowering(ctx, a, x, *, use_map=False):
 
 _gamma_grad_p = lax.standard_naryop([lax._float, lax._float],
                                     'random_gamma_grad')
+mlir.register_lowering(_gamma_grad_p, _gamma_grad_lowering)
 mlir.register_lowering(
-    _gamma_grad_p, _gamma_grad_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
-mlir.register_lowering(
-    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True),
-    platform='cpu', shard_map_collective_rule=lambda *_, **__: None)
+    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True), platform='cpu')
 ad.primitive_jvps[_gamma_grad_p] = lambda primals, tangents: jvp(
     lax_special.random_gamma_grad, primals,
     tuple(map(ad.instantiate_zeros, tangents)))
@@ -2415,9 +2430,7 @@ ad.defjvp2(
     lambda tangent, ans, key, a, **kwds: tangent * _gamma_grad(ans, a, **kwds))
 
 
-def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
-  key_aval, a_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_gamma_decomp(key_aval, a_aval, out_aval, *, log_space):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2465,7 +2478,28 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
         _per_shard, mesh=out_s.mesh, out_specs=out_s.spec,
         axis_names=manual_axes, check_vma=False)(subkeys, a_val)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_gamma_partition_rule(
+    in_avals, out_avals, *, log_space, out_sharding):
+  del out_sharding
+  key_aval, a_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space)
+  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
+  def fn(key, a):
+    return f(prng.random_unwrap_p.bind(key), a)
+  return fn
+
+
+def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
+  del out_sharding
+  key_aval, a_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   a_in = a_aval.update(manual_axis_type=core.empty_mat)
@@ -2474,9 +2508,8 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
       ctx, lowering, key, a, avals_in=[phys_key, a_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    random_gamma_p, _random_gamma_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(random_gamma_p, _random_gamma_lowering)
+core.collective_rules[random_gamma_p] = _random_gamma_partition_rule
 batching.fancy_primitive_batchers[random_gamma_p] = _gamma_batching_rule
 
 def gamma(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -2935,9 +2968,7 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
 _random_poisson_p.def_abstract_eval(_random_poisson_abstract_eval)
 
 
-def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
-  key_aval, lam_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_poisson_decomp(key_aval, lam_aval, out_aval, *, dtype):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2979,7 +3010,28 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
         axis_names=manual_axes, check_vma=False)(
             key_base, lam_val, counts1, counts2)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_poisson_partition_rule(
+    in_avals, out_avals, *, dtype, out_sharding):
+  del out_sharding
+  key_aval, lam_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype)
+  f = mlir.partition_fun(decomp, multiple_results=False)(in_avals, out_avals)
+  def fn(key, lam):
+    return f(prng.random_unwrap_p.bind(key), lam)
+  return fn
+
+
+def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
+  del out_sharding
+  key_aval, lam_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   lam_in = lam_aval.update(manual_axis_type=core.empty_mat)
@@ -2988,9 +3040,9 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
       ctx, lowering, key, lam, avals_in=[phys_key, lam_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    _random_poisson_p, _random_poisson_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(_random_poisson_p, _random_poisson_lowering)
+core.collective_rules[_random_poisson_p] = (
+    _random_poisson_partition_rule)
 batching.fancy_primitive_batchers[_random_poisson_p] = _poisson_batching_rule
 
 
@@ -3317,10 +3369,15 @@ def _gumbel(key: Key, shape, dtype, mode, out_sharding=None) -> Array:
   _check_shape("gumbel", shape)
   info = dtypes.finfo(dtype)
   if dtype == np.float32 and mode == "highest":
-    bits = _random_bits(
-        key, info.bits, shape=(2,) + shape,
-        out_sharding=_prepend_none_sharding(out_sharding))
-    hi, lo = bits[0], bits[1]
+    if _key_impl(key).num_streams >= 2:
+      hi, lo = prng.random_bits(
+          key, info.bits, shape=shape, num_streams=2,
+          out_sharding=out_sharding)
+    else:
+      bits = _random_bits(
+          key, info.bits, shape=(2,) + shape,
+          out_sharding=_prepend_none_sharding(out_sharding))
+      hi, lo = bits[0], bits[1]
     neg_hi = lax.bitwise_not(hi)
     neg_lo = lax.bitwise_not(lo)
     # 1 - bits in u64 fixed point.
@@ -3333,8 +3390,8 @@ def _gumbel(key: Key, shape, dtype, mode, out_sharding=None) -> Array:
     sel_lo = jnp.where(flip_mask, lo, neg_lo)
     x = _safe_int_to_float((sel_hi, sel_lo), dtype=np.float32)
     # use log1p for (0,0.5) and log for [0.5, 1).
-    return jnp.where(flip_mask,
-        -jnp.log(-jnp.log1p(-x)), -jnp.log(-jnp.log(x)))
+    inner = jnp.where(flip_mask, -jnp.log1p(-x), -jnp.log(x))
+    return -jnp.log(inner)
   elif mode == "high" or mode == "highest":
     high, low = lax.unstack(_uniform(
         key, minval=0., maxval=1., shape=(2,) + shape, dtype=dtype,
@@ -4768,10 +4825,9 @@ random_clone_p = core.Primitive("random_clone")
 dispatch.simple_impl(random_clone_p)
 random_clone_p.def_abstract_eval(lambda x: x)
 batching.defvectorized(random_clone_p)
-mlir.register_lowering(
-    random_clone_p, lambda _, k: [k],
-    shard_map_collective_rule=lambda *_, **__: None
-)
+mlir.register_lowering(random_clone_p, lambda _, k: [k])
+core.collective_rules[random_clone_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def multinomial(

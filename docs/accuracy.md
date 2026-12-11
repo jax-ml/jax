@@ -112,6 +112,7 @@ Maximum error in units in the last place (ULPs) for `bfloat16`:
 | {func}`~jax.numpy.log10` | 2.0 | 2.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.numpy.rad2deg` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.numpy.sinc` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
+| {func}`~jax.scipy.special.cosm1` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
 | {func}`~jax.scipy.special.erfcinv` | 1.0 | 1.0 | 1.0 | 0.5 | 1.0 | 0.5 |
 | {func}`~jax.scipy.special.erfcx` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
 | {func}`~jax.scipy.special.gamma` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
@@ -176,6 +177,7 @@ Maximum error in units in the last place (ULPs) for `float16`:
 | {func}`~jax.numpy.log10` | 1.5 | 1.5 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.numpy.rad2deg` | 1.5 | 1.5 | 1.5 | 1.5 | 1.5 | 1.5 |
 | {func}`~jax.numpy.sinc` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 |
+| {func}`~jax.scipy.special.cosm1` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.scipy.special.erfcinv` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.scipy.special.erfcx` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 | {func}`~jax.scipy.special.gamma` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
@@ -210,13 +212,12 @@ Maximum error in units in the last place (ULPs) for `float32`:
 | {func}`~jax.lax.erf` | 7.0 | 6.5 | 7.5 | 8.5 | 1.5 | 1.5 | |
 | {func}`~jax.lax.erf_inv` | 65.0 | 65.0 | 427.0 | 65.5 | 65.0 | 65.5 | |
 | {func}`~jax.lax.erf_inv` (`jax_accurate_erf_inv`) | 2.0 | 2.5 | 427.0 | 5.5 | 2.5 | 2.5 | `jax.config.update('jax_accurate_erf_inv', True)` |
-| {func}`~jax.lax.erfc` | 66.0 | 66.5 | 145.0 | 157.0 | 124.5 | 125.0 | |
-| {func}`~jax.lax.erfc` (`jax_accurate_default_erfc`) | 7.0 | 7.5 | 69.0 | 62.5 | 9.5 | 9.0 | `jax.config.update('jax_accurate_default_erfc', True)` |
+| {func}`~jax.lax.erfc` | 7.0 | 7.5 | 69.0 | 62.5 | 9.5 | 9.0 | |
 | {func}`~jax.lax.erfc` (`highest`) | 1.5 | 2.0 | 2.0 | 2.0 | 2.0 | 2.0 | `accuracy=lax.AccuracyMode.HIGHEST` |
 | {func}`~jax.lax.exp` | 1.5 | 2.0 | 116.0 | 109.5 | 64.5 | 65.0 | |
 | {func}`~jax.lax.exp` (`highest`) | 1.5 | 2.0 | 1.5 | 1.5 | 1.5 | 1.5 | `accuracy=lax.AccuracyMode.HIGHEST` |
-| {func}`~jax.lax.exp2` | 0.5 | 2.5 | 61.0 | 65.5 | 1.5 | 1.5 | |
-| {func}`~jax.lax.exp2` (`highest`) | 0.5 | 2.5 | 1.5 | 1.5 | 1.5 | 1.5 | `accuracy=lax.AccuracyMode.HIGHEST` |
+| {func}`~jax.lax.exp2` | 1.0 | 2.5 | 61.0 | 65.5 | 1.5 | 1.5 | |
+| {func}`~jax.lax.exp2` (`highest`) | 1.0 | 2.5 | 1.5 | 1.5 | 1.5 | 1.5 | `accuracy=lax.AccuracyMode.HIGHEST` |
 | {func}`~jax.lax.exp2m1` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | |
 | {func}`~jax.lax.expm1` | 1.0 | 1.5 | 1772.0 | 1357.5 | 3.5 | 3.5 | |
 | {func}`~jax.lax.expm1` (`highest`) | 1.0 | 1.5 | 1.0 | 1.0 | 1.0 | 1.0 | `accuracy=lax.AccuracyMode.HIGHEST` |
@@ -243,6 +244,7 @@ Maximum error in units in the last place (ULPs) for `float32`:
 | {func}`~jax.numpy.log10` | 2.5 | 2.5 | 6213.0 | 57.0 | 3.0 | 3.0 | |
 | {func}`~jax.numpy.rad2deg` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | |
 | {func}`~jax.numpy.sinc` | 2.5 | 3.5 | 4.0 | 4.0 | 4.0 | 3.5 | |
+| {func}`~jax.scipy.special.cosm1` | 2.0 | 4.5 | 7.0 | 7.0 | 7.0 | 6.5 | |
 | {func}`~jax.scipy.special.erfcinv` | 2.5 | 3.0 | 427.0 | 6.0 | 3.0 | 3.0 | |
 | {func}`~jax.scipy.special.erfcx` | 3.5 | 4.0 | 4.0 | 4.0 | 4.5 | 4.5 | |
 | {func}`~jax.scipy.special.gamma` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | |
@@ -256,9 +258,10 @@ Maximum error in units in the last place (ULPs) for `float32`:
 Maximum error in units in the last place (ULPs) for `float64`.
 
 ```{note}
-TPUs have no true float64 hardware. While bounds for 16-bit types and unary
-float32 operations are exhaustive, for binary float32 operations and float64
-these are empirical bounds.
+While bounds for 16-bit types and unary float32 operations are exhaustive, for
+binary float32 operations and float64 these are empirical bounds.
+The table below has no TPU column. On TPU, XLA emulates float64 values via a
+double-float representation; see {ref}`tpu-float64`.
 ```
 
 | Function | CPU | NVIDIA GPU |
@@ -284,11 +287,10 @@ these are empirical bounds.
 | {func}`~jax.lax.erf` | 2.5 | 2.5 |
 | {func}`~jax.lax.erf_inv` | 500000.0 | 500000.0 |
 | {func}`~jax.lax.erf_inv` (`jax_accurate_erf_inv`) | 2.5 | 2.5 |
-| {func}`~jax.lax.erfc` | 350.0 | 350.0 |
-| {func}`~jax.lax.erfc` (`jax_accurate_default_erfc`) | 10.0 | 10.0 |
+| {func}`~jax.lax.erfc` | 10.0 | 10.0 |
 | {func}`~jax.lax.erfc` (`highest`) | 2.0 | 2.0 |
-| {func}`~jax.lax.exp` | 2.0 | 1.5 |
-| {func}`~jax.lax.exp2` | 0.5 | 1.0 |
+| {func}`~jax.lax.exp` | 1.5 | 1.5 |
+| {func}`~jax.lax.exp2` | 1.0 | 1.0 |
 | {func}`~jax.lax.exp2m1` | 1.0 | 1.0 |
 | {func}`~jax.lax.expm1` | 1.0 | 1.5 |
 | {func}`~jax.lax.lgamma` | 1.0 | 1.0 |
@@ -313,8 +315,48 @@ these are empirical bounds.
 | {func}`~jax.numpy.log10` | 2.0 | 2.5 |
 | {func}`~jax.numpy.rad2deg` | 1.0 | 1.0 |
 | {func}`~jax.numpy.sinc` | 2.0 | 2.0 |
+| {func}`~jax.scipy.special.cosm1` | 2.0 | 4.0 |
 | {func}`~jax.scipy.special.erfcinv` | 2.5 | 2.5 |
 | {func}`~jax.scipy.special.erfcx` | 3.0 | 3.0 |
 | {func}`~jax.scipy.special.gamma` | 1.0 | 1.0 |
 | {func}`~jax.scipy.special.ndtri` | 2.0 | 2.0 |
 | {func}`~jax.scipy.special.ndtri_exp` | 2.5 | 2.5 |
+
+(tpu-float64)=
+### `float64` on TPU
+
+TPUs have no native IEEE binary64 hardware. With `jax_enable_x64` enabled,
+XLA emulates `float64` on TPU using a pair of `float32` values representing an
+unevaluated sum `hi + lo` (a double-float representation, known in XLA as
+`ef57`): `hi = float32(x)` rounded to nearest-even, and
+`lo = float32(x - float64(hi))`. The same representation is used for the real
+and imaginary components of `complex128` (whereas `int64` and `uint64` use
+exact 64-bit integer emulation).
+
+This representation has several numerical differences from IEEE binary64:
+
+- **Precision**: For normal values well inside the `float32` exponent range,
+  `hi` provides 24 significand bits and `lo` (including its sign bit) provides
+  at least 25 additional bits, so a stored value retains at least 49
+  significand bits (compared to 53 for IEEE binary64). Emulated arithmetic
+  operations (such as addition, subtraction, multiplication, division, and
+  matrix multiplication) are generally accurate to roughly 48 bits or fewer,
+  depending on the operation.
+- **Exponent range and flush-to-zero**: Both `hi` and `lo` use the 8-bit
+  `float32` exponent rather than the 11-bit binary64 exponent, limiting the
+  finite range to roughly $3.4 \times 10^{38}$: values above the `float32`
+  maximum overflow to `inf` on transfer (e.g., `1e300` becomes `inf`), and
+  values below the `float32` normal minimum ($2^{-126} \approx 1.18 \times
+  10^{-38}$) flush to `0.0` during TPU arithmetic (e.g., `1e-300` becomes
+  `0.0`). Because TPU `float32` arithmetic flushes subnormals to zero and
+  $|\text{lo}| \le 2^{-24}|\text{hi}|$, `lo` flushes to zero for magnitudes
+  below $2^{-102} \approx 2 \times 10^{-31}$, reducing effective precision to
+  `float32` (24 bits) for small magnitudes.
+- **Overflow behavior**: Overflow in emulated `float64` arithmetic is not
+  guaranteed to follow IEEE overflow-to-infinity semantics and depends on the
+  operation. In particular, overflowing addition, subtraction, or
+  multiplication (and some products very close to the `float32` maximum) can
+  produce `nan` rather than `inf`.
+- **`finfo`**: {func}`jax.numpy.finfo` describes the nominal dtype, not the
+  device. `jnp.finfo(jnp.float64)` reports IEEE binary64 limits on every
+  backend, including TPU.

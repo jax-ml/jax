@@ -17,6 +17,7 @@
 These APIs are highly unstable and can change weekly. Use at your own risk.
 """
 
+from jax._src.pallas.core import RefUnion as _deprecated_RefUnion
 from jax._src.pallas.mosaic_gpu.core import alloc_semaphore as alloc_semaphore
 from jax._src.pallas.mosaic_gpu.core import Barrier as Barrier
 from jax._src.pallas.mosaic_gpu.core import BlockSpec as BlockSpec
@@ -31,7 +32,6 @@ from jax._src.pallas.mosaic_gpu.core import MemorySpace as MemorySpace
 from jax._src.pallas.mosaic_gpu.core import Mesh as Mesh
 from jax._src.pallas.mosaic_gpu.core import multicast_ref as multicast_ref
 from jax._src.pallas.mosaic_gpu.core import PeerMemRef as PeerMemRef
-from jax._src.pallas.mosaic_gpu.core import RefUnion as RefUnion
 from jax._src.pallas.mosaic_gpu.core import remote_ref as remote_ref
 from jax._src.pallas.mosaic_gpu.core import SemaphoreType as SemaphoreType
 from jax._src.pallas.mosaic_gpu.core import SwizzleTransform as SwizzleTransform
@@ -127,3 +127,26 @@ SMEM = MemorySpace.SMEM
 TMEM = MemorySpace.TMEM
 #: Alias of :data:`jax.pallas.mosaic_gpu.MemorySpace.REGS`.
 REGS = MemorySpace.REGS
+
+
+_deprecations = {
+    # Added December 4, 2026
+    "RefUnion": (
+        (
+            "jax.pallas.mosaic_gpu.RefUnion is deprecated; use"
+            " jax.pallas.RefUnion instead."
+        ),
+        _deprecated_RefUnion,
+    ),
+}
+
+import typing
+
+if typing.TYPE_CHECKING:
+  RefUnion = _deprecated_RefUnion
+else:
+  from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
+
+  __getattr__ = _deprecation_getattr(__name__, _deprecations)
+  del _deprecation_getattr
+del typing

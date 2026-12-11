@@ -29,6 +29,7 @@ pytype_strict_library(
     deps = [
         ":backend",
         ":core",
+        ":dtypes",
         ":linear_util",
         ":lowering",
         ":pallas",
@@ -120,6 +121,12 @@ pytype_strict_library(
     name = "ifrt_programs",
     srcs = ["ifrt_programs.py"],
     deps = ["//jax/_src/lib"],
+)
+
+pytype_strict_library(
+    name = "dtypes",
+    srcs = ["dtypes.py"],
+    deps = ["//jax/_src:dtypes"],
 )
 
 pytype_strict_library(

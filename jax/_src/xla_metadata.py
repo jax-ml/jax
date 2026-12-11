@@ -24,7 +24,7 @@ from jax._src import flattree as ft
 from jax._src import tree_util
 from jax._src import xla_metadata_lib
 from jax._src.api_util import debug_info
-from jax._src.interpreters import ad, batching, mlir, partial_eval as pe
+from jax._src.interpreters import ad, batching, mlir, partial_eval as pe, pxla
 from jax._src.lib import _jax
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import func as func_dialect
@@ -160,8 +160,8 @@ mlir.register_lowering(
     xla_metadata_value_p,
     _xla_metadata_value_lowering_rule,
     cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None,
 )
+core.collective_rules[xla_metadata_value_p] = lambda *_, **__: None
 
 
 def _target_op_to_attach_metadata(value_mlir: ir.Value) -> ir.Operation | None:
@@ -357,9 +357,14 @@ def _xla_metadata_call_lowering(ctx, *args, jaxpr, xla_metadata, ad_metadata):
   tokens_out = ctx.tokens_in.update_tokens(mlir.TokenSet(dict(zip(effects, tokens))))
   ctx.set_tokens_out(tokens_out)
   return out_nodes
-mlir.register_lowering(
-    xla_metadata_call_p, _xla_metadata_call_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+def _xla_metadata_call_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+  del in_avals, out_avals
+  return partial(
+      xla_metadata_call_p.bind, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+
+mlir.register_lowering(xla_metadata_call_p, _xla_metadata_call_lowering)
+core.collective_rules[xla_metadata_call_p] = (
+    _xla_metadata_call_partition_rule)
 
 
 def _xla_metadata_call_batcher(axis_data, vals_in, dims_in, *, jaxpr,

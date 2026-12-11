@@ -32,13 +32,12 @@ from jax._src.typing import Array, ArrayLike, DTypeLike
 Shape = Sequence[int]
 
 def _fft_norm(s: Array, func_name: str, norm: str) -> Array:
-  if norm == "backward":
-    return jnp.array(1)
-
   # Avoid potential integer overflow
   s, = promote_dtypes_inexact(s)
 
-  if norm == "ortho":
+  if norm == "backward":
+    return jnp.array(1, dtype=s.dtype)
+  elif norm == "ortho":
     return ufuncs.sqrt(reductions.prod(s)) if func_name.startswith('i') else 1/ufuncs.sqrt(reductions.prod(s))
   elif norm == "forward":
     return reductions.prod(s) if func_name.startswith('i') else 1/reductions.prod(s)
@@ -78,15 +77,16 @@ def _fft_core(func_name: str, fft_type: lax_fft.FftType, a: ArrayLike,
     arr = jnp.moveaxis(arr, orig_axes, axes)
 
   if s is not None:
-    in_s = list(arr.shape)
-    for axis, x in safe_zip(axes, s):
-      in_s[axis] = x
-    if fft_type == lax_fft.FftType.IRFFT:
-      in_s[-1] = (in_s[-1] // 2 + 1)
-    # Cropping
-    arr = arr[tuple(slice(s) for s in in_s)]
-    # Padding
-    arr = jnp.pad(arr, [(0, x-y) for x, y in zip(in_s, arr.shape)])
+    if s:
+      in_s = list(arr.shape)
+      for axis, x in safe_zip(axes, s):
+        in_s[axis] = x
+      if fft_type == lax_fft.FftType.IRFFT:
+        in_s[-1] = (in_s[-1] // 2 + 1)
+      # Cropping
+      arr = arr[tuple(slice(s) for s in in_s)]
+      # Padding
+      arr = jnp.pad(arr, [(0, x-y) for x, y in zip(in_s, arr.shape)])
   else:
     if fft_type == lax_fft.FftType.IRFFT:
       s = [arr.shape[axis] for axis in axes[:-1]]
@@ -1188,10 +1188,17 @@ def fftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
           "The d argument of jax.numpy.fft.fftfreq only takes a single value. "
           "Got d = %s." % list(d))
 
+  if n < 0:
+    raise ValueError(
+        f"The n argument of jax.numpy.fft.fftfreq must be non-negative. Got n = {n}."
+    )
+
   out_dtype = dtype
   dtype = dtypes.finfo(dtypes.to_inexact_dtype(dtype)).dtype
 
   i = jnp.arange(n, dtype=dtype, device=device)
+  if n == 0:
+    return i.astype(out_dtype)
   k = ((i + n//2) % n - n//2)
   result = k.astype(dtype) / jnp.array(d * n, dtype=dtype, device=device)
   return result.astype(out_dtype)
@@ -1230,6 +1237,11 @@ def rfftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
     raise ValueError(
           "The d argument of jax.numpy.fft.rfftfreq only takes a single value. "
           "Got d = %s." % list(d))
+
+  if n <= 0:
+    raise ValueError(
+        f"The n argument of jax.numpy.fft.rfftfreq must be positive. Got n = {n}."
+    )
 
   if n % 2 == 0:
     k = jnp.arange(0, n // 2 + 1, dtype=dtype)

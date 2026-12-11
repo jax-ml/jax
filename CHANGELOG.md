@@ -17,19 +17,93 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 ## Unreleased
 
 * New features
+  * Setting configuration option `jax_embedded_constants_max_bytes=-1` now
+    embeds all closed-over constants in the lowered HLO code (disabling hoisting
+    constants as executable arguments). Use this instead of
+    `jax_use_simplified_jaxpr_constants=False`. See {ref}`constants-note` for
+    details.
+  * Added configuration option `jax_allowed_constants_max_bytes` to enforce an
+    upper limit on the size of closed-over constants in lowered code. Constants
+    whose size exceeds this limit raise an error identifying the source
+    location where the constant is first used. Works in conjunction with
+    `jax_embedded_constants_max_bytes` to partition constants into embedded,
+    hoisted, or disallowed. See {ref}`constants-note` for details.
+  * Added {func}`jax.scipy.special.cosm1` to accurately compute `cos(x) - 1`
+    for small `x` (and near multiples of `2 * pi`), with forward-, reverse-,
+    and higher-order differentiation and `bfloat16`/`float16` support.
+  * Added {func}`jax.execution_options` to pass runtime-defined custom options
+    to each execution of jitted and AOT-compiled functions without retracing or
+    recompiling. Nested contexts merge their options, with inner values taking
+    precedence.
+  * Added {func}`jax.scipy.stats.truncnorm.ppf` and
+    {func}`jax.scipy.stats.truncnorm.isf` with forward-, reverse-, and
+    higher-order differentiation, and added `bfloat16` and `float16` support
+    across {mod}`jax.scipy.stats.truncnorm` (evaluated internally in `float32`).
+  * Added {func}`jax.scipy.special.betaincinv`, the inverse of the regularized
+    incomplete beta function in its last argument, with gradients with respect
+    to that argument only, like {func}`jax.scipy.special.betainc`.
 * Breaking changes
   * JAX now requires ml_dtypes version 0.7.0 or newer.
 * Deprecations
+  * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
+    deprecated (following NumPy 2.6). Use {func}`jax.numpy.tensordot` with
+    `axes=(-1, -2)` to preserve the current behavior, or
+    {func}`jax.numpy.matmul` for batched matrix multiplication.
+  * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
+    favor of `mode="reduced"` (following its removal in NumPy 2.6).
 * Changes
+  * Operations in {func}`jax.custom_vjp` backward rules now include their
+    backward-rule source frames ahead of the forward call site.
+  * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
+    `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
+    intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to
+    the shape of `x`, and supporting accurate higher-order differentiation.
+  * {func}`jax.random.gumbel` (and {func}`jax.random.categorical`) with
+    `dtype=float32` and `mode="highest"` now draws two bit streams in a single
+    PRNG pass (`num_streams=2`), changing the exact random values produced for
+    a fixed key under multi-stream PRNGs (the output distribution is
+    unchanged).
+  * A {func}`jax.jit`-decorated function with `compiler_options` can now be
+    called inside another `jit` or transformed with, e.g., {func}`jax.grad` or
+    {func}`jax.linearize`. Under top-level transformations its
+    `compiler_options` still apply; inside another `jit` they are ignored
+    (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
+    raised a `ValueError`.
+  * `jax_numpy_dtype_promotion='strict'` now allows promotion between real and
+    complex floating-point dtypes when the real dtype matches the complex
+    element dtype (`float32` with `complex64`, and `float64` with `complex128`),
+    as well as between `float32` or `float64` and weakly-typed Python `complex`
+    scalars. Promotions that change floating-point precision (such as `float32`
+    with `complex128`, or `float16` with `complex64`) still raise a
+    {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
   * {func}`jax.scipy.sparse.linalg.gmres` and
     {func}`jax.scipy.sparse.linalg.bicgstab` now use the transpose of the
     preconditioner `M` when solving the transposed system for reverse-mode
-    derivatives, and {func}`~jax.scipy.sparse.linalg.gmres` computes the
-    tolerances of each solve from its own right-hand side. Previously,
-    gradients could be inaccurate for a nonsymmetric `M`. `M` must now be a
-    linear operator, and a function or matmul-compatible `M` must be
-    transposable with {func}`jax.linear_transpose` ({jax-issue}`#29449`).
+    derivatives. Previously, gradients could be inaccurate for a nonsymmetric
+    `M`. `M` must now be a linear operator, and a function or matmul-compatible
+    `M` must be transposable with {func}`jax.linear_transpose` ({jax-issue}`#29449`).
+  * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
+    `start` and `stop` and expands it along `axis`, as NumPy does. Previously
+    it returned the wrong shape or values, or raised an error.
+  * Fixed {mod}`jax.scipy.stats.truncnorm` bugs: functions now return `nan`
+    when `scale <= 0` (matching SciPy), `logpdf` and `pdf` no longer return
+    `nan`, `-inf`, or `0` when `scale**2` underflows or overflows, and
+    derivatives no longer produce `nan` at infinite bounds, in the tails, or at
+    or outside the support boundaries.
+  * Fixed second-order differentiation of {func}`jax.scipy.special.erfcx` on
+    non-scalar arrays.
+  * Fixed {func}`jax.scipy.signal.stft`, {func}`jax.scipy.signal.csd` and
+    {func}`jax.scipy.signal.welch` passing transposed segments to a callable
+    `detrend`, which produced incorrect results; segments are now passed in the
+    same layout as in SciPy ({jax-issue}`#42599`).
+  * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
+    default `rcond` ({jax-issue}`#43102`).
+  * {func}`jax.scipy.sparse.linalg.cg`, {func}`~jax.scipy.sparse.linalg.gmres`
+    and {func}`~jax.scipy.sparse.linalg.bicgstab` can now be differentiated in
+    reverse mode when used as the tangent solve of {func}`jax.lax.custom_root`
+    or inside a {func}`jax.custom_jvp` rule, which previously raised
+    `NotImplementedError` ({jax-issue}`#33872`, {jax-issue}`#5309`).
 
 ## JAX 0.12.1 (November 18, 2026)
 

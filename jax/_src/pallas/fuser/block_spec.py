@@ -23,13 +23,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
 import functools
 import threading
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 import jax
 from jax import lax
@@ -38,7 +38,9 @@ from jax._src import config
 from jax._src import core
 from jax._src import custom_derivatives
 from jax._src import hijax
+from jax._src import linear_util as lu
 from jax._src import pjit
+from jax._src import source_info_util
 from jax._src.random import prng
 from jax._src import tree_util
 from jax._src import typing
@@ -56,6 +58,7 @@ import numpy as np
 
 
 type ShapedAbstractValue = pallas_utils.ShapedAbstractValue
+type ExtraIndexMaps = Mapping[str, Callable[..., int | jax.Array]]
 
 
 pull_block_spec_rules: dict[core.Primitive, PullBlockSpecRuleFn] = {}
@@ -71,8 +74,6 @@ def _null_block_index_trafo(*block_indices):
 
 @dataclasses.dataclass
 class BlockIndexTransform:
-  """Represents a block shape and index transform during block spec propagation."""
-
   block_shape: Sequence[pallas_core.BlockDim | int | None] | None
   block_index_transform: Callable[..., Any] = _null_block_index_trafo
   # NOTE(levskaya): for "terminal" transforms to mark MemorySpace.KEY
@@ -94,13 +95,19 @@ def _select_block_indices(i):
 
 def _init_block_transforms(
     block_specs: tuple[pallas_core.BlockSpec, ...],
+    block_idxs_avals: tuple[Any, ...],
 ) -> tuple[BlockIndexTransform | None, ...]:
   out = []
 
   equivalent_bs_argnums = []
   for i, bs in enumerate(block_specs):
     for j, equiv_idx in enumerate(equivalent_bs_argnums):
-      if _block_specs_equal(bs, block_specs[equiv_idx]):
+      # Equal specs on different output shapes can fold different single-block
+      # dims to 0.
+      if (
+          _block_specs_equal(bs, block_specs[equiv_idx])
+          and block_idxs_avals[i] == block_idxs_avals[equiv_idx]
+      ):
         equivalent_bs_argnums.append(equiv_idx)
         break
     else:
@@ -123,6 +130,16 @@ def _init_block_transforms(
   return tuple(out)
 
 
+def _eval_block_spec_index_map(
+    bs: pallas_core.BlockSpec | pallas_core.NoBlockSpec, args
+):
+  if bs is pallas_core.no_block_spec or bs.block_shape is None:
+    return None
+  if bs.index_map is None:
+    return (0,) * len(bs.block_shape)
+  return bs.index_map(*args)
+
+
 def _apply_block_transform(
     block_specs: tuple[pallas_core.BlockSpec, ...],
     block_index_transform: BlockIndexTransform | None,
@@ -133,12 +150,15 @@ def _apply_block_transform(
       return None
 
     def new_idx_map(*args):
-      block_indices = tuple(
-          None
-          if block_spec is pallas_core.no_block_spec
-          else block_spec.index_map(*args)
-          for block_spec in block_specs
-      )
+      # Cache by id so duplicate specs (e.g. primal + tangent outputs)
+      # evaluate effectful index maps (like checkify.check) once.
+      cache: dict[int, Any] = {}
+      block_indices = []
+      for bs in block_specs:
+        key = id(bs)
+        if key not in cache:
+          cache[key] = _eval_block_spec_index_map(bs, args)
+        block_indices.append(cache[key])
       return block_index_transform.block_index_transform(*block_indices)
 
     return new_idx_map
@@ -164,8 +184,13 @@ class PullRuleContext:
   avals_out: tuple[ShapedAbstractValue, ...]
   invars: tuple[core.Atom, ...]
   out_usages: tuple[set[Usage], ...]
+  block_idxs_avals: tuple[Any, ...]
+  scalar_prefetch_avals: tuple[ShapedAbstractValue, ...]
   scalar_prefetch_fn: Any = dataclasses.field(default=None, init=False)
   strict_mode: bool = True
+  grid_len: int | None = None
+  extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
+  constvars: frozenset[core.Var] = frozenset()
 
 
 @dataclasses.dataclass
@@ -180,16 +205,18 @@ class PushRuleContext:
 
 @functools.partial(api_boundary, repro_api_name="fuser.make_scalar_prefetch_handler")
 def make_scalar_prefetch_handler(*args):
-  """Creates a handler function that extracts a fusion's scalar prefetch values.
+  """Selects one fusion's scalar prefetch values from a kernel's shared ones.
+
+  When a kernel has several fusions, it typically passes all of their scalar
+  prefetch values together as a single nested structure. The handler tells
+  each fusion where to find its own. For example, if the kernel's scalar
+  prefetch arguments are ``(x_scalars, y_scalars)``, pass
+  ``scalar_prefetch_handler=make_scalar_prefetch_handler(1)`` when pulling
+  block specs for ``y``'s fusion.
 
   Args:
-    *args: Sequence of indices or keys used to index sequentially into the
-      kernel's `scalar_prefetch` argument tuple.
-
-  Returns:
-    A callable `scalar_prefetch_getter(*sp_inputs)` that indexes into
-    `sp_inputs` along `args` to return a single fusion's scalar prefetch
-    group.
+    *args: The indices to follow, one level at a time, to reach this fusion's
+      values.
   """
   def scalar_prefetch_getter(*sp_inputs):
     result = sp_inputs
@@ -227,11 +254,44 @@ class UsageRuleContext:
   prim: core.Primitive
   avals_in: tuple[ShapedAbstractValue, ...]
   avals_out: tuple[ShapedAbstractValue, ...]
+  prefetchable_in: tuple[bool, ...]
 
 
-def compute_usage(jaxpr: core.Jaxpr, jaxpr_out_usages):
+def _is_scalar_array_aval(aval: core.AbstractValue) -> bool:
+  return (
+      isinstance(aval, core.ShapedArray)
+      and not aval.shape
+      and (jnp.issubdtype(aval.dtype, jnp.number) or aval.dtype == jnp.bool_)
+  )
+
+
+def compute_usage(
+    jaxpr: core.Jaxpr,
+    jaxpr_out_usages,
+    *,
+    prefetchable_invars: set[core.Var] | None = None,
+):
   # TODO(sharadmv): maybe simplify this by only identifying scalar prefetch
   # and then DCEing it out.
+  # Vars derivable solely from scalar constvars or literals can be hoisted as
+  # SCALAR_PREFETCH; vars depending on fusion invars or non-scalar arrays must
+  # stay REGULAR.
+  prefetchable: set[core.Var] = {
+      v for v in jaxpr.constvars if _is_scalar_array_aval(v.aval)
+  }
+  if prefetchable_invars:
+    prefetchable |= prefetchable_invars
+  for eqn in jaxpr.eqns:
+    if (
+        not eqn.effects
+        and all(
+            isinstance(v, core.Literal) or v in prefetchable for v in eqn.invars
+        )
+        and all(_is_scalar_array_aval(v.aval) for v in eqn.outvars)
+        and all(not sub.constvars for sub in core.jaxprs_in_params(eqn.params))
+    ):
+      prefetchable.update(eqn.outvars)
+
   usage_env: dict[core.Atom, set[Usage]] = {}
 
   def read_usage_env(atom: core.Atom) -> set[Usage]:
@@ -255,6 +315,10 @@ def compute_usage(jaxpr: core.Jaxpr, jaxpr_out_usages):
           prim=eqn.primitive,
           avals_in=tuple(v.aval for v in eqn.invars),
           avals_out=tuple(v.aval for v in eqn.outvars),
+          prefetchable_in=tuple(
+              isinstance(v, core.Literal) or v in prefetchable
+              for v in eqn.invars
+          ),
       )
       if eqn.primitive.multiple_results:
         in_usages = rule(usage_rule_ctx, out_usages, **eqn.params)
@@ -285,49 +349,75 @@ class KernelEvalContext:
   in_block_specs: tuple[pallas_core.BlockSpec, ...]
   out_block_specs: tuple[pallas_core.BlockSpec, ...]
   out_usages: tuple[set[Usage], ...]
+  extra_index_maps: ExtraIndexMaps = dataclasses.field(default_factory=dict)
+  strict_mode: bool = True
 
   def get_program_ids(self):
     return self.program_ids
 
-  def get_in_block_indices(self):
-    with _sp_context(*self.scalar_prefetch):
+  def _block_indices(
+      self, block_specs: tuple[pallas_core.BlockSpec, ...]
+  ):
+    with _sp_context(*self.scalar_prefetch, program_ids=self.program_ids):
       return tuple(
-          None
-          if bs is pallas_core.no_block_spec
-          else bs.index_map(*self.program_ids)
-          for bs in self.in_block_specs
+          _eval_block_spec_index_map(bs, self.program_ids) for bs in block_specs
       )
+
+  def get_in_block_indices(self):
+    return self._block_indices(self.in_block_specs)
 
   def get_out_block_indices(self):
-    with _sp_context(*self.scalar_prefetch):
-      return tuple(
-          None
-          if bs is pallas_core.no_block_spec
-          else bs.index_map(*self.program_ids)
-          for bs in self.out_block_specs
-      )
+    return self._block_indices(self.out_block_specs)
 
 
-_illegal: Any = object()
+# Sentinel for pull rules that do not constrain an invar (unlike None, which
+# marks it unblocked).
+_unused: Any = object()
 
 
 class _SpEnv(threading.local):
 
   def __init__(self):
     self.scalar_prefetch = None
+    self.program_ids = None
+    self.extra_indices = None
+    self.preselected = False
+    self.skip_checkify = False
 
 
 _sp_env = _SpEnv()
 
 
 @contextlib.contextmanager
-def _sp_context(*scalar_prefetch):
-  prev = _sp_env.scalar_prefetch
+def _sp_context(
+    *scalar_prefetch,
+    program_ids=None,
+    extra_indices: Mapping[str, Any] | None = None,
+    preselected: bool = False,
+    skip_checkify: bool = False,
+):
+  prev = (
+      _sp_env.scalar_prefetch,
+      _sp_env.program_ids,
+      _sp_env.extra_indices,
+      _sp_env.preselected,
+      _sp_env.skip_checkify,
+  )
   _sp_env.scalar_prefetch = scalar_prefetch
+  _sp_env.program_ids = program_ids
+  _sp_env.extra_indices = extra_indices
+  _sp_env.preselected = preselected
+  _sp_env.skip_checkify = skip_checkify
   try:
     yield
   finally:
-    _sp_env.scalar_prefetch = prev
+    (
+        _sp_env.scalar_prefetch,
+        _sp_env.program_ids,
+        _sp_env.extra_indices,
+        _sp_env.preselected,
+        _sp_env.skip_checkify,
+    ) = prev
 
 
 def _get_scalar_prefetch():
@@ -351,7 +441,7 @@ def _wrap_index_map(
         args_and_scalar_prefetch,
         [num_grid_args],
     )
-    with _sp_context(*scalar_prefetch):
+    with _sp_context(*scalar_prefetch, program_ids=tuple(args)):
       return index_map(*args)
 
   return new_index_map
@@ -405,27 +495,57 @@ def pull_block_spec(
     scalar_prefetch_handler: Any | None = None,
     grid_len: int | None = None,
     strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ):
-  """Pulls output ``BlockSpecs`` backward through ``f`` to derive input ``BlockSpecs``.
+  """Derives the input block specs of ``f`` from the block specs of its outputs.
+
+  "Pulling" works backward from the output: given which block of ``f``'s
+  output a kernel computes at each grid step, it finds which blocks of
+  ``f``'s inputs are needed to compute it. For example, if ``f`` is
+  ``lambda x: x.T`` and ``out_block_specs`` is
+  ``BlockSpec((8, 128), lambda i, j: (i, j))``, the pulled input spec is
+  ``BlockSpec((128, 8), lambda i, j: (j, i))``.
 
   Args:
-    f: The fusion function to propagate block specs backward through.
-    out_block_specs: A ``BlockSpec`` or PyTree of ``BlockSpecs`` matching the
-      output structure of ``f``.
-    scalar_prefetch_handler: Optional getter created by
-      ``make_scalar_prefetch_handler`` that selects this fusion's scalar
-      prefetch values from the kernel's scalar prefetch inputs.
-    grid_len: Optional number of grid dimensions in the enclosing kernel
-      (required if any block index depends on scalar prefetch values).
-    strict_mode: If ``True``, converging paths to the same value must have
-      equivalent block index transforms; if ``False``, only block shapes must
-      match.
+    f: The function to pull block specs through, usually an input fusion.
+    out_block_specs: Block specs matching the output structure of ``f``.
+    scalar_prefetch_handler: Selects this fusion's scalar prefetch values in a
+      kernel with several fusions; see :func:`make_scalar_prefetch_handler`. If
+      not given, the kernel's scalar prefetch arguments must contain only this
+      fusion's values.
+    grid_len: The number of grid dimensions in the kernel. Required if block
+      indices depend on scalar prefetch values or ``extra_index_maps``.
+    strict_mode: Controls how DAGs in ``f`` are checked when a value (an input
+      or intermediate) reaches the output along more than one path, so each
+      path pulls its own ``BlockSpec`` for it:
+
+      - If ``True`` (default), all paths to a shared value must pull both the
+        same ``block_shape`` and equivalent ``index_map``s (loading the same
+        block indices at every grid step), raising ``ValueError`` otherwise.
+        For example, ``lambda x: x + jnp.exp(x)`` succeeds, whereas
+        ``lambda x: x + x.T`` with square blocks ``(128, 128)`` raises because
+        grid step ``(i, j)`` would need both block ``(i, j)`` and block
+        ``(j, i)`` of ``x``.
+      - If ``False``, only ``block_shape``s are checked and ``index_map``
+        comparison is skipped (used e.g. by :func:`push_pull_block_spec`, where
+        paths from different outputs do not share output block indices).
+    extra_index_maps: Mapping from name to kernel-provided index map
+      ``(*program_ids, *scalar_prefetch) -> scalar_index``, accessible inside
+      ``custom_fusion.def_pull_block_spec_with_ctx`` via
+      ``ctx.get_extra_index(name)``.
 
   Returns:
-    A function taking example ``(*args, **kwargs)`` (or their abstract types)
-    and returning ``(kernel_fn, in_block_arg_specs, in_block_kwarg_specs)`` for
-    evaluating ``f`` on a single block inside a Pallas kernel.
+    A function that takes the arguments of ``f`` and returns
+    ``(kernel_fn, arg_specs, kwarg_specs)``. ``arg_specs`` and ``kwarg_specs``
+    are the pulled input block specs, and
+    ``kernel_fn(program_ids, scalar_prefetch, *args, **kwargs)`` computes one
+    output block of ``f`` inside the kernel.
   """
+  if extra_index_maps and grid_len is None:
+    raise ValueError(
+        'grid_len must be provided to pull_block_spec when extra_index_maps'
+        ' is set.'
+    )
   if scalar_prefetch_handler is None:
     scalar_prefetch_handler = _identity_scalar_prefetch_handler
 
@@ -454,6 +574,7 @@ def pull_block_spec(
         read_usage_env=read_usage_env,
         grid_len=grid_len,
         strict_mode=strict_mode,
+        extra_index_maps=extra_index_maps,
     )
     kernel_fn = make_kernel_function(
         jaxpr,
@@ -463,6 +584,8 @@ def pull_block_spec(
         read_usage_env,
         env,
         scalar_prefetch_handler,
+        extra_index_maps=extra_index_maps,
+        strict_mode=strict_mode,
     )
     # The scalars this fusion prefetches, in the order its index maps and body
     # expect to be handed them back.
@@ -525,26 +648,61 @@ def _block_specs_equal(
   )
 
 
+def _trace_index_map(
+    idx_map, arg_avals, sp_avals, pid_avals, extra_avals, *, preselected: bool
+):
+  """Traces `idx_map` on placeholders, preserving `_SpEnv` without checks."""
+  def traced(idxs, scalar_prefetch, program_ids, extra_indices):
+    with _sp_context(
+        *scalar_prefetch,
+        program_ids=program_ids,
+        extra_indices=extra_indices,
+        preselected=preselected,
+        skip_checkify=True,
+    ):
+      return idx_map(*idxs)
+
+  return jax.make_jaxpr(traced)(arg_avals, sp_avals, pid_avals, extra_avals)
+
+
 def _compare_index_transforms(
-    idx_map1, idx_map2, block_idxs_avals, scalar_prefetch_avals=()
+    idx_map1,
+    idx_map2,
+    block_idxs_avals,
+    scalar_prefetch_avals=(),
+    *,
+    grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
+    preselected: bool = False,
 ) -> bool:
   if idx_map1 is idx_map2:
     return True
 
-  # An index map may read the scalar prefetch; trace it on placeholders.
-  def to_jaxpr(idx_map):
-    def traced(idxs, scalar_prefetch):
-      # `None` marks a block index that is always 0 (see `_block_idxs_avals`).
-      idxs = tuple(
-          None if idx is None else tuple(0 if i is None else i for i in idx)
-          for idx in idxs
-      )
-      with _sp_context(*scalar_prefetch):
-        return idx_map(*idxs)
+  program_ids_avals = (
+      (core.ShapedArray((), jnp.int32),) * grid_len
+      if grid_len is not None
+      else None
+  )
+  extra_indices_avals = (
+      {k: core.ShapedArray((), jnp.int32) for k in extra_index_maps}
+      if extra_index_maps
+      else None
+  )
 
-    return jax.make_jaxpr(traced)(block_idxs_avals, scalar_prefetch_avals)
+  # `None` marks a block index that is always 0 (see `_block_idxs_avals`).
+  def _wrap(idx_map):
+    return lambda *idxs: idx_map(*(
+        None if idx is None else tuple(0 if i is None else i for i in idx)
+        for idx in idxs
+    ))
 
-  return fuser_utils.compare_jaxprs(to_jaxpr(idx_map1), to_jaxpr(idx_map2))
+  def _trace(idx_map):
+    return _trace_index_map(
+        _wrap(idx_map), block_idxs_avals, scalar_prefetch_avals,
+        program_ids_avals, extra_indices_avals, preselected=preselected,
+    )
+
+  return fuser_utils.compare_jaxprs(_trace(idx_map1), _trace(idx_map2))
 
 
 def _block_idxs_avals(
@@ -552,7 +710,7 @@ def _block_idxs_avals(
     shape: tuple[int, ...],
 ) -> tuple[core.ShapedArray | None, ...] | None:
   """Abstract block indices of `block_spec`, with `None` for those always 0."""
-  if block_spec is pallas_core.no_block_spec:
+  if block_spec is pallas_core.no_block_spec or block_spec.block_shape is None:
     return None
   block_shape = pallas_core._canonicalize_block_shape(block_spec.block_shape)
   idx_aval = core.ShapedArray((), jnp.int32)
@@ -574,6 +732,9 @@ def _block_transforms_equal(
     block_idxs_avals: tuple[tuple[ShapedAbstractValue, ...], ...],
     scalar_prefetch_avals: tuple[ShapedAbstractValue, ...] = (),
     strict_mode: bool = True,
+    *,
+    grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
 ) -> bool:
   if bs1 is bs2:
     return True
@@ -588,6 +749,9 @@ def _block_transforms_equal(
           bs2.block_index_transform,
           block_idxs_avals,
           scalar_prefetch_avals,
+          grid_len=grid_len,
+          extra_index_maps=extra_index_maps,
+          preselected=True,
       )
     return True
   return False
@@ -607,7 +771,9 @@ def _select_scalar_prefetch(scalar_prefetch_handler, scalar_prefetch,
   handler, `scalar_prefetch` is shared by every fusion in the kernel and the
   handler selects this fusion's group out of it.
   """
-  scalar_prefetch = scalar_prefetch_handler(*scalar_prefetch)
+  # Placeholders are already pre-selected during `_block_transforms_equal`.
+  if not _sp_env.preselected:
+    scalar_prefetch = scalar_prefetch_handler(*scalar_prefetch)
   if len(scalar_prefetch) != num_expected:
     raise ValueError(
         f'Fusion {fusion_name} prefetches {num_expected} scalars but was'
@@ -679,17 +845,170 @@ def pvary_operands(vals: Sequence[Any]) -> list[Any]:
   vma = frozenset().union(*(
       a.mat.varying
       for v in vals
-      if isinstance(a := core.typeof(v), core.ShapedArray)
+      if v is not None and isinstance(a := core.typeof(v), core.ShapedArray)
   ))
   if not vma:
     return list(vals)
   return [
       core.pvary(v, tuple(vma - a.mat.varying))
-      if isinstance(a := core.typeof(v), core.ShapedArray)
+      if v is not None
+      and isinstance(a := core.typeof(v), core.ShapedArray)
       and (vma - a.mat.varying)
       else v
       for v in vals
   ]
+
+
+class _AliasedDus(NamedTuple):
+  """In-place tile-domain contract for top-level `dynamic_update_slice`.
+
+  `DUS(y, u, s)` equals `u` on `[s, s + u.shape)`, so pulling output tiles
+  within `[s, s + u.shape)` is sound iff `y_out` is an unconsumed top-level
+  output, `y` is not also returned directly, and all reads of `y` match the
+  same output window.
+  """
+  out_bt: BlockIndexTransform
+  update_bt: BlockIndexTransform
+  window: tuple[tuple[int, int], ...]
+
+
+def _is_zero_atom(v: core.Atom, zero_consts: set[core.Var]) -> bool:
+  if not isinstance(v, core.Literal):
+    return v in zero_consts
+  return (
+      isinstance(v.aval, core.ShapedArray)
+      and jnp.issubdtype(v.aval.dtype, jnp.number)
+      and bool(np.all(v.val == 0))
+  )
+
+
+def _static_slice_window(starts, operand_shape, sizes):
+  """Returns canonical static `(start, size)` window, or None if dynamic."""
+  if not all(isinstance(s, core.Literal) for s in starts):
+    return None
+  return tuple(
+      (min(max(int(s.val), 0), d - sz), sz)
+      for s, d, sz in zip(starts, operand_shape, sizes, strict=True)
+  )
+
+
+def _maybe_cancel_aliased_read(
+    eqn: core.JaxprEqn,
+    read_bt: BlockIndexTransform,
+    aliased: _AliasedDus,
+    block_idxs_avals,
+    scalar_prefetch_avals,
+    *,
+    grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
+):
+  """Returns cancelled `out_bt` if `eqn` reads the exact window of `aliased`.
+
+  Short-circuits `(idx - s) + s` back to `idx` so syntactic `compare_jaxprs`
+  (and downstream index-map equality checks) succeed.
+  """
+  if eqn.primitive is lax.slice_p:
+    read_window = tuple(
+        (int(s), int(e - s))
+        for s, e in zip(
+            eqn.params['start_indices'], eqn.params['limit_indices'],
+            strict=True,
+        )
+    )
+  else:
+    operand, *starts = eqn.invars
+    read_window = _static_slice_window(
+        starts, operand.aval.shape, eqn.params['slice_sizes']
+    )
+  if read_window != aliased.window or read_bt.block_shape is None:
+    return None
+  # Scalar-indexed reads squeeze size-1 axes (`Squeezed()`) where the aliased
+  # update carries a size-1 block dim (`Squeezed()`/`Blocked(1)`/`Element(1)`).
+  read_shape = pallas_core._canonicalize_block_shape(read_bt.block_shape)
+  update_shape = pallas_core._canonicalize_block_shape(
+      aliased.update_bt.block_shape
+  )
+  squeezed_mask = tuple(
+      sz == 1
+      and isinstance(read_dim, pallas_core.Squeezed)
+      and update_dim in (
+          pallas_core.Squeezed(),
+          pallas_core.Blocked(1),
+          pallas_core.Element(1),
+      )
+      for read_dim, update_dim, (_, sz) in zip(
+          read_shape, update_shape, aliased.window, strict=True
+      )
+  )
+  if not all(
+      masked or read_dim == update_dim
+      for masked, read_dim, update_dim in zip(
+          squeezed_mask, read_shape, update_shape, strict=True
+      )
+  ):
+    return None
+  read_fn, update_fn = (
+      read_bt.block_index_transform, aliased.update_bt.block_index_transform
+  )
+  if any(squeezed_mask):
+    # On size-1 squeezed axes (`[s, s+1)`), `_check_in_window` forces `g == s`
+    # so `update_fn == 0`, while `read_fn` is `0` (scalar squeeze) or `g - s`
+    # (size-1 slice); zeroing both equates both valid forms.
+    def _mask(fn, *args):
+      return tuple(
+          0 if m else x for m, x in zip(squeezed_mask, fn(*args), strict=True)
+      )
+    read_fn = functools.partial(_mask, read_fn)
+    update_fn = functools.partial(_mask, update_fn)
+  if _compare_index_transforms(
+      read_fn,
+      update_fn,
+      block_idxs_avals,
+      scalar_prefetch_avals,
+      grid_len=grid_len,
+      extra_index_maps=extra_index_maps,
+      preselected=True,
+  ):
+    operand_shape = eqn.invars[0].aval.shape
+
+    def _checked_idx(*args):
+      idx = aliased.out_bt.block_index_transform(*args)
+      # Preserve static in-window checks when the RHS has no other blocked
+      # input (e.g. `ref[2:4] += 1.0`), without emitting extra jaxpr ops.
+      for b, x, (start, size), dim in zip(
+          aliased.out_bt.block_shape, idx, aliased.window, operand_shape,
+          strict=True,
+      ):
+        if size != dim and not any(
+            isinstance(v, (core.Tracer, jax.Array)) for v in jax.tree.leaves(x)
+        ):
+          shifted = _offset_indexer(b, x, start, size, negate=True)
+          _check_in_window(b, shifted, size)
+      return idx
+
+    return aliased.out_bt.replace(block_index_transform=_checked_idx)
+  return None
+
+
+# Shape-indexing primitives whose pull rules require a tuple `block_shape`.
+_REQUIRE_BLOCK_SHAPE_PRIMITIVES: frozenset[core.Primitive] = frozenset({
+    lax.slice_p,
+    lax.dynamic_slice_p,
+    lax.dynamic_update_slice_p,
+    lax.concatenate_p,
+    lax.stack_p,
+    lax.unstack_p,
+    lax.split_p,
+    lax.squeeze_p,
+    lax.broadcast_in_dim_p,
+    lax.transpose_p,
+    lax.tile_p,
+    lax.reshape_p,
+    lax.reduce_sum_p,
+    lax.dot_general_p,
+    lax.iota_p,
+    prng.random_bits_p,
+})
 
 
 def _pull_block_transform(
@@ -700,7 +1019,10 @@ def _pull_block_transform(
     scalar_prefetch_handler: Callable = _identity_scalar_prefetch_handler,
     grid_len: int | None = None,
     strict_mode: bool = True,
-    block_idxs_avals: tuple[Any, ...] | None = None,
+    block_idxs_avals: tuple[Any, ...],
+    scalar_prefetch_avals: tuple[ShapedAbstractValue, ...],
+    extra_index_maps: ExtraIndexMaps | None = None,
+    outer_constvars: frozenset[core.Var] = frozenset(),
 ) -> tuple[
     tuple[BlockIndexTransform | None, ...],
     tuple[
@@ -710,28 +1032,22 @@ def _pull_block_transform(
 ]:
   env: dict[core.Var, BlockIndexTransform | None] = {}
   scalar_prefetch_fn_env = {}
-  scalar_prefetch_avals = tuple(
-      v.aval for v, sp in zip(
-          jaxpr.constvars,
-          _scalar_prefetch_mask(jaxpr, read_usage_env),
-          strict=True
-      ) if sp
-    )
-
-  if block_idxs_avals is None:
-    block_idxs_avals = tuple(
-        None
-        if out_block_transform is None
-        else (
-            (core.ShapedArray((), jnp.int32),)
-            * len(out_block_transform.block_shape)
-        )
-        for out_block_transform in out_block_transforms
-    )
-
-  for outvar, bs in zip(jaxpr.outvars, out_block_transforms, strict=True):
-    assert isinstance(outvar, core.Var)
-    env[outvar] = bs
+  extra_index_maps_dict = extra_index_maps or {}
+  jaxpr_invars = set(jaxpr.invars)
+  consumed_vars = {
+      v for e in jaxpr.eqns for v in e.invars if isinstance(v, core.Var)
+  }
+  # Allow zero-constant bases (e.g. `DUS(zeros, res, starts)`).
+  # TODO(rdyro): Remove once callers migrate from DUS(zeros, ...) to
+  # `ref[idx] += res`.
+  zero_consts: set[core.Var] = set()
+  for e in jaxpr.eqns:
+    if e.primitive in (lax.broadcast_in_dim_p, lax.convert_element_type_p):
+      (invar,) = e.invars
+      (outvar,) = e.outvars
+      if _is_zero_atom(invar, zero_consts):
+        zero_consts.add(outvar)
+  aliased_dus: dict[core.Var, _AliasedDus] = {}
 
   def _read_block_spec(
       atom: core.Atom,
@@ -740,22 +1056,57 @@ def _pull_block_transform(
       return None
     return env.get(atom, None)
 
-  def _write_block_spec(
+  def _merge_block_spec(
       atom: core.Atom,
       block_transform: BlockIndexTransform | None,
   ):
     if isinstance(atom, core.Literal):
       return
+    if atom in env and not _block_transforms_equal(
+        env[atom],
+        block_transform,
+        block_idxs_avals,
+        scalar_prefetch_avals=scalar_prefetch_avals,
+        strict_mode=strict_mode or atom in aliased_dus,
+        grid_len=grid_len,
+        extra_index_maps=extra_index_maps_dict,
+    ):
+      raise ValueError(
+          f'Fusion contains a DAG, cannot uniquely pull block specs:\n{jaxpr}'
+      )
     env[atom] = block_transform
 
+  for outvar, bs in zip(jaxpr.outvars, out_block_transforms, strict=True):
+    assert isinstance(outvar, core.Var)
+    if bs is not _unused:
+      _merge_block_spec(outvar, bs)
+
+  constvars = frozenset(jaxpr.constvars) | outer_constvars
   for i, eqn in reversed(list(enumerate(jaxpr.eqns))):
     eqn_out_block_transforms = tuple(util.safe_map(_read_block_spec, eqn.outvars))
     if all(bs is None for bs in eqn_out_block_transforms):
       if not any(Usage.REGULAR in read_usage_env(v) for v in eqn.outvars):
         continue
+      if eqn.primitive is lax.dynamic_update_slice_p:
+        y, update, *_ = eqn.invars
+        if y.aval.shape != update.aval.shape:
+          raise NotImplementedError(
+              'Unblocked partial dynamic_update_slice is not supported.'
+          )
       rule = _unblocked_pull_rule
     elif not (rule := pull_block_spec_rules.get(eqn.primitive, None)):
       raise NotImplementedError(eqn.primitive, eqn_out_block_transforms)
+    if (
+        rule is not _unblocked_pull_rule
+        and any(
+            bs is not None and bs.block_shape is None
+            for bs in eqn_out_block_transforms
+        )
+        and eqn.primitive in _REQUIRE_BLOCK_SHAPE_PRIMITIVES
+    ):
+      raise NotImplementedError(
+          f'Unblocked {eqn.primitive.name} is not supported.'
+      )
     ctx = PullRuleContext(
         prim=eqn.primitive,
         avals_in=tuple(v.aval for v in eqn.invars),
@@ -763,6 +1114,11 @@ def _pull_block_transform(
         out_usages=tuple(read_usage_env(v) for v in eqn.outvars),
         strict_mode=strict_mode,
         invars=tuple(eqn.invars),
+        grid_len=grid_len,
+        extra_index_maps=extra_index_maps_dict,
+        block_idxs_avals=block_idxs_avals,
+        scalar_prefetch_avals=scalar_prefetch_avals,
+        constvars=constvars,
     )
     eqn_invar_usages = [
         read_usage_env(v) if not isinstance(v, core.Literal) else set()
@@ -785,31 +1141,77 @@ def _pull_block_transform(
       in_block_transforms = rule(ctx, eqn_out_block_transforms, **eqn.params)
     else:
       in_block_transforms = rule(ctx, eqn_out_block_transforms[0], **eqn.params)
-    for v, in_block_transform in zip(eqn.invars, in_block_transforms, strict=True):
+    if eqn.primitive is lax.dynamic_update_slice_p:
+      (out_bt,) = eqn_out_block_transforms
+      if out_bt is not None:
+        y, update, *starts = eqn.invars
+        (y_out,) = eqn.outvars
+        if not _is_zero_atom(y, zero_consts):
+          if (
+              isinstance(y, core.Var)
+              and y in jaxpr_invars
+              and y not in jaxpr.outvars
+              and jaxpr.outvars.count(y_out) == 1
+              and y_out not in consumed_vars
+              and y not in aliased_dus
+          ):
+            window = _static_slice_window(
+                starts, y.aval.shape, update.aval.shape
+            )
+            if window is not None:
+              _, update_bt, *rest_bts = in_block_transforms
+              aliased_dus[y] = _AliasedDus(out_bt, update_bt, window)
+              in_block_transforms = [_unused, update_bt, *rest_bts]
+          # Full-shape DUS overwrites all of y (operand 0 unused); reject
+          # partial updates.
+          elif y.aval.shape != update.aval.shape:
+            raise ValueError(
+                'dynamic_update_slice must be a single unconsumed top-level'
+                f' update of an input:\n{jaxpr}'
+            )
+    elif eqn.primitive in (lax.slice_p, lax.dynamic_slice_p):
+      (read_bt,) = eqn_out_block_transforms
+      read_y, *_ = eqn.invars
       if (
-          not isinstance(v, core.Literal)
-          and v in env
-          and not _block_transforms_equal(
-              env[v], in_block_transform, block_idxs_avals,
-              scalar_prefetch_avals=scalar_prefetch_avals,
-              strict_mode=strict_mode,
-          )
+          read_bt is not None
+          and not isinstance(read_y, core.Literal)
+          and read_y in aliased_dus
       ):
-        in_block_transform = BlockIndexTransform(_illegal, _illegal)
-      _write_block_spec(v, in_block_transform)
+        cancelled = _maybe_cancel_aliased_read(
+            eqn,
+            read_bt,
+            aliased_dus[read_y],
+            block_idxs_avals,
+            scalar_prefetch_avals,
+            grid_len=grid_len,
+            extra_index_maps=extra_index_maps_dict,
+        )
+        if cancelled is not None:
+          _, *rest_bts = in_block_transforms
+          in_block_transforms = [cancelled, *rest_bts]
+    for v, in_block_transform in zip(eqn.invars, in_block_transforms, strict=True):
+      if in_block_transform is _unused:
+        continue
+      _merge_block_spec(v, in_block_transform)
 
-  def _get_in_block_transforms(v):
-    bs = env.get(v, None)
-    if bs is not None:
-      if bs.block_shape is _illegal:
-        raise ValueError(
-            'Fusion contains a DAG, cannot uniquely pull '
-            f'block specs:\n{jaxpr}')
-    return bs
+  for y, aliased in aliased_dus.items():
+    if y not in env:
+      continue
+    if not _block_transforms_equal(
+        env[y],
+        aliased.out_bt,
+        block_idxs_avals,
+        scalar_prefetch_avals=scalar_prefetch_avals,
+        strict_mode=True,
+        grid_len=grid_len,
+        extra_index_maps=extra_index_maps_dict,
+    ):
+      raise ValueError(
+          'Aliased input and output block specs of dynamic_update_slice do not'
+          f' match:\n{jaxpr}'
+      )
 
-  in_block_transforms = tuple(
-      _get_in_block_transforms(v) for v in jaxpr.invars
-  )
+  in_block_transforms = tuple(env.get(v) for v in jaxpr.invars)
 
   return (
       in_block_transforms,
@@ -825,12 +1227,33 @@ def _pull_block_spec(
     scalar_prefetch_handler: Callable = _identity_scalar_prefetch_handler,
     grid_len: int | None = None,
     strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
+    out_usages: tuple[set[Usage], ...] | None = None,
 ) -> tuple[
     tuple[pallas_core.BlockSpec | pallas_core.NoBlockSpec, ...],
     tuple[dict[core.Var, pallas_core.BlockSpec], dict[int, Any]],
 ]:
+  # Only here do block transforms take the output block indices directly.
+  block_idxs_avals = tuple(
+      _block_idxs_avals(bs, v.aval.shape)
+      for bs, v in zip(out_block_specs, jaxpr.outvars, strict=True)
+  )
+  scalar_prefetch_avals = tuple(
+      v.aval for v, sp in zip(
+          jaxpr.constvars,
+          _scalar_prefetch_mask(jaxpr, read_usage_env),
+          strict=True,
+      ) if sp
+  )
   # initialize block transforms to identity for each output
-  out_block_transforms = _init_block_transforms(out_block_specs)
+  out_block_transforms = _init_block_transforms(
+      out_block_specs, block_idxs_avals
+  )
+  if out_usages is not None:
+    out_block_transforms = tuple(
+        bt if Usage.REGULAR in u else _unused
+        for bt, u in zip(out_block_transforms, out_usages, strict=True)
+    )
 
   in_block_transforms, (env, scalar_prefetch_fn_env) = _pull_block_transform(
       jaxpr,
@@ -839,11 +1262,9 @@ def _pull_block_spec(
       scalar_prefetch_handler=scalar_prefetch_handler,
       grid_len=grid_len,
       strict_mode=strict_mode,
-      # Only here do block transforms take the output block indices directly.
-      block_idxs_avals=tuple(
-          _block_idxs_avals(bs, v.aval.shape)
-          for bs, v in zip(out_block_specs, jaxpr.outvars, strict=True)
-      ),
+      block_idxs_avals=block_idxs_avals,
+      scalar_prefetch_avals=scalar_prefetch_avals,
+      extra_index_maps=extra_index_maps,
   )
 
   # apply accumulated block transforms to get final block specs
@@ -867,8 +1288,11 @@ def make_kernel_function(
     read_usage_env,
     block_spec_env,
     scalar_prefetch_handler,
+    extra_index_maps: ExtraIndexMaps | None = None,
+    strict_mode: bool = True,
 ):
   bs_env, scalar_prefetch_fn_env = block_spec_env
+  extra_index_maps_dict = extra_index_maps or {}
 
   def _read_block_spec(atom: core.Atom) -> pallas_core.BlockSpec | Any:
     if isinstance(atom, core.Literal):
@@ -916,7 +1340,6 @@ def make_kernel_function(
       if any(Usage.REGULAR in usage for usage in outvar_usages):
         in_vals = util.safe_map(read_env, eqn.invars)
         out_block_specs = tuple(util.safe_map(_read_block_spec, eqn.outvars))
-        # TODO(sharadmv,justinfu): preserve source mapping
         if all(bs is pallas_core.no_block_spec for bs in out_block_specs):
           eval_rule = _unblocked_eval_rule
         elif not (eval_rule := eval_rules.get(eqn.primitive, None)):
@@ -951,12 +1374,20 @@ def make_kernel_function(
             in_block_specs=in_block_specs,
             out_block_specs=out_block_specs,
             out_usages=out_usages,
+            extra_index_maps=extra_index_maps_dict,
+            strict_mode=strict_mode,
         )
-        # Eval rules may bind primitives directly, skipping the `pvary`s that
-        # `lax` functions insert, so `pvary` all operands to the same manual
-        # axes, as `check_vma` requires inside a `shard_map`.
-        in_vals = pvary_operands(in_vals)
-        outs = eval_rule(eval_ctx, *in_vals, **eqn.params)
+        name_stack = (
+            source_info_util.current_name_stack() + eqn.source_info.name_stack
+        )
+        with source_info_util.user_context(
+            eqn.source_info.traceback, name_stack=name_stack
+        ):
+          # Eval rules may bind primitives directly, skipping the `pvary`s that
+          # `lax` functions insert, so `pvary` all operands to the same manual
+          # axes, as `check_vma` requires inside a `shard_map`.
+          in_vals = pvary_operands(in_vals)
+          outs = eval_rule(eval_ctx, *in_vals, **eqn.params)
         if not eqn.primitive.multiple_results:
           outs = [outs]
         util.foreach(write_env, eqn.outvars, outs)
@@ -972,27 +1403,42 @@ def get_fusion_values(
 ) -> tuple[
     Callable, tuple[typing.SupportsShape, ...], tuple[typing.SupportsShape, ...]
 ]:
-  """Extracts closed-over regular and scalar prefetch values from a ``fusion``.
+  """Splits the values that ``fusion`` closes over into kernel inputs.
 
-  Traces ``fusion`` on ``*args`` and ``**kwargs`` to separate closed-over constants
-  into regular array inputs (pipelined via ``BlockSpecs``) and scalar prefetch
-  values (used to compute block indices, e.g. ``dynamic_slice`` start indices).
-  Raises ``ValueError`` if ``fusion`` closes over ``Refs`` or uses stateful
-  primitives.
+  A fusion usually closes over arrays from its surrounding scope, which a
+  kernel must receive as explicit inputs. Not every closed-over scalar is a
+  scalar prefetch value; ``get_fusion_values`` traces ``fusion`` and classifies
+  each closed-over value by how it is used:
+
+  - *Scalar prefetch values* are closed-over 0-D scalars used to compute
+    ``BlockSpec`` ``index_map`` block indices (such as the dynamic start
+    indices of ``lax.dynamic_slice`` or ``lax.dynamic_update_slice``, and any
+    scalars they depend on), as well as 0-D scalars broadcast via
+    ``jnp.broadcast_to``. The kernel passes them as scalar prefetch inputs; if
+    such a scalar is also used in arithmetic, the kernel body reads it from
+    scalar prefetch as well.
+  - *Regular values* are all other closed-over values, including arrays and
+    0-D scalars used only in elementwise arithmetic (e.g. ``x * scale``). The
+    kernel passes them as ordinary inputs (with block specs derived for arrays
+    via :func:`pull_block_spec` or :func:`push_pull_block_spec`).
 
   Args:
-    fusion: The pure fusion callable (or ``Fusion`` object) to trace.
-    *args: Example positional arguments (or ``ShapeDtypeStructs``) to pass to
-      ``fusion``.
-    **kwargs: Example keyword arguments (or ``ShapeDtypeStructs``) to pass to
-      ``fusion``.
+    fusion: The pure fusion callable (or :class:`Fusion` object) to trace.
+    *args: Positional arguments of ``fusion``.
+    **kwargs: Keyword arguments of ``fusion``.
 
   Returns:
-    A tuple ``(new_fusion_fn, regular_values, scalar_prefetch_values)``, where
-    ``new_fusion_fn(values, *args, **kwargs)`` evaluates the fusion given explicit
-    ``regular_values``, ``regular_values`` is a tuple of closed-over arrays, and
-    ``scalar_prefetch_values`` is a tuple of closed-over values used to compute
-    block indices.
+    A tuple ``(new_fusion, regular_values, scalar_prefetch_values)``, where
+    ``new_fusion(regular_values, *args, **kwargs)`` computes the same result
+    as ``fusion(*args, **kwargs)`` but takes the regular values explicitly.
+
+  Raises:
+    ValueError: If ``fusion`` closes over refs or uses stateful primitives.
+      Unlike :func:`jax.jit`, ``get_fusion_values`` cannot discharge refs
+      transparently because the caller must still unwrap ``Ref`` inputs and
+      wire ``output_input_aliases`` into the kernel; use
+      :func:`get_stateful_input_fusion_values` or
+      :func:`get_stateful_output_fusion_values` instead.
   """
   return _get_fusion_values(fusion, args, kwargs)
 
@@ -1004,18 +1450,11 @@ def get_stateful_input_fusion_values(
     *args,
     **kwargs,
 ):
-  """Extracts values from a read-only input ``fusion`` that may close over ``Refs``.
+  """Like :func:`get_fusion_values`, for input fusions that read from refs.
 
-  Discharges stateful ``Ref`` reads in ``fusion`` into pure array inputs before
-  partitioning closed-over constants as in ``get_fusion_values`` (see
-  ``get_fusion_values`` for arguments). ``fusion`` must be read-only on ``Refs``, as
-  writes to ``Refs`` are dropped.
-
-  Returns:
-    A tuple ``(new_fusion_fn, regular_values, scalar_prefetch_values)``. While
-    ``regular_values`` may contain closed-over ``Refs`` read by ``fusion``,
-    ``new_fusion_fn(values, *args, **kwargs)`` has state discharged and expects
-    pure arrays (or inner array types when tracing) for ``values``.
+  ``fusion`` may read from refs it closes over but must not write into them;
+  writing to a ref raises a ``ValueError``. The refs are returned among
+  ``regular_values``, and ``new_fusion`` takes their values as arrays.
   """
   return _get_fusion_values(fusion, args, kwargs, discharge_refs=True)
 
@@ -1027,23 +1466,19 @@ def get_stateful_output_fusion_values(
     *args,
     **kwargs,
 ):
-  """Extracts values and aliases from an output ``fusion`` that may write ``Refs``.
+  """Like :func:`get_fusion_values`, for output fusions that write into refs.
 
-  Discharges stateful ``Ref`` effects in ``fusion`` into pure array inputs and
-  additional outputs for any modified ``Refs`` (see ``get_fusion_values`` for
-  arguments).
+  Refs that ``fusion`` closes over are returned among ``regular_values``, and
+  ``new_fusion`` takes their values as arrays. If ``fusion`` writes into any
+  of them, ``new_fusion`` returns ``(out, updated_refs)`` instead of ``out``,
+  where ``updated_refs`` holds the new values of the written refs.
 
   Returns:
-    A tuple ``(new_fusion_fn, regular_values, scalar_prefetch_values,
-    output_input_aliases)``. ``new_fusion_fn(values, *args, **kwargs)`` has state
-    discharged (expecting pure arrays or inner array types for ``values`` even
-    when ``regular_values`` contains closed-over ``Refs``) and returns
-    ``(out, extra_updated_ref_outputs)`` when any ``Refs`` are written, or just
-    ``out`` when no ``Refs`` are written. ``output_input_aliases`` is a dict mapping
-    the absolute output index of each extra output in
-    ``tree_leaves(out) + list(extra_updated_ref_outputs)`` (starting at
-    ``len(tree_leaves(out))``) to the index of the ``Ref`` it updates in
-    ``regular_values`` followed by the flattened ``args`` and ``kwargs``.
+    A tuple ``(new_fusion, regular_values, scalar_prefetch_values,
+    output_input_aliases)``. ``output_input_aliases`` maps the output
+    position of each written ref to its input position: keys index into
+    ``jax.tree.leaves(out) + updated_refs`` and values index into
+    ``jax.tree.leaves((regular_values, args, kwargs))``.
   """
   return _get_fusion_values(
       fusion, args, kwargs, discharge_refs=True, allow_additional_outputs=True)
@@ -1074,6 +1509,8 @@ def _get_fusion_values(
       )
   output_input_aliases = {}
   if discharge_refs:
+    if not allow_additional_outputs and fuser_utils.get_write_indices(jaxpr):
+      raise ValueError('Cannot mutate a Ref in an input fusion.')
     jaxpr, used_consts, output_input_aliases = fuser_utils.discharge_state(
         jaxpr, allow_additional_outputs=allow_additional_outputs, dce=True)
     values = [v for used, v in zip(used_consts, values, strict=True) if used]
@@ -1089,6 +1526,13 @@ def _get_fusion_values(
   regular_values, scalar_prefetch_values = util.partition_list(
       is_scalar_prefetch, values
   )
+  if any(
+      i < len(is_scalar_prefetch) and is_scalar_prefetch[i]
+      for i in output_input_aliases.values()
+  ):
+    raise ValueError(
+        'Mutated Ref cannot also be used as scalar prefetch.'
+    )
   # When scalar prefetch consts are removed from values during partitioning,
   # output alias mapping indices must be shifted backward by the exact count
   # of prefetch variables removed before them to avoid index out of bounds.
@@ -1109,11 +1553,7 @@ def _get_fusion_values(
     if discharge_refs and len(out_flat) > out_tree.num_leaves:
       out_flat, extra_out = util.split_list(out_flat, [out_tree.num_leaves])
       out = tree_util.tree_unflatten(out_tree, out_flat)
-      if allow_additional_outputs:
-        return out, tuple(extra_out)
-      else:
-        # TODO(jburnim): Raise an error if an input fusion is modifying a Ref?
-        return out
+      return out, tuple(extra_out)
     return tree_util.tree_unflatten(out_tree, out_flat)
 
   ret = new_kernel_fn, tuple(regular_values), tuple(scalar_prefetch_values)
@@ -1178,7 +1618,6 @@ eval_rules: dict[core.Primitive, EvalRuleFn] = {}
 def register_eval_rule(
     prim: core.Primitive,
 ) -> Callable[[Any], EvalRuleFn]:
-  """Returns a decorator registering a block-level kernel eval rule for `prim`."""
   def wrapper(
       f: EvalRuleFn,
   ) -> EvalRuleFn:
@@ -1209,8 +1648,6 @@ class PullBlockSpecRuleFn(Protocol):
 def register_pull_block_spec_rule(
     prim: core.Primitive,
 ) -> Callable[[Any], PullBlockSpecRuleFn]:
-  """Returns a decorator registering a backward block spec pull rule for `prim`."""
-
   def wrapper(
       f: PullBlockSpecRuleFn,
   ) -> PullBlockSpecRuleFn:
@@ -1246,6 +1683,9 @@ def _eltwise_usage_rule(
 def _pull_bcast_block_spec(
     block_transform: BlockIndexTransform, i: int
 ) -> BlockIndexTransform:
+  if block_transform.block_shape is None:
+    return block_transform
+
   def new_block_index_transform(*idxs):
     idx = block_transform.block_index_transform(*idxs)
     assert len(idx) == len(block_transform.block_shape)
@@ -1285,9 +1725,9 @@ def _binop_pull_rule(ctx: PullRuleContext, block_transform, **params):
   r_block_transform = block_transform
   left_aval, right_aval = ctx.avals_in
 
-  if not right_aval.shape:
+  if not right_aval.shape and left_aval.shape:
     return [block_transform, None]
-  if not left_aval.shape:
+  if not left_aval.shape and right_aval.shape:
     return [None, block_transform]
   for i, (l, r) in enumerate(
       zip(left_aval.shape, right_aval.shape, strict=True)
@@ -1389,14 +1829,33 @@ def _squeeze_block_spec(
   )]
 
 
+def _squeeze_to_out_block_shape(ctx: KernelEvalContext, x: jax.Array):
+  """Squeezes size-1 input block axes that are `Squeezed()` on the output."""
+  in_bs, *_ = ctx.in_block_specs
+  (out_bs,) = ctx.out_block_specs
+  assert (
+      in_bs is not pallas_core.no_block_spec
+      and out_bs is not pallas_core.no_block_spec
+      and in_bs.block_shape is not None
+      and out_bs.block_shape is not None
+  )
+  dims = tuple(
+      _ref_block_axis(in_bs.block_shape, d)
+      for d, (ib, ob) in enumerate(
+          zip(in_bs.block_shape, out_bs.block_shape, strict=True)
+      )
+      if not _is_squeezed(ib) and _is_squeezed(ob)
+  )
+  return lax.squeeze(x, dims) if dims else x
+
+
 @register_eval_rule(lax.slice_p)
 def _slice_eval_rule(ctx, x, **params):
   del params
-  out_block_shape = ctx.out_block_specs[0].block_shape
+  x = _squeeze_to_out_block_shape(ctx, x)
+  (out_bs,) = ctx.out_block_specs
   assert len(x.shape) == sum(
-      1
-      for bs in out_block_shape
-      if not (bs is None or isinstance(bs, pallas_core.Squeezed))
+      1 for bs in out_bs.block_shape if not _is_squeezed(bs)
   )
   return x
 
@@ -1413,6 +1872,10 @@ def _maybe_static_check(pred: bool, msg: str, **fmt_kwargs):
   from jax.experimental import checkify
 
   if isinstance(pred, jax.Array):
+    # `check_p` embeds callsite line numbers in its Error param, which would
+    # cause `compare_jaxprs` to reject identical index maps from two callsites.
+    if _sp_env.skip_checkify:
+      return
     static_kwargs = {k: v for k, v in fmt_kwargs.items()
                      if not isinstance(v, (jax.Array, np.ndarray))}
     dynamic_kwargs = {k: v for k, v in fmt_kwargs.items()
@@ -1441,6 +1904,10 @@ def _check_slice_alignment(
         | pallas_core.BoundedSlice()
     ):
       block_size = pallas_core.get_block_size(bs)
+      if block_size == 0:
+        raise NotImplementedError(
+            'Zero-sized block dimensions are not supported.'
+        )
       if slice_start is not None:
         _maybe_static_check(
             slice_start % block_size == 0,
@@ -1467,6 +1934,7 @@ def _offset_indexer(
     slice_start,
     slice_size,
     skip_divisibility_check: bool = False,
+    negate: bool = False,
 ):
   _check_slice_alignment(
       bs,
@@ -1479,15 +1947,22 @@ def _offset_indexer(
 
   match bs:
     case None | pallas_core.Squeezed() | pallas_core.Element():
-      return indexer + slice_start
+      offset = slice_start
     case int() | pallas_core.Blocked():
-      block_size = pallas_core.get_block_size(bs)
       # indexer is a block index so we need to offset it by the block offset.
-      return indexer + slice_start // block_size
+      offset = slice_start // pallas_core.get_block_size(bs)
     case pallas_core.BoundedSlice():
-      return indexing.ds(indexer.start + slice_start, indexer.size)
+      # Negate inside _offset_indexer to avoid uint32 underflow or alignment
+      # mismatch on dynamic starts.
+      start = (
+          indexer.start - slice_start
+          if negate
+          else indexer.start + slice_start
+      )
+      return indexing.ds(start, indexer.size)
     case _:
       raise ValueError(f'Unsupported block size {bs}')
+  return indexer - offset if negate else indexer + offset
 
 
 @register_pull_block_spec_rule(lax.slice_p)
@@ -1549,28 +2024,22 @@ def _get_clamped_slice_starts(
     slice_sizes: tuple[int, ...],
     start_idx_offset: int = 2,
 ) -> tuple[Any, ...]:
-  # TODO(rdyro): Constant fold the static indices to skip scalar prefetch.
-  # Ref-write discharge `convert_element_type` makes start indices dynamic.
-  if ctx.scalar_prefetch_fn is not None:
+  start_invars = ctx.invars[start_idx_offset:]
+  if all(isinstance(invar, core.Literal) for invar in start_invars):
+    slice_starts = start_invars
+  else:
+    assert (
+        ctx.scalar_prefetch_fn is not None
+    ), 'All start indices must be static literals if scalar_prefetch_fn is None'
     slice_starts = ctx.scalar_prefetch_fn()
-    return tuple(
-        jnp.clip(start, 0, op_dim - size)
-        for start, op_dim, size in zip(
-            slice_starts, operand_shape, slice_sizes, strict=True
-        )
-    )
-
-  assert all(
-      isinstance(v, core.Literal) for v in ctx.invars[start_idx_offset:]
-  ), 'All start indices must be static literals if scalar_prefetch_fn is None'
-  slice_starts = tuple(v.val for v in ctx.invars[start_idx_offset:])
-  static_clamped_starts = tuple(
-      int(np.clip(np.asarray(start), 0, op_dim - size))
-      for start, op_dim, size in zip(
-          slice_starts, operand_shape, slice_sizes, strict=True
+  return tuple(
+      max(0, min(int(invar.val), op_dim - size))
+      if isinstance(invar, core.Literal)
+      else jnp.clip(start, 0, op_dim - size)
+      for invar, start, op_dim, size in zip(
+          start_invars, slice_starts, operand_shape, slice_sizes, strict=True
       )
   )
-  return static_clamped_starts
 
 
 @register_usage_rule(lax.dynamic_slice_p)
@@ -1587,8 +2056,8 @@ def _dynamic_slice_usage_rule(ctx, used_out: set[Usage], **params):
 
 @register_eval_rule(lax.dynamic_slice_p)
 def _dynamic_slice_eval_rule(ctx, x, *args, **params):
-  del ctx, params
-  return x
+  del args, params
+  return _squeeze_to_out_block_shape(ctx, x)
 
 
 @register_pull_block_spec_rule(lax.dynamic_slice_p)
@@ -1676,6 +2145,39 @@ def _dynamic_update_slice_eval_rule(
   return update
 
 
+def _check_in_window(
+    bs: pallas_core.BlockDim | int | None, shifted_idx, slice_size: int
+):
+  """Checks that a shifted update index fits within `slice_size`."""
+  fmt_idx = shifted_idx
+  match bs:
+    case None | pallas_core.Squeezed():
+      pred = (0 <= shifted_idx) & (shifted_idx < slice_size)
+    case int() | pallas_core.Blocked():
+      block_size = pallas_core.get_block_size(bs)
+      if block_size == 0:
+        raise NotImplementedError(
+            'Zero-sized block dimensions are not supported.'
+        )
+      pred = (0 <= shifted_idx) & (shifted_idx < slice_size // block_size)
+    case pallas_core.Element(block_size, _):
+      pred = (0 <= shifted_idx) & (shifted_idx <= slice_size - block_size)
+    case pallas_core.BoundedSlice():
+      fmt_idx = shifted_idx.start
+      pred = (0 <= shifted_idx.start) & (
+          shifted_idx.start + shifted_idx.size <= slice_size
+      )
+    case _:
+      raise ValueError(f'Unsupported block size {bs}')
+  _maybe_static_check(
+      pred,
+      'dynamic_update_slice shifted index {shifted_idx} is outside update'
+      ' window of size {slice_size}',
+      shifted_idx=fmt_idx,
+      slice_size=slice_size,
+  )
+
+
 @register_pull_block_spec_rule(lax.dynamic_update_slice_p)
 def _dynamic_update_slice_rule(
     ctx: PullRuleContext,
@@ -1685,6 +2187,14 @@ def _dynamic_update_slice_rule(
   if any(params.values()):
     raise NotImplementedError(
         f'dynamic_update_slice with params={params} not supported yet.'
+    )
+  if any(
+      isinstance(b, pallas_core.Element) and b.padding != (0, 0)
+      for b in block_transform.block_shape
+  ):
+    raise NotImplementedError(
+        'dynamic_update_slice with padded Element block dimensions is not'
+        ' supported.'
     )
   operand_shape = ctx.avals_in[0].shape
   update_shape = ctx.avals_in[1].shape
@@ -1704,9 +2214,15 @@ def _dynamic_update_slice_rule(
     bs = block_transform.block_shape
     for i in range(len(out_idx)):
       out_idx[i] = _offset_indexer(
-          bs[i], out_idx[i], -clamped_starts[i], update_shape[i],
+          bs[i],
+          out_idx[i],
+          clamped_starts[i],
+          update_shape[i],
           skip_divisibility_check=operand_shape[i] == update_shape[i],
+          negate=True,
       )
+      if operand_shape[i] != update_shape[i]:
+        _check_in_window(bs[i], out_idx[i], update_shape[i])
     return tuple(out_idx)
 
   update_block_transform = block_transform.replace(
@@ -1727,6 +2243,10 @@ def _dot_general_pull_rule(
 ) -> Sequence[BlockIndexTransform | None]:
   if block_transform is None:
     return [None, None]
+  if any(_is_squeezed(bd) for bd in block_transform.block_shape):
+    raise NotImplementedError(
+        'dot_general with squeezed block dimensions is not supported.'
+    )
 
   lhs_aval, rhs_aval = ctx.avals_in
 
@@ -1756,9 +2276,14 @@ def _dot_general_pull_rule(
       return tuple(ret_idx)
 
     block_shape = [None, None]
-    # Contraction dimension is full, so we use the full shape.
-    block_shape[contraction_index] = contraction_shape
-    block_shape[nc_index] = block_transform.block_shape[out_index]
+    # Contraction dimension is full; match Element vs Blocked for Mosaic.
+    nc_dim = block_transform.block_shape[out_index]
+    block_shape[contraction_index] = (
+        pallas_core.Element(contraction_shape)
+        if isinstance(nc_dim, pallas_core.Element)
+        else contraction_shape
+    )
+    block_shape[nc_index] = nc_dim
     return block_transform.replace(
         block_shape=tuple(block_shape),
         block_index_transform=transform,
@@ -1785,42 +2310,33 @@ def _dot_general_eval_rule(ctx: KernelEvalContext, x, y, **params):
   return lax.dot_general_p.bind(x, y, **params)
 
 
-@register_pull_block_spec_rule(state_primitives.swap_p)
-def _swap_pull_rule(
-    ctx: PullRuleContext,
-    block_transform: BlockIndexTransform,
-    **kwargs,
+def _as_static_int(x: Any) -> int | None:
+  """Unwraps a Python int, numpy integer, or 0-D integer array; else None."""
+  if (
+      isinstance(x, np.ndarray)
+      and not x.ndim
+      and np.issubdtype(x.dtype, np.integer)
+  ):
+    return int(x)
+  if isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)):
+    return int(x)
+  return None
+
+
+def _check_ref_slice(
+    bd: pallas_core.BlockDim | int | None,
+    start: Any | None,
+    size: int,
+    dim: int,
 ):
-  del kwargs
-  # The output and val block spec are the same.
-  return [block_transform, block_transform] + [None] * (
-      len(ctx.avals_in) - 2
-  )
-
-
-@register_eval_rule(state_primitives.swap_p)
-def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
-  indexers = tree_util.tree_unflatten(tree, idx)
-  ref_aval, _ = ctx.avals_in[:2]
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[2:])
-  assert hasattr(ref_aval, 'shape')
-  if len(indexers) > 1:
-    raise NotImplementedError('swap not supported yet')
-  if not indexers_avals:
-    indexer_aval = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-    indexer = indexer_aval
-  else:
-    indexer = indexers[0]
-    indexer_aval = indexers_avals[0]
-  # We have a pure slice (with optional scalar indices) so now we can just
-  # re-index the ref according to the block indices.
-  block_spec = ctx.out_block_specs[0]
-  block_idx = ctx.get_out_block_indices()[0]
-
-  def _slice(i, b, start, size, dim):
-    match b:
-      case int() | pallas_core.Blocked():
-        block_size = pallas_core.get_block_size(b)
+  if isinstance(bd, (int, pallas_core.Blocked, pallas_core.Element)):
+    block_size = pallas_core.get_block_size(bd)
+    if block_size == 0:
+      raise NotImplementedError(
+          'Zero-sized block dimensions are not supported.'
+      )
+    if isinstance(bd, (int, pallas_core.Blocked)):
+      if start is not None:
         _maybe_static_check(
             start % block_size == 0,
             'slice_start={slice_start} is not a multiple of'
@@ -1828,21 +2344,212 @@ def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
             slice_start=start,
             block_size=block_size,
         )
-        res = indexing.ds(start + i * block_size, block_size)
-      case pallas_core.Squeezed() | None:
-        res = start + i
-      case _:
-        raise NotImplementedError(f'swap not supported yet for block shape {b}')
+      if size != dim:
+        _maybe_static_check(
+            size % block_size == 0,
+            'slice_size={slice_size} is not a multiple of'
+            ' block_size={block_size}',
+            slice_size=size,
+            block_size=block_size,
+        )
+    elif size != dim:
+      _maybe_static_check(
+          block_size <= size,
+          'block_size={block_size} exceeds slice_size={slice_size}',
+          block_size=block_size,
+          slice_size=size,
+      )
+  if start is not None:
     _maybe_static_check(
-        start + size <= dim,
-        'slice_start={slice_start} + slice_size={slice_size} exceeds'
+        (0 <= start) & (start + size <= dim),
+        'slice [{slice_start}:{slice_start}+{slice_size}] is outside'
         ' ref dimension={dim}',
         slice_start=start,
         slice_size=size,
         dim=dim,
     )
-    return res
 
+
+def _check_ref_block_in_slice(
+    bd: pallas_core.BlockDim | int | None,
+    idx: Any,
+    size: int,
+    dim: int,
+):
+  if size == dim:
+    return
+  if isinstance(bd, (int, pallas_core.Blocked)):
+    extent = pallas_core.get_block_size(bd)
+    off = idx * extent
+  elif isinstance(bd, pallas_core.Element):
+    extent = bd.block_size
+    off = idx
+  else:
+    extent = 1
+    off = idx
+  _maybe_static_check(
+      (0 <= off) & (off + extent <= size),
+      'block [{off}:{off}+{extent}] is outside ref slice size={size}',
+      off=off,
+      extent=extent,
+      size=size,
+  )
+
+
+def _normalize_ref_scalar_idx(s: Any, dim: int):
+  """Unwraps 0-D integer arrays, wraps negative indices, and bounds-checks."""
+  static_s = _as_static_int(s)
+  if static_s is not None:
+    s = static_s + dim if static_s < 0 else static_s
+  else:
+    s = jnp.where(s < 0, s + dim, s)
+  _maybe_static_check(
+      (0 <= s) & (s < dim),
+      'index={index} is out of bounds for ref dimension={dim}',
+      index=s,
+      dim=dim,
+  )
+  return s
+
+
+def _unpack_ref_indexer(ref_aval, tree, atoms, op_name: str):
+  indexers = tree_util.tree_unflatten(tree, atoms)
+  if len(indexers) > 1 or (
+      indexers and not isinstance(indexers[0], indexing.NDIndexer)
+  ):
+    raise NotImplementedError(f'{op_name} not supported yet')
+  if not indexers:
+    return indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
+  return indexers[0]
+
+
+def _pull_ref_block_transform(
+    ctx: PullRuleContext,
+    block_transform: BlockIndexTransform,
+    tree,
+    idx_offset: int,
+    op_name: str,
+) -> BlockIndexTransform | None:
+  if block_transform.block_shape is None:
+    return block_transform
+  ref_aval, *_ = ctx.avals_in
+  indexer_aval = _unpack_ref_indexer(
+      ref_aval, tree, ctx.avals_in[idx_offset:], op_name
+  )
+  indexer_invar = _unpack_ref_indexer(
+      ref_aval, tree, ctx.invars[idx_offset:], op_name
+  )
+  if not all(
+      bd is None
+      or isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      or (isinstance(bd, pallas_core.Element) and bd.padding == (0, 0))
+      for bd in block_transform.block_shape
+  ):
+    raise NotImplementedError(f'{op_name} not supported yet')
+
+  block_shape_iter = iter(block_transform.block_shape)
+  block_shape = []
+  # `(start, None)` for scalar-indexed axes, `(start, (bd, size, dim))` for
+  # sliced axes (`start is None` marks a dynamic index).
+  axis_shifts: list[
+      tuple[
+          int | None,
+          tuple[pallas_core.BlockDim | int | None, int, int] | None,
+      ]
+  ] = []
+  for idx_aval, idx_invar, dim in zip(
+      indexer_aval.indices, indexer_invar.indices, ref_aval.shape, strict=True
+  ):
+    if not isinstance(idx_aval, indexing.Slice):
+      # Scalar indexing (e.g. ref[3]) drops the dimension from the output.
+      assert isinstance(idx_aval, core.ShapedArray) and not idx_aval.shape
+      block_shape.append(pallas_core.Squeezed())
+      scalar_idx = (
+          _normalize_ref_scalar_idx(idx_invar.val, dim)
+          if isinstance(idx_invar, core.Literal)
+          else None
+      )
+      axis_shifts.append((scalar_idx, None))
+      continue
+    if not isinstance(idx_aval.size, int) or idx_aval.stride != 1:
+      raise NotImplementedError(f'{op_name} not supported yet')
+    bd = next(block_shape_iter)
+    static_start = _as_static_int(
+        idx_invar.start.val
+        if isinstance(idx_invar.start, core.Literal)
+        else idx_invar.start
+    )
+    _check_ref_slice(bd, static_start, idx_aval.size, dim)
+    axis_shifts.append((static_start, (bd, idx_aval.size, dim)))
+    block_shape.append(bd)
+  assert next(block_shape_iter, None) is None
+
+  # Closed-over VMEM Refs are never blocked by pallas_call (multiple slices of
+  # the same local Ref must not collide as a DAG), and dynamic indices cannot
+  # be pulled into a static BlockSpec index_map; eval slices them at runtime.
+  ref_var = ctx.invars[0]
+  if (
+      (isinstance(ref_var, core.Var) and ref_var in ctx.constvars)
+      or any(start is None for start, _ in axis_shifts)
+  ):
+    return None
+
+  def new_block_index_transform(*idxs):
+    idx = block_transform.block_index_transform(*idxs)
+    idx_iter = iter(idx)
+    out_indices = []
+    for start, slice_info in axis_shifts:
+      assert start is not None
+      if slice_info is None:
+        out_indices.append(start)
+      else:
+        bd, size, dim = slice_info
+        i = next(idx_iter)
+        _check_ref_block_in_slice(bd, i, size, dim)
+        # Cannot reuse `_offset_indexer`: it checks modulo divisibility on
+        # `Element` dims, while Ref slices permit unaligned `Element` tiles.
+        if start == 0:
+          out_indices.append(i)
+        elif isinstance(bd, (int, pallas_core.Blocked)):
+          out_indices.append(i + start // pallas_core.get_block_size(bd))
+        else:
+          out_indices.append(i + start)
+    assert next(idx_iter, None) is None
+    return tuple(out_indices)
+
+  return block_transform.replace(
+      block_shape=tuple(block_shape),
+      block_index_transform=new_block_index_transform,
+  )
+
+
+def _eval_ref_block_indexer(
+    ctx: KernelEvalContext,
+    ref,
+    idx,
+    tree,
+    idx_offset: int,
+    op_name: str,
+) -> tuple[Any, ...] | None:
+  """Returns block indexer for an unblocked Ref, or None if already blocked."""
+  ref_aval, *_ = ctx.avals_in
+  indexer_aval = _unpack_ref_indexer(
+      ref_aval, tree, ctx.avals_in[idx_offset:], op_name
+  )
+  indexer = _unpack_ref_indexer(ref_aval, tree, idx, op_name)
+  ref_block_spec, *_ = ctx.in_block_specs
+  if (
+      ref_block_spec is not pallas_core.no_block_spec
+      and ref_block_spec.block_shape is not None
+      and ref.shape != ref_aval.shape
+  ):
+    # Ref argument was already blocked by the caller (e.g. pallas_call).
+    assert ref.shape == _ref_block_shape(ref_block_spec.block_shape)
+    return None
+
+  (block_spec,) = ctx.out_block_specs
+  assert block_spec.block_shape is not None
+  (block_idx,) = ctx.get_out_block_indices()
   block_idx_iter = iter(block_idx)
   block_shape_iter = iter(block_spec.block_shape)
   block_indexer = []
@@ -1850,171 +2557,70 @@ def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
       indexer_aval.indices, indexer.indices, ref_aval.shape, strict=True
   ):
     if not isinstance(idx_aval, indexing.Slice):
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape, idx_aval
-      block_indexer.append(s)
+      assert isinstance(idx_aval, core.ShapedArray) and not idx_aval.shape
+      block_indexer.append(_normalize_ref_scalar_idx(s, dim))
       continue
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('swap not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('swap not supported yet')
     i = next(block_idx_iter)
-    b = next(block_shape_iter)
-    block_indexer.append(_slice(i, b, s.start, s.size, dim))
+    bd = next(block_shape_iter)
+    _check_ref_slice(bd, s.start, idx_aval.size, dim)
+    _check_ref_block_in_slice(bd, i, idx_aval.size, dim)
+    match bd:
+      case int() | pallas_core.Blocked():
+        block_size = pallas_core.get_block_size(bd)
+        block_indexer.append(indexing.ds(s.start + i * block_size, block_size))
+      case pallas_core.Element(bs, (0, 0)):
+        block_indexer.append(indexing.ds(s.start + i, bs))
+      case pallas_core.Squeezed() | None:
+        block_indexer.append(s.start + i)
+      case _:
+        raise NotImplementedError(
+            f'{op_name} not supported yet for block shape {bd}'
+        )
   assert next(block_idx_iter, None) is None
   assert next(block_shape_iter, None) is None
-  return ref.swap(val, idx=tuple(block_indexer))
+  return tuple(block_indexer)
+
+
+@register_pull_block_spec_rule(state_primitives.swap_p)
+def _swap_pull_rule(
+    ctx: PullRuleContext,
+    block_transform: BlockIndexTransform,
+    *,
+    tree,
+):
+  ref_bt = _pull_ref_block_transform(ctx, block_transform, tree, 2, 'swap')
+  # The output and val block spec are the same.
+  return [ref_bt, block_transform] + [None] * (len(ctx.avals_in) - 2)
+
+
+@register_eval_rule(state_primitives.swap_p)
+def _swap_eval_rule(ctx: KernelEvalContext, ref, val, *idx, tree):
+  (block_spec,) = ctx.out_block_specs
+  if block_spec.block_shape is None:
+    return state_primitives.swap_p.bind(ref, val, *idx, tree=tree)
+  block_indexer = _eval_ref_block_indexer(ctx, ref, idx, tree, 2, 'swap')
+  if block_indexer is None:
+    return ref.swap(val)
+  return ref.swap(val, idx=block_indexer)
 
 
 @register_pull_block_spec_rule(state_primitives.get_p)
 def _get_pull_rule(
     ctx: PullRuleContext, block_transform: BlockIndexTransform, *, tree
 ):
-  if block_transform.block_shape is None:
-    return [block_transform] + [None] * (
-        len(ctx.avals_in) - 1
-    )
-  ref_aval = ctx.avals_in[0]
-  assert hasattr(ref_aval, 'shape')
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
-  if len(indexers_avals) > 1:
-    raise NotImplementedError('get not supported yet')
-  if not indexers_avals:
-    indexer_aval = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-  else:
-    indexer_aval = indexers_avals[0]
-  block_shape_iter = iter(block_transform.block_shape)
-  block_shape = []
-  if not all(
-      bd is None
-      or isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
-      for bd in block_transform.block_shape
-  ):
-    raise NotImplementedError('get not supported yet')
-  dropped_by_scalar_index: list[bool] = []
-  for idx_aval, size in zip(indexer_aval.indices, ref_aval.shape, strict=True):
-    if not isinstance(idx_aval, indexing.Slice):
-      # Scalar indexing (e.g. ref[3]) drops the dimension from the output.
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape
-      block_shape.append(pallas_core.Squeezed())
-      dropped_by_scalar_index.append(True)
-      continue
-    dropped_by_scalar_index.append(False)
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('get not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('get not supported yet')
-    bd = next(block_shape_iter)
-    if not _is_squeezed(bd) and isinstance(idx_aval.start, int):
-      block_size = pallas_core.get_block_size(bd)
-      _maybe_static_check(
-          idx_aval.start % block_size == 0,
-          'slice_start={slice_start} is not a multiple of'
-          ' block_size={block_size}',
-          slice_start=idx_aval.start,
-          block_size=block_size,
-      )
-      _maybe_static_check(
-          idx_aval.start + idx_aval.size <= size,
-          'slice_start={slice_start} + slice_size={slice_size} exceeds'
-          ' ref dimension={dim}',
-          slice_start=idx_aval.start,
-          slice_size=idx_aval.size,
-          dim=size,
-      )
-    block_shape.append(bd)
-  assert next(block_shape_iter, None) is None
-
-  def new_block_index_transform(*idxs):
-    idx = block_transform.block_index_transform(*idxs)
-    idx_iter = iter(idx)
-    # Dimensions dropped by scalar indexing don't exist in idx, so pad with 0.
-    indices = tuple(
-        0 if dropped else next(idx_iter)
-        for dropped in dropped_by_scalar_index
-    )
-    assert next(idx_iter, None) is None
-    return indices
-
-  new_block_transform = block_transform.replace(
-      block_shape=block_shape,
-      block_index_transform=new_block_index_transform,
-  )
-  return ([new_block_transform]
-          + [None] * (len(ctx.avals_in) - 1))
+  ref_bt = _pull_ref_block_transform(ctx, block_transform, tree, 1, 'get')
+  return [ref_bt] + [None] * (len(ctx.avals_in) - 1)
 
 
 @register_eval_rule(state_primitives.get_p)
 def _get_eval_rule(ctx: KernelEvalContext, ref, *idx, tree):
-  indexers = tree_util.tree_unflatten(tree, idx)
-  ref_aval = ctx.avals_in[0]
-  indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
-  ref_block_spec = ctx.in_block_specs[0]
-  assert hasattr(ref_aval, 'shape')
-  if len(indexers) > 1:
-    raise NotImplementedError('get not supported yet')
-  if not indexers:
-    indexer = indexing.NDIndexer.make_trivial_indexer(ref_aval.shape)
-    indexer_aval = indexer
-  else:
-    indexer = indexers[0]
-    indexer_aval = indexers_avals[0]
-  block_indexer = []
-
-  def _slice(i, b, start):
-    match b:
-      case int():
-        return indexing.ds(start + i * b, b)
-      case pallas_core.Blocked(bs):
-        return indexing.ds(start + i * bs, bs)
-      case pallas_core.Squeezed() | None:
-        return start + i
-      case _:
-        raise NotImplementedError(f'get not supported yet for block shape {b}')
-
-  if (
-      ref_block_spec is pallas_core.no_block_spec
-      or ref_block_spec.block_shape is None
-  ):
-    # Short-circuit if the ref is not blocked.
+  (block_spec,) = ctx.out_block_specs
+  if block_spec.block_shape is None:
     return state_primitives.get_p.bind(ref, *idx, tree=tree)
-  block_idx_iter = iter(ctx.get_out_block_indices()[0])
-  for idx_aval, size, idx, bd in zip(
-      indexer_aval.indices,
-      ref_aval.shape,
-      indexer.indices,
-      ref_block_spec.block_shape,
-      strict=True,
-  ):
-    if not isinstance(idx_aval, indexing.Slice):
-      assert hasattr(idx_aval, 'shape') and not idx_aval.shape, idx_aval
-      assert bd is None or isinstance(bd, pallas_core.Squeezed)
-      block_indexer.append(idx)
-      continue
-    if not isinstance(idx_aval.size, int):
-      raise NotImplementedError('get not supported yet')
-    if idx_aval.stride != 1:
-      raise NotImplementedError('get not supported yet')
-    if not _is_squeezed(bd):
-      block_size = pallas_core.get_block_size(bd)
-      _maybe_static_check(
-          idx.start % block_size == 0,
-          'slice_start={slice_start} is not a multiple of'
-          ' block_size={block_size}',
-          slice_start=idx.start,
-          block_size=block_size,
-      )
-      _maybe_static_check(
-          idx.start + idx_aval.size <= size,
-          'slice_start={slice_start} + slice_size={slice_size} exceeds'
-          ' ref dimension={dim}',
-          slice_start=idx.start,
-          slice_size=idx_aval.size,
-          dim=size,
-      )
-    bidx = next(block_idx_iter)
-    block_indexer.append(_slice(bidx, bd, idx.start))
-  assert next(block_idx_iter, None) is None
-  return ref.get(idx=tuple(block_indexer))
+  block_indexer = _eval_ref_block_indexer(ctx, ref, idx, tree, 1, 'get')
+  if block_indexer is None:
+    return ref.get()
+  return ref.get(idx=block_indexer)
 
 
 @register_eval_rule(lax.concatenate_p)
@@ -2089,10 +2695,13 @@ def _concatenate_rule(
     dimension: int,
 ):
   block_shape = block_transform.block_shape
-  is_element_block = [isinstance(bd, pallas_core.Element) for bd in block_shape]
-  if any(is_element_block):
+  if any(
+      bd is not None
+      and not isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      for bd in block_shape
+  ):
     raise NotImplementedError(
-        'Concatenation with Element indexing is not yet supported.'
+        f'Concatenation with {block_shape} indexing is not yet supported.'
     )
   num_blocks = []
   block_dim = pallas_core.get_block_size(block_shape[dimension])
@@ -2154,10 +2763,13 @@ def _stack_pull_rule(
     axis: int,
 ):
   block_shape = block_transform.block_shape
-  is_element_block = [isinstance(bd, pallas_core.Element) for bd in block_shape]
-  if any(is_element_block):
+  if any(
+      bd is not None
+      and not isinstance(bd, (int, pallas_core.Blocked, pallas_core.Squeezed))
+      for bd in block_shape
+  ):
     raise NotImplementedError(
-        'Stack with Element indexing is not yet supported.'
+        f'Stack with {block_shape} indexing is not yet supported.'
     )
   block_dim = pallas_core.get_block_size(block_shape[axis])
 
@@ -2185,6 +2797,48 @@ def _stack_pull_rule(
   return [make_block_transform(i) for i in range(n)]
 
 
+def _merge_multi_output_transforms(
+    ctx: PullRuleContext,
+    out_block_transforms: tuple[BlockIndexTransform | None, ...],
+    pull_one: Callable[[BlockIndexTransform], BlockIndexTransform],
+) -> list[BlockIndexTransform | None]:
+  pulled = None
+  for bt, usage in zip(out_block_transforms, ctx.out_usages, strict=True):
+    if bt is None:
+      # At least one sibling is blocked (all-None took _unblocked_pull_rule),
+      # so a regularly used None conflicts.
+      if Usage.REGULAR in usage:
+        raise ValueError(
+            'Fusion contains a DAG, cannot uniquely pull block specs.'
+        )
+      continue
+    candidate = pull_one(bt)
+    if pulled is None:
+      pulled = candidate
+    elif not _block_transforms_equal(
+        pulled,
+        candidate,
+        ctx.block_idxs_avals,
+        scalar_prefetch_avals=ctx.scalar_prefetch_avals,
+        strict_mode=ctx.strict_mode,
+        grid_len=ctx.grid_len,
+        extra_index_maps=ctx.extra_index_maps,
+    ):
+      raise ValueError(
+          'Fusion contains a DAG, cannot uniquely pull block specs.'
+      )
+  return [pulled]
+
+
+def _full_block_dim(
+    n: int,
+    block_shape: tuple[pallas_core.BlockDim | int | None, ...],
+) -> pallas_core.BlockDim:
+  if any(isinstance(bd, pallas_core.Element) for bd in block_shape):
+    return pallas_core.Element(n)
+  return pallas_core.Blocked(n)
+
+
 @register_pull_block_spec_rule(lax.unstack_p)
 def _unstack_pull_rule(
     ctx: PullRuleContext,
@@ -2192,28 +2846,23 @@ def _unstack_pull_rule(
     *,
     axis: int,
 ):
-  valid_transforms = [
-      bt for bt in out_block_transforms if bt is not None
-  ]
-  if not valid_transforms:
-    return [None]
-
-  block_transform = valid_transforms[0]
   n = len(out_block_transforms)
 
-  new_block_shape = list(block_transform.block_shape)
-  new_block_shape.insert(axis, pallas_core.Blocked(n))
+  def _pull_one(bt: BlockIndexTransform) -> BlockIndexTransform:
+    new_block_shape = list(bt.block_shape)
+    new_block_shape.insert(axis, _full_block_dim(n, bt.block_shape))
 
-  def new_block_index_transform(*idxs):
-    idx = list(block_transform.block_index_transform(*idxs))
-    idx.insert(axis, 0)
-    return tuple(idx)
+    def new_block_index_transform(*idxs):
+      idx = list(bt.block_index_transform(*idxs))
+      idx.insert(axis, 0)
+      return tuple(idx)
 
-  new_block_transform = block_transform.replace(
-      block_shape=tuple(new_block_shape),
-      block_index_transform=new_block_index_transform
-  )
-  return [new_block_transform]
+    return bt.replace(
+        block_shape=tuple(new_block_shape),
+        block_index_transform=new_block_index_transform,
+    )
+
+  return _merge_multi_output_transforms(ctx, out_block_transforms, _pull_one)
 
 
 @register_pull_block_spec_rule(lax.split_p)
@@ -2237,32 +2886,34 @@ def _split_pull_rule(
   for size, bt in zip(sizes, out_block_transforms, strict=True):
     if bt is None:
       continue
-    if pallas_core.get_block_size(bt.block_shape[axis]) != size:
+    bd = bt.block_shape[axis]
+    if isinstance(bd, (pallas_core.BoundedSlice, pallas_core.Indirect)) or (
+        isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
+    ):
+      raise NotImplementedError(
+          f'split with {bd} on split axis not supported yet.'
+      )
+    if pallas_core.get_block_size(bd) != size:
       raise NotImplementedError(
           f'split over partial blocks not supported yet: {aval_in.shape=},'
           f' {bt.block_shape=}, {sizes=}, {axis=}'
       )
-  valid_transforms = [
-      bt for bt in out_block_transforms if bt is not None
-  ]
-  if not valid_transforms:
-    return [None]
 
-  block_transform = valid_transforms[0]
+  def _pull_one(bt: BlockIndexTransform) -> BlockIndexTransform:
+    new_block_shape = list(bt.block_shape)
+    new_block_shape[axis] = _full_block_dim(n, bt.block_shape)
 
-  new_block_shape = list(block_transform.block_shape)
-  new_block_shape[axis] = pallas_core.Blocked(n)
+    def new_block_index_transform(*idxs):
+      idx = list(bt.block_index_transform(*idxs))
+      idx[axis] = 0
+      return tuple(idx)
 
-  def new_block_index_transform(*idxs):
-    idx = list(block_transform.block_index_transform(*idxs))
-    idx[axis] = 0
-    return tuple(idx)
+    return bt.replace(
+        block_shape=tuple(new_block_shape),
+        block_index_transform=new_block_index_transform,
+    )
 
-  new_block_transform = block_transform.replace(
-      block_shape=tuple(new_block_shape),
-      block_index_transform=new_block_index_transform,
-  )
-  return [new_block_transform]
+  return _merge_multi_output_transforms(ctx, out_block_transforms, _pull_one)
 
 
 @register_usage_rule(lax.broadcast_in_dim_p)
@@ -2271,9 +2922,11 @@ def _broadcast_in_dim_usage_rule(ctx, used_out: set[Usage], **params):
   if Usage.SCALAR_PREFETCH in used_out:
     raise NotImplementedError('scalar prefetch not supported yet')
   elif Usage.REGULAR in used_out:
+    (in_aval,) = ctx.avals_in
+    (is_prefetchable,) = ctx.prefetchable_in
     return [
         {Usage.SCALAR_PREFETCH}
-        if not ctx.avals_in[0].shape
+        if not in_aval.shape and is_prefetchable
         else {Usage.REGULAR}
     ]
   else:
@@ -2308,22 +2961,25 @@ def _broadcast_in_dim_pull_rule(
     broadcast_dimensions: tuple[int, ...],
     sharding: jax.sharding.Sharding,
 ):
-  del shape, sharding
+  del sharding
 
-  shape = ctx.avals_in[0].shape
-  if not shape:
+  in_shape = ctx.avals_in[0].shape
+  if not in_shape:
     return [None]
 
+  # Only genuine broadcasts (1 -> N>1) clamp index/block dim; 1 -> 1 passes
+  # through so unbroadcast size-1 dims keep their block shape and index.
   def new_block_index_transform(*idxs):
     idx = block_transform.block_index_transform(*idxs)
     return tuple(
-        0 if (d == 1) else idx[i]
-        for i, d in zip(broadcast_dimensions, shape, strict=True)
+        0 if (d == 1 and shape[i] != 1) else idx[i]
+        for i, d in zip(broadcast_dimensions, in_shape, strict=True)
     )
 
   new_block_shape = tuple(
-      b if _is_squeezed(b := block_transform.block_shape[i]) or (d != 1) else 1
-      for i, d in zip(broadcast_dimensions, shape, strict=True)
+      1 if (d == 1 and shape[i] != 1 and not _is_squeezed(b)) else b
+      for i, d in zip(broadcast_dimensions, in_shape, strict=True)
+      for b in (block_transform.block_shape[i],)
   )
   return [block_transform.replace(
       block_shape=new_block_shape,
@@ -2525,11 +3181,12 @@ def _bitcast_convert_type_pull_rule(
     *,
     new_dtype: jnp.dtype,
 ):
-  old_dtype = ctx.avals_in[0].dtype
-  if old_dtype.itemsize != new_dtype.itemsize:
+  (aval_in,), (aval_out,) = ctx.avals_in, ctx.avals_out
+  # Different bitwidths change shape (even for sub-byte dtypes with itemsize 1).
+  if aval_in.shape != aval_out.shape:
     raise NotImplementedError(
         'bitcast_convert_type with different bitwidths not supported yet:'
-        f' {old_dtype=}, {new_dtype=}'
+        f' old_dtype={aval_in.dtype}, {new_dtype=}'
     )
   return [block_transform]
 
@@ -2537,9 +3194,12 @@ def _bitcast_convert_type_pull_rule(
 @register_eval_rule(prng.random_bits_p)
 def _random_bits_eval_rule(
     eval_ctx: KernelEvalContext, key, bit_width, shape, num_streams,
-    out_sharding
+    out_sharding, order=None
 ):
   del shape, out_sharding
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas fuser.")
   block_spec = eval_ctx.out_block_specs[0]
   indices = eval_ctx.get_out_block_indices()[0]
   block_shape = _ref_block_shape(block_spec.block_shape)
@@ -2556,9 +3216,14 @@ def _random_bits_eval_rule(
 def _random_bits_pull_rule(
     ctx: PullRuleContext,
     block_transform: BlockIndexTransform,
+    *,
+    order=None,
     **_,
 ):
   del ctx, block_transform
+  if order is not None:
+    raise NotImplementedError(
+        "random_bits with order= is not supported in Pallas fuser.")
   key_block_transform = BlockIndexTransform(
       block_shape=None,
       memory_space=pallas_core.MemorySpace.KEY)
@@ -2609,9 +3274,14 @@ def _iota_eval_rule(
   iota_shape = _ref_block_shape(block_spec.block_shape)
   dim_ = _ref_block_axis(block_spec.block_shape, dimension)
   local_iota = jax.lax.broadcasted_iota(dtype, iota_shape, dim_)
-  return local_iota + block_idx[dimension] * pallas_core.get_block_size(
-      block_spec.block_shape[dimension]
-  )
+  match pallas_core._canonicalize_block_dim(block_spec.block_shape[dimension]):
+    case pallas_core.Blocked(bs):
+      offset = block_idx[dimension] * bs
+    case pallas_core.Element(_, padding=(0, 0)):
+      offset = block_idx[dimension]
+    case bd:
+      raise NotImplementedError(f'iota not supported yet for block shape {bd}')
+  return local_iota + lax.convert_element_type(offset, dtype)
 
 
 @register_pull_block_spec_rule(lax.iota_p)
@@ -2625,12 +3295,15 @@ def _iota_pull_rule(
     sharding: jax.sharding.Sharding,
 ):
   del ctx, sharding, dtype, shape
-  if _is_squeezed(block_transform.block_shape[dimension]):
-    raise ValueError(
-        f'Cannot pull iota along dimension {dimension} with squeezed block'
-        ' size.'
-    )
-  return []
+  match pallas_core._canonicalize_block_dim(
+      block_transform.block_shape[dimension]):
+    case pallas_core.Squeezed():
+      raise ValueError(f'Cannot pull iota along dimension {dimension} with'
+                       ' squeezed block size.')
+    case pallas_core.Blocked() | pallas_core.Element(_, padding=(0, 0)):
+      return []
+    case bd:
+      raise NotImplementedError(f'iota not supported yet for block type {bd}')
 
 
 def _pattern_match_lanes_to_sublanes_reshape(
@@ -2639,7 +3312,8 @@ def _pattern_match_lanes_to_sublanes_reshape(
 ) -> bool:
   # Pattern matches a reshape of the form (..., n * l) -> (..., n, l)
   # where l is a multiple of 128.
-
+  if len(aval_in.shape) < 1 or len(aval_out.shape) < 2:
+    return False
   *leading_out, last_dim_in = aval_in.shape
   *leading_in, second_to_last_dim_out, last_dim = aval_out.shape
   if leading_in != leading_out:
@@ -2670,6 +3344,10 @@ def _reshape_pull_rule(
   shape_in = aval_in.shape
   shape_out = aval_out.shape
   assert np.prod(shape_in) == np.prod(shape_out)
+  if 0 in shape_in or 0 in shape_out:
+    raise NotImplementedError(
+        f'Zero-sized reshape {shape_in} -> {shape_out} is not supported.'
+    )
 
   # Handle merged dims; i.e. (..., m, n, ...) -> (..., m * n, ...).
   i = 0
@@ -2687,17 +3365,41 @@ def _reshape_pull_rule(
 
     merged_dims.append(merged)
     j += 1
+  # Handle trailing size-1 input dims without turning unmerged axes into merges.
+  trailing_in_ones = 0
+  if (
+      j == len(shape_out)
+      and i < len(shape_in)
+      and np.prod(shape_in[i:]) == 1
+  ):
+    trailing_in_ones = len(shape_in) - i
+    i = len(shape_in)
 
   if (i == len(shape_in)) and np.prod(shape_out[j:]) == 1:
+    # Trailing size-1 output dims are dropped; block dim must be unpadded size 1
+    # (e.g. lane-padded TPU blocks like (8, 128, 128) would mismatch at eval).
+    for bd in block_shape[j:]:
+      if pallas_core._canonicalize_block_dim(bd) not in (
+          pallas_core.Squeezed(), pallas_core.Blocked(1), pallas_core.Element(1)
+      ):
+        raise NotImplementedError(
+            f'Cannot pull {block_shape=} across reshape {shape_in} ->'
+            f' {shape_out}: trailing size-1 dim requires block size 1, got'
+            f' {bd}.'
+        )
     new_block_shape = []
     new_grids = []
 
     for d, bd, merged in zip(shape_out, block_shape, merged_dims):  # pyrefly#2385
       bs = pallas_core.get_block_size(bd)
+      if bs == 0:
+        raise NotImplementedError(
+            'Zero-sized block dimensions are not supported.'
+        )
 
       if len(merged) == 1:
-        new_grids.append((merged[0] // bs,))
-        new_block_shape.append(1 if _is_squeezed(bd) else bd)
+        new_grids.append((pallas_utils.cdiv(merged[0], bs),))
+        new_block_shape.append(bd)
         continue
 
       if not isinstance(bd, (int, pallas_core.Blocked)):
@@ -2724,17 +3426,30 @@ def _reshape_pull_rule(
               f' (remaining size {bs} is not divisible by {md}).'
               f' Hint: Make the block size divisible by {md}.'
           )
+      if bs != 1:
+        raise NotImplementedError(
+            f'Cannot pull block size {pallas_core.get_block_size(bd)} across'
+            f' reshape merge {shape_in} -> {shape_out}: block size exceeds'
+            f' merged dimension {d}.'
+        )
 
       new_block_dims.reverse()
       new_block_shape.extend(new_block_dims)
       new_grid = [
-          np.int32(md // pallas_core.get_block_size(bd))
-          for md, bd in zip(merged, new_block_dims)
+          np.int32(md // pallas_core.get_block_size(b))
+          for md, b in zip(merged, new_block_dims)
       ]
       new_grids.append(tuple(new_grid))
 
       if np.prod(new_grid) != num_blocks:
         raise NotImplementedError('reshape merge must maintain grid size')
+    if trailing_in_ones:
+      pad_dim = (
+          pallas_core.Element(1)
+          if any(isinstance(b, pallas_core.Element) for b in block_shape)
+          else 1
+      )
+      new_block_shape.extend((pad_dim,) * trailing_in_ones)
 
     def _unravel_symbolic_index(idx, grid):
       out = []
@@ -2745,16 +3460,19 @@ def _reshape_pull_rule(
 
     def new_block_index_transform(*idxs):
       # NOTE: The `zip` will drop indices for any trailing `1` dims.
-      idxs = (
+      unraveled = (
           (idx,)
           if len(new_grid) == 1
+          else (0,) * len(new_grid)
+          if all(g == 1 for g in new_grid)
           else _unravel_symbolic_index(idx, new_grid)
           if core.is_symbolic_dim(idx)
           else jnp.unravel_index(idx, new_grid)
           for idx, new_grid in zip(
-              block_transform.block_index_transform(*idxs), new_grids)
+              block_transform.block_index_transform(*idxs), new_grids
+          )
       )
-      return sum(idxs, ())
+      return sum(unraveled, ()) + (0,) * trailing_in_ones
 
     return [block_transform.replace(
             block_shape=tuple(new_block_shape),
@@ -2776,6 +3494,10 @@ def _reshape_pull_rule(
         pallas_core.get_block_size(block_shape[-1]),
     )
     total_block_size = block_sublane_dim * block_lane_dim
+    if total_block_size == 0:
+      raise NotImplementedError(
+          'Zero-sized block dimensions are not supported.'
+      )
     if total_block_size % 128 != 0:
       raise NotImplementedError(
           'reshape with non-128 aligned block size on lanes not supported yet'
@@ -2879,11 +3601,17 @@ def _reduce_sum_eval_rule(
 
 @register_usage_rule(pjit.jit_p)
 def _call_jaxpr_usage_rule(
-    ctx: UsageRuleContext, used_out: list[set[Usage]], *, jaxpr: core.Jaxpr, **_
+    ctx: UsageRuleContext,
+    used_out: Sequence[set[Usage]],
+    *,
+    jaxpr: core.Jaxpr,
+    prefetchable_in: Sequence[bool] | None = None,
+    **_,
 ):
-  del ctx
-  read_usage_env = compute_usage(jaxpr, used_out)
-  return util.safe_map(read_usage_env, jaxpr.invars)
+  pref_in = ctx.prefetchable_in if prefetchable_in is None else prefetchable_in
+  pref = {v for v, p in zip(jaxpr.invars, pref_in, strict=True) if p}
+  read_env = compute_usage(jaxpr, used_out, prefetchable_invars=pref)
+  return util.safe_map(read_env, jaxpr.invars)
 
 
 @register_usage_rule(custom_derivatives.custom_jvp_call_p)
@@ -2898,6 +3626,17 @@ def _custom_derivative_usage_rule(
   return _call_jaxpr_usage_rule(ctx, used_out, jaxpr=call_jaxpr)
 
 
+# CustomVJPTraced invars are (*consts, *fwd_consts, *args); CustomJVPTraced
+# invars are (*consts, *args). in_avals[k] may be nested pytrees.
+def _hi_custom_ad_const_counts(prim) -> tuple[int, int]:
+  num_consts = len(jax.tree.leaves(prim.in_avals[0]))
+  num_fwd_consts = (
+      len(jax.tree.leaves(prim.in_avals[1]))
+      if isinstance(prim, hijax.CustomVJPTraced) else 0
+  )
+  return num_consts, num_fwd_consts
+
+
 @register_usage_rule(hijax.call_hi_primitive_p)
 def _custom_call_hi_primitive_usage_rule(
     ctx: UsageRuleContext,
@@ -2906,8 +3645,50 @@ def _custom_call_hi_primitive_usage_rule(
     _prim,
 ):
   if isinstance(_prim, (hijax.CustomVJPTraced, hijax.CustomJVPTraced)):
-    return _call_jaxpr_usage_rule(ctx, used_out, jaxpr=_prim.traced.jaxpr)
+    num_consts, num_fwd_consts = _hi_custom_ad_const_counts(_prim)
+    # CustomVJPTraced invars are (*consts, *fwd_consts, *args), while
+    # _prim.traced.jaxpr.invars omits fwd_consts.
+    prefetchable_in = (
+        *ctx.prefetchable_in[:num_consts],
+        *ctx.prefetchable_in[num_consts + num_fwd_consts :],
+    )
+    in_usages = _call_jaxpr_usage_rule(
+        ctx, used_out, jaxpr=_prim.traced.jaxpr, prefetchable_in=prefetchable_in
+    )
+    fwd_pad = [set() for _ in range(num_fwd_consts)]
+    return [*in_usages[:num_consts], *fwd_pad, *in_usages[num_consts:]]
   return [set().union(*used_out)] * len(ctx.avals_in)
+
+
+def _block_specs_match(
+    bs1: pallas_core.BlockSpec | pallas_core.NoBlockSpec,
+    bs2: pallas_core.BlockSpec | pallas_core.NoBlockSpec,
+    *,
+    grid_len: int,
+    scalar_prefetch: Any = (),
+    strict_mode: bool = True,
+    extra_index_maps: ExtraIndexMaps | None = None,
+) -> bool:
+  """Like `_block_specs_equal`, comparing `index_map` jaxprs in strict mode."""
+  if not _block_specs_equal(bs1, bs2, strict_mode=False):
+    return False
+  if (
+      not strict_mode
+      or bs1 is pallas_core.no_block_spec
+      or bs1.block_shape is None
+      or bs1.index_map == bs2.index_map
+  ):
+    return True
+  grid_avals = (core.ShapedArray((), jnp.int32),) * grid_len
+  sp_avals = jax.tree.map(core.typeof, scalar_prefetch or ())
+  return _compare_index_transforms(
+      lambda idxs: _eval_block_spec_index_map(bs1, idxs),
+      lambda idxs: _eval_block_spec_index_map(bs2, idxs),
+      (grid_avals,),
+      sp_avals,
+      grid_len=grid_len,
+      extra_index_maps=extra_index_maps,
+  )
 
 
 @register_eval_rule(pjit.jit_p)
@@ -2916,20 +3697,42 @@ def _call_jaxpr_eval_rule(
     *args,
     jaxpr: core.Jaxpr,
     num_consts: int = 0,
+    expected_in_specs: tuple[Any, ...] | None = None,
     **kwargs,
 ):
   del kwargs
   if jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
-  out_tree = tree_util.tree_structure(tuple(jaxpr.outvars))
-  in_tree = tree_util.tree_structure((tuple(jaxpr.invars), {}))
   read_usage_env = _nested_call_usage_env(jaxpr, ctx.out_usages)
-  _, env = _pull_block_spec(
+  # Primal calls are already validated by outer pull_block_spec; skip strict
+  # re-comparison unless validating a newly traced jaxpr (e.g. JVP).
+  pulled_in_specs, env = _pull_block_spec(
       jaxpr,
       ctx.out_block_specs,
       read_usage_env=read_usage_env,
-      strict_mode=False,
+      grid_len=len(ctx.program_ids),
+      strict_mode=False if expected_in_specs is None else ctx.strict_mode,
+      extra_index_maps=ctx.extra_index_maps,
+      out_usages=ctx.out_usages,
   )
+  if expected_in_specs is not None:
+    for invar, expected_bs, pulled_bs in zip(
+        jaxpr.invars, expected_in_specs, pulled_in_specs, strict=True
+    ):
+      if Usage.REGULAR in read_usage_env(invar) and not _block_specs_match(
+          expected_bs,
+          pulled_bs,
+          grid_len=len(ctx.program_ids),
+          scalar_prefetch=ctx.scalar_prefetch,
+          strict_mode=ctx.strict_mode,
+          extra_index_maps=ctx.extra_index_maps,
+      ):
+        raise ValueError(
+            f'Inconsistent input block specs in {ctx.prim.name}: pulled'
+            f' {pulled_bs} does not match expected {expected_bs}.'
+        )
+  out_tree = tree_util.tree_structure(tuple(jaxpr.outvars))
+  in_tree = tree_util.tree_structure((tuple(jaxpr.invars), {}))
   kernel_fn = make_kernel_function(
       jaxpr,
       (),
@@ -2938,6 +3741,8 @@ def _call_jaxpr_eval_rule(
       read_usage_env,
       env,
       _identity_scalar_prefetch_handler,
+      extra_index_maps=ctx.extra_index_maps,
+      strict_mode=ctx.strict_mode,
   )
   return kernel_fn(ctx.get_program_ids(), ctx.scalar_prefetch, *args)
 
@@ -2951,15 +3756,9 @@ def _custom_jvp_eval_rule(
     num_consts: int = 0,
     symbolic_zeros: bool = False,
 ):
-  del symbolic_zeros
   if call_jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
 
-  @jax.custom_jvp
-  def fn(*primals):
-    return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
-
-  @fn.defjvp
   def fn_jvp(primals, tangents):
     mesh = next(
         (
@@ -2976,37 +3775,95 @@ def _custom_jvp_eval_rule(
         else contextlib.nullcontext()
     )
     call_vma = bool(mesh and mesh.manual_axes and config._check_vma.value)
+    # Unused inputs arrive as None; only treat them as zero under symbolic_zeros
+    # (when symbolic_zeros=False, None passes through to unused invars).
+    zeros = tuple(
+        (symbolic_zeros and t is None)
+        or type(t) is custom_derivatives.SymbolicZero
+        for t in tangents
+    )
     with ctx_mgr, config._check_vma(call_vma):
-      jvp_jaxpr, jvp_consts, out_zeros = jvp_jaxpr_fun.call_wrapped(
-          *(False for _ in primals)
-      )
+      jvp_jaxpr, jvp_consts, out_zeros = jvp_jaxpr_fun.call_wrapped(*zeros)
     if jvp_jaxpr.consts or jvp_consts:
       raise NotImplementedError(
           f'{ctx.prim.name} jvp with consts not supported yet'
       )
+    nz_tangents = tuple(
+        t for t, z in zip(tangents, zeros, strict=True) if not z
+    )
+    jvp_in_specs = (
+        *ctx.in_block_specs,
+        *(bs for bs, z in zip(ctx.in_block_specs, zeros, strict=True) if not z),
+    )
+    # Deduplicate equivalent output specs (with matching single-block axes) so
+    # _init_block_transforms shares output-index slots after re-wrapping.
+    seen: list[tuple[Any, Any]] = []
+    canon_out_specs = []
+    for bs, v in zip(ctx.out_block_specs, call_jaxpr.outvars, strict=True):
+      idx_avals = _block_idxs_avals(bs, v.aval.shape)
+      match = next(
+          (
+              prev_bs
+              for prev_bs, prev_avals in seen
+              if prev_avals == idx_avals
+              and _block_specs_match(
+                  bs,
+                  prev_bs,
+                  grid_len=len(ctx.program_ids),
+                  scalar_prefetch=ctx.scalar_prefetch,
+                  strict_mode=True,
+                  extra_index_maps=ctx.extra_index_maps,
+              )
+          ),
+          None,
+      )
+      if match is None:
+        seen.append((bs, idx_avals))
+        canon_out_specs.append(bs)
+      else:
+        canon_out_specs.append(match)
     jvp_ctx = dataclasses.replace(
         ctx,
         out_block_specs=(
-            *ctx.out_block_specs,
-            *(bs for bs, z in zip(ctx.out_block_specs, out_zeros) if not z),
+            *canon_out_specs,
+            *(bs for bs, z in zip(canon_out_specs, out_zeros, strict=True)
+              if not z),
         ),
         out_usages=(
             *ctx.out_usages,
-            *(u for u, z in zip(ctx.out_usages, out_zeros) if not z),
+            *(u for u, z in zip(ctx.out_usages, out_zeros, strict=True)
+              if not z),
         ),
     )
     n_out = len(call_jaxpr.outvars)
-    outs = _call_jaxpr_eval_rule(jvp_ctx, *primals, *tangents, jaxpr=jvp_jaxpr)
-    out_primals, nz_tangents = outs[:n_out], iter(outs[n_out:])
-    out_tangents = tuple(
-        ad_util.zeros_like_aval(core.typeof(p).to_tangent_aval())
-        if z
-        else next(nz_tangents)
-        for p, z in zip(out_primals, out_zeros)
+    outs = _call_jaxpr_eval_rule(
+        jvp_ctx, *primals, *nz_tangents, jaxpr=jvp_jaxpr,
+        expected_in_specs=jvp_in_specs,
     )
-    return out_primals, out_tangents
+    out_primals, nz_out_tangents = outs[:n_out], iter(outs[n_out:])
+    zero_tangent = (
+        custom_derivatives.SymbolicZero
+        if symbolic_zeros else ad_util.zeros_like_aval
+    )
+    out_tangents = []
+    for p, z in zip(out_primals, out_zeros, strict=True):
+      t = None if z else next(nz_out_tangents)
+      out_tangents.append(
+          None if p is None
+          else (zero_tangent(core.typeof(p).to_tangent_aval()) if z else t)
+      )
+    assert next(nz_out_tangents, None) is None
+    return out_primals, tuple(out_tangents)
 
-  return fn(*args)
+  # Force classic custom_jvp_call_p so checkify effects from pl.ds work in
+  # primal bodies and backend lowering sees custom_jvp_call_p directly.
+  with config.custom_jvp3(False):
+    @jax.custom_jvp
+    def fn(*primals):
+      return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
+
+    fn.defjvp(fn_jvp, symbolic_zeros=symbolic_zeros)
+    return fn(*args)
 
 
 @register_eval_rule(custom_derivatives.custom_vjp_call_p)
@@ -3014,9 +3871,28 @@ def _custom_derivative_eval_rule(
     ctx: KernelEvalContext,
     *args,
     call_jaxpr: core.Jaxpr,
+    num_consts: int = 0,
     **kwargs,
 ):
-  return _call_jaxpr_eval_rule(ctx, *args, jaxpr=call_jaxpr, **kwargs)
+  del kwargs
+  if call_jaxpr.consts or num_consts:
+    raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
+
+  def _no_ad(*_):
+    raise NotImplementedError(
+        f'Differentiating a fused kernel_fn through {ctx.prim.name} is not'
+        ' supported; apply autodiff before pull_block_spec.'
+    )
+
+  # Force classic custom_vjp_call_p so checkify effects from pl.ds work under
+  # custom_vjp3=True and backend lowering sees custom_vjp_call_p directly.
+  with config.custom_vjp3(False):
+    @jax.custom_vjp
+    def fn(*primals):
+      return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
+
+    fn.defvjp(_no_ad, _no_ad)
+    return fn(*args)
 
 
 @register_pull_block_spec_rule(pjit.jit_p)
@@ -3032,11 +3908,25 @@ def _call_jaxpr_pull_block_spec_rule(
   if jaxpr.consts or num_consts:
     raise NotImplementedError(f'{ctx.prim.name} with consts not supported yet')
   read_usage_env = _nested_call_usage_env(jaxpr, ctx.out_usages)
+  out_block_transforms = tuple(
+      bt if Usage.REGULAR in u else _unused
+      for bt, u in zip(out_block_transforms, ctx.out_usages, strict=True)
+  )
+  outer_constvars = frozenset(
+      iv
+      for ov, iv in zip(ctx.invars, jaxpr.invars, strict=True)
+      if isinstance(ov, core.Var) and ov in ctx.constvars
+  )
   in_block_transforms, _ = _pull_block_transform(
       jaxpr,
       out_block_transforms,
       read_usage_env=read_usage_env,
+      grid_len=ctx.grid_len,
       strict_mode=ctx.strict_mode,
+      block_idxs_avals=ctx.block_idxs_avals,
+      scalar_prefetch_avals=ctx.scalar_prefetch_avals,
+      extra_index_maps=ctx.extra_index_maps,
+      outer_constvars=outer_constvars,
   )
   return in_block_transforms
 
@@ -3064,21 +3954,68 @@ def _custom_call_hi_primitive_pull_block_spec_rule(
         ctx,
         out_block_transforms,
         jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return _prim.pull_block_spec_rule(ctx, out_block_transforms)
+
+
+def _trace_hi_jvp_jaxpr(prim: hijax.CustomJVPTraced, *zeros: bool):
+  """Traces `prim.jvp_rule` into the `(jaxpr, consts, out_zeros)` tuple."""
+  primal_avals = prim.traced.jaxpr.in_avals
+  in_avals = (
+      *primal_avals,
+      *(
+          a.to_tangent_aval()
+          for a, z in zip(primal_avals, zeros, strict=True)
+          if not z
+      ),
+  )
+  out_zeros: tuple[bool, ...] = ()
+
+  def _jvp(*primals_and_nz_tangents):
+    nonlocal out_zeros
+    n = len(zeros)
+    ps, nz_ts = primals_and_nz_tangents[:n], iter(primals_and_nz_tangents[n:])
+    ts = tuple(
+        ad_util.Zero(a.to_tangent_aval()) if z else next(nz_ts)
+        for a, z in zip(primal_avals, zeros, strict=True)
+    )
+    p_out, t_out = prim.jvp_rule(
+        tree_util.tree_unflatten(prim.in_tree, ps),
+        tree_util.tree_unflatten(prim.in_tree, ts),
+    )
+    out_zeros = tuple(isinstance(t, ad_util.Zero) for t in t_out)
+    return [*p_out, *(t for t in t_out if not isinstance(t, ad_util.Zero))]
+
+  debug_info = prim.traced.jaxpr.debug_info.with_unknown_names()
+  jvp_jaxpr, _, jvp_consts = pe.trace_to_jaxpr_dynamic(
+      lu.wrap_init(_jvp, debug_info=debug_info), in_avals
+  )
+  return jvp_jaxpr, jvp_consts, out_zeros
 
 
 @register_eval_rule(hijax.call_hi_primitive_p)
 def _custom_call_hi_primitive_eval_rule(
     ctx: KernelEvalContext, *args, _prim
 ):
-  if isinstance(_prim, (hijax.CustomVJPTraced, hijax.CustomJVPTraced)):
-    return _call_jaxpr_eval_rule(
+  if isinstance(_prim, hijax.CustomJVPTraced):
+    return _custom_jvp_eval_rule(
         ctx,
         *args,
-        jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        call_jaxpr=_prim.traced.jaxpr,
+        jvp_jaxpr_fun=lu.wrap_init(
+            functools.partial(_trace_hi_jvp_jaxpr, _prim),
+            debug_info=_prim.traced.jaxpr.debug_info.with_unknown_names(),
+        ),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
+        symbolic_zeros=bool(_prim.symbolic_zeros),
+    )
+  if isinstance(_prim, hijax.CustomVJPTraced):
+    return _custom_derivative_eval_rule(
+        ctx,
+        *args,
+        call_jaxpr=_prim.traced.jaxpr,
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return jax.tree.leaves(_prim.block_eval_rule(ctx, *args))
 
@@ -3093,32 +4030,30 @@ def push_block_spec(
     return_out_type: bool = False,
     **in_spec_kwargs,
 ):
-  """Pushes input ``BlockSpecs`` forward through ``f`` to get output ``BlockSpecs``.
+  """Derives the output block specs of ``f`` from the block specs of its inputs.
+
+  "Pushing" is the reverse of :func:`pull_block_spec`: given which block of
+  each input a kernel produces at each grid step, it finds the matching block
+  of ``f``'s output. This is used for output fusions, where the kernel's own
+  output block spec is known and the block spec of the final, fused output is
+  not. For example, if ``f`` is ``lambda y: y.T`` and the input spec is
+  ``BlockSpec((8, 128), lambda i, j: (i, j))``, the pushed output spec is
+  ``BlockSpec((128, 8), lambda i, j: (j, i))``.
 
   Args:
-    f: The function to propagate block specs forward through.
-    *in_spec_args: Positional input ``BlockSpecs`` (or PyTrees of
-      ``BlockSpecs``) matching the positional arguments of ``f``.
-    scalar_prefetch_handler: Optional getter created by
-      ``make_scalar_prefetch_handler`` that selects this fusion's scalar
-      prefetch values from the kernel's scalar prefetch inputs.
-    grid_len: Optional number of grid dimensions in the enclosing kernel.
-      Required if any block index depends on scalar prefetch values. When set,
-      the input ``BlockSpec`` index maps are expected to take ``grid_len`` grid
-      indices followed by the scalar prefetch refs, and the returned output
-      ``BlockSpec`` index maps follow the same convention.
-    strict_mode: If ``True``, converging paths to the same operation must have
-      identical block index maps. If ``False``, only block shapes, memory spaces,
-      and pipeline modes must match.
-    return_out_type: If ``True``, also return a PyTree of ``ShapeDtypeStructs``
-      describing the output types of ``f``.
-    **in_spec_kwargs: Keyword input ``BlockSpecs`` (or PyTrees of
-      ``BlockSpecs``) matching the keyword arguments of ``f``.
+    f: The function to push block specs through, usually an output fusion.
+    *in_spec_args: Block specs matching the positional arguments of ``f``.
+    scalar_prefetch_handler: See :func:`pull_block_spec`.
+    grid_len: See :func:`pull_block_spec`.
+    strict_mode: See :func:`pull_block_spec`.
+    return_out_type: If ``True``, also return the output types of ``f``, e.g.
+      to use as the ``out_shape`` of the kernel.
+    **in_spec_kwargs: Block specs matching the keyword arguments of ``f``.
 
   Returns:
-    A function taking example ``(*args, **kwargs)`` (or their abstract types)
-    and returning the output ``BlockSpec`` PyTree, or a tuple
-    ``(out_block_specs, out_type)`` when ``return_out_type=True``.
+    A function that takes the arguments of ``f`` and returns the output block
+    specs, or ``(out_block_specs, out_type)`` if ``return_out_type`` is
+    ``True``.
   """
   if scalar_prefetch_handler is None:
     scalar_prefetch_handler = _identity_scalar_prefetch_handler
@@ -3181,37 +4116,37 @@ def push_pull_block_spec(
     *block_specs: Any,
     scalar_prefetch_handler: Any | None = None,
     grid_len: int | None = None,
+    extra_index_maps: ExtraIndexMaps | None = None,
     **block_spec_kwargs: Any,
 ):
-  """Pushes ``BlockSpecs`` forward through an output fusion, then pulls them back.
+  """Pushes, then pulls, block specs through an output fusion.
 
-  For an output fusion ``f(values, *args, **kwargs)`` with closed-over side inputs
-  ``values`` (assigned ``no_block_spec`` during the forward push) and unfused kernel
-  outputs ``*args, **kwargs``, pushes ``block_specs`` forward through ``f`` and then
-  pulls the resulting output ``BlockSpecs`` backward (with ``strict_mode=False``) to
-  derive ``BlockSpecs`` for ``values`` and build the block-level kernel function.
+  An output fusion ``f(values, *args, **kwargs)``, as returned by
+  :func:`get_fusion_values`, takes the arrays it closes over as ``values`` and
+  the kernel's outputs as ``*args`` and ``**kwargs``. The block specs of the
+  kernel's outputs are known, but those of ``values`` are not. This pushes the
+  known block specs forward to get the block specs of ``f``'s outputs, and
+  then pulls those back to get the block specs of ``values``.
 
   Args:
-    f: Output fusion function taking ``(values, *args, **kwargs)``.
-    *block_specs: ``BlockSpecs`` for the positional kernel outputs ``*args``.
-    scalar_prefetch_handler: Optional getter created by
-      ``make_scalar_prefetch_handler`` that selects this fusion's scalar
-      prefetch values from the kernel's scalar prefetch inputs.
-    grid_len: Optional number of grid dimensions in the enclosing kernel; see
-      ``pull_block_spec``.
-    **block_spec_kwargs: ``BlockSpecs`` for the keyword kernel outputs
+    f: The output fusion.
+    *block_specs: Block specs of the kernel outputs passed as ``*args``.
+    scalar_prefetch_handler: See :func:`pull_block_spec`.
+    grid_len: See :func:`pull_block_spec`.
+    extra_index_maps: See :func:`pull_block_spec`.
+    **block_spec_kwargs: Block specs of the kernel outputs passed as
       ``**kwargs``.
 
   Returns:
-    A function taking ``(values, *args, **kwargs)`` (or their abstract types)
-    and returning ``(kernel_fn, values_block_specs, kwarg_block_specs,
-    out_type, out_block_specs)``, where ``kernel_fn(program_ids,
-    scalar_prefetch, values, *args, **kwargs)`` evaluates ``f`` on a single
-    block, ``values_block_specs`` and ``kwarg_block_specs`` are the pulled
-    ``BlockSpecs`` for ``values`` and ``**kwargs`` (pulled specs for positional
-    ``*args`` are omitted because they are already given by ``*block_specs``), and
-    ``out_type`` and ``out_block_specs`` are the ``ShapeDtypeStructs`` and pushed
-    ``BlockSpecs`` for the outputs of ``f``.
+    A function that takes ``(values, *args, **kwargs)`` and returns
+    ``(kernel_fn, values_specs, kwarg_specs, out_type, out_specs)``. The first
+    three come from :func:`pull_block_spec` (the specs for ``*args`` are
+    omitted since they are given); the last two come from
+    :func:`push_block_spec`.
+
+  Raises:
+    ValueError: If a used kernel output pulls back a ``BlockSpec`` whose block
+      shape, memory space, or pipeline mode differs from its pushed spec.
   """
   def wrapper(values, *args, **kwargs):
     values_block_specs = jax.tree.map(
@@ -3236,6 +4171,7 @@ def push_pull_block_spec(
         scalar_prefetch_handler=scalar_prefetch_handler,
         grid_len=grid_len,
         strict_mode=False,
+        extra_index_maps=extra_index_maps,
     )(values, *args, **kwargs)
     # A push-pull mismatch indicates an unsound output fusion.
     # For example, if a kernel outputs x and y of shape (64, 128) with
@@ -3370,8 +4306,6 @@ class PushBlockSpecRuleFn(Protocol):
 def register_push_block_spec_rule(
     prim: core.Primitive,
 ) -> Callable[[Any], PushBlockSpecRuleFn]:
-  """Returns a decorator registering a forward `BlockSpec` push rule for `prim`."""
-
   def wrapper(
       f: PushBlockSpecRuleFn,
   ) -> PushBlockSpecRuleFn:
@@ -3389,9 +4323,9 @@ def _binop_push_rule(
 ) -> pallas_core.BlockSpec | tuple[pallas_core.BlockSpec, ...]:
   del params
   left_aval, right_aval = ctx.avals_in
-  if not right_aval.shape:
+  if not right_aval.shape and left_aval.shape:
     return left_block_spec
-  if not left_aval.shape:
+  if not left_aval.shape and right_aval.shape:
     return right_block_spec
   lhs_has_block_spec = left_block_spec is not pallas_core.no_block_spec
   rhs_has_block_spec = right_block_spec is not pallas_core.no_block_spec
@@ -3595,7 +4529,7 @@ def _custom_call_hi_primitive_push_block_spec_rule(
         ctx,
         *block_specs,
         jaxpr=_prim.traced.jaxpr,
-        num_consts=len(_prim.in_avals[0]),
+        num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
   return _prim.push_block_spec_rule(ctx, block_specs)
 
@@ -3745,6 +4679,52 @@ def _broadcast_in_dim_push_rule(
   )
 
 
+def _push_identical_indices(
+    block_specs: Sequence[pallas_core.BlockSpec],
+    avals_in: Sequence[ShapedAbstractValue],
+    args: Sequence[Any],
+    op_name: str,
+):
+  """Proves all input index_maps are equivalent and returns shared indices."""
+  def _zero_map(*_):
+    return (0,) * len(avals_in[0].shape)
+
+  def _norm_i32(x):
+    if (
+        isinstance(x, (int, np.integer, jax.Array))
+        and not isinstance(x, (bool, np.bool_))
+    ):
+      return jnp.int32(x)
+    return x
+
+  index_maps = [
+      _zero_map if bs.index_map is None else bs.index_map for bs in block_specs
+  ]
+  first_map = index_maps[0]
+  if any(m != first_map for m in index_maps[1:]):
+    sp = _get_scalar_prefetch() or ()
+    arg_avals, sp_avals = (jax.tree.map(core.typeof, x) for x in (args, sp))
+    pid_avals = jax.tree.map(core.typeof, _sp_env.program_ids)
+    extra_avals = jax.tree.map(core.typeof, _sp_env.extra_indices)
+
+    def _to_jaxpr(imap):
+      return _trace_index_map(
+          lambda *a: jax.tree.map(_norm_i32, imap(*a)), arg_avals, sp_avals,
+          pid_avals, extra_avals, preselected=_sp_env.preselected,
+      )
+
+    first_jaxpr = _to_jaxpr(first_map)
+    if not all(
+        m == first_map or fuser_utils.compare_jaxprs(first_jaxpr, _to_jaxpr(m))
+        for m in index_maps[1:]
+    ):
+      raise ValueError(
+          f'Cannot statically prove that all input blocks to {op_name} are'
+          ' the same.'
+      )
+  return list(first_map(*args))
+
+
 @register_push_block_spec_rule(lax.concatenate_p)
 def _concatenate_push_rule(
     ctx: PushRuleContext,
@@ -3752,37 +4732,41 @@ def _concatenate_push_rule(
     dimension: int,
 ):
   avals_in = ctx.avals_in
+  if any(
+      bs is pallas_core.no_block_spec or bs.block_shape is None
+      for bs in block_specs
+  ):
+    return pallas_core.no_block_spec
   block_shapes = [
       pallas_core._canonicalize_block_shape(block_spec.block_shape)
       for block_spec in block_specs
   ]
-  # We only support concatenation if the entirety of the concat dimension is blocked.
-  assert all(hasattr(aval_in, 'shape') for aval_in in avals_in)
+  # We only support concatenation if the entirety of the concat dimension is
+  # blocked and all non-concat axes have matching block shapes.
   if not all(
-      block_shape[dimension] == pallas_core.Blocked(avals_in.shape[dimension])
-      for block_shape, avals_in in zip(block_shapes, avals_in)
+      block_shape[dimension] == pallas_core.Blocked(aval_in.shape[dimension])
+      for block_shape, aval_in in zip(block_shapes, avals_in, strict=True)
   ):
     raise NotImplementedError(
         f'concatenate not supported yet: {block_shapes=}, {avals_in=}'
     )
-  def _new_index_map(*args):
-    all_indices = [block_spec.index_map(*args) for block_spec in block_specs]
-    # This is a very important check. We cannot actually construct a single BlockSpec
-    # for the output of concatenate if the indices are not identical across all the
-    # inputs. This is not something we can always enforce statically, but to be conservative
-    # we apply a very aggressive check. We can consider relaxing this later.
-    if not all(
-        (all_indices[0][i] is all_indices[j][i])
-        for i in range(len(all_indices[0]))
-        for j in range(len(all_indices))
-    ):
-      raise ValueError(
-          'Cannot statically prove that all input blocks to concatenate are the'
-          ' same.'
+  first_shape = block_shapes[0]
+  if not all(
+      _block_shapes_equal(
+          util.tuple_update(bs, dimension, first_shape[dimension]), first_shape
       )
-    # If all block indices are the same, we are materializing the full concatenation along
-    # the concat dimension, so we use index 0.
-    base_indices = list(all_indices[0])
+      for bs in block_shapes[1:]
+  ):
+    raise ValueError(
+        'Cannot push block specs with different block shapes on non-concat'
+        f' axes through concatenate: {[bs.block_shape for bs in block_specs]}'
+    )
+
+  def _new_index_map(*args):
+    base_indices = _push_identical_indices(
+        block_specs, avals_in, args, 'concatenate'
+    )
+    # Full concat axis is materialized in the block, so its index is 0.
     base_indices[dimension] = 0
     return tuple(base_indices)
 
@@ -3795,7 +4779,12 @@ def _concatenate_push_rule(
       for block_shape in block_shapes
   )
   return block_specs[0].replace(
-      block_shape=tuple(new_block_shape), index_map=_new_index_map
+      block_shape=tuple(new_block_shape),
+      index_map=(
+          None
+          if all(bs.index_map is None for bs in block_specs)
+          else _new_index_map
+      ),
   )
 
 
@@ -3823,6 +4812,22 @@ def _dynamic_update_slice_push_rule(
     return operand_block_spec
   if update_block_spec is pallas_core.no_block_spec:
     return pallas_core.no_block_spec
+  if update_block_spec.block_shape is None:
+    raise NotImplementedError(
+        'Unblocked dynamic_update_slice push is not supported.'
+    )
+  if update_block_spec.index_map is None:
+    raise NotImplementedError(
+        'dynamic_update_slice push requires an index_map.'
+    )
+  if any(
+      isinstance(b, pallas_core.Element) and b.padding != (0, 0)
+      for b in update_block_spec.block_shape
+  ):
+    raise NotImplementedError(
+        'dynamic_update_slice with padded Element block dimensions is not'
+        ' supported.'
+    )
 
   operand_shape = ctx.avals_in[0].shape
   update_shape = ctx.avals_in[1].shape
@@ -3871,32 +4876,41 @@ def _stack_push_rule(
 ):
   avals_in = ctx.avals_in
   assert all(hasattr(aval_in, 'shape') for aval_in in avals_in)
+  if any(
+      bs is pallas_core.no_block_spec or bs.block_shape is None
+      for bs in block_specs
+  ):
+    return pallas_core.no_block_spec
+  block_spec = block_specs[0]
+  if not all(
+      _block_shapes_equal(block_spec.block_shape, bs.block_shape)
+      for bs in block_specs[1:]
+  ):
+    raise ValueError(
+        'Cannot push block specs with different block shapes through stack:'
+        f' {[bs.block_shape for bs in block_specs]}'
+    )
 
   def _new_index_map(*args):
-    all_indices = [
-        (0,) * len(aval.shape) if bs.index_map is None else bs.index_map(*args)
-        for bs, aval in zip(block_specs, avals_in, strict=True)
-    ]
-    if not all(
-        (all_indices[0][i] is all_indices[j][i])
-        for i in range(len(all_indices[0]))
-        for j in range(len(all_indices))
-    ):
-      raise ValueError(
-          'Cannot statically prove that all input blocks to stack are the'
-          ' same.'
-      )
-    base_indices = list(all_indices[0])
+    base_indices = _push_identical_indices(block_specs, avals_in, args, 'stack')
     base_indices.insert(axis, 0)
     return tuple(base_indices)
 
-  block_spec = block_specs[0]
   new_block_shape = list(block_spec.block_shape)
-  new_block_shape.insert(axis, len(block_specs))
+  new_block_shape.insert(
+      axis,
+      pallas_core.Element(len(block_specs))
+      if any(isinstance(b, pallas_core.Element) for b in block_spec.block_shape)
+      else len(block_specs),
+  )
 
   return block_spec.replace(
       block_shape=tuple(new_block_shape),
-      index_map=None if block_spec.index_map is None else _new_index_map,
+      index_map=(
+          None
+          if all(bs.index_map is None for bs in block_specs)
+          else _new_index_map
+      ),
   )
 
 

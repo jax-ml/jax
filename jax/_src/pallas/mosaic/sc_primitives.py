@@ -301,12 +301,12 @@ def _gather_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if tref_aval.memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
-        f"Gather only supports loading from VMEM, got {tref_aval.memory_space}"
+        f"Gather only supports loading from VMEM, got {memory_space}"
     )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
@@ -387,19 +387,10 @@ def _scatter_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if isinstance(tref_aval.memory_space, pallas_core.CoreMemorySpace):
-    if not isinstance(tref_aval.memory_space.mesh, sc_core.VectorSubcoreMesh):
-      raise ValueError(
-          "Scatter only supports VectorSubcoreMesh, got"
-          f" {type(tref_aval.memory_space.mesh)}"
-      )
-    memory_space = tref_aval.memory_space.memory_space
-  else:
-    memory_space = tref_aval.memory_space
-  if memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
         f"Scatter only supports storing to VMEM, got {memory_space}"
     )
@@ -1279,15 +1270,23 @@ def _mask_all_reduce_lowering_rule(
     ctx: sc_lowering.LoweringRuleContext, x, *, reduce, kind: str
 ):
   [out_aval] = ctx.avals_out
-  return tpu.all_reduce(
-      ir.VectorType.get(
-          out_aval.shape,
-          ir.IntegerType.get_signless(32),
-      ),
-      x,
-      0,
-      ir.Attribute.parse(f"#tpu.reduction_kind<{kind}>"),
-  )
+  i32 = ir.IntegerType.get_signless(32)
+  out_type = ir.VectorType.get(out_aval.shape, i32)
+  kind_attr = ir.Attribute.parse(f"#tpu.reduction_kind<{kind}>")
+  # tpu.all_reduce only supports single-vreg 1D masks without layout passes.
+  if kind == "find_first_set" and ctx.lowering_context.needs_layout_passes:
+    if not ctx.forward_compatible and ctx.lowering_context.backend is not None:
+      res = tpu.reduce_index(ir.VectorType.get((1,), i32), x, 0, kind_attr)
+    else:
+      # Reshape to 2D because Mosaic IR serialization versions < 20 drop the
+      # reduced axis, which would yield a 0D vector.
+      [x_aval] = ctx.avals_in
+      i1 = ir.IntegerType.get_signless(1)
+      x_2d = vector.shape_cast(ir.VectorType.get((1, *x_aval.shape), i1), x)
+      res = tpu.reduce_index(ir.VectorType.get((1, 1), i32), x_2d, 1, kind_attr)
+      res = vector.shape_cast(ir.VectorType.get((1,), i32), res)
+    return vector.broadcast(out_type, res)
+  return tpu.all_reduce(out_type, x, 0, kind_attr)
 
 
 all_reduce_population_count_p = jax_core.Primitive(

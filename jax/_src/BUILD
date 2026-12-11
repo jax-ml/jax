@@ -509,6 +509,7 @@ py_library_providing_imports_info(
         ":typing",
         ":util",
         ":xla_bridge",
+        ":xla_metadata",
         "//jax/_src/lib",
     ] + py_deps("numpy"),
 )
@@ -530,6 +531,12 @@ pytype_strict_library(
         ":logging_config",
         "//jax/_src/lib",
     ],
+)
+
+pytype_strict_library(
+    name = "execution_options",
+    srcs = ["execution_options.py"],
+    deps = ["//jax/_src/lib"],
 )
 
 pytype_strict_library(
@@ -884,6 +891,7 @@ pytype_strict_library(
         ":api",
         ":mesh",
         ":util",
+        "//jax/_src/lib",
     ],
 )
 
@@ -1108,6 +1116,7 @@ pytype_strict_library(
         ":flattree",
         ":partial_eval",
         ":source_info_util",
+        ":state_types",
         ":tree_util",
         ":util",
     ],
@@ -1258,6 +1267,7 @@ pytype_strict_library(
         ":partition_spec",
         ":pretty_printer",
         ":remat",
+        ":source_info_util",
         ":stages",
         ":state_types",
         ":traceback_util",
@@ -1342,6 +1352,12 @@ pytype_strict_library(
     deps = [
         ":typing",
     ] + py_deps("numpy"),
+)
+
+pytype_strict_library(
+    name = "rng_order",
+    srcs = ["rng_order.py"],
+    deps = py_deps("numpy"),
 )
 
 pytype_strict_library(
@@ -1707,6 +1723,7 @@ pytype_strict_library(
         ":named_sharding",
         ":numpy",
         ":pretty_printer",
+        ":rng_order",
         ":shard_map",
         ":sharding",
         ":sharding_impls",

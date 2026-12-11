@@ -19,7 +19,7 @@ import math
 import operator
 import types
 import unittest
-from unittest import mock, SkipTest
+from unittest import SkipTest
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -43,11 +43,11 @@ from jax._src import literals
 from jax._src import test_util as jtu
 from jax._src.errors import UnexpectedTracerError
 from jax._src.interpreters import mlir
-from jax._src.lib import jaxlib_extension_version
 from jax._src.interpreters import pxla
 from jax._src.internal_test_util import lax_test_util
 from jax._src.lax import lax as lax_internal
 from jax._src.lax import utils as lax_utils
+from jax._src.lib.mlir.dialects import hlo as stablehlo_dialect
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src.util import safe_zip
 from jax._src.tree_util import tree_map
@@ -250,8 +250,6 @@ class LaxTest(jtu.JaxTestCase):
   @jtu.ignore_warning(message="invalid value", category=RuntimeWarning)
   def testLogPow(self, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/41261
-    if jaxlib_extension_version < 510:
-      self.skipTest("Requires jaxlib_extension_version >= 510")
     a = np.array([-1.0, -2.0, -2.0, -2.0, 2.0, -1.0], dtype=dtype)
     b = np.array([0.5, 0.5, 3.0, 2.0, 0.5, 0.0], dtype=dtype)
     args_maker = lambda: [a, b]
@@ -350,8 +348,6 @@ class LaxTest(jtu.JaxTestCase):
     self.assertAllClose(dc2, jnp.sum(ct))
 
   def testFmuladdPlatformLowering(self):
-    if jaxlib_extension_version < 515:
-      self.skipTest("Requires jaxlib_extension_version >= 515")
     if not jtu.stablehlo_version_at_least("1.24.0"):
       self.skipTest("Requires StableHLO >= 1.24.0")
     f = jax.jit(lax.fmuladd)
@@ -412,6 +408,7 @@ class LaxTest(jtu.JaxTestCase):
     self.assertTrue(proxy_rule_ctx.is_forward_compat())
 
   @jtu.sample_product(dtype=lax_test_util.int_dtypes + lax_test_util.uint_dtypes)
+  @jtu.thread_unsafe_test()  # mock.patch mutates module-global lax_internal.xla_version
   def testMulhiForwardCompatLowering(self, dtype):
     info = dtypes.iinfo(dtype)
     if not config.enable_x64.value and info.bits == 64:
@@ -432,11 +429,6 @@ class LaxTest(jtu.JaxTestCase):
       exported = export.export(jax.jit(lax.mulhi))(x, y)
       self.assertNotIn("chlo.mulhi", exported.mlir_module())
       self.assertArraysEqual(exported.call(x, y), expected)
-
-      with mock.patch.object(lax_internal, "xla_version", 78):
-        f = jax.jit(lambda a, b: lax.mulhi(a, b))
-        self.assertNotIn("chlo.mulhi", f.trace(x, y).lower().as_text())
-        self.assertArraysEqual(f(x, y), expected)
 
   # TODO test shift_left, shift_right_arithmetic, shift_right_logical
 
@@ -1534,11 +1526,6 @@ class LaxTest(jtu.JaxTestCase):
     self.assertEqual(lax.dot(*args_maker(), precision=algorithm).dtype, dtype)
 
   def _skipIfF8E4M3FNDotAlgorithmUnsupported(self, algorithm):
-    if jaxlib_extension_version < 514:
-      raise SkipTest(
-          f"The dot algorithm '{algorithm}' requires jaxlib_extension_version "
-          ">= 514."
-      )
     if not jtu.stablehlo_version_at_least("1.21.0"):
       raise SkipTest(
           f"The dot algorithm '{algorithm}' requires StableHLO >= 1.21.0."
@@ -1697,55 +1684,54 @@ class LaxTest(jtu.JaxTestCase):
       hlo = jax.jit(lax.dot).lower(lhs, rhs).as_text()
       self.assertRegex(hlo, expected)
 
-    if jaxlib_extension_version >= 514:
-      lhs_f16 = rng(lhs_shape, np.float16)
-      rhs_f16 = rng(rhs_shape, np.float16)
-      for num_ops in (3, 4):
-        preset = f"F8E4M3FN_F8E4M3FN_F32_X{num_ops}"
-        expected = (
-            "algorithm = <lhs_precision_type = f8E4M3FN, rhs_precision_type = "
-            "f8E4M3FN, accumulation_type = f32, lhs_component_count = 1, "
-            f"rhs_component_count = 1, num_primitive_operations = {num_ops}"
-        )
-        with jax.default_matmul_precision(preset):
-          # CPU rejects these presets, so lower for TPU.
-          hlo = (
-              jax.jit(lax.dot)
-              .trace(lhs, rhs)
-              .lower(lowering_platforms=("tpu",))
-              .as_text()
-          )
-          self.assertIn(expected, hlo)
-          hlo_outer = (
-              jax.jit(lambda x, y: jnp.einsum("i,j->ij", x, y))
-              .trace(lhs[0], rhs[0])
-              .lower(lowering_platforms=("tpu",))
-              .as_text()
-          )
-          self.assertNotIn("algorithm =", hlo_outer)
-        hlo_bf16_out = (
-            jax.jit(
-                partial(
-                    lax.dot,
-                    precision=preset,
-                    preferred_element_type=dtypes.bfloat16,
-                )
-            )
+    lhs_f16 = rng(lhs_shape, np.float16)
+    rhs_f16 = rng(rhs_shape, np.float16)
+    for num_ops in (3, 4):
+      preset = f"F8E4M3FN_F8E4M3FN_F32_X{num_ops}"
+      expected = (
+          "algorithm = <lhs_precision_type = f8E4M3FN, rhs_precision_type = "
+          "f8E4M3FN, accumulation_type = f32, lhs_component_count = 1, "
+          f"rhs_component_count = 1, num_primitive_operations = {num_ops}"
+      )
+      with jax.default_matmul_precision(preset):
+        # CPU rejects these presets, so lower for TPU.
+        hlo = (
+            jax.jit(lax.dot)
             .trace(lhs, rhs)
             .lower(lowering_platforms=("tpu",))
             .as_text()
         )
-        self.assertIn(expected, hlo_bf16_out)
-        self.assertNotIn("convert", hlo_bf16_out)
-        hlo_f16 = (
-            jax.jit(partial(lax.dot, precision=preset))
-            .trace(lhs_f16, rhs_f16)
+        self.assertIn(expected, hlo)
+        hlo_outer = (
+            jax.jit(lambda x, y: jnp.einsum("i,j->ij", x, y))
+            .trace(lhs[0], rhs[0])
             .lower(lowering_platforms=("tpu",))
             .as_text()
         )
-        self.assertIn(
-            "(tensor<3x4xf32>, tensor<4x3xf32>) -> tensor<3x3xf32>", hlo_f16
-        )
+        self.assertNotIn("algorithm =", hlo_outer)
+      hlo_bf16_out = (
+          jax.jit(
+              partial(
+                  lax.dot,
+                  precision=preset,
+                  preferred_element_type=dtypes.bfloat16,
+              )
+          )
+          .trace(lhs, rhs)
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+      self.assertIn(expected, hlo_bf16_out)
+      self.assertNotIn("convert", hlo_bf16_out)
+      hlo_f16 = (
+          jax.jit(partial(lax.dot, precision=preset))
+          .trace(lhs_f16, rhs_f16)
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+      self.assertIn(
+          "(tensor<3x4xf32>, tensor<4x3xf32>) -> tensor<3x3xf32>", hlo_f16
+      )
 
   @jtu.sample_product(
     [dict(lhs_shape=lhs_shape, rhs_shape=rhs_shape)
@@ -2578,6 +2564,25 @@ class LaxTest(jtu.JaxTestCase):
     self._CompileAndCheck(lax_fun, args_maker)
     self._CheckAgainstNumpy(reference_fun, lax_fun, args_maker)
 
+  def testUnaryReduceSqueezesSizeOneAxes(self):
+    x = np.arange(4, dtype=np.float32).reshape(1, 4)
+
+    def reduce_empty(a):
+      return lax.reduce_sum(a, ())
+
+    def reduce_unit(a):
+      return lax.reduce_sum(a, (0,))
+
+    hlo_empty = jax.jit(reduce_empty).lower(x).as_text("stablehlo")
+    self.assertNotIn("stablehlo.reduce(", hlo_empty)
+    self.assertNotIn("stablehlo.reshape", hlo_empty)
+    self.assertArraysEqual(jax.jit(reduce_empty)(x), x)
+
+    hlo_unit = jax.jit(reduce_unit).lower(x).as_text("stablehlo")
+    self.assertNotIn("stablehlo.reduce(", hlo_unit)
+    self.assertIn("stablehlo.reshape", hlo_unit)
+    self.assertArraysEqual(jax.jit(reduce_unit)(x), np.sum(x, axis=0))
+
   @jtu.sample_product(
     op=["add", "mul"],
     op_namespace=[lax, operator],
@@ -3035,6 +3040,62 @@ class LaxTest(jtu.JaxTestCase):
     self.assertEqual((0, 3, 2), out.shape)
 
   @jtu.sample_product(
+      [
+          dict(
+              shape=shape,
+              window_dimensions=window_dimensions,
+              window_dilation=window_dilation,
+          )
+          for shape, window_dimensions, window_dilation in [
+              ((), (), None),
+              ((5,), (2,), None),
+              ((5,), (2,), (3,)),
+              ((4, 5), (2, 3), None),
+              ((4, 5), (2, 2), (1, 2)),
+          ]
+      ],
+      padding=['VALID', 'SAME', 'SAME_LOWER'],
+  )
+  def testReduceWindowDefaultStrides(
+      self, shape, window_dimensions, window_dilation, padding
+  ):
+    rng = jtu.rand_small(self.rng())
+    init_val = np.asarray(0, dtype=np.float32)
+
+    def fun_default(operand, init_val):
+      return lax.reduce_window(
+          operand,
+          init_val,
+          lax.add,
+          window_dimensions,
+          padding=padding,
+          window_dilation=window_dilation,
+      )
+
+    def fun_explicit(operand, init_val):
+      return lax.reduce_window(
+          operand,
+          init_val,
+          lax.add,
+          window_dimensions,
+          window_strides=(1,) * len(window_dimensions),
+          padding=padding,
+          window_dilation=window_dilation,
+      )
+
+    operand = rng(shape, np.float32)
+    self.assertAllClose(
+        fun_default(operand, init_val), fun_explicit(operand, init_val)
+    )
+    self._CompileAndCheck(
+        fun_default, lambda: [rng(shape, np.float32), init_val]
+    )
+    # Separately test concrete init_val to cover the monoid reducer path.
+    self._CompileAndCheck(
+        lambda x: fun_default(x, init_val), lambda: [rng(shape, np.float32)]
+    )
+
+  @jtu.sample_product(
     [dict(op=op, np_op=np_op) for op, np_op in [
       (lax.cumsum, np.cumsum),
       (lax.cumprod, np.cumprod),
@@ -3083,6 +3144,14 @@ class LaxTest(jtu.JaxTestCase):
     if jtu.test_device_matches(["tpu"]) and dtype == np.float32:
       tol = 1e-4
     self._CheckAgainstNumpy(np_fun, fun, args_maker, atol=tol, rtol=tol)
+
+  @jtu.sample_product(dtype=lax_test_util.complex_dtypes)
+  def testCumulativeLogSumExpComplex(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42942
+    x = np.array([-np.inf, -np.inf, 1.0, 2.0], dtype=dtype)
+    expected = np.logaddexp.accumulate(x.real).astype(dtype)
+    tol = 1e-3 if jtu.test_device_matches(["tpu"]) and dtype == np.complex64 else None
+    self.assertAllClose(lax.cumlogsumexp(x), expected, atol=tol, rtol=tol)
 
   @jtu.sample_product(
     shape=[(), (3,), (3, 4)],
@@ -4526,12 +4595,12 @@ class LaxTest(jtu.JaxTestCase):
 
     for fn in (unrolled_fn, scan_fn):
       cpu_hlo = fn.trace(x).lower(lowering_platforms=("cpu",)).as_text()
-      if jaxlib_extension_version >= 515 and jtu.stablehlo_version_at_least("1.24.0"):
+      if jtu.stablehlo_version_at_least("1.24.0"):
         self.assertIn("stablehlo.fma", cpu_hlo)
       tpu_hlo = fn.trace(x).lower(lowering_platforms=("tpu",)).as_text()
       self.assertNotIn("stablehlo.fma", tpu_hlo)
 
-    if jaxlib_extension_version >= 515 and jtu.stablehlo_version_at_least("1.24.0"):
+    if jtu.stablehlo_version_at_least("1.24.0"):
       polyval_cpu_hlo = (
           polyval_fn.trace(jnp.array([c1, c0]), x)
           .lower(lowering_platforms=("cpu",))
@@ -5799,10 +5868,9 @@ class CompositeTest(jtu.JaxTestCase):
     self.assertAllClose(my_consts(x, scale=scale), jnp.round(x / scale))
 
     mlir_module = jax.jit(partial(my_consts, scale=scale)).lower(x).as_text()
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertIn(
-          "@main(%arg0: tensor<3xf32> {jax.const = true}, %arg1: tensor<3xf32>)", mlir_module
-      )
+    self.assertIn(
+        "@main(%arg0: tensor<3xf32> {jax.const = true}, %arg1: tensor<3xf32>)", mlir_module
+    )
     self.assertIn(
         "@my.consts(%arg0: tensor<3xf32>, %arg1: tensor<3xf32>) -> tensor<3xf32>", mlir_module
     )
@@ -6340,6 +6408,339 @@ class LaxUtilsTest(jtu.JaxTestCase):
         ),
         np.uint64,
     )
+
+
+# Contract lhs dimension 1 with rhs dimension 0.
+_DNUMS = (((1,), (0,)), ((), ()))
+_F8 = jnp.float8_e4m3fn
+_E8M0 = jnp.float8_e8m0fnu
+
+
+def _sds(shape, dtype, **kwargs):
+  return jax.ShapeDtypeStruct(shape, dtype, **kwargs)
+
+
+def _dot_general_ext(make_kwargs, **params):
+  """`dot_general_ext` of `lhs`, `rhs` and extra arrays passed as arguments.
+
+  `make_kwargs` maps the extra arrays to the block scaling and sparsity
+  arguments, so that they are traced like `lhs` and `rhs`.
+  """
+  return lambda lhs, rhs, *arrays: jax.lax.dot_general_ext(
+      lhs, rhs, _DNUMS, **params, **make_kwargs(*arrays)
+  )
+
+
+def _lhs_scaling(**kwargs):
+  return lambda scale: dict(
+      lhs_block_scaling=jax.lax.BlockScaling(scale, **kwargs)
+  )
+
+
+class DotGeneralExtTest(jtu.JaxTestCase):
+  """Tests `jax.lax.dot_general_ext`.
+
+  Operands follow MX block scaling: (128, 1024) by (1024, 256) fp8 operands
+  with one e8m0 scale per 32 elements of K, unless a test says otherwise.
+  """
+
+  def _skip_if_stablehlo_too_old(self):
+    # Also checks jaxlib's own StableHLO, since CPU reports no plugin version.
+    required = lax_internal._STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+    if not jtu.stablehlo_version_at_least(required) or (
+        stablehlo_dialect.get_smaller_version(
+            stablehlo_dialect.get_current_version(), required
+        )
+        != required
+    ):
+      self.skipTest(f"dot_general_ext requires StableHLO >= {required}")
+
+  def test_forward_compatible_lowering_is_rejected(self):
+    # Exported programs are downgraded to an older StableHLO version, which
+    # cannot represent the extensions.
+    fn = jax.jit(_dot_general_ext(_lhs_scaling()))
+    args = (
+        _sds((128, 1024), _F8),
+        _sds((1024, 256), _F8),
+        _sds((128, 32), _E8M0),
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not support forward compatible lowering"
+    ):
+      export.export(fn, platforms=("tpu",))(*args)
+
+  @parameterized.named_parameters(
+      # Asymmetric int8 quantization of both operands.
+      dict(
+          testcase_name="two_sided_with_zero_points",
+          operands=[
+              ((128, 1024), np.int8),
+              ((1024, 256), np.int8),
+              ((128, 32), jnp.bfloat16),
+              ((128, 32), np.int8),
+              ((32, 256), jnp.bfloat16),
+              ((32, 256), np.int8),
+          ],
+          make_kwargs=lambda ls, lz, rs, rz: dict(
+              lhs_block_scaling=jax.lax.BlockScaling(ls, lz),
+              rhs_block_scaling=jax.lax.BlockScaling(rs, rz),
+          ),
+          expected=[
+              "scale_idx = 2, zero_idx = 3",
+              "scale_idx = 4, zero_idx = 5",
+          ],
+      ),
+      # Blocks of 64 elements, split into chunks of 32 with stride 256.
+      dict(
+          testcase_name="strided_blocks",
+          operands=[((128, 1024), _F8), ((1024, 256), _F8), ((128, 16), _E8M0)],
+          make_kwargs=_lhs_scaling(block_stride=[256], block_steps=[32]),
+          expected=["strides = [0, 256]", "steps = [0, 32]"],
+      ),
+      # 33 padded scales of 32 elements cover K = 1024; 33 does not divide K.
+      dict(
+          testcase_name="padded_scales",
+          operands=[((128, 1024), _F8), ((1024, 256), _F8), ((128, 33), _E8M0)],
+          make_kwargs=_lhs_scaling(block_sizes=[32]),
+          expected=["block_sizes = [1, 32]"],
+      ),
+      # 1:4 sparsity stores the dense (128, 1024) lhs as (128, 256).
+      dict(
+          testcase_name="sparsity",
+          operands=[
+              ((128, 256), _F8),
+              ((1024, 256), _F8),
+              ((128, 256), np.uint8),
+          ],
+          make_kwargs=lambda idx: dict(
+              lhs_sparsity=jax.lax.StructuredSparsity(
+                  idx, n=1, m=4, dimension=1
+              )
+          ),
+          expected=["sparsity_config", "block_size = 4"],
+      ),
+  )
+  def test_lowering(self, operands, make_kwargs, expected):
+    self._skip_if_stablehlo_too_old()
+    fn = _dot_general_ext(make_kwargs, preferred_element_type=np.float32)
+    mlir = (
+        jax.jit(fn)
+        .lower(*(_sds(*o) for o in operands))
+        .as_text(dialect="stablehlo")
+    )
+    self.assertIn("-> tensor<128x256xf32>", mlir)
+    for text in expected:
+      self.assertIn(text, mlir)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="fp8", lhs=_F8, rhs=_F8),
+      dict(
+          testcase_name="fp8_preferred_f32",
+          lhs=_F8,
+          rhs=_F8,
+          preferred=np.float32,
+      ),
+      dict(testcase_name="mixed_fp8", lhs=_F8, rhs=jnp.float8_e5m2),
+      dict(
+          testcase_name="fp8_tie", lhs=jnp.float8_e4m3, rhs=jnp.float8_e4m3fnuz
+      ),
+  )
+  def test_same_dtype_rules_as_dot_general(self, lhs, rhs, preferred=None):
+    # The e8m0 scale never changes the result dtype.
+    def result_dtype(fn, *arrays):
+      try:
+        return jax.eval_shape(
+            fn, _sds((128, 1024), lhs), _sds((1024, 256), rhs), *arrays
+        ).dtype
+      except TypeError:
+        return TypeError
+
+    plain = lambda l, r: jax.lax.dot_general(
+        l, r, _DNUMS, preferred_element_type=preferred
+    )
+    scaled = _dot_general_ext(_lhs_scaling(), preferred_element_type=preferred)
+    self.assertEqual(
+        result_dtype(scaled, _sds((128, 32), _E8M0)), result_dtype(plain)
+    )
+
+  def test_requires_block_scaling_or_sparsity(self):
+    with self.assertRaisesRegex(ValueError, "use jax.lax.dot_general"):
+      jax.eval_shape(
+          lambda l, r: jax.lax.dot_general_ext(l, r, _DNUMS),
+          _sds((128, 1024), _F8),
+          _sds((1024, 256), _F8),
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scale_does_not_divide",
+          scale=(128, 30),
+          error="must be divisible by scale size",
+      ),
+      # Blocks span only contracting dimensions, not M.
+      dict(
+          testcase_name="blocked_non_contracting",
+          scale=(64, 32),
+          error="must match lhs shape .* along non contracting dimension 0",
+      ),
+      dict(
+          testcase_name="broadcast_non_contracting",
+          scale=(1, 32),
+          error="must match lhs shape .* along non contracting dimension 0",
+      ),
+      dict(
+          testcase_name="stride_without_steps",
+          kwargs=dict(block_stride=[256]),
+          error="must be given together",
+      ),
+      # Superblocks of 512 elements do not divide K = 768.
+      dict(
+          testcase_name="partial_superblock",
+          k=768,
+          scale=(128, 12),
+          kwargs=dict(block_stride=[256], block_steps=[32]),
+          error="multiple of the superblock size 512",
+      ),
+      dict(
+          testcase_name="block_sizes_length",
+          kwargs=dict(block_sizes=[32, 32]),
+          error="block_sizes length must match 1 contracting dims",
+      ),
+      # 16 scales of 32 cover 512 elements, but K = 1024.
+      dict(
+          testcase_name="block_sizes_under_cover",
+          scale=(128, 16),
+          kwargs=dict(block_sizes=[32]),
+          error="size 16 times block size 32 must cover lhs size 1024",
+      ),
+      dict(
+          testcase_name="block_sizes_positive",
+          scale=(128, 33),
+          kwargs=dict(block_sizes=[0]),
+          error="block_sizes .* must be positive",
+      ),
+      # Steps of 32 do not divide the explicit block size of 48.
+      dict(
+          testcase_name="block_sizes_with_steps",
+          scale=(128, 22),
+          kwargs=dict(block_sizes=[48], block_stride=[256], block_steps=[32]),
+          error="must divide the block size 48",
+      ),
+  )
+  def test_block_scaling_validation(
+      self, error, scale=(128, 16), k=1024, kwargs=None
+  ):
+    fn = _dot_general_ext(_lhs_scaling(**(kwargs or {})))
+    with self.assertRaisesRegex(ValueError, error):
+      jax.eval_shape(
+          fn, _sds((128, k), _F8), _sds((k, 256), _F8), _sds(scale, _E8M0)
+      )
+
+  def test_sparsity_validation(self):
+    fn = _dot_general_ext(
+        lambda idx: dict(
+            lhs_sparsity=jax.lax.StructuredSparsity(idx, n=1, m=4, dimension=1)
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "lhs_indices shape .* must match"):
+      jax.eval_shape(
+          fn,
+          _sds((128, 256), _F8),
+          _sds((1024, 256), _F8),
+          _sds((128, 128), np.uint8),
+      )
+
+  def _eval_sharded(self, fn, *operands):
+    """Evaluates `fn` on `(shape, dtype, spec)` operands on 4 abstract devices."""
+    mesh = jax.sharding.AbstractMesh(
+        (4,), ("x",), (jax.sharding.AxisType.Explicit,)
+    )
+    avals = [
+        _sds(shape, dtype, sharding=jax.NamedSharding(mesh, spec))
+        for shape, dtype, spec in operands
+    ]
+    with jax.sharding.use_abstract_mesh(mesh):
+      return jax.eval_shape(fn, *avals)
+
+  def test_sharding_along_contracting_dimension(self):
+    # Each of the 4 shards of K holds 256 elements, which is 8 whole blocks.
+    out = self._eval_sharded(
+        _dot_general_ext(_lhs_scaling(), out_sharding=jax.P()),
+        ((128, 1024), _F8, jax.P(None, "x")),
+        ((1024, 256), _F8, jax.P("x", None)),
+        ((128, 32), _E8M0, jax.P(None, "x")),
+    )
+    self.assertEqual(out.shape, (128, 256))
+    self.assertEqual(out.sharding.spec, jax.P(None, None))
+
+  def test_unreduced_out_sharding(self):
+    # Rejected at abstract evaluation, which `jit(...).lower` also runs.
+    with self.assertRaisesRegex(
+        core.ShardingTypeError,
+        "does not support unreduced axes in out_sharding",
+    ):
+      self._eval_sharded(
+          _dot_general_ext(
+              _lhs_scaling(), out_sharding=jax.P(None, None, unreduced={"x"})
+          ),
+          ((128, 1024), _F8, jax.P(None, "x")),
+          ((1024, 256), _F8, jax.P("x", None)),
+          ((128, 32), _E8M0, jax.P(None, "x")),
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scale_replicated",
+          lhs_spec=jax.P("x", None),
+          rhs_spec=jax.P(),
+          scale=((128, 32), _E8M0, jax.P()),
+          error="sharded like its operand along dimension 0",
+      ),
+      # Superblocks of 512 elements, but each of the 4 shards of K holds 256.
+      dict(
+          testcase_name="shard_splits_superblock",
+          lhs_spec=jax.P(None, "x"),
+          rhs_spec=jax.P("x", None),
+          scale=((128, 16), _E8M0, jax.P(None, "x")),
+          kwargs=dict(block_stride=[256], block_steps=[32]),
+          out_sharding=jax.P(),
+          error="whole units of 512 elements",
+      ),
+      # 36 scales of 32 cover 1152 elements, so each of the 4 shards of K holds
+      # 8 blocks of the operand but 9 scales.
+      dict(
+          testcase_name="padded_scale",
+          lhs_spec=jax.P(None, "x"),
+          rhs_spec=jax.P("x", None),
+          scale=((128, 36), _E8M0, jax.P(None, "x")),
+          kwargs=dict(block_sizes=[32]),
+          out_sharding=jax.P(),
+          error="cannot shard dimension 1 of lhs, .* does not cover exactly",
+      ),
+  )
+  def test_sharding_mismatch(
+      self, lhs_spec, rhs_spec, scale, error, kwargs=None, out_sharding=None
+  ):
+    fn = _dot_general_ext(
+        _lhs_scaling(**(kwargs or {})), out_sharding=out_sharding
+    )
+    with self.assertRaisesRegex(core.ShardingTypeError, error):
+      self._eval_sharded(
+          fn, ((128, 1024), _F8, lhs_spec), ((1024, 256), _F8, rhs_spec), scale
+      )
+
+  def test_block_scaling_as_jit_argument(self):
+    self._skip_if_stablehlo_too_old()
+    fn = lambda l, r, scaling: jax.lax.dot_general_ext(
+        l, r, _DNUMS, lhs_block_scaling=scaling
+    )
+    scaling = jax.lax.BlockScaling(_sds((128, 32), _E8M0))
+    mlir = (
+        jax.jit(fn)
+        .lower(_sds((128, 1024), _F8), _sds((1024, 256), _F8), scaling)
+        .as_text(dialect="stablehlo")
+    )
+    self.assertIn("scale_idx = 2", mlir)
 
 
 if __name__ == '__main__':

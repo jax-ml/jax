@@ -61,11 +61,11 @@ class TritonKernelAotTest : public ::testing::Test {
 
   static void SetUpTestSuite() {
     XLA_FFI_Handler_Bundle bundle = {
-        /*instantiate=*/kTritonKernelCallFfiInstantiate,
-        /*prepare=*/kTritonKernelCallFfiPrepare,
-        /*initialize=*/kTritonKernelCallFfiInitialize,
-        /*execute=*/CountingExecute,
-        /*record=*/CountingRecord,
+        .instantiate = kTritonKernelCallFfiInstantiate,
+        .prepare = kTritonKernelCallFfiPrepare,
+        .initialize = kTritonKernelCallFfiInitialize,
+        .execute = CountingExecute,
+        .record = CountingRecord,
     };
     if (auto* error = xla::ffi::Ffi::RegisterStaticHandler(
             xla::ffi::GetXlaFfiApi(), "triton_kernel_call_ffi", "CUDA",
@@ -88,7 +88,7 @@ TEST_F(TritonKernelAotTest, TritonKernelCallFfiAotFromHloFile) {
 
   xla::CompileOptions compile_options;
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       client->Compile(xla::XlaComputation(module->ToProto()), compile_options));
 
   ASSERT_OK_AND_ASSIGN(std::string serialized_aot_result,

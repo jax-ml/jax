@@ -137,10 +137,6 @@ class ValueSite:
       return f"{match.group(0)}:a-{self.index}"
 
 
-def is_hopper(arch: tuple[int, int]) -> bool:
-  return arch == (9, 0)
-
-
 def extract_assignment_candidates_from_reduce_equation(
     small: cs.RegisterLayout,
     large: cs.Variable,
@@ -220,16 +216,16 @@ def _default_tmem_layout_for_variable(
 def _register_layouts_for_optimized_transfer_to_smem(
     shaped_type: ir.ShapedType,
     smem_layout: cs.SMEMTransforms,
-    arch: tuple[int, int],
+    arch: utils.Arch,
 ) -> Iterator[fa.FragmentedLayout]:
   """Yields register layout candidates for optimized transfers to SMEM."""
-  if smem_layout.tiling is None:
+  if not smem_layout.tiling:
     reg_layout = fa.WGStridedFragLayout.from_shaped_type(shaped_type)
     if reg_layout is not None:
       yield reg_layout
     return
 
-  if is_hopper(arch):
+  if arch == utils.HOPPER:
     candidate_layouts = [
         fa.WGMMA_LAYOUT,
         fa.WGMMA_TRANSPOSED_LAYOUT,
@@ -338,7 +334,7 @@ def _extract_layout_candidates_from_tmem_registers_transfer(
 def _extract_layout_candidates_from_smem_registers_transfer(
     constraint: cs.IsTransferableSmemRegisters,
     division_constraint_per_var: dict[cs.Variable, cs.Divides],
-    arch: tuple[int, int]
+    arch: utils.Arch,
 ) -> Iterator[tuple[cs.Variable, cs.Constant]]:
   src, tgt = constraint.source, constraint.target
   match src, tgt:
@@ -364,7 +360,7 @@ def _extract_layout_candidates_from_smem_registers_transfer(
         if transform in yielded:
           continue
         yielded.add(transform)
-        yield variable, cs.SMEMTransforms(lc.TileTransform(tiling), swizzle)
+        yield variable, cs.SMEMTransforms(tiling, swizzle)
     return
 
   assert isinstance(constant, cs.SMEMTransforms)
@@ -404,7 +400,7 @@ def mma_tiling_constraint(
     swizzle_elems = (swizzle or 16) * 8 // bitwidth
     tiling = (swizzle_elems, 8) if is_transposed else (8, swizzle_elems)
     if all(s % t == 0 for s, t in zip(var.shape, tiling)):
-      allowed.append(cs.SMEMTransforms(lc.TileTransform(tiling), swizzle))
+      allowed.append(cs.SMEMTransforms(tiling, swizzle))
   if not allowed:
     assert tiling is not None
     raise _construct_value_error_with_op_stacktrace(
@@ -445,7 +441,7 @@ def _extract_layout_candidates_from_broadcast(
 
 # TODO(bchetioui): flatten this call hierarchy.
 def _extract_variable_assignments_from_constraints(
-    constraints: Sequence[cs.Constraint], arch: tuple[int, int],
+    constraints: Sequence[cs.Constraint], arch: utils.Arch,
 ) -> Iterator[tuple[cs.Variable, cs.Constant]]:
   """Attempts to extract variable assignments from all constraints."""
   dpv = _divides_per_var(constraints)
@@ -483,7 +479,7 @@ def _extract_variable_assignments_from_constraints(
 def conjure_assignment(
     unknowns: Sequence[cs.Variable],
     constraint_system: cs.ConstraintSystem,
-    arch: tuple[int, int],
+    arch: utils.Arch,
 ) -> Iterator[tuple[cs.Variable, cs.Constant]]:
   """Attempts to conjure an assignment for an unknown variable."""
   # TODO(allanrenucci): We should be able to short-circuit the search here if
@@ -527,7 +523,7 @@ def conjure_assignment(
           yield variable, cs.RegisterLayout(layout)
       case cs.MemorySpace.SMEM:
         # TODO(olechwierowicz): Consider inferring a standalone swizzle here.
-        yield variable, cs.SMEMTransforms(None, None)
+        yield variable, cs.SMEMTransforms((), None)
       case cs.MemorySpace.TMEM:
         layout = _default_tmem_layout_for_variable(variable)
         if layout is not None:
@@ -541,7 +537,7 @@ def find_assignments_for(
     constraint_system: cs.ConstraintSystem,
     *,
     fuel: int,
-    arch: tuple[int, int],
+    arch: utils.Arch,
 ) -> tuple[dict[cs.Variable, cs.Constant] | cs.Unsatisfiable, int]:
   """Attempts to find assignments that satisfy `constraint_system` for `unknowns`.
 
@@ -784,6 +780,12 @@ for _op in [
     arith.ShRSIOp,
 ]:
   _add_constraint_system_derivation_rule(_op)(_pointwise_op_constraint_system)
+
+# TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+if (_mulf_op := getattr(mgpu, "MulFOp", None)) is not None:
+  _add_constraint_system_derivation_rule(_mulf_op)(
+      _pointwise_op_constraint_system
+  )
 
 
 @_add_constraint_system_derivation_rule(mgpu.VectorLoadOp)
@@ -1094,10 +1096,10 @@ def _branching_op_constraint_system(
   for region in op.regions:
     [block] = region.blocks
     yield_op = _terminator(block, scf.YieldOp)
-    for var in value_sites_for_variable.keys():
+    for var, value_sites in value_sites_for_variable.items():
       assert var.key.type == VariableType.RESULT
       yield_operand = ValueSite(yield_op, VariableType.OPERAND, var.key.index)
-      value_sites_for_variable[var].append(yield_operand)
+      value_sites.append(yield_operand)
 
   return cs.ConstraintSystem(), value_sites_for_variable
 
@@ -1593,7 +1595,7 @@ def _tmem_alloc_constraint_system(
   in_smem = ValueSite(op, VariableType.OPERAND, 0)
   in_smem_var = cs.Variable(in_smem)
   assignments: dict[cs.Variable, cs.Constant] = {
-      in_smem_var: cs.SMEMTransforms(None, None)
+      in_smem_var: cs.SMEMTransforms((), None)
   }
   operands_for_variable = {result_var: [result], in_smem_var: [in_smem]}
   return cs.ConstraintSystem(assignments=assignments), operands_for_variable
@@ -1708,8 +1710,7 @@ def _tcgen05_mma_constraint_system(
     scale_index = list(op.operands).index(scale_operand)
     scale = ValueSite(op, VariableType.OPERAND, scale_index)
     scale_var = ctx.producer_ref(scale)
-    arch = ctx.arch
-    is_sm107f = arch.major == 10 and arch.minor >= 7
+    is_sm107f = ctx.arch.is_sm107f
     if scale_operand == op.a_scale and is_sm107f and not (op.collective and M == 64):
       # On sm_107f, A scales support both the 32-lane `scales_layout()` and the
       # 128-lane `scales_128_lane_layout()`. Both lower correctly, so we let the
@@ -1844,7 +1845,7 @@ def _async_store_sparse_metadata_smem_to_tmem_constraint_system(
               destination_variable: cs.TMEMLayout(
                   tcgen05.sparse_meta_layout()
               ),
-              source_variable: cs.SMEMTransforms(None, None),
+              source_variable: cs.SMEMTransforms((), None),
           },
       ),
       {source_variable: [source], destination_variable: [destination]},
@@ -1861,7 +1862,7 @@ def _async_store_scales_smem_to_tmem_constraint_system(
   destination_variable = ctx.producer_ref(destination)
 
   assignments: dict[cs.Variable, cs.Constant] = {
-      source_variable: cs.SMEMTransforms(None, None)
+      source_variable: cs.SMEMTransforms((), None)
   }
   k_tiles = destination.shape[1] // 4
   if source.shape == (1, k_tiles, 64, 16):
@@ -2125,7 +2126,7 @@ def _memref_load_store_op_constraint_system(
   ref_op_index = 0 if isinstance(op, memref.LoadOp) else 1
   ref = ValueSite(op, VariableType.OPERAND, ref_op_index)
   var = cs.Variable(ref)
-  assignments: dict[cs.Variable, cs.Constant] = {var: cs.SMEMTransforms(None, None)}
+  assignments: dict[cs.Variable, cs.Constant] = {var: cs.SMEMTransforms((), None)}
   return cs.ConstraintSystem(assignments=assignments), {var: [ref]}
 
 
@@ -2137,7 +2138,7 @@ def _cluster_launch_control_ops_constraint_system(
 ) -> ConstraintSystemDerivationRuleResult:
   ref = ValueSite(op, VariableType.OPERAND, 0)
   var = ctx.producer_ref(ref)
-  assignments: dict[cs.Variable, cs.Constant] = {var: cs.SMEMTransforms(None, None)}
+  assignments: dict[cs.Variable, cs.Constant] = {var: cs.SMEMTransforms((), None)}
   return cs.ConstraintSystem(assignments=assignments), {var: [ref]}
 
 
@@ -2147,23 +2148,21 @@ def _extract_smem_transforms_from_custom_transform_attrs(
   transforms = [layouts_lib.from_transform_attr(x) for x in transform_attrs]
   match transforms:
     case []:
-      tile_transform = None
+      tiling = ()
       swizzle = None
-    case [lc.TileTransform() as t]:
-      tile_transform = t
+    case [lc.TileTransform(tiling=tiling)]:
       swizzle = None
-    case [lc.TileTransform() as t, mgpu.SwizzlingMode() as s]:
-      tile_transform = t
+    case [lc.TileTransform(tiling=tiling), mgpu.SwizzlingMode() as s]:
       # TODO(olechwierowicz): We should eliminate `kNoSwizzle`, representing
       # this state as None is enough.
       swizzle = s.value if s != mgpu.SwizzlingMode.kNoSwizzle else None
     case [mgpu.SwizzlingMode() as s]:
-      tile_transform = None
+      tiling = ()
       swizzle = s.value if s != mgpu.SwizzlingMode.kNoSwizzle else None
     case _:
       raise NotImplementedError(f"Unsupported transforms {transforms}")
 
-  return cs.SMEMTransforms(tile_transform, swizzle)
+  return cs.SMEMTransforms(tiling, swizzle)
 
 
 @_add_constraint_system_derivation_rule(mgpu.WithTransformsOp)
@@ -2285,46 +2284,44 @@ def _async_load_store_constraint_system(
   return cs.ConstraintSystem(constraints=constraints), value_sites_for_variable
 
 
-# TODO(slebedev): Remove ``hasattr`` once the minimum jaxlib version is >0.12.0.
-if hasattr(mgpu, "AsyncLoadIm2colOp"):
-  @_add_constraint_system_derivation_rule(mgpu.AsyncLoadIm2colOp)
-  def _async_load_im2col_constraint_system(
-      ctx: DerivationContext,
-      op: mgpu.AsyncLoadIm2colOp,
-  ) -> ConstraintSystemDerivationRuleResult:
-    dst_ty = ir.MemRefType(op.destination.type)
-    dst_strides, _ = dst_ty.get_strides_and_offset()
-    if any(
-        s != cs_stride and d != 1
-        for s, cs_stride, d in zip(
-            dst_strides,
-            utils.get_contiguous_strides(dst_ty.shape),
-            dst_ty.shape,
-            strict=True,
-        )
-    ):
-      raise ValueError(
-          "async_load_im2col requires the destination SMEM memref to be"
-          f" contiguous, got strides {dst_strides} for shape {dst_ty.shape}."
+@_add_constraint_system_derivation_rule(mgpu.AsyncLoadIm2colOp)
+def _async_load_im2col_constraint_system(
+    ctx: DerivationContext,
+    op: mgpu.AsyncLoadIm2colOp,
+) -> ConstraintSystemDerivationRuleResult:
+  dst_ty = ir.MemRefType(op.destination.type)
+  dst_strides, _ = dst_ty.get_strides_and_offset()
+  if any(
+      s != cs_stride and d != 1
+      for s, cs_stride, d in zip(
+          dst_strides,
+          utils.get_contiguous_strides(dst_ty.shape),
+          dst_ty.shape,
+          strict=True,
       )
-    operand = ValueSite(op, VariableType.OPERAND, 1)
-    var = ctx.producer_ref(operand)
-    num_channels = dst_ty.shape[-1]
-    row_bytes = num_channels * utils.bitwidth(dst_ty.element_type) // 8
-    swizzle = (
-        cast(cs.Swizzle, row_bytes) if row_bytes in (32, 64, 128) else None
+  ):
+    raise ValueError(
+        "async_load_im2col requires the destination SMEM memref to be"
+        f" contiguous, got strides {dst_strides} for shape {dst_ty.shape}."
     )
-    tiling: lc.TileTransform | None = None
-    if dst_ty.shape[-2] % 8 == 0:
-      tiling = lc.TileTransform((8, num_channels))
-    # The destination must have a single tile along the channel dimension.
-    # im2col TMA writes a row-major box, so the tiling must not reorder rows,
-    # and a swizzle must span exactly one row.
-    allowed = tuple(
-        cs.SMEMTransforms(t, s) for t in (tiling, None) for s in (swizzle, None)
-    )
-    constraints: list[cs.Constraint] = [cs.OneOf(expr=var, allowed=allowed)]
-    return cs.ConstraintSystem(constraints=constraints), {var: [operand]}
+  operand = ValueSite(op, VariableType.OPERAND, 1)
+  var = ctx.producer_ref(operand)
+  num_channels = dst_ty.shape[-1]
+  row_bytes = num_channels * utils.bitwidth(dst_ty.element_type) // 8
+  swizzle = (
+      cast(cs.Swizzle, row_bytes) if row_bytes in (32, 64, 128) else None
+  )
+  tiling: tuple[int, ...] = ()
+  if dst_ty.shape[-2] % 8 == 0:
+    tiling = (8, num_channels)
+  # The destination must have a single tile along the channel dimension.
+  # im2col TMA writes a row-major box, so the tiling must not reorder rows,
+  # and a swizzle must span exactly one row.
+  allowed = tuple(
+      cs.SMEMTransforms(t, s) for t in (tiling, ()) for s in (swizzle, None)
+  )
+  constraints: list[cs.Constraint] = [cs.OneOf(expr=var, allowed=allowed)]
+  return cs.ConstraintSystem(constraints=constraints), {var: [operand]}
 
 
 @_add_constraint_system_derivation_rule(mgpu.AsyncPrefetchOp)
@@ -2478,10 +2475,10 @@ def assign_layouts(solution: dict[ValueSite, cs.Constant]) -> None:
       for tl in transforms:
         assert isinstance(tl.layout, cs.SMEMTransforms)
         attrs = []
-        tiling_transform = tl.layout.tiling
+        tiling = tl.layout.tiling
         swizzle_v = tl.layout.swizzle
-        if tiling_transform is not None:
-          attrs.append(layouts_lib.to_transform_attr(tiling_transform))
+        if tiling:
+          attrs.append(layouts_lib.to_transform_attr(lc.TileTransform(tiling)))
         if swizzle_v is not None:
           swizzle = mgpu.SwizzlingMode(swizzle_v)
           attrs.append(layouts_lib.to_transform_attr(swizzle))
@@ -2668,7 +2665,7 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, cst in system.assignments.items():
     if var in candidates_per_var:
-      if isinstance(cst, cs.SMEMTransforms) and cst.tiling is not None:
+      if isinstance(cst, cs.SMEMTransforms):
         candidates_per_var[var].append(cst)
 
   # We only look at candidates from `OneOf` because candidates extracted from it
@@ -2681,7 +2678,7 @@ def _check_unsatisfiable_divisibility_constraints(
         if var not in candidates_per_var or var in system.assignments:
           continue
         for cand in allowed:
-          if isinstance(cand, cs.SMEMTransforms) and cand.tiling is not None:
+          if isinstance(cand, cs.SMEMTransforms):
             candidates_per_var[var].append(cand)
 
   def _culprit_indices(tiling: tuple[int, ...], multiple: tuple[int, ...]):
@@ -2696,6 +2693,8 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, constraint in divides_per_var.items():
     candidates = candidates_per_var[var]
+    if not candidates:
+      continue
     multiple = constraint.tiling_multiple
     if any(cs.Divides(c, multiple).holds() for c in candidates):
       continue
@@ -2703,6 +2702,34 @@ def _check_unsatisfiable_divisibility_constraints(
     # At this point we know that the contradiction for `var` within the `system`
     # exist. We attempt to fetch the troublesome value site to build a localized
     # error message.
+    candidate_tilings = list(dict.fromkeys(cand.tiling for cand in candidates))
+    if all(len(tiling) > len(multiple) for tiling in candidate_tilings):
+      culprit_op = ctx.op_for_constraint.get(constraint)
+      if culprit_op is None:
+        # `ctx.op_for_constraint` only maps original per-op constraints created
+        # before `saturate_divides_constraints_for_equal_vars`, so propagated or
+        # merged `Divides` constraints are not keys in it (and a merged
+        # `Divides` may originate from multiple ops).
+        # Since  `merge_divides_constraints` truncates to `min(len(d0), len(d1))`
+        # any original `Divides` for equivalent vars defining the same len(multiple)
+        # was responsible for capping the rank of the candidate tiling.
+        equal_vars = cs.compute_transitively_equal_vars(system)
+        equiv_vars = {var, *equal_vars.get(var, ())}
+        culprit_op = next(
+            (
+              op for c, op in ctx.op_for_constraint.items()
+              if isinstance(c, cs.Divides) and c.expr in equiv_vars and len(c.tiling_multiple) == len(multiple)
+            ),
+            var.key.operation,
+        )
+      tilings_str = ", ".join(str(t) for t in candidate_tilings)
+      msg = (
+          "Failed to infer a possible set of layouts: all candidate tilings"
+          f" ({tilings_str}) have higher rank than the maximum tileable rank"
+          f" ({len(multiple)})."
+      )
+      raise _construct_value_error_with_op_stacktrace(msg, culprit_op)
+
     def transfer_ops():
       for vs in [var.key] + ctx.value_sites_for_variable.get(var, []):
         if isinstance(vs, ValueSite) and isinstance(
@@ -2711,11 +2738,7 @@ def _check_unsatisfiable_divisibility_constraints(
           yield vs.operation
 
     for op in transfer_ops():
-      for cand in candidates:
-        # TODO(olechwierowicz): If only len(multiple) < len(tiling) candidates
-        # are present we should raise too.
-        assert cand.tiling is not None
-        tiling = cand.tiling.tiling
+      for tiling in candidate_tilings:
         if len(tiling) > len(multiple):
           continue
         # None of the tiling candidates satisfy the constraint. Here
@@ -2753,17 +2776,16 @@ def try_raise_constraint_specific_error(op: ir.OpView, constraint: cs.Constraint
         optimized=optimized
     ):
       match smem_transforms:
-        case cs.SMEMTransforms(tiling=None, swizzle=None):
+        case cs.SMEMTransforms(tiling=(), swizzle=None):
           ref_str = "untransformed ref"
-        case cs.SMEMTransforms(tiling=lc.TileTransform() as t, swizzle=None):
-          ref_str = f"ref with transforms (TilingTransform({t.tiling}),)"
-        case cs.SMEMTransforms(tiling=None, swizzle=s) if s is not None:
+        case cs.SMEMTransforms(tiling=t, swizzle=None):
+          ref_str = f"ref with transforms (TilingTransform({t}),)"
+        case cs.SMEMTransforms(tiling=(), swizzle=s):
           ref_str = f"ref with transforms (SwizzleTransform({s}),)"
         case cs.SMEMTransforms(tiling=t, swizzle=s):
-          assert t is not None and s is not None
           ref_str = (
               "ref with transforms "
-              f"(TilingTransform({t.tiling}), SwizzleTransform({s}))"
+              f"(TilingTransform({t}), SwizzleTransform({s}))"
           )
       opt_str = "optimized " if optimized else ""
       msg = (
@@ -2837,7 +2859,7 @@ def diagnose_unsatisfiable_system(
   if not isinstance(saturated_system, cs.Unsatisfiable):
     _check_unsatisfiable_divisibility_constraints(ctx, saturated_system)
 
-  # TODO(bchetioui): add more error diagnostics.
+  # TODO(bchetioui,olechwierowicz): add more error diagnostics.
   raise ValueError(
       "Failed to infer a possible set of layouts. This should only happen if "
       "user-provided layout casts are unsatisfiable. To dump the constraint "
@@ -2894,7 +2916,7 @@ def check_for_expensive_relayout(module: ir.Module):
 
 def infer_layout(
     module: ir.Module, *, fuel: int = _DEFAULT_LAYOUT_INFERENCE_FUEL,
-    arch: tuple[int, int] = (9, 0)
+    arch: utils.Arch = utils.HOPPER
 ):
   """Infers layouts for the given module.
 
@@ -2915,7 +2937,7 @@ def infer_layout(
   """
   global_constraint_system: cs.ConstraintSystem | cs.Unsatisfiable
   global_constraint_system = cs.ConstraintSystem()
-  ctx = DerivationContext(arch=utils.Arch(*arch))
+  ctx = DerivationContext(arch)
 
   def gather_constraints(op: Any):
     # Terminator ops are handled directly by the op whose region they belong to.

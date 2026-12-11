@@ -117,8 +117,12 @@ class ExpTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_exp_accuracy(self, dtype):
+    if xla_version >= 98:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.5, f64: 1.5})
+    else:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.5, f64: 2.0})
     bounds = [
-        ("cpu", {f16: 1.0, f32: 1.5, f64: 2.0}),
+        cpu_bounds,
         ("gpu", {bf16: 1.0, f16: 1.0, f32: 2.0, f64: 1.5}),
         (TPU_EUPV1, {bf16: 1.0, f16: 1.0, f32: 116.0}),
         ("tpu_v5p", {bf16: 1.0, f16: 1.0, f32: 109.5}),
@@ -128,8 +132,7 @@ class ExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.exp,
-        np.exp,
-        mpmath.exp,
+        util.mpmath_reference(mpmath.exp, np.exp),
         dtype,
         bounds=bounds,
         interesting_points=_EXP_INTERESTING_POINTS,
@@ -137,8 +140,12 @@ class ExpTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_exp_highest_accuracy(self, dtype):
+    if xla_version >= 98:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.5, f64: 1.5})
+    else:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.5, f64: 2.0})
     bounds = [
-        ("cpu", {f16: 1.0, f32: 1.5, f64: 2.0}),
+        cpu_bounds,
         ("gpu", {bf16: 1.0, f16: 1.0, f32: 2.0, f64: 1.5}),
         ([*TPU_EUPV1, "tpu_v5p"], {bf16: 1.0, f16: 1.0, f32: 1.5}),
         (["tpu_v6e", "tpu_7x"], {f32: 1.5}),
@@ -146,8 +153,7 @@ class ExpTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _exp_highest,
-        np.exp,
-        mpmath.exp,
+        util.mpmath_reference(mpmath.exp, np.exp),
         dtype,
         bounds=bounds,
         interesting_points=_EXP_INTERESTING_POINTS,
@@ -159,23 +165,17 @@ class Exp2Test(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_exp2_accuracy(self, dtype):
-    if xla_version >= 80:
-      bounds = [
-          ("cpu", {f16: 1.0}),
-          ("gpu", {f16: 1.0, f32: 2.5, f64: 1.0}),
-          (TPU_EUPV1, {f16: 1.0, f32: 61.0}),
-          ("tpu_v5p", {f16: 1.0, f32: 65.5}),
-          (["tpu_v6e", "tpu_7x"], {f16: 1.0, f32: 1.5}),
-      ]
+    if xla_version >= 93:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.0, f64: 1.0})
     else:
-      bounds = [
-          ("cpu", {bf16: 101.0, f16: 14.0, f32: 68.5, f64: 719.0}),
-          ("gpu", {bf16: 101.0, f16: 14.0, f32: 69.0, f64: 719.0}),
-          (TPU_EUPV1, {bf16: 44.0, f16: 7.5, f32: 141.5}),
-          ("tpu_v5p", {bf16: 44.0, f16: 7.5, f32: 133.0}),
-          ("tpu_v6e", {bf16: 44.0, f16: 7.5, f32: 90.0}),
-          ("tpu_7x", {bf16: 75.0, f16: 7.5, f32: 90.0}),
-      ]
+      cpu_bounds = ("cpu", {f16: 1.0})
+    bounds = [
+        cpu_bounds,
+        ("gpu", {f16: 1.0, f32: 2.5, f64: 1.0}),
+        (TPU_EUPV1, {f16: 1.0, f32: 61.0}),
+        ("tpu_v5p", {f16: 1.0, f32: 65.5}),
+        (["tpu_v6e", "tpu_7x"], {f16: 1.0, f32: 1.5}),
+    ]
     ignore_inputs = [
         (["cpu", "gpu", "tpu"], {bf16: [0x4300]}),
     ]
@@ -199,8 +199,7 @@ class Exp2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.exp2,
-        np.exp2,
-        lambda x: mpmath.power(2, x),
+        util.mpmath_reference(lambda x: mpmath.power(2, x), np.exp2),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -209,10 +208,12 @@ class Exp2Test(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_exp2_highest_accuracy(self, dtype):
-    if xla_version < 80:
-      self.skipTest("Requires xla_version >= 80")
+    if xla_version >= 93:
+      cpu_bounds = ("cpu", {f16: 1.0, f32: 1.0, f64: 1.0})
+    else:
+      cpu_bounds = ("cpu", {f16: 1.0})
     bounds = [
-        ("cpu", {f16: 1.0}),
+        cpu_bounds,
         ("gpu", {f16: 1.0, f32: 2.5, f64: 1.0}),
         ("tpu", {f16: 1.0, f32: 1.5}),
     ]
@@ -222,8 +223,7 @@ class Exp2Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _exp2_highest,
-        np.exp2,
-        lambda x: mpmath.power(2, x),
+        util.mpmath_reference(lambda x: mpmath.power(2, x), np.exp2),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -251,8 +251,7 @@ class Expm1Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.expm1,
-        np.expm1,
-        mpmath.expm1,
+        util.mpmath_reference(mpmath.expm1, np.expm1),
         dtype,
         bounds=bounds,
         check_signed_zeros=check_signed_zeros,
@@ -270,8 +269,7 @@ class Expm1Test(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         _expm1_highest,
-        np.expm1,
-        mpmath.expm1,
+        util.mpmath_reference(mpmath.expm1, np.expm1),
         dtype,
         bounds=bounds,
         interesting_points=_expm1_interesting_points(dtype),
@@ -322,13 +320,19 @@ class Exp2m1Test(jtu.JaxTestCase):
         ("gpu", {f16: 1.0, f32: 1.0, f64: 1.0}),
         ("tpu", {f16: 1.0, f32: 1.0}),
     ]
+    # On TPU, FTZ flushes negative subnormal outputs (e.g. at x = -tiny, where
+    # exp2m1(x) ~= -ln(2) * tiny) to +0.0 in bf16 and f32; exact -0.0 is still
+    # checked in test_exp2m1_special_values below.
+    check_signed_zeros = [
+        ("tpu", {bf16: False, f32: False}),
+    ]
     util.check_unary_precision(
         self,
         lax.exp2m1,
-        _exp2m1_ref,
-        _mpmath_exp2m1,
+        util.mpmath_reference(_mpmath_exp2m1, _exp2m1_ref),
         dtype,
         bounds=bounds,
+        check_signed_zeros=check_signed_zeros,
         interesting_points=_exp2m1_interesting_points(dtype),
     )
 
@@ -408,8 +412,10 @@ class LogisticTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.logistic,
-        lambda x: 1.0 / (1.0 + np.exp(-x)),
-        lambda x: 1 / (1 + mpmath.exp(-x)),
+        util.mpmath_reference(
+            lambda x: 1 / (1 + mpmath.exp(-x)),
+            lambda x: 1.0 / (1.0 + np.exp(-x)),
+        ),
         dtype,
         bounds=bounds,
         interesting_points=_logistic_interesting_points(dtype),
@@ -428,8 +434,10 @@ class LogisticTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           _logistic_highest,
-          lambda x: 1.0 / (1.0 + np.exp(-x)),
-          lambda x: 1 / (1 + mpmath.exp(-x)),
+          util.mpmath_reference(
+              lambda x: 1 / (1 + mpmath.exp(-x)),
+              lambda x: 1.0 / (1.0 + np.exp(-x)),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_logistic_interesting_points(dtype),
@@ -453,8 +461,10 @@ class LogisticGradTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           jax.jit(jax.vmap(jax.grad(_logistic_highest))),
-          lambda x: (1.0 / (1.0 + np.exp(-x))) * (1.0 / (1.0 + np.exp(x))),
-          lambda x: 1 / (4 * mpmath.cosh(x / 2) ** 2),
+          util.mpmath_reference(
+              lambda x: 1 / (4 * mpmath.cosh(x / 2) ** 2),
+              lambda x: (1.0 / (1.0 + np.exp(-x))) * (1.0 / (1.0 + np.exp(x))),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_logistic_interesting_points(dtype),

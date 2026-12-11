@@ -331,6 +331,48 @@ class PrngTest(jtu.JaxTestCase):
         self.assertEqual(bits64.shape, (3,))
         self.assertEqual(bits64.dtype, expected_dtype)
 
+  @jtu.sample_product(
+      mode=["low", "high", "highest"],
+      dtype=[np.float64, np.complex128],
+  )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
+  def testNormalExplicitX64DtypeAllow(self, mode, dtype):
+    # https://github.com/jax-ml/jax/issues/42818
+    # https://github.com/jax-ml/jax/issues/42925
+    key = jax.random.key(0)
+    with config.enable_x64(True):
+      expected = jax.random.normal(key, (4,), dtype=dtype, mode=mode)
+    with config.enable_x64(False), config.explicit_x64_dtypes("allow"):
+      actual = jax.random.normal(key, (4,), dtype=dtype, mode=mode)
+    self.assertEqual(actual.dtype, np.dtype(dtype))
+    self.assertArraysEqual(actual, expected)
+
+  @jtu.sample_product(
+      mode=["low", "high"],
+  )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
+  def testTruncatedNormalExplicitX64DtypeAllow(self, mode):
+    # https://github.com/jax-ml/jax/issues/42925
+    key = jax.random.key(0)
+    with config.enable_x64(True):
+      expected_scalar = jax.random.truncated_normal(
+          key, -2.0, 2.0, (4,), dtype=np.float64, mode=mode)
+      lower = jnp.array([[-2.0, 0.5, 8.0]], dtype=np.float64)
+      upper = jnp.array([[2.0, 0.5 + 1e-12, 10.0]], dtype=np.float64)
+      expected_array = jax.random.truncated_normal(
+          key, lower, upper, (4, 3), dtype=np.float64, mode=mode)
+    with config.enable_x64(False), config.explicit_x64_dtypes("allow"):
+      actual_scalar = jax.random.truncated_normal(
+          key, -2.0, 2.0, (4,), dtype=np.float64, mode=mode)
+      lower = jnp.array([[-2.0, 0.5, 8.0]], dtype=np.float64)
+      upper = jnp.array([[2.0, 0.5 + 1e-12, 10.0]], dtype=np.float64)
+      actual_array = jax.random.truncated_normal(
+          key, lower, upper, (4, 3), dtype=np.float64, mode=mode)
+    self.assertEqual(actual_scalar.dtype, np.dtype("float64"))
+    self.assertArraysEqual(actual_scalar, expected_scalar)
+    self.assertEqual(actual_array.dtype, np.dtype("float64"))
+    self.assertArraysEqual(actual_array, expected_array)
+
   @skipIf(config.threefry_partitionable.value, 'changed random bit values')
   @parameterized.parameters([{'make_key': ctor} for ctor in KEY_CTORS])
   def testRngRandomBitsViewProperty(self, make_key):

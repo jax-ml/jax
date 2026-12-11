@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <Python.h>
 
+#include <bit>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -28,7 +29,6 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/status_casters.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/device.h"
@@ -101,6 +102,8 @@ limitations under the License.
 #include "jaxlib/config.h"
 #include "jaxlib/custom_call_sharding.h"
 #include "jaxlib/dlpack.h"
+#include "jaxlib/donation_recovery.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/jax_jit.h"
 #include "jaxlib/mlir.h"
@@ -114,6 +117,7 @@ limitations under the License.
 #include "jaxlib/py_device_list.h"
 #include "jaxlib/py_executable.h"
 #include "jaxlib/py_memory_space.h"
+#include "jaxlib/py_relocatable.h"
 #include "jaxlib/python_ref_manager.h"
 #include "jaxlib/pytree.h"
 #include "jaxlib/sharding.h"
@@ -519,7 +523,7 @@ NB_MODULE(_jax, m) {
         if (library_path.has_value()) {
           const PJRT_Api* api = xla::ValueOrThrow(
               pjrt::LoadPjrtPlugin(platform_name, *library_path));
-          return nb::capsule(absl::bit_cast<void*>(api), "pjrt_c_api");
+          return nb::capsule(std::bit_cast<void*>(api), "pjrt_c_api");
         }
         if (std::string_view(c_api->name()) != "pjrt_c_api") {
           throw nb::value_error(
@@ -536,7 +540,7 @@ NB_MODULE(_jax, m) {
       "get_pjrt_plugin",
       [](std::string platform_name) -> nb::capsule {
         const PJRT_Api* api = xla::ValueOrThrow(pjrt::PjrtApi(platform_name));
-        return nb::capsule(absl::bit_cast<void*>(api), "pjrt_c_api");
+        return nb::capsule(std::bit_cast<void*>(api), "pjrt_c_api");
       },
       nb::arg("platform_name"));
   m.def("pjrt_plugin_initialized", [](std::string platform_name) -> bool {
@@ -692,6 +696,7 @@ NB_MODULE(_jax, m) {
   PyToken::Register(m);
   PyShardedToken::Register(m);
   PyExecutable::Register(m);
+  PyRelocatable::Register(m);
 
   m.attr("dlpack_version") = kDlPackVersion;
   m.def("buffer_to_dlpack_managed_tensor",
@@ -745,11 +750,13 @@ NB_MODULE(_jax, m) {
         &jax::SetSendTracebackToRuntimeThreadLocal, nb::arg("mode").none());
 
   BuildConfigSubmodule(m);
+  BuildExecutionOptionsSubmodule(m);
   BuildIfrtProgramsSubmodule(m);
   BuildPytreeSubmodule(m);
   BuildGuardSubmodule(m);
   BuildJaxjitSubmodule(m);
   BuildPjitSubmodule(m);
+  BuildDonationRecoverySubmodule(m);
   Traceback::Register(m);
   BuildMlirSubmodule(m);
   BuildCustomCallShardingPybindAPI(m);
@@ -1220,6 +1227,7 @@ NB_MODULE(_jax, m) {
   m.def("set_typed_ndarray_type", &SetTypedNdArrayType);
   m.def("set_invalid_input_exception", &SetInvalidInputException);
   m.def("set_valid_dtypes", &SetValidDtypes);
+  xla::ExportBytesDType(m);
   m.def(
       "register_canonicalize_value_handler",
       [](nb::object type, nb::object handler) {

@@ -16,24 +16,20 @@ limitations under the License.
 #include "jaxlib/to_ifrt_sharding.h"
 
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "absl/base/const_init.h"
-#include "absl/base/no_destructor.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "nanobind/nanobind.h"
-#include "nanobind/stl/string.h"  // IWYU pragma: keep
+#include "nanobind/stl/string_view.h"  // IWYU pragma: keep
+#include "jaxlib/hlo_sharding_spec_cache.h"
 #include "jaxlib/nb_class_ptr.h"
 #include "jaxlib/py_device_list.h"
 #include "jaxlib/sharding.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/pjrt/lru_cache.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/memory.h"
@@ -41,10 +37,8 @@ limitations under the License.
 #include "xla/python/ifrt/sharding.h"
 #include "xla/python/ifrt/sharding_spec.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
-#include "xla/python/pjrt_ifrt/xla_sharding_spec.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace jax {
@@ -94,7 +88,9 @@ xla::ifrt::MemoryKind GetMemoryKind(nb::handle sharding) {
   if (py_memory_kind.is_none()) {
     return xla::ifrt::MemoryKind();
   }
-  return xla::ifrt::MemoryKind(nb::cast<std::string>(py_memory_kind));
+  // `py_memory_kind` outlives `MemoryKind(...)`, which interns the string view
+  // before returning.
+  return xla::ifrt::MemoryKind(nb::cast<std::string_view>(py_memory_kind));
 }
 
 // Converts a JAX Sharding into `xla::ifrt::HloSharding`.
@@ -111,28 +107,14 @@ absl::StatusOr<xla::ifrt::ShardingRef> GetIfrtHloSharding(
     }
   }
 
-  using CacheT = xla::LRUCache<std::pair<int, xla::HloSharding>,
-                               xla::ifrt::ShardingSpecRef>;
-
-  static absl::Mutex mu(absl::kConstInit);
-  static absl::NoDestructor<CacheT::LRUList> lru_list(4096);
-  static absl::NoDestructor<CacheT> cache(lru_list.get());
-
   ABSL_ASSIGN_OR_RETURN(xla::ifrt::DeviceListRef device_list,
                         GetIfrtDeviceList(sharding));
   xla::ifrt::MemoryKind memory_kind = GetMemoryKind(sharding.ptr());
 
   xla::HloSharding hlo_sharding = GetXlaHloSharding(sharding, num_dimensions);
-  xla::ifrt::ShardingSpecRef sharding_spec;
-  {
-    absl::MutexLock l(mu);
-    sharding_spec = cache->GetOrCreateIfAbsent(
-        std::make_pair(device_list->size(), std::move(hlo_sharding)),
-        [](const std::pair<int, xla::HloSharding>& key)
-            -> xla::ifrt::ShardingSpecRef {
-          return xla::ifrt::HloShardingSpec::Create(key.first, key.second);
-        });
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      xla::ifrt::ShardingSpecRef sharding_spec,
+      GetOrCreateHloShardingSpec(device_list->size(), std::move(hlo_sharding)));
 
   ABSL_ASSIGN_OR_RETURN(
       xla::ifrt::ShardingRef ifrt_sharding,

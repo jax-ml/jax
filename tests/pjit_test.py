@@ -40,6 +40,7 @@ from jax._src import pretty_printer as pp
 from jax import stages
 from jax import lax
 from jax._src.lax import lax as lax_internal
+from jax._src.lib import xla_version
 from jax.lax import with_sharding_constraint
 from jax._src.xla_metadata import set_xla_metadata
 from jax._src.random import prng
@@ -67,7 +68,6 @@ from jax._src import mesh as mesh_lib
 from jax._src.mesh import AxisType, get_abstract_mesh
 from jax._src.interpreters import pxla
 from jax._src.lib import xla_client as xc
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.util import curry, unzip2
 from jax._src import tree_util
 
@@ -424,7 +424,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     self.assertDeleted(x)
 
   @jtu.run_on_devices('tpu', 'cpu', 'gpu')
-  def testBufferDonationNotDonated(self):
+  def testBufferDonationWithoutAlias(self):
     mesh = jtu.create_mesh((2,), 'x')
     s = NamedSharding(mesh, P('x'))
 
@@ -434,7 +434,10 @@ class PJitTest(jtu.BufferDonationTestCase):
 
     x = jax.device_put(np.arange(16).reshape(8, 2), s)
     f(x)
-    self.assertNotDeleted(x)
+    if xla_version >= 94:
+      self.assertDeleted(x)
+    else:
+      self.assertNotDeleted(x)
 
   @jtu.run_on_devices('tpu', 'cpu', 'gpu')
   def testBufferDonationDifferentIOShapes(self):
@@ -447,8 +450,7 @@ class PJitTest(jtu.BufferDonationTestCase):
     y = jax.device_put(np.arange(16).reshape(16, 1), s1)
     z = jax.device_put(np.arange(16).reshape(2, 2, 4), s1)
 
-    @partial(
-        jax.jit,
+    @jax.jit(
         out_shardings=(s1, s1, s2),
         donate_argnames=('x', 'y', 'z'),
     )
@@ -3086,8 +3088,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
       jnp.concatenate([arr, arr2])
 
   def test_closed_over_constant_diff_sharding(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
     if jax.device_count() < 2:
       self.skipTest('Requires >=2 devices')
 
@@ -3109,9 +3109,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
 
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_sharded_and_cache_hit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest('Requires use_simplified_jaxpr_constants=True')
-
     s = P('x')
     const = np.arange(512, dtype=np.float32)
 
@@ -3142,23 +3139,24 @@ class ArrayPjitTest(jtu.JaxTestCase):
   @parameterized.parameters([False, True])
   @jtu.with_mesh([('x', 2)])
   def test_closed_over_constant_recovers_user_sharding_trailing_none(
-      self, simplified_constants):
-    with config.use_simplified_jaxpr_constants(simplified_constants):
-      mesh = jtu.create_mesh((2,), ('x',))
-      user_spec = P('x', None, None)
-      user_sharding = NamedSharding(mesh, user_spec)
-      x = jax.device_put(np.ones((2, 4, 8), dtype=np.float32), user_sharding)
+      self, hoisted_constants):
+    self.enterContext(
+        config.embedded_constants_max_bytes(0 if hoisted_constants else -1))
+    mesh = jtu.create_mesh((2,), ('x',))
+    user_spec = P('x', None, None)
+    user_sharding = NamedSharding(mesh, user_spec)
+    x = jax.device_put(np.ones((2, 4, 8), dtype=np.float32), user_sharding)
 
-      rep_sharding = NamedSharding(mesh, P())
-      const = jax.device_put(np.arange(4, dtype=np.float32), rep_sharding)
+    rep_sharding = NamedSharding(mesh, P())
+    const = jax.device_put(np.arange(4, dtype=np.float32), rep_sharding)
 
-      @jax.jit
-      def f(val):
-        return val + const.sum()
+    @jax.jit
+    def f(val):
+      return val + const.sum()
 
-      out = f(x)
-      self.assertEqual(out.sharding, user_sharding)
-      self.assertEqual(out.sharding.spec, user_spec)
+    out = f(x)
+    self.assertEqual(out.sharding, user_sharding)
+    self.assertEqual(out.sharding.spec, user_spec)
 
   def test_device_put_grad(self):
     if jax.device_count() < 8:
@@ -3623,10 +3621,10 @@ class ArrayPjitTest(jtu.JaxTestCase):
 
     self.assertArraysEqual(out1, np_inp * 2)
     self.assertArraysEqual(out2, np_inp * 2)
-    self.assertTupleEqual(out1.sharding._device_assignment,
-                          s.mesh._flat_devices_tuple)
-    self.assertTupleEqual(out2.sharding._device_assignment,
-                          s.mesh._flat_devices_tuple)
+    self.assertEqual(out1.sharding._device_assignment,
+                     s.mesh._internal_device_list)
+    self.assertEqual(out2.sharding._device_assignment,
+                     s.mesh._internal_device_list)
 
   def test_vmap_spmd_axis_name_error(self):
     s = make_single_device_sharding(jax.devices()[0])
@@ -3674,10 +3672,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
     arr = jnp.arange(8)
     np_const = np.arange(9)  # distinctive shape
     arr_const = jnp.arange(10)  # distinctive shape
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
     self.enterContext(
-      config.embedded_constants_max_bytes(0 if hoist else arr_const.nbytes))
+      config.embedded_constants_max_bytes(0 if hoist else -1))
 
     @jax.jit
     def f(x):
@@ -3721,8 +3717,6 @@ class ArrayPjitTest(jtu.JaxTestCase):
   )
   def test_lowering_cache_hit_with_closed_over_constants_scan(self, hoist):
     np_inp = np.arange(8)
-    if not config.use_simplified_jaxpr_constants.value and hoist:
-      self.skipTest("Hoisting works only with use_simplified_jaxpr_constants")
     self.enterContext(
       config.embedded_constants_max_bytes(0 if hoist else np_inp.nbytes))
 
@@ -3817,8 +3811,8 @@ class ArrayPjitTest(jtu.JaxTestCase):
     with jtu.count_device_put_fast_path_hit() as count:
       out = jax.device_put(arr1, NamedSharding(mesh2, P('x')))
     self.assertEqual(count(), 1)
-    self.assertTupleEqual(out.sharding._device_assignment,
-                          mesh2._flat_devices_tuple)
+    self.assertEqual(out.sharding._device_assignment,
+                     mesh2._internal_device_list)
     self.assertArraysEqual(out, inp)
 
   def test_prng_sharding_propagation(self):
@@ -4765,20 +4759,96 @@ class ArrayPjitTest(jtu.JaxTestCase):
     self.assertEqual(cpp_count(), 2)
     self.assertEqual(lowering_count(), 1)
 
-  def test_compiler_options_nested_jit_error(self):
+  @jtu.thread_unsafe_test()  # logging is not thread-safe
+  def test_compiler_options_nested_jit_ignored_and_logged(self):
     @jax.jit(compiler_options={"invalid_key": "invalid_value"})
     def g(x):
       return x * 2
 
     @jax.jit
     def f(x):
-      x = x + 2
-      return g(x)
+      return g(x + 2)
 
-    with self.assertRaisesRegex(
-        ValueError,
-        '`compiler_options` can only be passed to top-level `jax.jit`'):
-      f(jnp.arange(4))
+    @jax.jit
+    def f_grad(x):
+      return jax.grad(lambda y: g(y).sum())(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    msg = ("Ignoring compiler_options={'invalid_key': 'invalid_value'} "
+           "specified on nested jit 'g'")
+    with config.log_compiles(True):
+      with self.assertLogs('jax._src.pjit', level='WARNING') as log:
+        self.assertArraysEqual(f(x), (x + 2) * 2)
+    self.assertTrue(
+        any(
+            msg in m
+            and 'test_compiler_options_nested_jit_ignored_and_logged' in m
+            for m in log.output
+        ),
+        log.output,
+    )
+
+    with config.log_compiles(False):
+      with self.assertLogs('jax._src.pjit', level='DEBUG') as log:
+        self.assertArraysEqual(f_grad(x), jnp.full_like(x, 2.))
+    levels = {r.levelname for r in log.records if msg in r.getMessage()}
+    self.assertEqual(levels, {'DEBUG'})
+
+  @jtu.thread_unsafe_test()  # logging is not thread-safe
+  def test_compiler_options_nested_jax_early_inline(self):
+    @jax.jit(
+        inline=jax.Inline.JAX_EARLY,
+        compiler_options={"invalid_key": "invalid_value"},
+    )
+    def g(x):
+      return x * 2
+
+    @jax.jit
+    def f(x):
+      return g(x) + 1
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    with config.log_compiles(True):
+      with self.assertLogs('jax._src.pjit', level='WARNING') as log:
+        lowered = f.lower(x)
+    self.assertNotIn('inlineable = "jax_early"', lowered.as_text())
+    self.assertTrue(
+        any("Ignoring compiler_options=" in m for m in log.output), log.output)
+    self.assertArraysEqual(lowered.compile()(x), x * 2 + 1)
+
+  def test_compiler_options_top_level_transforms(self):
+    @jax.jit(compiler_options={"xla_embed_ir_in_executable": True})
+    def g_valid(x):
+      return jnp.sum(x * x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    kvs = (("xla_embed_ir_in_executable", True),)
+    self.assertEqual(
+        jax.make_jaxpr(g_valid)(x).eqns[0].params["compiler_options_kvs"], kvs)
+    self.assertArraysEqual(jax.grad(g_valid)(x), 2 * x)
+    self.assertArraysEqual(jax.vmap(g_valid)(x[:, None]), x * x)
+    self.assertArraysEqual(jax.checkpoint(g_valid)(x), jnp.sum(x * x))
+    y, f_lin = jax.linearize(g_valid, x)
+    self.assertArraysEqual(y, jnp.sum(x * x))
+    self.assertArraysEqual(f_lin(jnp.ones_like(x)), jnp.sum(2 * x))
+    # The staged tangent computation keeps g_valid's compiler_options.
+    self.assertTrue(any(e.params.get("compiler_options_kvs") == kvs
+                        for e in jax.make_jaxpr(f_lin)(x).eqns))
+
+    @jax.jit(compiler_options={"invalid_key": "invalid_value"})
+    def g_invalid(x):
+      return jnp.sum(x * x)
+
+    # Staging alone does not compile, so it does not raise.
+    jax.make_jaxpr(g_invalid)(x)
+
+    # Top-level transforms still compile with g_invalid's compiler_options.
+    for fun in [lambda: jax.grad(g_invalid)(x),
+                lambda: jax.vmap(g_invalid)(x[:, None]),
+                lambda: jax.linearize(g_invalid, x)]:
+      with self.assertRaisesRegex(
+          jax.errors.JaxRuntimeError, "No such compile option: 'invalid_key'"):
+        fun()
 
   def test_wsc_aval_cache_hit(self):
     mesh = jtu.create_mesh((2,), 'x')
@@ -7146,10 +7216,10 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     self.assertEqual(compilation_count(), 2)
     self.assertEqual(cpp_cache_miss_count(), 2)
 
-    self.assertTupleEqual(out1.sharding._device_assignment,
-                          tuple(mesh1.devices.flat))
-    self.assertTupleEqual(out2.sharding._device_assignment,
-                          tuple(mesh2.devices.flat))
+    self.assertEqual(out1.sharding._device_assignment,
+                     mesh1._internal_device_list)
+    self.assertEqual(out2.sharding._device_assignment,
+                     mesh2._internal_device_list)
 
   @jtu.with_explicit_mesh((2, 1), ('x', 'y'))
   def test_svd(self, mesh):
@@ -7708,6 +7778,20 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     out = jax.grad(g)(arr, update)
     self.assertEqual(out.sharding, arr.sharding)
 
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_dynamic_update_slice_empty_mesh(self, mesh):
+    s1 = NamedSharding(mesh_lib.empty_abstract_mesh, P(None))
+    s2 = NamedSharding(
+        mesh_lib.AbstractMesh(
+            (), (), abstract_device=AbstractDevice('cpu', None, 'cpu')),
+        P(None))
+    a1 = jax.ShapeDtypeStruct((16,), np.float32, sharding=s1)
+    a2 = jax.ShapeDtypeStruct((8,), np.float32, sharding=s2)
+    out_s = jax.jit(
+        lambda a, u: lax.dynamic_update_slice(a, u, (3,))
+    ).trace(a1, a2).out_info.sharding
+    self.assertEqual(out_s, NamedSharding(mesh.abstract_mesh, P(None)))
+
   def test_auto_axes_computation_follows_data(self):
     mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
     s = NamedSharding(mesh, P('x'))
@@ -7982,6 +8066,24 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     expected_specs = (P('x', 'y'), P('x', 'y'), P('x', 'y'), P('y', 'x'), P('x', 'y'))
     for out, spec in zip(f(key, p, logits), expected_specs):
       self.assertEqual(out.sharding, NamedSharding(mesh, spec))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_random_key_explicit_context_mesh(self, mesh):
+    @jax.jit
+    def f(seeds):
+      k_lit = jax.random.key(0)
+      k_sharded = jax.vmap(jax.random.key)(seeds)
+      self.assertEqual(
+          jax.typeof(k_lit).sharding, NamedSharding(mesh.abstract_mesh, P()))
+      self.assertEqual(
+          jax.typeof(k_sharded).sharding,
+          NamedSharding(mesh.abstract_mesh, P('x')))
+      return k_lit, k_sharded
+
+    seeds = jax.device_put(jnp.arange(4), NamedSharding(mesh, P('x')))
+    k_lit, k_sharded = f(seeds)
+    self.assertEqual(k_lit.sharding, NamedSharding(mesh, P()))
+    self.assertEqual(k_sharded.sharding, NamedSharding(mesh, P('x')))
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_random_gamma_ad(self, mesh):
@@ -13831,10 +13933,6 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_unreduced_while_loop_max(self, mesh):
-    if jaxlib_extension_version < 508:
-      self.skipTest('Requires jaxlib_extension_version >= 508')
-    if xla_version < 77:
-      self.skipTest('Requires xla_version >= 77')
 
     u_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
 
@@ -13856,10 +13954,6 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_unreduced_cond_conflicting_kinds(self, mesh):
-    if jaxlib_extension_version < 508:
-      self.skipTest('Requires jaxlib_extension_version >= 508')
-    if xla_version < 77:
-      self.skipTest('Requires xla_version >= 77')
 
     max_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
     min_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.min)
@@ -13886,10 +13980,6 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_unreduced_shard_map_and_remat_max_min(self, mesh):
-    if jaxlib_extension_version < 508:
-      self.skipTest('Requires jaxlib_extension_version >= 508')
-    if xla_version < 77:
-      self.skipTest('Requires xla_version >= 77')
 
     max_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
     min_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.min)
@@ -13920,10 +14010,6 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_unreduced_max_all_gather_reshard_max_min(self, mesh):
-    if jaxlib_extension_version < 508:
-      self.skipTest('Requires jaxlib_extension_version >= 508')
-    if xla_version < 77:
-      self.skipTest('Requires xla_version >= 77')
 
     in_spec = P('y', None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
     out_spec = P(None, None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
@@ -13942,10 +14028,6 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_unreduced_manual_computation_conflicting_kinds(self, mesh):
-    if jaxlib_extension_version < 508:
-      self.skipTest('Requires jaxlib_extension_version >= 508')
-    if xla_version < 77:
-      self.skipTest('Requires xla_version >= 77')
 
     max_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
     min_spec = P(None, unreduced={'x'}, unreduced_kind=UnreducedKind.min)
@@ -14272,6 +14354,33 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         s_out, d_out = g(x_sharded)
         self.assertEqual(s_out.sharding, NamedSharding(mesh, P(None)))
         self.assertEqual(d_out.sharding, NamedSharding(mesh, P(None)))
+
+  @parameterized.parameters(np.float32, jnp.bfloat16)
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_special_explicit_sharding(self, dtype, mesh):
+    s_xy = NamedSharding(mesh, P('x', 'y'))
+    s_x = NamedSharding(mesh, P('x', None))
+    s_y = NamedSharding(mesh, P(None, 'y'))
+
+    a = jax.device_put(np.linspace(0.5, 4.0, 4).reshape(4, 1).astype(dtype), s_x)
+    b = jax.device_put(np.array(2.5, dtype=dtype), NamedSharding(mesh, P()))
+    x = jax.device_put(np.linspace(0.1, 0.9, 4).reshape(1, 4).astype(dtype), s_y)
+
+    out = jax.jit(lax.betainc)(a, b, x)
+    self.assertEqual(out.sharding, s_xy)
+    self.assertAllClose(
+        out,
+        jax.jit(lax.betainc)(reshard(a, P()), reshard(b, P()), reshard(x, P())),
+    )
+
+    for fn in (lax.igamma, lax.igammac):
+      out = jax.jit(fn)(a, x)
+      self.assertEqual(out.sharding, s_xy)
+      self.assertAllClose(out, jax.jit(fn)(reshard(a, P()), reshard(x, P())))
+
+      da, dx = jax.jit(jax.grad(lambda a, x: fn(a, x).sum(), (0, 1)))(a, x)
+      self.assertEqual(da.sharding, s_x)
+      self.assertEqual(dx.sharding, s_y)
 
 
 @jtu.pytest_mark_if_available('multiaccelerator')

@@ -20,22 +20,33 @@ bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_python", version = "2.2.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "zlib", version = "1.3.2")
+bazel_dep(name = "rules_fortran")
+archive_override(
+    module_name = "rules_fortran",
+    integrity = "sha256-ygfBIwCt4Kfl//kuuVzCfkYYr5k4Qbkql4TSOcNMdVc=",
+    patch_strip = 1,
+    patches = [
+        "//third_party/rules_fortran:toolchains.patch",
+    ],
+    strip_prefix = "rules_fortran-f0cac73ebdcbda7bc01b38b8a4ee33869416c220",
+    urls = ["https://github.com/miinso/rules_fortran/archive/f0cac73ebdcbda7bc01b38b8a4ee33869416c220.tar.gz"],
+)
 
 # TODO: use a released version when available
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-P7BJQ3ExN21wEg+hITdln+PCAFJPiFe9QibjC+1ZXKc=",
-    strip_prefix = "rules_ml_toolchain-cd8176c0dd2ff1f2f8cf3fc8e098e2577d227235",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/cd8176c0dd2ff1f2f8cf3fc8e098e2577d227235.tar.gz"],
+    integrity = "sha256-mvOGxZ6hJKM3WnWYprAA6cXybpcFqlw4Fuwg7kFeCwQ=",
+    strip_prefix = "rules_ml_toolchain-fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702.tar.gz"],
 )
 
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-F2qwAiAtNnbMiZbcfzt+4Y6Jxq3UVRfTgiLj/mS8slM=",
-    strip_prefix = "xla-535f1b6d9375667393c77f05c3845b91fa60edb5",
-    urls = ["https://github.com/openxla/xla/archive/535f1b6d9375667393c77f05c3845b91fa60edb5.tar.gz"],
+    integrity = "sha256-f3MjnjksKd5jv8462Ds/qd1CNKSh6tUdPCLDRJUZ4u4=",
+    strip_prefix = "xla-62a972914be620dfb298191f8b5e170bb7478bb9",
+    urls = ["https://github.com/openxla/xla/archive/62a972914be620dfb298191f8b5e170bb7478bb9.tar.gz"],
 )
 
 # flatbuffers transitively depends on aspect_rules_esbuild 0.21.0, which is incompatible with Bazel 9.
@@ -82,7 +93,6 @@ use_repo(
     "riegeli",
     "shardy",
     "stablehlo",
-    "triton",
 )
 
 rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
@@ -91,7 +101,11 @@ use_repo(rocm, "config_rocm_hipcc", "local_config_rocm")
 # rules_ml_toolchain's own config_rocm_hipcc is a fixed ROCm tarball it documents as
 # test-only, and its ROCm cc toolchain reads it. Point that toolchain at our ROCm.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
-override_repo(rocm_hermetic, config_rocm_hipcc = "config_rocm_hipcc")
+
+override_repo(
+    rocm_hermetic,
+    config_rocm_hipcc = "config_rocm_hipcc",
+)
 
 python_version_ext = use_extension("@rules_ml_toolchain//extensions:python_version.bzl", "python_version_ext")
 use_repo(python_version_ext, "python_version_repo")
@@ -291,6 +305,20 @@ register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64")
 
 register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
 
+register_toolchains("@rules_ml_toolchain//cc:windows_x86_64_windows_x86_64")
+
+register_toolchains("@rules_ml_toolchain//fortran:linux_x86_64_linux_x86_64")
+
+register_toolchains("@rules_ml_toolchain//fortran:linux_x86_64_linux_aarch64")
+
+register_toolchains("@rules_ml_toolchain//fortran:linux_x86_64_darwin_aarch64")
+
+register_toolchains("@rules_ml_toolchain//fortran:linux_aarch64_linux_aarch64")
+
+register_toolchains("@rules_ml_toolchain//fortran:windows_x86_64_windows_x86_64")
+
+register_toolchains("@rules_ml_toolchain//fortran:darwin_aarch64_darwin_aarch64")
+
 apple_cc_configure = use_extension("@apple_support//crosstool:setup.bzl", "apple_cc_configure_extension")
 use_repo(
     apple_cc_configure,
@@ -377,4 +405,10 @@ external_deps_repository(
         "@rocm_wheels//:rocm_pjrt_py_import",
         "@rocm_wheels//:rocm_plugin_py_import",
     ],
+)
+
+lapack = use_extension("//third_party/lapack:extension.bzl", "lapack_ext")
+use_repo(
+    lapack,
+    "lapack",
 )

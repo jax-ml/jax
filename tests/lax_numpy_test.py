@@ -47,10 +47,11 @@ from jax._src import array
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src import config
 from jax._src import core
+from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
-from jax._src.lib import jaxlib_extension_version, xla_version
+from jax._src.lib import xla_version
 from jax._src.numpy import ufuncs as jnp_ufuncs
 from jax._src.util import safe_zip, tuple_update
 
@@ -570,13 +571,45 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     args_maker = lambda: [rng(lhs_shape, lhs_dtype), rng(rhs_shape, rhs_dtype)]
     tol = {np.float16: 1e-2, jnp.bfloat16: 1e-1, np.float32: 2e-5,
            np.float64: 1e-14, np.complex128: 1e-14}
+    @jtu.ignore_warning(
+        category=DeprecationWarning,
+        message="numpy.dot received arrays with.*",
+    )
     def np_dot(x, y):
       x = x.astype(np.float32) if lhs_dtype == jnp.bfloat16 else x
       y = y.astype(np.float32) if rhs_dtype == jnp.bfloat16 else y
       return np.dot(x, y).astype(jnp.promote_types(lhs_dtype, rhs_dtype))
+    jnp_dot = jnp.dot
+    if len(lhs_shape) >= 2 and len(rhs_shape) > 2:
+      if deprecations.is_accelerated("jax-numpy-dot-ndim"):
+        self.skipTest("jnp.dot ndim deprecation is accelerated")
+      jnp_dot = jtu.ignore_warning(
+          category=DeprecationWarning,
+          message="jnp.dot received arrays with.*",
+      )(jnp_dot)
     with jtu.strict_promotion_if_dtypes_match([lhs_dtype, rhs_dtype]):
-      self._CheckAgainstNumpy(np_dot, jnp.dot, args_maker, tol=tol)
-      self._CompileAndCheck(jnp.dot, args_maker, atol=tol, rtol=tol)
+      self._CheckAgainstNumpy(np_dot, jnp_dot, args_maker, tol=tol)
+      self._CompileAndCheck(jnp_dot, args_maker, atol=tol, rtol=tol)
+
+  @parameterized.parameters(
+      ((5, 2), (3, 2, 4)),
+      ((2, 3, 4), (5, 4, 1)),
+  )
+  def testDotNdimDeprecation(self, lhs_shape, rhs_shape):
+    a = jnp.zeros(lhs_shape)
+    b = jnp.zeros(rhs_shape)
+    with self.assertDeprecationWarnsOrRaises(
+        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
+    ):
+      jnp.dot(a, b)
+    with self.assertDeprecationWarnsOrRaises(
+        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
+    ):
+      a.dot(b)
+    with self.assertDeprecationWarnsOrRaises(
+        "jax-numpy-dot-ndim", "jnp.dot received arrays with.*"
+    ):
+      jax.jit(jnp.dot)(a, b)
 
   @jtu.sample_product(
       lhs_dtype=number_dtypes,
@@ -638,8 +671,6 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
   @jtu.sample_product(dtype=float_dtypes)
   def testMatmulBroadcastOperandReduce(self, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/41414
-    if jtu.test_device_matches(["cpu"]) and xla_version < 84:
-      self.skipTest("Requires xla_version >= 84")
     x = jnp.ones((64, 8), dtype=dtype)
     y = jax.jit(lambda x: (x @ jnp.ones((8, 64), dtype)).sum())(x)
     tol = {np.float16: 1e-2, jnp.bfloat16: 2e-2}
@@ -647,8 +678,6 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
   def testMatmulBroadcastOperandGrad(self):
     # Regression test for https://github.com/jax-ml/jax/issues/41414
-    if jtu.test_device_matches(["cpu"]) and xla_version < 84:
-      self.skipTest("Requires xla_version >= 84")
     rng = jtu.rand_default(self.rng())
     x = rng((1000, 16), np.float32)
     grad_fn = jax.jit(jax.grad(lambda s, x: jnp.sum(x.T @ (s * x))))
@@ -664,8 +693,6 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
   @jax.default_matmul_precision("float32")
   def testMatmulConstantLhsReduce(self, shape_and_transpose, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/42651
-    if jtu.test_device_matches(["cpu"]) and jaxlib_extension_version < 525:
-      self.skipTest("Requires jaxlib_extension_version >= 525")
     m, k, n, transpose_rhs = shape_and_transpose
     rng = jtu.rand_default(self.rng())
     tol = {
@@ -903,6 +930,11 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         (np_p, nrank, nsingular_values, nrcond),
         (jp_p, jrank, jsingular_values, jrcond),
         atol=tol, rtol=tol, check_dtypes=False)
+
+  def testPolyfitIntegerCoordinates(self):
+    x = jnp.arange(5, dtype=jnp.int32)
+    self.assertAllClose(jnp.polyfit(x, 2 * x + 1, 1), np.array([2., 1.]),
+                        atol=1e-4, check_dtypes=False)
 
   @jtu.sample_product(
     [dict(a_min=a_min, a_max=a_max)
@@ -1496,10 +1528,19 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np.poly, jnp.poly, args_maker, check_dtypes=False, tol=tol)
     self._CompileAndCheck(jnp.poly, args_maker, check_dtypes=True, rtol=tol, atol=tol)
 
+  def testPolyHighDynamicRange(self):
+    # Regression test: avoid cuDNN FFT convolution roundoff leaking from large
+    # trailing coefficients (~1e10) into small leading coefficients (a[0] = 1).
+    roots = np.array([10.0 + 1.0j, 10.0 - 1.0j] * 5, dtype=np.complex64)
+    actual = jnp.poly(roots)
+    expected = np.poly(roots)
+    self.assertEqual(actual[0], 1.0 + 0.0j)
+    self.assertAllClose(actual, expected, check_dtypes=False, rtol=1e-5, atol=1e-5)
+
   @jtu.sample_product(
     dtype=default_dtypes,
-    a_shape=one_dim_array_shapes,
-    b_shape=one_dim_array_shapes,
+    a_shape=[(0,), *one_dim_array_shapes],
+    b_shape=[(0,), *one_dim_array_shapes],
   )
   def testPolyAdd(self, a_shape, b_shape, dtype):
     rng = jtu.rand_default(self.rng())
@@ -1511,8 +1552,8 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
   @jtu.sample_product(
     dtype=default_dtypes,
-    a_shape=one_dim_array_shapes,
-    b_shape=one_dim_array_shapes,
+    a_shape=[(0,), *one_dim_array_shapes],
+    b_shape=[(0,), *one_dim_array_shapes],
   )
   def testPolySub(self, a_shape, b_shape, dtype):
     rng = jtu.rand_default(self.rng())
@@ -1730,6 +1771,20 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     arrays = [np.int32(0), np.int32(1)]
     self.assertArraysEqual(jnp.concatenate(arrays, axis=None),
                            np.concatenate(arrays, axis=None))
+
+  @unittest.skipIf(xla_version < 93, "Requires xla_version >= 93")
+  def testConcatenateIndexedElements(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42758
+    @jax.jit
+    def f(a, i):
+      extra = [a[i - j] for j in range(1, 5)]
+      return jnp.concatenate([a[i[None]], a[i + 1][None]]), extra
+
+    a = jnp.arange(8.0)
+    out, extra = f(a, jnp.asarray(5))
+    self.assertArraysEqual(out, np.array([5.0, 6.0], dtype=a.dtype))
+    for j, val in enumerate(extra, start=1):
+      self.assertArraysEqual(val, np.asarray(5.0 - j, dtype=a.dtype))
 
   @jtu.sample_product(
     [dict(base_shape=base_shape, axis=axis)
@@ -3461,6 +3516,21 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self.assertEqual(dtypes.is_weakly_typed(func(val)), expected_weak_type)
     self.assertEqual(dtypes.is_weakly_typed(fjit(val)), expected_weak_type)
 
+  def testAsarrayConcreteTracer(self):
+    # `jax.Array` includes tracers, but jnp.asarray must still stage concrete
+    # scalar tracers into arrays (see the fast path in jnp.array).
+    p, t = jax.jvp(jnp.asarray, (1.0,), (1.0,))
+    self.assertIsInstance(p, jax.Array)
+    self.assertIsInstance(t, jax.Array)
+    self.assertEqual(p, 1.0)
+    self.assertEqual(t, 1.0)
+
+    p, _ = jax.linearize(jnp.asarray, 1.0)
+    self.assertIsInstance(p, jax.Array)
+
+    p, _ = jax.vjp(jnp.asarray, 1.0)
+    self.assertIsInstance(p, jax.Array)
+
   @jtu.sample_product(
     shape=nonempty_nonscalar_array_shapes,
     dtype=[int, float, complex],
@@ -4712,7 +4782,12 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     if jtu.test_device_matches(["tpu"]):
       if jnp.dtype(a_dtype).itemsize in [1, 2] or jnp.dtype(dtype).itemsize in [1, 2]:
         self.skipTest("arr.view() not supported on TPU for 8- or 16-bit types.")
-    rng = jtu.rand_fullrange(self.rng())
+    # It is possible to fill bool arrays with arbitrary bits (not just 0/1
+    # bytes), but the behavior is implementation-defined. We therefore only test
+    # the well-defined case.
+    rng = (jtu.rand_bool if a_dtype == np.bool_ else jtu.rand_fullrange)(
+        self.rng()
+    )
     args_maker = lambda: [jnp.array(rng((), a_dtype))]
     np_op = lambda x: np.asarray(x).view(dtype)
     jnp_op = lambda x: jnp.asarray(x).view(dtype)
@@ -4737,6 +4812,21 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
     np_op = lambda x: np.asarray(x).view('float32').view('uint32')
     jnp_op = lambda x: jnp.asarray(x).view('float32').view('uint32')
+
+    self._CheckAgainstNumpy(np_op, jnp_op, args_maker)
+    self._CompileAndCheck(jnp_op, args_maker)
+
+  @jtu.sample_product(dtype=complex_dtypes)
+  def testViewComplexSpecialValues(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/43133
+    float_dtype = np.finfo(dtype).dtype
+    args_maker = lambda: [np.array(
+        [-0.0, 1.0, 1.0, np.inf, -np.inf, -0.0, np.nan, 0.0],
+        dtype=float_dtype,
+    )]
+
+    np_op = lambda x: np.asarray(x).view(dtype).view(np.uint32)
+    jnp_op = lambda x: jnp.asarray(x).view(dtype).view(np.uint32)
 
     self._CheckAgainstNumpy(np_op, jnp_op, args_maker)
     self._CompileAndCheck(jnp_op, args_maker)
@@ -6326,6 +6416,46 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
                               check_dtypes=False, atol=atol, rtol=tol)
 
   @jtu.sample_product(
+    [dict(start_shape=start_shape, stop_shape=stop_shape,
+          base_shape=base_shape)
+      for start_shape, stop_shape, base_shape in [
+        ((), (), (3,)),
+        ((2,), (), (2,)),
+        ((), (2,), (1,)),
+        ((2,), (2,), (3, 1)),
+        ((2, 3), (), (3,)),
+        ((), (), (2, 3)),
+        ((1, 3), (2, 1), (2, 1)),
+      ]
+    ],
+    num=[0, 1, 5],
+    endpoint=[True, False],
+    dtype=jtu.dtypes.floating + [None,],
+    axis=[0, -1],
+  )
+  @jax.numpy_rank_promotion("allow")
+  def testLogspaceArrayBase(self, start_shape, stop_shape, base_shape, num,
+                            endpoint, dtype, axis):
+    # A non-scalar base is broadcast with start and stop, and is expanded
+    # along the new axis.
+    rng = jtu.rand_default(self.rng())
+    base_rng = jtu.rand_uniform(self.rng(), low=0.5, high=2.0)
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    def args_maker():
+      return [rng(start_shape, dtype or jnp.float_),
+              rng(stop_shape, dtype or jnp.float_),
+              base_rng(base_shape, dtype or jnp.float_)]
+    def jnp_op(start, stop, base):
+      return jnp.logspace(start, stop, num, endpoint=endpoint, base=base,
+                          dtype=dtype, axis=axis)
+    def np_op(start, stop, base):
+      return np.logspace(start, stop, num, endpoint=endpoint, base=base,
+                         dtype=dtype, axis=axis)
+    self._CheckAgainstNumpy(np_op, jnp_op, args_maker,
+                            check_dtypes=False, tol=tol)
+    self._CompileAndCheck(jnp_op, args_maker, check_dtypes=False, rtol=tol)
+
+  @jtu.sample_product(
     [dict(start_shape=start_shape, stop_shape=stop_shape, axis=axis)
       for start_shape in [(), (2,), (2, 2)]
       for stop_shape in [(), (2,), (2, 2)]
@@ -6511,7 +6641,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     jtu.assert_dot_precision(
         HIGHEST,
         partial(jnp.dot, precision=HIGHEST),
-        ones_3d, ones_3d)
+        ones_3d, ones_2d)
     jtu.assert_dot_precision(
         HIGHEST,
         partial(jnp.matmul, precision=HIGHEST),
@@ -6737,6 +6867,20 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     with jtu.strict_promotion_if_dtypes_match(dtypes):
       self._CheckAgainstNumpy(jtu.promote_like_jnp(np_op), jnp.logaddexp2, args_maker, tol=tol)
       self._CompileAndCheck(jnp.logaddexp2, args_maker, rtol=tol, atol=tol)
+
+  @jtu.sample_product(
+      op_name=["logaddexp", "logaddexp2"],
+      dtype=complex_dtypes,
+  )
+  def testLogaddexpComplexInf(self, op_name, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42942
+    big = 0.6 * float(dtypes.finfo(dtype).max)
+    vals = np.array([-np.inf, 1.0, big, np.inf, np.nan], dtype=dtype)
+    actual = getattr(jnp, op_name)(vals[:, None], vals[None, :])
+    with np.errstate(invalid="ignore"):
+      expected = getattr(np, op_name)(vals.real[:, None], vals.real[None, :]).astype(dtype)
+    tol = 1e-3 if jtu.test_device_matches(["tpu"]) and dtype == np.complex64 else None
+    self.assertAllClose(actual, expected, atol=tol, rtol=tol)
 
   def testDefaultDtypes(self):
     self.assertEqual(jnp.bool_, np.bool_)
@@ -7049,6 +7193,101 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     exponents_bf16 = np.array([-7, 7, 9, 11, 14, 17, 18, 22, 23, 27, 28, 29, 31, 34, 36])
     values_bf16 = np.power(10.0, exponents_bf16).astype(jnp.bfloat16)
     self.assertArraysEqual(jnp.log10(values_bf16), exponents_bf16.astype(jnp.bfloat16))
+
+  @jtu.sample_product(dtype=jtu.dtypes.complex)
+  def testAngleDegreesExact(self, dtype):
+    z = jnp.array([1, 1 + 1j, 1j, -1 + 1j, -1, -1 - 1j, -1j, 1 - 1j], dtype=dtype)
+    expected = jnp.array(
+        [0, 45, 90, 135, 180, -135, -90, -45], dtype=jnp.finfo(dtype).dtype
+    )
+    self.assertArraysEqual(jnp.angle(z, deg=True), expected)
+
+  @jtu.sample_product(complex_dtype=complex_dtypes)
+  def testMixedRealComplexGradientAndTrapezoid(self, complex_dtype):
+    real_dtype = dtypes.to_floating_dtype(complex_dtype)
+    c, inf = complex, np.inf
+    tol = {np.complex64: 1e-5, np.complex128: 1e-12}[complex_dtype]
+    rng = jtu.rand_default(self.rng())
+    f_comp = jnp.asarray(rng((5,), complex_dtype))
+    x_real = jnp.cumsum(jnp.abs(jnp.asarray(rng((5,), real_dtype))) + 0.5)
+    # Keep complex coordinates well-separated with strictly increasing real part.
+    x_comp = lax.complex(x_real, jnp.asarray(rng((5,), real_dtype)))
+
+    # jnp.gradient with 1D and scalar spacings.
+    self.assertAllClose(
+        jnp.gradient(f_comp, x_real),
+        np.gradient(np.asarray(f_comp), np.asarray(x_real)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(x_real, x_comp),
+        np.gradient(np.asarray(x_real, dtype=complex_dtype), np.asarray(x_comp)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(f_comp, jnp.array(2.0, dtype=real_dtype)),
+        np.gradient(np.asarray(f_comp), 2.0).astype(complex_dtype),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.gradient(x_real, jnp.array(1.0 + 2.0j, dtype=complex_dtype)),
+        np.gradient(np.asarray(x_real, dtype=complex_dtype),
+                    complex_dtype(1.0 + 2.0j)),
+        atol=tol, rtol=tol)
+
+    # jnp.gradient inf preservation (no 0 * inf -> nan) for scalar and 1D h.
+    z_inf_grad = jnp.array([c(inf, 1.0), c(2.0, 2.0), c(2.0, 5.0)],
+                           dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.gradient(z_inf_grad, jnp.array(2.0, dtype=real_dtype)),
+        np.array([c(-inf, 0.5), c(-inf, 1.0), c(0.0, 1.5)],
+                 dtype=complex_dtype))
+    self.assertArraysEqual(
+        jnp.gradient(z_inf_grad, jnp.array([0.0, 1.0, 2.0], dtype=real_dtype)),
+        np.array([c(-inf, 1.0), c(-inf, 2.0), c(0.0, 3.0)],
+                 dtype=complex_dtype))
+
+    # jnp.trapezoid general path and constant-spacing fast path.
+    self.assertAllClose(
+        jnp.trapezoid(f_comp, x_real),
+        np.trapezoid(np.asarray(f_comp), np.asarray(x_real)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.trapezoid(x_real, x_comp),
+        np.trapezoid(np.asarray(x_real), np.asarray(x_comp)),
+        atol=tol, rtol=tol)
+    self.assertAllClose(
+        jnp.trapezoid(f_comp[:2], x_real[:2]),
+        np.trapezoid(np.asarray(f_comp[:2]), np.asarray(x_real[:2])),
+        atol=tol, rtol=tol)
+    z_inf = jnp.array([c(inf, 1.0), c(2.0, 1.0), c(2.0, 1.0)],
+                      dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.trapezoid(z_inf, x=jnp.array([0.0, 0.25, 1.0], dtype=real_dtype)),
+        np.array(c(inf, 1.0), dtype=complex_dtype))
+    z_mid_inf = jnp.array([c(1.0, 1.0), c(inf, 1.0), c(1.0, 1.0)],
+                          dtype=complex_dtype)
+    self.assertArraysEqual(
+        jnp.trapezoid(z_mid_inf, dx=jnp.array(0.5, dtype=real_dtype)),
+        np.array(c(inf, 1.0), dtype=complex_dtype))
+
+  @jtu.sample_product(
+      complex_dtype=complex_dtypes,
+      density=[False, True],
+      hist_range=[(0.0, 2.0), None],
+  )
+  def testMixedRealComplexHistogram(self, complex_dtype, density, hist_range):
+    real_dtype = dtypes.to_floating_dtype(complex_dtype)
+    tol = {np.complex64: 1e-5, np.complex128: 1e-12}[complex_dtype]
+    pts = jnp.array([0.2, 0.7, 1.3, 1.8], dtype=real_dtype)
+    w = jnp.array([1.0 + 2.0j, 3.0 - 1.0j, 0.5 + 0.5j, 2.0 + 1.0j],
+                  dtype=complex_dtype)
+    h, edges = jnp.histogram(pts, bins=2, range=hist_range, weights=w,
+                             density=density)
+    np_h, np_edges = np.histogram(
+        np.asarray(pts), bins=2, range=hist_range, weights=np.asarray(w),
+        density=density)
+    self.assertEqual(edges.dtype, real_dtype)
+    self.assertEqual(h.dtype, complex_dtype)
+    self.assertAllClose(edges, np_edges, atol=tol, rtol=tol)
+    self.assertAllClose(h, np_h, check_dtypes=False, atol=tol, rtol=tol)
 
 
 # Most grad tests are at the lax level (see lax_test.py), but we add some here
@@ -7497,7 +7736,7 @@ class NumpySignaturesTest(jtu.JaxTestCase):
     unsupported_params = {
       'arange': ['start_or_stop', 'like'],
       'array': ['ndmax', 'like', 'subok'],
-      'argpartition': ['kind', 'order'],
+      'argpartition': ['kind', 'order', 'descending'],
       'asarray': ['like'],
       'broadcast_to': ['subok'],
       'clip': ['kwargs', 'out'],
@@ -7527,7 +7766,7 @@ class NumpySignaturesTest(jtu.JaxTestCase):
       'nanquantile': ['interpolation'],
       'ones': ['order', 'like'],
       'ones_like': ['subok', 'order'],
-      'partition': ['kind', 'order'],
+      'partition': ['kind', 'order', 'descending'],
       'percentile': ['interpolation'],
       'promote_types': ['type1', 'type2'],
       'quantile': ['interpolation'],
@@ -7619,7 +7858,6 @@ class NumpySignaturesTest(jtu.JaxTestCase):
         mismatches[name] = {'np_params': list(np_params), 'jnp_params': list(jnp_params)}
 
     self.assertEqual(mismatches, {})
-
 
 _available_numpy_dtypes: list[str] = [dtype.__name__ for dtype in jtu.dtypes.all
                                       if dtype != dtypes.bfloat16]

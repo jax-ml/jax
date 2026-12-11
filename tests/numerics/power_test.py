@@ -21,7 +21,6 @@ import jax
 from jax import lax
 from jax._src import config
 from jax._src import test_util as jtu
-from jax._src.lib import jaxlib_extension_version
 import jax.numpy as jnp
 from jax.tests.numerics import numerics_test_util as util
 import mpmath
@@ -53,8 +52,7 @@ class SqrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sqrt,
-        np.sqrt,
-        mpmath.sqrt,
+        util.mpmath_reference(mpmath.sqrt, np.sqrt),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -74,16 +72,10 @@ class RsqrtTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_rsqrt_accuracy(self, dtype):
-    if jaxlib_extension_version >= 506:
-      # x86_64 (AVX + FMA) is within 1.0 ULP; non-AVX CPUs (e.g. ARM) fall back
-      # to float32 1.0 / sqrt(x) and are within 1.5 ULP.
-      cpu_bounds = ("cpu", {f32: (1.0, 1.5), f64: 1.5})
-    else:
-      # The max ULP for float32 is either 1.0 and 2.0 depend on CPU vendor (AMD
-      # vs Intel). The (min, max) tuple allows tightness checks to pass on both.
-      cpu_bounds = ("cpu", {f32: (1.0, 2.0), f64: 1.5})
     bounds = [
-        cpu_bounds,
+        # x86_64 (AVX + FMA) is within 1.0 ULP; non-AVX CPUs (e.g. ARM) fall back
+        # to float32 1.0 / sqrt(x) and are within 1.5 ULP.
+        ("cpu", {f32: (1.0, 1.5), f64: 1.5}),
         ("gpu", {f32: 2.0, f64: 1.5}),
         ([*TPU_EUPV1, "tpu_v5p"], {f32: 2.5}),
         ("tpu_v6e", {f32: 1.5}),
@@ -103,8 +95,7 @@ class RsqrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.rsqrt,
-        lambda x: np.reciprocal(np.sqrt(x)),
-        _mpmath_rsqrt,
+        util.mpmath_reference(_mpmath_rsqrt, lambda x: np.reciprocal(np.sqrt(x))),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -142,8 +133,9 @@ class CbrtTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.cbrt,
-        np.cbrt,
-        lambda x: -mpmath.cbrt(-x) if x < 0 else mpmath.cbrt(x),
+        util.mpmath_reference(
+            lambda x: -mpmath.cbrt(-x) if x < 0 else mpmath.cbrt(x), np.cbrt
+        ),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -157,7 +149,11 @@ class SquareTest(jtu.JaxTestCase):
   def test_square_accuracy(self, dtype):
     bounds = []
     util.check_unary_precision(
-        self, jnp.square, np.square, lambda x: x * x, dtype, bounds=bounds
+        self,
+        jnp.square,
+        util.mpmath_reference(lambda x: x * x, np.square),
+        dtype,
+        bounds=bounds,
     )
 
 
@@ -181,8 +177,7 @@ class ReciprocalTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.reciprocal,
-        np.reciprocal,
-        _mpmath_reciprocal,
+        util.mpmath_reference(_mpmath_reciprocal, np.reciprocal),
         dtype,
         bounds=bounds,
     )
@@ -264,8 +259,7 @@ class HypotTest(jtu.JaxTestCase):
     util.check_nary_precision(
         self,
         jnp.hypot,
-        _hypot_ref,
-        _mpmath_hypot,
+        util.mpmath_reference(_mpmath_hypot, _hypot_ref),
         dtype,
         nargs=2,
         bounds=bounds,

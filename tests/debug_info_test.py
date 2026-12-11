@@ -20,7 +20,7 @@ import re
 from typing import Any
 import unittest
 
-from absl.testing import absltest
+from absl.testing import absltest, parameterized
 import jax
 from jax import ad_checkpoint
 from jax import lax
@@ -865,7 +865,14 @@ class DebugInfoTest(jtu.JaxTestCase):
             "traced_for=jit, fun=my_g, arg_names=u,v, from u"
         ])
 
-  def test_nested_jit_with_const_and_unused_args(self):
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_nested_jit_with_const_and_unused_args(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     def my_f(x, y):  # y is unused
       def my_g(u, v):  # u is unused
         return v + np.ones(v.shape, v.dtype)
@@ -876,19 +883,15 @@ class DebugInfoTest(jtu.JaxTestCase):
     expected_jaxpr_debug_infos = [
         "traced_for=jit, fun=my_f, arg_names=x,y, result_paths=result",
     ]
-    if config.use_simplified_jaxpr_constants.value:
-      # TODO(necula): remove the conditional
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
-      ])
+    expected_jaxpr_debug_infos.extend([
+        "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
+    ])
+    if hoist:
       expected_lowering_lines = [
           re.compile(r".*func.func public @main\(%arg0: tensor<8xf..> {jax.const = true} loc\(unknown\)"),
           re.compile(r".*func.func public @main\(.*%arg1: tensor<8xf..> loc\(\"x\"\)"),
       ]
     else:
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_g, arg_names=u,v, result_paths=result",
-      ])
       expected_lowering_lines = [
           re.compile(r".*func.func public @main\(%arg0: tensor<8xf..> loc\(\"x\"\)\)"),
       ]
@@ -1333,27 +1336,16 @@ class DebugInfoTest(jtu.JaxTestCase):
         "traced_for=checkpoint / remat, fun=to_remat, arg_names=None, result_paths=None",
         "traced_for=scan, fun=f, arg_names=None, result_paths=None",
         "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
+        "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
     ]
-    if config.use_simplified_jaxpr_constants.value:
-      expected_jaxpr_debug_infos.extend([
-          "traced_for=jit, fun=my_f, arg_names=None, result_paths=None",
-      ])
 
-    if config.use_simplified_jaxpr_constants.value:
-      expected_lowering_lines = [
-          re.compile(r".*func.func public @main\(%arg0: tensor<3xf..> {jax.const = true} loc\(unknown\)"),
-          re.compile(r".*func.func public @main\(.*, %arg1: tensor<f..> loc\(\"c\"\)"),
-          re.compile(r".*func.func public @main\(.*, %arg2: tensor<3x2xf..> loc\(\"as_\"\)"),
-          re.compile(r".*func.func public @main\(.* -> .*tensor<f..> {jax.result_info = \"result\[0\]\""),
-          re.compile(r".*func.func public @main\(.* -> .*tensor<3x2xf..> {jax.result_info = \"result\[1\]\""),
-      ]
-    else:
-      expected_lowering_lines = [
-          re.compile(r".*func.func public @main\(%arg0: tensor<f..> loc\(\"c\"\)"),
-          re.compile(r".*func.func public @main\(.*, %arg1: tensor<3x2xf..> loc\(\"as_\"\)"),
-          re.compile(r".*func.func public @main\(.* -> .*tensor<f..> {jax.result_info = \"result\[0\]\""),
-          re.compile(r".*func.func public @main\(.* -> .*tensor<3x2xf..> {jax.result_info = \"result\[1\]\""),
-      ]
+    expected_lowering_lines = [
+        re.compile(r".*func.func public @main\(%arg0: tensor<3xf..> {jax.const = true} loc\(unknown\)"),
+        re.compile(r".*func.func public @main\(.*, %arg1: tensor<f..> loc\(\"c\"\)"),
+        re.compile(r".*func.func public @main\(.*, %arg2: tensor<3x2xf..> loc\(\"as_\"\)"),
+        re.compile(r".*func.func public @main\(.* -> .*tensor<f..> {jax.result_info = \"result\[0\]\""),
+        re.compile(r".*func.func public @main\(.* -> .*tensor<3x2xf..> {jax.result_info = \"result\[1\]\""),
+    ]
     self._check_tracers_and_jaxprs(
         jax.jit(the_grad),
         c, as_,
@@ -1970,15 +1962,8 @@ class DebugInfoTest(jtu.JaxTestCase):
 
     expected_jaxpr_debug_infos = [
         "traced_for=jit, fun=my_consts, arg_names=x, result_paths=result",
-    ]
-    if config.use_simplified_jaxpr_constants.value:
-      expected_jaxpr_debug_infos += [
         "traced_for=composite, fun=my_consts, arg_names=x, result_paths=result",
-      ]
-    else:
-      expected_jaxpr_debug_infos += [
-          "traced_for=composite, fun=my_consts, arg_names=,x, result_paths=result",
-      ]
+    ]
     self._check_tracers_and_jaxprs(
         jax.jit(my_consts), x,
         tracer_spy=tracer_spy,

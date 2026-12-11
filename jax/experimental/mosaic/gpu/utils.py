@@ -82,6 +82,28 @@ def _ptx_constraint(t: ir.Type) -> str:
   if isinstance(t, ir.FloatType):
     width = ir.FloatType(t).width
     return {16: "h", 32: "f", 64: "d"}[width]
+  if isinstance(t, ir.VectorType):
+    elem_ty = t.element_type
+    if (
+        len(t.shape) != 1
+        or t.scalable
+        or not (
+            (
+                isinstance(elem_ty, ir.IntegerType)
+                and elem_ty.is_signless
+                and elem_ty.width >= 8
+            )
+            or isinstance(elem_ty, (ir.BF16Type, ir.F16Type, ir.F32Type))
+        )
+    ):
+      raise NotImplementedError(
+          f"Unsupported vector type for PTX constraint: {t}"
+      )
+    if (bw := bitwidth_impl(t)) not in (16, 32):
+      raise NotImplementedError(
+          f"Unsupported vector bitwidth for PTX constraint: {bw}"
+      )
+    return {16: "h", 32: "r"}[bw]
   if isinstance(t, llvm.PointerType):
     # Treat global memory pointers as 64-bit, and others as 32-bit. This is not
     # entirely correct, since SMEM pointers may also be using 64 bits unless in
@@ -750,6 +772,28 @@ class DynamicSlice:
 ds = DynamicSlice
 
 
+@dataclasses.dataclass(frozen=True)
+class BoundedDynamicSlice:
+  """A dynamic slice with a runtime `length` clipped to `[0, bound]`.
+
+  Generalizes `DynamicSlice` to a dynamic `length` whose static upper bound is
+  `bound` (effective length is `min(length, bound)`).
+  """
+
+  base: ir.Value | int
+  length: ir.Value
+  bound: int
+
+  def __post_init__(self):
+    if isinstance(self.base, int) and self.base < 0:
+      raise ValueError(f"base must be non-negative, got {self.base}")
+    if self.bound < 0:
+      raise ValueError(f"bound must be non-negative, got {self.bound}")
+
+
+bds = BoundedDynamicSlice
+
+
 def memref_slice(ref: ir.Value[ir.MemRefType], index) -> ir.Value[ir.MemRefType]:
   ref_ty = ir.MemRefType(ref.type)
   base_indices, slice_shape, is_squeezed = parse_indices(index, ref_ty.shape)
@@ -1315,21 +1359,29 @@ class BarrierRef:
       raise ValueError("Can only await on CTA-local barriers")
     i32 = ir.IntegerType.get_signless(32)
     parity = arith.extui(i32, parity)
-    if get_arch() < HOPPER:
-      # TODO(apaszke): consider using a single lane + barrier for waiting
-      i1 = ir.IntegerType.get_signless(1)
-      while_op = scf.WhileOp([], [])
-      before_block = while_op.before.blocks.append()
-      with ir.InsertionPoint.at_block_begin(before_block):
+    # TODO(apaszke): consider using a single lane + barrier for waiting
+    i1 = ir.IntegerType.get_signless(1)
+    while_op = scf.WhileOp([], [])
+    before_block = while_op.before.blocks.append()
+    with ir.InsertionPoint.at_block_begin(before_block):
+      if get_arch() < HOPPER:
         wait_complete = nvvm.mbarrier_test_wait(self.get_ptr(), parity)
-        wait_incomplete = arith.xori(wait_complete, c(1, i1))
-        scf.condition(wait_incomplete, [])
-      after_block = while_op.after.blocks.append()
-      with ir.InsertionPoint.at_block_begin(after_block):
-        scf.yield_([])
-    else:
-      ticks = arith.constant(i32, 10000000)
-      nvvm.mbarrier_try_wait_parity(self.get_ptr(), parity, ticks)
+      else:
+        ticks = arith.constant(i32, 10000000)
+        wait_complete = inline_ptx(
+            "mbarrier.try_wait.parity.shared::cta.b64 $0, [$1], $2, $3;",
+            self.get_ptr(),
+            parity,
+            ticks,
+            result_types=i1,
+            has_side_effects=True,
+            convergent=True,
+        )
+      wait_incomplete = arith.xori(wait_complete, c(1, i1))
+      scf.condition(wait_incomplete, [])
+    after_block = while_op.after.blocks.append()
+    with ir.InsertionPoint.at_block_begin(after_block):
+      scf.yield_([])
     if orders_tensor_core:
       nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.AFTER_THREAD_SYNC)
 
@@ -1857,8 +1909,8 @@ class SemaphoreRef:
       raise ValueError(f"Unsupported scope: {scope}")
 
 
-def fence_release_sys():
-  inline_ptx("fence.release.sys;")
+def fence_release_sys(predicate: ir.Value | None = None):
+  inline_ptx("fence.release.sys;", predicate=predicate)
 
 
 class Partition:
@@ -2526,10 +2578,7 @@ def query_cluster_cancel(
 
   i32 = ir.IntegerType.get_signless(32)
   i1 = ir.IntegerType.get_signless(1)
-  struct_ty = llvm.StructType.get_literal([i32, i32, i32, i1])
-  desc = llvm.inline_asm(
-      struct_ty,
-      [memref_ptr(result_ref)],
+  cta_id_x, cta_id_y, cta_id_z, cancelled_launch = inline_ptx(
       """
     {
         .reg .b128 handle;
@@ -2537,14 +2586,10 @@ def query_cluster_cancel(
         clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 $3, handle;
         @$3 clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 {$0, $1, $2, _},  handle;
     }""",
-      "=r,=r,=r,=b,r",
+      memref_ptr(result_ref),
+      result_types=(i32, i32, i32, i1),
       has_side_effects=True,
   )
-  assert isinstance(desc, ir.Value)
-  cta_id_x = llvm.extractvalue(i32, desc, [0])
-  cta_id_y = llvm.extractvalue(i32, desc, [1])
-  cta_id_z = llvm.extractvalue(i32, desc, [2])
-  cancelled_launch = llvm.extractvalue(i1, desc, [3])
   return cta_id_x, cta_id_y, cta_id_z, cancelled_launch
 
 

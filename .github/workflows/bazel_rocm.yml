@@ -38,11 +38,11 @@ on:
         type: string
         default: "10"
       rocm-tag:
-        description: "ROCm tag for container image (e.g., therock-10.1)"
+        description: "ROCm tag for container image (e.g., therock-10.2)"
         type: string
-        default: "therock-10.1"
+        default: "therock-10.2"
       rocm-release-version:
-        description: "Release version for S3 path resolution (e.g., 10.1.0 or therock-latest)"
+        description: "Release version for S3 path resolution (e.g., 10.2.0 or therock-latest)"
         type: string
         default: ""
       enable-x64:
@@ -200,13 +200,66 @@ jobs:
         run: |
           IMAGE="ghcr.io/rocm/jax-base-ubu24.${ROCM_TAG}"
           REPO="rocm/jax-base-ubu24.${ROCM_TAG}"
-          TOKEN=$(curl -sf "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO}:pull" | \
+          CURL_RETRY_FLAGS=(--retry 5 --retry-all-errors --connect-timeout 15 --max-time 60)
+          ACCEPT_HEADERS="application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json"
+          TOKEN_JSON=$(curl -fsS "${CURL_RETRY_FLAGS[@]}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO}:pull")
+          TOKEN=$(printf '%s' "${TOKEN_JSON}" | \
             python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
           echo "::add-mask::${TOKEN}"
-          DIGEST=$(curl -sfI "https://ghcr.io/v2/${REPO}/manifests/latest" \
+          HEADERS_FILE=$(mktemp)
+          MANIFEST_FILE=$(mktemp)
+          trap 'rm -f "${HEADERS_FILE}" "${MANIFEST_FILE}"' EXIT
+          curl -fsS "${CURL_RETRY_FLAGS[@]}" \
+            -D "${HEADERS_FILE}" \
+            -o "${MANIFEST_FILE}" \
+            "https://ghcr.io/v2/${REPO}/manifests/latest" \
             -H "Authorization: Bearer ${TOKEN}" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" | \
-            grep -i docker-content-digest | awk '{print $2}' | tr -d '\r\n')
+            -H "Accept: ${ACCEPT_HEADERS}"
+          if ! DIGEST=$(python3 - "${HEADERS_FILE}" "${MANIFEST_FILE}" <<'EOF'
+          import json
+          import platform
+          import sys
+
+          headers_path, manifest_path = sys.argv[1], sys.argv[2]
+          header_digest = ""
+          with open(headers_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+              name, sep, value = line.partition(":")
+              if sep and name.strip().lower() == "docker-content-digest":
+                header_digest = value.strip()
+
+          with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+
+          manifests = manifest.get("manifests")
+          if isinstance(manifests, list):
+            arch = {
+                "x86_64": "amd64",
+                "aarch64": "arm64",
+                "arm64": "arm64",
+            }.get(platform.machine(), "amd64")
+            for entry in manifests:
+              ann = entry.get("annotations") or {}
+              if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                continue
+              plat = entry.get("platform") or {}
+              if plat.get("os") == "linux" and plat.get("architecture") == arch:
+                if entry.get("digest"):
+                  print(entry["digest"])
+                  sys.exit(0)
+
+          if header_digest:
+            print(header_digest)
+            sys.exit(0)
+
+          sys.exit(1)
+          EOF
+          ) || [[ -z "${DIGEST}" ]]; then
+            echo "::error::Failed to resolve manifest digest for ${IMAGE}:latest" >&2
+            cat "${HEADERS_FILE}" >&2
+            exit 1
+          fi
           echo "RBE image: ${IMAGE}@${DIGEST}"
           echo "rbe_image=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
       - name: "Bazel ROCm tests with build_jax=${{ inputs.build_jax }}, build_jaxlib=${{ inputs.build_jaxlib }}"

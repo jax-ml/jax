@@ -332,6 +332,8 @@ def ffi_lowering(
         **lowering_args,
     )(ctx, *operands, **params)
 
+    if not result.results:
+      mlir.wrap_xla_metadata_in_place(ctx, result.operation)
     return result.results
 
   return _lowering

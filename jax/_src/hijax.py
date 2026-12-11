@@ -26,12 +26,14 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import effects
+from jax._src.effects import Effect
 from jax._src.api_util import (
     resolve_kwargs, infer_argnums_and_argnames, debug_info, is_hashable,
     dyn_args_fun, WrapHashably)
 from jax._src import flattree as ft
 from jax._src import linear_util as lu
 from jax._src import pretty_printer as pp
+from jax._src import source_info_util
 from jax._src import stages
 from jax._src import traceback_util
 from jax._src.core import typeof
@@ -146,7 +148,7 @@ class HiPrim:
   in_avals: tuple[PyTreeOfAvals, ...]
   out_aval: PyTreeOfAvals
   params: dict[str, Hashable]
-  effects: frozenset[effects.Effect] = frozenset()
+  effects: frozenset[Effect] = frozenset()
 
   def __init__(self):
     if not hasattr(self, 'in_avals'):
@@ -518,8 +520,16 @@ def _call_hi_primitive_linearize(is_vjp, nz_in_flat, *args_flat, _prim):
 ad.primitive_linearizations[call_hi_primitive_p] = _call_hi_primitive_linearize
 ad.linearize_on_zero_tangents.add(call_hi_primitive_p)
 
+def _linearized_effects(prim, num_res, nz_in_flat):
+  idx = {i: j for j, i in enumerate(
+      (i for i, nz in enumerate(nz_in_flat) if nz), num_res)}
+  return frozenset(e.replace(idx[e.input]) for e in prim.effects if
+                   isinstance(e, effects.JaxprInputEffect) and e.input in idx)
+
 def fake_linear_op(prim, nz_in_flat, nz_out_flat, rs, sres, *tangents):
-  if not any(nz_out_flat):
+  if not any(nz_out_flat) and not any(
+      isinstance(e, effects.JaxprInputEffect) and nz_in_flat[e.input]
+      and not pe.dceable_effects.contains(e) for e in prim.effects):
     return [ad_util.Zero(a.to_tangent_aval()) for a in prim.out_avals_flat]
   rs = rs if sres is None else (rs, sres)  # unpacked in the transpose rule
   residuals_flat, residuals_tree = tree_flatten(rs)
@@ -552,10 +562,13 @@ def flatten_user_linearized(prim, residuals, sres, *tangents_flat):
 call_hi_primitive_linearized_p = core.Primitive("call_hi_primitive_linearized")
 call_hi_primitive_linearized_p.multiple_results = True
 call_hi_primitive_linearized_p.is_high = lambda *args, _prim, **_: True
-@call_hi_primitive_linearized_p.def_abstract_eval
+@call_hi_primitive_linearized_p.def_effectful_abstract_eval
 def _call_hi_primitive_linearized_abstract_eval(
     *_args, _prim, residuals_tree, nz_in_flat, nz_out_flat, has_sres):
-  return [t.to_tangent_aval() for t, nz in zip(_prim.out_avals_flat, nz_out_flat) if nz]
+  out_avals = [t.to_tangent_aval()
+               for t, nz in zip(_prim.out_avals_flat, nz_out_flat) if nz]
+  return out_avals, _linearized_effects(
+      _prim, residuals_tree.num_leaves, nz_in_flat)
 
 def _call_hi_primitive_linearized_transpose(
     cts_flat_, *args, _prim, residuals_tree, nz_in_flat, nz_out_flat, has_sres):
@@ -846,7 +859,11 @@ class CustomVJPTraced(HiPrim):
                generic_batching=False, disallow_ref_accums=False):
     self.in_avals = in_avals
     self.out_aval = traced.out_avals
-    self.effects = traced.effects
+    n, k = (len(tracing_registry.flatten(a)[0]) for a in in_avals[:2])
+    self.effects = (frozenset(
+        e.replace(e.input + k) if isinstance(e, effects.JaxprInputEffect)
+        and e.input >= n else e for e in traced.effects)
+        if k else traced.effects)
     self.params = dict(traced=traced, fwd=fwd, bwd=bwd, symbolic_zeros=sym_zeros,
                        opt_remat=opt_remat, with_logs=with_logs,
                        remat_rules=remat_rules, bwd_accums=bwd_accums,
@@ -901,12 +918,13 @@ class CustomVJPTraced(HiPrim):
     return tree_unflatten(self.out_tree, outs_flat)
 
   def vjp_bwd(self, res, outgrad, /, *arg_accums):
-    if self.bwd_accums is not None:
-      return self.bwd_accums(res, outgrad, *arg_accums[2:])
-    if self.disallow_ref_accums and any(
-        isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
-      raise batching.ref_accum_error(self.traced.fun_name)
-    in_cts, logs = self.bwd(res, outgrad)
+    with source_info_util.extend_traceback(), source_info_util.TracebackScope():
+      if self.bwd_accums is not None:
+        return self.bwd_accums(res, outgrad, *arg_accums[2:])
+      if self.disallow_ref_accums and any(
+          isinstance(acc, ad.RefAccum) for acc in tree_leaves(arg_accums[2:])):
+        raise batching.ref_accum_error(self.traced.fun_name)
+      in_cts, logs = self.bwd(res, outgrad)
     _accum_args_grad(arg_accums[2:], in_cts)
     return logs
 

@@ -1171,7 +1171,7 @@ def _psum_transpose_rule(cts, arg, *, axes, axis_index_groups):
                       axis_index_groups=axis_index_groups),)
 
 _local_manual_collective_rule = (
-    lambda in_avals, out_avals, **params: mlir.PartitioningRule())
+    lambda in_avals, out_avals, **params: core.PartitioningRule())
 
 def _is_dim_sharded(aval, dim: int, tiled: bool) -> bool:
   # Splitting/gathering a dim sharded on explicit axes (or inserting/removing a
@@ -1185,14 +1185,14 @@ def _all_gather_collective_rule(
   in_aval, = in_avals
   if _is_dim_sharded(in_aval, all_gather_dimension, tiled):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 def _reduce_scatter_collective_rule(
     in_avals, out_avals, *, scatter_dimension, tiled, **params):
   in_aval, = in_avals
   if _is_dim_sharded(in_aval, scatter_dimension, tiled):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 def _all_to_all_collective_rule(
     in_avals, out_avals, *, split_axis, concat_axis, tiled, **params):
@@ -1200,14 +1200,14 @@ def _all_to_all_collective_rule(
   if (_is_dim_sharded(in_aval, split_axis, tiled) or
       _is_dim_sharded(in_aval, concat_axis, tiled)):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 psum_p = core.Primitive('psum')
 psum_p.def_impl(partial(_allreduce_impl, psum_p, lax.reduce_sum))
 psum_p.def_effectful_abstract_eval(_allreduce_effectful_abstract_eval)
 mlir.register_lowering(
-    psum_p, partial(_all_reduce_lowering, lax.add_p, lax.reduce_sum),
-    shard_map_collective_rule=_local_manual_collective_rule)
+    psum_p, partial(_all_reduce_lowering, lax.add_p, lax.reduce_sum))
+core.collective_rules[psum_p] = _local_manual_collective_rule
 ad.deflinear2(psum_p, _psum_transpose_rule)
 batching.fancy_primitive_batchers[psum_p] = \
   partial(_batched_reduction_collective, psum_p, lambda v, axis_size: axis_size * v)
@@ -1217,8 +1217,8 @@ pmax_p = core.Primitive('pmax')
 pmax_p.def_impl(partial(_allreduce_impl, pmax_p, lax.reduce_max))
 pmax_p.def_effectful_abstract_eval(partial(_pmin_pmax_abstract_eval, 'pmax'))
 mlir.register_lowering(
-    pmax_p, partial(_all_reduce_lowering, lax.max_p, lax.reduce_max),
-    shard_map_collective_rule=_local_manual_collective_rule)
+    pmax_p, partial(_all_reduce_lowering, lax.max_p, lax.reduce_max))
+core.collective_rules[pmax_p] = _local_manual_collective_rule
 batching.fancy_primitive_batchers[pmax_p] = \
   partial(_batched_reduction_collective, pmax_p, lambda v, axis_size: v)
 
@@ -1227,8 +1227,8 @@ pmin_p = core.Primitive('pmin')
 pmin_p.def_impl(partial(_allreduce_impl, pmin_p, lax.reduce_min))
 pmin_p.def_effectful_abstract_eval(partial(_pmin_pmax_abstract_eval, 'pmin'))
 mlir.register_lowering(
-    pmin_p, partial(_all_reduce_lowering, lax.min_p, lax.reduce_min),
-    shard_map_collective_rule=_local_manual_collective_rule)
+    pmin_p, partial(_all_reduce_lowering, lax.min_p, lax.reduce_min))
+core.collective_rules[pmin_p] = _local_manual_collective_rule
 batching.fancy_primitive_batchers[pmin_p] = \
   partial(_batched_reduction_collective, pmin_p, lambda v, axis_size: v)
 
@@ -1246,8 +1246,8 @@ pxor_p = core.Primitive('pxor')
 pxor_p.def_impl(partial(_allreduce_impl, pxor_p, lax.reduce_xor))
 pxor_p.def_effectful_abstract_eval(partial(_pmin_pmax_abstract_eval, 'pxor'))
 mlir.register_lowering(
-    pxor_p, partial(_all_reduce_lowering, lax.xor_p, lax.reduce_xor),
-    shard_map_collective_rule=_local_manual_collective_rule)
+    pxor_p, partial(_all_reduce_lowering, lax.xor_p, lax.reduce_xor))
+core.collective_rules[pxor_p] = _local_manual_collective_rule
 
 
 def _pcollectives_lowering_common(ctx, *, axis_name, perm, op_name):
@@ -1335,8 +1335,8 @@ ppermute_p = core.Primitive('ppermute')
 ppermute_p.def_abstract_eval(_raise_to_shaped_abstract_eval)
 ad.deflinear2(ppermute_p, _ppermute_transpose_rule)
 mlir.register_lowering(
-    ppermute_p, _ppermute_lowering,
-    shard_map_collective_rule=_local_manual_collective_rule)
+    ppermute_p, _ppermute_lowering)
+core.collective_rules[ppermute_p] = _local_manual_collective_rule
 batching.fancy_primitive_batchers[ppermute_p] = _ppermute_batcher
 
 
@@ -1454,8 +1454,6 @@ def _pbroadcast_batcher(axis_data, vals_in, dims_in, axis_name, source):
     raise NotImplementedError("pbroadcast batcher only supports a single axis")
   assert axis_name[0] == axis_data.name, "pbroadcast batcher called with a wrong axis!"
   assert source >= 0 and source < axis_size, "collective broadcast doesn't fit in the axis size!"
-  if axis_size == 1 and remaining_axes:
-    return pbroadcast_p.bind(v, source=source, axis_name=remaining_axes), d
   if d is None:
     return v, d
   return v.take([source] * axis_size, d), d
@@ -1836,8 +1834,8 @@ all_to_all_p = core.Primitive('all_to_all')
 all_to_all_p.def_impl(_all_to_all_impl)
 all_to_all_p.def_effectful_abstract_eval(_all_to_all_effectful_abstract_eval)
 mlir.register_lowering(
-    all_to_all_p, _all_to_all_lowering,
-    shard_map_collective_rule=_all_to_all_collective_rule)
+    all_to_all_p, _all_to_all_lowering)
+core.collective_rules[all_to_all_p] = _all_to_all_collective_rule
 ad.deflinear2(all_to_all_p, _all_to_all_transpose_rule)
 batching.fancy_primitive_batchers[all_to_all_p] = _all_to_all_batched_collective
 
@@ -2277,8 +2275,8 @@ all_gather_p = core.Primitive('all_gather')
 all_gather_p.def_effectful_abstract_eval(_all_gather_effectful_abstract_eval)
 all_gather_p.def_impl(_all_gather_impl)
 mlir.register_lowering(
-    all_gather_p, _all_gather_lowering,
-    shard_map_collective_rule=_all_gather_collective_rule)
+    all_gather_p, _all_gather_lowering)
+core.collective_rules[all_gather_p] = _all_gather_collective_rule
 for p in ("cuda", "rocm", "tpu"):
   mlir.register_lowering(all_gather_p,
                          partial(_all_gather_lowering, platform=p),
@@ -2342,8 +2340,9 @@ def _all_gather_invariant_lowering(
       platform=platform)
 
 mlir.register_lowering(
-    all_gather_invariant_p, _all_gather_invariant_lowering,
-    shard_map_collective_rule=_all_gather_collective_rule)
+    all_gather_invariant_p, _all_gather_invariant_lowering)
+core.collective_rules[all_gather_invariant_p] = (
+    _all_gather_collective_rule)
 for p in ("cuda", "rocm", "tpu"):
   mlir.register_lowering(all_gather_invariant_p,
                          partial(_all_gather_invariant_lowering, platform=p),
@@ -2532,8 +2531,9 @@ batching.fancy_primitive_batchers[reduce_scatter_p] = partial(
     _reduce_scatter_collective, reduce_scatter_p, lax.reduce_sum)
 
 mlir.register_lowering(
-    reduce_scatter_p, partial(_reduce_scatter_lowering, lax.add_p),
-    shard_map_collective_rule=_reduce_scatter_collective_rule)
+    reduce_scatter_p, partial(_reduce_scatter_lowering, lax.add_p))
+core.collective_rules[reduce_scatter_p] = (
+    _reduce_scatter_collective_rule)
 
 def psum_scatter(x, axis_name, *, scatter_dimension=0, axis_index_groups=None,
                  tiled=False):
@@ -2670,8 +2670,9 @@ pmax_scatter_p.def_effectful_abstract_eval(
 batching.fancy_primitive_batchers[pmax_scatter_p] = partial(
     _reduce_scatter_collective, pmax_scatter_p, lax.reduce_max)
 mlir.register_lowering(
-    pmax_scatter_p, partial(_reduce_scatter_lowering, lax.max_p),
-    shard_map_collective_rule=_reduce_scatter_collective_rule)
+    pmax_scatter_p, partial(_reduce_scatter_lowering, lax.max_p))
+core.collective_rules[pmax_scatter_p] = (
+    _reduce_scatter_collective_rule)
 
 
 def pmin_scatter(x, axis_name, *, scatter_dimension=0, tiled=False):
@@ -2687,8 +2688,9 @@ pmin_scatter_p.def_effectful_abstract_eval(
 batching.fancy_primitive_batchers[pmin_scatter_p] = partial(
     _reduce_scatter_collective, pmin_scatter_p, lax.reduce_min)
 mlir.register_lowering(
-    pmin_scatter_p, partial(_reduce_scatter_lowering, lax.min_p),
-    shard_map_collective_rule=_reduce_scatter_collective_rule)
+    pmin_scatter_p, partial(_reduce_scatter_lowering, lax.min_p))
+core.collective_rules[pmin_scatter_p] = (
+    _reduce_scatter_collective_rule)
 
 
 def _build_axis_index_lowering_hlo(ctx, axis_name, axis_ctx):
@@ -2766,8 +2768,8 @@ def _axis_index_batcher(axis_data, vals_in, dims_in, *, axis_name):
 axis_index_p = core.Primitive('axis_index')
 axis_index_p.def_impl(partial(dispatch.apply_primitive, axis_index_p))
 mlir.register_lowering(
-    axis_index_p, _axis_index_lowering,
-    shard_map_collective_rule=_local_manual_collective_rule)
+    axis_index_p, _axis_index_lowering)
+core.collective_rules[axis_index_p] = _local_manual_collective_rule
 axis_index_p.def_effectful_abstract_eval(_axis_index_effectful_abstract_eval)
 batching.fancy_primitive_batchers[axis_index_p] = _axis_index_batcher
 
@@ -2795,7 +2797,7 @@ def _psum_invariant_abstract_eval(name, aval, *, axes):
   _check_axis_names(axes, api_name)
   if any(isinstance(a, int) for a in axes):
     raise ValueError(f'{name} does not accept integer axes. Got {axes}')
-  if not set(axes).issubset(aval.mat.varying):
+  if config._check_vma.value and not set(axes).issubset(aval.mat.varying):
     raise ValueError(
         f"{api_name} is a variant->invariant collective. This means that the"
         f" axis names mentioned in `axes` passed to `{api_name}` must be"
@@ -2814,8 +2816,9 @@ def _psum_invariant_lowering_rule(ctx, arg, *, axes):
   return _all_reduce_lowering(lax.add_p, lax.reduce_sum, ctx, arg, axes=axes,
                               axis_index_groups=None)
 mlir.register_lowering(
-    psum_invariant_p, _psum_invariant_lowering_rule,
-    shard_map_collective_rule=_local_manual_collective_rule)
+    psum_invariant_p, _psum_invariant_lowering_rule)
+core.collective_rules[psum_invariant_p] = (
+    _local_manual_collective_rule)
 
 def _psum_invariant_batching_rule(axis_data, vals_in, dims_in, axes):
   return _batched_reduction_collective(
@@ -2835,13 +2838,15 @@ def _raise_valueerror(name, arg, *, axes):
 
 core.pvary_p.def_impl(partial(_raise_valueerror, 'pvary'))
 mlir.register_lowering(
-    core.pvary_p, lambda ctx, x, *, axes: [x],
-    shard_map_collective_rule=_local_manual_collective_rule)
+    core.pvary_p, lambda ctx, x, *, axes: [x])
+core.collective_rules[core.pvary_p] = _local_manual_collective_rule
 
 def _pvary_abstract_eval(aval, *, axes):
   _check_axis_names(axes, 'pvary', check_no_collectives=False)
   check_unreduced_args([aval], axes, 'pvary')
   assert isinstance(axes, tuple)
+  if not config._check_vma.value:
+    return aval.update(sharding=aval.sharding.update(mesh=get_abstract_mesh()))
   if set(axes).intersection(aval.mat.varying):
     raise ValueError(
         "pvary is a invariant->variant collective. This means that the axis"
@@ -2891,14 +2896,15 @@ def _all_gather_reduced_effectful_abstract_eval(
     x_aval, *, all_gather_dimension, axis_name, axis_size, tiled
 ):
   _check_axis_names(axis_name, 'all_gather_reduced')
-  if not x_aval.mat.varying:
-    raise ValueError('all_gather_reduced only accepts inputs that are'
-                     f' varying. Got {x_aval.str_short(True)}')
-  if not set(axis_name).issubset(x_aval.mat.varying):
-    raise ValueError(
-        'all_gather_reduced is a Varying -> Reduced collective. This means '
-        f'that the {axis_name=} passed to `all_gather_reduced` must be present '
-        f'in jax.typeof(x).mat.varying={x_aval.mat.varying}')
+  if config._check_vma.value:
+    if not x_aval.mat.varying:
+      raise ValueError('all_gather_reduced only accepts inputs that are'
+                       f' varying. Got {x_aval.str_short(True)}')
+    if not set(axis_name).issubset(x_aval.mat.varying):
+      raise ValueError(
+          'all_gather_reduced is a Varying -> Reduced collective. This means '
+          f'that the {axis_name=} passed to `all_gather_reduced` must be present '
+          f'in jax.typeof(x).mat.varying={x_aval.mat.varying}')
   if not tiled and _is_dim_sharded(x_aval, all_gather_dimension, tiled):
     raise core.ShardingTypeError(
         f"all_gather_reduced with tiled=False does not support operands "
@@ -2911,11 +2917,14 @@ def _all_gather_reduced_effectful_abstract_eval(
   else:
     new_shape.insert(all_gather_dimension, axis_size)
 
-  if x_aval.mat.unreduced:
-    check_unreduced_kind('all_gather_reduced', x_aval.mat, UnreducedKind.sum)
-  new_reduced = x_aval.mat.reduced | frozenset(axis_name)
-  out_vma = frozenset(v for v in x_aval.mat.varying if v not in axis_name)
-  out_mat = x_aval.mat.update(varying=out_vma, reduced=new_reduced)
+  if config._check_vma.value:
+    if x_aval.mat.unreduced:
+      check_unreduced_kind('all_gather_reduced', x_aval.mat, UnreducedKind.sum)
+    new_reduced = x_aval.mat.reduced | frozenset(axis_name)
+    out_vma = frozenset(v for v in x_aval.mat.varying if v not in axis_name)
+    out_mat = x_aval.mat.update(varying=out_vma, reduced=new_reduced)
+  else:
+    out_mat = x_aval.mat
   return (x_aval.update(shape=new_shape, manual_axis_type=out_mat),
           {*map(core.NamedAxisEffect, axis_name)})
 all_gather_reduced_p.def_effectful_abstract_eval(
@@ -2937,8 +2946,9 @@ def _all_gather_reduced_lowering(
       platform=platform, is_async=is_async)
 
 mlir.register_lowering(
-    all_gather_reduced_p, _all_gather_reduced_lowering,
-    shard_map_collective_rule=_all_gather_collective_rule)
+    all_gather_reduced_p, _all_gather_reduced_lowering)
+core.collective_rules[all_gather_reduced_p] = (
+    _all_gather_collective_rule)
 for p in ("cuda", "rocm", "tpu"):
   mlir.register_lowering(all_gather_reduced_p,
                          partial(_all_gather_reduced_lowering, platform=p),
@@ -3148,12 +3158,14 @@ def preduced(x, axis_name):
 preduced_p = core.Primitive('preduced')
 preduced_p.def_impl(partial(_raise_valueerror, 'preduced'))
 mlir.register_lowering(
-    preduced_p, lambda ctx, x, *, axes: [x],
-    shard_map_collective_rule=_local_manual_collective_rule)
+    preduced_p, lambda ctx, x, *, axes: [x])
+core.collective_rules[preduced_p] = _local_manual_collective_rule
 
 def _preduced_abstract_eval(aval, *, axes):
   assert isinstance(axes, tuple)
   _check_axis_names(axes, 'preduced', check_no_collectives=False)
+  if not config._check_vma.value:
+    return aval
   if aval.mat.varying.intersection(set(axes)):
     raise ValueError(
         "preduced is a Invariant->Reduced collective. This means that the"
@@ -3235,12 +3247,15 @@ batching.primitive_batchers[vary_unreduced_cast_p] = _vary_unreduced_cast_batche
 core.reduced_vary_cast_p.def_impl(
     partial(_raise_valueerror, 'reduced_vary_cast'))
 mlir.register_lowering(
-    core.reduced_vary_cast_p, lambda ctx, x, *, axes: [x],
-    shard_map_collective_rule=_local_manual_collective_rule)
+    core.reduced_vary_cast_p, lambda ctx, x, *, axes: [x])
+core.collective_rules[core.reduced_vary_cast_p] = (
+    _local_manual_collective_rule)
 
 def _reduced_vary_cast_abstract_eval(aval, *, axes):
   assert isinstance(axes, tuple)
   _check_axis_names(axes, 'reduced_vary_cast', check_no_collectives=False)
+  if not config._check_vma.value:
+    return aval
   if not aval.mat.reduced:
     raise ValueError('reduced_vary_cast only accepts inputs that are'
                      f' reduced. Got {aval.str_short(True)}')

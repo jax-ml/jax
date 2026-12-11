@@ -30,6 +30,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.lax import eval_jaxpr as eval_jaxpr_rules
 from jax._src.lax.lax import create_token, optimization_barrier
@@ -186,11 +187,17 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
 program_order_p.def_impl(core.eval_jaxpr_p.impl)
 program_order_p.def_effectful_abstract_eval(core.eval_jaxpr_p.abstract_eval)
 
+def _program_order_partition_rule(in_avals, out_avals, *, call_jaxpr, **params):
+  del in_avals, out_avals
+  return partial(
+      program_order_p.bind, call_jaxpr=pxla.partition_jaxpr(call_jaxpr),
+      **params)
+
 mlir.register_lowering(
     program_order_p,
     partial(mlir.core_call_lowering, name="program_order", inline_jax_late=True),
-    cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None)
+    cacheable=False)
+core.collective_rules[program_order_p] = _program_order_partition_rule
 
 batching.fancy_primitive_batchers[program_order_p] = partial(
     eval_jaxpr_rules.eval_jaxpr_batch, program_order_p)

@@ -155,7 +155,7 @@ def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
 
   # tolerance handling uses the "non-legacy" behavior of scipy.sparse.linalg.cg
   bs = _vdot_real_tree(b, b)
-  if isinstance(atol, (int, float, np.number)):
+  if isinstance(atol, (int, float, np.floating, np.integer)):
     atol_m, atol_e = np.frexp(atol)
     atol = ufuncs.ldexp(atol_m, atol_e - exp)
   else:
@@ -773,12 +773,15 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
     raise ValueError(f"invalid solve_method {solve_method}, must be either "
                      "'incremental' or 'batched'")
 
-  # Tolerances are relative to the right-hand side each solve receives.
+  # Tolerances are computed from each solve's own right-hand side so that the
+  # solve can be transposed with respect to `b`.
   def _solve(A, b, M):
     b_norm = _norm(b)
     solve_atol = jnp.maximum(tol * b_norm, atol)
-    ptol = _norm(M(b)) * jnp.minimum(1.0, solve_atol / b_norm)
-    ptol = jnp.where(b_norm == 0, 0, ptol)  # avoid NaN from 0 / 0
+    safe_b_norm = jnp.where(b_norm == 0, 1, b_norm)
+    ptol = jnp.where(
+        b_norm == 0, 0,
+        _norm(M(b)) * jnp.minimum(1.0, solve_atol / safe_b_norm))
     return _gmres_solve(A, b, x0, solve_atol, ptol, restart, maxiter, M,
                         gmres_func)
   x = lax.custom_linear_solve(A, b, solve=partial(_solve, M=M),

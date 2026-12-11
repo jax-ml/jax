@@ -923,6 +923,8 @@ def async_remote_copy(
 
 
 get_barrier_semaphore_p = jax_core.Primitive('get_barrier_semaphore')
+get_barrier_semaphore_p.ref_primitive = True
+get_barrier_semaphore_p.ref_allocating = True
 
 @get_barrier_semaphore_p.def_abstract_eval
 def _get_barrier_semaphore_abstract_eval(*, tag: Hashable | None = None):
@@ -960,6 +962,34 @@ def get_barrier_semaphore(tag: Hashable | None = None):
   semaphore is provided by XLA.
   """
   return get_barrier_semaphore_p.bind(tag=tag)
+
+
+# Memoized per jaxpr because inner-jit jaxprs are shared within and across
+# kernels, and re-walking them at every reference dominates lowering time.
+@util.weakref_lru_cache(trace_context_in_key=False)
+def _barrier_semaphore_tags(jaxpr: jax_core.Jaxpr) -> frozenset[Hashable]:
+  tags = {
+      eqn.params["tag"]
+      for eqn in jaxpr.eqns
+      if eqn.primitive is get_barrier_semaphore_p
+      and eqn.params.get("tag") is not None
+  }
+  for subjaxpr in jax_core.subjaxprs(jaxpr):
+    tags |= _barrier_semaphore_tags(subjaxpr)
+  return frozenset(tags)
+
+
+def _extract_single_barrier_semaphore_tag(
+    jaxpr: jax_core.Jaxpr,
+) -> Hashable | None:
+  tags = set(_barrier_semaphore_tags(jaxpr))
+  if len(tags) > 1:
+    raise ValueError(
+        "Cannot specify multiple distinct barrier semaphore tags within a"
+        f" single kernel: {tags}. XLA only supports one collective_id per"
+        " kernel."
+    )
+  return next(iter(tags)) if tags else None
 
 
 # RNG Ops

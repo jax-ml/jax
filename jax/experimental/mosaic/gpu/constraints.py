@@ -96,18 +96,18 @@ class SMEMTransforms:
   """Wraps known SMEM transforms.
 
   If an SMEM reference may, in principle, have transforms but should not be
-  tiled, then `tiling` is `None`.
+  tiled, then `tiling` is `()`.
 
   Attributes:
-    tiling: The tiling transform.
+    tiling: The tiling tuple, or `()` if untiled.
     swizzle: The swizzle pattern length in bytes. Note that it may not
-      correspond to the trailing dimension of the provided `tiling`, since these
+      correspond to the trailing dimension of the defined `tiling`, since these
       expressions may be transposed (swizzle is not transposed along with
       tiling). A `None` swizzle means no swizzling.
 
   """
 
-  tiling: lc.TileTransform | None
+  tiling: tuple[int, ...]
   swizzle: Swizzle
 
   def __post_init__(self):
@@ -246,8 +246,13 @@ def reduce_reshape_expression(
           # potentially mapping different elements to lanes and warps. We don't
           # attempt to handle this case at the moment.
           num_minor_tiled_dims = len(tile_shape) - 1
-          source_minor_tiled_dims = reshape.source_shape[-num_minor_tiled_dims:]
-          target_minor_tiled_dims = reshape.target_shape[-num_minor_tiled_dims:]
+          # A positive start, since `x[-0:]` would be the whole shape.
+          source_minor_tiled_dims = reshape.source_shape[
+              len(reshape.source_shape) - num_minor_tiled_dims :
+          ]
+          target_minor_tiled_dims = reshape.target_shape[
+              len(reshape.target_shape) - num_minor_tiled_dims :
+          ]
           major_tiled_dim = tile_shape[0]
           if (source_minor_tiled_dims != target_minor_tiled_dims or
               reshape.target_shape[-len(tile_shape)] % major_tiled_dim != 0):
@@ -268,10 +273,9 @@ def reduce_transpose_expression(
   match reduced_expr:
     case Unsatisfiable():
       return Unsatisfiable()
-    case SMEMTransforms(tiling=tile_transform, swizzle=swizzle):
-      if tile_transform is None:
-        return SMEMTransforms(None, swizzle)
-      tiling = tile_transform.tiling
+    case SMEMTransforms(tiling=tiling, swizzle=swizzle):
+      if not tiling:
+        return reduced_expr
       permutation = transpose.permutation
       tiling_offset = len(permutation) - len(tiling)
       # We reject if there's a swap between tiled dimensions and untiled dimensions.
@@ -282,7 +286,7 @@ def reduce_transpose_expression(
       if any(dim < tiling_offset for dim in permutation[-len(tiling) :]):
         return Unsatisfiable()
       new_tiling = tuple(tiling[dim - tiling_offset] for dim in permutation[-len(tiling):])
-      return SMEMTransforms(lc.TileTransform(new_tiling), swizzle)
+      return SMEMTransforms(new_tiling, swizzle)
     case _:
       return Transpose(expression=reduced_expr, permutation=transpose.permutation)
 
@@ -332,10 +336,9 @@ def reduce_collapse_shape_expression(
   match reduced_expr:
     case Unsatisfiable():
       return Unsatisfiable()
-    case SMEMTransforms(tiling=tile_transform, swizzle=swizzle):
-      if tile_transform is None:
+    case SMEMTransforms(tiling=tiling, swizzle=swizzle):
+      if not tiling:
         return reduced_expr
-      tiling = tile_transform.tiling
       rev_tiling_to_process = list(tiling)[::-1]
       rev_shape_to_process = expr.source_shape[-len(tiling):][::-1]
       # Ensure that the provided tiling applies to the shape. Otherwise, the
@@ -383,7 +386,7 @@ def reduce_collapse_shape_expression(
       assert not rev_tiling_to_process
       assert not rev_shape_to_process
       new_tiling = tuple(rev_new_tiling[::-1])
-      return SMEMTransforms(lc.TileTransform(tuple(new_tiling)), swizzle)
+      return SMEMTransforms(new_tiling, swizzle)
     case _ if isinstance(reduced_expr, Constant):
       raise NotImplementedError(
           "CollapseShape is only implemented for variables in SMEM")
@@ -671,12 +674,11 @@ class IsTransferableSmemRegisters(IsTransferable):
       smem_layout: SMEMTransforms,
       reg_layout: fa.FragmentedLayout,
   ) -> bool:
-    tiling_transform = smem_layout.tiling
+    tiling = smem_layout.tiling
     swizzle = smem_layout.swizzle
 
     if not isinstance(reg_layout, fa.TiledLayout):
-      return tiling_transform is None and swizzle is None
-    tiling = tiling_transform.tiling if tiling_transform is not None else ()
+      return not tiling and swizzle is None
     tiling_rank = len(tiling)
 
     # If `tiling_rank` is 0, then we tile by the shape. This is the logic that
@@ -743,10 +745,10 @@ class NotOfType(_BaseConstraint):
     return isinstance(self.expr, Constant)
 
   def _constant_holds(self) -> bool:
-    # TODO(olechwierowicz): We should raise here because this constraint is
-    # supposed to be used only for register expressions.
     if not isinstance(self.expr, RegisterLayout):
-      return True
+      raise ValueError(
+          f"NotOfType can only be applied to registers, got {self.expr}"
+      )
     return not isinstance(self.expr.value, self.type)
 
   def __str__(self):
@@ -781,11 +783,8 @@ class Divides(_BaseConstraint):
   def _constant_holds(self) -> bool:
     assert isinstance(self.expr, Constant)
     match self.expr:
-      case SMEMTransforms(tiling=None):
-        # If there is no tiling, then this holds trivially.
-        return True
-      case SMEMTransforms(tiling=lc.TileTransform(tiling=t)):
-        tiling = t
+      case SMEMTransforms() as t:
+        tiling = t.tiling
       case RegisterLayout(
           value=fa.WGStridedFragLayout() | fa.WGSplatFragLayout()
       ):
@@ -795,8 +794,8 @@ class Divides(_BaseConstraint):
       case TMEMLayout(value):
         tiling = value.base_tile_shape
       # We check the case below only because type checker does not recognize
-      # we've covered all `RegisterLayout` or `SMEMTransforms` cases.
-      case SMEMTransforms() | RegisterLayout():
+      # we've covered all `RegisterLayout` cases.
+      case RegisterLayout():
         raise ValueError(f"Unhandled expression: {self.expr}")
       case _ as never:
         assert_never(never)
@@ -833,21 +832,14 @@ class MinorDimDivisibleBy(_BaseConstraint):
   def _constant_holds(self) -> bool:
     assert isinstance(self.expr, Constant)
     match self.expr:
-      case SMEMTransforms(tiling=None):
-        return True
-      case SMEMTransforms(tiling=lc.TileTransform(tiling=t)):
-        tiling = t
-      case RegisterLayout() | SMEMTransforms() | TMEMLayout():
+      case SMEMTransforms(tiling=tiling):
+        return not tiling or tiling[-1] % self.divisor == 0
+      case RegisterLayout() | TMEMLayout():
         raise ValueError(
             f"Unexpected expression {self.expr} in MinorDimDivisibleBy constraint"
         )
       case _ as never:
         assert_never(never)
-
-    if not tiling:
-      return True
-
-    return tiling[-1] % self.divisor == 0
 
   def __str__(self):
     return f"{self.expr}.tiling[-1] % {self.divisor} == 0"
@@ -1396,14 +1388,12 @@ def _is_valid_register_layout_assignment(
 
 
 def _is_valid_smem_layout_assignment(
-    var: Variable, swizzle: int | None, tiling: lc.TileTransform | None
+    var: Variable, swizzle: int | None, tiling: tuple[int, ...]
 ) -> bool:
   assert var.memory_space == MemorySpace.SMEM
-  if tiling and not tiling.tiling:
-    raise NotImplementedError("Empty tiling unsupported")
   # Scalar in SMEM is only valid if it's unswizzled and untiled.
   if not var.shape:
-    return tiling is None and swizzle is None
+    return not tiling and swizzle is None
 
   ref_ty = var.key.value.type
   strides, _ = ref_ty.get_strides_and_offset()
@@ -1415,7 +1405,7 @@ def _is_valid_smem_layout_assignment(
   bitwidth = utils.bitwidth(ref_ty.element_type)
   swizzle_elems = 8 * swizzle // bitwidth if swizzle is not None else None
   duplicated_strides = strides.count(min_stride) > 1
-  if tiling is None:
+  if not tiling:
     # No swizzle and no tiling means it's always a valid assignment.
     if swizzle_elems is None:
       return True
@@ -1426,16 +1416,15 @@ def _is_valid_smem_layout_assignment(
     minor_dim_index = np.argmin(strides)
     assert var.shape
     return var.shape[minor_dim_index] % swizzle_elems == 0
-  tiling_v = tiling.tiling
   try:
-    # `tiling.transform_shape` will raise if the shape is not tileable.
-    _ = tiling.transform_shape(var.shape)
+    # `transform_shape` will raise if the shape is not tileable.
+    _ = lc.TileTransform(tiling).transform_shape(var.shape)
     if duplicated_strides:
       return swizzle_elems is None
-    tiled_strides = lowering.tile_strides(strides, tiling_v)
-    minor_tiling_dim_index = np.argmin(tiled_strides[-len(tiling_v):])
+    tiled_strides = lowering.tile_strides(strides, tiling)
+    minor_tiling_dim_index = np.argmin(tiled_strides[-len(tiling):])
     if swizzle_elems:
-      return tiling.tiling[minor_tiling_dim_index] % swizzle_elems == 0
+      return tiling[minor_tiling_dim_index] % swizzle_elems == 0
   except ValueError:
     return False
   return True
