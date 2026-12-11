@@ -103,7 +103,7 @@ def custom_root(f: Callable,
     return tangent_solve(partial(f_jvp, f_consts, x), b)
   tangent_traced = api.jit(linearize_and_solve).trace(guess_avals, tangent_avals)
   _check_tree("tangent_solve", "x", tangent_traced.out_tree, guess_tree, False)
-  _check_shapes("tangent_solve", "initial_guess", tree_leaves(tangent_traced.out_avals), tree_leaves(guess_avals))
+  _check_shapes("tangent_solve", "initial_guess", tree_leaves(tangent_traced.out_avals), tree_leaves(tangent_avals))
   tangent_consts, tangent = tangent_traced.closure_convert()
 
   # Keep solve's operands first so its input effect indices carry over directly.
@@ -279,8 +279,12 @@ def _flatten(args):
 
 
 def _check_shapes(func_name, expected_name, actual, expected):
-  actual_shapes = _map(np.shape, actual)
-  expected_shapes = _map(np.shape, expected)
+  def _shape(x):
+    if isinstance(x, core.AbstractValue):
+      return x.shape if isinstance(x, core.ShapedArray) else x
+    return np.shape(x)
+  actual_shapes = _map(_shape, actual)
+  expected_shapes = _map(_shape, expected)
   if actual_shapes != expected_shapes:
     raise ValueError(
         f"{func_name}() output shapes must match {expected_name}, "
