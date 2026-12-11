@@ -1031,6 +1031,23 @@ absl::StatusOr<CUfunction> InitKernel(const CompiledKernel& kernel) {
 // Structure stores data needed during the execution and filled during the
 // initialization.
 struct DeviceState {
+  // Inputs that determine `metadata_bytes` when no parameter uses PEER mode.
+  // Checked in `MosaicGpuInitialize` to exit early before the buffer loop.
+  struct CollectiveMetadataCacheKey {
+    xla::gpu::GpuCliqueKey clique_key;
+    std::optional<uint64_t> comm_id;
+    std::vector<xla::gpu::CollectiveMemory::SymmetricMemoryId>
+        symmetric_memory_ids;
+
+    bool Matches(const xla::gpu::GpuCliqueKey& other_clique_key,
+                 std::optional<uint64_t> other_comm_id,
+                 absl::Span<const xla::gpu::CollectiveMemory::SymmetricMemoryId>
+                     other_symmetric_memory_ids) const {
+      return clique_key == other_clique_key && comm_id == other_comm_id &&
+             absl::c_equal(symmetric_memory_ids, other_symmetric_memory_ids);
+    }
+  };
+
   // Serialized collective kernel metadata.
   // Structure has the following layout:
   // [CollectiveKernelMetadata][param_to_peers][multimem_addresses]
@@ -1043,6 +1060,10 @@ struct DeviceState {
   // The RAII handle of the buffer on the device which stores the structure
   // above.
   se::ScopedDeviceAddress<uint8_t> metadata_handle;
+
+  // Populated when `metadata_bytes` can be reused without re-running the
+  // per-buffer and per-rank lookups in `MosaicGpuInitialize`.
+  std::optional<CollectiveMetadataCacheKey> metadata_cache_key;
 };
 
 constexpr int kMaxLocalDevices = 8;
@@ -1596,9 +1617,34 @@ absl::Status MosaicGpuInitialize(
   }
   int device_ordinal = collective_params->global_device_id.value();
   XLA_VLOG_DEVICE(5, device_ordinal) << "MosaicGpuInitialize start";
+  const std::optional<int64_t> collective_id = resources->collective_id;
+  ASSIGN_OR_RETURN(
+      xla::gpu::GpuCliqueKey clique_key,
+      GetCliqueKey(*collective_params, resources->xla_replica_ids));
+  xla::RankId rank =
+      clique_key.rank(collective_params->global_device_id).value();
+
+  xla::gpu::GpuCommunicator* comm = nullptr;
+  std::optional<uint64_t> comm_id;
+  if (collective_id.has_value()) {
+    ASSIGN_OR_RETURN(comm, collective_cliques->GetComm(clique_key, rank));
+    comm_id = comm->id();
+  }
+
+  DeviceState& device_state =
+      GetDeviceState(resources, collective_params->local_device_id.value());
+  if (device_state.metadata_cache_key.has_value() &&
+      device_state.metadata_cache_key->Matches(
+          clique_key, comm_id, collective_memory->symmetric_memory_ids())) {
+    XLA_VLOG_DEVICE(5, device_ordinal)
+        << "Skipping collective metadata copy since collective metadata is "
+           "unchanged.";
+    return absl::OkStatus();
+  }
+  device_state.metadata_cache_key.reset();
+
   ASSIGN_OR_RETURN(std::vector<ffi::AnyBuffer> buffers,
                    GetBuffers(inputs, results));
-  const std::optional<int64_t> collective_id = resources->collective_id;
   // The layout of the param_to_peers table is:
   //   [buffer 0 peers][buffer 1 peers]...[buffer N-1 peers][semaphore peers]
   // where each group has num_devices entries. The barrier semaphore group is
@@ -1611,10 +1657,6 @@ absl::Status MosaicGpuInitialize(
 
   std::vector<void*> parameter_multimem_addresses(num_metadata_buffers,
                                                   nullptr);
-  ASSIGN_OR_RETURN(
-      xla::gpu::GpuCliqueKey clique_key,
-      GetCliqueKey(*collective_params, resources->xla_replica_ids));
-
   std::vector<void*> param_to_peers(
       num_metadata_buffers * clique_key.num_devices(), nullptr);
   bool is_multimem_used =
@@ -1632,8 +1674,6 @@ absl::Status MosaicGpuInitialize(
         "allocated within collective memory.");
   }
 
-  xla::RankId rank =
-      clique_key.rank(collective_params->global_device_id).value();
   for (int i = 0; i < buffers.size(); ++i) {
     XLA_VLOG_DEVICE(6, device_ordinal)
         << "MosaicGpuInitialize processing buffer: " << i;
@@ -1731,8 +1771,6 @@ absl::Status MosaicGpuInitialize(
   }
 
   if (collective_id.has_value()) {
-    ASSIGN_OR_RETURN(xla::gpu::GpuCommunicator * comm,
-                     collective_cliques->GetComm(clique_key, rank));
     // Barrier semaphore peers are stored right after the kernel buffer peers.
     const size_t parameter_offset = buffers.size() * clique_key.num_devices();
     for (int peer_rank = 0; peer_rank < clique_key.num_devices(); ++peer_rank) {
@@ -1743,57 +1781,65 @@ absl::Status MosaicGpuInitialize(
     }
   }
 
-  DeviceState& device_state =
-      GetDeviceState(resources, collective_params->local_device_id.value());
   if (HasMatchingCollectiveMetadata(
           device_state, num_metadata_buffers, clique_key.num_devices(), rank,
           param_to_peers, parameter_multimem_addresses)) {
     XLA_VLOG_DEVICE(5, device_ordinal)
         << "Skipping collective metadata copy since collective metadata is "
            "unchanged.";
-    return absl::OkStatus();
+  } else {
+    // Construct the collective kernel metadata information.
+    CollectiveKernelMetadata metadata;
+    metadata.rank = rank.value();
+    // See description of DeviceState for more details.
+    metadata.param_to_peers = nullptr;
+    metadata.param_to_multimem_addresses = nullptr;
+
+    const size_t param_to_peers_size_bytes =
+        param_to_peers.size() * sizeof(void*);
+    const size_t param_to_multimem_addresses_size_bytes =
+        parameter_multimem_addresses.size() * sizeof(void*);
+
+    const size_t metadata_size = GetCollectiveMetadataSize(
+        num_metadata_buffers, clique_key.num_devices());
+    device_state.metadata_bytes.resize(metadata_size);
+    std::memcpy(device_state.metadata_bytes.data(), &metadata,
+                sizeof(CollectiveKernelMetadata));
+    void* param_to_peers_ptr = AddOffset(device_state.metadata_bytes.data(),
+                                         sizeof(CollectiveKernelMetadata));
+    std::memcpy(param_to_peers_ptr, param_to_peers.data(),
+                param_to_peers_size_bytes);
+    void* param_to_multimem_addresses_ptr =
+        AddOffset(param_to_peers_ptr, param_to_peers_size_bytes);
+    std::memcpy(param_to_multimem_addresses_ptr,
+                parameter_multimem_addresses.data(),
+                param_to_multimem_addresses_size_bytes);
+    // Copy metadata to the device.
+    se::DeviceAddressBase metadata_address =
+        device_state.metadata_handle.cref();
+    RETURN_IF_ERROR(stream->Memcpy(&metadata_address,
+                                   device_state.metadata_bytes.data(),
+                                   device_state.metadata_bytes.size()));
+
+    XLA_VLOG_DEVICE(5, device_ordinal)
+        << "Constructed device state {"
+        << " metadata rank: " << metadata.rank << ", param_to_peers: ("
+        << absl::StrJoin(param_to_peers, ", ", PtrFormatter{})
+        << "), multimem address spaces: ("
+        << absl::StrJoin(parameter_multimem_addresses, ", ", PtrFormatter{})
+        << "), copied metadata to the device with address: "
+        << metadata_address.opaque() << "}";
   }
 
-  // Construct the collective kernel metadata information.
-  CollectiveKernelMetadata metadata;
-  metadata.rank = rank.value();
-  // See description of DeviceState for more details.
-  metadata.param_to_peers = nullptr;
-  metadata.param_to_multimem_addresses = nullptr;
-
-  const size_t param_to_peers_size_bytes =
-      param_to_peers.size() * sizeof(void*);
-  const size_t param_to_multimem_addresses_size_bytes =
-      parameter_multimem_addresses.size() * sizeof(void*);
-
-  const size_t metadata_size =
-      GetCollectiveMetadataSize(num_metadata_buffers, clique_key.num_devices());
-  device_state.metadata_bytes.resize(metadata_size);
-  std::memcpy(device_state.metadata_bytes.data(), &metadata,
-              sizeof(CollectiveKernelMetadata));
-  void* param_to_peers_ptr = AddOffset(device_state.metadata_bytes.data(),
-                                       sizeof(CollectiveKernelMetadata));
-  std::memcpy(param_to_peers_ptr, param_to_peers.data(),
-              param_to_peers_size_bytes);
-  void* param_to_multimem_addresses_ptr =
-      AddOffset(param_to_peers_ptr, param_to_peers_size_bytes);
-  std::memcpy(param_to_multimem_addresses_ptr,
-              parameter_multimem_addresses.data(),
-              param_to_multimem_addresses_size_bytes);
-  // Copy metadata to the device.
-  se::DeviceAddressBase metadata_address = device_state.metadata_handle.cref();
-  RETURN_IF_ERROR(stream->Memcpy(&metadata_address,
-                                 device_state.metadata_bytes.data(),
-                                 device_state.metadata_bytes.size()));
-
-  XLA_VLOG_DEVICE(5, device_ordinal)
-      << "Constructed device state {"
-      << " metadata rank: " << metadata.rank << ", param_to_peers: ("
-      << absl::StrJoin(param_to_peers, ", ", PtrFormatter{})
-      << "), multimem address spaces: ("
-      << absl::StrJoin(parameter_multimem_addresses, ", ", PtrFormatter{})
-      << "), copied metadata to the device with address: "
-      << metadata_address.opaque() << "}";
+  if (!has_peer_parameters) {
+    absl::Span<const xla::gpu::CollectiveMemory::SymmetricMemoryId> ids =
+        collective_memory->symmetric_memory_ids();
+    device_state.metadata_cache_key = DeviceState::CollectiveMetadataCacheKey{
+        .clique_key = std::move(clique_key),
+        .comm_id = comm_id,
+        .symmetric_memory_ids = {ids.begin(), ids.end()},
+    };
+  }
   return absl::OkStatus();
 }
 
