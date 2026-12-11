@@ -1581,6 +1581,16 @@ class MutableArrayTest(jtu.JaxTestCase):
     self.assertArraysEqual(y, 6., check_dtypes=False)
     self.assertArraysEqual(y_dot, 2., check_dtypes=False)
 
+  def test_free_ref_jvp_grad_false(self):
+    @jax.jit
+    def f(x, dx):
+      r = jax.new_ref(x, grad=False)
+      dr = jax.new_ref(dx)
+      jax.jvp(jax.free_ref, (r,), (dr,))
+      return dr[...]
+
+    self.assertArraysEqual(f(1., 2.), 2., check_dtypes=False)
+
   def test_free_ref_grad(self):
     @jax.jit
     def f(x):

@@ -1254,7 +1254,7 @@ ad.linearize_on_zero_tangents.add(core.empty_ref_p)
 def _free_ref_jvp(primals, tangents):
   [primal_ref], [tangent_ref] = primals, tangents
   core.free_ref(primal_ref)
-  if not isinstance(tangent_ref, ad_util.Zero):
+  if not isinstance(tangent_ref, ad_util.Zero) and core.typeof(primal_ref).kind.grad:
     core.free_ref(tangent_ref)
   return (), ()
 
