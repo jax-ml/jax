@@ -30,6 +30,7 @@ import numpy as np
 
 import jax
 from jax._src import ad_checkpoint
+from jax._src import callback
 from jax._src import core
 from jax._src import config
 from jax._src import dtypes
@@ -2906,6 +2907,43 @@ class LaxControlFlowTest(jtu.JaxTestCase):
       self.assertAllClose(jax.grad(fn)(x), expected_grad)
       _, lin_fn = jax.linearize(fn, x)
       self.assertAllClose(lin_fn(x), jnp.float32(8 * 16 * 4))
+
+  def test_scan_grad_does_not_hoist_callbacks(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/16637.
+    debug_calls = []
+    io_calls = []
+
+    def run_debug(x):
+      def body(c, _):
+        jax.debug.callback(lambda: debug_calls.append(1))
+        return c + 1.0, None
+      out, _ = lax.scan(body, x, None, length=5)
+      return out
+
+    def run_io(x):
+      def body(c, _):
+        callback.io_callback(lambda: io_calls.append(1), None)
+        return c + 1.0, None
+      out, _ = lax.scan(body, x, None, length=5)
+      return out
+
+    for fn, prim_name in ((run_debug, 'debug_callback'),
+                          (run_io, 'io_callback')):
+      jaxpr = jax.make_jaxpr(jax.grad(fn))(0.0)
+      self.assertNotIn(prim_name, [e.primitive.name for e in jaxpr.eqns])
+      fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+      self.assertIn(prim_name,
+                    [e.primitive.name for e in fwd_scan.params['jaxpr'].eqns])
+
+    self.assertAllClose(jax.jit(jax.grad(run_debug))(0.0), 1.0,
+                        check_dtypes=False)
+    jax.effects_barrier()
+    self.assertLen(debug_calls, 5)
+
+    self.assertAllClose(jax.jit(jax.grad(run_io))(0.0), 1.0,
+                        check_dtypes=False)
+    jax.effects_barrier()
+    self.assertLen(io_calls, 5)
 
   def test_scan_vmap_collectives(self):
     def scan_f(state, x):
