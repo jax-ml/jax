@@ -781,6 +781,12 @@ for _op in [
 ]:
   _add_constraint_system_derivation_rule(_op)(_pointwise_op_constraint_system)
 
+# TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+if (_mulf_op := getattr(mgpu, "MulFOp", None)) is not None:
+  _add_constraint_system_derivation_rule(_mulf_op)(
+      _pointwise_op_constraint_system
+  )
+
 
 @_add_constraint_system_derivation_rule(mgpu.VectorLoadOp)
 def _vector_load_constraint_system(
