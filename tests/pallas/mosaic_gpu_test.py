@@ -2848,7 +2848,6 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       (jnp.float32, 2.0, jnp.float32),
   )
   def test_mul_out_dtype(self, lhs_dtype, rhs_or_dtype, out_dtype):
-    self.skip_if_wg_semantics()
     shape = (128 * 8,)
     is_scalar = isinstance(rhs_or_dtype, (int, float))
     lhs_ty = jax.ShapeDtypeStruct(shape, lhs_dtype)
@@ -2866,6 +2865,9 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       in_tys = (lhs_ty, jax.ShapeDtypeStruct(shape, rhs_or_dtype))
 
     if lhs_dtype != out_dtype:
+      # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+      if self.is_wg_semantics() and not hasattr(mgpu.dialect, "mulf"):
+        self.skipTest("Test requires jaxlib >= 0.12.2")
       if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
         with self.assertRaisesRegex(
             NotImplementedError,
