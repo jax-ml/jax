@@ -7023,6 +7023,24 @@ class ExplicitMXUTest(jtu.JaxTestCase):
     with expect_ctx:
       matmul(x, y).block_until_ready()
 
+  def test_done_with_rhs_rejected_on_v5_plus(self):
+    if not hasattr(tpu, 'MatmulDoneWithRhsOp'):
+      self.skipTest('Requires a jaxlib with tpu.matmul_done_with_rhs.')
+    if not jtu.is_libtpu_at_least('0.0.54'):
+      self.skipTest('Requires libtpu >= 0.0.54.')
+    # `matmul_done_with_rhs` is the TPU v2-v4 API; v5+ uses `load_staged_rhs`.
+    def kernel(x_ref, o_ref):
+      pltpu.matmul_done_with_rhs(0)
+      o_ref[...] = x_ref[...]
+
+    x = jnp.ones((8, 128), jnp.float32)
+    f = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype))
+    with self.assertRaisesRegex(
+        error_handling.MosaicError,
+        'matmul_done_with_rhs is only supported on TPU v2-v4',
+    ):
+      f(x).block_until_ready()
+
   def test_two_mxus(self):
     if not jtu.is_device_tpu_at_least(7):
       self.skipTest('TPU generation too old')
@@ -7404,6 +7422,189 @@ class ExplicitMXUTest(jtu.JaxTestCase):
         jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
     ):
       jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+
+
+class ExplicitMXUPreV5Test(jtu.JaxTestCase):
+  """Explicit MXU FIFO matmuls on TPU v2-v4, using `matmul_done_with_rhs`."""
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.test_device_matches(['tpu']) or jtu.is_device_tpu_at_least(5):
+      self.skipTest('TPU v2-v4 required for this test.')
+    if not hasattr(tpu, 'MatmulDoneWithRhsOp'):
+      self.skipTest('Requires a jaxlib with tpu.matmul_done_with_rhs.')
+    if not jtu.is_libtpu_at_least('0.0.54'):
+      self.skipTest('Requires libtpu >= 0.0.54.')
+
+  @parameterized.named_parameters(('normal', False), ('transpose', True))
+  def test_done_with_rhs(self, transpose):
+    info = pltpu.get_tpu_info()
+    k_tile = n = info.mxu_column_size
+    rows = info.num_sublanes
+    m, k = 2 * rows, 2 * k_tile
+    generator = np.random.default_rng(1234)
+    x = generator.normal(size=(m, k)).astype(jnp.float32)
+    y_shape = (n, k) if transpose else (k, n)
+    y = generator.normal(size=y_shape).astype(jnp.float32)
+
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = jnp.zeros_like(o_ref)
+      for j in range(k // k_tile):
+        k_slice = slice(j * k_tile, (j + 1) * k_tile)
+        rhs = y_ref[:, k_slice] if transpose else y_ref[k_slice, :]
+        pltpu.matmul_push_rhs(
+            rhs, staging_register=0, mxu_index=0, transpose=transpose
+        )
+        # The first strip loads the staged RHS, the second reuses it.
+        pltpu.matmul_done_with_rhs(0, transpose=transpose)
+        for i in range(m // rows):
+          pltpu.matmul_lhs_fifo(
+              x_ref[i * rows : (i + 1) * rows, k_slice], mxu_index=0
+          )
+        for i in range(m // rows):
+          o_ref[i * rows : (i + 1) * rows, :] += pltpu.matmul_pop_fifo(
+              (rows, n), jnp.float32, mxu_index=0
+          )
+
+    out = pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32)
+    )(x, y)
+    # Like `test_fifo`, compare against XLA's matmul at the same (default)
+    # MXU precision.
+    expected = jnp.matmul(
+        x, y.T if transpose else y, preferred_element_type=jnp.float32
+    )
+    np.testing.assert_allclose(out, expected, atol=1e-3, rtol=1e-3)
+
+  def test_load_staged_rhs_rejected(self):
+    # `load_staged_rhs` is the TPU v5+ API.
+    def kernel(x_ref, y_ref, o_ref):
+      pltpu.matmul_push_rhs(y_ref[...], staging_register=0, mxu_index=0)
+      pltpu.matmul_lhs_fifo(x_ref[...], mxu_index=0, load_staged_rhs=0)
+      o_ref[...] = pltpu.matmul_pop_fifo(o_ref.shape, jnp.float32, mxu_index=0)
+
+    n = pltpu.get_tpu_info().mxu_column_size
+    rows = pltpu.get_tpu_info().num_sublanes
+    x = jnp.ones((rows, n), jnp.float32)
+    y = jnp.ones((n, n), jnp.float32)
+    f = pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((rows, n), jnp.float32)
+    )
+    with self.assertRaisesRegex(
+        error_handling.MosaicError,
+        'load_staged_rhs is not supported on TPU v2-v4',
+    ):
+      f(x, y).block_until_ready()
+
+  def test_done_with_rhs_kernel_then_xla_dot(self):
+    # On TPU v2-v4, matmuls after the kernel require closing each used MXU,
+    # which the compiler does once after the kernel's last grid step.
+    info = pltpu.get_tpu_info()
+    n = info.mxu_column_size
+    rows = info.num_sublanes
+    m = 4 * rows
+
+    def kernel(x_ref, y_ref, o_ref):
+      pltpu.matmul_push_rhs(y_ref[...], staging_register=0, mxu_index=0)
+      pltpu.matmul_done_with_rhs(0)
+      pltpu.matmul_lhs_fifo(x_ref[...], mxu_index=0)
+      o_ref[...] = pltpu.matmul_pop_fifo(o_ref.shape, jnp.float32, mxu_index=0)
+
+    generator = np.random.default_rng(1234)
+    x = generator.normal(size=(m, n)).astype(jnp.float32)
+    y = generator.normal(size=(n, n)).astype(jnp.float32)
+    w = generator.normal(size=(n, n)).astype(jnp.float32)
+    fifo_matmul = pl.pallas_call(
+        kernel,
+        grid=(m // rows,),
+        in_specs=[
+            pl.BlockSpec((rows, n), lambda i: (i, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((rows, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+    )
+
+    @jax.jit
+    def f(x, y, w):
+      return jnp.matmul(fifo_matmul(x, y), w)
+
+    expected = jnp.matmul(jnp.matmul(x, y), w)
+    np.testing.assert_allclose(f(x, y, w), expected, atol=1e-3, rtol=1e-3)
+
+  @parameterized.named_parameters(('normal', False), ('transpose', True))
+  def test_done_with_rhs_kept_across_grid_steps(self, transpose):
+    # The RHS is pushed and loaded in the first grid step only; later steps
+    # reuse the loaded RHS.
+    info = pltpu.get_tpu_info()
+    n = info.mxu_column_size
+    rows = info.num_sublanes
+    m = 4 * rows
+
+    def kernel(x_ref, y_ref, o_ref):
+      @pl.when(pl.program_id(0) == 0)
+      def _():
+        pltpu.matmul_push_rhs(
+            y_ref[...], staging_register=0, mxu_index=0, transpose=transpose
+        )
+        pltpu.matmul_done_with_rhs(0, transpose=transpose)
+
+      pltpu.matmul_lhs_fifo(x_ref[...], mxu_index=0)
+      o_ref[...] = pltpu.matmul_pop_fifo(o_ref.shape, jnp.float32, mxu_index=0)
+
+    generator = np.random.default_rng(1234)
+    x = generator.normal(size=(m, n)).astype(jnp.float32)
+    y = generator.normal(size=(n, n)).astype(jnp.float32)
+    out = pl.pallas_call(
+        kernel,
+        grid=(m // rows,),
+        in_specs=[
+            pl.BlockSpec((rows, n), lambda i: (i, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((rows, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=('arbitrary',)
+        ),
+    )(x, y)
+    expected = jnp.matmul(
+        x, y.T if transpose else y, preferred_element_type=jnp.float32
+    )
+    np.testing.assert_allclose(out, expected, atol=1e-3, rtol=1e-3)
+
+
+class ExplicitMXULoweringTest(jtu.JaxTestCase):
+  """CPU-runnable validation and lowering tests for `matmul_done_with_rhs`."""
+
+  def test_done_with_rhs_argument_types(self):
+    with self.assertRaisesRegex(TypeError, 'mxu_index must be an integer'):
+      pltpu.matmul_done_with_rhs(0.5)
+    with self.assertRaisesRegex(TypeError, 'mxu_index must be an integer'):
+      pltpu.matmul_done_with_rhs(True)
+    with self.assertRaisesRegex(TypeError, 'transpose must be a bool'):
+      pltpu.matmul_done_with_rhs(0, transpose=1)
+
+  @jtu.thread_unsafe_test()  # capture_stdout is not thread-safe.
+  @parameterized.named_parameters(('normal', False), ('transpose', True))
+  def test_done_with_rhs_lowering(self, transpose):
+    if not hasattr(tpu, 'MatmulDoneWithRhsOp'):
+      self.skipTest('Requires a jaxlib with tpu.matmul_done_with_rhs.')
+
+    def kernel(x_ref, o_ref):
+      pltpu.matmul_done_with_rhs(0, transpose=transpose)
+      o_ref[...] = x_ref[...]
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    f = pl.pallas_call(kernel, out_shape=x, debug=True)
+    with jtu.capture_stdout() as get_output:
+      jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+    mlir = get_output()
+    self.assertIn('tpu.matmul_done_with_rhs', mlir)
+    if transpose:
+      self.assertIn('transpose = true', mlir)
+    else:
+      self.assertNotIn('transpose = true', mlir)
 
 
 class BarrierSemaphoreTagTest(jtu.JaxTestCase):

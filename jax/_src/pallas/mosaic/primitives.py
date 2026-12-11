@@ -1608,6 +1608,54 @@ def _matmul_lhs_fifo_abstract_eval(lhs: jax.Array, **_):
   return [], {mxu_effect}
 
 
+matmul_done_with_rhs_p = jax_core.Primitive("matmul_done_with_rhs")
+matmul_done_with_rhs_p.multiple_results = True
+
+
+def matmul_done_with_rhs(mxu_index: int, *, transpose: bool = False) -> None:
+  """Marks the current RHS of an MXU as done (TPU v2-v4 only).
+
+  The next `matmul_lhs_fifo` on ``mxu_index`` loads the RHS staged by the
+  preceding `matmul_push_rhs` before it multiplies, and later matmuls reuse it
+  until the next `matmul_done_with_rhs`. Call it once per staged RHS, before the
+  first matmul that should use it.
+
+  On TPU v2-v4 this replaces ``load_staged_rhs`` of `matmul_lhs_fifo`, which is
+  rejected there. On TPU v5+ use ``load_staged_rhs`` instead; this op is
+  rejected there.
+
+  The staging register holds one RHS, which stays there until a matmul loads
+  it, so after each `matmul_push_rhs` call `matmul_done_with_rhs` and then a
+  matmul on the same MXU before the next push to it, and before the kernel
+  returns. The compiler rejects a push that may land on an RHS that is not yet
+  loaded, and a kernel that returns with an RHS not yet loaded on every path;
+  it cannot prove the latter for pushes under conditions it cannot evaluate,
+  such as the last prefetch of a pipelined loop.
+
+  The kernel does not need to end with a `matmul_done_with_rhs`: after the
+  kernel's last grid step, the compiler closes every MXU the kernel used for
+  the code that follows. Loaded RHS values may be kept across grid steps.
+
+  Args:
+    mxu_index: The MXU to use.
+    transpose: Must equal the ``transpose`` of the `matmul_push_rhs` whose RHS
+      the next matmul loads. On TPU v4 a mismatch would compute with the wrong
+      RHS, so the compiler verifies this and rejects any kernel where a mismatch
+      is possible on all TPU v2-v4 targets (though the flag only affects
+      lowering on TPU v4).
+  """
+  if isinstance(mxu_index, bool) or not isinstance(mxu_index, int):
+    raise TypeError("mxu_index must be an integer.")
+  if not isinstance(transpose, bool):
+    raise TypeError("transpose must be a bool.")
+  matmul_done_with_rhs_p.bind(mxu_index=mxu_index, transpose=transpose)
+
+
+@matmul_done_with_rhs_p.def_effectful_abstract_eval
+def _matmul_done_with_rhs_abstract_eval(**_):
+  return [], {mxu_effect}
+
+
 matmul_pop_fifo_p = jax_core.Primitive("matmul_pop_fifo")
 
 
