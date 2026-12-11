@@ -18,7 +18,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/ffi/ffi.h"
 #include "xla/stream_executor/device_memory.h"
 #include "xla/stream_executor/stream.h"

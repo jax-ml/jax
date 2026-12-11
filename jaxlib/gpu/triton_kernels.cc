@@ -33,7 +33,7 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/ffi/api/kernel_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
