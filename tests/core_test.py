@@ -16,6 +16,7 @@ from collections import namedtuple
 from functools import partial
 import gc
 import operator
+import weakref
 
 import numpy as np
 from absl.testing import absltest
@@ -444,6 +445,40 @@ class CoreTest(jtu.JaxTestCase):
 
     jax.grad(f)(jnp.float16(1.0))
     self.assertRegex(x_repr, r"^Traced<float16\[\]>with<(JVP)|(Linearize)Trace>")
+
+  def test_dead_vars(self):
+    def f(x, z):
+      y = lax.sin(x)
+      w = lax.add(lax.add(y, y), 1.0)
+      return lax.add(w, z), x
+
+    jaxpr = jax.make_jaxpr(f)(1.0, 2.0).jaxpr
+    _, z = jaxpr.invars
+    (y,), (y2,), (w,), _ = (e.outvars for e in jaxpr.eqns)
+    self.assertEqual(core.dead_vars(jaxpr), [[], [y], [y2], [w, z]])
+
+  def test_eval_jaxpr_releases_dead_vars(self):
+    refs = []
+    alive_counts = []
+    step_p = core.Primitive('test_dead_var_step')
+    step_p.def_abstract_eval(lambda a, b: a)
+    def step_impl(a, b):
+      gc.collect()
+      alive_counts.append(sum(r() is not None for r in refs))
+      out = a + b
+      refs.append(weakref.ref(out))
+      return out
+    step_p.def_impl(step_impl)
+
+    def f(x):
+      for _ in range(5):
+        x = step_p.bind(x, x)
+      return x
+
+    jaxpr = jax.make_jaxpr(f)(jnp.ones(4)).jaxpr
+    out, = core.eval_jaxpr(jaxpr, (), jnp.ones(4))
+    self.assertAllClose(out, jnp.full(4, 32.0))
+    self.assertEqual(alive_counts, [0, 1, 1, 1, 1])
 
 
 @jtu.with_config(jax_pprint_use_color=False)

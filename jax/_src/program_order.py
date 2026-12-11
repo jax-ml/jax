@@ -130,9 +130,8 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
   if strict_in:
     args = optimization_barrier(args)
   foreach(write, jaxpr.invars, args)
-  last_used = core.last_used(jaxpr)
   prev_eqn = None
-  for cur_eqn in jaxpr.eqns:
+  for cur_eqn, dead in zip(jaxpr.eqns, core.dead_vars(jaxpr)):
     bind_params = cur_eqn.primitive.get_bind_params(cur_eqn.params)
     name_stack = source_info_util.current_name_stack() + cur_eqn.source_info.name_stack
     traceback = cur_eqn.source_info.traceback
@@ -175,7 +174,7 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
         ans = cur_eqn.primitive.bind(*cur_inps, **bind_params)
     eqn_write(cur_eqn, ans)
     prev_eqn = cur_eqn
-    core.clean_up_dead_vars(cur_eqn, env, last_used)
+    for v in dead: del env[v]
   outvals = map(read, jaxpr.outvars)
   if strict_out:
     outvals = optimization_barrier(outvals)

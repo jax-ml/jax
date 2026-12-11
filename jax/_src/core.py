@@ -786,8 +786,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
 
   env: dict[Var, Any] = {}
   foreach(write, jaxpr.all_invars, [*consts, *args])
-  lu = last_used(jaxpr)
-  for eqn in jaxpr.eqns:
+  for eqn, dead in zip(jaxpr.eqns, dead_vars(jaxpr)):
     bind_params = eqn.primitive.get_bind_params(eqn.params)
     name_stack = source_info_util.current_name_stack() + eqn.source_info.name_stack
     traceback = eqn.source_info.traceback if propagate_source_info else None
@@ -798,7 +797,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
       foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    clean_up_dead_vars(eqn, env, lu)
+    for v in dead: del env[v]
   return map(read, jaxpr.outvars)
 
 def check_avals_context_mesh(avals, prim_name):
@@ -4505,23 +4504,12 @@ def pp_effect(effect: Effect, context: JaxprPpContext) -> pp.Doc:
 
 # ------------------- Jaxpr util -------------------
 
-def last_used(jaxpr: Jaxpr) -> dict[Var, JaxprEqn | None]:
-  """Returns a mapping from every var in jaxpr to what equation uses it last."""
-  last_used: dict[Var, JaxprEqn | None] = {
-      v: None for v in jaxpr.outvars if not isinstance(v, Literal)}
-  for eqn in reversed(jaxpr.eqns):
-    for v in eqn.invars:
-      if not isinstance(v, Literal) and v not in last_used:
-        last_used[v] = eqn
-  return last_used
-
-def clean_up_dead_vars(eqn: JaxprEqn, env: dict[Var, Any],
-                       last_used: dict[Var, JaxprEqn | None]):
-  """Remove all eqn.invars from env if eqn is the last time they were used."""
-  for v in {v for v in eqn.invars if not isinstance(v, Literal)}:
-    if last_used[v] is eqn:
-      # Delete ref to variable when it is no longer needed by next equations.
-      del env[v]
+def dead_vars(jaxpr: Jaxpr) -> list[list[Var]]:
+  """For each eqn in jaxpr, the invars for which that eqn is the last use."""
+  seen = {v for v in jaxpr.outvars if isinstance(v, Var)}
+  return [[v for v in eqn.invars
+           if isinstance(v, Var) and v not in seen and not seen.add(v)]
+          for eqn in reversed(jaxpr.eqns)][::-1]
 
 # Used in shard_map and reshard for converting avals
 shard_aval_handlers = {}

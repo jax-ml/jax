@@ -404,8 +404,6 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
   err_vals, in_args = split_list(args, [err_tree.num_leaves])
   error = jtu.tree_unflatten(err_tree, err_vals)
 
-  last_used = core.last_used(jaxpr)
-
   def read_env(var: core.Atom):
     if isinstance(var, core.Literal):
       return var.val
@@ -418,7 +416,7 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
   foreach(write_env, jaxpr.invars, in_args)
 
   # interpreter loop
-  for eqn in jaxpr.eqns:
+  for eqn, dead in zip(jaxpr.eqns, core.dead_vars(jaxpr)):
     invals = map(read_env, eqn.invars)
     checkify_rule = error_checks.get(
         eqn.primitive, functools.partial(default_checkify_rule, eqn.primitive))
@@ -432,7 +430,7 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
       foreach(write_env, eqn.outvars, outvals)
     else:
       write_env(eqn.outvars[0], outvals)
-    core.clean_up_dead_vars(eqn, env, last_used)
+    for v in dead: del env[v]
 
   return error, map(read_env, jaxpr.outvars)
 

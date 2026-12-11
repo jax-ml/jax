@@ -1115,7 +1115,6 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
   env: dict[core.Var, Any] = {}
   util.foreach(write, jaxpr.all_invars, [*consts, *args])
   cache = _partitioning_cache.cache
-  lu_map = core.last_used(jaxpr)
   for eqn in jaxpr.eqns:
     prim = eqn.primitive
     invals = map(read, eqn.invars)
@@ -1138,7 +1137,6 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
       util.foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    core.clean_up_dead_vars(eqn, env, lu_map)
   return map(read, jaxpr.outvars)
 
 

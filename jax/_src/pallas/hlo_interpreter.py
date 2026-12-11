@@ -205,7 +205,6 @@ def eval_jaxpr_recursive(
   env: dict[jax_core.Var, Any] = {}
   foreach(write, jaxpr.constvars, consts)
   foreach(write, jaxpr.invars, args)
-  lu = jax_core.last_used(jaxpr)
   for eqn in jaxpr.eqns:
     in_vals = map(read, eqn.invars)
     name_stack = source_info_util.current_name_stack()
@@ -225,7 +224,6 @@ def eval_jaxpr_recursive(
       foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    jax_core.clean_up_dead_vars(eqn, env, lu)
   return map(read, jaxpr.outvars)
 
 # Higher-order primitive rules.
