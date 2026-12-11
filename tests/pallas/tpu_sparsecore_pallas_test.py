@@ -3015,6 +3015,34 @@ class VectorSubcoreTest(PallasSCTest):
     )
 
   @parameterized.product(
+      (
+          dict(shape=(64,), slice_sizes=(16,), starts=(3,)),
+          dict(shape=(64,), slice_sizes=(16,), starts=(np.uint32(0xFFFFFFFF),)),
+          dict(shape=(4, 64), slice_sizes=(2, 64), starts=(1, 0)),
+          dict(shape=(4, 64), slice_sizes=(4, 16), starts=(0, 3)),
+          dict(shape=(4, 64), slice_sizes=(4, 1), starts=(0, 63)),
+          dict(shape=(4, 8, 64), slice_sizes=(2, 3, 16), starts=(1, -100, 100)),
+      ),
+      dtype=(jnp.int32, jnp.float32),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype):
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype)
+    )
+    def kernel(starts_ref, x_ref, out_ref):
+      s = starts_ref[...]
+      idx = tuple(pl.ds(s[i], size) for i, size in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    padded_starts = jnp.pad(starts, (0, self.num_lanes - len(starts)))
+    np.testing.assert_array_equal(
+        kernel(padded_starts, x), lax.dynamic_slice(x, starts, slice_sizes)
+    )
+
+  @parameterized.product(
       keys_dtype=[np.uint32, np.int32, np.float32],
       values_dtype=[np.int32, np.float32],
       use_mask=[False, True],

@@ -5382,6 +5382,38 @@ def _slice_lowering_rule(
   )
 
 
+@register_lowering_rule(lax.dynamic_slice_p)
+def _dynamic_slice_lowering_rule(
+    ctx: LoweringRuleContext, x, *start_indices, slice_sizes
+):
+  x_aval, *start_avals = ctx.avals_in
+  if (
+      x_aval.dtype == jnp.bool_ or
+      dtypes.itemsize_bits(x_aval.dtype) not in (4, 8, 16, 32)
+  ):
+    raise NotImplementedError(
+        f"dynamic_slice does not support {x_aval.dtype} operands"
+    )
+  if start_avals and start_avals[0].dtype not in (jnp.int32, jnp.uint32):
+    raise NotImplementedError(
+        "dynamic_slice only supports int32 and uint32 start_indices, got"
+        f" {start_avals[0].dtype}"
+    )
+
+  def _dynamic_slice(x, *starts):
+    for axis, (s, d, size) in enumerate(zip(starts, x.shape, slice_sizes)):
+      if size != d:
+        s = lax.clamp(s.dtype.type(0), s, s.dtype.type(d - size))
+        if x.ndim == 1:
+          x = tpu_primitives.roll(x[None], d - s, 1)[0]
+        else:
+          x = tpu_primitives.roll(x, d - s, axis)
+        x = lax.slice_in_dim(x, 0, size, axis=axis)
+    return x
+
+  return lower_fun(_dynamic_slice)(ctx, x, *start_indices)
+
+
 @register_lowering_rule(
     lax.xor_p, kernel_types=[*tpu_core.CoreType], ensure_mlir_values=False
 )

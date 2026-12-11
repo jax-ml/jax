@@ -1075,3 +1075,41 @@ def _rev_lowering_rule(ctx: LoweringRuleContext, x, dimensions):
       arith.subi(cdim_vec, tpu.iota(cdim_vec.type, dimensions=[0])),
       dimensions=[0],
   )
+
+
+@register_lowering_rule(
+    lax.dynamic_slice_p, kernel_types=[tpu_core.CoreType.SC_VECTOR_SUBCORE]
+)
+def _dynamic_slice_lowering_rule(
+    ctx: LoweringRuleContext, x, *start_indices, slice_sizes
+):
+  x_aval, *start_avals = ctx.avals_in
+  if x_aval.dtype.itemsize != 4:
+    raise NotImplementedError(
+        "dynamic_slice on SparseCore requires a 32-bit operand, got"
+        f" {x_aval.dtype}"
+    )
+  if start_avals and start_avals[0].dtype not in (jnp.int32, jnp.uint32):
+    raise NotImplementedError(
+        "dynamic_slice only supports int32 and uint32 start_indices, got"
+        f" {start_avals[0].dtype}"
+    )
+  shape = list(x_aval.shape)
+  for axis, (s, d, size) in enumerate(
+      zip(start_indices, x_aval.shape, slice_sizes)
+  ):
+    if size != d:
+      max_start = tc_lowering.ir_constant(d - size, s.type)
+      if start_avals[axis].dtype == jnp.uint32:
+        s = arith.minui(s, max_start)
+      else:
+        zero = tc_lowering.ir_constant(0, s.type)
+        s = arith.minsi(arith.maxsi(s, zero), max_start)
+      shape[axis] = size
+      idx_type = ir.VectorType.get(shape, s.type)
+      idx = arith.addi(
+          tpu.iota(idx_type, dimensions=[axis]),
+          vector.broadcast(idx_type, s),
+      )
+      x = tpu.dynamic_gather(x, idx, [axis])
+  return x

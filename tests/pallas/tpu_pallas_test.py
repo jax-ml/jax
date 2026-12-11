@@ -4838,7 +4838,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
         out, np.broadcast_to(np.expand_dims(x, 2), (1, 256, 8, 128))
     )
 
-  @only_passes_in_interpret()
   def test_lane_dynamic_slice(self):
     """b/346849973"""
     x = np.arange(128, dtype=jnp.float32)
@@ -5055,6 +5054,45 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     ]
     expected = np.concatenate(rolled_splits, axis=0)
     np.testing.assert_array_equal(out, expected)
+
+  @parameterized.parameters(
+      dict(shape=(200,), slice_sizes=(64,), starts=(3,)),
+      dict(shape=(200,), slice_sizes=(64,), starts=(np.uint32(0xFFFFFFFF),)),
+      dict(shape=(15, 128), slice_sizes=(3, 128), starts=(3, 0)),
+      dict(shape=(8, 200), slice_sizes=(8, 64), starts=(0, 3)),
+      dict(shape=(8, 200), slice_sizes=(8, 1), starts=(0, 199)),
+      *(
+          dict(
+              shape=(4, 12, 200),
+              slice_sizes=(2, 4, 64),
+              starts=(1, -100, 1000),
+              dtype=dtype,
+          )
+          for dtype in (jnp.float32, jnp.bfloat16, jnp.int8, jnp.int4)
+      ),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype=jnp.float32):
+    if (
+        dtype == jnp.int4
+        and not self.INTERPRET
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest('Requires TPU v4+.')
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    def kernel(starts_ref, x_ref, out_ref):
+      idx = tuple(pl.ds(starts_ref[i], s) for i, s in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1),
+    )(starts, x)
+    np.testing.assert_array_equal(
+        out, lax.dynamic_slice(x, starts, slice_sizes)
+    )
 
   def _test_strided_load(self, shape, slice_sizes, strides, dtype, starts=None):
     if starts is None:
