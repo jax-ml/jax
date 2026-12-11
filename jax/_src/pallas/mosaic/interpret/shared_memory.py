@@ -840,6 +840,7 @@ class SharedMemory(
       buffer_bounds: Literal["logical", "padded"] | None = None,
       logging_mode: params.LoggingMode | None = None,
       num_cores_per_device: int,
+      exact_dma_clock_slots: int | None = None,
   ):
     clocks = {
         (device_id, core_id): self.VectorClock(vector_clock_size)
@@ -860,6 +861,8 @@ class SharedMemory(
         logging_mode=logging_mode,
     )
     self.num_cores_per_device = num_cores_per_device
+    self.exact_dma_clock_slots = exact_dma_clock_slots
+    self.next_exact_dma_clock_slot = 0
     self.sem = {}
     self.next_semaphore_id = collections.defaultdict(lambda: 2000)
     self.fixed_id_sem = {}
@@ -941,6 +944,22 @@ class SharedMemory(
     # as ordered by the happens-before relation, but the corresponding events
     # are not actually ordered.
     return np.random.randint(self.num_cores, self.vector_clock_size)
+
+  def next_dma_virtual_device_id(self) -> int:
+    """Returns the virtual device ID (vector clock entry) for a new DMA."""
+    if self.exact_dma_clock_slots is None:
+      return self.get_random_virtual_device_id()
+    with self.lock:
+      slot = self.next_exact_dma_clock_slot
+      if slot >= self.exact_dma_clock_slots:
+        raise RuntimeError(
+            f"exact_dma_clock_slots={self.exact_dma_clock_slots} exhausted:"
+            f" more than {self.exact_dma_clock_slots} DMAs in total, over all"
+            " devices and cores, were started. Increase"
+            " `exact_dma_clock_slots` in the `InterpretParams`."
+        )
+      self.next_exact_dma_clock_slot = slot + 1
+    return self.num_cores + slot
 
   def get_semaphores_and_increment_clock(
       self, sem_ids: Sequence[int | None], global_core_id: int

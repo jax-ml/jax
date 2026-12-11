@@ -216,6 +216,11 @@ def _initialize_shared_memory(
               num_devices, action=_clear_shared_memory
           ),
           logging_mode=interpret_params.logging_mode,
+          exact_dma_clock_slots=(
+              interpret_params.exact_dma_clock_slots
+              if interpret_params.detect_races
+              else None
+          ),
       )
   assert _shared_memory.num_cores == num_cores
   return token
@@ -384,8 +389,9 @@ def _allocate_buffer(
       will be allocated. If None, a buffer will be allocated on each cores on
       the device.
     memory_space: Singleton array indicating the memory space to allocate the
-      buffer in. If the corresponding memory space is "any" (i.e. HBM), at most
-      one buffer will be allocated and it will belong to (local) core id 0.
+      buffer in. If the corresponding memory space is "any" or "hbm", only one
+      buffer is allocated for the device (with `local_core_id` asserted to be
+      `None`) and it is keyed under local core ID 0.
     val: Array of values to initialize the allocated buffer with.
     padded_shape: If not None, the shape to pad the buffer to.
     source_info: Information about the source code location of the allocation.
@@ -406,6 +412,8 @@ def _allocate_buffer(
         value, padded_shape, shared_memory.uninitialized_memory
     )
 
+  if memory_space_str in ['any', 'hbm']:
+    assert local_core_id is None
   if local_core_id is None:
     local_core_id_int = 0
     local_core_ids = tuple(range(shared_memory.num_cores_per_device))
@@ -418,18 +426,13 @@ def _allocate_buffer(
   for lci in local_core_ids:
     buffer_id = shared_memory.get_next_buffer_id((device_id, lci))
     if memory_space_str in ['any', 'hbm']:
-      # If allocating in HBM, only actually allocate a buffer once. The first
-      # local core (i.e. thread) that gets here allocates the buffer, but the
-      # buffer is still keyed in the shared memory with core ID 0. However,
-      # since the buffer is shared across all cores, we initialize the buffer's
-      # `ref_count` with the number of cores per device. This ensures that the
-      # buffer is not deallocated until all cores have exited the scope of the
-      # allocation (e.g. have exited the body of a `run_scoped`).
+      # If allocating in HBM (only possible at kernel entry), allocate a single
+      # device-wide buffer keyed under core ID 0. Each local core calls
+      # `get_next_buffer_id` so buffer IDs stay aligned across cores, while
+      # `allocate_buffer` is a no-op once the key exists.
       key = (memory_space_str, buffer_id, device_id, 0)
-      ref_count = shared_memory.num_cores_per_device
     else:
       key = (memory_space_str, buffer_id, device_id, lci)
-      ref_count = 1
       if len(local_core_id_to_buffer_id) > 0:
         # If we are allocating more than one buffer, we must make additional
         # copies of `val` so that each buffer is a distinct ndarray.
@@ -437,7 +440,7 @@ def _allocate_buffer(
 
     shared_memory.allocate_buffer(
         key,
-        ref_count=ref_count,
+        ref_count=1,
         value=value,
         logical_shape=logical_shape,
         logging_info=interpret_utils.TPULoggingInfo(
@@ -503,7 +506,7 @@ def _deallocate_buffer(
   memory_space = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   buffer_id = int(buffer_id)
 
-  local_core_id = _local_core_id_or_zero_if_hbm(local_core_id, memory_space)
+  assert memory_space not in ('any', 'hbm')
 
   shared_memory = _get_shared_memory()
   key = (memory_space, buffer_id, device_id, local_core_id)
@@ -1139,7 +1142,7 @@ def dma_start(
       dst_transforms,
       src_sem,
       dst_sem,
-      virtual_device_id = shared_memory.get_random_virtual_device_id(),
+      virtual_device_id = shared_memory.next_dma_virtual_device_id(),
       clock=clock,  # pyrefly: ignore[bad-argument-type]
       source_info=source_info,
   )
@@ -1537,12 +1540,9 @@ def _interpret_jaxpr(
             )
             allocs.append(alloc)
           else:
-            if not ctx.interpret_params.allow_hbm_allocation_in_run_scoped:
-              memory_space = _get_memory_space_and_raise_if_hbm(
+            memory_space = _get_memory_space_and_raise_if_hbm(
                 v.aval, 'run_scoped_p', "Cannot allocate HBM in `run_scoped`."
-              )
-            else:
-              memory_space = _forward_any_to_hbm(v.aval.memory_space)
+            )
             token, alloc = _call_allocate_buffer(
                 token,
                 ctx.device_id,
@@ -1580,10 +1580,7 @@ def _interpret_jaxpr(
                 token,
                 ctx.device_id,
                 ctx.local_core_id,
-                # An exception would have been raised before `_allocate_buffer`
-                # above if `memory_space` were HBM (i.e. either `pltpu.HBM` or
-                # `pl.ANY`) and if this was disallowed by `interpret_params`.
-                TPU_MEMORY_SPACE_IDXS[_forward_any_to_hbm(v.aval.memory_space)],
+                TPU_MEMORY_SPACE_IDXS[v.aval.memory_space],
                 a,
             )
 
@@ -2003,6 +2000,37 @@ def _get_grid_point(
 TOKEN_SHAPE_DTYPE = jax.ShapeDtypeStruct((), jnp.int32)
 
 
+def _has_remote_communication(jaxpr: jax_core.Jaxpr) -> bool | None:
+  """Returns whether a kernel starts a DMA to, or signals, a device.
+
+  Returns `None` if no known remote communication op is found, but the jaxpr
+  contains a custom primitive registered via `register_tpu_interpret_impl`
+  whose body is only traced at interpret time.
+  """
+  has_unknown = False
+  for eqn in jaxpr.eqns:
+    if eqn.primitive in _interpret_impls:
+      has_unknown = True
+      continue
+    if eqn.primitive is mosaic_primitives.dma_start_p:
+      *_, device_id = jax.tree.unflatten(eqn.params['tree'], eqn.invars)
+    elif eqn.primitive is primitives.semaphore_signal_p:
+      _, _, _, device_id, _ = jax.tree.unflatten(
+          eqn.params['args_tree'], eqn.invars
+      )
+    else:
+      continue
+    if device_id is not None:
+      return True
+  for subjaxpr in jax_core.subjaxprs(jaxpr):
+    sub = _has_remote_communication(subjaxpr)
+    if sub is True:
+      return True
+    if sub is None:
+      has_unknown = True
+  return None if has_unknown else False
+
+
 def interpret_pallas_call(
     *args,
     jaxpr: jax_core.Jaxpr,
@@ -2231,10 +2259,21 @@ def interpret_pallas_call(
       )
       kernel_buffer_ids.append(buf_id)
 
-  if mosaic_params.collective_id is None and not mosaic_params.skip_device_barrier:
-    # The kernel doesn't specify its own barrier semaphore, so we do a global
-    # barrier before running the first iteration of the kernel.
-    token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
+  if (
+      mosaic_params.collective_id is None
+      and not mosaic_params.skip_device_barrier
+  ):
+    has_remote_comm = _has_remote_communication(jaxpr)
+    if has_remote_comm is None and math.prod(axis_sizes.values(), start=1) > 1:
+      raise NotImplementedError(
+          'Cannot determine whether a primitive registered with'
+          ' `register_tpu_interpret_impl` communicates across devices; set'
+          ' `collective_id` or `skip_device_barrier=True`.'
+      )
+    if has_remote_comm:
+      # The kernel doesn't specify its own barrier semaphore, so we do a global
+      # barrier before running the first iteration of the kernel.
+      token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
 
   _, input_ids, kernel_output_ids, _  = split_list(
       kernel_buffer_ids,

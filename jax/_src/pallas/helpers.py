@@ -18,7 +18,6 @@ import functools
 from typing import Any, cast, overload
 
 from jax._src import api
-from jax._src import config
 from jax._src import core as jax_core
 from jax._src import lax as lax
 from jax._src import numpy as jnp
@@ -228,9 +227,7 @@ def kernel(
       out_types=out_type,
       scratch_types=scratch_types,
       compiler_params=compiler_params,
-      interpret=(
-          config.pallas_tpu_interpret_mode_context_manager.value or interpret
-      ),
+      interpret=interpret,
       cost_estimate=cost_estimate,
       debug=debug,
       name=name,
