@@ -36,7 +36,10 @@ on:
         description: 'Should this workflow run wait for a remote connection? (yes/no)'
         required: false
         default: 'no'
-        type: string
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
       git_commit:
         description: "Commit SHA to check out for running tests"
         required: false
@@ -320,7 +323,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -380,7 +382,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      checks: write
     uses: ./.github/workflows/pytest_rocm.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
@@ -422,7 +423,6 @@ jobs:
       }}
     needs: [preflight-gcs-wheels, build-rocm-artifacts]
     permissions:
-      id-token: write
       contents: read
     uses: ./.github/workflows/bazel_rocm.yml
     strategy:
@@ -607,6 +607,7 @@ jobs:
         # Set the shell to bash as GitHub actions runs with /bin/sh by default
         shell: bash
     runs-on: linux-x86-n4-16
+    timeout-minutes: 30
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
@@ -619,40 +620,66 @@ jobs:
 
     env:
       PYTHON: "python${{ matrix.python }}"
+      MATRIX_PYTHON: "${{ matrix.python }}"
+      MATRIX_CUDA_VERSION: "${{ matrix.cuda-version }}"
 
     steps:
       - name: Download release wheels from GCS
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          resolve_single_wheel() {
+            local label="$1"
+            shift
+            if (( $# != 1 )); then
+              echo "::error::Expected exactly 1 ${label} wheel, found $#" >&2
+              exit 1
+            fi
+            local wheel_path="$1"
+            local wheel_re='^dist/[A-Za-z0-9][A-Za-z0-9._+-]*\.whl$'
+            if [[ ! "${wheel_path}" =~ ${wheel_re} ]]; then
+              echo "::error::Refusing unexpected ${label} wheel path: ${wheel_path}" >&2
+              exit 1
+            fi
+            printf '%s\n' "${wheel_path}"
+          }
+
           mkdir -p "$(pwd)/dist"
           final_gcs_download_uri="${INPUTS_GCS_DOWNLOAD_URI}"
 
           # Get the major and minor version of Python.
           # E.g if python=3.12, then python_major_minor=312
           # E.g if python=3.14t, then python_major_minor=314t
-          python_major_minor='${{ matrix.python }}'
+          python_major_minor="${MATRIX_PYTHON}"
           python_major_minor="$(echo "${python_major_minor//-nogil/t}" | tr -d '.')"
           python_major_minor="cp${python_major_minor%t}-cp${python_major_minor}-"
 
           gcloud storage cp -r "${final_gcs_download_uri}"/jax*py3*none*any.whl "$(pwd)/dist/"
 
-          jax_wheel="$(ls dist/jax*py3*none*any.whl 2>/dev/null)"
+          jax_wheels=(dist/jax*py3*none*any.whl)
+          jax_wheel="$(resolve_single_wheel "jax" "${jax_wheels[@]}")"
           {
-            echo "JAX_WHEEL=$jax_wheel"
+            echo "JAX_WHEEL=${jax_wheel}"
           } >> "$GITHUB_ENV"
 
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" != "1" ]]; then
             gcloud storage cp -r "${final_gcs_download_uri}/jaxlib*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
-            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${{ matrix.cuda-version }}*plugin*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
-            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${{ matrix.cuda-version }}*pjrt*linux*x86_64*.whl" "$(pwd)/dist/"
+            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${MATRIX_CUDA_VERSION}*plugin*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
+            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${MATRIX_CUDA_VERSION}*pjrt*linux*x86_64*.whl" "$(pwd)/dist/"
 
-            jaxlib_wheel="$(ls dist/jaxlib*"${python_major_minor}"*linux*x86_64*.whl 2>/dev/null)"
-            jax_cuda_plugin_wheel="$(ls dist/jax*cuda${{ matrix.cuda-version }}*plugin*"${python_major_minor}"*linux*x86_64*.whl 2>/dev/null)"
-            jax_cuda_pjrt_wheel="$(ls dist/jax*cuda${{ matrix.cuda-version }}*pjrt*linux*x86_64*.whl 2>/dev/null)"
+            jaxlib_wheels=(dist/jaxlib*"${python_major_minor}"*linux*x86_64*.whl)
+            jax_cuda_plugin_wheels=(dist/jax*cuda"${MATRIX_CUDA_VERSION}"*plugin*"${python_major_minor}"*linux*x86_64*.whl)
+            jax_cuda_pjrt_wheels=(dist/jax*cuda"${MATRIX_CUDA_VERSION}"*pjrt*linux*x86_64*.whl)
+
+            jaxlib_wheel="$(resolve_single_wheel "jaxlib" "${jaxlib_wheels[@]}")"
+            jax_cuda_plugin_wheel="$(resolve_single_wheel "jax-cuda-plugin" "${jax_cuda_plugin_wheels[@]}")"
+            jax_cuda_pjrt_wheel="$(resolve_single_wheel "jax-cuda-pjrt" "${jax_cuda_pjrt_wheels[@]}")"
 
             {
-              echo "JAXLIB_WHEEL=$jaxlib_wheel"
-              echo "JAX_CUDA_PLUGIN_WHEEL=$jax_cuda_plugin_wheel"
-              echo "JAX_CUDA_PJRT_WHEEL=$jax_cuda_pjrt_wheel"
+              echo "JAXLIB_WHEEL=${jaxlib_wheel}"
+              echo "JAX_CUDA_PLUGIN_WHEEL=${jax_cuda_plugin_wheel}"
+              echo "JAX_CUDA_PJRT_WHEEL=${jax_cuda_pjrt_wheel}"
             } >> "$GITHUB_ENV"
           fi
         env:
@@ -687,9 +714,9 @@ jobs:
           # shellcheck disable=SC1090
           "$PYTHON" -m uv venv ~/test_cuda_pip && source ~/test_cuda_pip/bin/activate
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}]"
           else
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}]" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "${JAX_CUDA_PLUGIN_WHEEL}[with-cuda]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}]" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "${JAX_CUDA_PLUGIN_WHEEL}[with-cuda]"
           fi
         env:
           INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS: ${{ inputs.skip-download-jaxlib-and-plugins-from-gcs }}
@@ -700,7 +727,7 @@ jobs:
           # shellcheck disable=SC1090
           "$PYTHON" -m uv venv ~/test_cuda_local && source ~/test_cuda_local/bin/activate
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}-local]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}-local]"
           else
             uv pip install "$JAX_WHEEL" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "$JAX_CUDA_PLUGIN_WHEEL"
           fi

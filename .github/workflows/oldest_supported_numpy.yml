@@ -47,7 +47,7 @@ jobs:
           $JAXCI_PYTHON -m uv pip install -r build/test-requirements.txt
 
           # Install NumPy and SciPy with the oldest supported versions
-          $JAXCI_PYTHON -m uv pip install numpy==${{ env.NUMPY_VERSION }} scipy==${{ env.SCIPY_VERSION }}
+          $JAXCI_PYTHON -m uv pip install "numpy==${NUMPY_VERSION}" "scipy==${SCIPY_VERSION}"
 
           # Install JAX using the changes in the PR
           $JAXCI_PYTHON -m uv pip install -e '.[minimum-jaxlib]'

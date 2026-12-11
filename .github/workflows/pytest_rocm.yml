@@ -68,8 +68,11 @@ on:
         default: 'latest'
       halt-for-connection:
         description: 'Should this workflow run wait for a remote connection?'
-        type: string
+        type: choice
         default: 'no'
+        options:
+          - 'no'
+          - 'yes'
   workflow_call:
     inputs:
       runner:
@@ -121,15 +124,16 @@ on:
         required: false
         default: ""
         type: string
-permissions:
-  id-token: write
-  contents: read
+permissions: {}
 
 env:
   UV_DEFAULT_INDEX: "https://us-python.pkg.dev/ml-oss-artifacts-published/pypi-mirror/simple"
 
 jobs:
   run-tests:
+    permissions:
+      id-token: write
+      contents: read
     defaults:
       run:
         # Set the shell to bash as GitHub actions run with /bin/sh by default
@@ -140,9 +144,6 @@ jobs:
     # per job from TheRock pip packages in the "Install TheRock" step below.
     container:
       image: ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:fe966c6f77ad7dcd279bad02833d4cd70f72a9cd87640912ae37b20b3de7edea
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
       options: --device=/dev/kfd --device=/dev/dri --group-add video --shm-size 64G --env-file /etc/podinfo/gha-gpu-isolation-settings
     name: "${{ (contains(inputs.runner, 'gfx950.1') && 'gfx950 1-GPU') ||
         (contains(inputs.runner, 'gfx950.4') && 'gfx950 4-GPU') ||

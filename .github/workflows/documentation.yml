@@ -49,10 +49,11 @@ jobs:
     - name: Install dependencies
       env:
         PYTHON_BIN: ${{ steps.setup_python.outputs.python-bin }}
+        PYTHON_VERSION: ${{ matrix.python-version }}
       run: |
         PKG_INSTALL_START_TIME=$(date +%s)
         uv pip install --python "$PYTHON_BIN" -r docs/requirements.txt
-        echo "### documentation dependency install (${{ matrix.python-version }})" >> "$GITHUB_STEP_SUMMARY"
+        echo "### documentation dependency install (${PYTHON_VERSION})" >> "$GITHUB_STEP_SUMMARY"
         echo "- duration: $(( $(date +%s) - PKG_INSTALL_START_TIME ))s" >> "$GITHUB_STEP_SUMMARY"
     - name: Test documentation
       env:
@@ -91,10 +92,11 @@ jobs:
     - name: Install dependencies
       env:
         PYTHON_BIN: ${{ steps.setup_python.outputs.python-bin }}
+        PYTHON_VERSION: ${{ matrix.python-version }}
       run: |
         PKG_INSTALL_START_TIME=$(date +%s)
         uv pip install --python "$PYTHON_BIN" -r docs/requirements.txt
-        echo "### documentation_render dependency install (${{ matrix.python-version }})" >> "$GITHUB_STEP_SUMMARY"
+        echo "### documentation_render dependency install (${PYTHON_VERSION})" >> "$GITHUB_STEP_SUMMARY"
         echo "- duration: $(( $(date +%s) - PKG_INSTALL_START_TIME ))s" >> "$GITHUB_STEP_SUMMARY"
     - name: Get current date
       id: get-date

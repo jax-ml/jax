@@ -29,10 +29,10 @@ jobs:
   upstream-dev:
     if: github.repository_owner == 'jax-ml'
     runs-on: linux-x86-n4-64
+    timeout-minutes: 120
     container: index.docker.io/library/ubuntu@sha256:b359f1067efa76f37863778f7b6d0e8d911e3ee8efa807ad01fbf5dc1ef9006b # ratchet:ubuntu:24.04
     permissions:
       contents: read
-      issues: write  # for failed-build-issue
     strategy:
       fail-fast: false
       matrix:
@@ -84,8 +84,16 @@ jobs:
         with:
           test-artifacts-dir: 'test-artifacts'
           artifact-name: 'upstream-nightly-test-artifacts'
+
+  notify-failure:
+    needs: [upstream-dev]
+    if: always() && !cancelled() && github.repository == 'jax-ml/jax' && contains(needs.*.result, 'failure') && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write  # for failed-build-issue
+    steps:
       - name: Notify failed build
-        uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b  # v1.2.0
-        if: failure() && github.event.pull_request == null
+        uses: drivendataorg/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b  # v1.2.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

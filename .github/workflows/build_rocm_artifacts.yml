@@ -121,13 +121,13 @@ on:
         description: "S3 location prefix to where the artifacts were uploaded"
         value: ${{ jobs.build-artifacts.outputs.s3_upload_uri }}
 
-permissions:
-  id-token: write
-  contents: read
-  actions: read
+permissions: {}
 
 jobs:
   build-artifacts:
+    permissions:
+      id-token: write
+      contents: read
     defaults:
       run:
         shell: bash
@@ -158,9 +158,18 @@ jobs:
           ref: ${{ inputs.git_commit }}
           persist-credentials: false
       - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: v1.30.0
+          BAZELISK_SHA256: a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8
         run: |
-          curl -fSsL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 120 -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
-          chmod +x /usr/local/bin/bazel
+          set -euo pipefail
+          tmp_bazel="$(mktemp)"
+          trap 'rm -f "${tmp_bazel}"' EXIT
+          curl -fSsL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 120 \
+            -o "${tmp_bazel}" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          echo "${BAZELISK_SHA256}  ${tmp_bazel}" | sha256sum -c -
+          install -m 0755 "${tmp_bazel}" /usr/local/bin/bazel
       # Halt for testing
       - name: Wait For Connection
         uses: google-ml-infra/actions/ci_connection@7f5ca0c263a81ed09ea276524c1b9192f1304e3c

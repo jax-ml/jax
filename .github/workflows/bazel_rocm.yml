@@ -116,11 +116,7 @@ on:
         required: false
         default: ""
         type: string
-# Do not set workflow-level `permissions: {}` here: callers that download
-# prebuilt ROCm wheels from S3 (`wheel_tests_continuous.yml` and
-# `wheel_tests_nightly_release.yml`) pass `id-token: write` for AWS OIDC, while
-# callers that do not touch S3 (`bazel_rocm_presubmit.yml` and
-# `run-bazel-test-rocm-pypi`) pass `permissions: {}` or `contents: read`.
+permissions: {}
 jobs:
   run-tests:
     defaults:
@@ -167,12 +163,6 @@ jobs:
             fi
           fi
           rocminfo
-      - name: Configure AWS Credentials
-        if: inputs.build_jaxlib == 'false' && inputs.jaxlib-version == 'head'
-        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
-        with:
-          role-to-assume: arn:aws:iam::661452401056:role/jax-ci-amd-s3-oidc
-          aws-region: us-east-1
       # Get the JAX/Jaxlib/Plugin/PJRT wheels from their respective
       # sources when not building.
       - name: Download JAX/Jaxlib/Plugin/PJRT wheels
