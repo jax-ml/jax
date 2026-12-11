@@ -1379,6 +1379,62 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     )
     np.testing.assert_array_equal(sharded(src), src)
 
+  def test_exact_dma_clock_slots_counted_across_devices(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def kernel(x_ref, o_ref, send_sem, recv_sem):
+      my_id = lax.axis_index("x")
+      left = lax.rem(my_id + num_devices - 1, jnp.int32(num_devices))
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      barrier_sem = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(barrier_sem, device_id=(left,))
+      pl.semaphore_signal(barrier_sem, device_id=(right,))
+      pl.semaphore_wait(barrier_sem, 2)
+      copy = pltpu.make_async_remote_copy(
+          src_ref=x_ref,
+          dst_ref=o_ref,
+          send_sem=send_sem,
+          recv_sem=recv_sem,
+          device_id=(right,),
+      )
+      copy.start()
+      copy.wait()
+
+    x = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices)
+    )
+
+    def run(exact_dma_clock_slots):
+      return jax.jit(
+          shard_map.shard_map(
+              pl.pallas_call(
+                  kernel,
+                  out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+                  in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+                  out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                  scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+                  compiler_params=pltpu.CompilerParams(collective_id=0),
+                  interpret=pltpu.InterpretParams(
+                      detect_races=True,
+                      exact_dma_clock_slots=exact_dma_clock_slots,
+                  ),
+              ),
+              mesh=mesh,
+              in_specs=P(None, "x"),
+              out_specs=P(None, "x"),
+              check_vma=False,
+          )
+      )(x)
+
+    np.testing.assert_array_equal(run(num_devices), np.roll(x, 128, axis=1))
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        f"exact_dma_clock_slots={num_devices - 1} exhausted",
+    ):
+      jax.block_until_ready(run(num_devices - 1))
+    pltpu.reset_tpu_interpret_mode_state()
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

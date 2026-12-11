@@ -22,6 +22,7 @@ from collections.abc import Callable
 import dataclasses
 import functools
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -2351,6 +2352,158 @@ class InterpretTest(jtu.JaxTestCase):
     for y_nan in (y_dec_nan, y_dir_nan, y_mpmd_nan):
       np.testing.assert_allclose(y_nan[0], x[0])
       self.assertTrue(np.all(np.isnan(y_nan[1:])))
+
+  @parameterized.parameters('eager', 'on_wait')
+  def test_exact_dma_clock_slots_detect_race_hidden_by_shared_slot(
+      self, dma_execution_mode
+  ):
+    def kernel(x_ref, y_ref, o_ref, a_ref, b_ref, sem_a, sem_b):
+      copy_a = pltpu.make_async_copy(x_ref, a_ref, sem_a)
+      copy_b = pltpu.make_async_copy(y_ref, b_ref, sem_b)
+      copy_a.start()
+      copy_b.start()
+      copy_b.wait()
+      # This read of a_ref races with copy_a's write of a_ref.
+      o_ref[...] = a_ref[...] + b_ref[...]
+      copy_a.wait()
+
+    def run(**params):
+      x = jnp.zeros((8, 128), jnp.float32)
+      y = jnp.ones((8, 128), jnp.float32)
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2,
+          scratch_shapes=[
+              pltpu.VMEM(x.shape, x.dtype),
+              pltpu.VMEM(x.shape, x.dtype),
+              pltpu.SemaphoreType.DMA,
+              pltpu.SemaphoreType.DMA,
+          ],
+          interpret=pltpu.InterpretParams(
+              detect_races=True,
+              dma_execution_mode=dma_execution_mode,
+              **params,
+          ),
+      )(x, y).block_until_ready()
+
+    # With one core, the default vector clocks have a single entry for DMAs,
+    # which copy_a and copy_b share. So waiting for copy_b also orders copy_a's
+    # write before the read, and the race is missed.
+    run()
+
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'RACE DETECTED'):
+      run(exact_dma_clock_slots=2)
+    pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.parameters('eager', 'on_wait')
+  def test_exact_dma_clock_slots_exhausted(self, dma_execution_mode):
+    def kernel(x_ref, o_ref, buf_ref, sem):
+      for _ in range(3):
+        copy = pltpu.make_async_copy(x_ref, buf_ref, sem)
+        copy.start()
+        copy.wait()
+      o_ref[...] = buf_ref[...]
+
+    shared_memory_cls = mosaic_interpret.memory.SharedMemory
+
+    def run(**params):
+      x = jnp.arange(8 * 128, dtype=jnp.float32).reshape((8, 128))
+      with mock.patch.object(
+          shared_memory_cls,
+          'get_random_virtual_device_id',
+          autospec=True,
+          side_effect=shared_memory_cls.get_random_virtual_device_id,
+      ) as random_slot:
+        y = pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct.like(x),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            scratch_shapes=[
+                pltpu.VMEM(x.shape, x.dtype),
+                pltpu.SemaphoreType.DMA,
+            ],
+            interpret=pltpu.InterpretParams(
+                dma_execution_mode=dma_execution_mode, **params
+            ),
+        )(x)
+        np.testing.assert_array_equal(y, x)
+      return random_slot.call_count
+
+    self.assertEqual(run(detect_races=True), 3)
+    self.assertEqual(run(detect_races=True, exact_dma_clock_slots=3), 0)
+    self.assertEqual(run(detect_races=False, exact_dma_clock_slots=1), 3)
+
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError, 'exact_dma_clock_slots=2 exhausted'
+    ):
+      run(detect_races=True, exact_dma_clock_slots=2)
+    pltpu.reset_tpu_interpret_mode_state()
+
+  def test_exact_dma_clock_slots_vector_clock_size(self):
+    self.assertEqual(pltpu.InterpretParams().get_vector_clock_size(4), 8)
+    self.assertEqual(
+        pltpu.InterpretParams(vector_clock_size=10).get_vector_clock_size(4),
+        10,
+    )
+    self.assertEqual(
+        pltpu.InterpretParams(
+            detect_races=True, exact_dma_clock_slots=5
+        ).get_vector_clock_size(4),
+        9,
+    )
+    self.assertEqual(
+        pltpu.InterpretParams(
+            detect_races=True, num_cores_or_threads=2, exact_dma_clock_slots=5
+        ).get_vector_clock_size(4),
+        13,
+    )
+    self.assertEqual(
+        pltpu.InterpretParams(exact_dma_clock_slots=5).get_vector_clock_size(4),
+        8,
+    )
+    with self.assertRaisesRegex(ValueError, 'at least 1'):
+      pltpu.InterpretParams(exact_dma_clock_slots=0)
+    with self.assertRaisesRegex(ValueError, 'cannot both be set'):
+      pltpu.InterpretParams(vector_clock_size=10, exact_dma_clock_slots=5)
+
+  def test_exact_dma_clock_slots_with_two_cores(self):
+    def kernel(x_ref, o_ref, buf_ref, sem):
+      i = pl.program_id(0)
+      copy = pltpu.make_async_copy(x_ref.at[pl.ds(i * 8, 8)], buf_ref, sem)
+      copy.start()
+      copy.wait()
+      o_ref[...] = buf_ref[...]
+
+    def run(exact_dma_clock_slots):
+      x = jnp.arange(16 * 128, dtype=jnp.float32).reshape((16, 128))
+      y = pl.pallas_call(
+          kernel,
+          grid=(2,),
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+          out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+          scratch_shapes=[
+              pltpu.VMEM((8, 128), x.dtype),
+              pltpu.SemaphoreType.DMA,
+          ],
+          compiler_params=pltpu.CompilerParams(
+              dimension_semantics=('parallel',)
+          ),
+          interpret=pltpu.InterpretParams(
+              num_cores_or_threads=2,
+              detect_races=True,
+              exact_dma_clock_slots=exact_dma_clock_slots,
+          ),
+      )(x)
+      np.testing.assert_array_equal(y, x)
+
+    run(exact_dma_clock_slots=2)
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError, 'exact_dma_clock_slots=1 exhausted'
+    ):
+      run(exact_dma_clock_slots=1)
+    pltpu.reset_tpu_interpret_mode_state()
 
 
 if __name__ == '__main__':
