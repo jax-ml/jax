@@ -871,6 +871,28 @@ class CompilationCacheTest(CompilationCacheTestCase):
       self.assertFalse(cc.is_cache_used(backend))
     self.assertTrue(cc.is_cache_used(backend))
 
+  def test_get_cache_key_compression_algorithm(self):
+    computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
+    devices = xc.DeviceList((jax.local_devices()[0],))
+    compile_options = compiler.get_compile_options(
+        num_replicas=1, num_partitions=1
+    )
+    backend = xla_bridge.get_backend()
+
+    # Verify get_cache_key hashes the same compression algorithm that
+    # compress_executable actually produces (zstd frame magic: 0xFD2FB528 LE).
+    compressed = cc.compress_executable(b"test")
+    expected_algorithm = (
+        "zstandard" if compressed.startswith(b"\x28\xb5\x2f\xfd") else "zlib"
+    )
+    expected_key = cc.cache_key.get(
+        computation, devices, compile_options, backend, expected_algorithm
+    )
+    self.assertEqual(
+        cc.get_cache_key(computation, devices, compile_options, backend),
+        expected_key,
+    )
+
 
 @jtu.with_config(
     jax_enable_compilation_cache=False,

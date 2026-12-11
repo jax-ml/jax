@@ -407,7 +407,7 @@ def get_cache_key(
       devices,
       compile_options,
       backend,
-      "zstandard" if zstandard is not None else "zlib",
+      "zstandard" if (zstd is not None or zstandard is not None) else "zlib",
       ignore_custom_partitioning,
   )
 
