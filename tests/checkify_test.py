@@ -1618,6 +1618,23 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
     jax.vmap(f)(jnp.ones((2,)))  # no error.
     jax.grad(f)(x)  # no error.
 
+  def test_inspect_array_sharding_literal(self):
+    # https://github.com/jax-ml/jax/issues/26889
+    shardings = []
+    def f():
+      arr = jnp.array([[[0., 0., 0.], [0., 0., 0.]]])
+      jax.debug.inspect_array_sharding(arr, callback=shardings.append)
+
+    checked_f = checkify.checkify(f, errors=checkify.float_checks)
+    err, _ = checked_f()
+    err.throw()
+    self.assertLen(shardings, 1)
+    self.assertIsInstance(shardings[0], jax.sharding.Sharding)
+
+    jax.debug.inspect_array_sharding(jnp.ones((2,)), callback=shardings.append)
+    self.assertLen(shardings, 2)
+    self.assertIsInstance(shardings[1], jax.sharding.Sharding)
+
   @parameterized.named_parameters(("with_jit", True), ("without_jit", False))
   def test_debug_check_nonscalar_pred(self, with_jit):
     def f(x):
