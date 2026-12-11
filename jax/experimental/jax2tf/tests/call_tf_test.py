@@ -15,8 +15,13 @@
 from collections.abc import Callable
 import contextlib
 from functools import partial
+import importlib
 import os
+import re
+import subprocess
+import sys
 import unittest
+from unittest import mock
 
 from absl import logging
 from absl.testing import absltest
@@ -29,6 +34,7 @@ from jax import numpy as jnp
 from jax._src import config
 from jax._src import dlpack
 from jax._src import test_util as jtu
+from jax._src.interpreters import mlir
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import hlo
 from jax.experimental import jax2tf
@@ -41,6 +47,38 @@ except ImportError:
   tf = None
 
 jax.config.parse_flags_with_absl()
+
+# The `call_tf` module: `jax2tf.call_tf` is the function of the same name. It
+# imports TensorFlow, which this test tolerates missing.
+call_tf_lib = (
+    None
+    if tf is None
+    else importlib.import_module("jax.experimental.jax2tf.call_tf")
+)
+
+_FUNC_NAME_RE = re.compile(r"func\.func (?:public|private) @([\w.]+)\(")
+_CALL_NAME_RE = re.compile(r"\bcall @([\w.-]+)\(")
+_CALLED_COMPUTATIONS_RE = re.compile(r"called_computations = \[@([\w.-]+)\]")
+_DECOMPOSITION_RE = re.compile(r"decomposition = @([\w.-]+)")
+_CANONICALIZE_MODULE_TEXT = """
+module {
+  func.func public @main() {
+    func.call @layer_1_while_body_10_grad_12_const_0__.5() : () -> ()
+    stablehlo.custom_call @custom_op() {
+      called_computations = [@__inference_my_fn_1_230]
+    } : () -> ()
+    stablehlo.composite "my.comp" () {
+      decomposition = @"CustomGradient-123"
+    } : () -> ()
+    func.call @cond_wrapper.4() : () -> ()
+    return
+  }
+  func.func private @layer_1_while_body_10_grad_12_const_0__.5() { return }
+  func.func private @__inference_my_fn_1_230() { return }
+  func.func private @"CustomGradient-123"() { return }
+  func.func private @cond_wrapper.4() { return }
+}
+"""
 
 
 def _maybe_jit(with_jit: bool, func: Callable) -> Callable:
@@ -672,6 +710,389 @@ class CallTfTest(tf_test_util.JaxToTfTestCase):
 
     lower_no_effect = jax.jit(jax2tf.call_tf(tf.math.sin, has_side_effects=False)).lower(x)
     self.assertEmpty(lower_no_effect._lowering.compile_args["unordered_effects"])
+
+  @parameterized.named_parameters(
+      # `tf.while_loop` / `tf.cond` (`control_flow_util_v2.unique_fn_name`):
+      # the counter follows the kind and is replaced in place.
+      ("cond_false", "cond_false_43", 1, "cond_false___1__"),
+      ("cond_true", "cond_true_42", 0, "cond_true___0__"),
+      # A scope digit that looks like a counter is replaced too.
+      ("cond_true_in_cond_1_scope", "cond_1_true_42", 4,
+       "cond___4___true___4__"),
+      ("false_no_scope", "false_43", 2, "false___2__"),
+      ("true_no_scope", "true_42", 2, "true___2__"),
+      ("while_body", "while_body_231_const_0__.5", 1,
+       "while_body___1___const_0__.5"),
+      ("while_body_custom_name", "my_loop_body_42", 3, "my_loop_body___3__"),
+      ("while_cond", "while_cond_230_const_0__.3", 0,
+       "while_cond___0___const_0__.3"),
+      ("while_cond_index_12", "while_cond_1686285_const_0__.315", 12,
+       "while_cond___12___const_0__.315"),
+      ("while_cond_in_layer_1_scope", "layer_1_while_cond_7_const_0__.3", 0,
+       "layer_1_while_cond___0___const_0__.3"),
+      ("while_cond_in_while_1_scope", "while_1_cond_42", 3,
+       "while_1_cond___3__"),
+      # `tf.switch_case` / `tf.case`: the branch number is kept.
+      ("branch_multi_digit", "case_branch12_43", 5, "case_branch12___5__"),
+      ("branch_no_scope", "branch3_44", 1, "branch3___1__"),
+      ("branch_scoped", "case_branch0_42", 0, "case_branch0___0__"),
+      # `convert_to_constants` and SavedModel loading.
+      ("frozen", "model_frozen_12", 0, "model_frozen___0__"),
+      # `unique_grad_fn_name`: each gradient order adds a counter, and every
+      # counter is replaced.
+      ("grad_of_cond_true", "cond_true_42_grad_43", 2,
+       "cond_true___2___grad___2__"),
+      ("grad_of_grad_of_while_body", "while_body_10_grad_12_grad_15", 7,
+       "while_body___7___grad___7___grad___7__"),
+      ("grad_of_while_body", "while_body_10_grad_12", 7,
+       "while_body___7___grad___7__"),
+      ("load", "model_load_12", 0, "model_load___0__"),
+      # Names of nested `tf.while_loop`s in name scopes, shaped like those of
+      # a production TF feature extractor called through `call_tf`.
+      ("nested_while_cond",
+       "while_feature_gen_per_step_while_cond_1709200_const_0__.395", 1,
+       "while_feature_gen_per_step_while_cond___1___const_0__.395"),
+      ("scoped_while_body",
+       "feature_gen_per_step_while_body_190999_const_0__.122", 1,
+       "feature_gen_per_step_while_body___1___const_0__.122"),
+      ("scoped_while_cond",
+       "feature_gen_per_step_while_cond_1681223_const_0__.119", 0,
+       "feature_gen_per_step_while_cond___0___const_0__.119"),
+      ("scoped_while_cond_with_kind_like_words",
+       "feature_gen_sort_objects_in_fg_while_cond_1667629_const_0__.49", 2,
+       "feature_gen_sort_objects_in_fg_while_cond___2___const_0__.49"),
+      ("unscoped_while_body", "while_body_195996_const_0__.608", 5,
+       "while_body___5___const_0__.608"),
+      # Fallback: nested `@tf.function`s (`concrete_function._inference_name`
+      # etc.) and other TF names with `_<digits>` / `-<digits>` runs.
+      ("backward_two_counters", "__backward_my_fn_230_231", 4,
+       "__backward_my_fn__4__"),
+      ("custom_gradient", "CustomGradient-123", 5, "CustomGradient__5__"),
+      ("dataset_fn", "Dataset_map_fn_123", 6, "Dataset_map_fn__6__"),
+      ("forward", "__forward_my_fn_230", 4, "__forward_my_fn__4__"),
+      ("inference", "__inference_my_fn_230", 3, "__inference_my_fn__3__"),
+      ("inference_of_while_body", "__inference_while_body_10_230", 3,
+       "__inference_while_body__3__"),
+      ("inference_with_digit_in_fn_name", "__inference_my_fn_1_230", 3,
+       "__inference_my_fn__3__"),
+      # Words that start or end with a kind are not that kind.
+      ("kind_as_word_prefix", "body_count_3", 0, "body_count__0__"),
+      ("kind_as_word_suffix", "construe_42", 0, "construe__0__"),
+      ("only_dash_digits", "-123", 8, "fn__8__"),
+      ("only_underscore_digits", "_123", 8, "fn__8__"),
+      # XLA reductions of TF ops whose graph-unique name has a digit suffix
+      # (`Sum_10`): deterministic, but renamed too since they look like
+      # counters.
+      ("reduction_in_pfor_loop",
+       "PartitionedCall_PartitionedCall_loop_body_PartitionedCall_"
+       "PartitionedCall_1_loop_body_All_pfor_All_reduction.30", 1,
+       "PartitionedCall_PartitionedCall_loop_body_PartitionedCall_"
+       "PartitionedCall_loop_body_All_pfor_All_reduction.30__1__"),
+      ("reduction_of_uniquified_assert",
+       "StatefulPartitionedCall_feature_gen_assert_less_1_All_reduction.62", 2,
+       "StatefulPartitionedCall_feature_gen_assert_less_All_reduction.62__2__"),
+      ("reduction_of_uniquified_op",
+       "StatefulPartitionedCall_feature_gen_Sum_10_reduction.36", 0,
+       "StatefulPartitionedCall_feature_gen_Sum_reduction.36__0__"),
+      ("region", "region_0.12", 0, "region.12__0__"),
+      # Kept unchanged (`None`).
+      ("kept_callee", "callee", 0, None),
+      ("kept_digits_after_dot", "f.12", 0, None),
+      ("kept_digits_after_letter", "fn123", 0, None),
+      ("kept_kind_inside_word", "my_cond_fn", 0, None),
+      ("kept_kind_without_counter", "while_cond", 0, None),
+      ("kept_kind_without_digits", "while_cond_x1", 0, None),
+      ("kept_kind_without_digits_trailing_underscore", "while_cond_", 0, None),
+      ("kept_main", "main", 0, None),
+      ("kept_wrapper", "cond_wrapper.4", 0, None),
+      ("kept_xla_add", "add_int32_.10", 0, None),
+      ("kept_xla_compare", "compare_greater_than.15", 0, None),
+      ("kept_xla_main", "main.100", 0, None),
+      ("kept_xla_minmax", "minmax_func.127", 0, None),
+      ("kept_xla_reduction",
+       "StatefulPartitionedCall_feature_gen_Sum_reduction.12", 0, None),
+      ("kept_xla_reduction_in_while",
+       "while_feature_gen_while_Max_reduction.394", 0, None),
+      ("kept_xla_scatter_combiner", "scatter_combiner.14", 0, None),
+  )
+  def test_canonicalize_symbol_name(self, name, index, expected_name):
+    self.assertEqual(
+        call_tf_lib.canonicalize_symbol_name(name, index), expected_name
+    )
+
+  @parameterized.named_parameters(
+      ("backward", "__backward_my_fn_{0}_{1}"),
+      ("cond_true_grad", "cond_true_{0}_grad_{1}"),
+      ("custom_gradient", "CustomGradient-{0}"),
+      ("inference", "__inference_my_fn_{0}"),
+      ("nested_while_cond", "while_fg_while_cond_{0}_const_0__.395"),
+      ("switch_case_branch", "case_branch2_{0}"),
+      ("while_body_grad_grad", "while_body_{0}_grad_{1}_grad_{0}"),
+      ("while_cond_in_layer_1_scope", "layer_1_while_cond_{0}_const_0__.3"),
+  )
+  def test_canonicalize_symbol_name_independent_of_counter(self, template):
+    # The same function traced in two processes, with different counters.
+    names = tuple(
+        template.format(*counters)
+        for counters in ((230, 231), (1686285, 1709200))
+    )
+    new_names = tuple(
+        call_tf_lib.canonicalize_symbol_name(name, 3) for name in names
+    )
+
+    self.assertIsNotNone(new_names[0])
+    self.assertEqual(new_names[0], new_names[1])
+    self.assertNotRegex(new_names[0], "230|231|1686285|1709200")
+
+  def test_canonicalize_symbol_name_distinct_indices_give_distinct_names(
+      self,
+  ):
+    names = (
+        "while_cond_1_const_0__.3",
+        "while_cond_2_const_0__.3",
+        "__inference_f_1",
+        "__inference_f_2",
+    )
+    new_names = tuple(
+        call_tf_lib.canonicalize_symbol_name(name, index)
+        for index, name in enumerate(names)
+    )
+
+    self.assertEqual(
+        new_names,
+        (
+            "while_cond___0___const_0__.3",
+            "while_cond___1___const_0__.3",
+            "__inference_f__2__",
+            "__inference_f__3__",
+        ),
+    )
+
+  def test_canonicalize_symbol_name_rejects_negative_index(self):
+    with self.assertRaisesRegex(ValueError, "index must be non-negative"):
+      call_tf_lib.canonicalize_symbol_name("while_cond_1", -1)
+
+  def _canonicalized_module_text_and_names(self):
+    with mlir.make_ir_context():
+      module = ir.Module.parse(_CANONICALIZE_MODULE_TEXT)
+      call_tf_lib._canonicalize_symbol_names(module)
+      names = [
+          ir.StringAttr(op.attributes["sym_name"]).value
+          for op in module.body.operations
+      ]
+      return str(module), names
+
+  def test_canonicalize_symbol_names_renames_definitions_and_calls(self):
+    text, names = self._canonicalized_module_text_and_names()
+
+    expected_names = [
+        "main",
+        "layer_1_while_body___0___grad___0___const_0__.5",
+        "__inference_my_fn__1__",
+        "CustomGradient__2__",
+        "cond_wrapper.4",
+    ]
+    self.assertEqual(names, expected_names)
+    self.assertEqual(
+        _CALL_NAME_RE.findall(text),
+        [expected_names[1], expected_names[4]],
+    )
+    self.assertEqual(_CALLED_COMPUTATIONS_RE.findall(text), [expected_names[2]])
+    self.assertEqual(_DECOMPOSITION_RE.findall(text), [expected_names[3]])
+
+  def test_canonicalize_symbol_names_keeps_module_on_collision(self):
+    with mock.patch.object(
+        call_tf_lib,
+        "canonicalize_symbol_name",
+        autospec=True,
+        return_value="same_name",
+    ):
+      _, names = self._canonicalized_module_text_and_names()
+
+    self.assertEqual(
+        names,
+        [
+            "main",
+            "layer_1_while_body_10_grad_12_const_0__.5",
+            "__inference_my_fn_1_230",
+            "CustomGradient-123",
+            "cond_wrapper.4",
+        ],
+    )
+
+  @parameterized.named_parameters(
+      (
+          "canonicalized",
+          True,
+          (
+              "main",
+              "layer_1_while_cond___0___const_0__.3",
+              "cond_wrapper.4",
+              "layer_1_while_body___1___const_0__.5",
+              "call_tf_callable_flat_tf",
+          ),
+          True,
+      ),
+      (
+          "tf_names",
+          False,
+          (
+              "main",
+              r"layer_1_while_cond_\d+_const_0__\.3",
+              r"cond_wrapper\.4",
+              r"layer_1_while_body_\d+_const_0__\.5",
+              "call_tf_callable_flat_tf",
+          ),
+          False,
+      ),
+  )
+  def test_lowering_independent_of_tf_function_counter(
+      self, canonicalize, expected_func_names, expected_same_lowering
+  ):
+    # TF names `tf.while_loop` functions with a process-global counter, so a
+    # second trace of the same TF function gets different names unless
+    # `call_tf` canonicalizes them. The `layer_1` scope checks that only the
+    # counter is replaced, not the scope's digit. Function names from a run of
+    # this test, first vs second lowering (the counter values depend on which
+    # tests ran earlier in the process, so the flag-off case matches by regex):
+    #   flag off:  layer_1_while_cond_7_const_0__.3 /
+    #                layer_1_while_cond_174_const_0__.3
+    #              cond_wrapper.4 / cond_wrapper.4
+    #              layer_1_while_body_8_const_0__.5 /
+    #                layer_1_while_body_175_const_0__.5
+    #   flag on:   layer_1_while_cond___0___const_0__.3 (both)
+    #              cond_wrapper.4 (both)
+    #              layer_1_while_body___1___const_0__.5 (both)
+    def f_tf(x):
+      with tf.name_scope("layer_1"):
+        return tf.while_loop(
+            lambda i, acc: i < 3,
+            lambda i, acc: (i + 1, acc + x),
+            [tf.constant(0), tf.zeros_like(x)],
+        )[1]
+
+    def lower_text():
+      f_jax = jax.jit(jax2tf.call_tf(tf.function(f_tf, autograph=False)))
+      return f_jax.lower(np.ones((3,), np.float32)).as_text(debug_info=False)
+
+    with config.jax2tf_call_tf_canonicalize_symbol_names(canonicalize):
+      first = lower_text()
+      # Trace unrelated TF functions to advance TF's function name counter.
+      for _ in range(3):
+        tf.function(f_tf, autograph=False).get_concrete_function(
+            tf.TensorSpec((5,), tf.float32)
+        )
+      second = lower_text()
+
+    func_names = _FUNC_NAME_RE.findall(first)
+    if first != second:
+      logging.info(
+          "call_tf lowerings differ (canonicalize=%s): first=%s second=%s",
+          canonicalize,
+          func_names,
+          _FUNC_NAME_RE.findall(second),
+      )
+    if expected_same_lowering:
+      self.assertEqual(first, second)
+      self.assertEqual(func_names, list(expected_func_names))
+    else:
+      self.assertNotEqual(first, second)
+      # TF's counter values depend on the test order, so match by regex.
+      self.assertLen(func_names, len(expected_func_names))
+      for func_name, expected_regex in zip(func_names, expected_func_names):
+        self.assertRegex(func_name, f"^{expected_regex}$")
+
+  @parameterized.named_parameters(
+      (
+          "canonicalized",
+          True,
+          (
+              "main",
+              "while_cond___0___const_0__.3",
+              "cond_wrapper.4",
+              "while_body___1___const_0__.5",
+              "call_tf_callable_flat_tf",
+          ),
+          True,
+      ),
+      (
+          "tf_names",
+          False,
+          (
+              "main",
+              r"while_cond_\d+_const_0__\.3",
+              r"cond_wrapper\.4",
+              r"while_body_\d+_const_0__\.5",
+              "call_tf_callable_flat_tf",
+          ),
+          False,
+      ),
+  )
+  def test_lowering_matches_across_processes(
+      self, canonicalize, expected_func_names, expected_same_lowering
+  ):
+    if not sys.executable:
+      raise self.skipTest("test requires access to python binary")
+    # Two processes trace a different number of TF functions before lowering
+    # the same `call_tf`, like a job that restarts at a later step: TF's
+    # function counter differs, so the lowerings match only when canonicalized.
+    program = """
+import sys
+import jax
+import numpy as np
+import tensorflow as tf
+from jax.experimental import jax2tf
+
+jax.config.update("jax_platforms", "cpu")
+jax.config.update("jax2tf_call_tf_canonicalize_symbol_names", {canonicalize})
+
+def f_tf(x):
+  return tf.while_loop(
+      lambda i, acc: i < 3,
+      lambda i, acc: (i + 1, acc + x),
+      [tf.constant(0), tf.zeros_like(x)],
+  )[1]
+
+for _ in range({num_extra_traces}):
+  tf.function(f_tf, autograph=False).get_concrete_function(
+      tf.TensorSpec((5,), tf.float32)
+  )
+f_jax = jax.jit(jax2tf.call_tf(tf.function(f_tf, autograph=False)))
+sys.stdout.write(f_jax.lower(np.ones((3,), np.float32)).as_text(
+    debug_info=False))
+"""
+
+    def lower_in_subprocess(num_extra_traces):
+      return subprocess.run(
+          [
+              sys.executable,
+              "-c",
+              program.format(
+                  canonicalize=canonicalize, num_extra_traces=num_extra_traces
+              ),
+          ],
+          check=True,
+          capture_output=True,
+          text=True,
+      ).stdout
+
+    first = lower_in_subprocess(0)
+    second = lower_in_subprocess(3)
+    func_names = _FUNC_NAME_RE.findall(first)
+    logging.info(
+        "call_tf cross-process lowerings (canonicalize=%s): first=%s second=%s",
+        canonicalize,
+        func_names,
+        _FUNC_NAME_RE.findall(second),
+    )
+    if expected_same_lowering:
+      self.assertEqual(first, second)
+      self.assertEqual(func_names, list(expected_func_names))
+    else:
+      self.assertNotEqual(first, second)
+      self.assertLen(func_names, len(expected_func_names))
+      for func_name, expected_regex in zip(func_names, expected_func_names):
+        self.assertRegex(func_name, f"^{expected_regex}$")
 
   def test_module_documentation(self):
     def cos_tf(x):
