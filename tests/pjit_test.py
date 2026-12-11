@@ -7395,6 +7395,62 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     self.assertEqual(out.sharding, NamedSharding(mesh, P(out_spec, None, None)))
     self.assertArraysEqual(out, np_inp * 2)
 
+  def test_spmd_axis_name_explicit_mode_reuse(self):
+    f = jax.vmap(
+        lambda x: with_sharding_constraint(x, P('y')),
+        spmd_axis_name='x',
+    )
+    m_exp = jtu.create_mesh(
+        (2, 2), ('x', 'y'), axis_types=(AxisType.Explicit,) * 2
+    )
+    m_auto = jtu.create_mesh(
+        (2, 2), ('x', 'y'), axis_types=(AxisType.Auto,) * 2
+    )
+    with jax.set_mesh(m_exp):
+      x_match = jax.device_put(
+          jnp.ones((4, 4)), NamedSharding(m_exp, P('x', 'y'))
+      )
+      self.assertArraysEqual(f(x_match), jnp.ones((4, 4)))
+
+      x_mismatch = jax.device_put(
+          jnp.ones((4, 4)), NamedSharding(m_exp, P('y', 'x'))
+      )
+      with self.assertRaisesRegex(
+          ValueError, r"Only one of spmd_axis_name.*spmd_axis_name=\('x',\)"
+      ):
+        f(x_mismatch)
+
+    with jax.set_mesh(m_auto):
+      jaxpr = jax.make_jaxpr(f)(jnp.ones((4, 4)))
+      self.assertEqual(jaxpr.eqns[0].params['sharding'].spec, P('x', 'y'))
+      self.assertArraysEqual(jax.jit(f)(jnp.ones((4, 4))), jnp.ones((4, 4)))
+
+  def test_spmd_axis_name_explicit_mode_mismatch_preserves_size_one_axes(self):
+    g = jax.vmap(
+        lambda x: with_sharding_constraint(x, P('z')),
+        spmd_axis_name=('x', 'y'),
+    )
+    m_exp = jtu.create_mesh(
+        (2, 1, 2), ('x', 'y', 'z'), axis_types=(AxisType.Explicit,) * 3
+    )
+    m_auto = jtu.create_mesh(
+        (2, 1, 2), ('x', 'y', 'z'), axis_types=(AxisType.Auto,) * 3
+    )
+    with config.remove_size_one_mesh_axis_from_type(True), jax.set_mesh(m_exp):
+      x_bad = jax.device_put(
+          jnp.ones((4, 4)), NamedSharding(m_exp, P('z', 'x'))
+      )
+      with self.assertRaisesRegex(
+          ValueError, r"Only one of spmd_axis_name.*spmd_axis_name=\('x',\)"
+      ):
+        g(x_bad)
+
+    with jax.set_mesh(m_auto):
+      jaxpr = jax.make_jaxpr(g)(jnp.ones((4, 4)))
+      self.assertEqual(
+          jaxpr.eqns[0].params['sharding'].spec, P(('x', 'y'), 'z')
+      )
+
   @jtu.with_explicit_mesh((2,), 'x')
   def test_histogram_sharded_error(self, mesh):
     arr = jax.device_put(jnp.arange(64, dtype=jnp.float32).reshape(16, 4),

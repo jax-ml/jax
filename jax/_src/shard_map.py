@@ -255,12 +255,14 @@ def _shard_map[F: Callable](
     raise TypeError("shard_map requires a callable for its first argument, "
                     f"but got {f} of type {type(f)}.")
 
+  init_mesh, init_axis_names = mesh, axis_names
+  del mesh, axis_names
+
   @util.wraps(f)
   @traceback_util.api_boundary
   def wrapped(*args):
-    nonlocal mesh, axis_names
     mesh, axis_names = _shmap_checks(
-        mesh, axis_names, in_specs, out_specs, _smap)
+        init_mesh, init_axis_names, in_specs, out_specs, _smap)
     dbg = api_util.debug_info("shard_map", f, args, {})
     args_flat = ft.flatten(args)
     api_util.check_no_transformed_refs_args(lambda: dbg, args_flat)

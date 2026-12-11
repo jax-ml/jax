@@ -1177,6 +1177,8 @@ def _vmap[F: Callable](
   axis_name = core.no_axis_name if axis_name is None else axis_name
   if spmd_axis_name is not None and not isinstance(spmd_axis_name, tuple):
     spmd_axis_name = (spmd_axis_name,)
+  init_spmd_axis_name = spmd_axis_name
+  del spmd_axis_name
 
   if isinstance(in_axes, list):
     # To be a tree prefix of the positional args tuple, in_axes can never be a
@@ -1203,7 +1205,6 @@ def _vmap[F: Callable](
   @wraps(fun, docstr=docstr)
   @api_boundary
   def vmap_f(*args, **kwargs):
-    nonlocal spmd_axis_name
     if isinstance(in_axes, tuple) and len(in_axes) != len(args):
       msg = ("vmap in_axes must be an int, None, or a tuple of entries "
              "corresponding to the positional arguments passed to the "
@@ -1238,6 +1239,7 @@ def _vmap[F: Callable](
         fun, in_tree, args_flat, in_axes_flat, "vmap", axis_size=axis_size)
     explicit_mesh_axis = _mapped_axis_spec(args_flat, in_axes_flat)
     _check_ema_unmapped_args(explicit_mesh_axis, args_flat, in_axes_flat)
+    spmd_axis_name = init_spmd_axis_name
     if spmd_axis_name is not None and explicit_mesh_axis is not None:
       if config.remove_size_one_mesh_axis_from_type.value:
         mesh = get_abstract_mesh()
