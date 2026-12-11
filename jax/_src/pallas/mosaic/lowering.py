@@ -5352,6 +5352,13 @@ def _tile_lowering_rule(ctx: LoweringRuleContext, x, *, reps):
 def _roll_lowering_rule(
     ctx: LoweringRuleContext, x, shift, *, axis, stride, stride_axis
 ):
+  if len(ctx.avals_in[0].shape) == 1:
+    # Mosaic's dynamic_rotate does not support rank-one vectors. Introduce
+    # a row dimension, as in the 1D iota lowering, and restore the shape.
+    def _roll_1d_helper(x, shift):
+      x_2d = x.reshape(1, x.shape[0])
+      return tpu_primitives.roll(x_2d, shift, axis=1).reshape(x.shape)
+    return lower_fun(_roll_1d_helper)(ctx, x, shift)
   return tpu.dynamic_rotate(
       x,
       shift,
