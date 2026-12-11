@@ -4514,11 +4514,29 @@ def _hyp1f1(a: Array, b: Array, x: Array) -> Array:
                       jnp.array(np.inf, dtype=x.dtype))
 
 
-_hyp1f1.defjvps(
-  lambda a_dot, primal_out, a, b, x: _hyp1f1_derivatives(a, b, x)[0] * a_dot,
-  lambda b_dot, primal_out, a, b, x: _hyp1f1_derivatives(a, b, x)[1] * b_dot,
-  lambda x_dot, primal_out, a, b, x: _hyp1f1_x_derivative(a, b, x) * x_dot
-)
+@partial(_hyp1f1.defjvp, symbolic_zeros=True)
+def _hyp1f1_jvp(primals, tangents):
+  (a, b, x), (a_dot, b_dot, x_dot) = primals, tangents
+  primal_out = _hyp1f1(a, b, x)
+  a_zero = type(a_dot) is custom_derivatives.SymbolicZero
+  b_zero = type(b_dot) is custom_derivatives.SymbolicZero
+  terms = []
+  # The derivatives with respect to a and b come from the same series, so they
+  # are computed together.
+  if not (a_zero and b_zero):
+    derivative_a, derivative_b = _hyp1f1_derivatives(a, b, x)
+    if not a_zero:
+      terms.append(derivative_a * a_dot)
+    if not b_zero:
+      terms.append(derivative_b * b_dot)
+  if type(x_dot) is not custom_derivatives.SymbolicZero:
+    terms.append(_hyp1f1_x_derivative(a, b, x) * x_dot)
+  if not terms:
+    return primal_out, jnp.zeros_like(primal_out)
+  tangent_out = terms[0]
+  for term in terms[1:]:
+    tangent_out = tangent_out + term
+  return primal_out, tangent_out
 
 
 def hyp1f1(a: ArrayLike, b: ArrayLike, x: ArrayLike) -> Array:

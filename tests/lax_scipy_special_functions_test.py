@@ -876,9 +876,8 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         [-0.5, -5.0, -30.0, -99.5, -100.5, -300.0, -1e4]))
     a, b, x = (np.array(v, dtype=dtype) for v in zip(*samples))
     args_maker = lambda: (a, b, x)
-    rtol = 2e-5 if dtype == np.float32 else 1e-12
     self._CheckAgainstNumpy(osp_special.hyp1f1, lsp_special.hyp1f1, args_maker,
-                            rtol=rtol)
+                            rtol={np.float32: 2e-5, np.float64: 1e-12})
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp1f1ClosedForms(self, dtype):
@@ -886,16 +885,17 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     # (https://dlmf.nist.gov/13.6), on both sides of the switch between the
     # series and the asymptotic expansions at |x| = 100.
     if dtype == np.float32:
-      x, big_x, rtol = [-80., -20., -1., -0.1, 0.1, 1., 20., 80.], 100.5, 5e-6
+      x, big_x = [-80., -20., -1., -0.1, 0.1, 1., 20., 80.], 100.5
     else:
-      x, big_x, rtol = [-600., -150., -20., -1., -0.1, 0.1, 1., 20., 150.,
-                        600.], 600., 1e-14
+      x, big_x = [-600., -150., -20., -1., -0.1, 0.1, 1., 20., 150., 600.], 600.
     x = np.array(x, dtype)
-    hyp1f1 = lambda a, b, x: lsp_special.hyp1f1(dtype(a), dtype(b), x)
+    hyp1f1 = lambda a, b, x: lsp_special.hyp1f1(np.asarray(a, dtype),
+                                                np.asarray(b, dtype), x)
     check = lambda actual, expected: self.assertAllClose(
-        actual, np.asarray(expected, dtype), rtol=rtol, atol=0)
-    for a in [-7.5, 0.5, 2.5, 9.5]:
-      check(hyp1f1(a, a, x), np.exp(x))
+        actual, np.asarray(expected, dtype),
+        rtol={np.float32: 5e-6, np.float64: 1e-14}, atol=0)
+    a = np.array([[-7.5], [0.5], [2.5], [9.5]])
+    check(hyp1f1(a, a, x[None]), np.exp(x) * np.ones_like(a))
     check(hyp1f1(1, 2, x), np.expm1(x) / x)
     # The case of #21503: 1F1(1/2, 3/2, -y^2) = sqrt(pi) erf(y) / (2 y).
     y = np.array([0.1, 1., 3., 7.5, 12., 20.], dtype)
@@ -904,8 +904,8 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     # The series terminates for a = -2: 1F1(-2, b, x) = 1 - 2 x / b
     # + x^2 / (b (b + 1)), also where hyp1f1 uses the asymptotic expansions.
     x = np.append(x, [-big_x, big_x]).astype(dtype)
-    for b in [-3.5, 2.5, 7.25]:
-      check(hyp1f1(-2, b, x), 1 - 2 * x / b + x * x / (b * (b + 1)))
+    b = np.array([[-3.5], [2.5], [7.25]])
+    check(hyp1f1(-2, b, x[None]), 1 - 2 * x / b + x * x / (b * (b + 1)))
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp1f1GradsAgainstMpmath(self, dtype):
@@ -929,10 +929,9 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
       samples.append(
           (1.5, 2.5, 300.0, 5.4933457150613866e128, -4.8501885515785815e128))
     a, b, x, grad_a, grad_b = (np.array(v, dtype) for v in zip(*samples))
-    rtol = 2e-5 if dtype == np.float32 else 1e-13
-    for argnum, expected in [(0, grad_a), (1, grad_b)]:
-      grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=argnum))
-      self.assertAllClose(grad(a, b, x), expected, rtol=rtol, atol=0)
+    grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=(0, 1)))
+    self.assertAllClose(grad(a, b, x), (grad_a, grad_b),
+                        rtol={np.float32: 2e-5, np.float64: 1e-13}, atol=0)
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp1f1LargeX(self, dtype):
@@ -950,9 +949,8 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         (8.0, 36.0, -150.0, 9.5406915859562062e-7),
     ]
     a, b, x, expected = (np.array(v, dtype) for v in zip(*samples))
-    rtol = 5e-5 if dtype == np.float32 else 2e-12
-    self.assertAllClose(lsp_special.hyp1f1(a, b, x), expected, rtol=rtol,
-                        atol=0)
+    self.assertAllClose(lsp_special.hyp1f1(a, b, x), expected,
+                        rtol={np.float32: 5e-5, np.float64: 2e-12}, atol=0)
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp1f1GradsEdgeCases(self, dtype):
@@ -967,10 +965,9 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         (1.5, -1.0, 0.0, 0.0, 0.0),
     ]
     a, b, x, grad_a, grad_b = (np.array(v, dtype) for v in zip(*samples))
-    rtol = 5e-5 if dtype == np.float32 else 2e-11
-    for argnum, expected in [(0, grad_a), (1, grad_b)]:
-      grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=argnum))
-      self.assertAllClose(grad(a, b, x), expected, rtol=rtol, atol=0)
+    rtol = {np.float32: 5e-5, np.float64: 2e-11}
+    grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=(0, 1)))
+    self.assertAllClose(grad(a, b, x), (grad_a, grad_b), rtol=rtol, atol=0)
     # For a = -n, 1F1 is a polynomial in x: 1 + a x / b for a = -1, and
     # 1 - 2 x / b + x^2 / (b (b + 1)) for a = -2. Their derivatives with
     # respect to b, also where b is a negative integer or x >= 100.
@@ -979,6 +976,23 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     expected = np.array([5 / 9, -1715.265306122449], dtype)
     grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=1))
     self.assertAllClose(grad(a, b, x), expected, rtol=rtol, atol=0)
+
+  @jtu.sample_product(dtype=float_dtypes)
+  def testHyp1f1GradsDebugNans(self, dtype):
+    # Positive integer a for x >= 100 and positive integer b - a for
+    # x <= -100, where the asymptotic expansions also evaluate their
+    # derivatives at the poles of 1 / Gamma, which are not selected. For
+    # b = -1 at x = 0, the derivative with respect to x is infinite, which
+    # must not leak into the forward-mode derivative with respect to a.
+    samples = [(1.0, 30.0, 100.0), (2.0, 30.0, 120.0), (0.5, 1.5, -150.0),
+               (0.5, 2.5, -150.0), (1.5, -1.0, 0.0)]
+    a, b, x = (np.array(v, dtype) for v in zip(*samples))
+    with jax.debug_nans(True):
+      for argnum in [0, 1]:
+        grad = jax.vmap(jax.grad(lsp_special.hyp1f1, argnums=argnum))(a, b, x)
+        jac = jax.vmap(jax.jacfwd(lsp_special.hyp1f1, argnums=argnum))(a, b, x)
+        self.assertTrue(np.all(np.isfinite(grad)))
+        self.assertArraysEqual(jac, grad)
 
   @jtu.sample_product(dtype=float_dtypes)
   def testHyp2f1SpecialCases(self, dtype):
