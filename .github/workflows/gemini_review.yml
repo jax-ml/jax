@@ -1,0 +1,196 @@
+# Copyright 2026 The JAX Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# On-demand Gemini CLI pull request review triggered by `/gemini-review`
+# comments from allowlisted JAX maintainers.
+name: "Gemini PR Review"
+
+on:
+  issue_comment: # zizmor: ignore[dangerous-triggers] gated to allowlisted maintainer; checks out base branch only
+    types: [created]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  review:
+    # TODO(jakevdp): Open this up to the full JAX team (e.g., org MEMBER/OWNER
+    # author_association) once review quality and noise level are validated.
+    if: >-
+      github.repository == 'jax-ml/jax'
+      && github.event.issue.pull_request != null
+      && github.event.issue.state == 'open'
+      && github.event.comment.user.login == 'jakevdp'
+      && startsWith(github.event.comment.body, '/gemini-review')
+    # Job-level concurrency so non-matching comments (skipped by `if:` above)
+    # cannot cancel a running review.
+    concurrency:
+      group: "${{ github.workflow }}-pr-${{ github.event.issue.number }}"
+      cancel-in-progress: true
+    name: "Review PR with Gemini CLI (read-only)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # SECURITY: Strictly read-only permissions for the LLM job; posting is
+    # isolated in the downstream `post_review` job.
+    permissions:
+      contents: read # checkout base branch and read PR file contents
+      issues: read # read linked GitHub issues referenced by the PR
+      pull-requests: read # read PR metadata, diff, and comments
+    outputs:
+      should_run: "${{ steps.prepare.outputs.should_run }}"
+      head_sha: "${{ steps.prepare.outputs.head_sha }}"
+    steps:
+      - name: "Checkout base repository"
+        # SECURITY: Always check out the trusted default branch, never the PR
+        # head commit. `GEMINI_CLI_TRUST_WORKSPACE: "true"` trusts `.gemini/`
+        # in the checked-out workspace, so checking out a fork PR head would
+        # expose the runner to untrusted config/code execution. The PR diff and
+        # files are inspected strictly via the GitHub API.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "${{ github.event.repository.default_branch }}"
+          persist-credentials: false
+
+      - name: "Prepare review context"
+        id: prepare
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          REPOSITORY: "${{ github.repository }}"
+          PULL_REQUEST_NUMBER: "${{ github.event.issue.number }}"
+          COMMENT_BODY: "${{ github.event.comment.body }}"
+        run: python3 .github/workflows/scripts/gemini_review.py prepare --output .gemini/context.json --command-template .github/workflows/scripts/jax-review.toml --command-output .gemini/commands/jax-review.toml
+
+      - name: "Run Gemini PR review"
+        id: gemini_review
+        if: steps.prepare.outputs.should_run == 'true'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        timeout-minutes: 20
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GITHUB_TOKEN: "${{ github.token }}"
+        with:
+          gemini_api_key: "${{ secrets.GEMINI_API_KEY }}"
+          gemini_cli_version: "0.73.0"
+          gemini_debug: "${{ vars.DEBUG == 'true' || vars.ACTIONS_STEP_DEBUG == 'true' }}"
+          gemini_model: "${{ vars.GEMINI_MODEL }}"
+          workflow_name: "jax-pr-review"
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 80
+              },
+              "telemetry": {
+                "enabled": false
+              },
+              "mcpServers": {
+                "github": {
+                  "command": "docker",
+                  "args": [
+                    "run",
+                    "-i",
+                    "--rm",
+                    "-e",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN",
+                    "ghcr.io/github/github-mcp-server:v0.27.0@sha256:a1d43076a36638ee24520fd6e83c3905ae41bc9850179081df1de2ba3a7afae0"
+                  ],
+                  "includeTools": [
+                    "get_commit",
+                    "get_file_contents",
+                    "issue_read",
+                    "pull_request_read",
+                    "search_code"
+                  ],
+                  "env": {
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+                  }
+                }
+              },
+              "tools": {
+                "core": [
+                  "read_file",
+                  "glob",
+                  "grep_search",
+                  "list_directory"
+                ],
+                "allowed": [
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_search_code"
+                ]
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+                }
+              }
+            }
+          # Named `/jax-review` rather than `/gemini-review` so run-gemini-cli's
+          # bundled commands do not overwrite `.gemini/commands/jax-review.toml`.
+          prompt: "/jax-review"
+
+      - name: "Extract and validate review JSON"
+        if: steps.prepare.outputs.should_run == 'true'
+        env:
+          GEMINI_SUMMARY: "${{ steps.gemini_review.outputs.summary }}"
+        run: python3 .github/workflows/scripts/gemini_review.py extract --stdout-log gemini-artifacts/stdout.log --output "${RUNNER_TEMP}/review_payload.json"
+
+      - name: "Upload validated review payload"
+        if: steps.prepare.outputs.should_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "jax-review-payload-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          path: "${{ runner.temp }}/review_payload.json"
+          retention-days: 1
+          if-no-files-found: error
+
+  post_review:
+    needs: [review]
+    if: >-
+      needs.review.result == 'success'
+      && needs.review.outputs.should_run == 'true'
+    name: "Post comment-only PR review"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # SECURITY: Deterministic posting job (no LLM) with hardcoded `event: COMMENT`
+    # and hardcoded `REPOSITORY` / `PULL_REQUEST_NUMBER` from the trigger event.
+    permissions:
+      contents: read # sparse-checkout the trusted posting script from base branch
+      pull-requests: write # post comment-only review on the triggering PR
+    steps:
+      - name: "Checkout posting script"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "${{ github.event.repository.default_branch }}"
+          sparse-checkout: .github/workflows/scripts
+          persist-credentials: false
+
+      - name: "Download validated review payload"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: "jax-review-payload-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}"
+          path: "${{ runner.temp }}/review-payload"
+
+      - name: "Post comment-only review via gh api"
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          REPOSITORY: "${{ github.repository }}"
+          PULL_REQUEST_NUMBER: "${{ github.event.issue.number }}"
+          HEAD_SHA: "${{ needs.review.outputs.head_sha }}"
+        run: python3 .github/workflows/scripts/gemini_review.py post --input "${RUNNER_TEMP}/review-payload/review_payload.json"
