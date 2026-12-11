@@ -15,7 +15,12 @@ limitations under the License.
 
 #include "jaxlib/gpu/hybrid_kernels.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#undef ERROR
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -138,15 +143,51 @@ struct MagmaGeqp3<ffi::C128> {
   static constexpr char block_size_name[] = "magma_get_zgeqp3_nb";
 };
 
+namespace {
+
+void* OpenDynamicLibrary(const char* path) {
+#if defined(_WIN32)
+  HMODULE handle = nullptr;
+  if (path != nullptr) {
+    handle = LoadLibraryA(path);
+  } else {
+    // Increment refcount so CloseDynamicLibrary (FreeLibrary) is balanced.
+    GetModuleHandleExA(0, nullptr, &handle);
+  }
+  return static_cast<void*>(handle);
+#else
+  return dlopen(path, RTLD_LAZY);
+#endif
+}
+
+void* GetDynamicSymbol(void* handle, const char* name) {
+#if defined(_WIN32)
+  return reinterpret_cast<void*>(
+      GetProcAddress(static_cast<HMODULE>(handle), name));
+#else
+  return dlsym(handle, name);
+#endif
+}
+
+void CloseDynamicLibrary(void* handle) {
+#if defined(_WIN32)
+  FreeLibrary(static_cast<HMODULE>(handle));
+#else
+  dlclose(handle);
+#endif
+}
+
+}  // namespace
+
 MagmaLookup::~MagmaLookup() {
   if (initialized_) {
-    void* magma_finalize = dlsym(handle_, "magma_finalize");
+    void* magma_finalize = GetDynamicSymbol(handle_, "magma_finalize");
     if (magma_finalize != nullptr) {
       reinterpret_cast<void (*)()>(magma_finalize)();
     }
   }
   if (handle_ != nullptr) {
-    dlclose(handle_);
+    CloseDynamicLibrary(handle_);
   }
 }
 
@@ -157,20 +198,27 @@ absl::StatusOr<void*> MagmaLookup::FindMagmaInit() {
   if (magma_lib_path != nullptr) {
     paths.push_back(magma_lib_path);
   } else {
+#if defined(_WIN32)
+    paths.push_back("magma.dll");
+    paths.push_back("libmagma.dll");
+#else
     paths.push_back("libmagma.so.2");
     paths.push_back("libmagma.so");
+#endif
     paths.push_back(nullptr);
   }
   for (const auto& path : paths) {
-    handle_ = dlopen(path, RTLD_LAZY);
+    handle_ = OpenDynamicLibrary(path);
     if (handle_ != nullptr) {
-      magma_init = dlsym(handle_, "magma_init");
+      magma_init = GetDynamicSymbol(handle_, "magma_init");
       if (magma_init != nullptr) {
         if (path != nullptr) {
           lib_path_ = std::string(path);
         }
         break;
       }
+      CloseDynamicLibrary(handle_);
+      handle_ = nullptr;
     }
   }
   if (handle_ == nullptr || magma_init == nullptr) {
@@ -206,7 +254,7 @@ absl::StatusOr<void*> MagmaLookup::Find(const char name[]) {
   auto it = symbols_.find(name);
   if (it != symbols_.end()) return it->second;
 
-  void* symbol = dlsym(handle_, name);
+  void* symbol = GetDynamicSymbol(handle_, name);
   if (symbol == nullptr) {
     if (lib_path_.has_value()) {
       return absl::InternalError(absl::StrFormat(
