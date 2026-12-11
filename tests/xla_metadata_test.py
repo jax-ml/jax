@@ -697,6 +697,21 @@ class XlaMetadataTest(jtu.JaxTestCase):
     mlir_str = f.lower(jnp.float32(0.0)).as_text()
     self.assertEqual(mlir_str.count('loop_only_tag = "yes"'), 1)
 
+  def test_dce_sink_preserves_metadata(self):
+    @jax.jit
+    def f(x):
+      y = x + 1.0
+      with set_xla_metadata(tag="first"):
+        jax.lax.dce_sink(y, prevent_mlir_dce=True)
+      return y
+
+    mlir_str = f.lower(jnp.float32(1.0)).as_text()
+    dce_lines = [
+        l for l in mlir_str.splitlines() if "custom_call @dce_sink" in l
+    ]
+    self.assertLen(dce_lines, 1)
+    self.assertIn('mhlo.frontend_attributes = {tag = "first"}', dce_lines[0])
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
