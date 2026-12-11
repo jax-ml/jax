@@ -63,22 +63,31 @@ limitations under the License.
 #include "jaxlib/sharding.h"
 #include "jaxlib/to_ifrt_sharding.h"
 #include "jaxlib/weak_key_weak_value_cache.h"
+#include "xla/layout.h"
+#include "xla/pjrt/host_memory_spaces.h"
+#include "xla/pjrt/pjrt_compiler.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/primitive_util.h"
 #include "xla/python/bytes_dtype.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/array_spec.h"
+#include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/dtype.h"
+#include "xla/python/ifrt/layout.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding.h"
+#include "xla/python/ifrt/topology.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
+#include "xla/python/pjrt_ifrt/pjrt_layout.h"
 #include "xla/python/safe_static_init.h"
 #include "xla/python/types.h"
 #include "xla/python/version.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/python/lib/core/numpy.h"
@@ -113,6 +122,79 @@ static absl::NoDestructor<
     absl::flat_hash_map<PyObject*, CanonicalizeValueHandler>>
     canonicalize_value_handlers
         ABSL_GUARDED_BY(canonicalize_value_handlers_mutex);
+
+// Canonicalizes `layout` into an `xla::PjRtLayout` for direct host-buffer
+// transfers. Returns `UNIMPLEMENTED` when the platform, memory kind, sharding,
+// or requested layout is not supported by the direct path so callers can fall
+// back to `jit`.
+absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> CanonicalizeDeviceLayout(
+    const ifrt::Client& ifrt_client, ifrt::DType ifrt_dtype,
+    const ifrt::Shape& ifrt_shape, const ifrt::Sharding& ifrt_sharding,
+    const xla::Layout& layout) {
+  if (ifrt_client.platform_id() != xla::TpuId()) {
+    return absl::UnimplementedError(
+        "Direct custom-layout device_put is only supported on TPU.");
+  }
+  const ifrt::MemoryKind memory_kind = ifrt_sharding.memory_kind();
+  if (!memory_kind.is_default() &&
+      memory_kind.value() != xla::PinnedHostMemorySpace::kKind) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Direct custom-layout device_put does not support memory kind '",
+        memory_kind.value(), "'."));
+  }
+  absl::StatusOr<ifrt::Shape> shard_shape =
+      ifrt_sharding.GetShardShape(ifrt_shape);
+  absl::StatusOr<xla::PrimitiveType> element_type =
+      ifrt::ToPrimitiveType(ifrt_dtype);
+  if (!shard_shape.ok() || !element_type.ok() ||
+      !xla::primitive_util::IsArrayType(*element_type) ||
+      (layout.element_size_in_bits() != 0 &&
+       !xla::primitive_util::IsSubByteNonPredType(*element_type)) ||
+      ifrt_sharding.devices()->empty() ||
+      !ifrt_sharding.devices()->IsFullyAddressable()) {
+    return absl::UnimplementedError(
+        "Direct custom-layout device_put does not support this shape, dtype, "
+        "sharding, or layout.");
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      xla::Shape xla_shard_shape,
+      xla::ShapeUtil::MakeValidatedShape(*element_type, shard_shape->dims()));
+  // Query one device to get a topology even if the sharding spans multiple
+  // Megascale slices.
+  ABSL_ASSIGN_OR_RETURN(
+      ifrt::DeviceListRef single_device,
+      ifrt_client.MakeDeviceList({ifrt_sharding.devices()->devices().front()}));
+  absl::StatusOr<std::shared_ptr<ifrt::Topology>> topology =
+      ifrt_client.GetTopologyForDevices(std::move(single_device));
+  if (!topology.ok() || *topology == nullptr ||
+      (*topology)->description() == nullptr) {
+    return absl::UnimplementedError(
+        "Direct custom-layout device_put requires a topology description.");
+  }
+  const xla::PjRtTopologyDescription& description = *(*topology)->description();
+  // A TPU client may still host non-TPU devices (e.g., colocated CPU devices).
+  if (description.platform_id() != xla::TpuId()) {
+    return absl::UnimplementedError(
+        "Direct custom-layout device_put is only supported on TPU.");
+  }
+  const int memory_space_kind_id =
+      memory_kind.is_default() ? description.GetDefaultMemorySpaceKindId()
+                               : xla::PinnedHostMemorySpace::kKindId;
+  // Distinguishing invalid vs. compiler-supported layouts is left to the `jit`
+  // fallback rather than `jaxlib`.
+  absl::StatusOr<xla::Shape> canonical_shape =
+      description.MakeCanonicalShapeForMemorySpace(
+          memory_space_kind_id, std::move(xla_shard_shape), &layout);
+  if (!canonical_shape.ok() || !canonical_shape->has_layout() ||
+      !xla::Layout::Equal()
+           .IgnoreTailPaddingAlignmentInElements()
+           .IgnoreMemorySpace()(canonical_shape->layout(), layout)) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Direct custom-layout device_put could not canonicalize layout ",
+        layout.ToString(), "."));
+  }
+  return std::make_shared<const xla::PjRtLayout>(canonical_shape->layout());
+}
 
 // For xla::S64/U64/F64/C128 types, returns the largest 32-bit equivalent.
 xla::PrimitiveType Squash64BitType(xla::PrimitiveType type) {
@@ -252,16 +334,19 @@ using DevicePutHandler = std::function<absl::StatusOr<ShardFn>(
 //
 // Expected to be called without holding GIL.
 absl::StatusOr<tsl::RCReference<ifrt::Array>>
-MakeIfrtArrayFromFullyReplicatedShard(ifrt::Client* ifrt_client,
-                                      ifrt::ShardingRef ifrt_sharding,
-                                      Shard& shard) {
+MakeIfrtArrayFromFullyReplicatedShard(
+    ifrt::Client* ifrt_client, ifrt::ShardingRef ifrt_sharding, Shard& shard,
+    std::shared_ptr<const xla::PjRtLayout> pjrt_layout) {
   auto host_buffer_shard = std::get<ifrt::Client::HostBuffer>(
       std::move(shard.ifrt_array_or_host_buffer));
+  ifrt::LayoutRef ifrt_layout =
+      pjrt_layout != nullptr ? ifrt::PjRtLayout::Create(std::move(pjrt_layout))
+                             : nullptr;
   return ifrt_client->MakeArrayFromHostBuffer(
       host_buffer_shard.data, host_buffer_shard.dtype,
       std::move(host_buffer_shard.shape),
       std::move(host_buffer_shard.byte_strides), std::move(ifrt_sharding),
-      /*layout=*/nullptr, shard.host_buffer_semantics,
+      std::move(ifrt_layout), shard.host_buffer_semantics,
 #if JAX_XLA_VERSION_NUMBER >= 90
       std::move(host_buffer_shard.hold));
 #else
@@ -282,8 +367,8 @@ absl::StatusOr<ifrt::ArrayRef> MakeSingleDeviceIfrtArrayFromShard(
   }
   ifrt::ShardingRef ifrt_sharding =
       ifrt::SingleDeviceSharding::Create(ifrt_device, ifrt_memory_kind);
-  return MakeIfrtArrayFromFullyReplicatedShard(ifrt_client,
-                                               std::move(ifrt_sharding), shard);
+  return MakeIfrtArrayFromFullyReplicatedShard(
+      ifrt_client, std::move(ifrt_sharding), shard, /*pjrt_layout=*/nullptr);
 }
 
 using HostBuffer = ifrt::Client::HostBuffer;
@@ -311,7 +396,9 @@ struct HostBufferEq {
 // Expected to be called without holding GIL.
 absl::StatusOr<ifrt::ArrayRef> MakeIfrtArrayFromShardsInBatch(
     ifrt::Client* ifrt_client, ifrt::DType ifrt_dtype, ifrt::Shape ifrt_shape,
-    ifrt::ShardingRef ifrt_sharding, absl::Span<Shard> shards) {
+    ifrt::ShardingRef ifrt_sharding,
+    std::shared_ptr<const xla::PjRtLayout> pjrt_layout,
+    absl::Span<Shard> shards) {
   absl::InlinedVector<
       std::pair<absl::InlinedVector<int64_t, 1>, ifrt::Client::HostBuffer>, 1>
       host_buffers;
@@ -350,7 +437,7 @@ absl::StatusOr<ifrt::ArrayRef> MakeIfrtArrayFromShardsInBatch(
       ifrt::ArraySpec{/*dtype=*/ifrt_dtype,
                       /*shape=*/std::move(ifrt_shape),
                       /*sharding=*/std::move(ifrt_sharding),
-                      /*layout=*/nullptr}});
+                      /*layout=*/std::move(pjrt_layout)}});
   ABSL_ASSIGN_OR_RETURN(auto arrays,
                         ifrt_client->MakeArraysFromHostBufferShards(
                             absl::MakeSpan(specs), safe_host_semantics));
@@ -1368,7 +1455,8 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
     absl::Span<const nanobind::handle> src_shards,
     xla::ifrt::DeviceListRef dst_devices, ifrt::Client* ifrt_client,
     const xla::nb_dtype& dtype, absl::Span<const int64_t> shape,
-    nanobind::handle sharding, const DevicePutOptions& options) {
+    nanobind::handle sharding, std::optional<xla::Layout> layout,
+    const DevicePutOptions& options) {
   tsl::profiler::TraceMe traceme("DevicePutWithSharding");
   ++GetDevicePutInfo().device_put_with_sharding;
 
@@ -1461,20 +1549,33 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
 
   ifrt::ArrayRef ifrt_array;
   if (should_batch) {
+    std::shared_ptr<const xla::PjRtLayout> pjrt_layout;
+    if (layout.has_value()) {
+      ABSL_ASSIGN_OR_RETURN(
+          pjrt_layout,
+          CanonicalizeDeviceLayout(*ifrt_client, ifrt_dtype, ifrt_shape,
+                                   *ifrt_sharding, *layout));
+    }
     if (is_fully_replicated && shards.size() == 1) {
       ++GetDevicePutInfo().device_put_fully_replicated;
       ABSL_ASSIGN_OR_RETURN(
-          ifrt_array,
-          MakeIfrtArrayFromFullyReplicatedShard(
-              ifrt_client, std::move(ifrt_sharding), shards.front()));
+          ifrt_array, MakeIfrtArrayFromFullyReplicatedShard(
+                          ifrt_client, std::move(ifrt_sharding), shards.front(),
+                          std::move(pjrt_layout)));
     } else {
       ++GetDevicePutInfo().device_put_batched;
       ABSL_ASSIGN_OR_RETURN(
           ifrt_array, MakeIfrtArrayFromShardsInBatch(
                           ifrt_client, ifrt_dtype, std::move(ifrt_shape),
-                          std::move(ifrt_sharding), absl::MakeSpan(shards)));
+                          std::move(ifrt_sharding), std::move(pjrt_layout),
+                          absl::MakeSpan(shards)));
     }
   } else {
+    if (layout.has_value()) {
+      return absl::UnimplementedError(
+          "Custom layout is not supported when assembling existing IFRT "
+          "arrays in device_put.");
+    }
     ++GetDevicePutInfo().device_put_assembled;
     ABSL_ASSIGN_OR_RETURN(
         ifrt_array, MakeIfrtArrayFromShardsWithAssembly(

@@ -1515,7 +1515,7 @@ absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
     nb::object aval, nb::object sharding, std::vector<nb::object> xs,
     absl::Span<const PyDevice* const> dst_devices, bool committed,
     bool force_copy, xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-    bool jax_enable_x64) {
+    bool jax_enable_x64, std::optional<xla::Layout> layout) {
   if (dst_devices.size() != xs.size()) {
     throw nb::value_error(
         absl::StrCat("Argument sizes (xs and devices) must match %zu vs %zu",
@@ -1575,7 +1575,7 @@ absl::StatusOr<PyArray> PyArray::BatchedDevicePut(
   ABSL_ASSIGN_OR_RETURN(
       DevicePutResult device_put_result,
       DevicePutWithSharding(args, ifrt_device_list, ifrt_client, dtype, shape,
-                            sharding, options));
+                            sharding, std::move(layout), options));
 
   return PyArray(aval, weak_type, dtype, std::move(shape), std::move(sharding),
                  py_device_list->py_client(),

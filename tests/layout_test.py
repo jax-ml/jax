@@ -920,6 +920,91 @@ class LayoutTest(jtu.JaxTestCase):
         f(x)
     self.assertEqual(count(), 1)
 
+  def test_device_put_host_custom_layout(self):
+    devices = jax.devices()
+    single_sharding = make_single_device_sharding(devices[0])
+    mesh_shape = (2, 2) if len(devices) >= 4 else (len(devices), 1)
+    mesh = jtu.create_mesh(mesh_shape, ('x', 'y'))
+    sharded_sharding = NamedSharding(mesh, P('x', 'y'))
+
+    shape = (8, 16)
+    np_inp = np.arange(math.prod(shape), dtype=np.float32).reshape(shape)
+    tiling = ((8, 128),) if jtu.test_device_matches(['tpu']) else ()
+    custom_dll = Layout(major_to_minor=(1, 0), tiling=tiling)
+    single_format = Format(custom_dll, single_sharding)
+    sharded_format = Format(custom_dll, sharded_sharding)
+
+    out_single = jax.device_put(np_inp, single_format)
+    out_sharded = jax.device_put(np_inp, sharded_format)
+    out_callback = jax.make_array_from_callback(
+        shape, sharded_format, lambda idx: np_inp[idx]
+    )
+
+    for out, expected_format in (
+        (out_single, single_format),
+        (out_sharded, sharded_format),
+        (out_callback, sharded_format),
+    ):
+      self.assertEqual(out.format, expected_format)
+      self.assertArraysEqual(out, np_inp)
+
+    f = jax.jit(lambda x: x + 1, in_shardings=sharded_format)
+    self.assertArraysEqual(f(out_sharded), np_inp + 1)
+
+  def test_device_put_pinned_host_custom_layout(self):
+    if not jtu.test_device_matches(['tpu', 'gpu']):
+      self.skipTest('Requires TPU or GPU with pinned_host memory')
+
+    devices = jax.devices()
+    single_host_sharding = make_single_device_sharding(
+        devices[0], memory_kind='pinned_host'
+    )
+    mesh_shape = (2, 2) if len(devices) >= 4 else (len(devices), 1)
+    mesh = jtu.create_mesh(mesh_shape, ('x', 'y'))
+    sharded_host_sharding = NamedSharding(
+        mesh, P('x', 'y'), memory_kind='pinned_host'
+    )
+
+    shape = (2048, 16)
+    np_inp = np.arange(math.prod(shape), dtype=np.float32).reshape(shape)
+    is_tpu = jtu.test_device_matches(['tpu'])
+    tiling = ((8, 128),) if is_tpu else ()
+    custom_dll = Layout(major_to_minor=(1, 0), tiling=tiling)
+    single_format = Format(custom_dll, single_host_sharding)
+    sharded_format = Format(custom_dll, sharded_host_sharding)
+
+    out_single = jax.device_put(np_inp, single_format)
+    out_sharded = jax.device_put(np_inp, sharded_format)
+    out_callback = jax.make_array_from_callback(
+        shape, sharded_format, lambda idx: np_inp[idx]
+    )
+    outputs = [
+        (out_single, single_format),
+        (out_sharded, sharded_format),
+        (out_callback, sharded_format),
+    ]
+    if is_tpu:
+      custom_dll_linear = Layout(major_to_minor=(1, 0), tiling=((1,),))
+      linear_format = Format(custom_dll_linear, single_host_sharding)
+      out_linear = jax.device_put(np_inp, linear_format)
+      outputs.append((out_linear, linear_format))
+
+    for out, expected_format in outputs:
+      self.assertEqual(out.sharding.memory_kind, 'pinned_host')
+      if isinstance(expected_format.sharding, NamedSharding):
+        self.assertEqual(out.aval.memory_space, jax.memory.Space.Host)
+      self.assertEqual(out.format, expected_format)
+      self.assertArraysEqual(out, np_inp)
+
+    if is_tpu:
+      single_device_sharding = make_single_device_sharding(devices[0])
+      f = jax.jit(
+          lambda x: jax.device_put(x, single_device_sharding) + 1,
+          in_shardings=linear_format,
+          out_shardings=single_device_sharding,
+      )
+      self.assertArraysEqual(f(out_linear), np_inp + 1)
+
 
 class LayoutInTypesTest(jtu.JaxTestCase):
 

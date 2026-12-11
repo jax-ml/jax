@@ -46,6 +46,7 @@ from jax._src.interpreters import pxla
 from jax._src.api_util import InternalFloatingPointError
 from jax._src.layout import Layout, Format
 from jax._src.lib import _jax
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.mesh import AbstractMesh, Mesh, get_abstract_mesh
 from jax._src.monitoring import record_scalar, record_event_duration_secs, record_event_time_span
@@ -468,6 +469,35 @@ class _DeferredCrossHostTransferArg:
   copy_semantics: ArrayCopySemantics
 
 
+def _device_put_host_with_layout(
+    x: Any,
+    aval: core.ShapedArray,
+    s: Sharding,
+    dll: Layout,
+    copy: ArrayCopySemantics,
+) -> Any:
+  if (jaxlib_extension_version < 539 or
+      not isinstance(x, (np.ndarray, np.generic, int, float, complex)) or
+      aval.dtype == dtypes.float0 or
+      (isinstance(s, NamedSharding) and s.spec.unreduced)):
+    return None
+  devices = s._addressable_device_assignment
+  shards = ([x] * len(devices)
+            if s.is_fully_replicated or not isinstance(x, np.ndarray) else
+            [x[idx] for idx in
+             s.addressable_devices_indices_map(aval.shape).values()])
+  try:
+    return xc.batched_device_put(
+        update_dp_aval(aval, s), s, shards, list(devices), True,
+        copy == ArrayCopySemantics.ALWAYS_COPY,
+        layout=dll._to_xla_layout(aval.dtype))
+  except _jax.JaxRuntimeError as e:
+    if (e.args and isinstance(e.args[0], str) and
+        e.args[0].startswith("UNIMPLEMENTED")):
+      return None
+    raise
+
+
 def _device_put_sharding_impl(
     x: Any,
     aval: core.ShapedArray,
@@ -641,6 +671,10 @@ def _device_put_impl(
       return x
     if x_dll is None and dll is None:
       return _device_put_sharding_impl(x, aval, l.sharding, copy)
+    if isinstance(dll, Layout):
+      out = _device_put_host_with_layout(x, aval, l.sharding, dll, copy)
+      if out is not None:
+        return out
     return api.jit(
         _device_put_reshard,
         out_shardings=l,

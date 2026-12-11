@@ -591,7 +591,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
       }
       xla::Layout in_xc_layout = nb::cast<xla::Layout>(
           in_device_local_layout.attr("_to_xla_layout")(py_array.dtype()));
-      if (in_xc_layout != arr_layout->xla_layout()) {
+      if (!xla::Layout::Equal().IgnoreTailPaddingAlignmentInElements()(
+              in_xc_layout, arr_layout->xla_layout())) {
         CallShardArgFallback(arg, in_shardings[dce_index],
                              in_device_local_layout, shard_arg_fallback,
                              num_args_arrays, keep_alive_objects);

@@ -1521,6 +1521,9 @@ def batched_device_put(
     force_copy: bool = ...,
     host_buffer_semantics: HostBufferSemantics = HostBufferSemantics.ZERO_COPY,
     enable_x64: bool | None = ...,
+    layout: (
+        jaxlib._hlo.Layout | None
+    ) = ...,
 ) -> object: ...
 def reorder_shards(
     x: Array, dst_sharding: object, array_copy_semantics: ArrayCopySemantics

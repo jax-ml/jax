@@ -834,8 +834,8 @@ def make_array_from_callback(
     )
 
   if dll is not None:
-    devices = [Format(dll, make_single_device_sharding(d)) for d in devices]
-    # pxla.batched_device_put doesn't support Layout... Take the slow route
+    devices = [Format(dll, make_single_device_sharding(
+        d, memory_kind=sharding.memory_kind)) for d in devices]
     arrays = api.device_put(per_device_values, devices)
     return ArrayImpl(aval, sharding, arrays, committed=True)
 
