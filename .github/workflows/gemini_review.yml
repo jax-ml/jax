@@ -44,6 +44,8 @@ jobs:
     name: "Review PR with Gemini CLI (read-only)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      GITHUB_MCP_IMAGE: "ghcr.io/github/github-mcp-server:v0.27.0@sha256:a1d43076a36638ee24520fd6e83c3905ae41bc9850179081df1de2ba3a7afae0"
     # SECURITY: Strictly read-only permissions for the LLM job; posting is
     # isolated in the downstream `post_review` job.
     permissions:
@@ -74,82 +76,113 @@ jobs:
           COMMENT_BODY: "${{ github.event.comment.body }}"
         run: python3 .github/workflows/scripts/gemini_review.py prepare --output .gemini/context.json --command-template .github/workflows/scripts/jax-review.toml --command-output .gemini/commands/jax-review.toml
 
-      - name: "Run Gemini PR review"
-        id: gemini_review
+      - name: "Set up Node.js"
         if: steps.prepare.outputs.should_run == 'true'
-        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: "Install Gemini CLI and pull GitHub MCP image"
+        if: steps.prepare.outputs.should_run == 'true'
+        # Install @google/gemini-cli directly via npm ci against a checked-in
+        # lockfile instead of google-github-actions/run-gemini-cli, which
+        # invokes pnpm/action-setup (not in the jax-ml Actions allowlist).
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/gemini-cli"
+          cp .github/workflows/scripts/gemini-cli/package.json \
+            .github/workflows/scripts/gemini-cli/package-lock.json \
+            "${RUNNER_TEMP}/gemini-cli/"
+          npm --prefix "${RUNNER_TEMP}/gemini-cli" ci --silent --ignore-scripts --omit=optional --no-audit --no-fund
+          "${RUNNER_TEMP}/gemini-cli/node_modules/.bin/gemini" --version
+          docker pull "${GITHUB_MCP_IMAGE}"
+
+      - name: "Run Gemini PR review"
+        if: steps.prepare.outputs.should_run == 'true'
         timeout-minutes: 20
         env:
+          GEMINI_API_KEY: "${{ secrets.GEMINI_API_KEY }}"
           GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GEMINI_DEBUG: "${{ vars.DEBUG == 'true' || runner.debug == '1' }}"
+          GEMINI_MODEL: "${{ vars.GEMINI_MODEL }}"
           GITHUB_TOKEN: "${{ github.token }}"
-        with:
-          gemini_api_key: "${{ secrets.GEMINI_API_KEY }}"
-          gemini_cli_version: "0.73.0"
-          gemini_debug: "${{ vars.DEBUG == 'true' || vars.ACTIONS_STEP_DEBUG == 'true' }}"
-          gemini_model: "${{ vars.GEMINI_MODEL }}"
-          workflow_name: "jax-pr-review"
-          settings: |-
-            {
-              "model": {
-                "maxSessionTurns": 80
-              },
-              "telemetry": {
-                "enabled": false
-              },
-              "mcpServers": {
-                "github": {
-                  "command": "docker",
-                  "args": [
-                    "run",
-                    "-i",
-                    "--rm",
-                    "-e",
-                    "GITHUB_PERSONAL_ACCESS_TOKEN",
-                    "ghcr.io/github/github-mcp-server:v0.27.0@sha256:a1d43076a36638ee24520fd6e83c3905ae41bc9850179081df1de2ba3a7afae0"
-                  ],
-                  "includeTools": [
-                    "get_commit",
-                    "get_file_contents",
-                    "issue_read",
-                    "pull_request_read",
-                    "search_code"
-                  ],
-                  "env": {
-                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
-                  }
-                }
-              },
-              "tools": {
-                "core": [
-                  "read_file",
-                  "glob",
-                  "grep_search",
-                  "list_directory"
+        run: |
+          set -euo pipefail
+          mkdir -p .gemini
+          cat <<'EOF' > .gemini/settings.json
+          {
+            "model": {
+              "maxSessionTurns": 80
+            },
+            "telemetry": {
+              "enabled": false
+            },
+            "mcpServers": {
+              "github": {
+                "command": "docker",
+                "args": [
+                  "run",
+                  "-i",
+                  "--rm",
+                  "--pull=never",
+                  "--read-only",
+                  "--cap-drop=ALL",
+                  "--security-opt=no-new-privileges",
+                  "-e",
+                  "GITHUB_PERSONAL_ACCESS_TOKEN",
+                  "-e",
+                  "GITHUB_READ_ONLY=1",
+                  "${GITHUB_MCP_IMAGE}"
                 ],
-                "allowed": [
-                  "mcp_github_get_commit",
-                  "mcp_github_get_file_contents",
-                  "mcp_github_issue_read",
-                  "mcp_github_pull_request_read",
-                  "mcp_github_search_code"
-                ]
-              },
-              "security": {
-                "environmentVariableRedaction": {
-                  "enabled": true,
-                  "allowed": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+                "includeTools": [
+                  "get_commit",
+                  "get_file_contents",
+                  "issue_read",
+                  "pull_request_read",
+                  "search_code"
+                ],
+                "env": {
+                  "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
                 }
               }
+            },
+            "tools": {
+              "core": [
+                "read_file",
+                "glob",
+                "grep_search",
+                "list_directory"
+              ],
+              "allowed": [
+                "mcp_github_get_commit",
+                "mcp_github_get_file_contents",
+                "mcp_github_issue_read",
+                "mcp_github_pull_request_read",
+                "mcp_github_search_code"
+              ]
+            },
+            "security": {
+              "environmentVariableRedaction": {
+                "enabled": true,
+                "allowed": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+              }
             }
-          # Named `/jax-review` rather than `/gemini-review` so run-gemini-cli's
-          # bundled commands do not overwrite `.gemini/commands/jax-review.toml`.
-          prompt: "/jax-review"
+          }
+          EOF
+
+          args=(--approval-mode default --output-format json)
+          if [[ -n "${GEMINI_MODEL:-}" ]]; then
+            args+=(--model="${GEMINI_MODEL}")
+          fi
+          if [[ "${GEMINI_DEBUG:-}" == "true" ]]; then
+            args+=(--debug)
+          fi
+          "${RUNNER_TEMP}/gemini-cli/node_modules/.bin/gemini" "${args[@]}" \
+            --prompt "/jax-review" < /dev/null > "${RUNNER_TEMP}/gemini_stdout.json"
 
       - name: "Extract and validate review JSON"
         if: steps.prepare.outputs.should_run == 'true'
-        env:
-          GEMINI_SUMMARY: "${{ steps.gemini_review.outputs.summary }}"
-        run: python3 .github/workflows/scripts/gemini_review.py extract --stdout-log gemini-artifacts/stdout.log --output "${RUNNER_TEMP}/review_payload.json"
+        run: python3 .github/workflows/scripts/gemini_review.py extract --stdout-log "${RUNNER_TEMP}/gemini_stdout.json" --output "${RUNNER_TEMP}/review_payload.json"
 
       - name: "Upload validated review payload"
         if: steps.prepare.outputs.should_run == 'true'

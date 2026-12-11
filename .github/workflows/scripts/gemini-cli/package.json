@@ -1,0 +1,7 @@
+{
+  "name": "jax-gemini-review",
+  "private": true,
+  "dependencies": {
+    "@google/gemini-cli": "0.73.0"
+  }
+}
