@@ -29,6 +29,7 @@ import jax
 from jax._src import config
 from jax._src import deprecations
 from jax._src import test_util as jtu
+from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
 from jax._src.pallas.mosaic.interpret import race_detection_state
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
@@ -2287,6 +2288,69 @@ class InterpretTest(jtu.JaxTestCase):
 
     with self.assertRaisesRegex(ValueError, 'collective_id has to be specified'):
       _run(untagged_kernel)
+
+  def test_force_tpu_interpret_mode_delayed_lookup(self):
+    def pallas_call_kernel(x_ref, o_ref):
+      o_ref[0] = x_ref[0] + 1.0
+
+    # Construct callables outside force_tpu_interpret_mode so we verify the
+    # context manager is consulted at trace/call time, not construction time.
+    pallas_call_fn = pl.pallas_call(
+        pallas_call_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    def decorated_kernel_fn(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    def partial_copy_kernel(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    direct_kernel_fn = pl.kernel(
+        partial_copy_kernel,
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    mpmd_fn = mpmd.mpmd_map(
+        [(mesh, partial_copy_kernel)],
+        out_types=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    x = jnp.ones((8, 128), jnp.float32)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='zero')
+    ):
+      y_pallas_zero = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_zero = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_zero = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_zero = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_zero[0], x[0] + 1.0)
+    np.testing.assert_allclose(y_pallas_zero[1:], 0.0)
+    for y_zero in (y_dec_zero, y_dir_zero, y_mpmd_zero):
+      np.testing.assert_allclose(y_zero[0], x[0])
+      np.testing.assert_allclose(y_zero[1:], 0.0)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='nan')
+    ):
+      y_pallas_nan = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_nan = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_nan = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_nan = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_nan[0], x[0] + 1.0)
+    self.assertTrue(np.all(np.isnan(y_pallas_nan[1:])))
+    for y_nan in (y_dec_nan, y_dir_nan, y_mpmd_nan):
+      np.testing.assert_allclose(y_nan[0], x[0])
+      self.assertTrue(np.all(np.isnan(y_nan[1:])))
 
 
 if __name__ == '__main__':
