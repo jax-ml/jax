@@ -87,6 +87,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     or outside the support boundaries.
   * Fixed second-order differentiation of {func}`jax.scipy.special.erfcx` on
     non-scalar arrays.
+  * {func}`jax.scipy.special.gammainc`, {func}`jax.scipy.special.gammaincc`
+    and {func}`jax.lax.igamma` now support second-order differentiation with
+    respect to `a`, which previously raised `NotImplementedError`
+    ({jax-issue}`#7922`).
   * Fixed {func}`jax.scipy.signal.stft`, {func}`jax.scipy.signal.csd` and
     {func}`jax.scipy.signal.welch` passing transposed segments to a callable
     `detrend`, which produced incorrect results; segments are now passed in the

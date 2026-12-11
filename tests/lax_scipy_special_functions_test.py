@@ -763,6 +763,48 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     )
     self._CompileAndCheck(lsp_special.gammaincc, args_maker, rtol=rtol)
 
+  def testGammaIncSecondDerivatives(self):
+    # Reference values of d^2 P / da^2 and d^2 P / da dx for the regularized
+    # lower incomplete gamma function P(a, x), computed with mpmath at 60
+    # digits. The points cover the series (x <= 1 or x <= a), the continued
+    # fraction just above and well above the switch at x = a, and both tails.
+    a, x, expected_daa, expected_dax = np.array([
+      (0.5, 0.2, 1.0339378610953088, 3.6571510051209422e-1),
+      (2.5, 1.7, 1.0987928786794805e-1, -5.2552953867049239e-2),
+      (3.0, 2.0, 9.884154888754006e-2, -6.2156018702241303e-2),
+      (10.0, 4.0, 7.5954923269055876e-3, -1.145104371456122e-2),
+      (0.9, 1.25, -9.7058417286004267e-2, 2.5643908723694693e-1),
+      (10.0, 12.0, -1.7784975160056712e-2, 2.0369359936792492e-2),
+      (50.0, 55.0, -4.0659533956321661e-3, 4.2665634107222038e-3),
+      (1.5, 6.0, -2.0147495464398058e-2, 1.2025623379113013e-2),
+      (0.2, 5.0, -8.3568798887557538e-3, 2.7939096034018544e-3),
+      (3.0, 30.0, -2.6647149080755402e-10, 1.0436424682858885e-10),
+      (20.0, 60.0, -8.0368383917504929e-10, 4.9295491247195672e-10),
+      (100.0, 80.0, 9.8327715433170249e-4, -1.0741682057646815e-3),
+    ]).T
+    dtype = dtypes.default_float_dtype()
+    a, x = a.astype(dtype), x.astype(dtype)
+    rtol = 1e-3 if jtu.test_device_matches(["tpu"]) else {
+        np.float32: 1e-4, np.float64: 1e-11}
+    for op, sign in [(lsp_special.gammainc, 1), (lsp_special.gammaincc, -1)]:
+      grad_a = jax.grad(lambda a, x: op(a, x).sum())
+      daa = jax.jit(jax.grad(lambda a, x: grad_a(a, x).sum()))(a, x)
+      dax = jax.jit(jax.grad(lambda a, x: grad_a(a, x).sum(), argnums=1))(a, x)
+      self.assertAllClose(daa, (sign * expected_daa).astype(dtype), rtol=rtol)
+      self.assertAllClose(dax, (sign * expected_dax).astype(dtype), rtol=rtol)
+
+  @parameterized.parameters("gammainc", "gammaincc")
+  def testGammaIncSecondDerivativesAgainstFiniteDifferences(self, op):
+    if dtypes.default_float_dtype() != np.float64:
+      # Finite differences of lower precision JVPs are too noisy for order 2.
+      self.skipTest("Test requires float64.")
+    lax_op = getattr(lsp_special, op)
+    # Points on both branches and on both sides of the switch at x = a.
+    a = jnp.array([0.5, 2.5, 3.0, 10.0, 10.0, 10.0, 1.5, 3.0])
+    x = jnp.array([0.2, 1.7, 4.5, 4.0, 9.8, 10.3, 6.0, 30.0])
+    jtu.check_grads(lax_op, (a, x), order=2, modes=["fwd", "rev"],
+                    atol=1e-6, rtol=1e-6, eps=1e-4)
+
   @jtu.sample_product(
       op=["gammaincinv", "gammainccinv"],
       dtype=jtu.dtypes.floating,
