@@ -3728,10 +3728,16 @@ def _split_lowering_rule(
   return outs
 
 
-@register_lowering_rule(lax.iota_p)
+@register_lowering_rule(
+    lax.iota_p,
+    kernel_types=(tpu_core.CoreType.TC, tpu_core.CoreType.SC_VECTOR_SUBCORE),
+)
 def _iota_lowering_rule(ctx: LoweringRuleContext, dtype, shape, dimension,
                         sharding):
-  if len(shape) == 1:
+  if (
+      ctx.lowering_context.kernel_type == tpu_core.CoreType.TC
+      and len(shape) == 1
+  ):
     if dimension != 0:
       raise ValueError("Dimension must be 0 for 1D iota.")
     def _1d_iota_helper():

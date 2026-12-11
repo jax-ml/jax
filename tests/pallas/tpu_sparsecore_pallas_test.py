@@ -1663,15 +1663,23 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       kernel_indivisible(x)
 
-  def test_iota(self):
-    key = jax.random.key(42)
-    x = jax.random.randint(key, [self.num_lanes], 0, 100)
+  @parameterized.product(
+      (
+          dict(shape=(64,), dimension=0),
+          dict(shape=(4, 64), dimension=0),
+          dict(shape=(4, 64), dimension=1),
+          dict(shape=(2, 3, 16), dimension=1),
+      ),
+      dtype=(jnp.int32, jnp.uint32),
+  )
+  def test_iota(self, shape, dimension, dtype):
+    @self.vector_subcore_kernel(out_shape=jax.ShapeDtypeStruct(shape, dtype))
+    def kernel(o_ref):
+      o_ref[...] = lax.broadcasted_iota(dtype, shape, dimension)
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, o_ref):
-      o_ref[...] = jnp.arange(self.num_lanes) + x_ref[...]
-
-    np.testing.assert_array_equal(kernel(x), x + np.arange(self.num_lanes))
+    np.testing.assert_array_equal(
+        kernel(), lax.broadcasted_iota(dtype, shape, dimension)
+    )
 
   def test_write_to_transformed_ref(self):
     x = jnp.arange(2 * self.num_lanes)
