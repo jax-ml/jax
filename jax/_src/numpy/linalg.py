@@ -1095,8 +1095,9 @@ def _pinv(a: ArrayLike, rtol: ArrayLike | None = None, hermitian: bool = False) 
     return array_creation.empty(arr.shape[:-2] + (n, m), arr.dtype)
   arr = ufuncs.conj(arr)
   if rtol is None:
-    max_rows_cols = max(arr.shape[-2:])
-    rtol = 10. * max_rows_cols * jnp.array(jnp.finfo(arr.dtype).eps)
+    finfo = jnp.finfo(arr.dtype)
+    max_rows_cols = jnp.asarray(core.max_dim(m, n), dtype=finfo.dtype)
+    rtol = 10. * max_rows_cols * finfo.eps
   rtol = jnp.asarray(rtol)
   u, s, vh = svd(arr, full_matrices=False, hermitian=hermitian)
   # Singular values less than or equal to ``rtol * largest_singular_value``
@@ -1524,7 +1525,8 @@ def _lstsq(a: ArrayLike, b: ArrayLike, rcond: Array | float | None, *,
     x = array_creation.zeros((n, *b.shape[1:]), dtype=a.dtype)
   else:
     if rcond is None:
-      rcond = float(jnp.finfo(dtype).eps) * max(n, m)
+      finfo = jnp.finfo(dtype)
+      rcond = finfo.eps * jnp.asarray(core.max_dim(m, n), dtype=finfo.dtype)
     else:
       rcond = jnp.where(rcond < 0, jnp.finfo(dtype).eps, rcond)
     u, s, vt = svd(a, full_matrices=False)
