@@ -552,8 +552,11 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     b = rng.randn(5)
     jax.jacrev(f)(b)  # doesn't crash
 
-  @jtu.sample_product(solver=['cg', 'gmres', 'bicgstab'])
-  def test_reverse_mode_through_custom_root(self, solver):
+  @jtu.sample_product(
+      solver=['cg', 'gmres', 'bicgstab'],
+      explicit_x0=[False, True],
+  )
+  def test_reverse_mode_through_custom_root(self, solver, explicit_x0):
     # See https://github.com/jax-ml/jax/issues/33872
     isolve = getattr(jax.scipy.sparse.linalg, solver)
     rng = np.random.RandomState(0)
@@ -563,7 +566,8 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     def linear_solve(a, b):
       f = lambda y: matmul_high_precision(a, y) - b
       solution = jnp.linalg.solve(a, b)
-      tangent_solve = lambda g, y: isolve(g, y)[0]
+      x0 = jnp.zeros_like(b) if explicit_x0 else None
+      tangent_solve = lambda g, y: isolve(g, y, x0=x0)[0]
       return lax.custom_root(f, jnp.zeros_like(b), lambda _, __: solution,
                              tangent_solve)
 
@@ -571,6 +575,15 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     expected = jax.grad(loss(jnp.linalg.solve), (0, 1))(a, b)
     actual = jax.grad(loss(linear_solve), (0, 1))(a, b)
     self.assertAllClose(expected, actual, rtol=1e-4, atol=1e-4)
+
+  def test_gmres_grad_zero_cotangent_with_x0(self):
+    A = np.array([[2.0, 1.0], [0.0, 3.0]], dtype=np.float32)
+    x0 = np.ones(2, dtype=np.float32)
+    solve = lambda b: jax.scipy.sparse.linalg.gmres(
+        A, b, x0=x0, solve_method='incremental')[0]
+    _, vjp = jax.vjp(solve, np.ones(2, dtype=np.float32))
+    (actual,) = vjp(jnp.zeros(2, dtype=np.float32))
+    self.assertAllClose(actual, np.zeros(2, dtype=np.float32), atol=1e-5)
 
 
 if __name__ == "__main__":

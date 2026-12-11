@@ -138,8 +138,6 @@ def _ldexp_tree(tree, exp):
 
 
 def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
-  if x0 is None:
-    x0 = tree_map(jnp.zeros_like, b)
   # Rescale by a power of two so inner products do not underflow or overflow
   # for extreme right-hand side or initial-guess magnitudes (e.g. reverse-mode
   # cotangents), while keeping normal-range arithmetic bitwise identical.
@@ -198,8 +196,6 @@ def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
 # aliases for working with pytrees
 
 def _bicgstab_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
-  if x0 is None:
-    x0 = tree_map(jnp.zeros_like, b)
 
   # tolerance handling uses the "non-legacy" behavior of scipy.sparse.linalg.bicgstab
   bs = _vdot_real_tree(b, b)
@@ -252,10 +248,12 @@ def _shapes(pytree):
 
 def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
             maxiter=None, M=None, check_symmetric=False):
-  # The solves must not close over values computed from `b` (such as a default
-  # x0), or custom_linear_solve cannot be transposed with respect to `b`. A
-  # default x0 is therefore built inside each solve.
-  b, x0 = api.device_put((b, x0))
+  if x0 is None:
+    x0 = tree_map(jnp.zeros_like, b)
+
+  # Separate calls keep x0 independent of b under jax.linear_transpose.
+  b = api.device_put(b)
+  x0 = api.device_put(x0)
 
   if maxiter is None:
     size = sum(bi.size for bi in tree_leaves(b))
@@ -266,22 +264,21 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
   A = _normalize_matvec(A)
   M = _normalize_matvec(M)
 
-  if x0 is not None:
-    if tree_structure(x0) != tree_structure(b):
-      raise ValueError(
-          'x0 and b must have matching tree structure: '
-          f'{tree_structure(x0)} vs {tree_structure(b)}')
+  if tree_structure(x0) != tree_structure(b):
+    raise ValueError(
+        'x0 and b must have matching tree structure: '
+        f'{tree_structure(x0)} vs {tree_structure(b)}')
 
-    if _shapes(x0) != _shapes(b):
-      raise ValueError(
-          'arrays in x0 and b must have matching shapes: '
-          f'{_shapes(x0)} vs {_shapes(b)}')
+  if _shapes(x0) != _shapes(b):
+    raise ValueError(
+        'arrays in x0 and b must have matching shapes: '
+        f'{_shapes(x0)} vs {_shapes(b)}')
 
   isolve_solve = partial(
       _isolve_solve, x0=x0, tol=tol, atol=atol, maxiter=maxiter, M=M)
   transpose_solve = partial(
       _isolve_solve,
-      x0=None,
+      x0=tree_map(jnp.zeros_like, x0),
       tol=tol,
       atol=atol,
       maxiter=maxiter,
@@ -732,19 +729,23 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
   jax.lax.custom_linear_solve
   """
 
+  if x0 is None:
+    x0 = tree_map(jnp.zeros_like, b)
   if M is None:
     M = _identity
   A = _normalize_matvec(A)
   M = _normalize_matvec(M)
 
-  b, x0 = api.device_put((b, x0))
+  # Separate calls keep x0 independent of b under jax.linear_transpose.
+  b = api.device_put(b)
+  x0 = api.device_put(x0)
   size = sum(bi.size for bi in tree_leaves(b))
 
   if maxiter is None:
     maxiter = 10 * size  # copied from scipy
   restart = min(restart, size)
 
-  if x0 is not None and tree_structure(x0) != tree_structure(b):
+  if tree_structure(x0) != tree_structure(b):
     raise ValueError(
         'x0 and b must have matching tree structure: '
         f'{tree_structure(x0)} vs {tree_structure(b)}')
@@ -757,14 +758,16 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
     raise ValueError(f"invalid solve_method {solve_method}, must be either "
                      "'incremental' or 'batched'")
 
-  # As in _isolve, the solve computes the default x0 and the tolerances from
-  # its own right-hand side, so that it can be transposed with respect to `b`.
+  # Tolerances are computed from each solve's own right-hand side so that the
+  # solve can be transposed with respect to `b`.
   def _solve(A, b):
-    x0_ = tree_map(jnp.zeros_like, b) if x0 is None else x0
     b_norm = _norm(b)
-    atol_ = jnp.maximum(tol * b_norm, atol)
-    ptol = _norm(M(b)) * jnp.minimum(1.0, atol_ / b_norm)
-    return _gmres_solve(A, b, x0_, atol_, ptol, restart, maxiter, M,
+    solve_atol = jnp.maximum(tol * b_norm, atol)
+    safe_b_norm = jnp.where(b_norm == 0, 1, b_norm)
+    ptol = jnp.where(
+        b_norm == 0, 0,
+        _norm(M(b)) * jnp.minimum(1.0, solve_atol / safe_b_norm))
+    return _gmres_solve(A, b, x0, solve_atol, ptol, restart, maxiter, M,
                         gmres_func)
   x = lax.custom_linear_solve(A, b, solve=_solve, transpose_solve=_solve)
 
