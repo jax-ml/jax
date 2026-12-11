@@ -121,7 +121,11 @@ NB_MODULE(_lapack, m) {
              schur::ComputationMode::kComputeSchurVectors);
   nb::enum_<schur::Sort>(schur, "Sort")
       .value("kNoSortEigenvalues", schur::Sort::kNoSortEigenvalues)
-      .value("kSortEigenvalues", schur::Sort::kSortEigenvalues);
+      .value("kSortEigenvalues", schur::Sort::kSortEigenvalues)
+      .value("kSortLeftHalfPlane", schur::Sort::kSortLeftHalfPlane)
+      .value("kSortRightHalfPlane", schur::Sort::kSortRightHalfPlane)
+      .value("kSortInsideUnitCircle", schur::Sort::kSortInsideUnitCircle)
+      .value("kSortOutsideUnitCircle", schur::Sort::kSortOutsideUnitCircle);
 }
 
 }  // namespace

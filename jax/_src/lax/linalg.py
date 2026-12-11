@@ -44,6 +44,7 @@ from jax._src.lib import cuda_versions
 from jax._src.lib import gpu_linalg
 from jax._src.lib import gpu_solver
 from jax._src.lib import gpu_sparse
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import lapack
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import chlo
@@ -467,8 +468,8 @@ def schur(
     *,
     compute_schur_vectors: bool = True,
     sort_eig_vals: bool = False,
-    select_callable: Callable[..., Any] | None = None,
-) -> tuple[Array, Array]:
+    select_callable: Callable[..., Any] | str | None = None,
+) -> tuple[Array, ...]:
   r"""Schur decomposition.
 
   Only implemented on CPU.
@@ -484,13 +485,24 @@ def schur(
     x: A batch of square matrices with shape ``[..., m, m]``.
     compute_schur_vectors: If ``True``, compute the Schur vectors :math:`Q`,
       otherwise only :math:`U` is computed.
-    sort_eig_vals: Unused.
-    select_callable: Unused.
+    sort_eig_vals: If ``True``, reorder the decomposition so that the
+      eigenvalues selected by ``select_callable`` come first on the diagonal of
+      :math:`U`.
+    select_callable: The eigenvalues to put first when ``sort_eig_vals=True``.
+      One of ``'lhp'`` (real part < 0), ``'rhp'`` (real part >= 0), ``'iuc'``
+      (absolute value <= 1) or ``'ouc'`` (absolute value > 1), as for the
+      ``sort`` argument of :func:`scipy.linalg.schur`. Arbitrary callables are
+      not supported.
 
   Returns:
     A pair of arrays ``U, Q``, if ``compute_schur_vectors=True``, otherwise
-    only ``U`` is returned.
+    only ``U`` is returned. If ``sort_eig_vals=True``, the number of selected
+    eigenvalues is returned as well, as an ``int32`` array.
   """
+  if sort_eig_vals and select_callable not in _schur_select_options:
+    raise NotImplementedError(
+        "schur with sort_eig_vals=True requires select_callable to be one of "
+        f"{_schur_select_options}, got {select_callable=}.")
   return schur_p.bind(
       x,
       compute_schur_vectors=compute_schur_vectors,
@@ -2280,21 +2292,34 @@ mlir.register_lowering(qr_p, mlir.lower_fun(_qr_lowering))
 
 # Schur Decomposition
 
-def _schur_shape_rule(shape, *, compute_schur_vectors, **_):
+_schur_select_options = ('lhp', 'rhp', 'iuc', 'ouc')
+
+def _schur_shape_rule(shape, *, compute_schur_vectors, sort_eig_vals, **_):
   if shape[0] != shape[1]:
     raise ValueError(
         f"The input to schur must be a square matrix. Got shape {shape}.")
-  return (shape, shape) if compute_schur_vectors else (shape,)
+  shapes = (shape, shape) if compute_schur_vectors else (shape,)
+  return shapes + ((),) if sort_eig_vals else shapes
 
-def _schur_dtype_rule(dtype, *, compute_schur_vectors, **_):
-  return (dtype, dtype) if compute_schur_vectors else (dtype,)
+def _schur_dtype_rule(dtype, *, compute_schur_vectors, sort_eig_vals, **_):
+  dtypes_ = (dtype, dtype) if compute_schur_vectors else (dtype,)
+  return dtypes_ + (np.dtype(np.int32),) if sort_eig_vals else dtypes_
 
 def _schur_cpu_lowering(ctx, operand, *, compute_schur_vectors, sort_eig_vals,
                         select_callable):
-  del select_callable  # unused
   if sort_eig_vals:
-    raise NotImplementedError(
-        "The sort feature of LAPACK's gees routine is not implemented.")
+    if jaxlib_extension_version < 539:
+      raise NotImplementedError(
+          "Sorting the eigenvalues in schur requires jaxlib_extension_version "
+          f">= 539, got {jaxlib_extension_version}.")
+    sort = {
+        'lhp': lapack.schur.Sort.kSortLeftHalfPlane,
+        'rhp': lapack.schur.Sort.kSortRightHalfPlane,
+        'iuc': lapack.schur.Sort.kSortInsideUnitCircle,
+        'ouc': lapack.schur.Sort.kSortOutsideUnitCircle,
+    }[select_callable]
+  else:
+    sort = lapack.schur.Sort.kNoSortEigenvalues
 
   operand_aval, = ctx.avals_in
   batch_dims = operand_aval.shape[:-2]
@@ -2316,9 +2341,8 @@ def _schur_cpu_lowering(ctx, operand, *, compute_schur_vectors, sort_eig_vals,
   )
   rule = _linalg_ffi_lowering(target_name, avals_out=avals_out,
                               operand_output_aliases={0: 0})
-  schur_form, schur_vectors, *_, info = rule(
-      ctx, operand, mode=_enum_attr(mode),
-      sort=_enum_attr(lapack.schur.Sort.kNoSortEigenvalues))
+  schur_form, schur_vectors, *_, selected, info = rule(
+      ctx, operand, mode=_enum_attr(mode), sort=_enum_attr(sort))
 
   ok = mlir.compare_hlo(
       info, mlir.full_like_aval(ctx, 0, ShapedArray(batch_dims, np.dtype(np.int32))),
@@ -2331,6 +2355,8 @@ def _schur_cpu_lowering(ctx, operand, *, compute_schur_vectors, sort_eig_vals,
     schur_vectors = _replace_not_ok_with_nan(ctx, batch_dims, ok, schur_vectors,
                                              ctx.avals_out[1])
     output.append(schur_vectors)
+  if sort_eig_vals:
+    output.append(selected)
 
   return output
 
