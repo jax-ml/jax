@@ -98,6 +98,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     reverse mode when used as the tangent solve of {func}`jax.lax.custom_root`
     or inside a {func}`jax.custom_jvp` rule, which previously raised
     `NotImplementedError` ({jax-issue}`#33872`, {jax-issue}`#5309`).
+  * Improved the tails of {func}`jax.scipy.stats.gumbel_r.sf`,
+    {func}`jax.scipy.stats.gumbel_l.logcdf` and
+    {func}`jax.scipy.stats.gumbel_r.logsf`. The first returned `0` instead of a
+    small positive value where `1 - exp(-exp(-z))` rounds to zero, and the
+    other two returned `-inf` in the far tail. Their gradients no
+    longer contain `nan` in the tails.
 
 ## JAX 0.12.1 (November 18, 2026)
 
