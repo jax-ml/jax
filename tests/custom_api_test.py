@@ -4293,6 +4293,28 @@ class CustomVJPTest(jtu.JaxTestCase):
       g = jax.jit(lambda x: f(x, y))
       self.assertAllClose(jax.grad(g)(3.0), 2.0, check_dtypes=False)
 
+  def test_constant_array_residual_in_bwd(self):
+    @jax.custom_vjp
+    def f(x):
+      return x
+
+    def f_fwd(x):
+      mask = jnp.array(np.array([[1, 2], [3, 4]], dtype=np.int32),
+                       dtype=jnp.int32)
+      return x, mask
+
+    def f_bwd(mask, g):
+      self.assertIsInstance(mask, jax.Array)
+      def body(i, acc):
+        return acc + g * mask[i, 0].astype(g.dtype)
+      return (jax.lax.fori_loop(0, 2, body, jnp.zeros_like(g)),)
+
+    f.defvjp(f_fwd, f_bwd)
+
+    self.assertAllClose(jax.grad(jax.jit(f))(3.0), 4.0, check_dtypes=False)
+    self.assertAllClose(jax.jit(jax.grad(jax.jit(f)))(3.0), 4.0,
+                        check_dtypes=False)
+
 @jtu.with_config(jax_custom_vjp3=True)
 class CustomVJP3Test(CustomVJPTest):
 

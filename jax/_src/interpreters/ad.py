@@ -188,9 +188,20 @@ def _linearize_jaxpr(
   tangent_jaxpr, tangent_consts = tangent_trace.to_jaxpr(
       out_tangents, dbg.with_unknown_names(), source_info)
   tangent_trace.invalidate()
-  # TODO non-residual consts..., check tracers!
   tangent_jaxpr, tangent_consts = _dce_consts(tangent_jaxpr, tangent_consts)
   tangent_jaxpr = pe.convert_constvars_jaxpr(tangent_jaxpr)
+  # Keep concrete constants introduced during linearization (e.g. closed over
+  # by a JVP rule) attached to tangent_jaxpr rather than routing them through
+  # fwd_jaxpr as residuals.
+  jaxpr_const_ids = {id(x) for x in jaxpr.consts}
+  is_res = tuple(
+      isinstance(c, Tracer) or isinstance(typeof(c), AbstractRef)
+      or id(c) in jaxpr_const_ids
+      for c in tangent_consts)
+  if not all(is_res):
+    non_res_consts, tangent_consts = partition_list(is_res, tangent_consts)
+    tangent_jaxpr = pe.move_envvars(
+        tangent_jaxpr, is_res).with_consts(non_res_consts)
 
   fwd_inputs = (*jaxpr.consts, *in_primals)
   id_map = {id(x):i for i, (x,a) in enumerate(zip(fwd_inputs, allow_fwds)) if a}
@@ -1202,6 +1213,10 @@ def _custom_lin_transpose_fancy(cts_out, *invals, num_res,
                                 bwd: lu.WrappedFun, out_avals,
                                 symbolic_zeros, in_zeros):
   res, accums = split_list(invals, [num_res])
+  res = [core.stage_p.bind(x)
+         if not isinstance(x, core.Array) and type(x) in core.literalable_types
+         and not core.is_literalable(x)
+         else x for x in res]
   cts_out = map(replace_internal_symbolic_zeros, cts_out)
   with source_info_util.extend_traceback(), source_info_util.TracebackScope():
     if not bwd.transforms and isinstance(bwd.f, CustomBwdWithAccums):
