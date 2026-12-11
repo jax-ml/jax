@@ -636,7 +636,9 @@ absl::Status LowerBlockToThunkProtos(
         *ck->mutable_block_dims() = kt.launch_dimensions().block_counts();
         *ck->mutable_thread_dims() =
             kt.launch_dimensions().thread_counts_per_block();
-        if (kt.has_cluster_dim()) {
+        if (kt.launch_dimensions().has_cluster_dims()) {
+          *ck->mutable_cluster_dim() = kt.launch_dimensions().cluster_dims();
+        } else if (kt.has_cluster_dim()) {
           *ck->mutable_cluster_dim() = kt.cluster_dim();
         }
         ck->set_shared_memory_bytes(kt.shmem_bytes());

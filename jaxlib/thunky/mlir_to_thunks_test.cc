@@ -37,6 +37,7 @@ limitations under the License.
 #include "jaxlib/thunky/mlir_to_proto.h"
 #include "jaxlib/thunky/proto_to_thunks.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_group_thunk.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
@@ -54,6 +55,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -485,6 +487,106 @@ TEST_F(MlirToThunksTest, LowersCallThunkProto) {
   const ThunkSequence& thunks = *status_or_thunks;
   ASSERT_EQ(thunks.size(), 1);
   EXPECT_EQ(thunks[0]->kind(), Thunk::kMemzero);
+}
+
+TEST_F(MlirToThunksTest,
+       LowersCallThunkProtoKernelWithLaunchDimensionsClusterDims) {
+  BufferAllocation alloc0(0, 64, 0);
+  BufferAllocation::Slice slice0(&alloc0, 0, 64);
+
+  LaunchDimensions expected_dims(se::BlockDim(16, 1, 1),
+                                 se::ThreadDim(128, 1, 1),
+                                 se::ClusterDim(2, 1, 1));
+  ThunkProto proto;
+  auto* kernel_proto = proto.mutable_kernel_thunk();
+  ASSERT_OK_AND_ASSIGN(*kernel_proto->add_args(), slice0.ToProto());
+  *kernel_proto->add_args_shape() = ShapeUtil::MakeShape(U8, {64}).ToProto();
+  kernel_proto->add_written(true);
+  kernel_proto->set_kernel_name("clustered_kernel");
+  *kernel_proto->mutable_launch_dimensions() = expected_dims.ToProto();
+
+  std::string escaped_proto;
+  llvm::raw_string_ostream os(escaped_proto);
+  llvm::printEscapedString(proto.SerializeAsString(), os);
+
+  std::string module_str = absl::StrFormat(
+      R"mlir(
+    module {
+      func.func @main(%%arg0: !thunky.buffer<64>) {
+        thunky.call_thunk_proto %%arg0 : !thunky.buffer<64> name = "clustered_kernel" <{
+          thunk_proto = "%s",
+          asm_text = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry clustered_kernel(.param .u64 p0) { ret; }",
+          binary = ""
+        }>
+        return
+      }
+    }
+  )mlir",
+      escaped_proto);
+
+  auto module = ParseModule(module_str);
+  ASSERT_TRUE(module);
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, LowerThunkyModuleToThunkSequence(
+                                                 *module, {slice0}, {}, []() {
+                                                   return Thunk::ThunkInfo();
+                                                 }));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* custom_kernel_thunk =
+      dynamic_cast<const CustomKernelThunk*>(thunks[0].get());
+  ASSERT_NE(custom_kernel_thunk, nullptr);
+  EXPECT_EQ(custom_kernel_thunk->launch_dimensions(), expected_dims);
+}
+
+TEST_F(MlirToThunksTest, LowersCallThunkProtoKernelWithLegacyClusterDim) {
+  BufferAllocation alloc0(0, 64, 0);
+  BufferAllocation::Slice slice0(&alloc0, 0, 64);
+
+  LaunchDimensions dims_without_cluster(se::BlockDim(16, 1, 1),
+                                        se::ThreadDim(128, 1, 1));
+  se::ClusterDim legacy_cluster_dim(2, 1, 1);
+  ThunkProto proto;
+  auto* kernel_proto = proto.mutable_kernel_thunk();
+  ASSERT_OK_AND_ASSIGN(*kernel_proto->add_args(), slice0.ToProto());
+  *kernel_proto->add_args_shape() = ShapeUtil::MakeShape(U8, {64}).ToProto();
+  kernel_proto->add_written(true);
+  kernel_proto->set_kernel_name("legacy_clustered_kernel");
+  *kernel_proto->mutable_launch_dimensions() = dims_without_cluster.ToProto();
+  *kernel_proto->mutable_cluster_dim() = legacy_cluster_dim.ToProto();
+
+  std::string escaped_proto;
+  llvm::raw_string_ostream os(escaped_proto);
+  llvm::printEscapedString(proto.SerializeAsString(), os);
+
+  std::string module_str = absl::StrFormat(
+      R"mlir(
+    module {
+      func.func @main(%%arg0: !thunky.buffer<64>) {
+        thunky.call_thunk_proto %%arg0 : !thunky.buffer<64> name = "legacy_clustered_kernel" <{
+          thunk_proto = "%s",
+          asm_text = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry legacy_clustered_kernel(.param .u64 p0) { ret; }",
+          binary = ""
+        }>
+        return
+      }
+    }
+  )mlir",
+      escaped_proto);
+
+  auto module = ParseModule(module_str);
+  ASSERT_TRUE(module);
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, LowerThunkyModuleToThunkSequence(
+                                                 *module, {slice0}, {}, []() {
+                                                   return Thunk::ThunkInfo();
+                                                 }));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* custom_kernel_thunk =
+      dynamic_cast<const CustomKernelThunk*>(thunks[0].get());
+  ASSERT_NE(custom_kernel_thunk, nullptr);
+  EXPECT_EQ(custom_kernel_thunk->launch_dimensions(),
+            LaunchDimensions(se::BlockDim(16, 1, 1), se::ThreadDim(128, 1, 1),
+                             legacy_cluster_dim));
 }
 
 TEST_F(MlirToThunksTest, RoundTripsMlirThroughProto) {
