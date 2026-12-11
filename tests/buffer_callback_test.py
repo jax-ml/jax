@@ -110,11 +110,16 @@ class BufferCallbackTest(jtu.JaxTestCase):
   @jtu.run_on_devices("gpu")
   @jtu.skip_on_devices("oneapi")
   def test_cuda_array_interface(self, dtype, command_buffer_compatible):
+    expected_device_type = (
+        DLDeviceType.kDLROCM if jtu.is_device_rocm() else DLDeviceType.kDLCUDA
+    )
 
     def callback(ctx, out, arg):
       ctx.stream  # doesn't crash
 
       self.assertEqual(ctx.stage, buffer_callback.ExecutionStage.EXECUTE)
+      self.assertEqual(arg.__dlpack_device__()[0], expected_device_type)
+      self.assertEqual(out.__dlpack_device__()[0], expected_device_type)
       self.assertEqual(ctx.device_ordinal, out.__dlpack_device__()[1])
       self.assertEqual(arg.shape, shape)
       self.assertEqual(arg.dtype, dtype)
@@ -142,6 +147,42 @@ class BufferCallbackTest(jtu.JaxTestCase):
     # around, add a test that checks that the Python callback is only executed
     # once.
     jax.block_until_ready(fun(data))
+
+  @parameterized.parameters([True, False])
+  @jtu.run_on_devices("gpu")
+  def test_gpu_dlpack_device(self, command_buffer_compatible):
+    if jtu.is_device_rocm():
+      expected_device_type = DLDeviceType.kDLROCM
+    elif jtu.is_device_oneapi():
+      expected_device_type = DLDeviceType.kDLOneAPI
+    else:
+      expected_device_type = DLDeviceType.kDLCUDA
+
+    def callback(ctx, out, arg):
+      expected = (expected_device_type, ctx.device_ordinal)
+      self.assertEqual(arg.__dlpack_device__(), expected)
+      self.assertEqual(out.__dlpack_device__(), expected)
+
+    data = np.ones((2, 3), dtype=np.float32)
+    fun = buffer_callback.buffer_callback(
+        callback, jax.ShapeDtypeStruct.like(data),
+        command_buffer_compatible=command_buffer_compatible,
+    )
+    jax.block_until_ready(fun(data))
+
+  def test_callback_exception(self):
+    def callback(ctx, out, arg):
+      del ctx, out, arg
+      raise ValueError("boom from buffer_callback")
+
+    data = np.ones((2,), dtype=np.float32)
+    fun = buffer_callback.buffer_callback(
+        callback, jax.ShapeDtypeStruct.like(data)
+    )
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError, "boom from buffer_callback"
+    ):
+      jax.block_until_ready(fun(data))
 
   @parameterized.parameters([
       "sequential", "sequential_unrolled", "expand_dims", "broadcast_all"

@@ -34,9 +34,7 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
-#include "include/dlpack/dlpack.h"
 #include "nanobind/nanobind.h"
-#include "jaxlib/ffi.h"
 #include "jaxlib/free_threading.h"
 #include "jaxlib/gpu/gpu_kernel_helpers.h"
 #include "jaxlib/gpu/vendor.h"
@@ -293,50 +291,6 @@ XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
                          absl::AsciiStrToUpper(JAX_GPU_PLUGIN_NAME),
                          {.instantiate = kGpuTransposePlanCacheInstantiate,
                           .execute = kXlaFfiPythonGpuCallback});
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    kXlaBufferPythonGpuCallback,
-#ifdef JAX_GPU_CUDA
-    (jax::XlaBufferCallback<kDLCUDA>),
-#elif defined(JAX_GPU_ONEAPI)
-    (jax::XlaBufferCallback<kDLOneAPI>),
-#else
-    (jax::XlaBufferCallback<kDLROCM>),
-#endif
-    xla::ffi::Ffi::Bind()
-        .Ctx<xla::ffi::Context>()
-        .Ctx<xla::ffi::DeviceOrdinal>()
-        .Ctx<xla::ffi::UserData<xla::FfiLoadedHostCallbacks>>()
-        .Attr<uint64_t>("index")
-        .RemainingArgs()
-        .RemainingRets());
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    kXlaBufferPythonGpuCallbackCmdBuffer,
-#ifdef JAX_GPU_CUDA
-    (jax::XlaBufferCallback<kDLCUDA>),
-#elif defined(JAX_GPU_ONEAPI)
-    (jax::XlaBufferCallback<kDLOneAPI>),
-#else
-    (jax::XlaBufferCallback<kDLROCM>),
-#endif
-    xla::ffi::Ffi::Bind()
-        .Ctx<xla::ffi::Context>()
-        .Ctx<xla::ffi::DeviceOrdinal>()
-        .Ctx<xla::ffi::UserData<xla::FfiLoadedHostCallbacks>>()
-        .Attr<uint64_t>("index")
-        .RemainingArgs()
-        .RemainingRets(),
-    {ffi::Traits::kCmdBufferCompatible});
-
-XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
-                         "xla_buffer_python_gpu_callback",
-                         absl::AsciiStrToUpper(JAX_GPU_PLUGIN_NAME),
-                         kXlaBufferPythonGpuCallback);
-XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
-                         "xla_buffer_python_gpu_callback_cmd_buffer",
-                         absl::AsciiStrToUpper(JAX_GPU_PLUGIN_NAME),
-                         kXlaBufferPythonGpuCallbackCmdBuffer);
 
 xla::ffi::Error DceSinkImpl(xla::ffi::AnyBuffer x) {
   return xla::ffi::Error::Success();
