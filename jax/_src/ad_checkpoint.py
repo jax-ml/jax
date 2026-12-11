@@ -1075,13 +1075,13 @@ def dce(traced, policy, snaps=None):
           "a custom derivative rule inside `jax.remat` writes to a closed-over "
           "Ref that is not used in the primal computation")
   in_fwd = pe._jaxpr_forwarding(jaxpr_)
-  jaxpr = pe.prune_jaxpr_outputs(jaxpr_, [f is None for f in in_fwd])
-  for v in jaxpr.outvars:
-    if isinstance(v.aval, AbstractRef):
+  for f, v in zip(in_fwd, jaxpr_.outvars):
+    if f is None and isinstance(v.aval, AbstractRef):
       raise ValueError(
           "the rematted computation's closure contains a mutable array "
           f"reference of type {v.aval.str_short()} that is not one of the "
           "rematted function's inputs, but such refs cannot be saved")
+  jaxpr = pe.prune_jaxpr_outputs(jaxpr_, [f is None for f in in_fwd])
   jaxpr, used = pe.dce_jaxpr(jaxpr, True, live_inputs=False)
   fwds = {*in_fwd}
   keep = [u or i in fwds for i, u in enumerate(used)]
@@ -1148,8 +1148,10 @@ class RematTraced(HiPrim):
     primals_out, fwd2 = remat_transform(self.policy, core.jaxpr_as_fun(self.jaxpr),
                                         *primals, custom_vjp_rules=True)
     out_nzs_cell = []
+    checks = config.mutable_array_checks.value
     def make_bwd(*xs):  # close over refs so tracing dedups them with rule closures
-      _, fn = ad_fn(fwd2, *merge_lists(is_ref, xs, refs), in_nzs=in_nzs)
+      with config.mutable_array_checks(checks):
+        _, fn = ad_fn(fwd2, *merge_lists(is_ref, xs, refs), in_nzs=in_nzs)
       out_nzs_cell.append(fn.out_nzs)  # pyrefly: ignore[missing-attribute]
       return fn
     with config.mutable_array_checks(False):

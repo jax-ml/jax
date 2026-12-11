@@ -4399,6 +4399,34 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
       return jax.grad(jax.remat(f) if use_remat else f)(0.4), r[...]
     self.assertAllClose(with_while(True), with_while(False))
 
+    # mutable_array_checks stay active when tracing deferred custom rules.
+    alias_jit = jax.jit(lambda a, b: (jax.ref.set(a, ..., 10.), b[...])[1])
+    for call_alias in (
+        lambda r: alias_jit(r, r),
+        lambda r: jax.lax.cond(True, lambda: alias_jit(r, r), lambda: r[...]),
+    ):
+      bad_jvp = jax.custom_jvp(lambda r, x: x * 3.)
+      bad_jvp.defjvp(lambda p, t, ca=call_alias: (p[1] * 3., t[1] * ca(p[0])))
+      with self.assertRaisesRegex(ValueError, "only one reference to a mutable array"):
+        jax.grad(jax.remat(bad_jvp), argnums=1)(
+            jax.new_ref(jnp.float32(2.), grad=False), three)
+
+    closed_ret = jax.new_ref(jnp.float32(2.), grad=False)
+    bad_ret = jax.custom_vjp(lambda x: x * 3.)
+    bad_ret.defvjp(lambda x: (x * 3., closed_ret), lambda _, g: (g * 3.,),
+                   optimize_remat=True)
+    with self.assertRaisesRegex(ValueError, "not an argument"):
+      jax.grad(jax.remat(bad_ret))(three)
+
+    ok_opt = jax.custom_vjp(lambda r, x: x)
+    ok_opt.defvjp(lambda r, x: (x, r), lambda r, g: (None, g * r[...]),
+                  optimize_remat=True)
+    r_opt = jax.new_ref(jnp.float32(5.))
+    self.assertAllClose(
+        jax.grad(jax.remat(lambda y: ok_opt(r_opt, y)))(one), jnp.float32(5.))
+    with self.assertRaisesRegex(ValueError, "cannot be saved"):
+      jax.grad(jax.remat(lambda y: ok_opt(jax.new_ref(jnp.float32(1.)), y)))(one)
+
     @jax.custom_jvp
     def cjvp(r, x):
       return jnp.sin(r[...] * x)
