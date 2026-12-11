@@ -1209,6 +1209,18 @@ CustomCallResources::Deserialize(absl::string_view data) {
   return resources;
 }
 
+// Returns device groups for a collective operation. Device groups are used by
+// XLA to decide if a collective communicator can be safely split from one of
+// the existing cliques. Passing incorrect device groups can lead to deadlocks
+// or wasted resources from allocating duplicate communicators.
+std::vector<std::vector<xla::GlobalDeviceId>> GetCliqueDeviceGroups(
+    const xla::gpu::GpuCliqueKey& clique_key) {
+  std::vector<xla::GlobalDeviceId> group(clique_key.devices().begin(),
+                                         clique_key.devices().end());
+  absl::c_sort(group);
+  return {std::move(group)};
+}
+
 }  // namespace mosaic::gpu
 
 namespace {
@@ -1416,21 +1428,6 @@ absl::StatusOr<xla::gpu::GpuCliqueKey> GetCliqueKey(
       xla::CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID);
 }
 
-// Returns device groups for a collective operation. Device groups used by
-// XLA to decide if collective communicator can be safely split from one of
-// the existing clique. Passing incorrect device groups can lead to deadlocks
-// or wasted resources from allocating duplicate communicators.
-std::vector<std::vector<xla::GlobalDeviceId>> GetCliqueDeviceGroups(
-    absl::Span<const int64_t> replica_ids) {
-  std::vector<std::vector<xla::GlobalDeviceId>> device_groups(1);
-  device_groups[0].resize(replica_ids.size());
-  for (int32_t i = 0; i < replica_ids.size(); ++i) {
-    device_groups[0][i] = xla::GlobalDeviceId(replica_ids[i]);
-  }
-
-  return device_groups;
-}
-
 struct PtrFormatter {
   void operator()(std::string* out, const void* ptr) const {
     absl::StrAppend(out, absl::StrFormat("%p", ptr));
@@ -1550,7 +1547,7 @@ absl::Status MosaicGpuPrepare(
       xla::gpu::GpuCliqueKey clique_key,
       GetCliqueKey(*collective_params, resources->xla_replica_ids));
   std::vector<std::vector<xla::GlobalDeviceId>> device_groups =
-      GetCliqueDeviceGroups(resources->xla_replica_ids);
+      mosaic::gpu::GetCliqueDeviceGroups(clique_key);
   const bool use_barrier_semaphores = resources->collective_id.has_value();
   xla::gpu::CollectiveCliqueRequests::CliqueRequirements requirements;
   requirements.barrier_reqs =
