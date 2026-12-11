@@ -173,14 +173,14 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/traceme.h"
 
+namespace mosaic::gpu {
 namespace {
 
-using ::mosaic::gpu::NvshmemApi;
-
-namespace ffi = xla::ffi;
+namespace ffi = ::xla::ffi;
 namespace se = ::stream_executor;
+
 // Emitted host function that fills/builds the kernel spec but does not launch.
-using MosaicHostFunc = void(mosaic::gpu::MosaicKernelSpec*, void**);
+using MosaicHostFunc = void(MosaicKernelSpec*, void**);
 using KernelHash = std::array<uint64_t, 4>;
 
 // Returns the latest PTX ISA version supported by both LLVM and the underlying
@@ -194,8 +194,7 @@ absl::StatusOr<std::string> GetPtxIsaVersion(
   // ISA that it isn't aware of yet. Find the latest version supported
   // by LLVM and return the minimum of the two versions, one from
   // ptxas and the other from LLVM.
-  ASSIGN_OR_RETURN(int llvm_latest_version,
-                   mosaic::gpu::GetLatestLlvmPtxIsaVersion());
+  ASSIGN_OR_RETURN(int llvm_latest_version, GetLatestLlvmPtxIsaVersion());
   int final_version = std::min(ptxas_latest_version, llvm_latest_version);
   return absl::StrFormat("ptx%d", final_version);
 }
@@ -252,21 +251,21 @@ absl::StatusOr<mlir::OpPassManager> GetPassPipeline(
     mlir::registerGPUPasses();
     mlir::registerGPUNVVMPasses();
     mlir::registerGpuLaunchSinkIndexComputationsPass();
-    mosaic::gpu::registerGpuModuleToAssemblyPass();
-    mosaic::gpu::registerAssemblyToBinaryPass(compilation_provider, cc);
-    mosaic::gpu::registerGpuLaunchLoweringPass();
-    mosaic::gpu::registerConvertGpuToLLVMPass();
-    mosaic::gpu::registerByvalInsertionPass();
-    mosaic::gpu::registerLLVMAttrInsertionPass();
-    mosaic::gpu::registerResolveTrivialLocationsPass();
-    mosaic::gpu::registerGpuSinkMemRefDescriptorsPass();
-    mosaic::gpu::registerLowerMosaicGPUBarriersPass();
+    registerGpuModuleToAssemblyPass();
+    registerAssemblyToBinaryPass(compilation_provider, cc);
+    registerGpuLaunchLoweringPass();
+    registerConvertGpuToLLVMPass();
+    registerByvalInsertionPass();
+    registerLLVMAttrInsertionPass();
+    registerResolveTrivialLocationsPass();
+    registerGpuSinkMemRefDescriptorsPass();
+    registerLowerMosaicGPUBarriersPass();
     mlir::arith::registerArithExpandOpsPass();
     mlir::LLVM::registerDIScopeForLLVMFuncOpPass();
   });
 
   std::vector<std::string> libraries_to_link{
-      ::xla::gpu::nvptx::LibDevicePath(mosaic::gpu::kDefaultCudaDataDir)};
+      ::xla::gpu::nvptx::LibDevicePath(kDefaultCudaDataDir)};
   if (!nvshmem_path.empty()) {
     libraries_to_link.push_back(nvshmem_path);
   }
@@ -321,7 +320,7 @@ absl::StatusOr<mlir::OpPassManager> GetPassPipeline(
 }
 
 absl::Status RunPasses(mlir::OpPassManager&& passes, mlir::ModuleOp module,
-                       const mosaic::gpu::DumpOptions& dump_opts) {
+                       const DumpOptions& dump_opts) {
   mlir::PassManager pm(module.getContext());
   pm.enableVerifier(false);
   *static_cast<mlir::OpPassManager*>(&pm) = std::move(passes);
@@ -446,7 +445,7 @@ absl::StatusOr<se::CudaComputeCapability> GetCudaComputeCapability() {
   CUDA_RETURN_IF_ERROR(cuDeviceGetAttribute(
       &minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
 
-  ASSIGN_OR_RETURN(std::string sm, mosaic::gpu::GetSmVersion(major, minor));
+  ASSIGN_OR_RETURN(std::string sm, GetSmVersion(major, minor));
   bool has_accelerated_features = sm.ends_with('a');
 
   using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
@@ -533,7 +532,7 @@ absl::Status CUresultAsStatus(CUresult launch_result,
 }
 
 absl::Status MosaicGpuLaunchKernel(CUfunction function, CUstream stream,
-                                   mosaic::gpu::MosaicKernelSpec* cfg,
+                                   MosaicKernelSpec* cfg,
                                    const CompiledKernel& kernel,
                                    int32_t device_ordinal) {
   CUlaunchConfig config{
@@ -584,12 +583,10 @@ absl::Status MosaicGpuLaunchKernel(CUfunction function, CUstream stream,
 }
 
 absl::Status RunMlirPasses(mlir::ModuleOp module, se::CudaComputeCapability cc,
-                           bool is_nvshmem_used,
-                           const mosaic::gpu::DumpOptions& dump_opts) {
+                           bool is_nvshmem_used, const DumpOptions& dump_opts) {
   ASSIGN_OR_RETURN(se::cuda::CompilationProvider * compilation_provider,
-                   mosaic::gpu::GetAssemblyToBinaryCompilationProvider());
-  ASSIGN_OR_RETURN(std::string sm,
-                   mosaic::gpu::GetSmVersion(cc.major, cc.minor));
+                   GetAssemblyToBinaryCompilationProvider());
+  ASSIGN_OR_RETURN(std::string sm, GetSmVersion(cc.major, cc.minor));
   // Here, it is important to use a PTX ISA version that is supported by both
   // the underlying compilation provider, and by LLVM. Using a version that is
   // newer than what LLVM supports will lead to the indication being ignored by
@@ -615,7 +612,7 @@ absl::Status RunMlirPasses(mlir::ModuleOp module, se::CudaComputeCapability cc,
 // module, compiles the module to LLVM IR, optimizes it using LLVM, and returns
 // the compiled object file.
 absl::StatusOr<std::unique_ptr<llvm::MemoryBuffer>> CompileModuleToObject(
-    mlir::ModuleOp module, const mosaic::gpu::DumpOptions& dump_opts,
+    mlir::ModuleOp module, const DumpOptions& dump_opts,
     const xla::cpu::TargetMachineOptions& cpu_target_machine_options) {
   llvm::LLVMContext llvm_context;
   auto llvm_module = mlir::translateModuleToLLVMIR(module, llvm_context);
@@ -650,8 +647,8 @@ absl::StatusOr<std::unique_ptr<llvm::MemoryBuffer>> CompileModuleToObject(
     llvm::raw_string_ostream os(ll_str);
     llvm_module->print(os, nullptr);
     os.flush();
-    mosaic::gpu::DumpToFileOrStdout(ll_str, dump_opts.module_basename + ".ll",
-                                    dump_opts.dump_path);
+    DumpToFileOrStdout(ll_str, dump_opts.module_basename + ".ll",
+                       dump_opts.dump_path);
   }
 
   auto transformer = mlir::makeOptimizingTransformer(
@@ -809,8 +806,7 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   mlir::ParserConfig parse_config(&context);
   // TODO(bchetioui): remove 6 months after IR version 9 is the forward
   // compatible IR version.
-  std::string upgraded_module_str =
-      mosaic::gpu::UpgradeLegacyAttributeSyntax(module_str);
+  std::string upgraded_module_str = UpgradeLegacyAttributeSyntax(module_str);
   auto module = mlir::parseSourceString<mlir::ModuleOp>(upgraded_module_str,
                                                         parse_config);
   if (!module) {
@@ -829,8 +825,7 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
     mlir::ScopedDiagnosticHandler diagnostic_handler(
         &context, AppendDiagnosticTo(&diagnostic));
     auto manager = mlir::PassManager::on<mlir::ModuleOp>(module->getContext());
-    manager.addPass(mosaic::gpu::createSerdePass(
-        mosaic::gpu::SerdePassOptions{.serialize = false}));
+    manager.addPass(createSerdePass(SerdePassOptions{.serialize = false}));
     if (manager.run(module.get()).failed()) {
       return absl::InternalError(absl::StrCat(
           "Failed to deserialize Mosaic GPU module: ", diagnostic));
@@ -874,7 +869,7 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   // The NVPTX target registers its LLVM command line options (such as
   // -nvptx-prec-divf32) when it is initialized, so do that before the options
   // below are parsed.
-  mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
+  EnsureLLVMNVPTXTargetIsRegistered();
   // Use `div.full` for float32 division---this generates better SASS.
   const std::vector<std::string> llvm_cl_options{"-nvptx-prec-divf32=1"};
   // Acquire a lock over the LLVM command line options here. XLA uses this
@@ -888,8 +883,7 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   bool multimem_used = (*module)->hasAttr("mosaic_gpu.multimem_used");
   // Set by `_lower_as_gpu_kernel` in jax/experimental/mosaic/gpu/core.py.
   bool uses_pdl = (*module)->hasAttr("mosaic_gpu.uses_pdl");
-  mosaic::gpu::DumpOptions dump_opts =
-      mosaic::gpu::GetOrSetDumpOptionsForModule(*module);
+  DumpOptions dump_opts = GetOrSetDumpOptionsForModule(*module);
   RETURN_IF_ERROR(RunMlirPasses(*module, cc, use_nvshmem, dump_opts));
 
   auto gpu_binary_attr =
@@ -932,7 +926,7 @@ struct KernelCache {
       ABSL_GUARDED_BY(mutex);
 };
 
-static KernelCache& GetKernelCache() {
+KernelCache& GetKernelCache() {
   static absl::NoDestructor<KernelCache> cache;
   return *cache;
 }
@@ -1071,9 +1065,6 @@ constexpr int kMaxLocalDevices = 8;
 // Version of the serialized `MosaicGpuKernelProto` format.
 constexpr int kKernelProtoVersion = 6;
 
-}  // namespace
-
-namespace mosaic::gpu {
 using ParameterMemoryMode = MosaicGpuKernelProto::ParameterMemoryMode;
 
 struct CustomCallResources {
@@ -1101,7 +1092,7 @@ struct CustomCallResources {
 
 absl::StatusOr<std::string> CustomCallResources::Serialize(
     const CustomCallResources& resources) {
-  mosaic::gpu::MosaicGpuKernelProto kernel_proto;
+  MosaicGpuKernelProto kernel_proto;
   CompiledKernel* kernel = resources.kernel;
   if (kernel == nullptr) {
     return absl::InternalError(
@@ -1136,7 +1127,7 @@ absl::StatusOr<std::string> CustomCallResources::Serialize(
 
 absl::StatusOr<std::unique_ptr<CustomCallResources>>
 CustomCallResources::Deserialize(absl::string_view data) {
-  mosaic::gpu::MosaicGpuKernelProto kernel_proto;
+  MosaicGpuKernelProto kernel_proto;
   if (!kernel_proto.ParseFromString(data)) {
     return absl::InternalError("Failed to parse MosaicGpuKernel proto");
   }
@@ -1209,13 +1200,6 @@ CustomCallResources::Deserialize(absl::string_view data) {
   return resources;
 }
 
-}  // namespace mosaic::gpu
-
-namespace {
-
-using ::mosaic::gpu::CustomCallResources;
-using ::mosaic::gpu::ParameterMemoryMode;
-
 absl::StatusOr<std::vector<int64_t>> ParseInts(std::string_view str) {
   std::vector<int64_t> result;
   for (std::string_view s : absl::StrSplit(str, ',')) {
@@ -1257,10 +1241,8 @@ absl::StatusOr<std::vector<ParameterMemoryMode>> ParseParameterMemoryModes(
     modes.reserve(num_buffers);
     for (size_t i = 0; i < num_buffers; ++i) {
       ParameterMemoryMode mode = static_cast<ParameterMemoryMode>(ints[i]);
-      if (mode == mosaic::gpu::MosaicGpuKernelProto::
-                      PARAMETER_MEMORY_MODE_UNSPECIFIED ||
-          !mosaic::gpu::MosaicGpuKernelProto::ParameterMemoryMode_IsValid(
-              mode)) {
+      if (mode == MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_UNSPECIFIED ||
+          !MosaicGpuKernelProto::ParameterMemoryMode_IsValid(mode)) {
         return absl::InvalidArgumentError(absl::StrFormat(
             "Invalid parameter_memory_modes value at index %d: %d", i,
             ints[i]));
@@ -1284,8 +1266,7 @@ absl::StatusOr<std::vector<ParameterMemoryMode>> ParseParameterMemoryModes(
   }
   if (symmetric_attr.empty()) {
     return std::vector<ParameterMemoryMode>(
-        num_buffers,
-        mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
+        num_buffers, MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
   }
   ASSIGN_OR_RETURN(std::vector<int64_t> symmetric_ints,
                    ParseInts(symmetric_attr));
@@ -1299,11 +1280,9 @@ absl::StatusOr<std::vector<ParameterMemoryMode>> ParseParameterMemoryModes(
   modes.reserve(num_buffers);
   for (int64_t is_symmetric : symmetric_ints) {
     if (is_symmetric == 1) {
-      modes.push_back(
-          mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC);
+      modes.push_back(MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC);
     } else if (is_symmetric == 0) {
-      modes.push_back(
-          mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
+      modes.push_back(MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER);
     } else {
       return absl::InvalidArgumentError(absl::StrFormat(
           "Invalid symmetric_memory_parameters value: %d", is_symmetric));
@@ -1375,10 +1354,9 @@ absl::StatusOr<std::vector<ffi::AnyBuffer>> GetBuffers(
   for (int i = 0; i < inputs.size(); ++i) {
     ASSIGN_OR_RETURN(auto input_buffer, inputs.get<ffi::AnyBuffer>(i));
     if (reinterpret_cast<uintptr_t>(input_buffer.untyped_data()) %
-        mosaic::gpu::kExpectedHbmAlignment) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Input buffer %d is not %d-byte aligned", i,
-                          mosaic::gpu::kExpectedHbmAlignment));
+        kExpectedHbmAlignment) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Input buffer %d is not %d-byte aligned", i, kExpectedHbmAlignment));
     }
     buffers.push_back(input_buffer);
   }
@@ -1386,10 +1364,9 @@ absl::StatusOr<std::vector<ffi::AnyBuffer>> GetBuffers(
   for (int i = 0; i < results.size(); ++i) {
     ASSIGN_OR_RETURN(auto result_buffer, results.get<ffi::AnyBuffer>(i));
     if (reinterpret_cast<uintptr_t>(result_buffer->untyped_data()) %
-        mosaic::gpu::kExpectedHbmAlignment) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Output buffer %d is not %d-byte aligned", i,
-                          mosaic::gpu::kExpectedHbmAlignment));
+        kExpectedHbmAlignment) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Output buffer %d is not %d-byte aligned", i, kExpectedHbmAlignment));
     }
     buffers.push_back(*result_buffer);
   }
@@ -1562,11 +1539,11 @@ absl::Status MosaicGpuPrepare(
       clique_requests->RequestClique(clique_key, device_groups, requirements));
   for (int i = 0; i < buffers.size(); ++i) {
     switch (resources->parameter_memory_modes[i]) {
-      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC:
+      case MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC:
         RETURN_IF_ERROR(collective_memory_requests->RequestSymmetricAddress(
             clique_key, buffers[i].device_memory()));
         break;
-      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER:
+      case MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER:
         RETURN_IF_ERROR(collective_memory_requests->RequestPeerAddress(
             clique_key, buffers[i].device_memory()));
         break;
@@ -1663,10 +1640,8 @@ absl::Status MosaicGpuInitialize(
       resources->kernel != nullptr && resources->kernel->is_multimem_used;
 
   const bool has_peer_parameters = absl::c_any_of(
-      resources->parameter_memory_modes,
-      [](ParameterMemoryMode mode) {
-        return mode ==
-               mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER;
+      resources->parameter_memory_modes, [](ParameterMemoryMode mode) {
+        return mode == MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER;
       });
   if (has_peer_parameters && !clique_key.is_local()) {
     return absl::InvalidArgumentError(
@@ -1680,8 +1655,7 @@ absl::Status MosaicGpuInitialize(
     se::DeviceAddressBase device_address = buffers[i].device_memory();
 
     switch (resources->parameter_memory_modes[i]) {
-      case mosaic::gpu::MosaicGpuKernelProto::
-          PARAMETER_MEMORY_MODE_SYMMETRIC: {
+      case MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_SYMMETRIC: {
         // The physical memory range contains several allocations
         // (for example we have separate allocations for the HLO module
         // parameters and temporary buffers). Each allocation can contain
@@ -1739,7 +1713,7 @@ absl::Status MosaicGpuInitialize(
         }
         break;
       }
-      case mosaic::gpu::MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER: {
+      case MosaicGpuKernelProto::PARAMETER_MEMORY_MODE_PEER: {
         const size_t parameter_offset = i * clique_key.num_devices();
         for (int device_rank = 0; device_rank < clique_key.num_devices();
              ++device_rank) {
@@ -1846,17 +1820,16 @@ absl::Status MosaicGpuInitialize(
 // Host values in the returned args point into `cfg.host_bytes`, so `cfg` must
 // outlive them and stay unchanged.
 std::pair<llvm::SmallVector<ffi::KernelArg, 8>, XLA_FFI_LaunchDims>
-BuildKernelArgsAndDims(const mosaic::gpu::MosaicKernelSpec& cfg) {
+BuildKernelArgsAndDims(const MosaicKernelSpec& cfg) {
   llvm::SmallVector<ffi::KernelArg, 8> kernel_args;
   kernel_args.reserve(cfg.args.size());
   for (const auto& arg : cfg.args) {
-    if (const auto* host =
-            std::get_if<mosaic::gpu::MosaicKernelSpec::HostArg>(&arg)) {
+    if (const auto* host = std::get_if<MosaicKernelSpec::HostArg>(&arg)) {
       kernel_args.push_back(ffi::HostValue{cfg.host_bytes.data() + host->offset,
                                            static_cast<size_t>(host->size)});
     } else {
-      kernel_args.push_back(ffi::DevicePointer{
-          std::get<mosaic::gpu::MosaicKernelSpec::DeviceArg>(arg).ptr});
+      kernel_args.push_back(
+          ffi::DevicePointer{std::get<MosaicKernelSpec::DeviceArg>(arg).ptr});
     }
   }
   XLA_FFI_LaunchDims dims{.grid = {static_cast<int32_t>(cfg.grid.x),
@@ -1876,8 +1849,7 @@ BuildKernelArgsAndDims(const mosaic::gpu::MosaicKernelSpec& cfg) {
 // the kernel launch specification, and resolves the communicator for a
 // pre-launch multi-GPU barrier when required (or returns nullptr if no barrier
 // is needed).
-absl::StatusOr<
-    std::pair<mosaic::gpu::MosaicKernelSpec, xla::gpu::GpuCommunicator*>>
+absl::StatusOr<std::pair<MosaicKernelSpec, xla::gpu::GpuCommunicator*>>
 BuildKernelSpec(const xla::gpu::CollectiveParams* collective_params,
                 const xla::gpu::CollectiveCliques* collective_cliques,
                 ffi::RemainingArgs inputs, ffi::RemainingRets results,
@@ -1937,7 +1909,7 @@ BuildKernelSpec(const xla::gpu::CollectiveParams* collective_params,
   CompiledKernel* kernel = resources.kernel;
   TF_RET_CHECK(kernel->host_func != nullptr)
       << "build_kernel_spec is null";
-  mosaic::gpu::MosaicKernelSpec cfg;
+  MosaicKernelSpec cfg;
   kernel->host_func(&cfg, buffer_ptrs.data());
   return std::make_pair(std::move(cfg), comm);
 }
@@ -2051,6 +2023,7 @@ absl::Status MosaicGpuExecute(
 }
 
 }  // namespace
+}  // namespace mosaic::gpu
 
 namespace xla::ffi {
 template <>
@@ -2069,7 +2042,9 @@ struct TypeRegistry::SerDes<mosaic::gpu::CustomCallResources> {
 };
 }  // namespace xla::ffi
 
+namespace mosaic::gpu {
 namespace {
+
 XLA_FFI_DEFINE_HANDLER(kMosaicGpuPrepare, MosaicGpuPrepare,
                        ffi::Ffi::BindPrepare()
                            .Ctx<ffi::KernelRegistry>()
@@ -2148,7 +2123,7 @@ extern "C" {
 void MosaicGpuLaunch(void* kernel, CUfunction function, void* stream,
                      void** buffers, int device_ordinal) {
   auto* k = reinterpret_cast<CompiledKernel*>(kernel);
-  mosaic::gpu::MosaicKernelSpec cfg;
+  MosaicKernelSpec cfg;
   k->host_func(&cfg, buffers);
   absl::Status launch_status = MosaicGpuLaunchKernel(
       function, reinterpret_cast<CUstream>(stream), &cfg, *k, device_ordinal);
@@ -2161,7 +2136,7 @@ __attribute__((visibility("default"))) void** MosaicGpuCompile(
     const char* module, int num_module_bytes) {
   // We should make sure that NVPTX target is initialized before
   // getting cuda compute capability
-  mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
+  EnsureLLVMNVPTXTargetIsRegistered();
   auto cc = GetCudaComputeCapability();
   if (!cc.ok()) {
     return nullptr;
@@ -2194,3 +2169,5 @@ __attribute__((visibility("default"))) void MosaicGpuClearKernelCache() {
 }
 
 }  // extern "C"
+
+}  // namespace mosaic::gpu
