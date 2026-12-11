@@ -809,10 +809,9 @@ def _partial_eval_jaxpr_nounits(
   return closed_jaxpr_known, closed_jaxpr_unknown, out_unknowns, res_avals, fwds
 
 def _include_consts_in_fwds(consts, fwds, residuals):
-  if not consts or not fwds:
+  if all(f is None for f in fwds):
     return fwds, residuals
-  num_dummys = max((f for f in fwds if f is not None), default=-1) + 1
-  dummys = [object() for _ in range(num_dummys)]
+  dummys = [object() for _ in range(max(f for f in fwds if f is not None) + 1)]
   residuals_ = iter(residuals)
   residuals = [next(residuals_) if f is None else dummys[f] for f in fwds]
   assert next(residuals_, None) is None
