@@ -27,7 +27,8 @@ from jax._src import dtypes
 from jax._src.lax import lax
 from jax._src.numpy import ufuncs
 from jax._src.numpy import util
-from jax._src.sharding_impls import NamedSharding, PartitionSpec as P
+from jax._src.sharding_impls import (
+    NamedSharding, PartitionSpec as P, canonicalize_sharding)
 from jax._src.numpy.vectorize import vectorize
 from jax._src.typing import Array, ArrayLike, DTypeLike
 from jax._src.util import canonicalize_axis, set_module
@@ -246,6 +247,22 @@ def matmul(a: ArrayLike, b: ArrayLike, *,
   a_batch_specs = (None,) * (num_batch_dims - len(a_batch_specs)) + a_batch_specs
   b_batch_specs = (None,) * (num_batch_dims - len(b_batch_specs)) + b_batch_specs
 
+  out_ndim = num_batch_dims + int(a_is_mat) + int(b_is_mat)
+  sharding = canonicalize_sharding(out_sharding, 'matmul')
+  if sharding is not None:
+    if len(sharding.spec) > out_ndim:
+      extra_msg = (' For scalars the PartitionSpec should be P()'
+                   if out_ndim == 0 else '')
+      raise ValueError(
+          f"Sharding {sharding} is only valid for values of rank at least "
+          f"{len(sharding.spec)}, but was applied to a value of rank "
+          f"{out_ndim}.{extra_msg}")
+    out_spec = sharding.spec._normalized_spec_for_aval(out_ndim)
+    out_batch_specs = out_spec.partitions[:num_batch_dims]
+  else:
+    out_spec = None
+    out_batch_specs = (None,) * num_batch_dims
+
   # Dimensions to squeeze from the inputs.
   a_squeeze: list[int] = []
   b_squeeze: list[int] = []
@@ -261,29 +278,32 @@ def matmul(a: ArrayLike, b: ArrayLike, *,
   idx_batch: list[int] = []
   idx_a_other: list[int] = []  # other = non-batch, non-contracting.
   idx_b_other: list[int] = []
-  for i, (ba, bb, sa, sb) in enumerate(zip(a_batch_dims, b_batch_dims,
-                                           a_batch_specs, b_batch_specs)):
+  for i, (ba, bb, sa, sb, so) in enumerate(zip(
+      a_batch_dims, b_batch_dims, a_batch_specs, b_batch_specs,
+      out_batch_specs)):
     if ba is None:
       idx_b_other.append(i)
     elif bb is None:
       idx_a_other.append(i)
     # We generate a cleaner (and more Mosaic-friendly) dot_general by
     # squeezing both and not just treating the B dim as non-contracting below.
+    # Only squeeze when out_sharding does not shard this axis; otherwise keep
+    # it as a batch dim so dot_general validates and applies its sharding.
     elif (core.definitely_equal(ba, 1) and core.definitely_equal(bb, 1)
-          and sa is None and sb is None):
+          and sa is None and sb is None and so is None):
       a_squeeze.append(len(idx_batch) + len(idx_a_other) + len(a_squeeze))
       b_squeeze.append(len(idx_batch) + len(idx_b_other) + len(b_squeeze))
       both_squeeze.append(i)
+    elif core.definitely_equal(ba, bb) and sa == sb:
+      a_batch.append(len(idx_batch) + len(idx_a_other))
+      b_batch.append(len(idx_batch) + len(idx_b_other))
+      idx_batch.append(i)
     elif core.definitely_equal(ba, 1) and sa is None:
       idx_b_other.append(i)
       a_squeeze.append(len(idx_batch) + len(idx_a_other) + len(a_squeeze))
     elif core.definitely_equal(bb, 1) and sb is None:
       idx_a_other.append(i)
       b_squeeze.append(len(idx_batch) + len(idx_b_other) + len(b_squeeze))
-    elif core.definitely_equal(ba, bb) and sa == sb:
-      a_batch.append(len(idx_batch) + len(idx_a_other))
-      b_batch.append(len(idx_batch) + len(idx_b_other))
-      idx_batch.append(i)
     else:
       raise ValueError("Incompatible types for matmul arguments: {} and {}"
                        .format(core.typeof(a), core.typeof(b)))
@@ -292,14 +312,26 @@ def matmul(a: ArrayLike, b: ArrayLike, *,
     idx_a_other.append(num_batch_dims)
   if b_is_mat:
     idx_b_other.append(num_batch_dims + a_is_mat)
-  perm = np.argsort(np.concatenate([idx_batch, idx_a_other, idx_b_other]))
+  out_order = idx_batch + idx_a_other + idx_b_other
+  perm = np.argsort(out_order)
+
+  # `out_sharding` specifies the final output sharding; pull it back through
+  # `expand_dims(..., both_squeeze)` and `transpose(..., perm)` into the axis
+  # order emitted by `lax.dot_general`.
+  if sharding is not None:
+    assert out_spec is not None
+    dot_out_partitions = tuple(out_spec.partitions[i] for i in out_order)
+    dot_out_sharding = sharding.update(
+        spec=out_spec.update(partitions=dot_out_partitions))
+  else:
+    dot_out_sharding = None
 
   a = lax.squeeze(a, tuple(a_squeeze))
   b = lax.squeeze(b, tuple(b_squeeze))
   out = lax.dot_general(
     a, b, (((np.ndim(a) - 1,), (np.ndim(b) - 1 - b_is_mat,)), (a_batch, b_batch)),
     precision=precision, preferred_element_type=preferred_element_type,
-    out_sharding=out_sharding, reduction_order=reduction_order)
+    out_sharding=dot_out_sharding, reduction_order=reduction_order)
   result = lax.transpose(out, perm)
   if both_squeeze:
     result = lax.expand_dims(result, tuple(both_squeeze))

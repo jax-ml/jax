@@ -12366,6 +12366,196 @@ class ShardingInTypesTest(jtu.JaxTestCase):
                          P('x', None, None, unreduced={'y'}))
     self.assertNotIn('all-reduce(', f.lower(x, y).compile().as_text())
 
+  @jtu.with_explicit_mesh((2, 4), ('x', 'y'))
+  def test_jnp_matmul_out_sharding_broadcast(self, mesh):
+    np_a = (np.arange(8 * 16) % 3).reshape(8, 16).astype(np.float32)
+    np_b = (np.arange(4 * 16 * 32) % 3).reshape(4, 16, 32).astype(np.float32)
+    a = jax.device_put(np_a, P('y', None))
+    b = jax.device_put(np_b, P('x', None, None))
+    expected = np_a @ np_b
+
+    for out_s, expected_spec in [
+        (P('x', 'y', None), P('x', 'y', None)),
+        (P('x'), P('x', None, None)),
+        (NamedSharding(mesh, P('x', 'y', None)), P('x', 'y', None)),
+    ]:
+      def f(x, y, out_s=out_s):
+        out = jnp.matmul(x, y, out_sharding=out_s)
+        self.assertEqual(jax.typeof(out).sharding.spec, expected_spec)
+        return out
+
+      z = f(a, b)
+      self.assertEqual(z.sharding, NamedSharding(mesh, expected_spec))
+      self.assertArraysEqual(z, expected)
+
+      z_jit = jax.jit(f)(a, b)
+      self.assertEqual(z_jit.sharding, NamedSharding(mesh, expected_spec))
+      self.assertArraysEqual(z_jit, expected)
+
+    # Zero-collective check when dot_general's output axes are permuted.
+    with jax.sharding.no_collectives({'x', 'y'}):
+      z_nc = jax.jit(lambda x, y: jnp.matmul(
+          x, y, out_sharding=P('x', 'y', None)))(a, b)
+      self.assertEqual(z_nc.sharding, NamedSharding(mesh, P('x', 'y', None)))
+      with self.assertRaises(core.ForbiddenCollectiveError):
+        jax.jit(lambda x, y: jnp.matmul(
+            x, y, out_sharding=P('y', 'x', None)))(a, b)
+
+    # Axis 0 of dot_general output has size 6 (not divisible by mesh['y']=4),
+    # while axis 0 of the final result has size 4 (divisible by 4).
+    np_a2 = (np.arange(6 * 16) % 3).reshape(6, 16).astype(np.float32)
+    a2 = jax.device_put(np_a2, P(None, None))
+    b2 = jax.device_put(np_b, P('y', None, None))
+    z2 = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P('y', None, None)))(a2, b2)
+    self.assertEqual(z2.sharding, NamedSharding(mesh, P('y', None, None)))
+    self.assertArraysEqual(z2, np_a2 @ np_b)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_jnp_matmul_out_sharding_both_squeeze(self, mesh):
+    np_a = (np.arange(1 * 8 * 16) % 3).reshape(1, 8, 16).astype(np.float32)
+    np_b = (np.arange(1 * 16 * 32) % 3).reshape(1, 16, 32).astype(np.float32)
+    a = jax.device_put(np_a, P(None, 'x', 'y'))
+    b = jax.device_put(np_b, P(None, 'y', None))
+    expected = np_a @ np_b
+
+    for out_s, expected_spec in [
+        (P(None, 'x', 'y'), P(None, 'x', 'y')),
+        (P(None, 'x'), P(None, 'x', None)),
+        (NamedSharding(mesh, P(None, 'x', 'y')), P(None, 'x', 'y')),
+    ]:
+      @jax.jit
+      def f(x, y, out_s=out_s):
+        out = jnp.matmul(x, y, out_sharding=out_s)
+        self.assertEqual(out.aval.sharding.spec, expected_spec)
+        return out
+
+      z = f(a, b)
+      self.assertEqual(z.sharding, NamedSharding(mesh, expected_spec))
+      self.assertArraysEqual(z, expected)
+
+    # Combined both_squeeze and non-identity transpose permutation.
+    np_a4 = (
+        (np.arange(1 * 1 * 8 * 16) % 3)
+        .reshape(1, 1, 8, 16)
+        .astype(np.float32)
+    )
+    np_b4 = (
+        (np.arange(1 * 4 * 16 * 32) % 3)
+        .reshape(1, 4, 16, 32)
+        .astype(np.float32)
+    )
+    a4 = jax.device_put(np_a4, P(None, None, 'y', None))
+    b4 = jax.device_put(np_b4, P(None, 'x', None, None))
+    z4 = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P(None, 'x', 'y', None)))(a4, b4)
+    self.assertEqual(z4.sharding, NamedSharding(mesh, P(None, 'x', 'y', None)))
+    self.assertArraysEqual(z4, np_a4 @ np_b4)
+
+    # Sharding a squeezed size-1 batch dim across a size-2 mesh axis must fail.
+    with self.assertRaisesRegex(ValueError, 'does not evenly divide'):
+      jax.jit(lambda x, y: jnp.matmul(
+          x, y, out_sharding=P('x', None, None)))(a, b)
+
+    # PartitionSpec longer than output rank must fail.
+    with self.assertRaisesRegex(ValueError, 'rank'):
+      jax.jit(lambda x, y: jnp.matmul(
+          x, y, out_sharding=P(None, 'x', 'y', None)))(a, b)
+
+  @jtu.with_explicit_mesh((1, 2), ('x', 'y'))
+  def test_jnp_matmul_out_sharding_size_one_mesh_axis_on_squeezed_dim(
+      self, mesh):
+    np_a = (np.arange(1 * 8 * 16) % 3).reshape(1, 8, 16).astype(np.float32)
+    np_b = (np.arange(1 * 16 * 32) % 3).reshape(1, 16, 32).astype(np.float32)
+    a = jax.device_put(np_a, P(None, None, 'y'))
+    b = jax.device_put(np_b, P(None, 'y', None))
+
+    z = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P('x', None, None)))(a, b)
+    self.assertEqual(z.sharding, NamedSharding(mesh, P('x', None, None)))
+    self.assertArraysEqual(z, np_a @ np_b)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_jnp_matmul_out_sharding_unreduced_broadcast_and_squeeze(self, mesh):
+    # Broadcasted matmul with non-identity perm and unreduced.
+    np_a = (np.arange(8 * 16) % 3).reshape(8, 16).astype(np.float32)
+    np_b = (np.arange(4 * 16 * 32) % 3).reshape(4, 16, 32).astype(np.float32)
+    a = jax.device_put(np_a, P(None, 'y'))
+    b = jax.device_put(np_b, P('x', 'y', None))
+
+    for out_s in [
+        P('x', None, None, unreduced={'y'}),
+        P('x', unreduced={'y'}),
+    ]:
+      @jax.jit
+      def f(x, y, out_s=out_s):
+        return jnp.matmul(x, y, out_sharding=out_s)
+
+      z = f(a, b)
+      self.assertEqual(
+          z.sharding, NamedSharding(mesh, P('x', None, None, unreduced={'y'})))
+      self.assertArraysEqual(reshard(z, P('x', None, None)), np_a @ np_b)
+      self.assertNotIn('all-reduce(', f.lower(a, b).compile().as_text())
+
+    # Size-1 both_squeeze with unreduced.
+    np_a2 = (np.arange(1 * 8 * 16) % 3).reshape(1, 8, 16).astype(np.float32)
+    np_b2 = (np.arange(1 * 16 * 32) % 3).reshape(1, 16, 32).astype(np.float32)
+    a2 = jax.device_put(np_a2, P(None, 'x', 'y'))
+    b2 = jax.device_put(np_b2, P(None, 'y', None))
+
+    for out_s in [
+        P(None, 'x', None, unreduced={'y'}),
+        P(None, 'x', unreduced={'y'}),
+    ]:
+      @jax.jit
+      def f2(x, y, out_s=out_s):
+        return jnp.matmul(x, y, out_sharding=out_s)
+
+      z2 = f2(a2, b2)
+      self.assertEqual(
+          z2.sharding, NamedSharding(mesh, P(None, 'x', None, unreduced={'y'})))
+      self.assertArraysEqual(reshard(z2, P(None, 'x', None)), np_a2 @ np_b2)
+      self.assertNotIn('all-reduce(', f2.lower(a2, b2).compile().as_text())
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_jnp_matmul_out_sharding_1d(self, mesh):
+    np_v = (np.arange(16) % 3).astype(np.float32)
+    np_b = (np.arange(4 * 16 * 32) % 3).reshape(4, 16, 32).astype(np.float32)
+    np_a = (np.arange(4 * 8 * 16) % 3).reshape(4, 8, 16).astype(np.float32)
+
+    # Vector-matrix broadcast: (16,) @ (4, 16, 32) -> (4, 32)
+    v = jax.device_put(np_v, P('y'))
+    b = jax.device_put(np_b, P('x', 'y', None))
+    z_vm = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P('x', 'y')))(v, b)
+    self.assertEqual(z_vm.sharding, NamedSharding(mesh, P('x', 'y')))
+    self.assertArraysEqual(z_vm, np_v @ np_b)
+
+    z_vm_ns = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=NamedSharding(mesh, P('x', None))))(v, b)
+    self.assertEqual(z_vm_ns.sharding, NamedSharding(mesh, P('x', None)))
+    self.assertArraysEqual(z_vm_ns, np_v @ np_b)
+
+    # Matrix-vector broadcast: (4, 8, 16) @ (16,) -> (4, 8)
+    a = jax.device_put(np_a, P('x', None, 'y'))
+    z_mv = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P('x', 'y')))(a, v)
+    self.assertEqual(z_mv.sharding, NamedSharding(mesh, P('x', 'y')))
+    self.assertArraysEqual(z_mv, np_a @ np_v)
+
+    # Vector-vector dot: (16,) @ (16,) -> ()
+    z_vv = jax.jit(lambda x, y: jnp.matmul(x, y, out_sharding=P()))(v, v)
+    self.assertEqual(z_vv.sharding, NamedSharding(mesh, P()))
+    self.assertArraysEqual(z_vv, np_v @ np_v)
+
+    z_vv_u = jax.jit(lambda x, y: jnp.matmul(
+        x, y, out_sharding=P(unreduced={'y'})))(v, v)
+    self.assertEqual(z_vv_u.sharding, NamedSharding(mesh, P(unreduced={'y'})))
+    self.assertArraysEqual(reshard(z_vv_u, P()), np_v @ np_v)
+
+    with self.assertRaisesRegex(ValueError, 'For scalars'):
+      jax.jit(lambda x, y: jnp.matmul(x, y, out_sharding=P('x')))(v, v)
+
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_to_pinned_host_error(self, mesh):
     named_sharding = NamedSharding(
