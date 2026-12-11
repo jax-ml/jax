@@ -317,6 +317,112 @@ class DebugPrintTest(PallasSCTest):
     self.assertIn(str(debug_float), get_output())
     self.assertIn("No values", get_output())
 
+  @parameterized.product(dtype=[jnp.int32, jnp.float32])
+  def test_vector_subcore_multi_vreg_and_unaligned(self, dtype):
+    if jtu.is_device_tpu(8, "i"):
+      self.skipTest("TODO(b/535267274): Fix logger.")
+    nl = self.num_lanes
+    x_1d = jnp.arange(4 * nl, dtype=dtype)
+    x_2d = jnp.arange(3 * (2 * nl + 3), dtype=dtype).reshape(3, 2 * nl + 3)
+
+    @self.vector_subcore_kernel(out_shape=x_1d)
+    def kernel(x_1d_ref, x_2d_ref, o_ref):
+      v_1d = x_1d_ref[...] + 10
+      pl.debug_print("Multi-vreg 1D", v_1d)
+      pl.debug_print("Sliced unaligned 1D", v_1d[3 : 2 * nl - 1])
+      pl.debug_print("Multi-vreg mask", v_1d < 15)
+      v_2d = x_2d_ref[...] + 100
+      pl.debug_print("Multi-vreg unaligned 2D", v_2d)
+      pl.debug_print("Sliced unaligned 2D", v_2d[1:, 2 : nl + 5])
+      o_ref[...] = v_1d
+
+    compiled_kernel = jax.jit(kernel)
+    with jtu.capture_stderr() as get_output:
+      jax.block_until_ready(compiled_kernel(x_1d, x_2d))
+    output = get_output()
+    dtype_str = "s32" if dtype == jnp.int32 else "f32"
+    self.assertIn(f"Multi-vreg 1D, data: {dtype_str}[{4 * nl}]", output)
+    self.assertIn(", ".join(map(str, range(10, 10 + 4 * nl))), output)
+    slice_len = 2 * nl - 4
+    self.assertIn(
+        f"Sliced unaligned 1D, data: {dtype_str}[{slice_len}]", output
+    )
+    self.assertIn(
+        "{" + ", ".join(map(str, range(13, 13 + slice_len))) + "}", output
+    )
+    self.assertIn(f"Multi-vreg mask, data: s32[{4 * nl}]", output)
+    expected_mask = [1] * 5 + [0] * (4 * nl - 5)
+    self.assertIn(", ".join(map(str, expected_mask)), output)
+    self.assertIn(
+        f"Multi-vreg unaligned 2D, data: {dtype_str}[3,{2 * nl + 3}]", output
+    )
+    for row in range(3):
+      start = 100 + row * (2 * nl + 3)
+      self.assertIn(
+          "{ " + ", ".join(map(str, range(start, start + 2 * nl + 3))) + " }",
+          output,
+      )
+    self.assertIn(
+        f"Sliced unaligned 2D, data: {dtype_str}[2,{nl + 3}]", output
+    )
+    for row in range(1, 3):
+      start = 100 + row * (2 * nl + 3) + 2
+      self.assertIn(
+          "{ " + ", ".join(map(str, range(start, start + nl + 3))) + " }",
+          output,
+      )
+
+  @parameterized.product(dtype=[jnp.int16, jnp.bfloat16, jnp.int8])
+  def test_vector_subcore_narrow_dtypes(self, dtype):
+    if jtu.is_device_tpu(8, "i"):
+      self.skipTest("TODO(b/535267274): Fix logger.")
+    nl = self.num_lanes
+    packing = 4 // jnp.dtype(dtype).itemsize
+    vreg_elems = nl * packing
+    np_1d = np.arange(2 * vreg_elems, dtype=np.int32) % 97
+    np_2d = (
+        np.arange(3 * 2 * vreg_elems, dtype=np.int32).reshape(3, 2 * vreg_elems)
+        % 97
+    )
+    x_1d = jnp.asarray(np_1d, dtype=dtype)
+    x_2d = jnp.asarray(np_2d, dtype=dtype)
+
+    @self.vector_subcore_kernel(out_shape=x_1d)
+    def kernel(x_1d_ref, x_2d_ref, o_ref):
+      v_1d = x_1d_ref[...]
+      pl.debug_print("Narrow 1D", v_1d)
+      pl.debug_print("Narrow 1D slice", v_1d[5 : vreg_elems + 7])
+      v_2d = x_2d_ref[...]
+      pl.debug_print("Narrow 2D", v_2d)
+      pl.debug_print("Narrow 2D slice", v_2d[1:, 6 : vreg_elems + 7])
+      o_ref[...] = v_1d
+
+    compiled_kernel = jax.jit(kernel)
+    with jtu.capture_stderr() as get_output:
+      jax.block_until_ready(compiled_kernel(x_1d, x_2d))
+    output = get_output()
+    dtype_str = {
+        jnp.int16: "s16",
+        jnp.bfloat16: "bf16",
+        jnp.int8: "s8",
+    }[dtype]
+    self.assertIn(f"Narrow 1D, data: {dtype_str}[{2 * vreg_elems}]", output)
+    self.assertIn("{" + ", ".join(map(str, np_1d)) + "}", output)
+    self.assertIn(
+        f"Narrow 1D slice, data: {dtype_str}[{vreg_elems + 2}]", output
+    )
+    self.assertIn(
+        "{" + ", ".join(map(str, np_1d[5 : vreg_elems + 7])) + "}", output
+    )
+    self.assertIn(f"Narrow 2D, data: {dtype_str}[3,{2 * vreg_elems}]", output)
+    for row in np_2d:
+      self.assertIn("{ " + ", ".join(map(str, row)) + " }", output)
+    self.assertIn(
+        f"Narrow 2D slice, data: {dtype_str}[2,{vreg_elems + 1}]", output
+    )
+    for row in np_2d[1:, 6 : vreg_elems + 7]:
+      self.assertIn("{ " + ", ".join(map(str, row)) + " }", output)
+
   def test_scalar_subcore(self):
     nl = self.num_lanes
     int32s = jnp.arange(512, dtype=jnp.int32).reshape(-1, nl)
