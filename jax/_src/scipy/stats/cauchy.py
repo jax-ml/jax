@@ -19,7 +19,7 @@ from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
-from jax._src.scipy.stats._util import prepare_args
+from jax._src.scipy.stats._util import promote_narrow_floats
 from jax._src.typing import Array, ArrayLike
 
 
@@ -51,7 +51,8 @@ def logpdf(x: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
     - :func:`jax.scipy.stats.cauchy.isf`
     - :func:`jax.scipy.stats.cauchy.ppf`
   """
-  (x, loc, scale), out_dtype = prepare_args("cauchy.logpdf", x, loc, scale)
+  (x, loc, scale), out_dtype = promote_narrow_floats(
+      "cauchy.logpdf", x, loc, scale)
   pi = _lax_const(x, np.pi)
   scaled_x = lax.div(lax.sub(x, loc), scale)
   normalize_term = lax.log(lax.mul(pi, scale))
