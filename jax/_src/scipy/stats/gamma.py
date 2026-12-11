@@ -20,6 +20,7 @@ from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
 from jax._src.scipy.special import (
     gammaln, xlogy, gammainc, gammaincc, _log_gammainc)
+from jax._src.scipy.stats._core import _clamp_to_support
 from jax._src.typing import Array, ArrayLike
 
 
@@ -168,7 +169,7 @@ def logcdf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1)
     - :func:`jax.scipy.stats.gamma.logsf`
   """
   x, a, loc, scale = promote_args_inexact("gamma.logcdf", x, a, loc, scale)
-  return _log_gammainc(a, _clamp_to_support(x, loc, scale), False)
+  return _log_gammainc(a, _clamp_to_support(x, loc, scale, np.inf), False)
 
 
 def sf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
@@ -237,16 +238,4 @@ def logsf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) 
     - :func:`jax.scipy.stats.gamma.logpdf`
   """
   x, a, loc, scale = promote_args_inexact("gamma.logsf", x, a, loc, scale)
-  return _log_gammainc(a, _clamp_to_support(x, loc, scale), True)
-
-
-def _clamp_to_support(x: Array, loc: Array, scale: Array) -> Array:
-  """Returns (x - loc) / scale clamped to [0, inf].
-
-  The double where keeps x = +-inf from making the gradients with respect to
-  loc and scale NaN.
-  """
-  x_is_inf = jnp.isinf(x)
-  y = lax.div(lax.sub(jnp.where(x_is_inf, loc, x), loc), scale)
-  return lax.clamp(_lax_const(x, 0), jnp.where(x_is_inf, x, y),
-                   _lax_const(x, np.inf))
+  return _log_gammainc(a, _clamp_to_support(x, loc, scale, np.inf), True)

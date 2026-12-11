@@ -39,7 +39,7 @@ from jax._src.lax.erf import (
 from jax._src.lax.lax import (AccuracyMode, Tolerance, add, bitwise_and,
                               bitwise_not, bitwise_or, broadcast_in_dim,
                               broadcast_shapes, convert_element_type, div, eq,
-                              exp, expm1, full_like, ge, gt, le, log, log1p, lt,
+                              exp, full_like, ge, gt, le, log, log1p, lt,
                               min as lax_min, mul, ne, neg, reciprocal, reduce,
                               select, sign,
                               standard_naryop, standard_unop, sub,
@@ -278,17 +278,6 @@ def lentz_thompson_barnett_algorithm(*,num_iterations, small, threshold, nth_par
   return state["h"]
 
 
-def _log1mexp(x):
-  """Computes log(1 - exp(x)) for x <= 0.
-
-  log(-expm1(x)) is accurate for x near 0 and log1p(-exp(x)) for large negative
-  x; the switch at -log(2) is the one recommended by Maechler (2012).
-  """
-  return select(gt(x, _const(x, -np.log(2))),
-                log(neg(expm1(x))),
-                log1p(neg(exp(x))))
-
-
 def regularized_incomplete_beta_impl(a, b, x, *, dtype, log_output=False):
   shape = a.shape
 
@@ -368,18 +357,21 @@ def regularized_incomplete_beta_impl(a, b, x, *, dtype, log_output=False):
   lbeta_ab_small_a = lgamma(b) - lgamma(a + b)
   lbeta_ab = lgamma(a) + lbeta_ab_small_a
   if log_output:
+    # Imported here: jax._src.nn.functions imports jax.numpy, which imports
+    # this module.
+    from jax._src.nn.functions import log1mexp
     # Returns log(betainc(a, b, x)). The factor is kept in log space, so that
     # the result does not underflow to -inf in the tails.
-    log_factor = select(lt(a, full_like(a, very_small)),
+    log_factor = select(lt(a, very_small),
                         log1p(-x) * b - lbeta_ab_small_a,
                         log(x) * a + log1p(-x) * b - lbeta_ab - log(a))
     result = log(continued_fraction) + log_factor
     # Rounding can push result slightly above 0.
     result = lax_min(result, _const(result, 0))
-    result = select(converges_rapidly, result, _log1mexp(result))
+    result = select(converges_rapidly, result, log1mexp(neg(result)))
     zero, one = -np.inf, 0
   else:
-    factor = select(lt(a, full_like(a, very_small)),
+    factor = select(lt(a, very_small),
                     exp(log1p(-x) * b - lbeta_ab_small_a),
                     exp(log(x) * a + log1p(-x) * b - lbeta_ab) / a)
     result = continued_fraction * factor
@@ -647,6 +639,9 @@ def log_igamma_impl(a, x, *, dtype, complement=False):
   The series and the continued fraction are combined with log(ax) instead of
   ax, so that the result does not underflow to -inf in the tails.
   """
+  # Imported here: jax._src.nn.functions imports jax.numpy, which imports this
+  # module.
+  from jax._src.nn.functions import log1mexp
   is_nan = bitwise_or(_isnan(a), _isnan(x))
   a_is_zero = eq(a, _const(a, 0))
   x_is_zero = eq(x, _const(x, 0))
@@ -679,7 +674,7 @@ def log_igamma_impl(a, x, *, dtype, complement=False):
                    dtype, IgammaMode.VALUE, None)))
   # Rounding in the sum above can push log_direct slightly above 0.
   log_direct = lax_min(log_direct, _const(log_direct, 0))
-  log_other = _log1mexp(log_direct)
+  log_other = log1mexp(neg(log_direct))
 
   if complement:
     output = select(use_igammac, log_direct, log_other)
