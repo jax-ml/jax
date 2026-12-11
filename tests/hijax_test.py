@@ -4429,6 +4429,26 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
       return y, y_dot, r[...], r_dot[...]
     self.assertAllClose(with_lin(True), with_lin(False))
 
+    # Ref-only linearize barriers replay residuals unless policy saves everything.
+    for reread in (False, True):
+      def ref_only_lin(x, dx, policy=None, rr=reread):
+        r = jax.new_ref(x, reread=rr)
+        r_dot = jax.new_ref(dx)
+        _, f_lin = jax.linearize(
+            jax.remat(lambda r: jnp.sin(r[...]).sum(), policy=policy), r)
+        return f_lin(r_dot)
+      jp_lin = jax.make_jaxpr(ref_only_lin)(jnp.float32(0.8), jnp.float32(0.5))
+      self.assertTrue(any(e.primitive.name == 'optimization_barrier'
+                          for e in jp_lin.jaxpr.eqns))
+      self.assertAllClose(jax.jit(ref_only_lin)(jnp.float32(0.8), jnp.float32(0.5)),
+                          jnp.cos(jnp.float32(0.8)) * jnp.float32(0.5))
+    jp_save_all = jax.make_jaxpr(
+        lambda x, dx: ref_only_lin(
+            x, dx, policy=jax.checkpoint_policies.everything_saveable))(
+                jnp.float32(0.8), jnp.float32(0.5))
+    self.assertFalse(any(e.primitive.name == 'optimization_barrier'
+                         for e in jp_save_all.jaxpr.eqns))
+
     # RematTrace forwards Ref residuals (input and local) without leaking grads
     # through non-Ref input residuals.
     @jax.custom_vjp

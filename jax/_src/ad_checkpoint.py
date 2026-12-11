@@ -1233,8 +1233,11 @@ class RematTraced(HiPrim):
 
   def linearized(self, primals_rem, *tangents):  # pyrefly: ignore[bad-param-name-override]
     primals, rem, out_nzs = primals_rem
-    if primals and self.prevent_cse is not False:
-      primals = lax_internal.optimization_barrier(primals)
+    if self.policy is not everything_saveable and self.prevent_cse is not False:
+      res, = rem.args
+      if primals or res:
+        primals, res = lax_internal.optimization_barrier((primals, res))
+        rem = Partial(rem.func, res)
     lin = rem(*primals)
     tangents = map(ad_util.instantiate, tangents)  # TODO
     outs = lin(*tangents)
