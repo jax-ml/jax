@@ -4119,5 +4119,189 @@ class LoweringCacheTest(jtu.JaxTestCase):
       )
 
 
+class SflagConflictTest(jtu.JaxTestCase):
+  """Tests for sflag slot conflict detection (https://github.com/jax-ml/jax/issues/43143).
+
+  When an SCS kernel that allocates a user REGULAR semaphore as an out_type
+  precedes an SCS+TEC kernel in the same compute_on('tpu_sparsecore') block,
+  both kernels independently claim sflag slot 0: the SCS kernel for the user
+  semaphore and the SCS+TEC kernel for the auto-inserted SCS-TEC completion
+  sync.  JAX now detects this at lowering time and raises NotImplementedError.
+  """
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.test_device_matches(["tpu", "cpu"]):
+      self.skipTest("Test only works on TPU or CPU.")
+
+  def _make_meshes(self):
+    scs = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=1)
+    tec = plsc.VectorSubcoreMesh(
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        num_cores=1,
+        num_subcores=1,
+    )
+    return scs, tec
+
+  def test_scs_semaphore_before_scs_tec_kernel_raises(self):
+    """An SCS kernel with a REGULAR semaphore out_type followed by an SCS+TEC
+    kernel in the same compute_on block must raise NotImplementedError."""
+    scs, tec = self._make_meshes()
+    shape = (8, 128)
+
+    @jax.jit
+    def f(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.HBM)
+      y_ref = pl.empty_ref_like(pltpu.HBM(shape, jnp.float32))
+
+      def first_kernel(input_ref, output_ref, sem):
+        pl.semaphore_signal(sem, 1)
+        pl.semaphore_wait(sem, 1)
+
+      # First kernel: SCS-only, allocates a REGULAR semaphore as output.
+      _x, _sem = pl.kernel(
+          first_kernel,
+          out_type=(
+              pltpu.HBM(shape, jnp.float32),
+              pltpu.SemaphoreType.REGULAR(()) @ scs,
+          ),
+          mesh=scs,
+          name="first_kernel",
+      )(x_ref, y_ref)
+
+      def scs_kernel(input_ref, output_ref):
+        pass
+
+      def tec_kernel_fn(input_ref, output_ref):
+        pass
+
+      # Second kernel: SCS+TEC — would auto-assign sflag slot 0 for the
+      # SCS-TEC completion sync, conflicting with the first kernel's slot 0.
+      pl.kernel(
+          [scs_kernel, tec_kernel_fn],
+          mesh=[scs, tec],
+          name="second_kernel",
+      )(x_ref, y_ref)
+
+      return jax.freeze(y_ref)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "sflag slot conflict"
+    ):
+      f.lower(jnp.ones(shape, jnp.float32)).compile()
+
+  def test_scs_tec_kernel_alone_does_not_raise(self):
+    """An SCS+TEC kernel with no preceding SCS semaphore kernel must not raise."""
+    _scs, tec = self._make_meshes()
+    scs, _ = self._make_meshes()
+    shape = (8, 128)
+
+    @jax.jit
+    def f(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.HBM)
+      y_ref = pl.empty_ref_like(pltpu.HBM(shape, jnp.float32))
+
+      def scs_kernel(input_ref, output_ref):
+        pass
+
+      def tec_kernel_fn(input_ref, output_ref):
+        pass
+
+      pl.kernel(
+          [scs_kernel, tec_kernel_fn],
+          mesh=[scs, tec],
+          name="only_kernel",
+      )(x_ref, y_ref)
+
+      return jax.freeze(y_ref)
+
+    # Should not raise at lowering time.
+    lowered = f.lower(jnp.ones(shape, jnp.float32))
+    self.assertIsNotNone(lowered)
+
+  def test_scs_semaphore_kernel_alone_does_not_raise(self):
+    """An SCS kernel with REGULAR semaphore output but no subsequent SCS+TEC
+    kernel must not raise."""
+    scs, _tec = self._make_meshes()
+    shape = (8, 128)
+
+    @jax.jit
+    def f(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.HBM)
+      y_ref = pl.empty_ref_like(pltpu.HBM(shape, jnp.float32))
+
+      def first_kernel(input_ref, output_ref, sem):
+        pl.semaphore_signal(sem, 1)
+        pl.semaphore_wait(sem, 1)
+
+      _x, _sem = pl.kernel(
+          first_kernel,
+          out_type=(
+              pltpu.HBM(shape, jnp.float32),
+              pltpu.SemaphoreType.REGULAR(()) @ scs,
+          ),
+          mesh=scs,
+          name="only_kernel",
+      )(x_ref, y_ref)
+
+      return jax.freeze(y_ref)
+
+    # Should not raise at lowering time.
+    lowered = f.lower(jnp.ones(shape, jnp.float32))
+    self.assertIsNotNone(lowered)
+
+  def test_separate_compute_on_blocks_no_conflict(self):
+    """Workaround: placing the two kernels in separate compute_on blocks
+    avoids the sflag slot conflict."""
+    scs, tec = self._make_meshes()
+    shape = (8, 128)
+
+    @jax.jit
+    def f(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.HBM)
+      y_ref = pl.empty_ref_like(pltpu.HBM(shape, jnp.float32))
+
+      def first_kernel(input_ref, output_ref, sem):
+        pl.semaphore_signal(sem, 1)
+        pl.semaphore_wait(sem, 1)
+
+      # First kernel in its own compute_on block.
+      @jax.jit
+      def run_first():
+        _x, _sem = pl.kernel(
+            first_kernel,
+            out_type=(
+                pltpu.HBM(shape, jnp.float32),
+                pltpu.SemaphoreType.REGULAR(()) @ scs,
+            ),
+            mesh=scs,
+            name="first_kernel",
+        )(x_ref, y_ref)
+      run_first()
+
+      def scs_kernel(input_ref, output_ref):
+        pass
+
+      def tec_kernel_fn(input_ref, output_ref):
+        pass
+
+      # Second kernel in its own compute_on block.
+      @jax.jit
+      def run_second():
+        pl.kernel(
+            [scs_kernel, tec_kernel_fn],
+            mesh=[scs, tec],
+            name="second_kernel",
+        )(x_ref, y_ref)
+      run_second()
+
+      return jax.freeze(y_ref)
+
+    # Should not raise.
+    lowered = f.lower(jnp.ones(shape, jnp.float32))
+    self.assertIsNotNone(lowered)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
