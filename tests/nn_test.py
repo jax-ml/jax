@@ -801,6 +801,16 @@ class NNFunctionsTest(jtu.JaxTestCase):
         atol=atol,
     )
 
+  @parameterized.parameters(False, True)
+  def testGeluFloat16Vjp(self, approximate):
+    x = jnp.array([-382, 382], dtype=jnp.float16)
+    fun = partial(nn.gelu, approximate=approximate)
+    value, pullback = jax.vjp(fun, x)
+    self.assertArraysEqual(value, np.array([-0.0, 382], dtype=np.float16))
+    self.assertArraysEqual(
+        pullback(jnp.full_like(x, 4096))[0], np.array([0, 4096], dtype=np.float16)
+    )
+
   @parameterized.parameters(*itertools.product(
       (jnp.float32, jnp.bfloat16, jnp.float16),
       (partial(nn.gelu, approximate=False),
