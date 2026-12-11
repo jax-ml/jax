@@ -1042,7 +1042,7 @@ def _remat3(f, *, policy, static_argnums, static_argnames, prevent_cse=True):
     else:
       cse_args = (args, kwargs) if kwargs else args
       prevent_cse_ = (False,) * len(consts) + tuple(api.tuptree_flags(
-          prevent_cse, tree_structure(cse_args), 'prevent_cse',
+          prevent_cse, tracing_registry.flatten(cse_args)[1], 'prevent_cse',
           'the prevent_cse argument to jax.checkpoint'))
     out_flat = RematTraced(jaxpr, policy, prevent_cse_)(*consts, *args_ft)
     return out_avals_ft.update(out_flat).unflatten()
@@ -1063,7 +1063,7 @@ def _read_snapshot(r):
     s = api.device_put(s, core.MemorySpace.Host, src=core.MemorySpace.Device)
   return s
 
-def dce(traced, policy, snaps=None):
+def dce(traced, policy, snaps=None, pin_refs=None):
   jaxpr_, attached = pe.separate_consts(traced.jaxpr)
   consts = [*attached, *traced._consts]
   if snaps is not None:
@@ -1100,7 +1100,10 @@ def dce(traced, policy, snaps=None):
     s = _read_snapshot(r) if (s := snaps.get(id(r))) is None else s
     return (s, r) if i in fwds else s
   res = [pack(i, r) for i, (r, k) in enumerate(zip(consts, keep_res)) if k]
-  return keep_primals, Partial(
+  pin_res = ((True,) * len(res) if pin_refs is None else tuple(
+      not isinstance(typeof(r), AbstractRef) or id(r) in pin_refs
+      for r, k in zip(consts, keep_res) if k))
+  return keep_primals, pin_res, Partial(
       partial(_dced, jaxpr, in_fwd, take, snap_avals, both, traced.out_tree,
               policy), res)
 
@@ -1116,6 +1119,18 @@ def _dced(jaxpr, in_fwd, take, snap_avals, both, out_tree, policy, res, *args):
   outs = RematTraced(jaxpr, policy)(*map(bind, take, snap_avals))
   fwd_ins = [x[1] if i in both else x for i, x in enumerate(ins)]
   return tree_unflatten(out_tree, subs_list(in_fwd, fwd_ins, outs))
+
+def _barrier_replay(primals, rem, cse, *extra):
+  if cse is False:
+    return primals, rem, *extra
+  (res,), (p_cse, r_cse) = rem.args, cse
+  unpinned_p, pinned_p = partition_list(p_cse, primals)
+  unpinned_r, pinned_r = partition_list(r_cse, res)
+  if tree_leaves((pinned_p, pinned_r, *extra)):
+    pinned_p, pinned_r, *extra = lax_internal.optimization_barrier(
+        (pinned_p, pinned_r, *extra))
+  return (merge_lists(p_cse, unpinned_p, pinned_p),
+          Partial(rem.func, merge_lists(r_cse, unpinned_r, pinned_r)), *extra)
 
 
 class RematTraced(HiPrim):
@@ -1156,10 +1171,17 @@ class RematTraced(HiPrim):
       return fn
     with config.mutable_array_checks(False):
       traced_bwd = api.jit(make_bwd).trace(*vals)
-    used, rem = dce(traced_bwd, self.policy, snaps)
+    cse = self.prevent_cse
+    val_cse, ref_cse = partition_list(
+        is_ref, [cse] * len(primals) if isinstance(cse, bool) else cse)
+    pin_refs = (None if isinstance(cse, bool) else
+                {id(r) for r, f in zip(refs, ref_cse) if f})
+    used, pin_res, rem = dce(traced_bwd, self.policy, snaps, pin_refs)
+    prevent_cse = cse is not False and (
+        tuple(f for f, u in zip(val_cse, used) if u), pin_res)
     primals_ = [x for x, u in zip(vals, used) if u]
     out_nzs, = out_nzs_cell
-    return primals_out, is_ref, used, primals_, rem, out_nzs
+    return primals_out, primals_, prevent_cse, rem, out_nzs
 
   @source_info_util.extend_name_stack('checkpoint')
   def expand(self, *args):
@@ -1180,13 +1202,8 @@ class RematTraced(HiPrim):
       out_nzs = f_vjp.out_nzs  # pyrefly: ignore[missing-attribute]
       rem = Partial(lambda res, *_: res, f_vjp)
       return primals_out, ([], Static(False), rem), list(out_nzs)
-    primals_out, is_ref, used, primals_, rem, out_nzs = self._trace_replay(
+    primals_out, primals_, prevent_cse, rem, out_nzs = self._trace_replay(
         api.vjp, in_nzs, primals)
-    if isinstance(self.prevent_cse, bool):
-      prevent_cse = self.prevent_cse
-    else:
-      val_cse, _ = partition_list(is_ref, self.prevent_cse)
-      prevent_cse = tuple(f for f, u in zip(val_cse, used) if u)
     return primals_out, (primals_, Static(prevent_cse), rem), list(out_nzs)
 
   def vjp_bwd(self, primals_rem, outgrad, *arg_accums):
@@ -1197,20 +1214,11 @@ class RematTraced(HiPrim):
                 if isinstance(e, (WriteEffect, AccumEffect)))):
       return None
     primals, prevent_cse, rem = primals_rem
-    prevent_cse = prevent_cse.val
-    if prevent_cse is not False:
-      which = ([True] * len(primals) if prevent_cse is True else
-               list(prevent_cse))
-      unpinned, pinned = partition_list(which, primals)
-      res, = rem.args
-      if config.remat_barrier_no_cotangents.value:
-        if pinned or res:
-          pinned, res = lax_internal.optimization_barrier((pinned, res))
-      else:
-        pinned, res, outgrad = lax_internal.optimization_barrier(
-            (pinned, res, outgrad))
-      rem = Partial(rem.func, res)
-      primals = merge_lists(which, unpinned, pinned)
+    if config.remat_barrier_no_cotangents.value:
+      primals, rem = _barrier_replay(primals, rem, prevent_cse.val)
+    else:
+      primals, rem, outgrad = _barrier_replay(
+          primals, rem, prevent_cse.val, outgrad)
     bwd = rem(*primals)
     _, logs = bwd.with_logs.with_refs(*arg_accums)(outgrad)
     return logs
@@ -1228,18 +1236,16 @@ class RematTraced(HiPrim):
           core.jaxpr_as_fun(self.jaxpr), *primals, in_nzs=in_nzs)
       out_nzs = f_lin.out_nzs  # pyrefly: ignore[missing-attribute]
       rem = Partial(lambda res, *_: res, f_lin)
-      return primals_out, ([], rem, tuple(out_nzs)), list(out_nzs)
-    primals_out, _, _, primals_, rem, out_nzs = self._trace_replay(
+      return (primals_out, ([], Static(False), rem, tuple(out_nzs)),
+              list(out_nzs))
+    primals_out, primals_, prevent_cse, rem, out_nzs = self._trace_replay(
         api.linearize, in_nzs, primals)
-    return primals_out, (primals_, rem, tuple(out_nzs)), list(out_nzs)
+    return (primals_out, (primals_, Static(prevent_cse), rem, tuple(out_nzs)),
+            list(out_nzs))
 
   def linearized(self, primals_rem, *tangents):  # pyrefly: ignore[bad-param-name-override]
-    primals, rem, out_nzs = primals_rem
-    if self.policy is not everything_saveable and self.prevent_cse is not False:
-      res, = rem.args
-      if primals or res:
-        primals, res = lax_internal.optimization_barrier((primals, res))
-        rem = Partial(rem.func, res)
+    primals, prevent_cse, rem, out_nzs = primals_rem
+    primals, rem = _barrier_replay(primals, rem, prevent_cse.val)
     lin = rem(*primals)
     tangents = map(ad_util.instantiate, tangents)  # TODO
     outs = lin(*tangents)

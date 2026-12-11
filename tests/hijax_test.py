@@ -4744,6 +4744,139 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
       self.assertTrue(any(l is r_rr for l in jax.tree.leaves(bwd_rr)))
       self.assertAllClose(bwd_rr(one)[0], jnp.float32(2.))
 
+  def test_remat_ref_tuple_prevent_cse(self):
+    w0 = jnp.ones((2, 3), jnp.float32)
+    x0 = jnp.ones((2,), jnp.float32)
+    one = jnp.float32(1.)
+
+    def barrier_shapes(fn, *args):
+      jp = jax.make_jaxpr(fn)(*args)
+      return [tuple((isinstance(v.aval, jax.ref.AbstractRef), v.aval.shape)
+                    for v in e.invars)
+              for e in jp.jaxpr.eqns
+              if e.primitive.name == 'optimization_barrier']
+
+    # Explicit Ref args (snapshot and reread), closed-over Refs, policy-saved
+    # residuals, and linearize.
+    for rr in (False, True):
+      def make_vjp_fn(cse, policy=None, rr=rr):
+        def fn(w, x):
+          w_ref = jax.new_ref(w, reread=rr)
+          f = jax.remat(lambda r, y: jnp.tanh(y @ r[...]).sum(),
+                        prevent_cse=cse, policy=policy)
+          _, bwd = jax.vjp(f, w_ref, x)
+          wg = jax.new_ref(jnp.zeros_like(w))
+          return bwd.with_refs(wg, jax.ad.GradValue())(one)[1], wg[...]
+        return fn
+
+      def vjp_barriers(cse, no_ct, policy=None):
+        with config.remat_barrier_no_cotangents(no_ct):
+          return barrier_shapes(make_vjp_fn(cse, policy), w0, x0)
+
+      def make_lin_fn(cse, policy=None, rr=rr):
+        def fn(w, x):
+          w_ref, w_dot = jax.new_ref(w, reread=rr), jax.new_ref(w)
+          f = jax.remat(lambda r, y: jnp.tanh(y @ r[...]).sum(),
+                        prevent_cse=cse, policy=policy)
+          return jax.linearize(f, w_ref, x)[1](w_dot, x)
+        return fn
+
+      w_tag, x_tag, ct_tag = (rr, (2, 3)), (False, (2,)), (False, ())
+      want_vjp = jax.jit(make_vjp_fn(True))(w0, x0)
+      want_lin = jax.jit(make_lin_fn(True))(w0, x0)
+      for cse, want in [
+          ((False, True), [x_tag]),
+          ((True, False), [w_tag]),
+          ((False, False), []),
+          ((True, True), [x_tag, w_tag]),
+      ]:
+        self.assertEqual(vjp_barriers(cse, True), [tuple(want)] if want else [])
+        self.assertEqual(vjp_barriers(cse, False), [(*want, ct_tag)])
+        self.assertEqual(barrier_shapes(make_lin_fn(cse), w0, x0),
+                         [tuple(want)] if want else [])
+      self.assertAllClose(jax.jit(make_vjp_fn((False, True)))(w0, x0), want_vjp)
+      self.assertAllClose(jax.jit(make_lin_fn((False, True)))(w0, x0), want_lin)
+
+      # Policy-saved residuals remain pinned even when Ref/val args are False.
+      dots = jax.checkpoint_policies.dots_saveable
+      self.assertEqual(vjp_barriers((False, False), True, dots),
+                       [((False, (3,)),)])
+      self.assertEqual(barrier_shapes(make_lin_fn((False, False), dots), w0, x0),
+                       [((False, (3,)),)])
+
+      # Closed-over Ref is unpinned under tuple prevent_cse, pinned under True.
+      def closed(cse, rr=rr):
+        def fn(w, x):
+          w_ref = jax.new_ref(w, reread=rr)
+          return jax.grad(jax.remat(
+              lambda y: jnp.tanh(y @ w_ref[...]).sum(), prevent_cse=cse))(x)
+        with config.remat_barrier_no_cotangents(True):
+          return barrier_shapes(fn, w0, x0)
+      self.assertEqual(closed((True,)), [(x_tag,)])
+      self.assertEqual(closed((False,)), [])
+      self.assertEqual(closed(True), [(x_tag, w_tag)])
+
+    # Forwarded + snapshotted Ref, sliced Ref (pos and kwarg), rule-closed-over
+    # Ref, and aliased Ref args under mutable_array_checks(False).
+    stash = jax.custom_vjp(lambda r, y: y)
+    stash.defvjp(lambda r, y: (y, r),
+                 lambda r, g: (jax.ref.addupdate(
+                     r, ..., jnp.full_like(r[...], g.sum())), g))
+    with config.remat_barrier_no_cotangents(True):
+      def fwd_both(cse):
+        def fn(w, x):
+          r = jax.new_ref(w, grad=False)
+          f = jax.remat(
+              lambda r, y: jnp.sin(y @ r[...]).sum() + stash(r, y).sum(),
+              prevent_cse=cse)
+          return jax.grad(f, argnums=1)(r, x), r[...]
+        return barrier_shapes(fn, w0, x0)
+      self.assertEqual(fwd_both((False, True)), [((False, (2,)),)])
+      self.assertEqual(fwd_both((True, False)),
+                       [((False, (2, 3)), (True, (2, 3)))])
+
+      def sliced(cse):
+        def fn(w, x, i):
+          r = jax.new_ref(w)
+          f = jax.remat(lambda v, y: jnp.tanh(y * v[...]).sum(), prevent_cse=cse)
+          return jax.grad(f, argnums=1)(r.at[:, i], x)
+        return barrier_shapes(fn, w0, x0, jnp.int32(1))
+      self.assertEqual(sliced((False, True)), [((False, (2,)),)])
+      self.assertEqual(sliced((True, False)),
+                       [((False, ()), (False, (2, 3)))])
+
+      def kw_sliced(w, x, i):
+        r = jax.new_ref(w)
+        f = jax.remat(lambda y, *, v: jnp.tanh(y * v[...]).sum(),
+                      prevent_cse=((True,), {'v': False}))
+        return jax.grad(f)(x, v=r.at[:, i])
+      self.assertEqual(barrier_shapes(kw_sliced, w0, x0, jnp.int32(1)),
+                       [((False, (2,)),)])
+
+      def rule_closed(cse):
+        def fn(w, x):
+          r = jax.new_ref(w, grad=False, reread=True)
+          g = jax.custom_vjp(lambda y: y.sum())
+          g.defvjp(lambda y: (y.sum(), y @ r[...]),
+                   lambda s, ct: (jnp.full_like(x, ct * s.sum()),))
+          return jax.grad(jax.remat(g, prevent_cse=cse))(x)
+        return barrier_shapes(fn, w0, x0)
+      self.assertEqual(rule_closed((True,)), [((False, (2,)),)])
+      self.assertEqual(rule_closed(True), [((False, (2,)), (True, (2, 3)))])
+
+      def aliased_ref(cse):
+        def fn(w):
+          r = jax.new_ref(w)
+          f = jax.remat(lambda a, b: jnp.tanh(a[...] + b[...]).sum(),
+                        prevent_cse=cse)
+          with config.mutable_array_checks(False):
+            _, bwd = jax.vjp(f, r, r)
+          rg = jax.new_ref(jnp.zeros_like(w))
+          return bwd.with_refs(rg, rg)(one), rg[...]
+        return barrier_shapes(fn, w0)
+      self.assertEqual(aliased_ref((True, False)), [((False, (2, 3)),)])
+      self.assertEqual(aliased_ref((False, False)), [])
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
