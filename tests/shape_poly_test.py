@@ -2561,12 +2561,12 @@ _POLY_SHAPE_TEST_HARNESSES = [
                 lambda x: lax_internal._delta(_f32, x.shape, axes=(0, 1)) + x,
                 arg_descriptors=[RandArg((3, 1), _f32)],
                 polymorphic_shapes=["b, ..."]),
-    PolyHarness("detrend", "linear_error",
+    PolyHarness("detrend", "linear",
                 jax.scipy.signal.detrend,
                 arg_descriptors=[RandArg((8,), _f32)],
                 polymorphic_shapes=["b"],
-                expect_error=(core.InconclusiveDimensionOperation,
-                              "is inconclusive")),
+                symbolic_constraints=["b >= 2"],
+                tol=1e-5),
     PolyHarness("dot_general", "",
                 lambda lhs, rhs: lax.dot_general(lhs, rhs,
                                                  dimension_numbers=(((2,), (1,)), ((0,), (0,)))),
@@ -2940,6 +2940,20 @@ _POLY_SHAPE_TEST_HARNESSES = [
                 arg_descriptors=[RandArg((3, 3), _f32)],
                 polymorphic_shapes=["b, b, ..."],
                 override_jax_config_flags={"jax_export_ignore_forward_compatibility": True}),
+    # GPU SVD needs a known orientation. Non-strict constraints also leave
+    # equality possible, so a strict comparison is inconclusive.
+    PolyHarness("lstsq", "symbolic_matrix",
+                jnp.linalg.lstsq,
+                arg_descriptors=[RandArg((5, 4), _f32), RandArg((5,), _f32)],
+                polymorphic_shapes=["m, n", "m"],
+                symbolic_constraints=["n <= m"],
+                tol=1e-5),
+    PolyHarness("pinv", "symbolic_matrix",
+                jnp.linalg.pinv,
+                arg_descriptors=[RandArg((4, 5), _f32)],
+                polymorphic_shapes=["m, n"],
+                symbolic_constraints=["m <= n"],
+                tol=1e-5),
     [
       PolyHarness(
           "matrix_rank", f"shape={jtu.format_shape_dtype_string(shape, _f32)}_poly={poly}",
@@ -3909,7 +3923,8 @@ class ShapePolyHarnessesTest(jtu.JaxTestCase):
     if harness.group_name == "eig" and not jtu.test_device_matches(["cpu"]):
       raise unittest.SkipTest("JAX implements eig only on CPU.")
 
-    if (harness.group_name in ("eigh", "svd", "matrix_rank") and
+    if (harness.group_name in
+        ("detrend", "eigh", "lstsq", "matrix_rank", "pinv", "svd") and
         not harness.polymorphic_shapes[0].endswith("...") and
         jtu.test_device_matches(["tpu"])):
       raise unittest.SkipTest(
