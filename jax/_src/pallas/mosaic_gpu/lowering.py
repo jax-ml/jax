@@ -3278,7 +3278,10 @@ def _reduce_lowering_rule(
     case mgpu.TiledLayout():
       if len(axes) != 1:
         raise NotImplementedError("Multi-axis reductions not supported")
-      reduced_dim = x.layout.tiling.tile_dimension(axes[0])
+      untiled_rank = len(x.shape) - len(x.layout.base_tile_shape)
+      reduced_axis = axes[0] - untiled_rank
+      assert reduced_axis >= 0, f"Cannot reduce untiled dimension {axes[0]}"
+      reduced_dim = x.layout.tiling.tile_dimension(reduced_axis)
       if any(reduced_dim[d] for d in x.layout.partitioned_warp_dims):
         dtype_bitwidth = dtypes.itemsize_bits(x_aval.dtype)
         if dtype_bitwidth % 8:
