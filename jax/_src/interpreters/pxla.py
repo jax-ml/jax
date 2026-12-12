@@ -1024,6 +1024,12 @@ _empty_traceback = xc.Traceback()
 
 def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
   from jax._src import shard_map  # type: ignore
+
+  if (prim in core.noop_partition_primitives or
+      (prim is pjit.reshard_p and mesh.are_all_axes_manual)):
+    x, = invals
+    return x
+
   in_avals = tuple(v.aval for v in eqn.invars)
   out_avals = tuple(v.aval for v in eqn.outvars)
 
