@@ -352,7 +352,16 @@ void PyExecutable::Register(nb::module_& m) {
            xla::ValueOrThrowWrapper(&PyExecutable::GetCompiledMemoryStats))
       .def("serialize",
            [](const PyExecutable& exec) -> nb::bytes {
-             std::string serialized = xla::ValueOrThrow(exec.Serialize());
+             absl::StatusOr<std::string> result;
+             {
+               // Release the GIL while serializing: Serialize() is a
+               // long-running pure-C++ call, and the persistent
+               // compilation cache invokes it after every compile.
+               nb::gil_scoped_release gil_release;
+               result = exec.Serialize();
+             }
+             // ValueOrThrow() and nb::bytes() need the GIL held again.
+             std::string serialized = xla::ValueOrThrow(std::move(result));
              return nb::bytes(serialized.data(), serialized.size());
            })
       .def("cost_analysis", [](const PyExecutable& exec) {
@@ -624,8 +633,16 @@ void PyLoadedExecutable::Register(nb::module_& m) {
                &PyLoadedExecutable::GetHumanReadableProgramText))
       .def("serialize",
            [](const PyLoadedExecutable& exec) -> nb::bytes {
-             std::string serialized =
-                 xla::ValueOrThrow(exec.ifrt_loaded_executable()->Serialize());
+             absl::StatusOr<std::string> result;
+             {
+               // Release the GIL while serializing: Serialize() is a
+               // long-running pure-C++ call, and the persistent
+               // compilation cache invokes it after every compile.
+               nb::gil_scoped_release gil_release;
+               result = exec.ifrt_loaded_executable()->Serialize();
+             }
+             // ValueOrThrow() and nb::bytes() need the GIL held again.
+             std::string serialized = xla::ValueOrThrow(std::move(result));
              return nb::bytes(serialized.data(), serialized.size());
            })
       .def(
