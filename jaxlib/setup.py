@@ -77,6 +77,7 @@ setup(
     package_data={
         'jaxlib': [
             '*.so',
+            '*.so.*',
             '*.dylib',
             '*.dll',
             '*.pyd*',
