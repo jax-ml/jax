@@ -4573,6 +4573,97 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
       self.assertAllClose((g_v2, r_v2[...]),
                           (2. * jnp.cos(one) + 2., jnp.float32(11.)))
 
+  def test_remat_jaxpr_non_residual_consts(self):
+    from jax._src.program_order import program_order
+
+    three = jnp.float32(3.)
+    xs = jnp.array([1., 2., 3.], jnp.float32)
+    policy = jax.checkpoint_policies.save_only_these_names('s')
+
+    # Concrete array closed over by fwd stays on rem_jaxpr.consts rather than
+    # returning from fwd_jaxpr (not stacked as (3, 4) across scan steps).
+    c = jnp.arange(1, 5, dtype=jnp.float32)
+    fc = jax.custom_vjp(lambda x: x * x)
+    fc.defvjp(lambda x: (x * x, jnp.sum(c) * x), lambda s, g: (2. * s * g,))
+    scan_c = jax.remat(lambda ys: jax.lax.scan(
+        lambda carry, y: (carry, fc(y)), jnp.float32(0.), ys)[1].sum())
+    self.assertEqual([a.shape for a, _ in saved_residuals(scan_c, xs)], [(3,)])
+    _, bwd_c = jax.vjp(scan_c, xs)
+    self.assertEqual([l.shape for l in jax.tree.leaves(bwd_c)], [(3,)])
+    self.assertAllClose(jax.jit(jax.grad(scan_c))(xs), 20. * xs)
+    self.assertAllClose(
+        jax.jit(jax.grad(jax.remat(jax.jit(fc))))(three), jnp.float32(60.))
+    self.assertAllClose(jax.jit(jax.grad(jax.remat(
+        lambda x: jax.lax.cond(x > 0, fc, lambda y: y, x))))(three),
+        jnp.float32(60.))
+
+    # Closed-over Ref or outer Tracer in fwd/defremat raises NotImplementedError
+    # across higher-order primitives; passing the Ref as an explicit arg works.
+    def make_vjp(r, save=False):
+      f = jax.custom_vjp(lambda x: x * x)
+      def fwd(x):
+        s = r[...] * x
+        if save:
+          s = jax.ad_checkpoint.checkpoint_name(s, 's')
+        return x * x, s
+      f.defvjp(fwd, lambda s, g: (2. * s * g,))
+      return f
+
+    r = jax.new_ref(jnp.float32(5.), grad=False, reread=True)
+    f = make_vjp(r)
+    fd = jax.custom_vjp(lambda x: x * x)
+    fd.defremat(lambda x: (x * x, r[...] * x), lambda s, x: (x * x, s),
+                lambda s, g: (2. * s * g,))
+    traced_f = jax.jit(f).trace(three)
+    for fn, arg in (
+        (jax.remat(jax.jit(f)), three),
+        (jax.remat(jax.jit(make_vjp(r, save=True)), policy=policy), three),
+        (jax.remat(jax.jit(fd)), three),
+        (jax.remat(jax.jit(lambda y: f(y) + r[...])), three),
+        (jax.remat(lambda y: jax.lax.cond(y > 0, f, lambda z: z, y)), three),
+        (jax.remat(program_order(enforce=True)(f)), three),
+        (jax.remat(lambda y: core.eval_jaxpr_p.bind(
+            *traced_f._consts, y, call_jaxpr=traced_f.jaxpr)[0]), three),
+        (jax.remat(lambda ys: jax.lax.scan(
+            lambda carry, y: (carry, f(y)), jnp.float32(0.), ys)[1].sum()), xs),
+    ):
+      with self.assertRaisesRegex(NotImplementedError, "closed over a Ref"):
+        jax.grad(fn)(arg)
+
+    @jax.jit
+    def outer_ref(x):
+      r_in = jax.new_ref(jnp.float32(5.), grad=False, reread=True)
+      return jax.grad(jax.remat(jax.jit(make_vjp(r_in))))(x)
+    with self.assertRaisesRegex(NotImplementedError, "closed over a Ref"):
+      outer_ref(three)
+
+    def outer_tracer(x, scale):
+      ft = jax.custom_vjp(lambda z: z * z)
+      ft.defvjp(lambda z: (z * z, scale * z), lambda s, g: (2. * s * g,))
+      return jax.grad(jax.remat(jax.jit(ft)))(x)
+    with self.assertRaisesRegex(
+        NotImplementedError, "closed over a traced value"):
+      jax.jit(outer_tracer)(three, jnp.float32(2.))
+    with self.assertRaisesRegex(
+        NotImplementedError, "closed over a traced value"):
+      jax.vmap(outer_tracer)(xs, xs)
+
+    f_arg = jax.custom_vjp(lambda r, x: x * x)
+    f_arg.defvjp(lambda r, x: (x * x, r[...] * x),
+                 lambda s, g: (None, 2. * s * g))
+    @jax.jit
+    def explicit_ok(x):
+      r_in = jax.new_ref(jnp.float32(5.), grad=False, reread=True)
+      g1 = jax.grad(jax.remat(lambda y: jax.jit(f_arg)(r_in, y)))(x)
+      g2 = jax.grad(jax.remat(lambda y: jax.lax.cond(
+          y > 0, lambda z: f_arg(r_in, z), lambda z: z, y)))(x)
+      g3 = jax.grad(jax.remat(lambda ys: jax.lax.scan(
+          lambda carry, y: (carry, f_arg(r_in, y)),
+          jnp.float32(0.), ys)[1].sum()))(xs)
+      return g1, g2, g3
+    self.assertAllClose(
+        explicit_ok(three), (jnp.float32(30.), jnp.float32(30.), 10. * xs))
+
   def test_remat_ref_reread_and_grad_false(self):
     w0 = jnp.array([1.5, -0.7], jnp.float32)
     x0 = jnp.array([0.4, 0.9], jnp.float32)
