@@ -18,8 +18,8 @@ from jax._src import core
 
 def new_ref(
     init_val: Any, *, memory_space: Any = None,
-    grad: bool = True, reread: bool = False, pin: bool = False,
-    kind: Any = None,
+    grad: bool | None = None, reread: bool | None = None,
+    pin: bool = False, kind: Any = None,
 ) -> core.Ref:
   """Create a mutable array reference with initial value ``init_val``.
 
@@ -30,13 +30,14 @@ def new_ref(
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
     grad: If False, the Ref carries no derivatives (operations on it stop
-      gradients and no tangent Ref is allocated).
+      gradients and no tangent Ref is allocated). Defaults to True.
     reread: If True, promises nothing writes the Ref during or between a
       rematted computation's forward and backward passes, allowing ``jax.remat``
-      to re-read the live Ref instead of saving an entry snapshot.
+      to re-read the live Ref instead of saving an entry snapshot. Defaults to
+      False.
     pin: Whether to lower the ref to a pinned buffer in HLO.
     kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
-      ``grad=False``.
+      ``grad=False``. Cannot be passed together with ``grad`` or ``reread``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
