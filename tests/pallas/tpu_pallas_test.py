@@ -8155,5 +8155,128 @@ class TPUPallasCacheKeyTest(ptu.PallasTPUTest):
       self.assertLess(len(debug_bytes), len(locs_str))
 
 
+class PallasCallRefUnionTest(ptu.PallasTPUTest):
+
+  def setUp(self):
+    super().setUp()
+    if not hasattr(tpu, 'AllocaUnionOp'):
+      self.skipTest('RefUnion requires a newer jaxlib')
+    if not jtu.is_libtpu_at_least('0.0.55'):
+      self.skipTest('RefUnion requires libtpu >= 0.0.55')
+
+  def test_vmem(self):
+    def kernel(x_ref, o_ref):
+      def scoped(union_ref):
+        (a0_ref, a_dict), (), b_ref = union_ref
+        a1_ref = a_dict['tail']
+        a0_ref[...] = x_ref[:8] + 1.0
+        a1_ref[:4] = x_ref[8:12] + 2.0
+        pltpu.store(a1_ref.at[4:8], x_ref[12:16] + 2.0)
+        a_sum = pltpu.load(a0_ref) + a1_ref[...]
+
+        def loop_body(*_):
+          b_ref[...] = (x_ref[...] * 2.0).astype(jnp.bfloat16)
+
+        jax.lax.fori_loop(0, 1, loop_body, None)
+        b_val = b_ref[...].astype(jnp.float32)
+        o_ref[...] = a_sum + b_val[:8] + b_val[8:]
+
+      pl.run_scoped(
+          scoped,
+          pl.RefUnion(
+              (
+                  pltpu.VMEM((8, 128), jnp.float32),
+                  {'tail': pltpu.VMEM((8, 128), jnp.float32)},
+              ),
+              (),
+              pltpu.VMEM((16, 128), jnp.bfloat16),
+          ),
+      )
+
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+    with pl.enable_poison_buffers(True):
+      out = self.pallas_call(
+          kernel, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32)
+      )(x)
+    b = (x * 2.0).astype(jnp.bfloat16).astype(jnp.float32)
+    expected = (x[:8] + 1.0) + (x[8:] + 2.0) + b[:8] + b[8:]
+    np.testing.assert_array_equal(out, expected)
+
+  def test_smem(self):
+    def kernel(x_ref, o_ref):
+      def scoped(union_ref):
+        (i0_ref, i1_ref), f_ref = union_ref
+        i0_ref[0] = x_ref[0] + 10
+        i1_ref[0] = i0_ref[0] + x_ref[1]
+        f_ref[0] = i1_ref[0].astype(jnp.float32) * 0.5
+        o_ref[0] = f_ref[0]
+
+      pl.run_scoped(
+          scoped,
+          pl.RefUnion(
+              (pltpu.SMEM((2,), jnp.int32), pltpu.SMEM((1,), jnp.int32)),
+              pltpu.SMEM((1,), jnp.float32),
+          ),
+      )
+
+    x = jnp.array([3, 5], dtype=jnp.int32)
+    out = self.pallas_call(
+        kernel,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+        out_shape=jax.ShapeDtypeStruct((1,), jnp.float32),
+    )(x)
+    np.testing.assert_array_equal(out, jnp.array([9.0], dtype=jnp.float32))
+
+  def test_dma(self):
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest('DMAs not supported on TPU generations <= 3')
+
+    def kernel(x_hbm, o_hbm):
+      def scoped(union_ref):
+        a_ref, b_ref = union_ref
+        pltpu.sync_copy(x_hbm.at[:8], a_ref)
+        b_ref[8:] = a_ref[...] + 1.0
+        pltpu.sync_copy(b_ref.at[8:], o_hbm)
+
+      pl.run_scoped(
+          scoped,
+          pl.RefUnion(
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.VMEM((16, 128), jnp.float32),
+          ),
+      )
+
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+    out = self.pallas_call(
+        kernel,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )(x)
+    np.testing.assert_array_equal(out, x[:8] + 1.0)
+
+  def test_errors(self):
+    out_shape = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    with self.subTest('scratch_shapes'):
+      with self.assertRaisesRegex(NotImplementedError, 'scratch_shapes'):
+        self.pallas_call(
+            lambda o_ref, u_ref: None,
+            out_shape=out_shape,
+            scratch_shapes=[pl.RefUnion(pltpu.VMEM((8, 128), jnp.float32))],
+        )()
+
+    with self.subTest('invalid_memory_space'):
+      with self.assertRaisesRegex(ValueError, 'only supports VMEM and SMEM'):
+        self.pallas_call(
+            lambda o_ref: pl.run_scoped(
+                lambda _: o_ref.set(jnp.zeros_like(o_ref)),
+                pl.RefUnion(pltpu.HBM((8, 128), jnp.float32)),
+            ),
+            out_shape=out_shape,
+        )()
+
+
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
