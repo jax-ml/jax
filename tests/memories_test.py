@@ -15,6 +15,7 @@
 import copy
 import functools
 import gc
+import json
 import math
 import re
 from absl.testing import absltest
@@ -62,6 +63,251 @@ def _create_inputs(shape, pspec, mem_kind=None):
   s = NamedSharding(mesh, pspec, memory_kind=mem_kind)
   inp = jax.device_put(np_inp, s)
   return mesh, s, np_inp, inp
+
+
+class LocalityDomainTest(jtu.JaxTestCase):
+
+  def _locality_devices(self, count=1):
+    if not jtu.is_device_cuda():
+      self.skipTest("Locality domains are only supported on CUDA.")
+    required = {"locality_domain:0", "locality_domain:1"}
+    devs = [d for d in jax.local_devices()
+            if required.issubset(m.kind for m in d.addressable_memories())]
+    if len(devs) < count:
+      self.skipTest(f"Requires {count} CUDA device(s) with {sorted(required)}.")
+    return devs[:count]
+
+  def test_gpu_stream_compiler_options_and_lowering(self):
+    def f(x):
+      return x + 1
+
+    # Option normalization and localize_workspaces plumbing.
+    cases = (
+        ({"stream_id": 3}, "gpu_stream:3", False),
+        ({"locality_domain": 4}, "gpu_stream:locality_domain:4", False),
+        (
+            {"locality_domain": 6, "localize_workspaces": True},
+            "gpu_stream:locality_domain:6",
+            True,
+        ),
+        (
+            {"locality_domain": 0, "localize_workspaces": False},
+            "gpu_stream:locality_domain:0",
+            False,
+        ),
+    )
+    for compiler_options, expected_type, expected_localize in cases:
+      with self.subTest(compiler_options=compiler_options):
+        wrapped = compute_on(
+            f,
+            compute_type="gpu_stream",
+            out_memory_spaces=jax.memory.Space.Device,
+            compiler_options={**compiler_options, "preserved": 7},
+        )
+        jaxpr = jax.make_jaxpr(wrapped)(np.arange(4.0)).jaxpr
+        eqns = [e for e in jaxpr.eqns if e.primitive.name == "compute_on"]
+        self.assertLen(eqns, 1)
+        self.assertEqual(eqns[0].params["compute_type"], expected_type)
+        self.assertEqual(
+            eqns[0].params["localize_workspaces"], expected_localize
+        )
+        self.assertEqual(
+            json.loads(eqns[0].params["compiler_options_json"]),
+            {"preserved": 7},
+        )
+
+    # Lowering emits stream/workspace attributes and preserves backend_config.
+    on_ld0 = compute_on(
+        f,
+        compute_type="gpu_stream",
+        out_memory_spaces=jax.memory.Space.Device,
+        compiler_options={
+            "locality_domain": 0,
+            "localize_workspaces": True,
+            "preserved": 7,
+        },
+    )
+    lowered_text = jax.jit(on_ld0).lower(np.arange(4.0)).as_text()
+    self.assertEqual(
+        lowered_text.count('_xla_stream_annotation = "locality_domain:0"'), 1
+    )
+    self.assertEqual(
+        lowered_text.count('_xla_localize_workspaces = "true"'), 1
+    )
+    self.assertIn("preserved", lowered_text)
+
+    on_ld0_no_ws = compute_on(
+        f,
+        compute_type="gpu_stream",
+        out_memory_spaces=jax.memory.Space.Device,
+        compiler_options={"locality_domain": 0, "localize_workspaces": False},
+    )
+    lowered_no_ws = jax.jit(on_ld0_no_ws).lower(np.arange(4.0)).as_text()
+    self.assertNotIn("_xla_localize_workspaces", lowered_no_ws)
+    self.assertNotIn("localize_workspaces", lowered_no_ws)
+
+    # Validation of invalid compiler_options combinations.
+    for bad_opts in (None, {}, {"stream_id": 0, "locality_domain": 0}):
+      with self.subTest(bad_opts=bad_opts):
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+          compute_on(
+              f,
+              compute_type="gpu_stream",
+              out_memory_spaces=jax.memory.Space.Device,
+              compiler_options=bad_opts,
+          )
+    with self.assertRaises(ValueError):
+      compute_on(
+          f,
+          compute_type="gpu_stream",
+          out_memory_spaces=jax.memory.Space.Device,
+          compiler_options={"stream_id": 0, "localize_workspaces": True},
+      )
+
+  def test_locality_memory_placement_and_copies(self):
+    device = self._locality_devices()[0]
+    values = np.arange(12, dtype=np.float32).reshape(3, 4)
+    s0 = make_single_device_sharding(device, memory_kind="locality_domain:0")
+    s1 = make_single_device_sharding(device, memory_kind="locality_domain:1")
+
+    # Eager placement and cross-domain copies.
+    arr0 = jax.device_put(values, s0)
+    arr1 = jax.device_put(arr0, s1)
+    arr0_again = jax.device_put(arr1, s0)
+    for arr_out, expected_sharding in ((arr0, s0), (arr1, s1), (arr0_again, s0)):
+      self.assertArraysEqual(arr_out, values)
+      self.assertEqual(arr_out.sharding, expected_sharding)
+
+    # In-jit placement for both returned and intermediate values.
+    arr = jax.device_put(values, device)
+    placement = '_xla_buffer_placement = "locality_domain:0"'
+
+    @jax.jit(out_shardings=s0)
+    def place_out(x):
+      return jax.device_put(x, s0)
+
+    self.assertIn(placement, place_out.lower(arr).as_text())
+    out = place_out(arr)
+    self.assertArraysEqual(out, values)
+    self.assertEqual(out.sharding, s0)
+
+    @jax.jit
+    def place_intermediate(x):
+      return jax.device_put(x * 2, s0) + 1
+
+    self.assertIn(placement, place_intermediate.lower(arr).as_text())
+    self.assertArraysEqual(place_intermediate(arr), values * 2 + 1)
+
+  def test_locality_compute_cross_domain_and_multi_output(self):
+    device = self._locality_devices()[0]
+    values = np.arange(8, dtype=np.float32)
+    mesh = jax.sharding.Mesh(np.asarray([device]), ("x",))
+    s0 = NamedSharding(mesh, P(), memory_kind="locality_domain:0")
+    s1 = NamedSharding(mesh, P(), memory_kind="locality_domain:1")
+    arr0 = jax.device_put(values, s0)
+
+    @compute_on(
+        compute_type="gpu_stream",
+        compiler_options={"locality_domain": 1, "localize_workspaces": True},
+        out_memory_spaces=(jax.memory.Space.Device, jax.memory.Space.Device),
+    )
+    def on_ld1(x):
+      return jnp.sin(x) * 2, x + 1
+
+    f = jax.jit(
+        lambda x: jax.device_put(on_ld1(x), (s0, s1)),
+        in_shardings=s0,
+        out_shardings=(s0, s1),
+    )
+    a, b = f(arr0)
+    self.assertArraysAllClose(a, np.sin(values) * 2)
+    self.assertEqual(a.sharding, s0)
+    self.assertArraysEqual(b, values + 1)
+    self.assertEqual(b.sharding, s1)
+    self.assertEqual(list(get_memory_kinds_from_executable(f, [arr0])),
+                     ["locality_domain:0", "locality_domain:1"])
+
+  def test_multi_device_sharded_locality_compute_and_donation(self):
+    devices = self._locality_devices(count=2)
+    mesh = jax.sharding.Mesh(np.asarray(devices), ("data",))
+    values = np.arange(16, dtype=np.float32)
+    s0 = NamedSharding(mesh, P("data"), memory_kind="locality_domain:0")
+    s_rep = NamedSharding(mesh, P(), memory_kind="locality_domain:0")
+    arr0 = jax.device_put(values, s0)
+
+    @compute_on(
+        compute_type="gpu_stream",
+        compiler_options={"locality_domain": 1},
+        out_memory_spaces=jax.memory.Space.Device,
+    )
+    def on_ld1(x):
+      return x * 2 + 1
+
+    f = jax.jit(
+        lambda x: jax.device_put(on_ld1(x), s0),
+        in_shardings=s0,
+        out_shardings=s0,
+        donate_argnums=(0,),
+    )
+    compiled = f.lower(arr0).compile()
+    out = compiled(arr0)
+    out.block_until_ready()
+    self.assertArraysEqual(out, values * 2 + 1)
+    self.assertEqual(out.sharding, s0)
+    self.assertTrue(all(
+        s.data.sharding.memory_kind == "locality_domain:0"
+        for s in out.addressable_shards))
+    self.assertTrue(arr0.is_deleted())
+    self.assertEqual(
+        compiled.runtime_executable().get_output_memory_kinds()[0],
+        ["locality_domain:0"],
+    )
+
+    # Collective over locality-backed shards.
+    @jax.jit(
+        in_shardings=s0,
+        out_shardings=s_rep,
+        compiler_options={"xla_gpu_experimental_use_collective_kernels": ""},
+    )
+    @jax.shard_map(mesh=mesh, in_specs=P("data"), out_specs=P())
+    def collective(x):
+      return lax.psum(x, "data")
+
+    coll_out = collective(out)
+    self.assertArraysEqual(
+        coll_out, (values * 2 + 1).reshape(2, -1).sum(axis=0))
+    self.assertEqual(coll_out.sharding, s_rep)
+
+  def test_locality_compute_jit_vmap_grad(self):
+    device = self._locality_devices()[0]
+    values = np.linspace(0.1, 0.8, 8, dtype=np.float32)
+    mesh = jax.sharding.Mesh(np.asarray([device]), ("x",))
+    s0 = NamedSharding(mesh, P(), memory_kind="locality_domain:0")
+    arr0 = jax.device_put(values, s0)
+
+    @compute_on(
+        compute_type="gpu_stream",
+        compiler_options={"locality_domain": 1, "localize_workspaces": True},
+        out_memory_spaces=jax.memory.Space.Device,
+    )
+    def on_ld1(x):
+      return jnp.sin(x)
+
+    vmapped = jax.jit(
+        lambda x: jax.device_put(jax.vmap(on_ld1)(x), s0),
+        in_shardings=s0,
+        out_shardings=s0,
+    )
+    self.assertArraysAllClose(vmapped(arr0), np.sin(values))
+
+    grad_fn = jax.jit(
+        jax.grad(lambda x: jnp.sum(on_ld1(x))),
+        in_shardings=s0,
+        out_shardings=s0,
+    )
+    grad_out = grad_fn(arr0)
+    self.assertArraysAllClose(grad_out, np.cos(values), rtol=1e-5)
+    self.assertEqual(grad_out.sharding, s0)
 
 
 class ShardingMemoriesTest(jtu.JaxTestCase):
@@ -2394,8 +2640,11 @@ class StreamAnnotationTest(jtu.JaxTestCase):
     arr1 = jax.device_put(np_inp, s)
     arr2 = jax.device_put(np_inp, s)
 
-    @compute_on(compute_type='gpu_stream:1',
-                 out_memory_spaces=jax.memory.Space.Device)
+    @compute_on(
+        compute_type="gpu_stream",
+        out_memory_spaces=jax.memory.Space.Device,
+        compiler_options={"stream_id": 1},
+    )
     def g(x, y):
       return x + y
 
