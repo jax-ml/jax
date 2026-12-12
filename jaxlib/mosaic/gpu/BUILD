@@ -251,6 +251,7 @@ cc_library(
 
 cc_library(
     name = "launch_config",
+    srcs = ["launch_config.cc"],
     hdrs = ["launch_config.h"],
     deps = ["@com_google_absl//absl/container:inlined_vector"],
 )
@@ -271,7 +272,6 @@ cc_library(
         "-Wl,--export-dynamic-symbol='nvshmemx_mc_ptr'",
     ],
     deps = [
-        ":launch_config",
         "@local_config_cuda//cuda:cuda_headers",
     ],
     alwayslink = True,
@@ -345,6 +345,7 @@ cc_library(
         "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:MC",
         "@llvm-project//llvm:OrcJIT",
+        "@llvm-project//llvm:OrcShared",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
@@ -501,7 +502,6 @@ cc_binary(
         "notap",
     ],
     deps = [
-        ":launch_config",
         "@local_config_cuda//cuda:cuda_headers",
         "@xla//xla/tsl/cuda:cudart",
     ],

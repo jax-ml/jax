@@ -82,6 +82,16 @@ WHEEL_BUILD_TARGET_DICT = {
 }
 
 
+def _parse_version_tuple(version: str) -> tuple[int, ...]:
+  parts = []
+  for part in version.split("."):
+    if part.isdigit():
+      parts.append(int(part))
+    else:
+      break
+  return tuple(parts)
+
+
 def add_global_arguments(parser: argparse.ArgumentParser):
   """Adds all the global arguments that applies to all the CLI subcommands."""
   default_python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -259,7 +269,8 @@ def add_artifact_subcommand_arguments(parser: argparse.ArgumentParser):
       action="store_true",
       help="""
         Should CUDA code be compiled using Clang? The default behavior is to
-        compile CUDA with NVCC.
+        compile CUDA with NVCC, except on Linux with hermetic libc++ and
+        CUDA < 13.4 where Clang is used automatically.
         """,
   )
 
@@ -666,7 +677,23 @@ async def main():
       wheel_build_command_base.append(
           f'--action_env=CLANG_CUDA_COMPILER_PATH="{clang_path}"'
       )
-    if args.build_cuda_with_clang:
+    use_clang_for_cuda = args.build_cuda_with_clang
+    if not use_clang_for_cuda and utils.is_linux(os_name) and not clang_local:
+      # Hermetic Linux builds use LLVM 22 libc++, which NVCC only supports
+      # starting in CUDA 13.4.
+      if args.cuda_version:
+        cuda_ver = _parse_version_tuple(args.cuda_version)
+        if cuda_ver and cuda_ver < (13, 4):
+          use_clang_for_cuda = True
+      elif cuda_major_version.isdigit() and int(cuda_major_version) < 13:
+        use_clang_for_cuda = True
+
+    if use_clang_for_cuda:
+      if not args.build_cuda_with_clang:
+        logger.info(
+            "Using Clang to compile CUDA code because NVCC < 13.4 does not"
+            " support hermetic libc++."
+        )
       logging.debug("Building CUDA with Clang")
       wheel_build_command_base.append("--config=build_cuda_with_clang")
     else:
