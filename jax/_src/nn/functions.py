@@ -499,10 +499,33 @@ def gelu(x: ArrayLike, approximate: bool = True) -> Array:
     cdf = 0.5 * (1.0 + jnp.tanh(sqrt_2_over_pi * (x_arr + 0.044715 * (x_arr ** 3))))
     return x_arr * cdf
   else:
-    sqrt_half = np.sqrt(0.5).astype(x_arr.dtype)
-    return jnp.array(
-        0.5 * x_arr * (lax.erfc(-x_arr * sqrt_half)), dtype=x_arr.dtype
-    )
+    return _gelu_exact(x_arr)
+
+
+@custom_derivatives.custom_jvp
+def _gelu_exact(x: Array) -> Array:
+  sqrt_half = np.sqrt(0.5).astype(x.dtype)
+  return jnp.array(0.5 * x * lax.erfc(-x * sqrt_half), dtype=x.dtype)
+
+
+@_gelu_exact.defjvp
+def _gelu_exact_jvp(primals, tangents):
+  (x,), (x_dot,) = primals, tangents
+  dtype = x.dtype
+  half = np.asarray(0.5, dtype=dtype)
+  sqrt_half = np.sqrt(0.5).astype(dtype)
+  inv_sqrt_2pi = np.sqrt(0.5 / np.pi).astype(dtype)
+  scaled_x = -x * sqrt_half
+  erfc_val = lax.erfc(scaled_x)
+  primal_out = (half * x) * erfc_val
+  cdf = half * erfc_val
+  pdf = inv_sqrt_2pi * lax.exp(-lax.square(scaled_x))
+  # Form x * pdf first so the transpose computes cotangent * (cdf + x * pdf).
+  # With FP16 loss scaling, (0.5 * x * cotangent) can overflow before it
+  # multiplies a vanishing pdf, giving inf * 0 = NaN.
+  tangent_out = (cdf + x * pdf) * x_dot
+  return primal_out, tangent_out
+
 
 @api.jit(static_argnames=("axis",))
 def glu(x: ArrayLike, axis: int = -1) -> Array:
