@@ -4552,6 +4552,43 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
         with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
           jax.grad(jax.remat(lambda x: bad(x * 1.5)))(one)
 
+    # Non-input closed-over Refs read in replay (defremat rem, custom_jvp, or
+    # raw outer-jit closure) also raise unless reread=True and unmutated.
+    r_hid = jax.new_ref(jnp.float32(0.), grad=False)
+    bad_dr = jax.custom_vjp(jnp.sin)
+    bad_dr.defremat(
+        lambda x: (jax.ref.set(r_hid, ..., jnp.cos(x)), (jnp.sin(x), ()))[1],
+        lambda _, x: (jnp.sin(x), r_hid[...]),
+        lambda c, g: (c * g,))
+    with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
+      jax.grad(jax.remat(lambda x: bad_dr(x) + bad_dr(2. * x)))(one)
+
+    r_scale = jax.new_ref(jnp.float32(5.), grad=False)
+    hid_jvp = make_cjvp(r_scale)
+    with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
+      jax.grad(jax.remat(hid_jvp))(one)
+    blk_post = lambda y: (z := hid_jvp(y), jax.ref.set(r_scale, ..., 99.), z)[2]
+    self.assertAllClose(
+        jax.jit(lambda x: jax.grad(jax.remat(blk_post))(x))(one),
+        jnp.float32(5.))
+    def nested_jit_raw_closure(x):
+      r = jax.new_ref(jnp.float32(5.), grad=False)
+      g = make_cjvp(r)
+      return jax.grad(jax.jit(jax.remat(
+          lambda y: (z := g(y), jax.ref.set(r, ..., 99.), z)[2])))(x)
+    with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
+      jax.jit(nested_jit_raw_closure)(one)
+    r_scale_rr = jax.new_ref(jnp.float32(5.), grad=False, reread=True)
+    self.assertAllClose(jax.grad(jax.remat(make_cjvp(r_scale_rr)))(one),
+                        jnp.float32(5.))
+    self.assertAllClose(
+        jax.jit(jax.grad(jax.remat(make_cjvp(r_scale_rr))))(one),
+        jnp.float32(5.))
+    bad_rr = jax.custom_jvp(jnp.sin)
+    bad_rr.defjvp(lambda p, t: (jax.ref.set(r_scale_rr, ..., p[0]), (p[0], t[0]))[1])
+    with self.assertRaisesRegex(NotImplementedError, "closed-over Ref"):
+      jax.grad(jax.remat(bad_rr))(one)
+
     # Zero-output custom_vjp writing a grad=True Ref raises on forward-mode AD.
     no_out = jax.custom_vjp(lambda ref, x: jax.ref.set(ref, ..., jnp.sin(x)))
     no_out.defvjp(lambda ref, x: (jax.ref.set(ref, ..., jnp.sin(x)), None),

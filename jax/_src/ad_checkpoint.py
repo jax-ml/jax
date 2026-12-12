@@ -1066,14 +1066,6 @@ def _read_snapshot(r):
 def dce(traced, policy, snaps=None, pin_refs=None):
   jaxpr_, attached = pe.separate_consts(traced.jaxpr)
   consts = [*attached, *traced._consts]
-  if snaps is not None:
-    non_in = {v for c, v in zip(consts, jaxpr_.invars[:len(consts)])
-              if isinstance(v.aval, AbstractRef) and id(c) not in snaps}
-    if non_in and any(isinstance(e, (WriteEffect, AccumEffect)) and
-                      e.input in non_in for e in jaxpr_.effects):
-      raise NotImplementedError(
-          "a custom derivative rule inside `jax.remat` writes to a closed-over "
-          "Ref that is not used in the primal computation")
   in_fwd = pe._jaxpr_forwarding(jaxpr_)
   for f, v in zip(in_fwd, jaxpr_.outvars):
     if f is None and isinstance(v.aval, AbstractRef):
@@ -1091,14 +1083,24 @@ def dce(traced, policy, snaps=None, pin_refs=None):
   keep_res, keep_primals = split_list(keep, [len(consts)])
   snap = [snaps is not None and isinstance(v.aval, AbstractRef)
           and not v.aval.kind.reread for v in jaxpr_.invars]
+  if snaps is not None and (non_in := {
+      v for c, v in zip(consts, jaxpr_.invars[:len(consts)])
+      if isinstance(v.aval, AbstractRef) and id(c) not in snaps}):
+    if (any(u and s and v in non_in
+            for u, s, v in zip(used, snap, jaxpr_.invars)) or
+        any(isinstance(e, (WriteEffect, AccumEffect)) and e.input in non_in
+            for e in jaxpr_.effects)):
+      raise NotImplementedError(
+          "a custom derivative rule inside `jax.remat` uses a closed-over Ref "
+          "that is not used in the primal computation; pass it as an argument "
+          "(or use `reread=True` if unmutated)")
   snap_avals = tuple(jaxpr_.invars[i].aval if snap[i] else None
                      for i, u in enumerate(used) if u)
   both = frozenset(kept_idx[i] for i, (u, s) in enumerate(zip(used, snap))
                    if u and s and i in fwds)
   def pack(i, r):
     if not (used[i] and snap[i]) or snaps is None: return r
-    s = _read_snapshot(r) if (s := snaps.get(id(r))) is None else s
-    return (s, r) if i in fwds else s
+    return (snaps[id(r)], r) if i in fwds else snaps[id(r)]
   res = [pack(i, r) for i, (r, k) in enumerate(zip(consts, keep_res)) if k]
   pin_res = ((True,) * len(res) if pin_refs is None else tuple(
       not isinstance(typeof(r), AbstractRef) or id(r) in pin_refs
