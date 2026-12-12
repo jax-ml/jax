@@ -123,6 +123,20 @@ jax_multiprocess_test(
 )
 
 jax_multiprocess_test(
+    name = "layout_test",
+    srcs = ["layout_test.py"],
+    enable_backends = [
+        "gpu",
+        "tpu",
+    ],
+    main = "layout_test.py",
+    deps = [
+        "//jax/_src:test_multiprocess",
+        "//jax/experimental:layout",
+    ],
+)
+
+jax_multiprocess_test(
     name = "multihost_utils_test",
     srcs = ["multihost_utils_test.py"],
     backend_tags = {
