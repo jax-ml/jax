@@ -29,6 +29,7 @@ Subpackages
    jax.ref
    jax.stages
    jax.test_util
+   jax.thunky
    jax.tree
    jax.tree_util
    jax.typing

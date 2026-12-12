@@ -22,7 +22,7 @@ import jax
 from jax import shard_map
 from jax._src import config
 from jax._src import test_util as jtu
-from jax.experimental import thunky
+from jax import thunky
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 import numpy as np

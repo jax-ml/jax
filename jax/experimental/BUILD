@@ -667,7 +667,7 @@ pytype_strict_library(
         "//jax:internal",
     ] + jax_visibility("thunky"),
     deps = [
-        "//jax/_src/thunky",
+        "//jax/thunky",
     ],
 )
 

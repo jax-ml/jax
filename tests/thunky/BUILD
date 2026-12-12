@@ -37,7 +37,7 @@ jax_multiplatform_test(
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
         "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:thunky",
+        "//jax/thunky",
         "//jaxlib/thunky:test_custom_calls",
     ] + py_deps([
         "absl/testing",
@@ -52,7 +52,7 @@ jax_multiplatform_test(
     enable_configs = ["gpu_h100x2_full"],
     tags = ["multiaccelerator"],
     deps = [
-        "//jax/experimental:thunky",
+        "//jax/thunky",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -69,7 +69,7 @@ jax_multiplatform_test(
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
         "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:thunky",
+        "//jax/thunky",
     ] + py_deps([
         "absl/testing",
         "numpy",
