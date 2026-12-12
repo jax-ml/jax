@@ -2606,6 +2606,20 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(jac, jacfwd(lambda x: x**3)(3.))
     self.assertAllClose(aux, [9.], check_dtypes=False)
 
+  @parameterized.parameters(4, 0)
+  def test_jacfwd_and_hessian_with_new_ref(self, size):
+    # https://github.com/jax-ml/jax/issues/42821
+    def f(x):
+      r = jax.new_ref(x)
+      r[...] = r[...] ** 3
+      s = r[...].sum()
+      return jax.freeze(r), s
+    x = jnp.arange(float(size))
+    jac, aux = jit(jacfwd(f, has_aux=True))(x)
+    self.assertAllClose(jac, jnp.diag(3 * x ** 2))
+    self.assertAllClose(aux, (x ** 3).sum())
+    self.assertAllClose(hessian(lambda x: f(x)[1])(x), jnp.diag(6 * x))
+
   def test_jacrev_and_aux_basic(self):
     jac, aux = jacrev(lambda x: (x**3, [x**2]), has_aux=True)(3.)
     self.assertAllClose(jac, jacrev(lambda x: x**3)(3.))
