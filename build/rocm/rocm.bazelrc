@@ -22,7 +22,6 @@ common:rocm_clang_local --noincompatible_enable_cc_toolchain_resolution
 common:rocm_clang_local --@rules_ml_toolchain//common:enable_hermetic_cc=False
 common:rocm_clang_local --repo_env USE_HERMETIC_CC_TOOLCHAIN=0
 common:rocm_clang_local --crosstool_top=@local_config_rocm//crosstool:toolchain
-common:rocm_clang_local --action_env=CLANG_COMPILER_PATH="/usr/lib/llvm-18/bin/clang" 
 
 # ROCm with hermetic toolchain from rules_ml_toolchain
 common:rocm_clang_hermetic --config=rocm
