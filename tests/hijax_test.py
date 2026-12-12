@@ -1790,6 +1790,52 @@ class HijaxTest(jtu.JaxTestCase):
           actual_grad = jax.jit(jax.grad(jax.remat(square)))(x)
       self.assertArraysAllClose(actual_grad, expected_grad)
 
+  def test_vmap_of_checkpoint_with_hijax_output(self):
+    @dataclass(frozen=True)
+    class Box:
+      x: jax.Array
+
+    @dataclass(frozen=True)
+    class BoxSpec(MappingSpec):
+      pass
+
+    @dataclass(frozen=True)
+    class BoxTy(HiType):
+      shape: tuple
+      dtype: object
+
+      def lo_ty(self): return [ShapedArray(self.shape, self.dtype)]
+      def lower_val(self, v): return [v.x]
+      def raise_val(self, x): return Box(x)
+      def to_tangent_aval(self): return self
+      def dec_rank(self, size, spec): return BoxTy(self.shape[1:], self.dtype)
+      def inc_rank(self, size, spec): return BoxTy((size, *self.shape), self.dtype)
+      def leading_axis_spec(self): return BoxSpec()
+
+    register_hitype(Box, lambda b: BoxTy(b.x.shape, b.x.dtype))
+
+    class Double(HiPrim):
+      def __init__(self, aval):
+        self.in_avals, self.out_aval, self.params = (aval,), aval, {}
+        super().__init__()
+
+      def expand(self, b):
+        return Box(2 * b.x)
+
+      def batch(self, axis_data, args, dims):
+        (b,), (d,) = args, dims
+        return double(b), d
+
+    def double(b):
+      return Double(jax.typeof(b))(b)
+
+    b = Box(jnp.arange(6.0).reshape(3, 2))
+    s = BoxSpec()
+    expected = jax.vmap(double, in_axes=s, out_axes=s, axis_size=3)(b)
+    actual = jax.vmap(jax.checkpoint(double), in_axes=s, out_axes=s,
+                      axis_size=3)(b)
+    self.assertAllClose(actual.x, expected.x)
+
   @parameterized.parameters([False, True])
   def test_linearize_rule(self, jit):
     class RaiseToStaticPower(HiPrim):

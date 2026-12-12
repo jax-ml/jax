@@ -788,7 +788,8 @@ def remat_vmap(axis_data, args, dims, *, jaxpr, prevent_cse, **params):
     jaxpr_batched = pe.convert_constvars_jaxpr(jaxpr_batched)
   if isinstance(prevent_cse, tuple):
     prevent_cse = (False,) * len(consts) + prevent_cse
-  out_dims = [0 if b else None for b in out_batched]
+  out_dims = [v.aval.leading_axis_spec() if b else None
+              for v, b in zip(jaxpr_batched.outvars, out_batched)]
   return remat_p.bind(*consts, *args, jaxpr=jaxpr_batched,
                       prevent_cse=prevent_cse, **params), out_dims
 batching.fancy_primitive_batchers[remat_p] = remat_vmap
@@ -1256,7 +1257,8 @@ class RematTraced(HiPrim):
     jaxpr_batched, out_batched = batching.batch_jaxpr_axes(
         self.jaxpr, axis_data, dims,
         [batching.zero_if_mapped] * len(self.jaxpr.outvars))
-    out_dims = [0 if b else None for b in out_batched]
+    out_dims = [v.aval.leading_axis_spec() if b else None
+                for v, b in zip(jaxpr_batched.outvars, out_batched)]
     return RematTraced(jaxpr_batched, self.policy,
                        self.prevent_cse)(*args), out_dims
 
