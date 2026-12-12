@@ -15,6 +15,7 @@
 load(
     "//jaxlib:jax.bzl",
     "if_cuda_is_configured",
+    "if_oss",
     "jax_generate_backend_suites",
     "jax_multiplatform_test",
     "jax_py_test",
@@ -44,6 +45,7 @@ jax_multiplatform_test(
         "gpu_h100",
         "gpu_h100_x32",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 16,
@@ -68,6 +70,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     tags = [
@@ -90,6 +93,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100x2",
         "gpu_b200x2",
+        "gpu_gb300x2",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     tags = ["multiaccelerator"],
@@ -108,10 +112,20 @@ jax_multiplatform_test(
         "--num_processes=2",
         "--gpus_per_process=1",
     ],
+    backend_variant_args = {
+        # TODO(b/586216016): Re-enable multimem tests once fixed.
+        "gpu_gb300x2": if_oss(
+            [],
+            google_value = [
+                "--extra_test_args=--exclude_test_targets=multimem",
+            ],
+        ),
+    },
     enable_backends = [],
     enable_configs = [
         "gpu_h100x2",
         "gpu_b200x2",
+        "gpu_gb300x2",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     tags = ["multiaccelerator"],
@@ -173,6 +187,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 10,
@@ -220,6 +235,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     shard_count = 8,
     tags = [
@@ -238,6 +254,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_gb300",
     ],
     tags = [
         "noasan",  # CUPTI leaks memory
