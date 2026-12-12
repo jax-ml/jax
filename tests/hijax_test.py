@@ -1831,17 +1831,18 @@ class HijaxTest(jtu.JaxTestCase):
     def double(b):
       return Double(jax.typeof(b))(b)
 
-    def f(b):
-      return double(b), Box(jnp.ones(2))
+    def f(b, c):
+      return double(b), c
 
     b = Box(jnp.arange(6.0).reshape(2, 3))
+    c = Box(jnp.ones(2))
     s = BoxSpec(axis=1)
     with config.remat3(remat3):
-      g = jax.vmap(jax.checkpoint(f), in_axes=s, out_axes=(s, None),
+      g = jax.vmap(jax.checkpoint(f), in_axes=(s, None), out_axes=(s, None),
                    axis_size=3)
       if jit:
         g = jax.jit(g)
-      actual, unmapped = g(b)
+      actual, unmapped = g(b, c)
     self.assertArraysAllClose(actual.x, 2 * b.x)
     self.assertArraysAllClose(unmapped.x, jnp.ones(2))
 
