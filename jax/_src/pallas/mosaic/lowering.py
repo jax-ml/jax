@@ -5158,8 +5158,9 @@ def _while_lowering_rule(
         body_jaxpr,
         *body_args,
     )
-    if loop_out:
-      scf.yield_(loop_out)
+    # Always emit a yield: `scf.while` requires a non-empty after block, even
+    # when the loop has no carries.
+    scf.yield_(loop_out)
   return list(while_op.results)
 
 
