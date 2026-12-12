@@ -1399,6 +1399,55 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self.assertAllClose(jax.jacrev(jnp_fun)(a, b), jax.jacrev(pinv_fun)(a, b),
                         atol=tol, rtol=tol)
 
+  @jtu.sample_product(custom_jvp3=[False, True])
+  def testLstsqGradShardMap(self, custom_jvp3):
+    rng = self.rng()
+    mesh = jtu.create_mesh((1,), ('batch',))
+    P = jax.sharding.PartitionSpec
+    a = rng.randn(1, 5, 3).astype(np.float32)
+    b = rng.randn(1, 5, 2).astype(np.float32)
+    a_dot = rng.randn(1, 5, 3).astype(np.float32)
+    b_dot = rng.randn(1, 5, 2).astype(np.float32)
+
+    with config.custom_jvp3(custom_jvp3):
+      for in_specs, a_in, b_in in [
+          ((P('batch'), P('batch')), a, b),
+          ((P('batch'), P()), a, b[0]),
+          ((P(), P('batch')), a[0], b),
+      ]:
+        def fn(x, y):
+          x_2d = x[0] if x.ndim == 3 else x
+          y_2d = y[0] if y.ndim == 3 else y
+          return jnp.linalg.lstsq(x_2d, y_2d)[0][None]
+
+        shmapped = jax.shard_map(
+            fn, mesh=mesh, in_specs=in_specs, out_specs=P('batch'),
+            check_vma=True)
+        grad_shmap = jit(grad(lambda x, y: shmapped(x, y).sum(),
+                              argnums=(0, 1)))(a_in, b_in)
+        grad_ref = jit(grad(lambda x, y: fn(x, y).sum(),
+                            argnums=(0, 1)))(a_in, b_in)
+        self.assertAllClose(grad_shmap, grad_ref, atol=1e-4, rtol=1e-4)
+
+      def fn_all(x, y):
+        sol, resid, rank, s = jnp.linalg.lstsq(x[0], y[0])
+        return sol[None], resid[None], rank[None], s[None]
+
+      shmapped_all = jax.shard_map(
+          fn_all, mesh=mesh, in_specs=(P('batch'), P('batch')),
+          out_specs=(P('batch'), P('batch'), P('batch'), P('batch')),
+          check_vma=True)
+      primals, tangents = jit(
+          lambda p, t: jvp(shmapped_all, p, t))((a, b), (a_dot, b_dot))
+      ref_primals, ref_tangents = jit(
+          lambda p, t: jvp(fn_all, p, t))((a, b), (a_dot, b_dot))
+      self.assertEqual(tangents[2].dtype, jax.float0)
+      self.assertAllClose(primals, ref_primals, atol=1e-4, rtol=1e-4)
+      self.assertAllClose(
+          (tangents[0], tangents[1], tangents[3]),
+          (ref_tangents[0], ref_tangents[1], ref_tangents[3]),
+          atol=1e-4, rtol=1e-4)
+
   # Regression test for incorrect type for eigenvalues of a complex matrix.
   def testIssue669(self):
     def test(x):

@@ -27,7 +27,6 @@ from jax._src import api
 from jax._src import core
 from jax._src import config
 from jax._src import deprecations
-from jax._src import dtypes
 from jax._src.custom_derivatives import custom_jvp
 from jax._src.lax import lax
 from jax._src.lax import linalg as lax_linalg
@@ -1501,9 +1500,13 @@ def solve(a: ArrayLike, b: ArrayLike) -> Array:
   return jnp.vectorize(lax_linalg._solve, signature=signature)(a, b)
 
 
+def _lstsq_mask(s: Array, rcond: Array | float) -> Array:
+  return (s > 0) & (s >= jnp.array(rcond, dtype=s.dtype) * s[0])
+
+
 def _lstsq_svd(a: Array, b: Array, rcond: Array | float):
   u, s, vt = svd(a, full_matrices=False)
-  mask = (s > 0) & (s >= jnp.array(rcond, dtype=s.dtype) * s[0])
+  mask = _lstsq_mask(s, rcond)
   safe_s = jnp.where(mask, s, 1).astype(a.dtype)
   s_inv = jnp.where(mask, 1 / safe_s, 0)[:, np.newaxis]
   uTb = tensor_contractions.matmul(u.conj().T, b, precision=lax.Precision.HIGHEST)
@@ -1513,9 +1516,9 @@ def _lstsq_svd(a: Array, b: Array, rcond: Array | float):
 
 @custom_jvp
 def _lstsq_solve(a: Array, b: Array, rcond: Array | float
-                 ) -> tuple[Array, Array, Array]:
-  x, mask, s, *_ = _lstsq_svd(a, b, rcond)
-  return x, mask.sum(), s
+                 ) -> tuple[Array, Array]:
+  x, _, s, *_ = _lstsq_svd(a, b, rcond)
+  return x, s
 
 
 @_lstsq_solve.defjvp
@@ -1535,8 +1538,7 @@ def _lstsq_solve_jvp(primals, tangents):
   x_dot = (a_pinv(b_dot - a_dot @ x + a_pinv_h(_H(a_dot) @ r))
            + w - _H(vt) @ jnp.where(mask[:, np.newaxis], vt @ w, 0))
   s_dot = ufuncs.real((u.conj() * (a_dot @ _H(vt))).sum(0))
-  rank = mask.sum()
-  return (x, rank, s), (x_dot, np.zeros(rank.shape, dtypes.float0), s_dot)
+  return (x, s), (x_dot, s_dot)
 
 
 def _lstsq(a: ArrayLike, b: ArrayLike, rcond: Array | float | None, *,
@@ -1565,7 +1567,8 @@ def _lstsq(a: ArrayLike, b: ArrayLike, rcond: Array | float | None, *,
       rcond = float(jnp.finfo(dtype).eps) * max(n, m)
     else:
       rcond = jnp.where(rcond < 0, jnp.finfo(dtype).eps, rcond)
-    x, rank, s = _lstsq_solve(a, b, rcond)
+    x, s = _lstsq_solve(a, b, rcond)
+    rank = _lstsq_mask(s, rcond).sum()
   # Numpy returns empty residuals in some cases. To allow compilation, we
   # default to returning full residuals in all cases.
   if numpy_resid and (rank < n or m <= n):

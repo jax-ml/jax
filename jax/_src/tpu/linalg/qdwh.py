@@ -180,17 +180,19 @@ def _qdwh(x, m, n, max_iterations, eps):
     u_prev = u
     u = update_fn(u, m, n, params)
 
-    is_not_converged = True
     if test_convergence:
       is_not_converged = jnp_linalg.norm(u - u_prev) > tol_norm
+    else:
+      is_not_converged = lax.full_like(u, True, dtype=bool, shape=())
     return u, is_not_converged
 
   def iterate(u, coefs, **kwargs):
+    not_converged = lax.full_like(u, True, dtype=bool, shape=())
     if not coefs:
-      return u, True
+      return u, not_converged
     coefs = jnp.array(coefs).astype(x.dtype)
     body = functools.partial(iteration, coefs=coefs, **kwargs)
-    return lax.fori_loop(0, len(coefs), body, (u, True))
+    return lax.fori_loop(0, len(coefs), body, (u, not_converged))
 
   u, _ = iterate(
       u, coefs=qr_coefs, update_fn=_use_qr, test_convergence=False
