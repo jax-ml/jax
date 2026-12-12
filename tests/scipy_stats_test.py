@@ -2187,6 +2187,21 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self.assertEqual(lsp_stats.betabinom.logpmf(0, 0, 10, 5, 0),
                      osp_stats.betabinom.logpmf(0, 0, 10, 5, 0))
 
+  @jtu.sample_product(method=["logpmf", "pmf"])
+  def testBetaBinomFractionalTrials(self, method):
+    lax_fun = getattr(lsp_stats.betabinom, method)
+    scipy_fun = getattr(osp_stats.betabinom, method)
+
+    def args_maker():
+      k = np.array([0., 0., 1., 3.])
+      n = np.array([0., 1.5, 2., 2.5])
+      return [k, n, 2., 3.]
+
+    self._CheckAgainstNumpy(
+        scipy_fun, lax_fun, args_maker, check_dtypes=False, tol=5e-4
+    )
+    self._CompileAndCheck(lax_fun, args_maker)
+
   def testBetaBinomLogPmfNegativeLoc(self):
     lax_fun = lsp_stats.betabinom.logpmf
     scipy_fun = osp_stats.betabinom.logpmf
