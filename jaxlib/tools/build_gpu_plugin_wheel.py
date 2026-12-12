@@ -75,6 +75,12 @@ parser.add_argument(
     "--srcs", help="source files for the wheel", action="append"
 )
 parser.add_argument(
+    "--libcxx_shared",
+    help="hermetic libc++ shared library files to bundle in the wheel",
+    action="append",
+    default=[],
+)
+parser.add_argument(
     "--nvidia_wheel_versions_data",
     default=None,
     required=False,
@@ -112,6 +118,7 @@ def prepare_cuda_plugin_wheel(
     cuda_version,
     wheel_sources,
     nvidia_wheel_versions_data,
+    libcxx_shared=None,
 ):
   """Assembles a source tree for the wheel in `wheel_sources_path`"""
   source_file_prefix = build_utils.get_source_file_prefix(wheel_sources)
@@ -148,10 +155,16 @@ def prepare_cuda_plugin_wheel(
       dst_dir=plugin_dir,
       dst_filename="xla_cuda_plugin.so",
   )
+  build_utils.copy_shared_libs(libcxx_shared, plugin_dir)
 
 
 def prepare_rocm_plugin_wheel(
-    wheel_sources_path: pathlib.Path, *, cpu, rocm_version, wheel_sources
+    wheel_sources_path: pathlib.Path,
+    *,
+    cpu,
+    rocm_version,
+    wheel_sources,
+    libcxx_shared=None,
 ):
   """Assembles a source tree for the ROCm wheel in `wheel_sources_path`."""
   source_file_prefix = build_utils.get_source_file_prefix(wheel_sources)
@@ -187,9 +200,14 @@ def prepare_rocm_plugin_wheel(
       dst_dir=plugin_dir,
       dst_filename="xla_rocm_plugin.so",
   )
+  build_utils.copy_shared_libs(libcxx_shared, plugin_dir)
 
 def prepare_oneapi_plugin_wheel(
-    wheel_sources_path: pathlib.Path, *, cpu, wheel_sources
+    wheel_sources_path: pathlib.Path,
+    *,
+    cpu,
+    wheel_sources,
+    libcxx_shared=None,
 ):
   """Assembles a source tree for the ONEAPI wheel in `wheel_sources_path`."""
   source_file_prefix = build_utils.get_source_file_prefix(wheel_sources)
@@ -224,6 +242,7 @@ def prepare_oneapi_plugin_wheel(
       dst_dir=plugin_dir,
       dst_filename="xla_oneapi_plugin.so",
   )
+  build_utils.copy_shared_libs(libcxx_shared, plugin_dir)
 
 
 tmpdir = None
@@ -242,6 +261,7 @@ try:
         cuda_version=args.platform_version,
         wheel_sources=args.srcs,
         nvidia_wheel_versions_data=args.nvidia_wheel_versions_data,
+        libcxx_shared=args.libcxx_shared,
     )
     package_name = "jax cuda plugin"
   elif args.enable_rocm:
@@ -250,6 +270,7 @@ try:
         cpu=args.cpu,
         rocm_version=args.platform_version,
         wheel_sources=args.srcs,
+        libcxx_shared=args.libcxx_shared,
     )
     package_name = "jax rocm plugin"
   elif args.enable_oneapi:
@@ -257,6 +278,7 @@ try:
         pathlib.Path(sources_path),
         cpu=args.cpu,
         wheel_sources=args.srcs,
+        libcxx_shared=args.libcxx_shared,
     )
     package_name = "jax oneapi plugin"
   else:
