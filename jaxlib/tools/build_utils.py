@@ -105,6 +105,22 @@ def copy_file(
       shutil.copy(src_file_loc, dst_file)
 
 
+def copy_shared_libs(
+    lib_paths: Sequence[str] | None,
+    dst_dir: pathlib.Path,
+) -> None:
+  """Copies shared library files (e.g., hermetic libc++) into `dst_dir`."""
+  if not lib_paths:
+    return
+  dst_dir.mkdir(parents=True, exist_ok=True)
+  for lib_path in lib_paths:
+    dst_file = os.path.join(dst_dir, os.path.basename(lib_path))
+    if is_windows():
+      shutil.copyfile(lib_path, dst_file)
+    else:
+      shutil.copy(lib_path, dst_file)
+
+
 def platform_tag(cpu: str, accelerator: str = "none") -> str:
   platform_name, cpu_name = platform_tags.PLATFORM_TAGS_DICT[
       (platform.system(), cpu, accelerator)

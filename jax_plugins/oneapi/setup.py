@@ -57,7 +57,7 @@ setup(
         "Programming Language :: Python :: 3",
     ],
     package_data={
-        package_name: ["xla_oneapi_plugin.so"],
+        package_name: ["*.so", "*.so.*"],
     },
     zip_safe=False,
     entry_points={

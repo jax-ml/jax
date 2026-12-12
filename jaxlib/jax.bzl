@@ -186,6 +186,7 @@ def nanobind_extension(
         module_name = None,
         pytype_srcs = None,
         data = [],
+        linkopts = [],
         **kwargs):
     module_name_suffix = module_name or name
     if pytype_srcs == None:
@@ -196,7 +197,20 @@ def nanobind_extension(
             ],
             allow_empty = True,
         )
-    _pybind_extension(name = name, module_name = module_name, data = data + pytype_srcs, **kwargs)
+    if native.package_name() == "jaxlib/cpu":
+        # Extensions in jaxlib/cpu/ are packaged one directory below jaxlib/,
+        # where the hermetic libc++ shared library is located.
+        linkopts = linkopts + select({
+            "@platforms//os:linux": ["-Wl,-rpath,$$ORIGIN/.."],
+            "//conditions:default": [],
+        })
+    _pybind_extension(
+        name = name,
+        module_name = module_name,
+        data = data + pytype_srcs,
+        linkopts = linkopts,
+        **kwargs
+    )
 
 def py_extension(name, srcs, copts, deps, linkopts = []):
     nanobind_extension(name, srcs = srcs, copts = copts, linkopts = linkopts, deps = deps, module_name = name)
@@ -564,6 +578,10 @@ def _jax_wheel_impl(ctx):
         for f in src.files.to_list():
             srcs.append(f)
             args.add("--srcs=%s" % (f.path))
+    for src in ctx.attr.libcxx_shared:
+        for f in src.files.to_list():
+            srcs.append(f)
+            args.add("--libcxx_shared=%s" % (f.path))
 
     args.set_param_file_format("flag_per_line")
     args.use_param_file("@%s", use_always = False)
@@ -595,6 +613,7 @@ _jax_wheel = rule(
         "platform_name": attr.string(),
         "git_hash": attr.label(default = Label("//jaxlib/tools:jaxlib_git_hash")),
         "source_files": attr.label_list(allow_files = True),
+        "libcxx_shared": attr.label_list(allow_files = True),
         "output_path": attr.label(default = Label("//jaxlib/tools:output_path")),
         "enable_cuda": attr.bool(default = False),
         # A cuda/rocm/oneapi version is required for gpu wheels; for cpu wheels, it can be an empty string.
@@ -677,6 +696,10 @@ def jax_wheel(
             Label("//jaxlib/tools:linux_x86_64"): "x86_64",
         }),
         source_files = source_files,
+        libcxx_shared = [] if platform_independent else select({
+            "@platforms//os:linux": [Label("@rules_ml_toolchain//cc/libcxx:libc++_shared")],
+            "//conditions:default": [],
+        }),
     )
 
 def deploy_wheel(name, wheel):
