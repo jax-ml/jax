@@ -169,6 +169,29 @@ def py_test(name, **kwargs):
 def py_library_providing_imports_info(*, name, lib_rule = py_library, **kwargs):
     lib_rule(name = name, **_strip_google_py_kwargs(kwargs))
 
+# Maps subpackages whose standalone nanobind_extension targets are packaged inside
+# a parent package's wheel directory to the package where runtime_libs (e.g.,
+# libc++_hermetic.so.X) are placed. Extensions co-located with their
+# runtime_libs (jaxlib/, cuda/, rocm/, oneapi/, mosaic/gpu/) are already covered
+# by the toolchain's `-Wl,-rpath,$ORIGIN`.
+_EXTENSION_RUNTIME_LIBS_ROOT = {
+    "jaxlib/cpu": "jaxlib",
+}
+
+def _runtime_libs_rpath(pkg):
+    """Returns RPATH linkopts from `pkg` to its wheel's runtime_libs root."""
+    root = _EXTENSION_RUNTIME_LIBS_ROOT.get(pkg)
+    if not root or pkg == root:
+        return []
+    if not pkg.startswith(root + "/"):
+        fail("Expected package %r to be under runtime_libs root %r" % (pkg, root))
+    depth = len(pkg[len(root) + 1:].split("/"))
+    rel = "/".join([".."] * depth)
+    return select({
+        Label("//:is_linux_dynamic_libcxx"): ["-Wl,-rpath,$$ORIGIN/" + rel],
+        "//conditions:default": [],
+    })
+
 def nanobind_extension(
         name,
         additional_stubgen_deps = [],  # @unused
@@ -178,7 +201,22 @@ def nanobind_extension(
         module_name = None,
         pytype_srcs = None,
         data = [],
+        linkopts = [],
         **kwargs):
+    """Builds a nanobind Python extension module.
+
+    Args:
+      name: Name of the extension target.
+      additional_stubgen_deps: Unused in OSS (for internal parity).
+      stub_replacement_patterns: Unused in OSS (for internal parity).
+      postprocess_stubgen: Unused in OSS (for internal parity).
+      enable_stub_generation: Unused in OSS (for internal parity).
+      module_name: Optional Python module name (defaults to `name`).
+      pytype_srcs: Optional `.pyi` stub files (auto-globbed if `None`).
+      data: Additional runtime data dependencies.
+      linkopts: Additional linker flags.
+      **kwargs: Additional arguments forwarded to `_pybind_extension`.
+    """
     module_name_suffix = module_name or name
     if pytype_srcs == None:
         pytype_srcs = native.glob(
@@ -188,7 +226,14 @@ def nanobind_extension(
             ],
             allow_empty = True,
         )
-    _pybind_extension(name = name, module_name = module_name, data = data + pytype_srcs, **kwargs)
+    linkopts = linkopts + _runtime_libs_rpath(native.package_name())
+    _pybind_extension(
+        name = name,
+        module_name = module_name,
+        data = data + pytype_srcs,
+        linkopts = linkopts,
+        **kwargs,
+    )
 
 def py_extension(name, srcs, copts, deps, linkopts = []):
     nanobind_extension(name, srcs = srcs, copts = copts, linkopts = linkopts, deps = deps, module_name = name)
@@ -556,6 +601,10 @@ def _jax_wheel_impl(ctx):
         for f in src.files.to_list():
             srcs.append(f)
             args.add("--srcs=%s" % (f.path))
+    for src in ctx.attr.runtime_libs:
+        for f in src.files.to_list():
+            srcs.append(f)
+            args.add("--runtime_libs=%s" % (f.path))
 
     args.set_param_file_format("flag_per_line")
     args.use_param_file("@%s", use_always = False)
@@ -587,6 +636,7 @@ _jax_wheel = rule(
         "platform_name": attr.string(),
         "git_hash": attr.label(default = Label("//jaxlib/tools:jaxlib_git_hash")),
         "source_files": attr.label_list(allow_files = True),
+        "runtime_libs": attr.label_list(allow_files = True),
         "output_path": attr.label(default = Label("//jaxlib/tools:output_path")),
         "enable_cuda": attr.bool(default = False),
         # A cuda/rocm/oneapi version is required for gpu wheels; for cpu wheels, it can be an empty string.
@@ -669,6 +719,10 @@ def jax_wheel(
             Label("//jaxlib/tools:linux_x86_64"): "x86_64",
         }),
         source_files = source_files,
+        runtime_libs = [] if platform_independent else select({
+            Label("//:is_linux_dynamic_libcxx"): [Label("@rules_ml_toolchain//cc/libcxx:libc++_shared")],
+            "//conditions:default": [],
+        }),
     )
 
 def deploy_wheel(name, wheel):

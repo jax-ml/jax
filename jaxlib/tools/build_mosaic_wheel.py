@@ -60,6 +60,12 @@ parser.add_argument(
     "--srcs", help="source files for the wheel", action="append"
 )
 parser.add_argument(
+    "--runtime_libs",
+    help="runtime shared library files to bundle in the wheel",
+    action="append",
+    default=[],
+)
+parser.add_argument(
     "--nvidia_wheel_versions_data",
     default=None,
     required=True,
@@ -79,6 +85,7 @@ def assemble_sources(
     cuda_version,
     wheel_sources,
     nvidia_wheel_versions_data,
+    runtime_libs=None,
 ):
   """Assembles a source tree for the wheel in `wheel_sources_path`"""
   source_file_prefix = build_utils.get_source_file_prefix(wheel_sources)
@@ -108,6 +115,9 @@ def assemble_sources(
           f"{source_file_prefix}jaxlib/mosaic/gpu/wheel/__init__.py",
           f"{source_file_prefix}jaxlib/version.py",
       ],
+  )
+  build_utils.copy_shared_libs(
+      runtime_libs, mgpudir / f"mosaic_gpu_cuda{cuda_version}"
   )
 
   # This sets the cuda version in setup.py
@@ -144,6 +154,7 @@ try:
       cuda_version=args.platform_version,
       wheel_sources=args.srcs,
       nvidia_wheel_versions_data=args.nvidia_wheel_versions_data,
+      runtime_libs=args.runtime_libs,
   )
   if args.editable:
     build_utils.build_editable(sources_path, args.output_path, package_name)
