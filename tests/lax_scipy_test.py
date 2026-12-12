@@ -468,6 +468,84 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     self._CompileAndCheck(lsp_special_fn, args_maker)
     self._CheckAgainstNumpy(osp_special.sph_harm_y, lsp_special_fn, args_maker)
 
+  @jtu.sample_product(dtype=float_dtypes)
+  @jax.numpy_dtype_promotion('standard')
+  def testSphHarmYPolesAndGradients(self, dtype):
+    if jtu.is_device_tpu_at_least(6):
+      self.skipTest("TODO(b/364258243): fails on TPU v6+")
+    # Regression test for catastrophic cancellation and NaN/inf gradients near
+    # the poles (theta = 0, pi) when computing |sin(theta)| via sqrt(1 - cos^2).
+    eps = 1e-8 if dtype == np.float64 else 1e-4
+    rtol = 1e-11 if dtype == np.float64 else 1e-5
+
+    # Forward accuracy near both poles for nonzero m (previously cancelled to 0).
+    n = jnp.array([1, 2, 2, 5], dtype=jnp.int32)
+    m = jnp.array([1, 1, 2, 5], dtype=jnp.int32)
+    phi = jnp.zeros(4, dtype=dtype)
+    for theta_val in (eps, 1e-3, np.pi - eps):
+      theta = jnp.full(4, theta_val, dtype=dtype)
+      actual = lsp_special.sph_harm_y(n, m, theta, phi, n_max=5)
+      expected = osp_special.sph_harm_y(
+          np.asarray(n),
+          np.asarray(m),
+          np.asarray(theta, dtype=np.float64),
+          np.asarray(phi, dtype=np.float64),
+      ).astype(actual.dtype)
+      self.assertAllClose(actual, expected, rtol=rtol, atol=0)
+
+    # Reverse- and forward-mode gradients at theta = 0, near theta = 0, and pi.
+    modes_and_grads = [
+        (1, 0, 0.0),
+        (1, 1, -0.5 * np.sqrt(3.0 / (2.0 * np.pi))),
+        (1, -1, 0.5 * np.sqrt(3.0 / (2.0 * np.pi))),
+        (2, 0, 0.0),
+        (2, 1, -0.5 * np.sqrt(15.0 / (2.0 * np.pi))),
+        (2, 2, 0.0),
+    ]
+    n_arr = jnp.array([nm[0] for nm in modes_and_grads], dtype=jnp.int32)
+    m_arr = jnp.array([nm[1] for nm in modes_and_grads], dtype=jnp.int32)
+    expected_pole_grad = np.array(
+        [nm[2] for nm in modes_and_grads], dtype=dtype)
+    phi_arr = jnp.zeros(len(modes_and_grads), dtype=dtype)
+
+    def real_sph_harm(theta):
+      return jnp.real(
+          lsp_special.sph_harm_y(n_arr, m_arr, theta, phi_arr, n_max=2))
+
+    # North pole (theta = 0)
+    theta_zero = jnp.zeros(len(modes_and_grads), dtype=dtype)
+    grad_fn = jax.grad(lambda t: jnp.sum(real_sph_harm(t)))
+    grad_rev = jax.jit(grad_fn)(theta_zero)
+    _, grad_fwd = jax.jvp(
+        real_sph_harm, (theta_zero,), (jnp.ones_like(theta_zero),))
+    self.assertAllClose(grad_rev, expected_pole_grad, rtol=rtol, atol=1e-6)
+    self.assertAllClose(
+        grad_fwd, expected_pole_grad.astype(grad_fwd.dtype),
+        rtol=rtol, atol=1e-6)
+
+    # Near North pole (theta = eps) and South pole (theta = pi) under vmap
+    theta_batch = jnp.stack([
+        jnp.full(len(modes_and_grads), eps, dtype=dtype),
+        jnp.full(len(modes_and_grads), np.pi, dtype=dtype),
+    ])
+    grad_batch = jax.vmap(grad_fn)(theta_batch)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grad_batch))))
+    self.assertAllClose(
+        grad_batch[0, :5], expected_pole_grad[:5], rtol=1e-3, atol=1e-3)
+
+    # Second derivative at theta = 0 for axisymmetric (m = 0) modes
+    for deg in (1, 2):
+      nd = jnp.array([deg], dtype=jnp.int32)
+      md = jnp.array([0], dtype=jnp.int32)
+      pd = jnp.zeros(1, dtype=dtype)
+      f = lambda t, nd=nd, md=md, deg=deg: jnp.real(
+          lsp_special.sph_harm_y(nd, md, t, pd, n_max=deg)[0])
+      d2 = jax.grad(lambda s: jax.grad(f)(jnp.array([s], dtype=dtype))[0])(
+          dtype(0.0))
+      expected_d2 = dtype(
+          -np.sqrt((2 * deg + 1) / (4 * np.pi)) * deg * (deg + 1) / 2.0)
+      self.assertAllClose(d2, expected_d2, rtol=rtol, atol=1e-6)
+
   @jtu.sample_product(
     n_zero_sv=n_zero_svs,
     degeneracy=degeneracies,
