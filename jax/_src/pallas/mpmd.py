@@ -908,6 +908,9 @@ def mpmd_map(
     name: str | None = None,
     metadata: dict[str, str] | None = None,
 ) -> Callable[..., Any]:
+  interpret = (
+      config.pallas_tpu_interpret_mode_context_manager.value or interpret
+  )
   return _mpmd_map(
       meshes_and_fns,
       out_types,
@@ -1089,9 +1092,6 @@ def _mpmd_map(
   )
 
   def wrapper(*args):
-    effective_interpret = (
-        config.pallas_tpu_interpret_mode_context_manager.value or interpret
-    )
     flat_args_ft = ft.flatten(args)
     flat_args, in_tree = flat_args_ft.vals, flat_args_ft.tree
 
@@ -1243,7 +1243,7 @@ def _mpmd_map(
           out_avals=flat_out_avals,
           input_output_aliases=FrozenDict(input_output_aliases),
           compiler_params=compiler_params,
-          interpret=effective_interpret,
+          interpret=interpret,
           debug=debug,
           cost_estimate=cost_estimate,
           metadata=FrozenDict(metadata) if metadata is not None else None,

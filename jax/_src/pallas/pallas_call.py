@@ -1229,6 +1229,8 @@ def _pallas_call(
     cost_estimate: CostEstimate | None = None,
     metadata: dict[str, str] | None = None,
 ):
+  interpret = (
+      config.pallas_tpu_interpret_mode_context_manager.value or interpret)
 
   if mesh is not None:
     if tuple(mesh.shape.values()) != grid_spec.grid:
@@ -1248,9 +1250,6 @@ def _pallas_call(
 
   @api.jit(inline=api.Inline.JAX_EARLY)
   def wrapped(*args):
-    effective_interpret = (
-        config.pallas_tpu_interpret_mode_context_manager.value or interpret
-    )
     flat_args_with_paths, in_tree = tree_util.tree_flatten_with_path(args)
     in_paths, flat_args = unzip2(flat_args_with_paths)
     flat_in_avals = tuple(jax_core.typeof(a) for a in flat_args)
@@ -1327,7 +1326,7 @@ def _pallas_call(
           out_avals=flat_out_avals,
           jaxpr=jaxpr,
           debug=debug,
-          interpret=effective_interpret,
+          interpret=interpret,
           grid_mapping=grid_mapping,
           mesh=mesh,
           input_output_aliases=tuple(input_output_aliases.items()),
