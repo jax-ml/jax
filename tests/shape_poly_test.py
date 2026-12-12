@@ -2715,6 +2715,13 @@ _POLY_SHAPE_TEST_HARNESSES = [
                          lax.FftType.RFFT, lax.FftType.IRFFT)
          for nr_fft_lengths in (1, 2)
     ],
+    [
+        PolyHarness("rfftfreq", f"n={n}",
+                    lambda x: jnp.fft.rfftfreq(x.shape[0]),
+                    arg_descriptors=[RandArg((n,), _f32)],
+                    polymorphic_shapes=["b"])
+        for n in (6, 7)
+    ],
     PolyHarness("full", "",
                 lambda x: lax.full((x.shape[0], 2), 3.) + x,
                 arg_descriptors=[RandArg((3, 1), _f32)],
