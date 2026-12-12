@@ -77,6 +77,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
+  * {func}`jax.scipy.sparse.linalg.gmres` and
+    {func}`jax.scipy.sparse.linalg.bicgstab` now use the transpose of the
+    preconditioner `M` when solving the transposed system for reverse-mode
+    derivatives. Previously, gradients could be inaccurate for a nonsymmetric
+    `M`. `M` must now be a linear operator, and a function or matmul-compatible
+    `M` must be transposable with {func}`jax.linear_transpose` ({jax-issue}`#29449`).
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.
