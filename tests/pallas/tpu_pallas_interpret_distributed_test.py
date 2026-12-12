@@ -19,13 +19,16 @@ contains only tests that use shard_map.
 """
 
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax._src import core as jax_core
 from jax._src import shard_map
 from jax._src import test_util as jtu
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as interpret_lib
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
@@ -1378,6 +1381,342 @@ class InterpretDistributedTest(jtu.JaxTestCase):
         )
     )
     np.testing.assert_array_equal(sharded(src), src)
+
+  def test_exact_dma_clock_slots_counted_across_devices(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def kernel(x_ref, o_ref, send_sem, recv_sem):
+      my_id = lax.axis_index("x")
+      left = lax.rem(my_id + num_devices - 1, jnp.int32(num_devices))
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      barrier_sem = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(barrier_sem, device_id=(left,))
+      pl.semaphore_signal(barrier_sem, device_id=(right,))
+      pl.semaphore_wait(barrier_sem, 2)
+      copy = pltpu.make_async_remote_copy(
+          src_ref=x_ref,
+          dst_ref=o_ref,
+          send_sem=send_sem,
+          recv_sem=recv_sem,
+          device_id=(right,),
+      )
+      copy.start()
+      copy.wait()
+
+    x = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices)
+    )
+
+    def run(exact_dma_clock_slots):
+      return jax.jit(
+          shard_map.shard_map(
+              pl.pallas_call(
+                  kernel,
+                  out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+                  in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+                  out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                  scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+                  compiler_params=pltpu.CompilerParams(collective_id=0),
+                  interpret=pltpu.InterpretParams(
+                      detect_races=True,
+                      exact_dma_clock_slots=exact_dma_clock_slots,
+                  ),
+              ),
+              mesh=mesh,
+              in_specs=P(None, "x"),
+              out_specs=P(None, "x"),
+              check_vma=False,
+          )
+      )(x)
+
+    np.testing.assert_array_equal(run(num_devices), np.roll(x, 128, axis=1))
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        f"exact_dma_clock_slots={num_devices - 1} exhausted",
+    ):
+      jax.block_until_ready(run(num_devices - 1))
+    pltpu.reset_tpu_interpret_mode_state()
+
+  def _kernel_jaxpr(self, kernel, sem_type, *, num_cores=None):
+    """Returns the jaxpr of `kernel(x_ref, o_ref, sem_1, sem_2)`."""
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    if num_cores is None:
+      call = pl.pallas_call(
+          kernel,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          scratch_shapes=[sem_type] * 2,
+          interpret=pltpu.InterpretParams(),
+      )
+    else:
+      call = pl.kernel(
+          kernel,
+          mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=num_cores),
+          out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          scratch_types=[sem_type(())] * 2,
+          interpret=pltpu.InterpretParams(),
+      )
+    jaxpr = jax.make_jaxpr(call, axis_env=[("x", 2)])(
+        jnp.zeros((8, 128), jnp.float32)
+    )
+
+    def kernel_jaxprs(jaxpr):
+      for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "pallas_call":
+          yield eqn.params["jaxpr"]
+        elif eqn.primitive.name == "mpmd_map":
+          yield from eqn.params["jaxprs"]
+        else:
+          for subjaxpr in jax_core.jaxprs_in_params(eqn.params):
+            yield from kernel_jaxprs(subjaxpr)
+
+    (kernel_jaxpr,) = kernel_jaxprs(jaxpr)
+    return kernel_jaxpr
+
+  def test_has_remote_communication(self):
+    peer = lambda: 1 - lax.axis_index("x")
+
+    def local_dma(x_ref, o_ref, sem, _):
+      pltpu.async_copy(x_ref, o_ref, sem).wait()
+
+    def remote_dma(x_ref, o_ref, send_sem, recv_sem):
+      pltpu.make_async_remote_copy(
+          x_ref, o_ref, send_sem, recv_sem, device_id=(peer(),)
+      ).start()
+
+    def remote_dma_in_when(x_ref, o_ref, send_sem, recv_sem):
+      @pl.when(lax.axis_index("x") == 0)
+      def _():
+        remote_dma(x_ref, o_ref, send_sem, recv_sem)
+
+    def remote_dma_in_loop(x_ref, o_ref, send_sem, recv_sem):
+      @pl.loop(0, 2)
+      def _(i):
+        del i
+        remote_dma(x_ref, o_ref, send_sem, recv_sem)
+
+    def remote_signal(x_ref, o_ref, sem, _):
+      del x_ref, o_ref
+      pl.semaphore_signal(sem, 1, device_id={"x": peer()})
+
+    def remote_wait_send_only(x_ref, o_ref, send_sem, recv_sem):
+      pltpu.make_async_remote_copy(
+          x_ref, o_ref, send_sem, recv_sem, device_id=(peer(),)
+      ).wait_send()
+
+    def tagged_remote_signal(x_ref, o_ref, sem, _):
+      del x_ref, o_ref, sem
+      bar = pltpu.get_barrier_semaphore(tag="test_has_remote_communication")
+      pl.semaphore_signal(bar, 1, device_id={"x": peer()}, core_index=0)
+
+    def core_signal(x_ref, o_ref, sem, _):
+      del x_ref, o_ref
+      pl.semaphore_signal(sem, 1, core_index=1 - lax.axis_index("core"))
+
+    def core_axis_device_id_signal(x_ref, o_ref, sem, _):
+      del x_ref, o_ref
+      pl.semaphore_signal(
+          sem, 1, device_id={"core": 1 - lax.axis_index("core")}
+      )
+
+    dma, regular = pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.REGULAR
+    for kernel, sem_type, num_cores, expected in (
+        (local_dma, dma, None, False),
+        (remote_dma, dma, None, True),
+        (remote_dma_in_when, dma, None, True),
+        (remote_dma_in_loop, dma, None, True),
+        (remote_signal, regular, None, True),
+        (remote_wait_send_only, dma, None, False),
+        (tagged_remote_signal, regular, None, True),
+        (core_signal, regular, 2, False),
+        (core_axis_device_id_signal, regular, 2, True),
+    ):
+      with self.subTest(kernel.__name__):
+        jaxpr = self._kernel_jaxpr(kernel, sem_type, num_cores=num_cores)
+        self.assertEqual(
+            interpret_lib._has_remote_communication(jaxpr), expected
+        )
+
+  def test_entry_barrier_only_for_communicating_kernels(self):
+    pltpu.reset_tpu_interpret_mode_state()
+    interpret = pltpu.InterpretParams(detect_races=True)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    barrier = interpret_lib._barrier
+    calls = []
+
+    def counting_barrier(token, device_id):
+      calls.append(int(device_id))
+      return barrier(token, device_id)
+
+    def local_copy(x_ref, o_ref, sem):
+      pltpu.async_copy(x_ref, o_ref, sem).wait()
+
+    def self_remote_copy(x_ref, o_ref, send_sem, recv_sem):
+      copy = pltpu.make_async_remote_copy(
+          x_ref,
+          o_ref,
+          send_sem,
+          recv_sem,
+          device_id=(lax.axis_index("x"),),
+      )
+      copy.start()
+      copy.wait()
+
+    def peer_exchange(x_ref, o_ref, send_sem, recv_sem):
+      copy = pltpu.make_async_remote_copy(
+          x_ref,
+          o_ref,
+          send_sem,
+          recv_sem,
+          device_id=(1 - lax.axis_index("x"),),
+      )
+      copy.start()
+      copy.wait()
+
+    def protocol_fn(x):
+      y = pl.pallas_call(
+          local_copy,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=interpret,
+      )(x)
+      y = pl.pallas_call(
+          self_remote_copy,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+          compiler_params=pltpu.CompilerParams(
+              collective_id=0, allow_collective_id_without_custom_barrier=True
+          ),
+          interpret=interpret,
+      )(y)
+      y = pl.pallas_call(
+          self_remote_copy,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+          compiler_params=pltpu.CompilerParams(skip_device_barrier=True),
+          interpret=interpret,
+      )(y)
+      return pl.pallas_call(
+          peer_exchange,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+          interpret=interpret,
+      )(y)
+
+    mesh = jax.sharding.Mesh(jax.devices()[:2], ("x",))
+    protocol = jax.jit(
+        shard_map.shard_map(
+            protocol_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    x = jnp.arange(8 * 256, dtype=jnp.float32).reshape((8, 256))
+    with mock.patch.object(interpret_lib, "_barrier", counting_barrier):
+      res = jax.block_until_ready(protocol(x))
+    self.assertCountEqual(calls, [0, 1])
+    np.testing.assert_array_equal(res, np.roll(x, 128, axis=1))
+
+  def test_has_remote_communication_with_custom_interpret_impl(self):
+    custom_prim = jax_core.Primitive("test_custom_comm_prim")
+    custom_prim.def_abstract_eval(lambda x: x)
+
+    @interpret_lib.register_tpu_interpret_impl(custom_prim)
+    def _custom_impl(x):
+      return x + 1.0
+
+    try:
+      def custom_only(x_ref, o_ref, send_sem, recv_sem):
+        del send_sem, recv_sem
+        o_ref[...] = custom_prim.bind(x_ref[...])
+
+      def custom_and_remote_dma(x_ref, o_ref, send_sem, recv_sem):
+        o_ref[...] = custom_prim.bind(x_ref[...])
+        pltpu.make_async_remote_copy(
+            x_ref, o_ref, send_sem, recv_sem, device_id=(1 - lax.axis_index("x"),)
+        ).start()
+
+      self.assertIsNone(
+          interpret_lib._has_remote_communication(
+              self._kernel_jaxpr(custom_only, pltpu.SemaphoreType.DMA)
+          )
+      )
+      self.assertTrue(
+          interpret_lib._has_remote_communication(
+              self._kernel_jaxpr(custom_and_remote_dma, pltpu.SemaphoreType.DMA)
+          )
+      )
+
+      def simple_kernel(x_ref, o_ref):
+        o_ref[...] = custom_prim.bind(x_ref[...])
+
+      vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+      out = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+      x_single = jnp.ones((8, 128), jnp.float32)
+      np.testing.assert_allclose(
+          pl.pallas_call(
+              simple_kernel,
+              in_specs=[vmem],
+              out_specs=vmem,
+              out_shape=out,
+              interpret=pltpu.InterpretParams(),
+          )(x_single),
+          x_single + 1.0,
+      )
+
+      mesh = jtu.create_mesh((2,), ("x",))
+      x_two = jnp.ones((8, 256), jnp.float32)
+      with self.assertRaisesRegex(
+          NotImplementedError, "register_tpu_interpret_impl"
+      ):
+        jax.jit(
+            shard_map.shard_map(
+                pl.pallas_call(
+                    simple_kernel,
+                    in_specs=[vmem],
+                    out_specs=vmem,
+                    out_shape=out,
+                    interpret=pltpu.InterpretParams(),
+                ),
+                mesh=mesh,
+                in_specs=P(None, "x"),
+                out_specs=P(None, "x"),
+                check_vma=False,
+            )
+        )(x_two)
+
+      res = jax.jit(
+          shard_map.shard_map(
+              pl.pallas_call(
+                  simple_kernel,
+                  in_specs=[vmem],
+                  out_specs=vmem,
+                  out_shape=out,
+                  compiler_params=pltpu.CompilerParams(skip_device_barrier=True),
+                  interpret=pltpu.InterpretParams(),
+              ),
+              mesh=mesh,
+              in_specs=P(None, "x"),
+              out_specs=P(None, "x"),
+              check_vma=False,
+          )
+      )(x_two)
+      np.testing.assert_allclose(res, x_two + 1.0)
+    finally:
+      interpret_lib._interpret_impls.pop(custom_prim, None)
 
 
 if __name__ == "__main__":

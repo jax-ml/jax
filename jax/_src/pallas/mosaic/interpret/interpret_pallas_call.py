@@ -216,6 +216,11 @@ def _initialize_shared_memory(
               num_devices, action=_clear_shared_memory
           ),
           logging_mode=interpret_params.logging_mode,
+          exact_dma_clock_slots=(
+              interpret_params.exact_dma_clock_slots
+              if interpret_params.detect_races
+              else None
+          ),
       )
   assert _shared_memory.num_cores == num_cores
   return token
@@ -1139,7 +1144,7 @@ def dma_start(
       dst_transforms,
       src_sem,
       dst_sem,
-      virtual_device_id = shared_memory.get_random_virtual_device_id(),
+      virtual_device_id = shared_memory.next_dma_virtual_device_id(),
       clock=clock,  # pyrefly: ignore[bad-argument-type]
       source_info=source_info,
   )
@@ -2003,6 +2008,37 @@ def _get_grid_point(
 TOKEN_SHAPE_DTYPE = jax.ShapeDtypeStruct((), jnp.int32)
 
 
+def _has_remote_communication(jaxpr: jax_core.Jaxpr) -> bool | None:
+  """Returns whether a kernel starts a DMA to, or signals, a device.
+
+  Returns `None` if no known remote communication op is found, but the jaxpr
+  contains a custom primitive registered via `register_tpu_interpret_impl`
+  whose body is only traced at interpret time.
+  """
+  has_unknown = False
+  for eqn in jaxpr.eqns:
+    if eqn.primitive in _interpret_impls:
+      has_unknown = True
+      continue
+    if eqn.primitive is mosaic_primitives.dma_start_p:
+      *_, device_id = jax.tree.unflatten(eqn.params['tree'], eqn.invars)
+    elif eqn.primitive is primitives.semaphore_signal_p:
+      _, _, _, device_id, _ = jax.tree.unflatten(
+          eqn.params['args_tree'], eqn.invars
+      )
+    else:
+      continue
+    if device_id is not None:
+      return True
+  for subjaxpr in jax_core.subjaxprs(jaxpr):
+    sub = _has_remote_communication(subjaxpr)
+    if sub is True:
+      return True
+    if sub is None:
+      has_unknown = True
+  return None if has_unknown else False
+
+
 def interpret_pallas_call(
     *args,
     jaxpr: jax_core.Jaxpr,
@@ -2231,10 +2267,21 @@ def interpret_pallas_call(
       )
       kernel_buffer_ids.append(buf_id)
 
-  if mosaic_params.collective_id is None and not mosaic_params.skip_device_barrier:
-    # The kernel doesn't specify its own barrier semaphore, so we do a global
-    # barrier before running the first iteration of the kernel.
-    token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
+  if (
+      mosaic_params.collective_id is None
+      and not mosaic_params.skip_device_barrier
+  ):
+    has_remote_comm = _has_remote_communication(jaxpr)
+    if has_remote_comm is None and math.prod(axis_sizes.values(), start=1) > 1:
+      raise NotImplementedError(
+          'Cannot determine whether a primitive registered with'
+          ' `register_tpu_interpret_impl` communicates across devices; set'
+          ' `collective_id` or `skip_device_barrier=True`.'
+      )
+    if has_remote_comm:
+      # The kernel doesn't specify its own barrier semaphore, so we do a global
+      # barrier before running the first iteration of the kernel.
+      token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
 
   _, input_ids, kernel_output_ids, _  = split_list(
       kernel_buffer_ids,
