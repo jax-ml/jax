@@ -4779,28 +4779,41 @@ def _hyp2f1_serie(a, b, c, x):
   Compute the 2F1 hypergeometric function using the Taylor expansion.
   See Eq. 4.1 from PEARSON, OLVER & PORTER 2014
   https://doi.org/10.48550/arXiv.1407.7786
+
+  Also returns an estimate of the terms left out of the sum, and the largest
+  term added, which sets the rounding error of the sum.
   """
   rtol = dtypes.finfo(x.dtype).eps
 
   def body(state):
-    serie, k, term = state
+    serie, k, term, big, _ = state
 
     serie += term
-    term *= (a + k - 1) * (b + k - 1) / (c + k - 1) / k * x
+    big = jnp.maximum(big, lax.abs(term))
+    # Adding k - 1 in one step keeps a tiny c exact; (c + k) - 1 rounds it away.
+    j = k - 1
+    ratio = (a + j) * (b + j) / (c + j) / k * x
+    term *= ratio
     k += 1
 
-    return serie, k, term
+    return serie, k, term, big, ratio
 
   def cond(state):
-    serie, k, term = state
+    serie, k, term, _, _ = state
 
     return (k < 250) & (lax.abs(term) > rtol * lax.abs(serie))
 
   init = (jnp.array(0, dtype=x.dtype),
           jnp.array(1, dtype=x.dtype),
-          jnp.array(1, dtype=x.dtype))
+          jnp.array(1, dtype=x.dtype),
+          jnp.array(0, dtype=x.dtype),
+          jnp.array(0, dtype=x.dtype))
 
-  return lax.while_loop(cond, body, init)[0]
+  serie, _, term, big, ratio = lax.while_loop(cond, body, init)
+  # The ratio of consecutive terms tends to x, but can still be much smaller
+  # when the loop stops, so 1 / (1 - x) alone would overstate the tail.
+  rest = lax.abs(term) / jnp.maximum(1 - lax.abs(ratio), 1 - lax.abs(x))
+  return serie, rest, big
 
 
 def _hyp2f1_terminal_or_serie(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
@@ -4828,18 +4841,80 @@ def _hyp2f1_terminal_or_serie(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
   neg_int_a_or_b = jnp.logical_or(neg_int_a, neg_int_b)
   not_neg_int_a_or_b = jnp.logical_not(neg_int_a_or_b)
 
-  index = jnp.where(jnp.logical_and(x > 0.9, not_neg_int_a_or_b),
-        jnp.where(jnp.abs(d - id) >= eps, 0, 1),
+  near_one = jnp.logical_and(x > 0.9, not_neg_int_a_or_b)
+  non_int_d = jnp.abs(d - id) >= eps
+
+  # Near x = 1 the Taylor series can run out of iterations and leave out a
+  # large tail: use the series in 1 - x if its error is smaller.
+  serie, rest, big = _hyp2f1_serie(a, b, c, x)
+  candidate = near_one & non_int_d & (x < 1)
+  transformed, err = _hyp2f1_one_minus_x_transform(
+      a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
+      enabled=enabled & candidate)
+  rtol = dtypes.finfo(x.dtype).eps
+  use_transformed = candidate & (err < rest + rtol * big)
+
+  index = jnp.where(near_one,
+        jnp.where(non_int_d, jnp.where(use_transformed, 3, 0), 1),
         jnp.where(neg_int_a_or_b, 2, 0))
 
   return lax.select_n(index,
-                      _hyp2f1_serie(a, b, c, x),
+                      serie,
                       _hyp2f1_digamma_transform(
                           a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
                           enabled=enabled & (index == 1)
                       ),
                       _hyp2f1_terminal(a, b, c, x,
-                                       enabled=enabled & (index == 2)))
+                                       enabled=enabled & (index == 2)),
+                      transformed)
+
+
+def _hyp2f1_one_minus_x_transform(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
+                                  enabled=True):
+  """
+  Transformation of the 2F1 hypergeometric function from x to 1 - x, for
+  c - a - b not an integer. See AMS55 #15.3.6
+
+  Also returns an estimate of its error. The two terms cancel when c - a - b
+  is close to an integer, and so do the terms of one of the series when it is
+  close to a nonzero integer; the log-gamma values add an error that grows
+  with their size.
+
+  ``enabled`` says whether the caller may use the result. Every input goes
+  through here, so both series get a zero argument and stop after one term
+  when it is False.
+  """
+  rtol = dtypes.finfo(x.dtype).eps
+
+  d = c - a - b
+  ca = c - a
+  cb = c - b
+  s = jnp.where(enabled, 1 - x, 0)
+
+  lg_c, lg_d = lax.lgamma(c), lax.lgamma(d)
+  lg_ca, lg_cb = lax.lgamma(ca), lax.lgamma(cb)
+  log_q = lg_c + lg_d - lg_ca - lg_cb
+  sgn_q = gammasgn(c) * gammasgn(d) * gammasgn(ca) * gammasgn(cb)
+  # 1 / Gamma(c - a) and 1 / Gamma(c - b) are zero at the poles, where
+  # gammasgn is NaN.
+  pole_q = log_q == -np.inf
+  q = jnp.where(pole_q, 0, sgn_q * jnp.exp(log_q))
+  serie_q, _, big_q = _hyp2f1_serie(a, b, 1 - d, s)
+  # In units of eps: the error of exp(log_q) grows with the size of the
+  # log-gamma values, that of a series with its largest term.
+  size_q = abs(lg_c) + abs(lg_d) + abs(lg_ca) + abs(lg_cb)
+  err_q = jnp.where(pole_q, 0, abs(q) * (size_q * abs(serie_q) + big_q))
+  q = q * serie_q
+
+  lg_md = lax.lgamma(-d)
+  r = sgn_gamma_ratio * gammasgn(-d) * jnp.exp(log_gamma_ratio + lg_md) * s ** d
+  serie_r, _, big_r = _hyp2f1_serie(ca, cb, d + 1, s)
+  size_r = (abs(lg_c) + abs(lax.lgamma(a)) + abs(lax.lgamma(b)) + abs(lg_md)
+            + abs(d * jnp.log(s)))
+  err_r = abs(r) * (size_r * abs(serie_r) + big_r)
+  r = r * serie_r
+
+  return q + r, rtol * (err_q + err_r)
 
 
 def _hyp2f1_digamma_transform(a, b, c, x, log_gamma_ratio, sgn_gamma_ratio,
