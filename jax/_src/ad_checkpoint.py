@@ -780,15 +780,12 @@ def _transpose_jaxpr(jaxpr: core.Jaxpr, specs, in_avals, out_zeros):
 
 def remat_vmap(axis_data, args, dims, *, jaxpr, prevent_cse, **params):
   assert not jaxpr.constvars
-  jaxpr_batched_, out_batched = batching.batch_jaxpr_axes(
-      jaxpr, axis_data, dims,
-      [batching.zero_if_mapped] * len(jaxpr.outvars))
+  jaxpr_batched_, out_dims = batching.batch_jaxpr2(jaxpr, axis_data, dims)
   jaxpr_batched, consts = jaxpr_batched_, jaxpr_batched_.consts
   if consts:
     jaxpr_batched = pe.convert_constvars_jaxpr(jaxpr_batched)
   if isinstance(prevent_cse, tuple):
     prevent_cse = (False,) * len(consts) + prevent_cse
-  out_dims = [0 if b else None for b in out_batched]
   return remat_p.bind(*consts, *args, jaxpr=jaxpr_batched,
                       prevent_cse=prevent_cse, **params), out_dims
 batching.fancy_primitive_batchers[remat_p] = remat_vmap
@@ -1255,10 +1252,8 @@ class RematTraced(HiPrim):
             for o, nz in zip(outs, out_nzs)]
 
   def batch(self, axis_data, args, dims):
-    jaxpr_batched, out_batched = batching.batch_jaxpr_axes(
-        self.jaxpr, axis_data, dims,
-        [batching.zero_if_mapped] * len(self.jaxpr.outvars))
-    out_dims = [0 if b else None for b in out_batched]
+    jaxpr_batched, out_dims = batching.batch_jaxpr2(
+        self.jaxpr, axis_data, dims)
     return RematTraced(jaxpr_batched, self.policy,
                        self.prevent_cse)(*args), out_dims
 
