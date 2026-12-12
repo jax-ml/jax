@@ -16,6 +16,7 @@ from functools import partial
 import itertools
 
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import numpy as np
 import scipy.stats as osp_stats
@@ -402,6 +403,21 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
       self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker, check_dtypes=False,
                               tol=1e-4)
       self._CompileAndCheck(lax_fun, args_maker, tol={np.float64: 1E-14})
+
+  @parameterized.named_parameters(
+      ("cauchy", "cauchy", {}, -2),
+      ("t", "t", {"df": 3}, -4),
+  )
+  def testLogPdfFloat16Tail(self, dist, kwargs, expected_grad):
+    x = jnp.float16(1)
+    scale = jnp.float16(0.001)
+    logpdf = partial(getattr(lsp_stats, dist).logpdf, scale=scale, **kwargs)
+    reference = getattr(osp_stats, dist).logpdf(
+        float(x), scale=float(scale), **kwargs
+    )
+    value, grad = jax.jit(jax.value_and_grad(logpdf))(x)
+    self.assertAllClose(value, np.float16(reference), atol=0, rtol=1e-3)
+    self.assertAllClose(grad, np.float16(expected_grad), atol=0, rtol=1e-3)
 
   @genNamedParametersNArgs(3)
   def testCauchyLogCdf(self, shapes, dtypes):

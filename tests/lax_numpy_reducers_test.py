@@ -710,6 +710,18 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self.assertTrue(np.isnan(jnp_fn(x, ddof=size + 1)))
     self.assertTrue(np.isnan(jnp_fn(x, ddof=size + 2)))
 
+  @parameterized.named_parameters(
+      ("std", jnp.std, [0.96875, 1.03125], [-4096, 4096]),
+      ("nanstd", jnp.nanstd, [0.96875, np.nan, 1.03125], [-4096, 0, 4096]),
+  )
+  def testStdFloat16Vjp(self, fun, values, expected_grad):
+    x = jnp.array(values, dtype=jnp.float16)
+    value, pullback = jax.vjp(fun, x)
+    self.assertArraysEqual(value, np.float16(0.03125))
+    self.assertArraysEqual(
+        pullback(jnp.float16(8192))[0], np.array(expected_grad, dtype=np.float16)
+    )
+
   @jtu.sample_product(
     test_fn=['nanvar', 'nanstd'],
     shape=[(5,), (10, 5)],

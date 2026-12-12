@@ -51,10 +51,15 @@ def logpdf(x: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
     - :func:`jax.scipy.stats.cauchy.ppf`
   """
   x, loc, scale = promote_args_inexact("cauchy.logpdf", x, loc, scale)
+  dtype = x.dtype
+  if dtype == np.float16:
+    # Squaring the standardized input can overflow before taking the log.
+    x, loc, scale = (arg.astype(np.float32) for arg in (x, loc, scale))
   pi = _lax_const(x, np.pi)
   scaled_x = lax.div(lax.sub(x, loc), scale)
   normalize_term = lax.log(lax.mul(pi, scale))
-  return lax.neg(lax.add(normalize_term, lax.log1p(lax.mul(scaled_x, scaled_x))))
+  result = lax.neg(lax.add(normalize_term, lax.log1p(lax.mul(scaled_x, scaled_x))))
+  return result.astype(dtype) if dtype == np.float16 else result
 
 
 def pdf(x: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:

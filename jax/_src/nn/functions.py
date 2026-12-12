@@ -493,16 +493,20 @@ def gelu(x: ArrayLike, approximate: bool = True) -> Array:
     approximate: whether to use the approximate or exact formulation.
   """
   [x_arr] = numpy_util.promote_args_inexact("gelu", x)
+  dtype = x_arr.dtype
+  if dtype == np.float16:
+    # The pullback can multiply large inputs and cotangents before applying
+    # the small derivative of erfc or tanh in the tails.
+    x_arr = x_arr.astype(np.float32)
 
   if approximate:
     sqrt_2_over_pi = np.sqrt(2 / np.pi).astype(x_arr.dtype)
     cdf = 0.5 * (1.0 + jnp.tanh(sqrt_2_over_pi * (x_arr + 0.044715 * (x_arr ** 3))))
-    return x_arr * cdf
+    result = x_arr * cdf
   else:
     sqrt_half = np.sqrt(0.5).astype(x_arr.dtype)
-    return jnp.array(
-        0.5 * x_arr * (lax.erfc(-x_arr * sqrt_half)), dtype=x_arr.dtype
-    )
+    result = 0.5 * x_arr * lax.erfc(-x_arr * sqrt_half)
+  return result.astype(dtype)
 
 @api.jit(static_argnames=("axis",))
 def glu(x: ArrayLike, axis: int = -1) -> Array:
