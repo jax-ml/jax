@@ -355,6 +355,7 @@ pytype_strict_library(
         ":api",
         ":batching",
         ":core",
+        ":dlpack",
         ":effects",
         ":ffi",
         ":mlir",

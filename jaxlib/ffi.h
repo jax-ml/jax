@@ -22,13 +22,11 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/statusor.h"
-#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "include/dlpack/dlpack.h"
 #include "nanobind/nanobind.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/ffi.h"
-#include "xla/pjrt/host_callback.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/xla_data.pb.h"
 
@@ -97,46 +95,6 @@ class PyFfiAnyBuffer {
   xla::PrimitiveType element_type_;
   bool writeable_;
 };
-
-template <DLDeviceType DeviceType>
-ffi::Error XlaBufferCallback(ffi::Context ctx, int32_t device_ordinal,
-                             xla::FfiLoadedHostCallbacks* callbacks,
-                             uint64_t index, ffi::RemainingArgs args,
-                             ffi::RemainingRets rets) {
-  nb::gil_scoped_acquire gil;
-  auto callback = nb::borrow<nb::callable>(
-      static_cast<PyObject*>(callbacks->callbacks[index]));
-  nb::tuple_builder nb_args(1 + args.size() + rets.size());
-
-  PyFfiContext py_ctx(ctx.api(), ctx.ctx(), XLA_FFI_ExecutionStage_EXECUTE);
-  nb_args.put(std::move(py_ctx));
-
-  for (size_t i = 0; i < args.size(); ++i) {
-    auto arg = args.get<ffi::AnyBuffer>(i);
-    if (arg.has_error()) {
-      return arg.error();
-    }
-    nb_args.put(PyFfiAnyBuffer(DeviceType, device_ordinal, arg.value()));
-  }
-
-  for (size_t i = 0; i < rets.size(); ++i) {
-    auto ret = rets.get<ffi::AnyBuffer>(i);
-    if (ret.has_error()) {
-      return ret.error();
-    }
-    nb_args.put(PyFfiAnyBuffer(DeviceType, device_ordinal, ret.value()));
-  }
-
-  xla::HostCallbackScope cleanup;
-  try {
-    callback(*nb::borrow<nb::args>(nb_args.commit()));
-  } catch (nb::python_error& e) {
-    return ffi::Error::Internal(
-        absl::StrFormat("Error when calling buffer callback: %s", e.what()));
-  }
-
-  return ffi::Error::Success();
-}
 
 void RegisterFfiApis(nanobind::module_& m);
 
