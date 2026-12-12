@@ -628,6 +628,23 @@ void PyLoadedExecutable::Register(nb::module_& m) {
                  xla::ValueOrThrow(exec.ifrt_loaded_executable()->Serialize());
              return nb::bytes(serialized.data(), serialized.size());
            })
+      .def_prop_ro(
+          "cache_key",
+          [](const PyLoadedExecutable& exec) -> std::optional<nb::bytes> {
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 99
+            if (ifrt::LoadedExecutable* e = exec.ifrt_loaded_executable()) {
+              auto key = e->GetCacheKey();
+              if (!key.ok() && !absl::IsUnimplemented(key.status()) &&
+                  !absl::IsNotFound(key.status())) {
+                xla::ThrowIfError(key.status());
+              }
+              if (key.ok() && key->has_value() && !(*key)->empty()) {
+                return nb::bytes((*key)->data(), (*key)->size());
+              }
+            }
+#endif
+            return std::nullopt;
+          })
       .def(
           "get_executable_version",
           [](const PyLoadedExecutable& exec) -> nb::object {

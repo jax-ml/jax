@@ -761,6 +761,38 @@ PyClient::DeserializeExecutable(nb_class_ptr<PyClient> client,
 
 namespace {
 
+absl::StatusOr<nb_class_ptr<PyLoadedExecutable>> LoadCachedExecutable(
+    nb_class_ptr<PyClient> client, nb::bytes cache_key,
+    jax::PyDeviceList& py_executable_devices,
+    std::optional<xla::CompileOptions> options,
+    std::vector<nb::callable> host_callbacks) {
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 99
+  ABSL_ASSIGN_OR_RETURN(ifrt::DeviceListRef devices,
+                        py_executable_devices.ifrt_device_list());
+  auto deserialize_options = MakeIfrtDeserializeExecutableOptions(
+      std::move(options), std::move(devices), std::move(host_callbacks),
+      client->ifrt_client());
+  const absl::string_view key(cache_key.c_str(), cache_key.size());
+  ifrt::LoadedExecutableRef loaded;
+  std::optional<std::string> fingerprint;
+  PyUserContextScope user_context_scope;
+  {
+    nb::gil_scoped_release gil_release;
+    ABSL_ASSIGN_OR_RETURN(
+        loaded, client->ifrt_client()
+                    ->GetDefaultCompiler()
+                    ->LoadCachedExecutable(key, std::move(deserialize_options))
+                    .Await());
+    ABSL_ASSIGN_OR_RETURN(fingerprint, loaded->Fingerprint());
+  }
+  return make_nb_class<PyLoadedExecutable>(std::move(client), std::move(loaded),
+                                           std::move(fingerprint));
+#else
+  return absl::UnimplementedError(
+      "LoadCachedExecutable requires JAX_XLA_VERSION_NUMBER >= 99.");
+#endif
+}
+
 struct HeapProfileKey {
   std::optional<Traceback> traceback;
   int64_t size;
@@ -1373,6 +1405,19 @@ PyType_Slot PyClient::slots_[] = {
           "   loading such an executable may run arbitrary code on your\n"
           "   machine. It is not safe to pass untrusted data here and\n"
           "   likely never will be.")
+      .def("load_cached_executable",
+           xla::ValueOrThrowWrapper(LoadCachedExecutable), nb::arg("cache_key"),
+           nb::arg("executable_devices"),
+           nb::arg("compile_options").none() = nb::none(),
+           nb::arg("host_callbacks") = std::vector<nb::callable>(),
+           "Loads an executable from the runtime's persistent compilation "
+           "cache using a key returned by LoadedExecutable.cache_key.\n\n"
+           ".. warning::\n"
+           "   It is not safe to call this API with untrusted inputs. Do not\n"
+           "   do this. Calling this API loads a cached executable. Even\n"
+           "   loading such an executable may run arbitrary code on your\n"
+           "   machine. It is not safe to pass untrusted data here and\n"
+           "   likely never will be.")
       .def("heap_profile", xla::ValueOrThrowWrapper(&PyClient::HeapProfile))
       // TODO(zhangqiaorjc): Experimental.
       .def("defragment",
