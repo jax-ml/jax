@@ -5399,39 +5399,35 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_griddepcontrol_warp_mesh(self):
+    def kernel_a(x_ref, out_ref):
+      @plgpu.warp_map
+      def _(warp_id):
+        out_ref[warp_id] = x_ref[warp_id] + 1.0
+        @pl.when(warp_id == 0)
+        def _():
+          plgpu.griddepcontrol_launch_dependents()
+
+    def kernel_b(in_ref, out_ref):
+      @plgpu.warp_map
+      def _(warp_id):
+        @pl.when(warp_id == 0)
+        def _():
+          plgpu.griddepcontrol_wait()
+          for i in range(4):
+            out_ref[i] = in_ref[i] * 2.0
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    out_type = jax.ShapeDtypeStruct(x.shape, x.dtype)
+    run_a = jax.jit(self.kernel(kernel_a, out_type=out_type))
+    run_b = jax.jit(self.kernel(kernel_b, out_type=out_type))
+    self.assertNotIn("mosaic_gpu.uses_pdl", run_a.lower(x).as_text())
+    self.assertIn("mosaic_gpu.uses_pdl", run_b.lower(x).as_text())
+
     @jax.jit
     def f(x):
-      def kernel_a(x_ref, out_ref):
-        @plgpu.warp_map
-        def _(warp_id):
-          out_ref[warp_id] = x_ref[warp_id] + 1.0
-          @pl.when(warp_id == 0)
-          def _():
-            plgpu.griddepcontrol_launch_dependents()
+      return run_b(run_a(x))
 
-      def kernel_b(in_ref, out_ref):
-        @plgpu.warp_map
-        def _(warp_id):
-          @pl.when(warp_id == 0)
-          def _():
-            plgpu.griddepcontrol_wait()
-          out_ref[warp_id] = in_ref[warp_id] * 2.0
-
-      intermediate = self.kernel(
-          kernel_a,
-          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
-      )(x)
-      return self.kernel(
-          kernel_b,
-          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
-      )(intermediate)
-
-    x = jnp.arange(4).astype(jnp.float32)
-
-    with (
-        jtu.set_env(MOSAIC_GPU_DUMP_PTX="1", MOSAIC_GPU_DUMP_HOST_LLVM="1"),
-        self.capture_stdout() as output,
-    ):
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
       out = jax.block_until_ready(f(x))
 
     np.testing.assert_allclose(out, (x + 1.0) * 2.0)
@@ -5939,6 +5935,21 @@ class PallasCallWarpPrimitiveSemanticsTest(PallasTest):
     )
     x = jax.random.uniform(jax.random.key(0), shape=shape, dtype=dtype)
     np.testing.assert_array_equal(f(x), x)
+
+  def test_warp_map_preserves_kernel_local_effects(self):
+    def body(pred):
+      @pl.when(pred)
+      def _():
+        @plgpu.warp_map
+        def _(warp_id):
+          del warp_id
+          plgpu.wait_smem_to_gmem(0)
+
+    self.assertEqual(
+        jax.make_jaxpr(body)(False).effects, {gpu_core._memory_effect}
+    )
+    kernel = self.kernel(lambda pred_ref: body(pred_ref[...]))
+    self.assertEmpty(jax.make_jaxpr(kernel)(jnp.bool_(False)).effects)
 
 
 class PallasCallWarpPrimitiveSemanticsWGTest(

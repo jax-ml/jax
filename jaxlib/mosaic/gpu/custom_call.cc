@@ -881,7 +881,8 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
 
   bool use_nvshmem = IsNvshmemUsed(*module);
   bool multimem_used = (*module)->hasAttr("mosaic_gpu.multimem_used");
-  // Set by `_lower_as_gpu_kernel` in jax/experimental/mosaic/gpu/core.py.
+  // Set by `LaunchContext.griddepcontrol_wait` in
+  // jax/experimental/mosaic/gpu/launch_context.py.
   bool uses_pdl = (*module)->hasAttr("mosaic_gpu.uses_pdl");
   DumpOptions dump_opts = GetOrSetDumpOptionsForModule(*module);
   RETURN_IF_ERROR(RunMlirPasses(*module, cc, use_nvshmem, dump_opts));

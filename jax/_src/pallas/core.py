@@ -1927,7 +1927,7 @@ class Mesh(Protocol):
     ...
 
   def discharges_effect(self, effect: jax_core.Effect) -> bool:
-    ...
+    return kernel_local_effects.contains(effect)
 
   def check_is_compatible_with(self, other_mesh):
     """Raise if this mesh (e.g., its axes names) cannot be used with other_mesh.

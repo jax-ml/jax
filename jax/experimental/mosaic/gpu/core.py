@@ -978,7 +978,6 @@ def _lower_as_gpu_kernel(
     prof_spec: profiler.ProfilerSpec | None = None,
     jax_mesh: mesh_lib.Mesh | None = None,
     base_loc: ir.Location | None = None,
-    uses_pdl: bool = False,
     is_multi_process: bool = False,
     use_barrier_semaphore: bool = False,
 ):
@@ -1011,8 +1010,6 @@ def _lower_as_gpu_kernel(
   arch_major, arch_minor = utils._infer_arch()
   attrs["mosaic_gpu.arch_major"] = ir.IntegerAttr.get(i32, arch_major)
   attrs["mosaic_gpu.arch_minor"] = ir.IntegerAttr.get(i32, arch_minor)
-  if uses_pdl:
-    attrs["mosaic_gpu.uses_pdl"] = ir.UnitAttr.get()
 
   # These are needed as nonlocal below.
   launch_ctx = None

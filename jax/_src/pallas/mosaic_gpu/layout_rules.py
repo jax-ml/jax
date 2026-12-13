@@ -168,7 +168,6 @@ def mgpu_layout_rule(prim, in_avals, out_avals, **kwargs):
         prof_spec=None,
         jax_mesh=None,
         base_loc=None,
-        uses_pdl=False,
     )
 
     pm = mlir.passmanager.PassManager.parse("builtin.module(canonicalize,cse)", module.context)

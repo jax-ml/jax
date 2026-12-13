@@ -112,8 +112,6 @@ def _mpmd_map_abstract_eval(
     for eff in jaxpr.effects:
       if mesh.discharges_effect(eff):
         continue
-      if pallas_core.kernel_local_effects.contains(eff):
-        continue
       if isinstance(eff, effects.JaxprInputEffect):
         # We emit an effect if we have a Ref input that has been written to in
         # the kernel.

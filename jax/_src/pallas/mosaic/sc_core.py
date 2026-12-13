@@ -83,10 +83,6 @@ class ScalarSubcoreMesh(pallas_core.Mesh):
   def dimension_semantics(self) -> Sequence[tpu_core.DimensionSemantics]:
     return [tpu_core.GridDimensionSemantics.CORE_PARALLEL]
 
-  def discharges_effect(self, effect):
-    del effect  # Unused.
-    return False
-
   def check_is_compatible_with(self, other_mesh):
     if isinstance(other_mesh, ScalarSubcoreMesh):
       raise ValueError("You can't use two different ScalarSubcoreMeshes.")
@@ -167,10 +163,6 @@ class VectorSubcoreMesh(pallas_core.Mesh):
         tpu_core.GridDimensionSemantics.CORE_PARALLEL,
         tpu_core.GridDimensionSemantics.SUBCORE_PARALLEL,
     ]
-
-  def discharges_effect(self, effect):
-    del effect  # Unused.
-    return False
 
   def check_is_compatible_with(self, other_mesh):
     if isinstance(other_mesh, VectorSubcoreMesh):
