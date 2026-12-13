@@ -164,20 +164,18 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     # The rates are normal float16 values, but rate / count is subnormal.
     k = np.asarray([100, 1000, 3000, 1000], dtype=np.float16)
     mu = np.asarray([1e-4, 1e-4, 1e-4, 1e-3], dtype=np.float16)
-    expected = osp_stats.poisson.logpmf(
-        k.astype(np.float64), mu.astype(np.float64)).astype(np.float16)
-
     def args_maker():
       return [k, mu]
 
-    self.assertAllClose(lsp_stats.poisson.logpmf(k, mu), expected,
-                        rtol=1e-3, atol=0)
+    self._CheckAgainstNumpy(
+        osp_stats.poisson.logpmf, lsp_stats.poisson.logpmf, args_maker,
+        check_dtypes=False, rtol=1e-3, atol=0)
     self._CompileAndCheck(lsp_stats.poisson.logpmf, args_maker,
                           rtol=1e-3, atol=0)
 
-  @jtu.sample_product(dtype=jtu.dtypes.floating, mu=[1e7, 1e8, 1e9])
-  def testPoissonLogPmfCentralAccuracy(self, dtype, mu):
-    mu = np.asarray(mu, dtype=dtype)
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testPoissonLogPmfCentralAccuracy(self, dtype):
+    mu = np.asarray([1e7, 1e8, 1e9], dtype=dtype)[:, None]
     offsets = np.asarray([-5, -3, -1, 0, 1, 3, 5], dtype=dtype)
     k = np.round(mu + offsets * np.sqrt(mu))
     rates = np.broadcast_to(mu, k.shape)
@@ -297,37 +295,34 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self.assertTrue(np.isfinite(result).all())
     np.testing.assert_allclose(result, expected, rtol=3e-5)
 
-  @jtu.sample_product(constant_count=[False, True],
-                      rate_above_count=[False, True])
-  def testPoissonLogPmfExtremeCountRateGradient(self, constant_count,
-                                               rate_above_count):
-    if rate_above_count:
-      # A single constant denominator exposes reciprocal reassociation
-      # that may not occur with larger vector shapes.
-      k = np.asarray([3.32750129e38], dtype=np.float32)
-      mu = np.asarray([np.finfo(np.float32).max], dtype=np.float32)
-    else:
-      k = np.asarray([1e38, 2e38, 3e38, 3e38, 3e38, 3e38],
-                     dtype=np.float32)
-      mu = k * np.asarray([.6, .6, .6, .75, .9, .98], dtype=np.float32)
+  @jtu.sample_product([
+      dict(k=[1e38, 2e38, 3e38, 3e38, 3e38, 3e38],
+           ratio=[.6, .6, .6, .75, .9, .98]),
+      dict(k=[3.32750129e38], ratio=None),
+  ], constant_count=[False, True])
+  def testPoissonLogPmfExtremeCountRateGradient(self, k, ratio, constant_count):
+    k = np.asarray(k, dtype=np.float32)
+    mu = (np.asarray([np.finfo(np.float32).max], dtype=np.float32)
+          if ratio is None else k * np.asarray(ratio, dtype=np.float32))
     k64, mu64 = k.astype(np.float64), mu.astype(np.float64)
+    expected_grad = (k64 - mu64) / mu64
     # Float64 SciPy is accurate here because the rate differs from the
     # count by at least 2 percent and lgamma does not overflow in float64.
-    expected_logpmf = osp_stats.poisson.logpmf(k64, mu64)
-    expected_grad = (k64 - mu64) / mu64
-
-    def evaluate(count, rate):
-      fn = lambda r: lsp_stats.poisson.logpmf(count, r).sum()
-      return lsp_stats.poisson.logpmf(count, rate), jax.grad(fn)(rate)
-
     if constant_count:
-      actual, grad = jax.jit(lambda rate: evaluate(k, rate))(mu)
+      fn = lambda rate: lsp_stats.poisson.logpmf(k, rate)
+      scipy_fn = lambda rate: osp_stats.poisson.logpmf(k64, rate.astype(np.float64))
+      args_maker = lambda: [mu]
     else:
-      actual, grad = jax.jit(evaluate)(k, mu)
-    self.assertTrue(np.isfinite(np.asarray(actual)).all())
-    self.assertTrue(np.isfinite(np.asarray(grad)).all())
-    np.testing.assert_allclose(actual, expected_logpmf, rtol=2e-5)
-    np.testing.assert_allclose(grad, expected_grad, rtol=3e-5, atol=1e-7)
+      fn = lambda rate, count: lsp_stats.poisson.logpmf(count, rate)
+      scipy_fn = lambda rate, count: osp_stats.poisson.logpmf(
+          count.astype(np.float64), rate.astype(np.float64))
+      args_maker = lambda: [mu, k]
+    self._CheckAgainstNumpy(scipy_fn, fn, args_maker, check_dtypes=False,
+                            rtol=2e-5, atol=0)
+    self._CompileAndCheck(fn, args_maker, rtol=2e-5, atol=0)
+    derivative = jax.jit(jax.grad(lambda rate, *args: fn(rate, *args).sum()))
+    np.testing.assert_allclose(derivative(*args_maker()), expected_grad,
+                               rtol=3e-5, atol=1e-7)
 
   @genNamedParametersNArgs(3)
   def testPoissonPmf(self, shapes, dtypes):
