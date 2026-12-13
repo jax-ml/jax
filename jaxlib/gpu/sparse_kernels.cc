@@ -788,6 +788,80 @@ ffi::Error Gtsv2Impl(BufferSizeF getBufferSize, KernelF kernel, int64_t batch,
   return ffi::Error::Success();
 }
 
+#ifdef JAX_GPU_CUDA
+ffi::Error Gtsv2PaddedF64(int64_t batch, int rows, int cols, gpuStream_t stream,
+                         ffi::ScratchAllocator& scratch, ffi::AnyBuffer dl,
+                         ffi::AnyBuffer d, ffi::AnyBuffer du, ffi::AnyBuffer b,
+                         ffi::Result<ffi::AnyBuffer> out) {
+  constexpr int kPaddedRows = 2048;
+  constexpr size_t kPaddedBytes = kPaddedRows * sizeof(double);
+  const size_t row_bytes = rows * sizeof(double);
+  const size_t tail_bytes = kPaddedBytes - row_bytes;
+  auto diags = scratch.Allocate(3 * kPaddedBytes);
+  auto rhs = scratch.Allocate(kPaddedBytes * cols);
+  if (!diags.has_value() || !rhs.has_value()) {
+    return ffi::Error::Internal("Unable to allocate padded gtsv2 buffers");
+  }
+  auto* padded_dl = static_cast<double*>(*diags);
+  auto* padded_d = padded_dl + kPaddedRows;
+  auto* padded_du = padded_d + kPaddedRows;
+  auto* padded_b = static_cast<double*>(*rhs);
+
+  FFI_ASSIGN_OR_RETURN(auto handle, SparseHandlePool::Borrow(stream));
+  size_t workspace_bytes;
+  JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDgtsv2_bufferSizeExt(
+      handle.get(), kPaddedRows, cols, padded_dl, padded_d, padded_du, padded_b,
+      kPaddedRows, &workspace_bytes));
+  auto workspace = scratch.Allocate(workspace_bytes);
+  if (!workspace.has_value()) {
+    return ffi::Error::Internal("Unable to allocate workspace for padded gtsv2");
+  }
+
+  // Append a decoupled identity block. The final original upper-diagonal
+  // entry was ignored by cuSPARSE and must become an explicit zero here.
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      cudaMemsetAsync(padded_dl + rows, 0, tail_bytes, stream));
+  JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemsetAsync(
+      padded_du + rows - 1, 0, tail_bytes + sizeof(double), stream));
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      cudaMemsetAsync(padded_d + rows, 0, tail_bytes, stream));
+  // Set the high word of each zeroed double to the high word of 1.0.
+  static_assert(std::endian::native == std::endian::little);
+  constexpr uint32_t kOneHighWord = std::bit_cast<uint64_t>(1.0) >> 32;
+  JAX_FFI_RETURN_IF_GPU_ERROR(cuMemsetD2D32Async(
+      reinterpret_cast<CUdeviceptr>(padded_d + rows) + sizeof(uint32_t),
+      sizeof(double), kOneHighWord, 1, kPaddedRows - rows, stream));
+
+  auto* dl_data = static_cast<const double*>(dl.untyped_data());
+  auto* d_data = static_cast<const double*>(d.untyped_data());
+  auto* du_data = static_cast<const double*>(du.untyped_data());
+  auto* b_data = static_cast<const double*>(b.untyped_data());
+  auto* out_data = static_cast<double*>(out->untyped_data());
+  const size_t rhs_elements = static_cast<size_t>(rows) * cols;
+  for (int64_t i = 0; i < batch; ++i) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpuMemcpyAsync(
+        padded_dl, dl_data + i * rows, row_bytes, gpuMemcpyDeviceToDevice, stream));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpuMemcpyAsync(
+        padded_d, d_data + i * rows, row_bytes, gpuMemcpyDeviceToDevice, stream));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpuMemcpyAsync(
+        padded_du, du_data + i * rows, row_bytes - sizeof(double),
+        gpuMemcpyDeviceToDevice, stream));
+    JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemcpy2DAsync(
+        padded_b, kPaddedBytes, b_data + i * rhs_elements, row_bytes, row_bytes,
+        cols, gpuMemcpyDeviceToDevice, stream));
+    JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemset2DAsync(
+        padded_b + rows, kPaddedBytes, 0, tail_bytes, cols, stream));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDgtsv2(
+        handle.get(), kPaddedRows, cols, padded_dl, padded_d, padded_du, padded_b,
+        kPaddedRows, *workspace));
+    JAX_FFI_RETURN_IF_GPU_ERROR(cudaMemcpy2DAsync(
+        out_data + i * rhs_elements, row_bytes, padded_b, kPaddedBytes,
+        row_bytes, cols, gpuMemcpyDeviceToDevice, stream));
+  }
+  return ffi::Error::Success();
+}
+#endif  // JAX_GPU_CUDA
+
 template <typename T, typename BufferSizeF, typename KernelF>
 ffi::Error Gtsv2BatchedImpl(BufferSizeF getBufferSize, KernelF kernel,
                             int64_t batch, int64_t rows, gpuStream_t stream,
@@ -874,6 +948,16 @@ ffi::Error Gtsv2(gpuStream_t stream, ffi::ScratchAllocator scratch,
                                 batch, rows, cols, stream, scratch, dl, d, du,
                                 b, out);
       case ffi::F64:
+#ifdef JAX_GPU_CUDA
+        // The pivoting cuSPARSE routine produces incorrect FP64 results for
+        // these row counts. Keep pivoting and pad to the next supported size.
+        // See jax-ml/jax#42986.
+        if (1536 <= rows && rows < 2048 && cols > 0 && batch > 0) {
+          FFI_ASSIGN_OR_RETURN(auto n, MaybeCastNoOverflow<int>(cols));
+          return Gtsv2PaddedF64(batch, static_cast<int>(rows), n, stream,
+                               scratch, dl, d, du, b, out);
+        }
+#endif  // JAX_GPU_CUDA
         return Gtsv2Impl<double>(gpusparseDgtsv2_bufferSizeExt, gpusparseDgtsv2,
                                  batch, rows, cols, stream, scratch, dl, d, du,
                                  b, out);
