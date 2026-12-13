@@ -2817,16 +2817,25 @@ def _poisson_knuth(
 
 
 def _poisson_scaled_divide(numerator, denominator):
-  # XLA may turn division by a constant into multiplication by its
-  # reciprocal. At the top of the floating-point range that reciprocal
-  # can be subnormal and flushed to zero. Scale both operands by a power
-  # of two to keep the reciprocal of a large denominator normal.
-  scale = jnp.where(
-      denominator > jnp.finfo(denominator.dtype).max / 16, 0.0625, 1.0)
-  # Keep XLA from reassociating the scale into the unscaled reciprocal
-  # when the denominator is a compile-time constant.
-  scaled_denominator = lax.optimization_barrier(denominator * scale)
-  return (numerator * scale) / scaled_denominator
+  # A reciprocal of a near-maximum denominator can be subnormal and flushed
+  # to zero. Keep the scaled path for that range, but avoid its optimization
+  # barrier for the ordinary values used by most rejection proposals.
+  max_value = jnp.finfo(denominator.dtype).max
+
+  def direct_divide(_):
+    return numerator / denominator
+
+  def scaled_divide(_):
+    scale = 0.0625
+    scaled_denominator = lax.optimization_barrier(denominator * scale)
+    return (numerator * scale) / scaled_denominator
+
+  return lax_control_flow.cond(
+      jnp.all(denominator <= max_value / 16),
+      direct_divide,
+      scaled_divide,
+      operand=None,
+  )
 
 
 @custom_jvp
@@ -2883,11 +2892,30 @@ def _poisson_log_pmf(k, lam):
       1.0 / 12
       - (1.0 / 360 - 1.0 / 1260 / stirling_k_sq) / stirling_k_sq
   ) / safe_k
-  stirling_tail = jnp.where(
-      safe_k <= 10.0,
-      _stirling_approx_tail(safe_k - 1.0),
-      asymptotic_stirling_tail,
-  )
+  def compute_stirling_tail(_):
+    return lax_control_flow.cond(
+        jnp.all(safe_k > 10.0),
+        lambda _: asymptotic_stirling_tail,
+        lambda _: jnp.where(
+            safe_k <= 10.0,
+            _stirling_approx_tail(safe_k - 1.0),
+            asymptotic_stirling_tail,
+        ),
+        operand=None,
+    )
+
+  if safe_k.dtype == jnp.float32:
+    # For k > 1e6, the omitted positive Stirling correction is < 8.4e-8,
+    # below the float32 accuracy budget of the log-normalizer. Avoid computing
+    # it in the large-rate rejection hot path.
+    stirling_tail = lax_control_flow.cond(
+        jnp.all(safe_k > 1e6),
+        lambda _: jnp.zeros_like(safe_k),
+        compute_stirling_tail,
+        operand=None,
+    )
+  else:
+    stirling_tail = compute_stirling_tail(None)
   log_normalizer = (
       0.5 * (lax.log(safe_k) + math.log(2 * math.pi))
       + stirling_tail
@@ -2959,10 +2987,13 @@ def _poisson_rejection(
 
     k = lax.floor((2 * a / u_shifted + b) * u + lam + 0.43)
     s = lax.log(v * inv_alpha / (a / (u_shifted * u_shifted) + b))
-    t = _poisson_log_pmf(k, lam)
-
     accept1 = (u_shifted >= 0.07) & (v <= v_r)
     reject = (k < 0) | ((u_shifted < 0.013) & (v > u_shifted))
+    # Only pending candidates can use the log-PMF to change their acceptance
+    # state. Neutralize accepted and cheaply accepted/rejected lanes so they
+    # do not force the batch through the general numerical path.
+    pending = ~(accepted | accept1 | reject)
+    t = _poisson_log_pmf(jnp.where(pending, k, lam), lam)
     accept2 = s <= t
     accept = accept1 | (~reject & accept2)
 
