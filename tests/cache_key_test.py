@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 from typing import cast as type_cast
+from unittest import mock
 
 import numpy as np
 
@@ -101,6 +102,29 @@ class CacheKeyTest(jtu.JaxTestCase):
       cpu_backend = xla_bridge.get_backend("cpu")
       hash3 = self.get_hashed_value(cache_key._hash_platform, cpu_backend)
       self.assertNotEqual(hash1, hash3)
+
+  @unittest.skipUnless(sys.platform == "linux", "requires Linux CPU affinity")
+  def test_cpu_cache_key_includes_available_cpu_count(self):
+    backend = xla_bridge.get_backend("cpu")
+    device = backend.local_devices()[0]
+    with jax.default_device(device):
+      computation = jax.jit(lambda x: x + 1).lower(1).compiler_ir()
+    devices = xla_client.DeviceList((device,))
+    compile_options = compiler.get_compile_options(
+        num_replicas=1, num_partitions=1
+    )
+
+    with mock.patch.object(os, "sched_getaffinity", return_value={0}) as affinity:
+      single_core = cache_key.get(computation, devices, compile_options, backend)
+      affinity.return_value = {0, 1}
+      two_cores = cache_key.get(computation, devices, compile_options, backend)
+      affinity.return_value = {2, 3}
+      other_two_cores = cache_key.get(
+          computation, devices, compile_options, backend
+      )
+
+    self.assertNotEqual(single_core, two_cores)
+    self.assertEqual(two_cores, other_two_cores)
 
   def test_hash_string(self):
     hash1 = self.get_hashed_value(cache_key._hash_string, "foo")
