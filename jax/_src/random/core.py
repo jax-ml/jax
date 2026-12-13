@@ -35,6 +35,7 @@ from jax._src.random import threefry2x32
 from jax._src.mesh import get_abstract_mesh, use_abstract_mesh
 from jax._src.sharding_impls import NamedSharding, PartitionSpec as P
 from jax._src.api import Inline, jit, jvp, vmap
+from jax._src.custom_derivatives import custom_jvp
 from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
@@ -2815,6 +2816,26 @@ def _poisson_knuth(
   return (k - 1).astype(dtype)
 
 
+@custom_jvp
+def _poisson_log_rate_ratio(rate, k):
+  ratio = rate / k
+  positive = ratio > 0.0
+  safe_ratio = jnp.where(positive, ratio, 1.0)
+  return jnp.where(
+      positive, lax.log(safe_ratio), lax.log(rate) - lax.log(k))
+
+
+@_poisson_log_rate_ratio.defjvp
+def _poisson_log_rate_ratio_jvp(primals, tangents):
+  rate, k = primals
+  rate_dot, k_dot = tangents
+  # Differentiate log(rate) - log(k) directly. Transposing the
+  # quotient/log composition first multiplies by k / (rate / k),
+  # which can overflow even when k / rate is representable.
+  return (_poisson_log_rate_ratio(rate, k),
+          rate_dot / rate - k_dot / k)
+
+
 def _poisson_log_pmf(k, lam):
   """Stable Poisson log-PMF shared by rejection sampling and scipy.stats."""
   # For large lam, evaluating -lam + k * log(lam) - lgamma(k + 1)
@@ -2868,13 +2889,7 @@ def _poisson_log_pmf(k, lam):
     # Use log(lam / k) in the far tail. Separate logs preserve the result
     # when the ratio underflows; mask k=0 so its derivative remains -1.
     safe_rate_for_log = jnp.where(k == 0, 1.0, lam)
-    rate_ratio = safe_rate_for_log / safe_k
-    positive_ratio = rate_ratio > 0.0
-    safe_ratio = jnp.where(positive_ratio, rate_ratio, 1.0)
-    log_ratio = jnp.where(
-        positive_ratio, lax.log(safe_ratio),
-        lax.log(safe_rate_for_log) - lax.log(safe_k),
-    )
+    log_ratio = _poisson_log_rate_ratio(safe_rate_for_log, safe_k)
     far_tail_log_pmf = safe_k * log_ratio + delta - log_normalizer
     log_pmf = jnp.where(use_far_tail, far_tail_log_pmf, near_mean_log_pmf)
     return jnp.where(k == 0, -lam, log_pmf)
