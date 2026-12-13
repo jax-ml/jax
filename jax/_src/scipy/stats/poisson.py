@@ -24,6 +24,7 @@ from jax._src.scipy.special import gammaincc
 from jax._src.typing import Array, ArrayLike
 
 
+@api.jit
 def logpmf(k: ArrayLike, mu: ArrayLike, loc: ArrayLike = 0) -> Array:
   r"""Poisson log probability mass function.
 
