@@ -263,6 +263,12 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
       self, derivative_order, use_jit):
     k = np.repeat(np.asarray([0.0, 1.0, 2.0], np.float32), 3)
     mu = np.tile(np.asarray([0.0, 1e-12, 1e-8], np.float32), 3)
+    # These far-tail cases have representable first and second rate
+    # derivatives, but the quotient/log transpose can overflow.
+    k = np.concatenate([k, np.asarray([1e10, 1e15, 1e20, 1e25],
+                                      dtype=np.float32)])
+    mu = np.concatenate([mu, np.asarray([1e-10, 1e-8, 1e-5, 1.0],
+                                        dtype=np.float32)])
     valid = (k == 0) | (mu > 0)
     counts = jnp.asarray(k[valid])
     rates = jnp.asarray(mu[valid])
