@@ -53,7 +53,13 @@ def logpmf(k: ArrayLike, mu: ArrayLike, loc: ArrayLike = 0) -> Array:
   k, mu, loc = promote_args_inexact("poisson.logpmf", k, mu, loc)
   zero = _lax_const(k, 0)
   x = lax.sub(k, loc)
-  log_probs = _poisson_log_pmf(x, mu)
+  # Compute in float32 for low-precision inputs: a subnormal mu / x can
+  # lose most of its significant bits before taking the logarithm.
+  if x.dtype in (jnp.float16, jnp.bfloat16):
+    log_probs = _poisson_log_pmf(
+        x.astype(jnp.float32), mu.astype(jnp.float32)).astype(x.dtype)
+  else:
+    log_probs = _poisson_log_pmf(x, mu)
   # At every finite nonnegative rate, an infinite count has zero mass.
   # Handle this at the public API boundary; the shared rejection-sampler
   # log-PMF need not pay for an additional hot-loop special case.
