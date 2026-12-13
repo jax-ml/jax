@@ -1324,6 +1324,28 @@ class BCOOTest(sptu.SparseTestCase):
     if jnp.issubdtype(dtype, jnp.floating):
       self._CheckGradsSparse(dense_fun, sparse_fun, args_maker)
 
+  def test_bcoo_reduce_sum_shared_indices(self):
+    data = jnp.array([[1., 2.], [3., 4.]])
+    indices = jnp.array([[[0], [2]]])
+    x = sparse.BCOO((data, indices), shape=(2, 3))
+    expected = x.todense().sum(axis=0)
+
+    def sum_batch(x):
+      return x.sum(axis=0)
+
+    for f in [sum_batch, jax.jit(sum_batch)]:
+      result = f(x)
+      self.assertEqual(result.nse, x.nse)
+      self.assertArraysEqual(result.todense(), expected)
+
+  @jtu.sample_product(axes=[(0,), (1,), (0, 1)])
+  def test_bcoo_reduce_sum_partial_batch_broadcast(self, axes):
+    data = jnp.arange(12., dtype=jnp.float32).reshape(2, 3, 2)
+    indices = jnp.array([[[[0], [2]], [[1], [2]], [[0], [1]]]])
+    x = sparse.BCOO((data, indices), shape=(2, 3, 3))
+    self.assertArraysEqual(x.sum(axis=axes).todense(),
+                           x.todense().sum(axis=axes))
+
   @jtu.sample_product(
       [
           dict(

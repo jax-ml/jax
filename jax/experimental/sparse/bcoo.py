@@ -2173,18 +2173,20 @@ def _bcoo_reduce_sum(data: Array, indices: Array, *, spinfo: SparseInfo, axes: S
         data = lax.broadcast_in_dim(data, _tuple_replace(data.shape, ax, shape[ax]), tuple(range(data.ndim)))
     else:
       if indices.shape[ax] == 1:
-        data = data.sum(ax)
+        data = data.sum(ax, keepdims=True)
     assert data.shape[ax] == indices.shape[ax]
 
   new_batch_dims = tuple(sorted(set(range(n_batch)) - batch_axes))
+  # Unreduced batch dimensions may still be broadcast independently.
   new_batch_shape = tuple(data.shape[i] for i in new_batch_dims)
+  indices_batch_shape = tuple(indices.shape[i] for i in new_batch_dims)
   new_nse = nse * math.prod([data.shape[i] for i in batch_axes])
 
   data = lax.reshape(data,
                      (*new_batch_shape, new_nse, *data.shape[n_batch + 1:]),
                      (*new_batch_dims, *batch_axes, *range(n_batch, data.ndim)))
   indices = lax.reshape(indices,
-                        (*new_batch_shape, new_nse, *indices.shape[n_batch + 1:]),
+                        (*indices_batch_shape, new_nse, *indices.shape[n_batch + 1:]),
                         (*new_batch_dims, *batch_axes, *range(n_batch, indices.ndim)))
 
   out_shape = tuple(shape[i] for i in range(len(shape)) if i not in axes)
