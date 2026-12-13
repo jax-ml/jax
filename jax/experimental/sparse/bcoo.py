@@ -2168,7 +2168,8 @@ def _bcoo_reduce_sum(data: Array, indices: Array, *, spinfo: SparseInfo, axes: S
   for ax in batch_axes:
     if data.shape[ax] == 1:
       if indices.shape[ax] == 1:
-        data = data * shape[ax]
+        # Empty batches contribute zero even if the shared data is nonfinite.
+        data = jnp.zeros_like(data) if shape[ax] == 0 else data * shape[ax]
       else:
         data = lax.broadcast_in_dim(data, _tuple_replace(data.shape, ax, shape[ax]), tuple(range(data.ndim)))
     else:
