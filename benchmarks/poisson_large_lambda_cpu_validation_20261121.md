@@ -49,30 +49,48 @@ The existing `poisson_rejection_standard_rate_float32` and `poisson_rejection_la
 - Statistical accuracy, compiler behavior and performance still depend on the full JAX CI and the maintainers' review. No hidden model, paid service, or external benchmark submission was involved.
 
 
-## Hot-loop optimization follow-up (2026-12-13)
+## Hot-loop optimization and mixed-range audit (2026-12-13)
 
-A source-equivalent CPU probe was used to evaluate the rejection-loop optimization added after maintainer feedback. It compares the base cancellation-prone acceptance calculation, the stable log-PMF without candidate masking, and the stable log-PMF with inactive-candidate masking plus a direct-division fast path.
+The proposed active-candidate masking is retained: previously accepted lanes, fast-accepted lanes, and lanes rejected by the cheap predicate do not need the slow acceptance comparison to determine their stored sample or final acceptance state. The replacement of their PMF inputs is not a claim that the compiler skips every operation on those lanes.
 
-Environment: Python 3.13, JAX/jaxlib 0.9.0.1, SciPy 1.17.0, CPU backend, process pinned to CPU 0. Each cell is the median of 100 paired timings, repeated in three rounds; the table reports the median of those three round medians. Times are milliseconds for 8,192 samples. This is a source-equivalent local probe, **not** an exact checkout of PR head `1179925`, official JAX CI, or GPU/TPU performance.
+A later audit found a counterexample to the batch-wide scaling branch introduced in commit `1179925`. When one denominator is near the maximum representable value, scaling all denominators by 1/16 can flush a different, otherwise normal denominator to zero on CPU. The fix restores per-lane scaling and the original Stirling correction; it deliberately does not retain the extra conditional approximation. Earlier timing/error figures for the combined optimization are withdrawn as evidence for the current head.
 
-| Rate | Base sampler | Stable, unmasked | Stable, optimized | Optimized vs base |
-| --- | ---: | ---: | ---: | ---: |
-| `1e4` | 2.2139 | 2.1174 | 2.1509 | 1.029x |
-| `1e8` | 1.7179 | 2.0208 | 1.7448 | 0.985x |
-| `1e12` (int64 output) | 1.7096 | 1.8747 | 1.7696 | 0.966x |
+Reproduction (source-equivalent helper on JAX 0.9.0.1, NumPy 2.3.5, CPU, x64 enabled; not an exact checkout or official CI):
 
-The optimized stable path reduced the measured large-rate overhead from 17.6% to 1.6% at `1e8`, and from 9.7% to 3.5% at `1e12`. It was 2.9% faster than baseline at `1e4` in this run. CPU timing variance remains material, so these are directional measurements, not a cross-platform performance claim.
+```python
+import jax
+import jax.numpy as jnp
+from jax import lax
+import numpy as np
 
-Correctness checks on the same source-equivalent probe:
+jax.config.update("jax_enable_x64", True)
 
-- **589,824 / 589,824** generated samples were bit-identical between masked and unmasked stable implementations across float32/float64 rates `1e4`, `1e8`, `1e12`, 12 seeds, and 8,192 samples per seed.
-- The float32/float64 high-precision log-PMF checks retained maximum absolute errors of `2.61e-6` and `3.55e-15`, respectively, against a 100-digit mpmath reference.
-- First- and second-order rate derivatives remained finite and matched the analytic reference in the exercised cases.
+@jax.jit
+def batch_scale(n, d):
+    return lax.cond(
+        jnp.all(d <= jnp.finfo(d.dtype).max / 16),
+        lambda _: n / d,
+        lambda _: (n * 0.0625) / lax.optimization_barrier(d * 0.0625),
+        None,
+    )
 
-The implementation change is deliberately narrow: only lanes already accepted, fast-accepted, or rejected by the existing cheap predicate are neutralized before the log-PMF call. Their stored sample and acceptance state are unchanged. The direct-division branch avoids an optimization barrier unless a denominator approaches the floating-point maximum; the float32 Stirling correction is skipped only above `1e6`, where its absolute contribution is below `8.4e-8`.
+@jax.jit
+def element_scale(n, d):
+    s = jnp.where(d > jnp.finfo(d.dtype).max / 16, 0.0625, 1.0)
+    return (n * s) / lax.optimization_barrier(d * s)
 
-## Remaining validation
+for dtype in (np.float32, np.float64):
+    f = np.finfo(dtype)
+    d = np.asarray([2*f.tiny, 4*f.tiny, 1., 2., f.max/4, f.max/2],
+                   dtype=dtype)
+    for ratio in (0.5, 1., 2.):
+        n = np.asarray(d * ratio, dtype=dtype)
+        for seed in range(16):
+            p = np.random.default_rng(seed).permutation(len(d))
+            a = np.asarray(element_scale(n[p], d[p]))
+            np.testing.assert_array_equal(a, np.full_like(a, ratio))
+```
 
-- Run the benchmark in the exact PR checkout with the repository's benchmark harness.
-- Inspect CI timing and correctness on the supported accelerators; no GPU/TPU result is claimed here.
-- Re-run the full random and scipy.stats test targets on the exact PR head before treating this as maintainer-ready.
+Across 96 mixed-range configurations (576 scalar lane results), the batch-wide version produced 192 non-finite results; the restored per-lane version produced zero mismatches against the exact ratios. This demonstrates a private-helper failure, not a proven public Poisson API regression. A small regression is added to the native random tests and remains to be run on the exact checkout.
+
+The earlier active-candidate probe is a reconstructed forward-only sampler, not native JAX. The current PR requires the repository's own random and scipy.stats tests and paired benchmarks before any performance or numerical sign-off. GPU/TPU behavior remains unverified.
