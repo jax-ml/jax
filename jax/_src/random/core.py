@@ -2823,7 +2823,10 @@ def _poisson_scaled_divide(numerator, denominator):
   # of two to keep the reciprocal of a large denominator normal.
   scale = jnp.where(
       denominator > jnp.finfo(denominator.dtype).max / 16, 0.0625, 1.0)
-  return (numerator * scale) / (denominator * scale)
+  # Keep XLA from reassociating the scale into the unscaled reciprocal
+  # when the denominator is a compile-time constant.
+  scaled_denominator = lax.optimization_barrier(denominator * scale)
+  return (numerator * scale) / scaled_denominator
 
 
 @custom_jvp
