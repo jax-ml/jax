@@ -160,6 +160,21 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self.assertAllClose(result, expected, check_dtypes=False,
                         atol=1e-3, rtol=1e-3)
 
+  def testPoissonLogPmfFloat16FarTail(self):
+    # The rates are normal float16 values, but rate / count is subnormal.
+    k = np.asarray([100, 1000, 3000, 1000], dtype=np.float16)
+    mu = np.asarray([1e-4, 1e-4, 1e-4, 1e-3], dtype=np.float16)
+    expected = osp_stats.poisson.logpmf(
+        k.astype(np.float64), mu.astype(np.float64)).astype(np.float16)
+
+    def args_maker():
+      return [k, mu]
+
+    self.assertAllClose(lsp_stats.poisson.logpmf(k, mu), expected,
+                        rtol=1e-3, atol=0)
+    self._CompileAndCheck(lsp_stats.poisson.logpmf, args_maker,
+                          rtol=1e-3, atol=0)
+
   @jtu.sample_product(dtype=jtu.dtypes.floating, mu=[1e7, 1e8, 1e9])
   def testPoissonLogPmfCentralAccuracy(self, dtype, mu):
     mu = np.asarray(mu, dtype=dtype)
