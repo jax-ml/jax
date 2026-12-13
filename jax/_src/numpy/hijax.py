@@ -731,6 +731,14 @@ def _searchsorted_scan_impl(
                                       dtype=dtype, unrolled=unrolled),
                     in_axes=in_axes)(sorted_arr, query)
 
+  # A symbolic length can be zero (e.g. n - 1). The loop body must
+  # still be traceable, even when there are no elements to search.
+  if core.is_symbolic_dim(n):
+    padding = core.max_dim(n, 1) - n
+    if not core.definitely_equal(padding, 0):
+      sorted_arr = lax.pad(sorted_arr, lax.full_like(sorted_arr, 0, shape=()),
+                           ((0, padding, 0),))
+
   op = lax._sort_le_comparator if side == "left" else lax._sort_lt_comparator
   unsigned_dtype = np.uint64 if dtypes.iinfo(dtype).bits == 64 else np.uint32
   def body_fun(_, state):

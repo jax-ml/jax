@@ -1812,6 +1812,21 @@ class ShapePolyTest(jtu.JaxTestCase):
       self.assertArraysEqual(exp.call(a, v), np.searchsorted(a, v, side=side),
                              check_dtypes=False)
 
+  @jtu.sample_product(method=["scan", "scan_unrolled"])
+  def test_searchsorted_possibly_empty(self, method):
+    def f(a, v):
+      return jnp.searchsorted(a, v, method=method)
+
+    n, m = export.symbolic_shape("n - 1, m")
+    exp = export.export(jax.jit(f))(
+        jax.ShapeDtypeStruct((n,), np.float32),
+        jax.ShapeDtypeStruct((m,), np.float32))
+    for values, queries in [([], [1]), ([1, 2], [0, 2, 3, np.nan])]:
+      a = np.array(values, dtype=np.float32)
+      v = np.array(queries, dtype=np.float32)
+      self.assertArraysEqual(exp.call(a, v), np.searchsorted(a, v),
+                             check_dtypes=False)
+
   def test_constraints_ge_compile_time_check(self):
     def f(x):  # x: i32[a]
       a = x.shape[0]
