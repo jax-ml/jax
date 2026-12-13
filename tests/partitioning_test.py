@@ -602,11 +602,17 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
 
   @parameterized.parameters(
       # Axes move together in one all_to_all.
-      (P(('x', 'y'), None), P(None, ('x', 'y')), (1, 0, 0)),
-      (P(('x', 'y', 'z'), None), P('x', ('y', 'z')), (1, 0, 0)),
+      (P(('x', 'y'), None), P(None, ('x', 'y')), (1, 0, 0, 0)),
+      (P(('x', 'y', 'z'), None), P('x', ('y', 'z')), (1, 0, 0, 0)),
       # Axes are gathered together in one all_gather.
-      (P(('x', 'y'), None), P(None, None), (0, 1, 0)),
-      (P(('x', 'y', 'z'), None), P('x', None), (0, 1, 0)),
+      (P(('x', 'y'), None), P(None, None), (0, 1, 0, 0)),
+      (P(('x', 'y', 'z'), None), P('x', None), (0, 1, 0, 0)),
+      # Out-of-order and buried-prefix compound-axis moves use ppermute, not AG.
+      (P(('x', 'y'), 'z'), P('x', ('y', 'z')), (1, 0, 0, 1)),
+      (P('x', 'z'), P(None, ('x', 'y', 'z')), (1, 0, 1, 1)),
+      (P(('y', 'x'), 'z'), P(('x', 'y'), None), (0, 1, 0, 1)),
+      (P(('x', 'y'), None), P('y', None), (0, 1, 0, 1)),
+      (P(('x', 'y'), 'z'), P('x', 'y'), (1, 1, 0, 0)),
   )
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
   def test_reshard_collective_counts(self, in_spec, out_spec, counts, mesh):
@@ -618,10 +624,11 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       return jax.reshard(a, out_spec)
 
     hlo = f.lower(x).as_text()
-    num_a2a, num_ag, num_slice = counts
+    num_a2a, num_ag, num_slice, num_perm = counts
     self.assertEqual(hlo.count('stablehlo.all_to_all'), num_a2a)
     self.assertEqual(hlo.count('stablehlo.all_gather'), num_ag)
     self.assertEqual(hlo.count('stablehlo.dynamic_slice'), num_slice)
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), num_perm)
 
     out = f(x)
     self.assertEqual(out.sharding, NamedSharding(mesh, out_spec))
@@ -690,6 +697,101 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       expected = f(x)
 
     self.assertArraysEqual(out, expected)
+
+  @parameterized.parameters(
+      # f32[8,8@(d,s),8@m] <-> f32[8@d,8,8@(s,m)]
+      (P(None, ('d', 's'), 'm'), P('d', None, ('s', 'm')), (2, 1), (2, 1)),
+      # f32[8,8@(s,d),8@m] <-> f32[8@d,8,8@(s,m)]
+      (P(None, ('s', 'd'), 'm'), P('d', None, ('s', 'm')), (2, 1), (2, 1)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@d,8@s,8@m]
+      (P(None, ('d', 's'), 'm'), P('d', 's', 'm'), (1, 1), (1, 1)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@s,8@d,8@m]
+      (P(None, ('d', 's'), 'm'), P('s', 'd', 'm'), (1, 0), (1, 0)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@(d,s,m),8,8]
+      (P(None, ('d', 's'), 'm'), P(('d', 's', 'm'), None, None),
+       (2, 0), (2, 0)),
+      # f32[8,8@(d,m),8@s] <-> f32[8@(d,s,m),8,8]
+      (P(None, ('d', 'm'), 's'), P(('d', 's', 'm'), None, None),
+       (2, 1), (3, 1)),
+  )
+  @jtu.with_explicit_mesh((2, 2, 2), ('d', 's', 'm'))
+  def test_reshard_compound_axes_no_all_gather(
+      self, in_spec, out_spec, fwd_counts, bwd_counts, mesh):
+    np_x = np.arange(512, dtype=np.float32).reshape(8, 8, 8)
+    x = jax.device_put(np_x, in_spec)
+
+    @jax.jit
+    def fwd(t):
+      return jax.reshard(t, out_spec)
+
+    y, vjp_fn = jax.vjp(fwd, x)
+    bwd = jax.jit(vjp_fn)
+
+    fwd_hlo = fwd.lower(x).as_text()
+    self.assertEqual((fwd_hlo.count('stablehlo.all_to_all'),
+                      fwd_hlo.count('stablehlo.collective_permute')),
+                     fwd_counts)
+    self.assertNotIn('stablehlo.all_gather', fwd_hlo)
+    self.assertNotIn('stablehlo.all_reduce', fwd_hlo)
+
+    bwd_hlo = bwd.lower(y).as_text()
+    self.assertEqual((bwd_hlo.count('stablehlo.all_to_all'),
+                      bwd_hlo.count('stablehlo.collective_permute')),
+                     bwd_counts)
+    self.assertNotIn('stablehlo.all_gather', bwd_hlo)
+    self.assertNotIn('stablehlo.all_reduce', bwd_hlo)
+
+    x_back, = bwd(y)
+    self.assertEqual(y.sharding, NamedSharding(mesh, out_spec))
+    self.assertEqual(x_back.sharding, NamedSharding(mesh, in_spec))
+    self.assertArraysEqual(y, np_x)
+    self.assertArraysEqual(x_back, np_x)
+
+  @jtu.with_explicit_mesh((2, 4), ('d', 's'))
+  def test_reshard_compound_axes_non_uniform_mesh(self, mesh):
+    # f32[2,8@(d,s)] <-> f32[2@d,8@s] stays divisible on a non-uniform mesh.
+    np_x = np.arange(16, dtype=np.float32).reshape(2, 8)
+    x = jax.device_put(np_x, P(None, ('d', 's')))
+
+    def fwd(t):
+      return jax.reshard(t, P('d', 's'))
+
+    @jax.jit
+    def roundtrip(a):
+      y, vjp_fn = jax.vjp(fwd, a)
+      return y, vjp_fn(y)[0]
+
+    hlo = roundtrip.lower(x).as_text()
+    self.assertEqual(hlo.count('stablehlo.all_to_all'), 2)
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), 2)
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertNotIn('stablehlo.all_reduce', hlo)
+
+    y, x_back = roundtrip(x)
+    self.assertEqual(y.sharding, NamedSharding(mesh, P('d', 's')))
+    self.assertEqual(x_back.sharding, NamedSharding(mesh, P(None, ('d', 's'))))
+    self.assertArraysEqual(y, np_x)
+    self.assertArraysEqual(x_back, np_x)
+
+  def test_reshard_multi_dim_within_permute(self):
+    # f32[8@(a,b),16@(c,d),4] -> f32[8@(b,a),16@(d,c),4] -> f32[8@b,16@d,4@(a,c)]
+    mesh = jax.sharding.AbstractMesh(
+        (2, 4, 2, 4), ('a', 'b', 'c', 'd'), axis_types=(AxisType.Explicit,) * 4)
+    x = jax.ShapeDtypeStruct(
+        (8, 16, 4), np.float32,
+        sharding=NamedSharding(mesh, P(('a', 'b'), ('c', 'd'), None)))
+
+    @jax.jit
+    def f(t):
+      return jax.reshard(t, P('b', 'd', ('a', 'c')))
+
+    with jax.sharding.use_abstract_mesh(mesh):
+      hlo = f.trace(x).lower(lowering_platforms=('cpu',)).as_text()
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), 1)
+    self.assertEqual(hlo.count('stablehlo.all_to_all'), 2)
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertLess(hlo.index('stablehlo.collective_permute'),
+                    hlo.index('stablehlo.all_to_all'))
 
   @parameterized.parameters(
       ((8, 12), P(('x', 'y'), None), (0, 3), (8, 11), (1, 2)),
@@ -938,9 +1040,8 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
   def test_reshard_slice_collective_slice(self, mesh):
     # f32[4@(x,y), 4, 4] -> f32[4@(x,y), 4, 4@z]  slice 'z'
-    #                    -> f32[4@x, 4, 4@z]      all_gather 'y'
-    #                    -> f32[4, 4@x, 4@z]      all_to_all 'x' to dim 1
-    #                    -> f32[4@y, 4@x, 4@z]    slice 'y'
+    #                    -> f32[4@(y,x), 4, 4@z]  ppermute dim 0
+    #                    -> f32[4@y, 4@x, 4@z]    all_to_all 'x' to dim 1
     np_x = np.arange(64, dtype=np.float32).reshape(4, 4, 4)
     x = jax.device_put(np_x, P(('x', 'y'), None, None))
     out_spec = P('y', 'x', 'z')
@@ -950,12 +1051,12 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       return jax.reshard(a, out_spec)
 
     hlo = f.lower(x).as_text()
-    self.assertEqual(hlo.count('stablehlo.dynamic_slice'), 2)
-    first_slice = hlo.index('stablehlo.dynamic_slice')
-    ag = hlo.index('stablehlo.all_gather')
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertEqual(hlo.count('stablehlo.dynamic_slice'), 1)
+    slc = hlo.index('stablehlo.dynamic_slice')
+    perm = hlo.index('stablehlo.collective_permute')
     a2a = hlo.index('stablehlo.all_to_all')
-    second_slice = hlo.rindex('stablehlo.dynamic_slice')
-    self.assertTrue(first_slice < ag < a2a < second_slice)
+    self.assertTrue(slc < perm < a2a)
 
     out = f(x)
     self.assertEqual(out.sharding, NamedSharding(mesh, out_spec))
@@ -1039,11 +1140,11 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       # Axis drop (all_gather) and axis add (dynamic_slice)
       ((4, 4), P('x', 'y'), (16,), P('x'), P('x'), {'all_gather': 1}),
       ((16,), P('x'), (4, 4), P('x', 'y'), P('x', 'y'), {'dynamic_slice': 1}),
-      # Prefer all_to_all over all_gather when step counts tie
+      # Prefer non-all_gather collectives when step counts tie
       ((2, 2, 4), P('x', None, None), (4, 4), P(('y', 'x'), None),
-       P(('y', 'x'), None), {'all_to_all': 1, 'dynamic_slice': 1}),
+       P(('y', 'x'), None), {'dynamic_slice': 1, 'collective_permute': 1}),
       ((2, 2, 4), P('x', 'y', None), (4, 4), P('y', None), P('y', None),
-       {'all_gather': 1, 'all_to_all': 1}),
+       {'collective_permute': 1, 'all_gather': 1}),
       # Axis swap (collective_permute)
       ((2, 2, 4), P('x', None, 'y'), (4, 4), P('y', 'x'), P('y', 'x'),
        {'collective_permute': 1}),
