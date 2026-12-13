@@ -2867,7 +2867,6 @@ def _poisson_regular_deviance_jvp(primals, tangents):
           + rate_dot * _poisson_scaled_divide(delta, rate))
 
 
-@jit
 def _poisson_log_pmf(k, lam):
   """Stable Poisson log-PMF shared by rejection sampling and scipy.stats."""
   # For large lam, evaluating -lam + k * log(lam) - lgamma(k + 1)
