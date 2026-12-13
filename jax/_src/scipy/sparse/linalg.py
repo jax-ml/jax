@@ -105,6 +105,14 @@ def _normalize_matvec(f):
         f'linear operator must be either a function or ndarray: {f}')
 
 
+def _transpose_preconditioner(M, b):
+  """Returns the transpose of the linear preconditioner M."""
+  if M is _identity:
+    return M
+  M_transpose = api.linear_transpose(M, b)
+  return lambda x: M_transpose(x)[0]
+
+
 def _max_abs_exponent(tree):
   leaves = [x for x in tree_leaves(tree) if np.size(x) > 0]
   if not leaves:
@@ -274,6 +282,8 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
         'arrays in x0 and b must have matching shapes: '
         f'{_shapes(x0)} vs {_shapes(b)}')
 
+  # cg keeps its existing behavior and reuses M for the transpose solve.
+  M_transpose = M if check_symmetric else _transpose_preconditioner(M, b)
   isolve_solve = partial(
       _isolve_solve, x0=x0, tol=tol, atol=atol, maxiter=maxiter, M=M)
   transpose_solve = partial(
@@ -282,7 +292,7 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
       tol=tol,
       atol=atol,
       maxiter=maxiter,
-      M=M,
+      M=M_transpose,
   )
 
   # real-valued positive-definite linear operators are symmetric
@@ -713,7 +723,10 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
       Preconditioner for A.  The preconditioner should approximate the
       inverse of A.  Effective preconditioning dramatically improves the
       rate of convergence, which implies that fewer iterations are needed
-      to reach a given error tolerance.
+      to reach a given error tolerance. ``M`` must be a linear operator. If
+      it is a function or matmul-compatible object, it must be transposable
+      with :func:`jax.linear_transpose`. Its transpose preconditions the
+      transposed system solved for reverse-mode derivatives.
   solve_method : 'incremental' or 'batched'
       The 'incremental' solve method builds a QR decomposition for the Krylov
       subspace incrementally during the GMRES process using Givens rotations.
@@ -750,6 +763,8 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
         'x0 and b must have matching tree structure: '
         f'{tree_structure(x0)} vs {tree_structure(b)}')
 
+  M_transpose = _transpose_preconditioner(M, b)
+
   if solve_method == 'incremental':
     gmres_func = _gmres_incremental
   elif solve_method == 'batched':
@@ -760,7 +775,7 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
 
   # Tolerances are computed from each solve's own right-hand side so that the
   # solve can be transposed with respect to `b`.
-  def _solve(A, b):
+  def _solve(A, b, M):
     b_norm = _norm(b)
     solve_atol = jnp.maximum(tol * b_norm, atol)
     safe_b_norm = jnp.where(b_norm == 0, 1, b_norm)
@@ -769,7 +784,8 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
         _norm(M(b)) * jnp.minimum(1.0, solve_atol / safe_b_norm))
     return _gmres_solve(A, b, x0, solve_atol, ptol, restart, maxiter, M,
                         gmres_func)
-  x = lax.custom_linear_solve(A, b, solve=_solve, transpose_solve=_solve)
+  x = lax.custom_linear_solve(A, b, solve=partial(_solve, M=M),
+                              transpose_solve=partial(_solve, M=M_transpose))
 
   failed = jnp.isnan(_norm(x))
   info = jnp.where(failed, -1, 0)
@@ -823,7 +839,10 @@ def bicgstab(A, b, x0=None, *, tol=1e-5, atol=0.0, maxiter=None, M=None):
       Preconditioner for A.  The preconditioner should approximate the
       inverse of A.  Effective preconditioning dramatically improves the
       rate of convergence, which implies that fewer iterations are needed
-      to reach a given error tolerance.
+      to reach a given error tolerance. ``M`` must be a linear operator. If
+      it is a function or matmul-compatible object, it must be transposable
+      with :func:`jax.linear_transpose`. Its transpose preconditions the
+      transposed system solved for reverse-mode derivatives.
 
   See also
   --------
