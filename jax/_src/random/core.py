@@ -2816,9 +2816,19 @@ def _poisson_knuth(
   return (k - 1).astype(dtype)
 
 
+def _poisson_scaled_divide(numerator, denominator):
+  # XLA may turn division by a constant into multiplication by its
+  # reciprocal. At the top of the floating-point range that reciprocal
+  # can be subnormal and flushed to zero. Scale both operands by a power
+  # of two to keep the reciprocal of a large denominator normal.
+  scale = jnp.where(
+      denominator > jnp.finfo(denominator.dtype).max / 16, 0.0625, 1.0)
+  return (numerator * scale) / (denominator * scale)
+
+
 @custom_jvp
 def _poisson_log_rate_ratio(rate, k):
-  ratio = rate / k
+  ratio = _poisson_scaled_divide(rate, k)
   positive = ratio > 0.0
   safe_ratio = jnp.where(positive, ratio, 1.0)
   return jnp.where(
@@ -2836,13 +2846,31 @@ def _poisson_log_rate_ratio_jvp(primals, tangents):
           rate_dot / rate - k_dot / k)
 
 
+@custom_jvp
+def _poisson_regular_deviance(k, rate):
+  delta = k - rate
+  return k * lax.log1p(-_poisson_scaled_divide(delta, k)) + delta
+
+
+@_poisson_regular_deviance.defjvp
+def _poisson_regular_deviance_jvp(primals, tangents):
+  k, rate = primals
+  k_dot, rate_dot = tangents
+  delta = k - rate
+  # The analytic rate derivative avoids transposing through a product
+  # with k before dividing by k, which can overflow at large counts.
+  return (_poisson_regular_deviance(k, rate),
+          k_dot * lax.log1p(-_poisson_scaled_divide(delta, k))
+          + rate_dot * _poisson_scaled_divide(delta, rate))
+
+
 def _poisson_log_pmf(k, lam):
   """Stable Poisson log-PMF shared by rejection sampling and scipy.stats."""
   # For large lam, evaluating -lam + k * log(lam) - lgamma(k + 1)
   # directly loses all useful digits in float32. Rewrite around k ~= lam.
   safe_k = jnp.maximum(k, 1)
   delta = safe_k - lam
-  relative_delta = delta / safe_k
+  relative_delta = _poisson_scaled_divide(delta, safe_k)
   small_delta = jnp.abs(relative_delta) <= 0.01
 
   # The central deviance is log1p(-t) + t, where t = (k - lam) / k.
@@ -2877,12 +2905,12 @@ def _poisson_log_pmf(k, lam):
                 * t + 1 / 4) * t + 1 / 3) * t + 1 / 2)
     central_deviance = -safe_k * (t * t) * series
 
-    use_far_tail = lam / safe_k < 0.5
-    regular_relative_delta = jnp.where(
-        use_far_tail, 0.0, relative_delta)
-    regular_deviance = (
-        safe_k * lax.log1p(-regular_relative_delta) + delta
-    )
+    use_far_tail = _poisson_scaled_divide(lam, safe_k) < 0.5
+    # Only the regular branch needs this deviance; neutralize inactive
+    # inputs before the custom JVP to avoid singular derivatives.
+    regular_rate = jnp.where(
+        use_far_tail | small_delta | (k == 0), safe_k, lam)
+    regular_deviance = _poisson_regular_deviance(safe_k, regular_rate)
     deviance = jnp.where(small_delta, central_deviance, regular_deviance)
     near_mean_log_pmf = deviance - log_normalizer
 
