@@ -297,6 +297,32 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self.assertTrue(np.isfinite(result).all())
     np.testing.assert_allclose(result, expected, rtol=3e-5)
 
+  @jtu.sample_product(constant_count=[False, True])
+  def testPoissonLogPmfExtremeCountRateGradient(self, constant_count):
+    k = np.asarray([1e38, 2e38, 3e38, 3e38, 3e38, 3e38],
+                   dtype=np.float32)
+    mu = k * np.asarray([.6, .6, .6, .75, .9, .98], dtype=np.float32)
+    k64, mu64 = k.astype(np.float64), mu.astype(np.float64)
+    # Independent float64 reference, accurate here because the counts
+    # differ from the rates by at least 2 percent.
+    t = (k64 - mu64) / k64
+    expected_logpmf = (k64 * (np.log1p(-t) + t)
+                       - 0.5 * np.log(2 * np.pi * k64))
+    expected_grad = (k64 - mu64) / mu64
+
+    def evaluate(count, rate):
+      fn = lambda r: lsp_stats.poisson.logpmf(count, r).sum()
+      return lsp_stats.poisson.logpmf(count, rate), jax.grad(fn)(rate)
+
+    if constant_count:
+      actual, grad = jax.jit(lambda rate: evaluate(k, rate))(mu)
+    else:
+      actual, grad = jax.jit(evaluate)(k, mu)
+    self.assertTrue(np.isfinite(np.asarray(actual)).all())
+    self.assertTrue(np.isfinite(np.asarray(grad)).all())
+    np.testing.assert_allclose(actual, expected_logpmf, rtol=2e-5)
+    np.testing.assert_allclose(grad, expected_grad, rtol=3e-5, atol=1e-7)
+
   @genNamedParametersNArgs(3)
   def testPoissonPmf(self, shapes, dtypes):
     rng = jtu.rand_default(self.rng())
