@@ -297,17 +297,23 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self.assertTrue(np.isfinite(result).all())
     np.testing.assert_allclose(result, expected, rtol=3e-5)
 
-  @jtu.sample_product(constant_count=[False, True])
-  def testPoissonLogPmfExtremeCountRateGradient(self, constant_count):
-    k = np.asarray([1e38, 2e38, 3e38, 3e38, 3e38, 3e38],
-                   dtype=np.float32)
-    mu = k * np.asarray([.6, .6, .6, .75, .9, .98], dtype=np.float32)
+  @jtu.sample_product(constant_count=[False, True],
+                      rate_above_count=[False, True])
+  def testPoissonLogPmfExtremeCountRateGradient(self, constant_count,
+                                               rate_above_count):
+    if rate_above_count:
+      # A single constant denominator exposes reciprocal reassociation
+      # that may not occur with larger vector shapes.
+      k = np.asarray([3.32750129e38], dtype=np.float32)
+      mu = np.asarray([np.finfo(np.float32).max], dtype=np.float32)
+    else:
+      k = np.asarray([1e38, 2e38, 3e38, 3e38, 3e38, 3e38],
+                     dtype=np.float32)
+      mu = k * np.asarray([.6, .6, .6, .75, .9, .98], dtype=np.float32)
     k64, mu64 = k.astype(np.float64), mu.astype(np.float64)
-    # Independent float64 reference, accurate here because the counts
-    # differ from the rates by at least 2 percent.
-    t = (k64 - mu64) / k64
-    expected_logpmf = (k64 * (np.log1p(-t) + t)
-                       - 0.5 * np.log(2 * np.pi * k64))
+    # Float64 SciPy is accurate here because the rate differs from the
+    # count by at least 2 percent and lgamma does not overflow in float64.
+    expected_logpmf = osp_stats.poisson.logpmf(k64, mu64)
     expected_grad = (k64 - mu64) / mu64
 
     def evaluate(count, rate):
