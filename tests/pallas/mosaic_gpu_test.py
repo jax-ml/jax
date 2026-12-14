@@ -6462,6 +6462,39 @@ class PallasCallSm90ATest(PallasSm90ATest):
     else:
       np.testing.assert_allclose(res, ref)
 
+  def test_wgmma_registers_f32(self):
+    def kernel(a_ref, b_ref, o_ref):
+      def scope(acc_ref):
+        a_regs = plgpu.load(a_ref, layout=plgpu.Layout.MMA_LHS(jnp.float32))
+        plgpu.wgmma(acc_ref, a_regs, b_ref.transpose((1, 0)))
+        return acc_ref[...]
+      plgpu.store(
+          o_ref,
+          pl.run_scoped(scope, plgpu.ACC((64, 192), jnp.float32)),
+          optimized=False,
+      )
+
+    key1, key2 = jax.random.split(jax.random.key(42), 2)
+    m, k, n = 64, 128, 192
+    a = jax.lax.reduce_precision(
+        jax.random.uniform(key1, shape=(m, k), dtype=jnp.float32), 8, 10
+    )
+    b = jax.lax.reduce_precision(
+        jax.random.uniform(key2, shape=(n, k), dtype=jnp.float32), 8, 10
+    )
+
+    transforms = self.default_transforms(swizzle=128, dtype=jnp.float32)
+    res = self.pallas_call(
+        kernel,
+        in_specs=[
+            plgpu.BlockSpec(transforms=transforms),
+            plgpu.BlockSpec(transforms=transforms),
+        ],
+        out_shape=jax.ShapeDtypeStruct((64, 192), jnp.float32),
+    )(a, b)
+    ref = jnp.matmul(a, b.T, precision="highest")
+    np.testing.assert_allclose(res, ref, rtol=1e-5, atol=1e-5)
+
   def test_wgmma_registers_init(self):
     def kernel(a_ref, b_ref, i_ref, o_ref):
       def scope(acc_ref):

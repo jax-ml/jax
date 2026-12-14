@@ -1489,7 +1489,6 @@ class WGMMATest(TestCase, jtu.CudaArchSpecificTest):
       atol = 3e-2
     np.testing.assert_allclose(z, ref, atol=atol)
 
-  # TODO(apaszke): Add support for f32
   @parameterized.product(
       m=(64, 128, 192),
       n=(64, 128, 192),
@@ -1500,6 +1499,22 @@ class WGMMATest(TestCase, jtu.CudaArchSpecificTest):
   )
   def test_wgmma_reg_lhs(self, m, n, k_steps, rhs_transpose, swizzle, dtype):
     self._test_wgmma_reg_lhs(m, n, k_steps, rhs_transpose, swizzle, dtype)
+
+  @parameterized.product(
+      m=(64, 128, 192),
+      n=(64, 128, 192),
+      k_steps=(1, 2),
+      swizzle=(32, 64, 128),
+  )
+  def test_wgmma_reg_lhs_f32(self, m, n, k_steps, swizzle):
+    self._test_wgmma_reg_lhs(
+        m, n, k_steps, rhs_transpose=True, swizzle=swizzle, dtype=jnp.float32
+    )
+
+  def test_wgmma_reg_lhs_f32_large_n(self):
+    self._test_wgmma_reg_lhs(
+        m=64, n=384, k_steps=2, rhs_transpose=True, swizzle=128, dtype=jnp.float32
+    )
 
   @parameterized.product(
       m=(64, 128, 192),
@@ -1546,7 +1561,13 @@ class WGMMATest(TestCase, jtu.CudaArchSpecificTest):
           m=m, n=n, dtype=utils.dtype_to_ir_type(out_dtype),
           is_signed=True if dtype == jnp.int8 else None,
       )
-      layout = fa.WGMMA_LAYOUT_8BIT if dtypes.itemsize_bits(dtype) == 8 else fa.WGMMA_LAYOUT
+      bitwidth = dtypes.itemsize_bits(dtype)
+      if bitwidth == 8:
+        layout = fa.WGMMA_LAYOUT_8BIT
+      elif bitwidth == 32:
+        layout = mgpu.MMALayouts(dtype, m_warps=4).lhs
+      else:
+        layout = fa.WGMMA_LAYOUT
       lhs_regs = fa.FragmentedArray.load_untiled(
           lhs, layout=layout, optimized=False, is_signed=utils.is_signed(dtype),
       )
@@ -1562,7 +1583,9 @@ class WGMMATest(TestCase, jtu.CudaArchSpecificTest):
       x = np.arange(m * k, dtype=dtype).reshape(m, k)
       y = self.prng.integers(-128, 127, y_shape, dtype=dtype)
     else:
-      def quantize_f8(x):
+      def quantize(x):
+        if dtype == jnp.float32:
+          return jax.lax.reduce_precision(x, 8, 10)
         if dtype not in {jnp.float8_e4m3fn, jnp.float8_e5m2}:
           return x
         if dtype == jnp.float8_e4m3fn:
@@ -1570,8 +1593,8 @@ class WGMMATest(TestCase, jtu.CudaArchSpecificTest):
         else:
           exponent_bits, mantissa_bits = 5, 2
         return jax.lax.reduce_precision(x, exponent_bits, mantissa_bits)
-      x = quantize_f8(self.prng.uniform(-1, 1, (m, k))).astype(dtype)
-      y = quantize_f8(self.prng.uniform(-1, 1, y_shape)).astype(dtype)
+      x = quantize(self.prng.uniform(-1, 1, (m, k))).astype(dtype)
+      y = quantize(self.prng.uniform(-1, 1, y_shape)).astype(dtype)
     out_shape = jax.ShapeDtypeStruct((m, n), out_dtype)
     scratch_shape = jax.ShapeDtypeStruct(
             (k_steps, n // nk_tile, nk_tile, nk_tile), dtype
