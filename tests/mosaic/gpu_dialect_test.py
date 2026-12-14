@@ -331,6 +331,31 @@ class DialectTest(MosaicGpuTest):
         mgpu.dialect.tcgen05_commit_arrive(barrier, commit_a_read_only=True)
     self.assertTrue(self.module.operation.verify())
 
+  def test_async_load_op_without_barrier_supports_zeros_oob_fill_mode(self):
+    # The cp.async implementation (which is what a barrier-less load lowers to)
+    # bounds the source size of each transfer, and the hardware zero-fills the
+    # remainder, so `zeros` needs no barrier to be honoured.
+    with ir.InsertionPoint(self.module.body):
+      source, destination, *indices = undefs(
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.MemRefType.get([4, 8], ir.F32Type.get()),
+          ir.IntegerType.get_signless(32),
+          ir.IntegerType.get_signless(32),
+      )
+      mgpu.dialect.async_load(
+          source,
+          destination,
+          indices,
+          slice_lengths=[4, 8],
+          collective=ir.ArrayAttr.get([]),
+          oob_fill_mode=ir.IntegerAttr.get(
+              ir.IntegerType.get_signless(32),
+              launch_context.OOBFillMode.ZEROS.value,
+          ),
+      )
+
+    self.assertTrue(self.module.operation.verify())
+
   def test_async_load_op_source_and_dest_must_have_same_element_type(self):
     with ir.InsertionPoint(self.module.body):
       source, destination, barrier, *indices = undefs(

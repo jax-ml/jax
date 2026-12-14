@@ -171,6 +171,35 @@ TEST_F(MosaicGpuTest, InitTmaDescriptorProducesACallToRuntime) {
             mosaic_gpu::kRuntimeTmaDescriptorInitializerName);
 }
 
+TEST_F(MosaicGpuTest, AsyncLoadWithoutBarrierAllowsZerosOobFillMode) {
+  // A barrier-less load lowers to cp.async, which bounds the source size of
+  // each transfer and lets the hardware zero-fill the remainder. It therefore
+  // honours `zeros` without a barrier, unlike TMA.
+  mlir::MemRefType memref_type =
+      mlir::MemRefType::get({4, 8}, builder_.getF32Type());
+  mlir::Type i32 = builder_.getI32Type();
+
+  auto fn = mlir::func::FuncOp::create(
+      builder_, builder_.getUnknownLoc(), "async_load_without_barrier",
+      builder_.getFunctionType({memref_type, memref_type, i32, i32}, {}));
+  fn.addEntryBlock();
+
+  mlir::OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(&fn.front());
+  AsyncLoadOp::create(
+      builder_, builder_.getUnknownLoc(), /*source=*/fn.getArgument(0),
+      /*destination=*/fn.getArgument(1), /*barrier=*/mlir::Value(),
+      /*indices=*/mlir::ValueRange{fn.getArgument(2), fn.getArgument(3)},
+      /*leader_tracked=*/nullptr, /*predicate=*/mlir::Value(),
+      /*gmem_peer_id=*/mlir::Value(),
+      /*slice_lengths=*/builder_.getDenseI64ArrayAttr({4, 8}),
+      /*collective=*/builder_.getArrayAttr({}),
+      /*oob_fill_mode=*/OOBFillMode::kZeros);
+  mlir::func::ReturnOp::create(builder_, builder_.getUnknownLoc());
+
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(*module_)));
+}
+
 TEST_F(MosaicGpuTest, RuntimeFunctionsAreRegistered) {
   // Deliberately introduce a new module to explicitly register the runtime
   // functions.

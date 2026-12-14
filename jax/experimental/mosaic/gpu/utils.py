@@ -2428,6 +2428,41 @@ def _vector_concat_rec(
       return _vector_concat_rec([l, r])
 
 
+def is_known_zero(value: ir.Value, max_depth=10) -> bool:
+  """Returns True if the value is statically known to be zero."""
+  if max_depth < 0:
+    return False
+
+  new_depth = max_depth - 1
+  def_op = value.owner
+
+  match def_op:
+    case ir.Block() as block:
+      op = block.owner
+      if isinstance(op, dialect.WarpMapOp):
+        arg_index = list(block.arguments).index(value)  # pyrefly: ignore[bad-argument-type]
+        return is_known_zero(op.operands[arg_index], new_depth)
+      return False
+    case arith.ConstantOp():
+      return def_op.literal_value == 0
+    case arith.IndexCastOp() | arith.IndexCastUIOp():
+      return is_known_zero(def_op.in_, new_depth)
+    case arith.MulIOp():
+      return is_known_zero(def_op.lhs, new_depth) or is_known_zero(
+          def_op.rhs, new_depth
+      )
+    case arith.AddIOp():
+      return is_known_zero(def_op.lhs, new_depth) and is_known_zero(
+          def_op.rhs, new_depth
+      )
+    case arith.SelectOp():
+      return is_known_zero(def_op.true_value, new_depth) and is_known_zero(
+          def_op.false_value, new_depth
+      )
+    case _:
+      return False
+
+
 def is_known_divisible(value: ir.Value, divisor: int, max_depth=10) -> bool:
   """Returns True if the value is statically known to be divisible by the divisor."""
   if divisor == 1:
