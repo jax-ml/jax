@@ -534,6 +534,24 @@ class LaxAutodiffTest(jtu.JaxTestCase):
                                  preferred_element_type=jax.numpy.float32)
     jax.jacrev(f)(x)  # don't crash!
 
+  def testDotComplexRealPreferredElementTypeGrad(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43455
+    c = jax.numpy.array([2 - 1j, 0.5 + 1.5j], jax.numpy.complex64)
+    def f(x):
+      return lax.dot(x.astype(jax.numpy.complex64) * (1 + 1j), c,
+                     preferred_element_type=jax.numpy.float32)
+    def ref(x):
+      return jax.numpy.real(lax.dot(x.astype(jax.numpy.complex64) * (1 + 1j), c))
+    x = jax.numpy.array([0.7, -1.3], jax.numpy.float32)
+    self.assertAllClose(jax.grad(f)(x), jax.grad(ref)(x))
+    self.assertAllClose(jax.grad(f)(x), jax.jacfwd(f)(x))
+
+    def g(x):
+      z = x.astype(jax.numpy.complex64) * jax.numpy.array(
+          [1 + 2j, -0.5 + 0.3j], jax.numpy.complex64)
+      return jax.numpy.vdot(z, z, preferred_element_type=jax.numpy.float32)
+    self.assertAllClose(jax.grad(g)(x), jax.jacfwd(g)(x))
+
   def testConvPreferredElementType(self):
     # Regression test for https://github.com/jax-ml/jax/issues/31592
     x = jax.numpy.ones((1, 8, 4), dtype=jax.numpy.bfloat16)

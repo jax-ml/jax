@@ -7650,6 +7650,13 @@ def _dot_general_transpose_lhs(g, x, y, *, dimension_numbers, precision,
   ds = xs.update(spec=xs.spec.update(partitions=inverse_spec))
   if ds.mesh.empty:
     ds = core.get_cur_mesh_sharding(P(*[None] * x.aval.ndim))
+  if (preferred_element_type is not None
+      and dtypes.issubdtype(x.aval.dtype, np.complexfloating)
+      and not dtypes.issubdtype(preferred_element_type, np.complexfloating)):
+    # A real preferred_element_type would discard the imaginary part of the
+    # cotangent, which is needed when the operand being differentiated is
+    # complex (e.g. grad of a complex dot with a real accumulation type).
+    preferred_element_type = dtypes.to_complex_dtype(preferred_element_type)
   dot_general_out = dot_general(g, y, dims, precision=precision,
                                 preferred_element_type=preferred_element_type,
                                 out_sharding=ds)
