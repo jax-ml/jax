@@ -98,6 +98,8 @@ def _pallas_call_abstract_eval(
   del params  # Unused.
 
   effs: Set[jax_core.Effect] = {*pallas_core.get_interpret_effects(interpret)}
+  if _has_side_effects(compiler_params):
+    effs.add(pallas_core.side_effect)
 
   # closed-over refs and dynamic grid bounds aren't reflected in
   # input_output_aliases, though they are present in `avals`, so split them off
