@@ -85,6 +85,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     `compiler_options` still apply; inside another `jit` they are ignored
     (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
     raised a `ValueError`.
+  * AutoPGLE (`jax_enable_pgle`) no longer profiles the first two executions
+    of each module.
   * `jax_numpy_dtype_promotion='strict'` now allows promotion between real and
     complex floating-point dtypes when the real dtype matches the complex
     element dtype (`float32` with `complex64`, and `float64` with `complex128`),

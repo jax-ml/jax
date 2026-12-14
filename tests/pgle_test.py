@@ -154,16 +154,18 @@ class PgleTest(jtu.JaxTestCase):
       expected = x * 2
 
       with config.pgle_profiling_runs(2), config.enable_pgle(True):
+        n = profiler.PGLE_WARMUP_RUNS + config.pgle_profiling_runs.value
         # Run 1: Module should be compiled without FDO. Two modules are expected
         # One is the function f, the other one is multi slice module
         with jtu.count_pjit_cpp_cache_miss() as cache_miss_count:
           self.assertArraysEqual(f(x), expected)
         self.assertEqual(cache_miss_count(), 2)
 
-        # Run 2: Second PGLE run. Profile should be empty.
+        # Runs 2 to n: Remaining warm-up and PGLE runs. Profile should be empty.
         with jtu.count_pjit_cpp_cache_miss() as cache_miss_count:
-          self.assertArraysEqual(f(x), expected)
-        self.assertEqual(cache_miss_count(), 2)
+          for _ in range(n - 1):
+            self.assertArraysEqual(f(x), expected)
+        self.assertEqual(cache_miss_count(), 2 * (n - 1))
         fdo_profiles_before_pgle = self.get_fdo_profiles(dump_dir)
         # One before optimization, one after SPMD partitioning, one before
         # config assignment, and one after optimization.
@@ -172,7 +174,7 @@ class PgleTest(jtu.JaxTestCase):
         self.assertEqual(
             os.path.getsize(os.path.join(dump_dir, fdo_profiles_before_pgle[0])), 0)
 
-        # Run 3: The module should be recompiled with FDO profiles
+        # Run n + 1: The module should be recompiled with FDO profiles
         with jtu.count_pjit_cpp_cache_miss() as cache_miss_count:
           self.assertArraysEqual(f(x), expected)
         self.assertEqual(cache_miss_count(), 2)
@@ -187,7 +189,7 @@ class PgleTest(jtu.JaxTestCase):
                 os.path.getsize(os.path.join(dump_dir, fdo_profile)), 0
             )
 
-        # Run 4: Fast-path should be used after PGLE is done
+        # Run n + 2: Fast-path should be used after PGLE is done
         with jtu.count_pjit_cpp_cache_miss() as cache_miss_count:
           self.assertArraysEqual(f(x), expected)
         self.assertLess(cache_miss_count(), 2)
@@ -249,6 +251,7 @@ class PgleTest(jtu.JaxTestCase):
             config.persistent_cache_min_compile_time_secs(0),
             config.pgle_profiling_runs(2),
             tempfile.TemporaryDirectory() as cache_dir):
+        n = profiler.PGLE_WARMUP_RUNS + config.pgle_profiling_runs.value
         cc.reset_cache()
         cc.set_cache_dir(cache_dir)
         # Run 1: Module should be compiled without FDO
@@ -260,13 +263,14 @@ class PgleTest(jtu.JaxTestCase):
         non_pgle_profiled_files = os.listdir(cache_dir)
         self.assertNotEmpty(non_pgle_profiled_files)
 
-        # Run 2: Compilation should not be called
+        # Runs 2 to n: Compilation should not be called
         with jtu.count_jit_compilation_cache_miss() as cache_miss_count:
-          f(x)
+          for _ in range(n - 1):
+            f(x)
         self.assertEqual(cache_miss_count(), 0)
 
         fdo_profiles_before_pgle = self.get_fdo_profiles(dump_dir)
-        # Run 3: Module should be compiled with FDO and stored to persistent cache
+        # Run n + 1: Module should be compiled with FDO and stored to persistent cache
         with jtu.count_jit_compilation_cache_miss() as cache_miss_count:
           f(x)
         self.assertGreater(cache_miss_count(), 0)
@@ -306,7 +310,7 @@ class PgleTest(jtu.JaxTestCase):
         api.clear_caches()
         pjit._pgle_profiler_dict.clear()
 
-        # Run 4: Persistent compilation cache should be hit PGLE profiler should
+        # Run n + 2: Persistent compilation cache should be hit PGLE profiler should
         # be disabled
         cache_hit = 0
         def check_if_cache_hit(event):
@@ -365,7 +369,9 @@ class PgleTest(jtu.JaxTestCase):
     with (mock.patch.object(pxla, '_pgle_device_barrier',
                             barrier_fn),
           config.pgle_profiling_runs(1), config.enable_pgle(True)):
-      jax.block_until_ready(f(x))  # Compiled, then profiled.
+      # Compiled, then warm-up runs and the profiled run.
+      for _ in range(profiler.PGLE_WARMUP_RUNS + 1):
+        jax.block_until_ready(f(x))
     # Compiled once, when `f` was, before the profiled run.
     self.assertEqual(profiling, [False])
 
@@ -400,13 +406,50 @@ class PgleTest(jtu.JaxTestCase):
     with (mock.patch.object(pxla, '_pgle_device_barrier',
                             barrier_fn),
           config.pgle_profiling_runs(2), config.enable_pgle(True)):
-      for x in xs:
+      # Warm-up runs on the first list of devices, then one profiled run on
+      # each list.
+      for x in [xs[0]] * profiler.PGLE_WARMUP_RUNS + xs:
         jax.block_until_ready(f(x))
     (pgle_profiler,) = pjit._pgle_profiler_dict.values()
-    self.assertEqual(pgle_profiler.called_times, 2)
+    self.assertEqual(pgle_profiler.called_times, profiler.PGLE_WARMUP_RUNS + 2)
+    # The barrier runs before each warm-up run, too.
     self.assertEqual(
         barrier_calls,
-        [(devices[0].id, devices[1].id), (devices[2].id, devices[3].id)])
+        [(devices[0].id, devices[1].id)] * profiler.PGLE_WARMUP_RUNS
+        + [(devices[0].id, devices[1].id), (devices[2].id, devices[3].id)])
+
+  def testPgleWarmupRunsAreNotProfiled(self):
+    warmup_runs = profiler.PGLE_WARMUP_RUNS
+    runner = profiler.PGLEProfiler(retries=1, percentile=90,
+                                   num_warmup_runs=warmup_runs)
+    # Whether the profiler was running at each run of the barrier.
+    barrier_calls = []
+
+    def barrier():
+      barrier_calls.append(runner.is_running())
+
+    x = jnp.arange(16, dtype=np.float32)
+    # The warm-up runs do not start the profiler, but run the barrier, so that
+    # its first execution is not profiled either.
+    # Only the last warm-up run asks the caller to wait for it to finish.
+    for i in range(warmup_runs):
+      with profiler.PGLEProfiler.trace(runner, barrier) as wait_for_run:
+        jax.block_until_ready(x * 2)
+      self.assertEqual(wait_for_run, i == warmup_runs - 1)
+      self.assertEqual(runner.called_times, i + 1)
+      self.assertEqual(barrier_calls, [False] * (i + 1))
+      self.assertIsNone(runner.consume_fdo_profile())
+    # The run after them is profiled.
+    with profiler.PGLEProfiler.trace(runner, barrier) as wait_for_run:
+      jax.block_until_ready(x * 2)
+    self.assertTrue(wait_for_run)
+    self.assertEqual(runner.called_times, warmup_runs + 1)
+    self.assertEqual(barrier_calls, [False] * warmup_runs + [True])
+    self.assertIsNotNone(runner.consume_fdo_profile())
+    # Later runs pass through.
+    with profiler.PGLEProfiler.trace(runner, barrier) as wait_for_run:
+      jax.block_until_ready(x * 2)
+    self.assertFalse(wait_for_run)
 
   def testDeviceBarrier(self):
     devices = tuple(jax.devices())
@@ -514,6 +557,10 @@ class PgleTest(jtu.JaxTestCase):
         non_pgle_f_files = set(os.listdir(cache_dir))
         self.assertNotEmpty(non_pgle_f_files)
 
+        # The remaining warm-up and PGLE runs, if any.
+        for _ in range(profiler.PGLE_WARMUP_RUNS):
+          f(x)
+
         # Run 2: Module should be re-compiled with PGLE, miss the cache again
         with jtu.count_jit_compilation_cache_miss() as cache_miss_count:
           f(x)
@@ -610,6 +657,9 @@ class PgleTest(jtu.JaxTestCase):
 
       x = jnp.arange(1)
       expected = x * 2
+      # Warm-up runs, which are not profiled.
+      for _ in range(profiler.PGLE_WARMUP_RUNS):
+        self.assertArraysEqual(jax.block_until_ready(f(x)), expected)
 
       # This is ugly, but it does not seem possible to get the AutoPGLE-recompiled
       # executable text (.lower(x).compile().as_text() or similar).
