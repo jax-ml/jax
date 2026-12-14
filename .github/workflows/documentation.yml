@@ -112,5 +112,4 @@ jobs:
       env:
         PYTHON_BIN: ${{ steps.setup_python.outputs.python-bin }}
       run: |
-        source ci/utilities/setup_portserver.sh
-        PORTSERVER_ADDRESS=@unittest-portserver $PYTHON_BIN -m sphinx -v -j auto --color -W --keep-going -b html docs docs/build/html
+        $PYTHON_BIN -m sphinx -v -j auto --color -W --keep-going -b html docs docs/build/html
