@@ -383,6 +383,105 @@ class CacheKeyTest(jtu.JaxTestCase):
         del os.environ["LIBTPU_INIT_ARGS"]
       sys.argv = orig_argv
 
+  @jtu.thread_unsafe_test()  # env vars are not thread-safe
+  def test_repeated_xla_flag_order(self):
+    def hash_flags(libtpu_init_args=None, *, xla_flags=None, argv=None):
+      orig_argv = sys.argv[:]
+      try:
+        sys.argv = [] if argv is None else list(argv)
+        with jtu.set_env(
+            XLA_FLAGS=xla_flags, LIBTPU_INIT_ARGS=libtpu_init_args
+        ):
+          return self.get_hashed_value(cache_key._hash_xla_flags, [])
+      finally:
+        sys.argv = orig_argv
+
+    def old_hash(flags):
+      return hashlib.sha256("".join(sorted(flags)).encode("utf-8")).hexdigest()
+
+    flag = "--xla_tpu_spmd_rng_bit_generator_unsafe"
+    no_flag = "--noxla_tpu_spmd_rng_bit_generator_unsafe"
+    short_flag = "-xla_tpu_spmd_rng_bit_generator_unsafe"
+    short_no_flag = "-noxla_tpu_spmd_rng_bit_generator_unsafe"
+    for first, second in [
+        (f"{flag}=false", f"{flag}=true"),
+        (no_flag, f"{flag}=true"),
+        (no_flag, flag),
+        (f"{short_flag}=false", f"{flag}=true"),
+        (short_no_flag, f"{flag}=true"),
+        (short_no_flag, short_flag),
+        ("--noxla_tpu_no_foo", "--xla_tpu_no_foo=true"),
+        ("--xla_disable_hlo_passes=a", "--xla_disable_hlo_passes=b"),
+    ]:
+      with self.subTest(first=first, second=second):
+        hash1 = hash_flags(f"{first} {second}")
+        hash2 = hash_flags(f"{second} {first}")
+        self.assertNotEqual(hash1, hash2)
+        self.assertNotIn(old_hash([first, second]), (hash1, hash2))
+
+    # Accumulating XLA_FLAGS depend on earlier occurrences, not only the last.
+    self.assertNotEqual(
+        hash_flags(
+            xla_flags="--xla_disable_hlo_passes=a --xla_disable_hlo_passes=c"
+        ),
+        hash_flags(
+            xla_flags="--xla_disable_hlo_passes=b --xla_disable_hlo_passes=c"
+        ),
+    )
+
+    # Distinct (non-repeated) flags stay order-independent and preserve
+    # existing cache keys, including single --no<flag> and -<flag> spellings.
+    distinct = [
+        "--xla_tpu_bar=1",
+        no_flag,
+        f"{short_flag}_other=2",
+        "--xla_tpu_no_qux",
+        "--no",
+    ]
+    expected = old_hash(distinct)
+    self.assertEqual(hash_flags(" ".join(distinct)), expected)
+    self.assertEqual(hash_flags(" ".join(reversed(distinct))), expected)
+
+    # Distinct flags interleaved with repeated flags stay order-independent
+    # while repeated-flag order is preserved.
+    interleaved1 = hash_flags(f"--xla_a=1 {no_flag} --xla_z=2 {flag}=true")
+    interleaved2 = hash_flags(f"--xla_z=2 {no_flag} {flag}=true --xla_a=1")
+    interleaved_rev = hash_flags(f"--xla_a=1 {flag}=true --xla_z=2 {no_flag}")
+    self.assertEqual(interleaved1, interleaved2)
+    self.assertNotEqual(interleaved1, interleaved_rev)
+    self.assertNotIn(
+        old_hash(["--xla_a=1", "--xla_z=2", no_flag, f"{flag}=true"]),
+        (interleaved1, interleaved_rev),
+    )
+
+    # Repeats across XLA_FLAGS, LIBTPU_INIT_ARGS, and sys.argv preserve order.
+    self.assertNotEqual(
+        hash_flags(f"{flag}=true", xla_flags=f"{flag}=false"),
+        hash_flags(f"{flag}=false", xla_flags=f"{flag}=true"),
+    )
+    self.assertNotEqual(
+        hash_flags(no_flag, xla_flags=f"{flag}=true"),
+        hash_flags(f"{flag}=true", xla_flags=no_flag),
+    )
+    self.assertNotEqual(
+        hash_flags(f"{flag}=false", argv=["prog", f"{flag}=true"]),
+        hash_flags(f"{flag}=true", argv=["prog", f"{flag}=false"]),
+    )
+    self.assertNotEqual(
+        hash_flags(xla_flags=f"{flag}=false", argv=["prog", f"{flag}=true"]),
+        hash_flags(xla_flags=f"{flag}=true", argv=["prog", f"{flag}=false"]),
+    )
+
+    # Excluded flags remain ignored across repeated, -<flag>, and --no<flag>
+    # spellings.
+    base = hash_flags(f"{flag}=true")
+    with_excluded = hash_flags(
+        f"{flag}=true --xla_dump_to=/tmp/a --xla_dump_to=/tmp/b"
+        " -xla_dump_to=/tmp/c --xla_dump_hlo_as_text --noxla_dump_hlo_as_text"
+        " --noxla_tpu_sdc_checker_no_logging_if_callbacks_are_present"
+    )
+    self.assertEqual(base, with_excluded)
+
   def filled_compile_options(self):
     compile_options = xla_client.CompileOptions()
     compile_options.num_replicas = 1
