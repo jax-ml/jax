@@ -1676,6 +1676,22 @@ pgle_aggregation_percentile = int_state(
          'PGLE is used.',
 )
 
+pgle_allow_command_buffers = enum_state(
+    name='jax_pgle_allow_command_buffers',
+    enum_values=['auto', 'yes', 'no'],
+    default='auto',
+    help=(
+        'Whether to allow command buffers (CUDA graphs) when collecting PGLE '
+        'data. "yes" does not modify the command buffer settings of the '
+        'module, while "no" disables them during data collection. This was '
+        'needed for full HLO-op-level attribution before CUDA 13.4. "auto" '
+        '(the default) is "yes" if JAX was built with, and runs on, CUDA '
+        '13.4+, and "no" otherwise.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
 enable_compilation_cache = bool_state(
     name='jax_enable_compilation_cache',
     default=True,

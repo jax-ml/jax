@@ -540,6 +540,24 @@ def compile_or_get_cached(
     )
 
 
+def _pgle_profiling_option_overrides(
+    backend: xc.Client,
+) -> list[tuple[str, Any]]:
+  """Returns XLA option overrides for compiling to collect PGLE data."""
+  mode = config.pgle_allow_command_buffers.value
+  if mode == "auto":
+    # XLA can only attribute all CUDA graph nodes to HLO ops with CUDA 13.4+.
+    v = lib.cuda_versions
+    mode = "yes" if (
+        "cuda" in backend.platform_version and v is not None
+        and min(v.cuda_runtime_build_version(), v.cuda_runtime_get_version(),
+                v.cuda_driver_get_version()) >= 13040) else "no"
+  if mode == "yes":
+    return [("xla_enable_command_buffers_during_profiling", True),
+            ("xla_gpu_enable_command_buffer_telemetry", True)]
+  return [("xla_gpu_enable_command_buffer", "")]
+
+
 # When PGLE is enabled there might be 3 types of situations:
 # 1. PGLE optimized module (the one which was recompiled with FDO profile) is
 # in the persistent cache. In this case the module should be returned from
@@ -582,18 +600,16 @@ def _resolve_compilation_strategy(
     # This can be None if cache key generation fails.
     pgle_optimized_cache_key = get_cache_key(compile_options,
                                              override_fdo_profile=b"pgle profiled")
-    # TODO(b/376647494): remove the workaround when the bug is fixed; the JAX
-    # profiler cannot collect sufficiently detailed profile data for PGLE if
-    # command buffers / CUDA graphs are enabled. Therefore disable command
-    # buffers when compiling for PGLE data collection, but not if AutoPGLE is
-    # not enabled, and not when re-compiling using PGLE data. This condition
+    # The JAX profiler needs XLA's command buffer telemetry and CUDA 13.4 or
+    # newer to collect sufficiently detailed profile data with command buffers
+    # (CUDA graphs) enabled, so extra configuration is needed when compiling
+    # for PGLE data collection. This condition
     # includes `compilation_cache_expect_pgle` so that slow-to-compile modules
     # that are not executed often enough to trigger re-compilation will still
     # be cached between an "enable_pgle" run and an "expect_pgle" run.
     first_pass_compile_options = copy.deepcopy(compile_options)
-    first_pass_compile_options.env_option_overrides += [
-      ("xla_gpu_enable_command_buffer", ""),
-    ]
+    first_pass_compile_options.env_option_overrides += (
+        _pgle_profiling_option_overrides(backend))
   else:
     pgle_optimized_cache_key = None
     first_pass_compile_options = compile_options
