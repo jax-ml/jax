@@ -396,16 +396,25 @@ def _hash_xla_flags(hash_obj, extra_flag_prefixes: list[str]):
 
   # N.B. all XLA flags that take an argument must use '=' and not a space
   # (e.g. --xla_force_host_platform_device_count=8) (I think).
-  flags_by_name = {}
+  flags_by_name: dict[str, list[str]] = {}
   for flag in xla_flags:
-    name = flag.partition("=")[0]
+    name, eq, _ = flag.partition("=")
+    if name.startswith("-"):
+      # Canonicalize -foo and Abseil --nofoo boolean negation so variants of
+      # the same flag share a bucket and match excluded flags.
+      name = name[2:] if name.startswith("--") else name[1:]
+      if not eq and name.startswith("no") and len(name) > 2:
+        name = name[2:]
+      name = f"--{name}"
     if name in xla_flags_to_exclude_from_cache_key:
       logger.debug("Not including XLA flag in cache key: %s", flag)
       continue
     flags_by_name.setdefault(name, []).append(flag)
 
-  # Preserve the existing sort order for distinct flags and input order for
-  # repeats, where the last value wins.
+  # Preserve the existing sort order and hash for distinct flags, while keeping
+  # all repeated occurrences in input order. Keeping all occurrences handles
+  # both last-value-wins flags and accumulating/delta XLA_FLAGS (such as
+  # --xla_disable_hlo_passes and --xla_backend_extra_options).
   for flags in sorted(flags_by_name.values(), key=min):
     for flag in flags:
       logger.debug("Including XLA flag in cache key: %s", flag)
