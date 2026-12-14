@@ -4522,6 +4522,42 @@ class PallasCallTraceTest(ptu.PallasTPUTest):
     self.assertEqual(num_start, 2)
     self.assertEqual(num_stop, 2)
 
+  @jtu.thread_unsafe_test()  # Patches `mosaic.lower_module_to_custom_call`.
+  def test_region_bodies_keep_enclosing_scopes(self):
+    def kernel(x_ref, o_ref):
+      with jax.named_scope('outer'):
+
+        @pl.when(pl.program_id(0) == 0)
+        def _():
+          @pl.loop(0, 2)
+          def _(_):
+            with jax.named_scope('inner'):
+              o_ref[...] = jnp.exp(x_ref[...])
+
+    asms = []
+    lower_module_to_custom_call = mosaic.lower_module_to_custom_call
+
+    def capture_lower_module_to_custom_call(*args, module, **kwargs):
+      asms.append(module.operation.get_asm(enable_debug_info=True))
+      return lower_module_to_custom_call(*args, module=module, **kwargs)
+
+    with mock.patch.object(
+        mosaic, 'lower_module_to_custom_call',
+        capture_lower_module_to_custom_call,
+    ):
+      jax.jit(
+          self.pallas_call(
+              kernel,
+              out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+              grid=(2,),
+          )
+      ).lower(jax.ShapeDtypeStruct((8, 128), jnp.float32))
+
+    (asm,) = asms
+    self.assertIn('"outer/inner/exp"', asm)
+    # Enclosing scopes are not opened again inside the region bodies.
+    self.assertEqual(asm.count('tpu.trace_start'), 2)
+
 
 class TPUBooleanTest(ptu.PallasTPUTest):
   """Tests for loading/storing from bool memrefs on TPUs.

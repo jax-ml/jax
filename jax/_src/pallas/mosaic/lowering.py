@@ -443,17 +443,23 @@ def _emit_detached_func(
     output_types: Sequence[ir.Type],
     body_builder: Callable[[list[ir.Value]], Sequence[ir.Value]],
 ) -> func.FuncOp:
-  """Helper to emit a detached FuncOp."""
-  ftype = ir.FunctionType.get(input_types, output_types)
-  func_op = func.FuncOp(name, ftype, ip=False)
-  entry_block = func_op.add_entry_block()
-  try:
-    with ir.InsertionPoint(entry_block):
-      outs = body_builder(list(entry_block.arguments))
-      func.return_(list(outs))
-  except Exception:
-    func_op.operation.erase()
-    raise
+  """Helper to emit a detached FuncOp.
+
+  The function is emitted with an unknown location, so that it does not capture
+  the location of the first callsite. Each callsite adds its own location when
+  the function is inlined.
+  """
+  with ir.Location.unknown():
+    ftype = ir.FunctionType.get(input_types, output_types)
+    func_op = func.FuncOp(name, ftype, ip=False)
+    entry_block = func_op.add_entry_block()
+    try:
+      with ir.InsertionPoint(entry_block):
+        outs = body_builder(list(entry_block.arguments))
+        func.return_(list(outs))
+    except Exception:
+      func_op.operation.erase()
+      raise
   return func_op
 
 
@@ -484,20 +490,17 @@ def _emit_pallas_lowering_rule_as_fun(
   def body_builder(block_args: list[ir.Value]) -> list[ir.Value]:
     if user_grid_indices is not None:
       grid_arity = len(user_grid_indices)
+      grid_args = block_args[:grid_arity]
       rule_args = block_args[grid_arity:]
-      sub_ctx = rule_context.replace(
-          lowering_context=ctx.replace(
-              user_grid_indices=block_args[:grid_arity],
-          )
-      )
     else:
-      sub_ctx = rule_context.replace(
-          lowering_context=ctx.replace(
-              user_grid_indices=None,
-          )
-      )
+      grid_args = None
       rule_args = block_args
-
+    sub_ctx = rule_context.replace(
+        lowering_context=ctx.replace(
+            user_grid_indices=grid_args,
+            name_stack=source_info_util.NameStack(),
+        ),
+    )
     outs = rule(sub_ctx, *rule_args, **params)
 
     flat_outs = list(outs) if primitive.multiple_results else [outs]
@@ -2116,6 +2119,12 @@ def jaxpr_subcomp(
 
           ans = outs if eqn.primitive.multiple_results else outs[0]
         else:
+          # Region rules lower their bodies with `ctx.name_stack`, so set it to
+          # the full name stack of the equation while the rule runs. Set it in
+          # place rather than copying `ctx`, so that state such as
+          # `accumulator_offsets` stays shared.
+          saved_name_stack = ctx.name_stack
+          ctx.name_stack = eqn_name_stack
           try:
             assert rule_context is not None
             ans = lowering_rules[ctx.kernel_type][eqn.primitive](
@@ -2136,6 +2145,8 @@ def jaxpr_subcomp(
               tb = eqn.source_info.traceback.as_python_traceback()
               new_error.__traceback__ = traceback_util.filter_traceback(tb)
             raise new_error from e
+          finally:
+            ctx.name_stack = saved_name_stack
       else:
         raise NotImplementedError(
             "Unimplemented primitive in Pallas TPU lowering for"
@@ -4881,6 +4892,7 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
       lowering_context = ctx.lowering_context.replace(
           block_shapes=ctx.block_shapes,
           user_grid_indices=block_grid_indices,
+          name_stack=source_info_util.NameStack(),
       )
       block_consts, block_rest = split_list(block_rest, [len(consts_ft)])
       return jaxpr_subcomp(
