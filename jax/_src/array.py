@@ -848,7 +848,7 @@ def make_array_from_callback(
 
 
 def make_array_from_process_local_data(
-    sharding,  # PyTree[jax.sharding.Sharding]
+    sharding,  # PyTree[jax.sharding.Sharding | Format]
     local_data,  # PyTree[np.ndarray]
     global_shape=None):  # PyTree[Shape]
   # pyformat: disable
@@ -988,13 +988,20 @@ def make_array_from_process_local_data(
   return tree_unflatten(treedef, out)
 
 def _array_from_process_local_data(
-    local_data: np.ndarray, sharding: Sharding,
+    local_data: np.ndarray, sharding: Sharding | Format,
     global_shape: Shape | None = None) -> ArrayImpl:
   # TODO(sandler): consider supporting partially specified global_shape or
   # making local_to_global_shape available in the api.
+  processed_sharding = (
+      sharding.sharding if isinstance(sharding, Format) else sharding)
+  if not isinstance(processed_sharding, Sharding):
+    raise TypeError(
+        "sharding should be an instance of `jax.sharding`. Got"
+        f" {processed_sharding} of type {type(processed_sharding)}")
   local_shape = local_data.shape
   if global_shape is None:
-    global_shape = local_to_global_shape(sharding, local_shape)  # pyrefly: ignore[bad-assignment]
+    global_shape = local_to_global_shape(  # pyrefly: ignore[bad-assignment]
+        processed_sharding, local_shape)
     assert global_shape is not None
     if None in global_shape:
       raise ValueError(
@@ -1009,7 +1016,8 @@ def _array_from_process_local_data(
   ):
     full_dim.append(data_dim == global_dim)
     if data_dim != global_dim:
-      process_slice = num_addressable_indices(sharding, i, global_shape)
+      process_slice = num_addressable_indices(
+          processed_sharding, i, global_shape)
       if process_slice != data_dim:
         raise ValueError(
             "Invalid host data, each dimension should match either global or "
@@ -1017,7 +1025,8 @@ def _array_from_process_local_data(
             f"elements. Process addresses {process_slice} elements and "
             f"{global_shape=}."
         )
-  addressable_shards = sharding.addressable_devices_indices_map(global_shape)
+  addressable_shards = processed_sharding.addressable_devices_indices_map(
+      global_shape)
   shard = next(iter(addressable_shards.values()))
   assert shard is not None
   shard_shape = _get_shape_from_index(shard, global_shape)
