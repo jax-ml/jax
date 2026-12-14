@@ -2662,12 +2662,17 @@ def _dst_starts_with_cur(dst, cur) -> bool:
   """
   return dst[:len(cur)] == cur
 
-def _a2a_target(cur: list[tuple], dst: list[tuple], axes: tuple) -> int | None:
+def _dst_has_all(dst, cur) -> bool:
+  return set(cur).issubset(dst)
+
+def _a2a_target(cur: list[tuple], dst: list[tuple], axes: tuple,
+                match) -> int | None:
   """Returns the dim that `axes` can be moved to with one all_to_all, or None.
 
-  `axes` are the last axes of some dim in `cur`. They can only move to the dim
-  they are sharded on in `dst`, and only if that dim already holds exactly the
-  axes that come before them there. Otherwise they would land out of order.
+  `axes` are the last axes of some dim in `cur` that has axes outside its
+  target. With `match=_dst_starts_with_cur`, they land directly in target order;
+  with `match=_dst_has_all`, they land on a dim holding a subset of its target
+  (preserving shape divisibility) to be ordered later by a ppermute.
 
   For example:
 
@@ -2678,13 +2683,13 @@ def _a2a_target(cur: list[tuple], dst: list[tuple], axes: tuple) -> int | None:
   * cur = [('x', 'y'), ()], dst = [(), ('x', 'y')], axes = ('x', 'y'),
     return = 1
     Both axes move to dim 1 together.
-  * cur = [('x',), ('y',)], dst = [(), ('x', 'y')], axes = ('x',), return = None
-    'y' is on dim 1 where 'x' should go.
+  * cur = [('x',), ('y',)], dst = [(), ('x', 'y')], axes = ('x',):
+    return = None with `_dst_starts_with_cur`, 1 with `_dst_has_all`.
   * cur = [('z',), ()], dst = [(), ('x', 'y')], axes = ('z',), return = None
     'z' isn't sharded anywhere in `dst`.
   """
   for i, (c, d) in enumerate(zip(cur, dst)):
-    if _dst_starts_with_cur(d, c + axes):
+    if match(d, c + axes):
       return i
   return None
 
@@ -2732,8 +2737,10 @@ def _free_slice_axes(cur: list[tuple], dst: list[tuple]) -> tuple[tuple, ...]:
   """Axes each dim can be sliced over right now, without any communication.
 
   A dim can take its next missing axes if it's already a prefix of its target
-  and no dim in `cur` uses those axes yet. Slicing them before the collectives
-  makes the collectives move less data.
+  and no dim in `cur` uses those axes yet. If a dim already holds an
+  out-of-order subset of its target, all unused target axes can be sliced
+  immediately since the dim will be permuted into final order anyway. Slicing
+  them before the collectives makes the collectives move less data.
 
   For example:
 
@@ -2745,35 +2752,43 @@ def _free_slice_axes(cur: list[tuple], dst: list[tuple]) -> tuple[tuple, ...]:
   used = {a for c in cur for a in c}
   out = []
   for c, d in zip(cur, dst):
-    n = len(c)
     if _dst_starts_with_cur(d, c):
+      n = len(c)
       while n < len(d) and d[n] not in used:
         n += 1
-    out.append(d[len(c):n])
+      out.append(d[len(c):n])
+    elif _dst_has_all(d, c):
+      out.append(tuple(a for a in d if a not in used))
+    else:
+      out.append(())
   return tuple(out)
 
 def _next_move(cur: list[tuple], dst: list[tuple]) -> ReshardA2A | ReshardAG:
-  """Takes axes off the end of a dim that isn't a prefix of its target.
+  """Takes axes off the end of a dim that has axes outside its target.
 
-  Prefers moving axes with an all_to_all over dropping them with an
-  all_gather, trying longer trailing suffixes first.
+  Prefers moving axes with an all_to_all (in target order first, then any target
+  subset) over dropping them with an all_gather, trying longer trailing suffixes
+  first.
   """
   out_of_place = [i for i, (c, d) in enumerate(zip(cur, dst))
-                  if not _dst_starts_with_cur(d, c)]
-  for i in out_of_place:
-    for k in range(len(cur[i])):
-      axes = cur[i][k:]
-      target = _a2a_target(cur, dst, axes)
-      if target is not None:
-        return ReshardA2A(axes, i, target)
+                  if not _dst_has_all(d, c)]
+  for match in (_dst_starts_with_cur, _dst_has_all):
+    for i in out_of_place:
+      for k in range(len(cur[i])):
+        axes = cur[i][k:]
+        target = _a2a_target(cur, dst, axes, match)
+        if target is not None:
+          return ReshardA2A(axes, i, target)
 
-  # No all_to_all is possible, so all_gather on the first out-of-place dim.
-  # Gather all trailing axes that `dst` doesn't need at once, so any leading
-  # axes `dst` still needs stay sharded, e.g. P(('x', 'y', 'z'), None) ->
-  # P('x', None) gathers ('y', 'z') together without gathering 'x'. If the last
-  # axis is still needed in `dst`, gather just that last axis.
-  i = out_of_place[0]
+  # No all_to_all is possible, so all_gather on an out-of-place dim.
+  # Prefer gathering trailing axes that `dst` doesn't need at once, so any
+  # leading axes `dst` still needs stay sharded, e.g. P(('x', 'y', 'z'), None)
+  # -> P('x', None) gathers ('y', 'z') together without gathering 'x'. If every
+  # out-of-place dim ends with an axis still needed in `dst`, gather just that
+  # last axis.
   dst_axes = {a for d in dst for a in d}
+  i = next((j for j in out_of_place if cur[j][-1] not in dst_axes),
+           out_of_place[0])
   k = len(cur[i])
   while k > 0 and cur[i][k - 1] not in dst_axes:
     k -= 1
@@ -2852,6 +2867,16 @@ def _plan_reshard(src_spec, dst_spec, mesh) -> list[_ReshardStep]:
       return steps
     if (permute := _permute_step(cur, dst, mesh)) is not None:
       return [*steps, permute]
+    # Reorder kept axes ahead of outgoing axes within each dim (across all dims
+    # in one ppermute) so outgoing axes peel off the end, e.g.:
+    #   f32[8@(d,s),8] -> f32[8@(s,d),8] -> f32[8@s,8@d]
+    #   f32[8@(a,b),16@(c,d),4] -> f32[8@(b,a),16@(d,c),4]
+    #                           -> f32[8@b,16@d,4@(a,c)]
+    mid = [tuple(a for a in c if a in d) + tuple(a for a in c if a not in d)
+           for c, d in zip(cur, dst)]
+    if (permute := _permute_step(cur, mid, mesh)) is not None:
+      steps.append(permute)
+      cur = mid
     # Some dim is still out of place, so it needs a collective.
     move = _next_move(cur, dst)
     steps.append(move)
