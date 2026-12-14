@@ -34,6 +34,7 @@ from jax._src import api_util
 from jax._src import array
 from jax._src import config
 from jax._src import core
+from jax._src import deprecations
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
@@ -7617,6 +7618,37 @@ def _bit_width(d):
   elif d == np.dtype('bool'): return 1
   else: assert False, d  # should be unreachable, open an issue!
 
+# TODO(jakevdp): Deduplicate with `_validate_preferred_element_type` once the
+# `jax-lax-dot-general-preferred-element-type` deprecation period is over.
+def _validate_dot_preferred_element_type(result_dtype, preferred_element_type):
+  if (dtypes.issubdtype(result_dtype, np.signedinteger) and
+      dtypes.issubdtype(preferred_element_type, np.unsignedinteger)):
+    deprecations.warn(
+        'jax-lax-dot-general-preferred-element-type',
+        "Signed input type is incompatible with unsigned "
+        f"`preferred_element_type`, got ({result_dtype}, "
+        f"{preferred_element_type}).",
+        stacklevel=2,
+        error_class=TypeError,
+    )
+    return
+  if ((dtypes.issubdtype(result_dtype, np.integer) and
+       not (dtypes.issubdtype(preferred_element_type, np.integer) or
+            dtypes.issubdtype(preferred_element_type, np.floating))) or
+      (dtypes.issubdtype(result_dtype, np.floating) and
+       not dtypes.issubdtype(preferred_element_type, np.floating)) or
+      (dtypes.issubdtype(result_dtype, np.complexfloating) and
+       not dtypes.issubdtype(preferred_element_type, np.complexfloating))):
+    deprecations.warn(
+        'jax-lax-dot-general-preferred-element-type',
+        "Input type is incompatible with `preferred_element_type`. The "
+        "compatible combinations of (input_type, preferred_element_type) are "
+        "(integral, integral), (integral, floating), (floating, floating), "
+        f"(complex, complex), got ({result_dtype}, {preferred_element_type}).",
+        stacklevel=2,
+        error_class=TypeError,
+    )
+
 def _maybe_upcast(result_dtype, preferred_element_type, check_bit_width):
   # replicates the logic in shape_inference.cc's MaybeUpcast
   if (preferred_element_type is None or
@@ -7628,6 +7660,7 @@ def _maybe_upcast(result_dtype, preferred_element_type, check_bit_width):
                     "original type, got preferred_element_type of "
                     f"{preferred_element_type} for result type of "
                     f"{result_dtype}.")
+  _validate_dot_preferred_element_type(result_dtype, preferred_element_type)
   return preferred_element_type
 
 def _dot_general_transpose_lhs(g, x, y, *, dimension_numbers, precision,

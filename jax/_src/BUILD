@@ -488,6 +488,7 @@ py_library_providing_imports_info(
         ":custom_batching",
         ":custom_derivatives",
         ":custom_partitioning_sharding_rule",
+        ":deprecations",
         ":dtypes",
         ":effects",
         ":ffi",

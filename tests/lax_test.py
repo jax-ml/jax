@@ -1768,6 +1768,53 @@ class LaxTest(jtu.JaxTestCase):
     self.assertArraysAllClose(result_with_preferred_type, result_with_upcast_inputs)
 
   @jtu.sample_product(
+      [
+          dict(dtype=d, preferred_element_type=p, msg=m, is_deprecated=dep)
+          for d, p, m, dep in [
+              (np.float32, np.int32, "Input type is incompatible", True),
+              (np.float32, np.uint32, "Input type is incompatible", True),
+              (np.float32, np.bool_, "Input type is incompatible", True),
+              (np.float32, np.complex64, "Input type is incompatible", True),
+              (dtypes.bfloat16, np.int32, "Input type is incompatible", True),
+              (np.int32, np.complex64, "Input type is incompatible", True),
+              (np.complex64, np.float32, "Input type is incompatible", True),
+              (np.complex64, np.int32, "Input type is incompatible", True),
+              (np.int8, np.uint16, "Signed input type is incompatible", True),
+              (np.int32, np.uint32, "Signed input type is incompatible", True),
+              (np.int32, np.bool_, "must not be narrower", False),
+              (np.int32, np.int16, "must not be narrower", False),
+              (np.int32, np.float16, "must not be narrower", False),
+              (np.int8, dtypes.int4, "must not be narrower", False),
+          ]
+      ],
+  )
+  def testDotPreferredElementIncompatible(
+      self, dtype, preferred_element_type, msg, is_deprecated
+  ):
+    # Regression test for https://github.com/jax-ml/jax/issues/42951.
+    x = jnp.ones((2, 3), dtype=dtype)
+    y = jnp.ones((3, 2), dtype=dtype)
+    if is_deprecated:
+      ctx = partial(
+          self.assertDeprecationWarnsOrRaises,
+          "jax-lax-dot-general-preferred-element-type",
+          msg,
+          error_class=TypeError,
+      )
+    else:
+      ctx = partial(self.assertRaisesRegex, TypeError, msg)
+    with ctx():
+      jax.eval_shape(
+          partial(lax.dot, preferred_element_type=preferred_element_type), x, y
+      )
+    with ctx():
+      jax.eval_shape(
+          partial(jnp.matmul, preferred_element_type=preferred_element_type),
+          x,
+          y,
+      )
+
+  @jtu.sample_product(
     [dict(lhs_shape=lhs_shape, rhs_shape=rhs_shape)
      for lhs_shape in [(3,), (4, 3)] for rhs_shape in [(3,), (3, 6)]],
     [dict(dtype_lhs=dtype_lhs, dtype_rhs=dtype_rhs)

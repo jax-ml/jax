@@ -51,6 +51,16 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     {func}`jax.numpy.matmul` for batched matrix multiplication.
   * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
     favor of `mode="reduced"` (following its removal in NumPy 2.6).
+  * Passing an incompatible `preferred_element_type` to {func}`jax.lax.dot`,
+    {func}`jax.lax.dot_general`, {func}`jax.lax.ragged_dot`,
+    {func}`jax.lax.ragged_dot_general`, or higher-level contractions such as
+    {func}`jax.numpy.matmul` and {func}`jax.numpy.einsum` (for example, an
+    integer `preferred_element_type` with floating-point inputs, a real
+    `preferred_element_type` with complex inputs, a complex
+    `preferred_element_type` with real inputs, or an unsigned integer
+    `preferred_element_type` with signed integer inputs) is now deprecated and
+    will raise a `TypeError` in a future release ({jax-issue}`#42951`,
+    {jax-issue}`#43455`).
 * Changes
   * Operations in {func}`jax.custom_vjp` backward rules now include their
     backward-rule source frames ahead of the forward call site.
