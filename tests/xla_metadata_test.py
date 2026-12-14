@@ -19,8 +19,12 @@ correctly propagated to the jaxpr and mlir.
 
 from absl.testing import absltest, parameterized
 import jax
+from jax._src import api_util
 from jax._src import config
+from jax._src import core
+from jax._src import linear_util as lu
 from jax._src import test_util as jtu
+from jax._src.interpreters import partial_eval as pe
 from jax._src.lax import lax
 from jax.experimental.xla_metadata import fuse_limit
 from jax.experimental.xla_metadata import must_fuse_call
@@ -711,6 +715,210 @@ class XlaMetadataTest(jtu.JaxTestCase):
     ]
     self.assertLen(dce_lines, 1)
     self.assertIn('mhlo.frontend_attributes = {tag = "first"}', dce_lines[0])
+
+  @staticmethod
+  def _where_sq(x, y):
+    s = jnp.where(jnp.ones((2, 2), dtype=bool), x @ y.T, -1e30)
+    return s * s
+
+  @staticmethod
+  def _xy():
+    return (
+        jnp.ones((2, 2), dtype=jnp.float32) * 0.5,
+        jnp.ones((2, 2), dtype=jnp.float32) * 0.3,
+    )
+
+  def test_must_fuse_call_checkpoint_grad_and_value_and_grad(self):
+    inner = must_fuse_call("333")(self._where_sq)
+    x, y = self._xy()
+    loss = lambda a, b: jnp.sum(jax.checkpoint(inner)(a, b))
+    ref = lambda a, b: jnp.sum(self._where_sq(a, b))
+
+    self.assertAllClose(
+        jax.grad(loss, argnums=(0, 1))(x, y),
+        jax.grad(ref, argnums=(0, 1))(x, y),
+    )
+    grad_mlir = jax.jit(jax.grad(loss, argnums=(0, 1))).lower(x, y).as_text()
+    self.assertEqual(grad_mlir.count('MUST_FUSE = "333"'), 2)
+
+    got_val, got_grad = jax.value_and_grad(loss, argnums=(0, 1))(x, y)
+    exp_val, exp_grad = jax.value_and_grad(ref, argnums=(0, 1))(x, y)
+    self.assertAllClose(got_val, exp_val)
+    self.assertAllClose(got_grad, exp_grad)
+    vag_mlir = (
+        jax.jit(jax.value_and_grad(loss, argnums=(0, 1))).lower(x, y).as_text()
+    )
+    self.assertEqual(vag_mlir.count('MUST_FUSE = "333"'), 3)
+
+  def test_must_fuse_call_checkpoint_vjp(self):
+    inner = must_fuse_call("333")(self._where_sq)
+    x, y = self._xy()
+    ct = jnp.array([[1.0, -2.0], [0.5, 1.5]], dtype=jnp.float32)
+    got_y, got_vjp = jax.vjp(jax.checkpoint(inner), x, y)
+    exp_y, exp_vjp = jax.vjp(self._where_sq, x, y)
+    self.assertAllClose(got_y, exp_y)
+    self.assertAllClose(got_vjp(ct), exp_vjp(ct))
+
+  def test_must_fuse_call_checkpoint_transforms(self):
+    inner = must_fuse_call("333")(self._where_sq)
+    x, y = self._xy()
+    ref_loss = lambda a, b: jnp.sum(self._where_sq(a, b))
+    ref_grad = jax.grad(ref_loss, argnums=(0, 1))(x, y)
+
+    # jit(grad(checkpoint(mfc))) and grad(checkpoint(jit(mfc)))
+    self.assertAllClose(
+        jax.jit(
+            jax.grad(
+                lambda a, b: jnp.sum(jax.checkpoint(inner)(a, b)),
+                argnums=(0, 1),
+            )
+        )(x, y),
+        ref_grad,
+    )
+    self.assertAllClose(
+        jax.grad(
+            lambda a, b: jnp.sum(jax.checkpoint(jax.jit(inner))(a, b)),
+            argnums=(0, 1),
+        )(x, y),
+        ref_grad,
+    )
+    # nested checkpoint and prevent_cse=False
+    self.assertAllClose(
+        jax.grad(
+            lambda a, b: jnp.sum(jax.checkpoint(jax.checkpoint(inner))(a, b)),
+            argnums=(0, 1),
+        )(x, y),
+        ref_grad,
+    )
+    self.assertAllClose(
+        jax.grad(
+            lambda a, b: jnp.sum(
+                jax.checkpoint(inner, prevent_cse=False)(a, b)
+            ),
+            argnums=(0, 1),
+        )(x, y),
+        ref_grad,
+    )
+    # partial-known grad (only arg 0 differentiated)
+    self.assertAllClose(
+        jax.grad(lambda a, b: jnp.sum(jax.checkpoint(inner)(a, b)), argnums=0)(
+            x, y
+        ),
+        jax.grad(ref_loss, argnums=0)(x, y),
+    )
+
+  def test_must_fuse_call_checkpoint_vmap_and_scan_grad(self):
+    inner = must_fuse_call("333")(self._where_sq)
+    xs = jnp.arange(12, dtype=jnp.float32).reshape(3, 2, 2) * 0.1
+    ys = (jnp.arange(12, dtype=jnp.float32).reshape(3, 2, 2) + 1.0) * 0.1
+
+    loss = lambda a, b: jnp.sum(jax.checkpoint(inner)(a, b))
+    ref = lambda a, b: jnp.sum(self._where_sq(a, b))
+    self.assertAllClose(
+        jax.vmap(jax.grad(loss, argnums=(0, 1)))(xs, ys),
+        jax.vmap(jax.grad(ref, argnums=(0, 1)))(xs, ys),
+    )
+
+    def run_scan(fn, init, seq):
+      def step(carry, elem):
+        out = fn(carry, elem)
+        return carry + 0.1 * out, out
+
+      carry, outs = jax.lax.scan(step, init, seq)
+      return jnp.sum(carry) + jnp.sum(outs)
+
+    init, _ = self._xy()
+    self.assertAllClose(
+        jax.grad(run_scan, argnums=(1, 2))(jax.checkpoint(inner), init, ys),
+        jax.grad(run_scan, argnums=(1, 2))(self._where_sq, init, ys),
+    )
+
+  def test_xla_metadata_call2_checkpoint_ad_metadata(self):
+    x, y = self._xy()
+    ref_grad = jax.grad(
+        lambda a, b: jnp.sum(self._where_sq(a, b)), argnums=(0, 1)
+    )(x, y)
+
+    dropped = xla_metadata_call2(
+        self._where_sq, {"MUST_FUSE": "333"}, ad_metadata="drop"
+    )
+    loss_drop = lambda a, b: jnp.sum(jax.checkpoint(dropped)(a, b))
+    self.assertAllClose(jax.grad(loss_drop, argnums=(0, 1))(x, y), ref_grad)
+    self.assertEqual(
+        jax.jit(jax.grad(loss_drop, argnums=(0, 1)))
+        .lower(x, y)
+        .as_text()
+        .count('MUST_FUSE = "333"'),
+        1,
+    )
+    self.assertEqual(
+        jax.jit(jax.value_and_grad(loss_drop, argnums=(0, 1)))
+        .lower(x, y)
+        .as_text()
+        .count('MUST_FUSE = "333"'),
+        2,
+    )
+
+    retagged = xla_metadata_call2(
+        self._where_sq,
+        {"MUST_FUSE": "fwd_tag"},
+        ad_metadata={"MUST_FUSE": "bwd_tag"},
+    )
+    loss_retag = lambda a, b: jnp.sum(jax.checkpoint(retagged)(a, b))
+    self.assertAllClose(jax.grad(loss_retag, argnums=(0, 1))(x, y), ref_grad)
+    retag_mlir = (
+        jax.jit(jax.grad(loss_retag, argnums=(0, 1))).lower(x, y).as_text()
+    )
+    self.assertEqual(retag_mlir.count('MUST_FUSE = "fwd_tag"'), 1)
+    self.assertEqual(retag_mlir.count('MUST_FUSE = "bwd_tag"'), 1)
+
+  def test_must_fuse_call_checkpoint_multi_output(self):
+    def f(x, y):
+      s = jnp.where(jnp.ones((2, 2), dtype=bool), x @ y.T, -1e30)
+      return s * s, s + x
+
+    x, y = self._xy()
+    loss = lambda fn, a, b: jnp.sum(fn(a, b)[0] + fn(a, b)[1])
+    inner = must_fuse_call("333")(f)
+    self.assertAllClose(
+        jax.grad(loss, argnums=(1, 2))(jax.checkpoint(inner), x, y),
+        jax.grad(loss, argnums=(1, 2))(f, x, y),
+    )
+
+  def test_must_fuse_call_checkpoint_second_order_grad(self):
+    def f(x):
+      s = jnp.where(jnp.array(True), x * x, -1.0)
+      return s * s
+
+    x = jnp.float32(0.7)
+    self.assertAllClose(
+        jax.grad(jax.grad(jax.checkpoint(must_fuse_call("333")(f))))(x),
+        jax.grad(jax.grad(f))(x),
+    )
+
+  def test_xla_metadata_call2_non_ad_partial_eval_preserves_metadata(self):
+    def f(x, y):
+      return jnp.sin(x) + jnp.cos(y), jnp.cos(y) * 2.0
+
+    f_tagged = xla_metadata_call2(
+        f, {"tag": "primal_only"}, ad_metadata="drop"
+    )
+    x = jnp.array([0.5, 1.0], dtype=jnp.float32)
+    y = jnp.array([2.0, -1.0], dtype=jnp.float32)
+
+    dbg = api_util.debug_info("test_pe", f_tagged, (x, y), {})
+    pvals_in = [pe.PartialVal.unknown(core.typeof(x)), pe.PartialVal.known(y)]
+    jaxpr_unk, pvals_out, consts = pe.trace_to_jaxpr_nounits(
+        lu.wrap_init(f_tagged, debug_info=dbg), pvals_in
+    )
+    self.assertFalse(pvals_out[0].is_known())
+    self.assertTrue(pvals_out[1].is_known())
+    self.assertAllClose(pvals_out[1].get_known(), jnp.cos(y) * 2.0)
+    (unk_out,) = core.eval_jaxpr(jaxpr_unk, consts, x)
+    self.assertAllClose(unk_out, jnp.sin(x) + jnp.cos(y))
+    (eqn,) = jaxpr_unk.eqns
+    self.assertEqual(eqn.params["xla_metadata"], (("tag", "primal_only"),))
+    self.assertEqual(eqn.params["ad_metadata"], ())
 
 
 if __name__ == "__main__":

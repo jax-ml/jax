@@ -501,6 +501,11 @@ def _xla_metadata_call_to_lojax(*hi_args, jaxpr, xla_metadata, ad_metadata):
 xla_metadata_call_p.to_lojax = _xla_metadata_call_to_lojax
 
 
+pe.custom_partial_eval_rules[xla_metadata_call_p] = partial(
+    pe._eval_jaxpr_partial_eval, xla_metadata_call_p, jaxpr_param_name='jaxpr'
+)
+
+
 def _xla_metadata_call_partial_eval_custom_params_updater(
     unks_in,
     inst_in,

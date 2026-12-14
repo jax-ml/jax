@@ -2471,13 +2471,16 @@ eval_jaxpr_p.skip_canonicalization = True
 dce_rules[eval_jaxpr_p] = dce_jaxpr_closed_call_rule
 dce_jaxpr_call_rule = dce_jaxpr_closed_call_rule  # alias for downstream users
 
-def _eval_jaxpr_partial_eval(prim, trace, *in_tracers, call_jaxpr, **params):
+def _eval_jaxpr_partial_eval(prim, trace, *in_tracers,
+                             jaxpr_param_name: str = 'call_jaxpr', **params):
+  call_jaxpr = params.pop(jaxpr_param_name)
   in_pvals = [t.pval for t in in_tracers]
   unknown_ins = [not pv.is_known() for pv in in_pvals]
   known_jaxpr, unknown_jaxpr, unknown_outs, res_avals, in_fwd_res = \
       partial_eval_jaxpr_nounits_fwd(call_jaxpr, unknown_ins, instantiate=False)
   consts = [pv.get_known() for pv in in_pvals if pv.is_known()]
-  all_known_outs = prim.bind(*consts, call_jaxpr=known_jaxpr, **params)
+  all_known_outs = prim.bind(*consts, **{jaxpr_param_name: known_jaxpr},
+                             **params)
   known_outs, res = split_list(all_known_outs, [len(all_known_outs) - len(res_avals)])
   res_ = iter(res)
   res = [next(res_) if f is None else [*call_jaxpr.consts, *consts][f]
@@ -2488,7 +2491,7 @@ def _eval_jaxpr_partial_eval(prim, trace, *in_tracers, call_jaxpr, **params):
   unk_tracers_out = [JaxprTracer(trace, PartialVal.unknown(aval), None)
                      for aval in unknown_jaxpr.out_avals]
   eqn = new_eqn_recipe(trace, [*res_tracers, *unk_tracers_in], unk_tracers_out,
-                       prim, dict(params, call_jaxpr=unknown_jaxpr),
+                       prim, {**params, jaxpr_param_name: unknown_jaxpr},
                        core.positional_effects(unknown_jaxpr),
                        source_info_util.current())
   for t in unk_tracers_out: t.recipe = eqn
