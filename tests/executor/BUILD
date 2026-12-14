@@ -29,15 +29,16 @@ package(
 jax_generate_backend_suites()
 
 jax_multiplatform_test(
-    name = "thunky_test",
-    srcs = ["thunky_test.py"],
+    name = "executor_test",
+    srcs = ["executor_test.py"],
     enable_backends = ["gpu"],
     shard_count = 8,
     deps = [
+        "//jax/_src/executor",
+        "//jax/executor",
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
         "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:thunky",
         "//jaxlib/thunky:test_custom_calls",
     ] + py_deps([
         "absl/testing",
@@ -46,13 +47,14 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
-    name = "thunky_collective_test",
-    srcs = ["thunky_collective_test.py"],
+    name = "executor_collective_test",
+    srcs = ["executor_collective_test.py"],
     enable_backends = [],
     enable_configs = ["gpu_h100x2_full"],
     tags = ["multiaccelerator"],
     deps = [
-        "//jax/experimental:thunky",
+        "//jax/_src/executor",
+        "//jax/executor",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -66,10 +68,10 @@ jax_multiplatform_test(
     enable_configs = ["gpu_h100x2_full"],
     tags = ["multiaccelerator"],
     deps = [
+        "//jax/executor",
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
         "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:thunky",
     ] + py_deps([
         "absl/testing",
         "numpy",

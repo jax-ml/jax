@@ -404,10 +404,23 @@ def _ptx_kernel_abstract_eval(
     block_dim: tuple[int, int, int],
     shmem_bytes: int,
 ) -> tuple[list[Any], set[Any]]:
-  del slice_specs, kernel_name, ptx, grid_dim, block_dim, shmem_bytes
+  del slice_specs, kernel_name, ptx, shmem_bytes
   for b in buffers:
     if not _is_buffer_aval(b):
       raise TypeError(f"ptx_kernel expects AbstractRef arguments, got {b}")
+  if len(written) != len(buffers):
+    raise ValueError(
+        f"ptx_kernel written length ({len(written)}) must match number of"
+        f" buffers ({len(buffers)})"
+    )
+  if len(grid_dim) != 3:
+    raise ValueError(
+        f"ptx_kernel grid_dim must have length 3, got {len(grid_dim)}"
+    )
+  if len(block_dim) != 3:
+    raise ValueError(
+        f"ptx_kernel block_dim must have length 3, got {len(block_dim)}"
+    )
   effs = {WriteEffect(i) if w else ReadEffect(i) for i, w in enumerate(written)}
   return [], effs | {thunk_effect}
 
@@ -611,11 +624,13 @@ def call_jax(fn: Any, *args: Any) -> Any:
   return jax.tree.unflatten(out_tree, out_refs)
 
 
-# --- call_thunky_p (Nested @thunky.jit Splicing Primitive) ---
+# --- call_executor_p (Nested @executor.jit Splicing Primitive) ---
 
-call_thunky_p = core.Primitive("thunky.call_thunky_nested")
-call_thunky_p.multiple_results = True
-call_thunky_p.def_impl(functools.partial(dispatch.apply_primitive, call_thunky_p))
+call_executor_p = core.Primitive("thunky.call_thunky_nested")
+call_executor_p.multiple_results = True
+call_executor_p.def_impl(
+    functools.partial(dispatch.apply_primitive, call_executor_p)
+)
 
 
 def _call_thunky_nested_abstract_eval(
@@ -645,7 +660,7 @@ def _call_thunky_nested_abstract_eval(
   return [], effs
 
 
-call_thunky_p.def_effectful_abstract_eval(_call_thunky_nested_abstract_eval)
+call_executor_p.def_effectful_abstract_eval(_call_thunky_nested_abstract_eval)
 
 
 # --- cond (Conditional Thunk Primitive) ---
@@ -983,6 +998,20 @@ all_gather_p = core.Primitive("thunky.all_gather")
 all_gather_p.multiple_results = True
 
 
+def _collective_group_size(
+    op_name: str, replica_groups: tuple[tuple[int, ...], ...]
+) -> int:
+  if not replica_groups or not replica_groups[0]:
+    raise ValueError(f"{op_name} requires non-empty replica_groups")
+  group_size = len(replica_groups[0])
+  if any(len(g) != group_size for g in replica_groups):
+    raise ValueError(
+        f"{op_name} requires uniform replica group sizes, got"
+        f" {[len(g) for g in replica_groups]}"
+    )
+  return group_size
+
+
 def _all_gather_abstract_eval(
     src: AbstractRef,
     dst: AbstractRef,
@@ -991,7 +1020,6 @@ def _all_gather_abstract_eval(
     dst_spec: SliceSpec,
     replica_groups: tuple[tuple[int, ...], ...],
 ) -> tuple[list[Any], set[Any]]:
-  del replica_groups
   if not _is_buffer_aval(src) or not _is_buffer_aval(dst):
     raise TypeError(
         f"all_gather expects AbstractRef arguments, got {src}, {dst}"
@@ -999,6 +1027,14 @@ def _all_gather_abstract_eval(
   if src_spec[2] != dst_spec[2]:
     raise ValueError(
         f"all_gather dtype mismatch: {src_spec[2]} vs {dst_spec[2]}"
+    )
+  group_size = _collective_group_size("all_gather", replica_groups)
+  src_nbytes = _spec_nbytes(src_spec)
+  dst_nbytes = _spec_nbytes(dst_spec)
+  if dst_nbytes != src_nbytes * group_size:
+    raise ValueError(
+        f"all_gather dst buffer size ({dst_nbytes} bytes) must equal src"
+        f" buffer size ({src_nbytes} bytes) * group_size ({group_size})"
     )
   return [], {ReadEffect(0), WriteEffect(1)}
 
@@ -1039,7 +1075,7 @@ def _reduce_scatter_abstract_eval(
     reduction_kind: str,
     replica_groups: tuple[tuple[int, ...], ...],
 ) -> tuple[list[Any], set[Any]]:
-  del reduction_kind, replica_groups
+  del reduction_kind
   if not _is_buffer_aval(src) or not _is_buffer_aval(dst):
     raise TypeError(
         f"reduce_scatter expects AbstractRef arguments, got {src}, {dst}"
@@ -1047,6 +1083,14 @@ def _reduce_scatter_abstract_eval(
   if src_spec[2] != dst_spec[2]:
     raise ValueError(
         f"reduce_scatter dtype mismatch: {src_spec[2]} vs {dst_spec[2]}"
+    )
+  group_size = _collective_group_size("reduce_scatter", replica_groups)
+  src_nbytes = _spec_nbytes(src_spec)
+  dst_nbytes = _spec_nbytes(dst_spec)
+  if src_nbytes != dst_nbytes * group_size:
+    raise ValueError(
+        f"reduce_scatter src buffer size ({src_nbytes} bytes) must equal dst"
+        f" buffer size ({dst_nbytes} bytes) * group_size ({group_size})"
     )
   return [], {ReadEffect(0), WriteEffect(1)}
 
@@ -1565,7 +1609,7 @@ def _lower_call_thunky_nested(
   ]
   callee_module = jaxpr_to_mlir(closed_jaxpr, ctx=ctx)
   splice_thunk_module(target_block, callee_module, in_vals)
-_thunky_mlir_rules[call_thunky_p] = _lower_call_thunky_nested
+_thunky_mlir_rules[call_executor_p] = _lower_call_thunky_nested
 
 
 def _emit_sliced_ref_ir(
@@ -2056,7 +2100,7 @@ def _collect_constant_bytes(op: ir.Operation) -> list[bytes]:
   return result
 
 
-@state_discharge.register_discharge_rule(call_thunky_p)
+@state_discharge.register_discharge_rule(call_executor_p)
 def _call_thunky_discharge_rule(
     ctx: state_discharge.DischargeContext,
     *args: Any,
@@ -2209,7 +2253,7 @@ def jit(
         unique_refs.append(base_ref)
       arg_to_unique_idx.append(ref_id_to_idx[rid])
     slice_specs = tuple(p[1] for p in pairs)
-    call_thunky_p.bind(
+    call_executor_p.bind(
         *unique_refs,
         arg_to_unique_idx=tuple(arg_to_unique_idx),
         slice_specs=slice_specs,

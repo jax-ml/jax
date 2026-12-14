@@ -22,7 +22,7 @@ import jax
 from jax import shard_map
 from jax._src import config
 from jax._src import test_util as jtu
-from jax.experimental import thunky
+from jax import executor
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 import numpy as np
@@ -58,7 +58,7 @@ def make_ring_collective_matmul(mesh, m_block, k_dim, n_block, dtype):
     row_offset = ((dev_id_ref[...] - step) % num_devices) * m_block
     c_out_ref[jax.ds(row_offset, m_block), :] = c_block
 
-  @thunky.jit(scratch_shapes=scratch_specs)
+  @executor.jit(scratch_shapes=scratch_specs)
   def ring_collective_matmul_prog(
       a_local_buf,
       b_local_buf,
@@ -71,8 +71,8 @@ def make_ring_collective_matmul(mesh, m_block, k_dim, n_block, dtype):
     def launch_shift(step):
       src = a_local_buf if step == 1 else ring_bufs[(step - 2) % num_bufs]
       dst = ring_bufs[(step - 1) % num_bufs]
-      tok_comm[step] = thunky.async_start(
-          lambda s_buf=src, d_buf=dst: thunky.collective_permute(
+      tok_comm[step] = executor.async_start(
+          lambda s_buf=src, d_buf=dst: executor.collective_permute(
               s_buf, d_buf, "x", source_target_pairs=cw_pairs
           ),
           stream_id=0,
@@ -85,7 +85,7 @@ def make_ring_collective_matmul(mesh, m_block, k_dim, n_block, dtype):
 
     # Step 0: compute local GEMM 0 (A_d @ B_d) on compute stream 0 concurrently
     # with the initial ring transfers.
-    thunky.call_jax(
+    executor.call_jax(
         functools.partial(matmul_scatter, step=0),
         a_local_buf,
         b_local_buf,
@@ -96,8 +96,8 @@ def make_ring_collective_matmul(mesh, m_block, k_dim, n_block, dtype):
     # Steady state: wait for shift s, compute GEMM s on buf[(s - 1) % 2],
     # and enqueue shift s + 2 into the newly freed buffer.
     for s in range(1, num_devices):
-      thunky.async_done(tok_comm[s])
-      thunky.call_jax(
+      executor.async_done(tok_comm[s])
+      executor.call_jax(
           functools.partial(matmul_scatter, step=s),
           ring_bufs[(s - 1) % num_bufs],
           b_local_buf,
@@ -162,7 +162,7 @@ def make_bidirectional_ring_collective_matmul(
     c_out_ref[jax.ds(row_cw, m_block), :] = c_pair[:m_block]
     c_out_ref[jax.ds(row_ccw, m_block), :] = c_pair[m_block:]
 
-  @thunky.jit(scratch_shapes=scratch_specs)
+  @executor.jit(scratch_shapes=scratch_specs)
   def bidir_ring_collective_matmul_prog(
       a_local_buf,
       b_local_buf,
@@ -189,18 +189,18 @@ def make_bidirectional_ring_collective_matmul(
         dst_ccw = pair_bufs[(step - 1) % num_bufs].at[m_block:]
 
         def comm_pair(scw=src_cw, dcw=dst_cw, sccw=src_ccw, dccw=dst_ccw):
-          thunky.collective_group(
+          executor.collective_group(
               lambda: (
-                  thunky.collective_permute(
+                  executor.collective_permute(
                       scw, dcw, "x", source_target_pairs=cw_pairs
                   ),
-                  thunky.collective_permute(
+                  executor.collective_permute(
                       sccw, dccw, "x", source_target_pairs=ccw_pairs
                   ),
               )
           )
 
-        tok_comm[step] = thunky.async_start(
+        tok_comm[step] = executor.async_start(
             comm_pair,
             stream_id=0,
             stream_kind="communication",
@@ -217,8 +217,8 @@ def make_bidirectional_ring_collective_matmul(
             if num_pairs > 0
             else pair_bufs[0]
         )
-        tok_comm[step] = thunky.async_start(
-            lambda s_buf=src_mid, d_buf=dst_mid: thunky.collective_permute(
+        tok_comm[step] = executor.async_start(
+            lambda s_buf=src_mid, d_buf=dst_mid: executor.collective_permute(
                 s_buf, d_buf, "x", source_target_pairs=cw_pairs
             ),
             stream_id=0,
@@ -230,7 +230,7 @@ def make_bidirectional_ring_collective_matmul(
       launch_comm_step(s)
 
     # Step 0: compute local GEMM 0 on compute stream 0
-    thunky.call_jax(
+    executor.call_jax(
         functools.partial(single_matmul_scatter, step=0),
         a_local_buf,
         b_local_buf,
@@ -240,9 +240,9 @@ def make_bidirectional_ring_collective_matmul(
 
     # Steady state: wait for step s, run GEMM s, enqueue step s + 2
     for s in range(1, total_comm_steps + 1):
-      thunky.async_done(tok_comm[s])
+      executor.async_done(tok_comm[s])
       if s <= num_pairs:
-        thunky.call_jax(
+        executor.call_jax(
             functools.partial(pair_matmul_scatter, step=s),
             pair_bufs[(s - 1) % num_bufs],
             b_local_buf,
@@ -255,7 +255,7 @@ def make_bidirectional_ring_collective_matmul(
             if num_pairs > 0
             else pair_bufs[0]
         )
-        thunky.call_jax(
+        executor.call_jax(
             functools.partial(single_matmul_scatter, step=s),
             mid_buf,
             b_local_buf,

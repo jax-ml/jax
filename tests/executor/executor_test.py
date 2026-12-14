@@ -25,7 +25,7 @@ from jax._src import core
 from jax._src import test_util as jtu
 from jax._src.state import discharge as state_discharge
 from jax._src.state.types import AbstractRef, ReadEffect, WriteEffect
-from jax._src.thunky import thunky
+from jax._src.executor import executor
 from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 from jax.sharding import Mesh
@@ -56,7 +56,7 @@ def _trace_jaxpr(fn, *args) -> core.Jaxpr:
 
 
 def _lower_to_mlir(fn, *args):
-  return thunky.jaxpr_to_mlir(_trace_jaxpr(fn, *args))
+  return executor.jaxpr_to_mlir(_trace_jaxpr(fn, *args))
 
 
 ADD_ONE_PTX = """
@@ -109,11 +109,11 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     if jtu.test_device_matches(["rocm", "oneapi"]):
       self.skipTest("thunky.ptx_kernel takes PTX, which ROCm and oneAPI cannot load.")
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
     def prog(in_buf, out_buf, tmp):
-      thunky.memzero(tmp)
-      thunky.copy(in_buf, tmp)
-      thunky.ptx_kernel(
+      executor.memzero(tmp)
+      executor.copy(in_buf, tmp)
+      executor.ptx_kernel(
           tmp,
           out_buf,
           written=[False, True],
@@ -167,16 +167,16 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def square_and_sub(a_ref, b_ref, out_ref):
       out_ref[...] = a_ref[...] * a_ref[...] - b_ref[...]
 
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((4,), jnp.float32),
             jax.ShapeDtypeStruct((4,), jnp.float32),
         )
     )
     def pipeline(x_buf, y_buf, out_buf, const_buf, mid_buf):
-      thunky.memset(const_buf, np.float32(3.0))
-      thunky.call_jax(scale_and_bias, x_buf, const_buf, mid_buf)
-      thunky.call_jax(square_and_sub, mid_buf, y_buf, out_buf)
+      executor.memset(const_buf, np.float32(3.0))
+      executor.call_jax(scale_and_bias, x_buf, const_buf, mid_buf)
+      executor.call_jax(square_and_sub, mid_buf, y_buf, out_buf)
 
     x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     y = jnp.array([0.5, 1.5, 2.5, 3.5], dtype=jnp.float32)
@@ -217,9 +217,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def accum_kernel(x_ref, y_ref):
       y_ref[...] += x_ref[...] * 2.0
 
-    @thunky.jit
+    @executor.jit
     def accum_thunky(x_buf, y_buf):
-      thunky.call_jax(accum_kernel, x_buf, y_buf)
+      executor.call_jax(accum_kernel, x_buf, y_buf)
 
     closed_jaxpr = _trace_jaxpr(
         accum_thunky,
@@ -256,9 +256,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _set_const(r):
       r[...] = jnp.array(expected_const)
 
-    @thunky.jit
+    @executor.jit
     def set_constant_in_place(x_ref):
-      thunky.call_jax(_set_const, x_ref)
+      executor.call_jax(_set_const, x_ref)
 
     @jax.jit
     def run_set_constant():
@@ -272,9 +272,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _square_mat(r):
       r[...] = r[...] @ r[...]
 
-    @thunky.jit
+    @executor.jit
     def square_in_place(mat_ref):
-      thunky.call_jax(_square_mat, mat_ref.at[:])
+      executor.call_jax(_square_mat, mat_ref.at[:])
 
     @jax.jit
     def run_square(m):
@@ -288,13 +288,13 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     )
 
     # Value inputs (`x_ref[:]`) passed to `fn` as read-only `jax.Array`
-    @thunky.jit
+    @executor.jit
     def value_in_ref_out(x_ref, y_ref):
       def _scale(x_val, y_r):
         self.assertNotIsInstance(x_val, jax._src.state.types.AbstractRef)
         y_r[...] = x_val * 3.0 + 1.0
 
-      thunky.call_jax(_scale, x_ref[:], y_ref.at[:])
+      executor.call_jax(_scale, x_ref[:], y_ref.at[:])
 
     @jax.jit
     def run_value_in_ref_out(x):
@@ -312,11 +312,11 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _add_five(r):
       r[...] = r[...] + 5.0
 
-    @thunky.jit
+    @executor.jit
     def matmul_returning_new_ref(a_ref, b_ref, out_ref):
-      c_ref = thunky.call_jax(lambda a, b: a @ b, a_ref[:], b_ref[:])
-      thunky.call_jax(_add_five, c_ref)
-      thunky.copy(c_ref, out_ref)
+      c_ref = executor.call_jax(lambda a, b: a @ b, a_ref[:], b_ref[:])
+      executor.call_jax(_add_five, c_ref)
+      executor.copy(c_ref, out_ref)
 
     @jax.jit
     def run_matmul_new_ref(a, b):
@@ -341,9 +341,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _add_const(x, y):
       y[...] = x[...] + c
 
-    @thunky.jit
+    @executor.jit
     def prog_with_call_jax_const(x_ref, y_ref):
-      thunky.call_jax(_add_const, x_ref, y_ref)
+      executor.call_jax(_add_const, x_ref, y_ref)
 
     aval = AbstractRef(core.ShapedArray((4,), np.dtype(jnp.float32)))
     closed_jaxpr = _trace_jaxpr(prog_with_call_jax_const, aval, aval)
@@ -370,7 +370,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
         x_np + np.asarray(c),
     )
 
-    @thunky.jit
+    @executor.jit
     def prog_with_direct_jax_op(x_ref, y_ref):
       y_ref[...] = x_ref[...] + c
 
@@ -380,9 +380,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_eager_execution_rejects_mutating_immutable_jax_array(self):
     """Verifies calling a mutating @thunky.jit function eagerly with an immutable jax.Array raises TypeError."""
 
-    @thunky.jit
+    @executor.jit
     def zero_buffer(x_ref):
-      thunky.memzero(x_ref)
+      executor.memzero(x_ref)
 
     x = jnp.ones((4,), dtype=jnp.float32)
     with self.assertRaises(TypeError):
@@ -404,7 +404,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def accum_kernel(x_ref, y_ref):
       y_ref[...] += x_ref[...] * 2.0
 
-    @thunky.jit
+    @executor.jit
     def sliced_writes_fn(in_buf, out_buf):
       # Slice input and output buffers along axis 0 using Ref.at[...] views
       in_top = in_buf.at[:4]
@@ -413,18 +413,18 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       out_bot = out_buf.at[4:]
 
       # Write to top half via call_jax, copy bottom half directly
-      thunky.call_jax(add_one_ref, in_top, out_top)
-      thunky.copy(in_bot, out_bot)
+      executor.call_jax(add_one_ref, in_top, out_top)
+      executor.copy(in_bot, out_bot)
 
-    @thunky.jit
+    @executor.jit
     def sliced_accum_fn(x_buf, y_buf):
-      thunky.call_jax(accum_kernel, x_buf.at[:4], y_buf.at[:4])
-      thunky.call_jax(accum_kernel, x_buf.at[4:], y_buf.at[4:])
+      executor.call_jax(accum_kernel, x_buf.at[:4], y_buf.at[:4])
+      executor.call_jax(accum_kernel, x_buf.at[4:], y_buf.at[4:])
 
-    @thunky.jit
+    @executor.jit
     def ref_assignment_fn(in_buf, out_buf):
       # Direct Ref indexing and assignment lowered via get_p / swap_p
-      thunky.call_jax(add_one_ref, in_buf.at[:4], out_buf.at[:4])
+      executor.call_jax(add_one_ref, in_buf.at[:4], out_buf.at[:4])
       out_buf[4:] = in_buf[4:]
 
     x_np = np.arange(32, dtype=np.float32).reshape((8, 4))
@@ -481,17 +481,17 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_buffer_slice_bounds_and_negative_start_index(self):
     """Verifies partial trailing dimension slices raise ValueError and negative start indices normalize cleanly."""
 
-    @thunky.jit
+    @executor.jit
     def partial_trailing_slice(buf_ref):
-      thunky.memzero(buf_ref.at[:2, :4])
+      executor.memzero(buf_ref.at[:2, :4])
 
     aval = AbstractRef(core.ShapedArray((4, 8), np.dtype(jnp.float32)))
     with self.assertRaises(ValueError):
       _lower_to_mlir(partial_trailing_slice, aval)
 
-    @thunky.jit
+    @executor.jit
     def negative_start_slice(buf_ref):
-      thunky.memzero(buf_ref.at[-2:])
+      executor.memzero(buf_ref.at[-2:])
 
     module = _lower_to_mlir(negative_start_slice, aval)
     main_func = [
@@ -511,9 +511,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_subbyte_dtype_buffer_sizing_and_slicing(self):
     """Verifies sub-byte dtypes (jnp.int4) compute packed byte sizes and byte-aligned slice offsets."""
 
-    @thunky.jit
+    @executor.jit
     def slice_int4_fn(in_buf, out_buf):
-      thunky.copy(in_buf.at[8:16], out_buf.at[:8])
+      executor.copy(in_buf.at[8:16], out_buf.at[:8])
 
     in_aval = AbstractRef(core.ShapedArray((16,), np.dtype(jnp.int4)))
     out_aval = AbstractRef(core.ShapedArray((16,), np.dtype(jnp.int4)))
@@ -531,9 +531,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
             }"""),
     )
 
-    @thunky.jit
+    @executor.jit
     def unaligned_int4_slice(buf_ref):
-      thunky.memzero(buf_ref.at[1:3])
+      executor.memzero(buf_ref.at[1:3])
 
     with self.assertRaisesRegex(ValueError, "not byte-aligned"):
       _lower_to_mlir(unaligned_int4_slice, in_aval)
@@ -545,7 +545,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_nested_thunky_jit(self):
     """Verifies calling one @thunky.jit function inside another, effect propagation, and scratch buffer hoisting."""
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
     def inner_thunky(src_ref, dst_ref, inner_scratch_ref):
       def scale_and_shift(x_ref, s_ref):
         s_ref[...] = x_ref[...] * 2.0 + 1.0
@@ -553,15 +553,15 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       def add_to_dst(s_ref, d_ref):
         d_ref[...] = d_ref[...] + s_ref[...]
 
-      thunky.call_jax(scale_and_shift, src_ref, inner_scratch_ref)
-      thunky.call_jax(add_to_dst, inner_scratch_ref, dst_ref)
+      executor.call_jax(scale_and_shift, src_ref, inner_scratch_ref)
+      executor.call_jax(add_to_dst, inner_scratch_ref, dst_ref)
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((8,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((8,), jnp.float32))
     def outer_thunky(x_ref, out_ref, outer_scratch_ref):
-      thunky.memzero(outer_scratch_ref)
+      executor.memzero(outer_scratch_ref)
       inner_thunky(x_ref.at[0:4], outer_scratch_ref.at[0:4])
       inner_thunky(x_ref.at[4:8], outer_scratch_ref.at[4:8])
-      thunky.copy(outer_scratch_ref, out_ref)
+      executor.copy(outer_scratch_ref, out_ref)
 
     closed_jaxpr = _trace_jaxpr(
         outer_thunky,
@@ -571,7 +571,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     nested_eqns = [
         eqn
         for eqn in closed_jaxpr.jaxpr.eqns
-        if eqn.primitive is thunky.call_thunky_p
+        if eqn.primitive is executor.call_executor_p
     ]
     self.assertLen(nested_eqns, 2)
     for eqn in nested_eqns:
@@ -617,16 +617,16 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _add_const(r):
       r[...] = r[...] + const_vec
 
-    @thunky.jit
+    @executor.jit
     def inner_thunky(x_ref):
-      thunky.call_jax(_add_const, x_ref)
+      executor.call_jax(_add_const, x_ref)
 
     def mid_jax(x_ref):
       inner_thunky(x_ref)
 
-    @thunky.jit
+    @executor.jit
     def outer_thunky(x_ref):
-      thunky.call_jax(mid_jax, x_ref)
+      executor.call_jax(mid_jax, x_ref)
 
     @jax.jit
     def run_nested(x):
@@ -639,8 +639,8 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     self.assertArraysAllClose(np.asarray(res), np.asarray(x + const_vec))
 
     compiled = run_nested.lower(x).compile()
-    with thunky.make_ir_context():
-      mlir_mod = thunky.jax_executable_to_mlir(compiled)
+    with executor.make_ir_context():
+      mlir_mod = executor.jax_executable_to_mlir(compiled)
     main_func = [
         op.operation
         for op in mlir_mod.body.operations
@@ -681,8 +681,8 @@ class ThunkyJaxTest(jtu.JaxTestCase):
         jax.ShapeDtypeStruct((64, 64), jnp.float32),
         jax.ShapeDtypeStruct((16, 16), jnp.float32),
     ).compile()
-    with thunky.make_ir_context():
-      mlir_mod = thunky.jax_executable_to_mlir(compiled)
+    with executor.make_ir_context():
+      mlir_mod = executor.jax_executable_to_mlir(compiled)
 
     main_func = [
         op.operation
@@ -728,15 +728,15 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def false_branch_jax(a_ref, out_ref):
       out_ref[...] = a_ref[...] + 5.0
 
-    @thunky.jit
+    @executor.jit
     def cond_thunky_fn(pred_buf, x_buf, out_buf):
       def on_true():
-        thunky.call_jax(true_branch_jax, x_buf, out_buf)
+        executor.call_jax(true_branch_jax, x_buf, out_buf)
 
       def on_false():
-        thunky.call_jax(false_branch_jax, x_buf, out_buf)
+        executor.call_jax(false_branch_jax, x_buf, out_buf)
 
-      thunky.cond(pred_buf, on_true, on_false)
+      executor.cond(pred_buf, on_true, on_false)
 
     x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
 
@@ -785,14 +785,14 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def branch2_jax(a_ref, out_ref):
       out_ref[...] = a_ref[...] + 3.0
 
-    @thunky.jit
+    @executor.jit
     def switch_thunky_fn(idx_buf, x_buf, out_buf):
-      thunky.switch(
+      executor.switch(
           idx_buf,
           [
-              lambda: thunky.call_jax(branch0_jax, x_buf, out_buf),
-              lambda: thunky.call_jax(branch1_jax, x_buf, out_buf),
-              lambda: thunky.call_jax(branch2_jax, x_buf, out_buf),
+              lambda: executor.call_jax(branch0_jax, x_buf, out_buf),
+              lambda: executor.call_jax(branch1_jax, x_buf, out_buf),
+              lambda: executor.call_jax(branch2_jax, x_buf, out_buf),
           ],
       )
 
@@ -821,24 +821,24 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def step_i_jax(i_ref):
       i_ref[...] += jnp.int32(1)
 
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.bool_),
         )
     )
     def while_thunky_fn(x_buf, out_buf, i_buf, cond_buf):
-      thunky.memzero(i_buf)
-      thunky.copy(x_buf, out_buf)
+      executor.memzero(i_buf)
+      executor.copy(x_buf, out_buf)
 
       def cond_fn():
-        thunky.call_jax(check_cond_jax, i_buf, cond_buf)
+        executor.call_jax(check_cond_jax, i_buf, cond_buf)
 
       def body_fn():
-        thunky.call_jax(step_acc_jax, out_buf)
-        thunky.call_jax(step_i_jax, i_buf)
+        executor.call_jax(step_acc_jax, out_buf)
+        executor.call_jax(step_i_jax, i_buf)
 
-      thunky.while_loop(cond_buf, cond_fn, body_fn)
+      executor.while_loop(cond_buf, cond_fn, body_fn)
 
     x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     out = jnp.zeros_like(x)
@@ -882,18 +882,18 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def stream1_kernel(b_ref, out_ref):
       out_ref[...] = b_ref[...] * 5.0 - 2.0
 
-    @thunky.jit
+    @executor.jit
     def parallel_streams_fn(x_buf, y_buf, out0_buf, out1_buf):
       def stream0_work():
-        thunky.call_jax(stream0_kernel, x_buf, out0_buf)
+        executor.call_jax(stream0_kernel, x_buf, out0_buf)
 
       def stream1_work():
-        thunky.call_jax(stream1_kernel, y_buf, out1_buf)
+        executor.call_jax(stream1_kernel, y_buf, out1_buf)
 
-      tok0 = thunky.async_start(stream0_work, stream_id=0)
-      tok1 = thunky.async_start(stream1_work, stream_id=1)
-      thunky.async_done(tok0)
-      thunky.async_done(tok1)
+      tok0 = executor.async_start(stream0_work, stream_id=0)
+      tok1 = executor.async_start(stream1_work, stream_id=1)
+      executor.async_done(tok0)
+      executor.async_done(tok1)
 
     x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     y = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32)
@@ -937,11 +937,11 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     if jtu.test_device_matches(["rocm", "oneapi"]):
       self.skipTest("thunky.ptx_kernel takes PTX, which ROCm and oneAPI cannot load.")
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
     def thunky_add_one(in_buf, out_buf, scratch):
-      thunky.memzero(scratch)
-      thunky.copy(in_buf, scratch)
-      thunky.ptx_kernel(
+      executor.memzero(scratch)
+      executor.copy(in_buf, scratch)
+      executor.ptx_kernel(
           scratch,
           out_buf,
           written=[False, True],
@@ -981,11 +981,11 @@ class ThunkyJaxTest(jtu.JaxTestCase):
 
     @jax.jit
     def run_in_place_sliced(x_arr, y_init):
-      @thunky.jit
+      @executor.jit
       def prog(x_buf, y_init_buf, y_out_buf):
-        thunky.copy(y_init_buf, y_out_buf)
-        thunky.call_jax(accum_kernel, x_buf.at[:4], y_out_buf.at[:4])
-        thunky.call_jax(accum_kernel, x_buf.at[4:], y_out_buf.at[4:])
+        executor.copy(y_init_buf, y_out_buf)
+        executor.call_jax(accum_kernel, x_buf.at[:4], y_out_buf.at[:4])
+        executor.call_jax(accum_kernel, x_buf.at[4:], y_out_buf.at[4:])
 
       y_out = jax.new_ref(jnp.zeros_like(y_init))
       prog(x_arr, y_init, y_out)
@@ -1007,11 +1007,11 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def inner_jax_fn(a_ref, b_ref, out_ref):
       out_ref[...] = a_ref[...] * 3.0 + b_ref[...]
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
     def middle_thunky_fn(x_buf, y_buf, out_buf, scratch):
-      thunky.memzero(scratch)
-      thunky.call_jax(inner_jax_fn, x_buf, y_buf, scratch)
-      thunky.copy(scratch, out_buf)
+      executor.memzero(scratch)
+      executor.call_jax(inner_jax_fn, x_buf, y_buf, scratch)
+      executor.copy(scratch, out_buf)
 
     @jax.jit
     def outer_jax_fn(x, y):
@@ -1030,15 +1030,15 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     self.assertIn("thunky.inline_module", compiled.as_text())
 
     # 2. @jax.jit -> nested @thunky.jit
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((4,), jnp.float32))
     def inner_nested(src_ref, dst_ref, scratch_ref):
       def scale_shift(a_ref, s_ref):
         s_ref[...] = a_ref[...] * 2.0 + 1.0
 
-      thunky.call_jax(scale_shift, src_ref, scratch_ref)
-      thunky.copy(scratch_ref, dst_ref)
+      executor.call_jax(scale_shift, src_ref, scratch_ref)
+      executor.copy(scratch_ref, dst_ref)
 
-    @thunky.jit
+    @executor.jit
     def outer_nested(in_ref, out_ref):
       inner_nested(in_ref.at[:4], out_ref.at[:4])
       inner_nested(in_ref.at[4:], out_ref.at[4:])
@@ -1063,12 +1063,12 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _cond_false(a, o):
       o[...] = a[...] + 5.0
 
-    @thunky.jit
+    @executor.jit
     def cond_thunky(pred_buf, x_buf, out_buf):
-      thunky.cond(
+      executor.cond(
           pred_buf,
-          lambda: thunky.call_jax(_cond_true, x_buf, out_buf),
-          lambda: thunky.call_jax(_cond_false, x_buf, out_buf),
+          lambda: executor.call_jax(_cond_true, x_buf, out_buf),
+          lambda: executor.call_jax(_cond_false, x_buf, out_buf),
       )
 
     @jax.jit
@@ -1095,21 +1095,21 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _while_inc(i):
       i[...] = i[...] + jnp.int32(1)
 
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.bool_),
         )
     )
     def while_thunky(x_buf, out_buf, i_buf, cond_buf):
-      thunky.memzero(i_buf)
-      thunky.copy(x_buf, out_buf)
-      thunky.while_loop(
+      executor.memzero(i_buf)
+      executor.copy(x_buf, out_buf)
+      executor.while_loop(
           cond_buf,
-          lambda: thunky.call_jax(_while_cond, i_buf, cond_buf),
+          lambda: executor.call_jax(_while_cond, i_buf, cond_buf),
           lambda: (
-              thunky.call_jax(_while_add, out_buf),
-              thunky.call_jax(_while_inc, i_buf),
+              executor.call_jax(_while_add, out_buf),
+              executor.call_jax(_while_inc, i_buf),
           ),
       )
 
@@ -1132,18 +1132,18 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _stream1_fn(b, o):
       o[...] = b[...] * 5.0 - 2.0
 
-    @thunky.jit
+    @executor.jit
     def parallel_thunky(a_buf, b_buf, out0_buf, out1_buf):
-      tok0 = thunky.async_start(
-          lambda: thunky.call_jax(_stream0_fn, a_buf, out0_buf),
+      tok0 = executor.async_start(
+          lambda: executor.call_jax(_stream0_fn, a_buf, out0_buf),
           stream_id=0,
       )
-      tok1 = thunky.async_start(
-          lambda: thunky.call_jax(_stream1_fn, b_buf, out1_buf),
+      tok1 = executor.async_start(
+          lambda: executor.call_jax(_stream1_fn, b_buf, out1_buf),
           stream_id=1,
       )
-      thunky.async_done(tok0)
-      thunky.async_done(tok1)
+      executor.async_done(tok0)
+      executor.async_done(tok1)
 
     @jax.jit
     def outer_parallel(a, b):
@@ -1165,9 +1165,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_discharge_read_only_thunky_program(self):
     """Verifies state discharge of a read-only @thunky.jit function emits a non-empty dummy FFI output shape."""
 
-    @thunky.jit
+    @executor.jit
     def read_only_thunky(x_ref):
-      thunky.ptx_kernel(
+      executor.ptx_kernel(
           x_ref,
           written=(False,),
           kernel_name="noop_read",
@@ -1204,9 +1204,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     y = (jnp.arange(32, dtype=jnp.float32) + 100.0).reshape(shape)
 
     # 1. Direct thunky.custom_call with typed 2D f32 shapes and backend_config
-    @thunky.jit
+    @executor.jit
     def direct_ffi_prog(x_ref, y_ref, out_ref):
-      thunky.custom_call(
+      executor.custom_call(
           "thunky.test_concat_rows_f32",
           operands=[x_ref, y_ref],
           results=[out_ref],
@@ -1232,9 +1232,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       )(a_ref[...], b_ref[...], split_row=np.int64(3))
       out_r[...] = res
 
-    @thunky.jit
+    @executor.jit
     def extracted_ffi_prog(a_val, b_val, out_ref):
-      thunky.call_jax(jax_ffi_concat, a_val, b_val, out_ref)
+      executor.call_jax(jax_ffi_concat, a_val, b_val, out_ref)
 
     out2 = jnp.zeros(shape, dtype=jnp.float32)
     mlir_text_2 = str(_lower_to_mlir(extracted_ffi_prog, x, y, out2))
@@ -1262,7 +1262,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
         dtype=jnp.float32,
     )
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct((), jnp.int32))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct((), jnp.int32))
     def cholesky_in_place(a_ref, info_ref):
       if jtu.test_device_matches(["oneapi"]):
         target_name = "oneapisolver_potrf_ffi"
@@ -1274,7 +1274,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       # Because a_ref is symmetric in memory and cuSOLVER expects column-major,
       # lower=False computes the column-major upper triangle, which is the
       # row-major lower triangle L such that A = L @ L.T.
-      thunky.custom_call(
+      executor.custom_call(
           target_name,
           operands=[a_ref],
           results=[a_ref, info_ref],
@@ -1314,10 +1314,10 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def postprocess(a_ref, out_ref):
       out_ref[...] = a_ref[...] * 3.0 + 1.0
 
-    @thunky.jit(scratch_shapes=jax.ShapeDtypeStruct(shape, dtype))
+    @executor.jit(scratch_shapes=jax.ShapeDtypeStruct(shape, dtype))
     def combined_prog(in_buf, out_buf, copied_buf):
-      thunky.call_jax(tma_copy_kernel, in_buf, copied_buf)
-      thunky.call_jax(postprocess, copied_buf, out_buf)
+      executor.call_jax(tma_copy_kernel, in_buf, copied_buf)
+      executor.call_jax(postprocess, copied_buf, out_buf)
 
     # 1. Standalone execution
     x = jnp.arange(128 * 128, dtype=jnp.float32).reshape(shape)
@@ -1347,9 +1347,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_all_to_all_split_dimension_and_buffer_sequences(self):
     """Verifies all_to_all validates has_split_dimension=False on single buffers and supports sequences of buffers per rank."""
 
-    @thunky.jit
+    @executor.jit
     def bad_all_to_all(src_ref, dst_ref):
-      thunky.all_to_all(
+      executor.all_to_all(
           src_ref,
           dst_ref,
           "x",
@@ -1364,9 +1364,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       with self.assertRaises(ValueError):
         _trace_jaxpr(bad_all_to_all, aval, aval)
 
-    @thunky.jit
+    @executor.jit
     def tuple_all_to_all(src0_ref, src1_ref, dst0_ref, dst1_ref):
-      thunky.all_to_all(
+      executor.all_to_all(
           (src0_ref, src1_ref),
           (dst0_ref, dst1_ref),
           "x",
@@ -1379,13 +1379,13 @@ class ThunkyJaxTest(jtu.JaxTestCase):
 
   def test_collective_permute_with_non_participating_ranks(self):
     """Verifies thunky.collective_permute supports axis_name and axis_index_groups including non-participating ranks."""
-    sig = inspect.signature(thunky.collective_permute)
+    sig = inspect.signature(executor.collective_permute)
     self.assertIn("axis_name", sig.parameters)
     self.assertIn("axis_index_groups", sig.parameters)
 
-    @thunky.jit
+    @executor.jit
     def permute_subset(src_ref, dst_ref):
-      thunky.collective_permute(
+      executor.collective_permute(
           src_ref,
           dst_ref,
           "x",
@@ -1415,10 +1415,10 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     )
 
     # Also verify 2D mesh and axis_index_groups resolution
-    @thunky.jit
+    @executor.jit
     def ar_2d_and_subgroups(src_ref, dst_ref):
-      thunky.all_reduce(src_ref, dst_ref, "x")
-      thunky.all_reduce(
+      executor.all_reduce(src_ref, dst_ref, "x")
+      executor.all_reduce(
           src_ref, dst_ref, ("x", "y"), axis_index_groups=((0, 1), (2, 3))
       )
 
@@ -1444,9 +1444,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def _add_one(r):
       r[...] = r[...] + 1.0
 
-    @thunky.jit
+    @executor.jit
     def prog(x_ref):
-      thunky.call_jax(_add_one, x_ref)
+      executor.call_jax(_add_one, x_ref)
 
     aval = AbstractRef(core.ShapedArray((4,), np.dtype(jnp.float32)))
     with jax.sharding.use_abstract_mesh(large_abstract_mesh):
@@ -1456,9 +1456,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     """Verifies calling a thunky function in a non-manual mesh environment raises ValueError."""
     mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def kernel(a_ref, out_ref):
-      thunky.copy(a_ref, out_ref)
+      executor.copy(a_ref, out_ref)
 
     x = jnp.ones((1, 4), dtype=jnp.float32)
     with self.assertRaisesRegex(ValueError, "manual mode"):
@@ -1479,20 +1479,20 @@ class ThunkyJaxTest(jtu.JaxTestCase):
 
       return _fn
 
-    @thunky.jit
+    @executor.jit
     def nested_cond_prog(p0_buf, p1_buf, x_buf, out_buf):
-      thunky.copy(x_buf, out_buf)
-      thunky.cond(
+      executor.copy(x_buf, out_buf)
+      executor.cond(
           p0_buf,
-          lambda: thunky.cond(
+          lambda: executor.cond(
               p1_buf,
-              lambda: thunky.call_jax(add_val(10.0), out_buf),
-              lambda: thunky.call_jax(add_val(20.0), out_buf),
+              lambda: executor.call_jax(add_val(10.0), out_buf),
+              lambda: executor.call_jax(add_val(20.0), out_buf),
           ),
-          lambda: thunky.cond(
+          lambda: executor.cond(
               p1_buf,
-              lambda: thunky.call_jax(add_val(30.0), out_buf),
-              lambda: thunky.call_jax(add_val(40.0), out_buf),
+              lambda: executor.call_jax(add_val(30.0), out_buf),
+              lambda: executor.call_jax(add_val(40.0), out_buf),
           ),
       )
 
@@ -1544,7 +1544,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       )
       out_ref[...] = out_ref[...] + factor
 
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.int32),
@@ -1553,24 +1553,24 @@ class ThunkyJaxTest(jtu.JaxTestCase):
         )
     )
     def nested_while_prog(x_buf, out_buf, i_buf, j_buf, cond_i_buf, cond_j_buf):
-      thunky.copy(x_buf, out_buf)
-      thunky.memzero(i_buf)
+      executor.copy(x_buf, out_buf)
+      executor.memzero(i_buf)
 
       def outer_body():
-        thunky.memzero(j_buf)
-        thunky.while_loop(
+        executor.memzero(j_buf)
+        executor.while_loop(
             cond_j_buf,
-            lambda: thunky.call_jax(check_lt(3), j_buf, cond_j_buf),
+            lambda: executor.call_jax(check_lt(3), j_buf, cond_j_buf),
             lambda: (
-                thunky.call_jax(add_product, i_buf, j_buf, out_buf),
-                thunky.call_jax(inc_int, j_buf),
+                executor.call_jax(add_product, i_buf, j_buf, out_buf),
+                executor.call_jax(inc_int, j_buf),
             ),
         )
-        thunky.call_jax(inc_int, i_buf)
+        executor.call_jax(inc_int, i_buf)
 
-      thunky.while_loop(
+      executor.while_loop(
           cond_i_buf,
-          lambda: thunky.call_jax(check_lt(2), i_buf, cond_i_buf),
+          lambda: executor.call_jax(check_lt(2), i_buf, cond_i_buf),
           outer_body,
       )
 
@@ -1619,7 +1619,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       return _fn
 
     # Mixture 1: cond inside while_loop (4 steps: step 0->+3, step 1->*2, step 2->+3, step 3->*2)
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.bool_),
@@ -1629,50 +1629,50 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def cond_in_while_prog(
         x_buf, out_buf, step_buf, loop_cond_buf, branch_pred_buf
     ):
-      thunky.copy(x_buf, out_buf)
-      thunky.memzero(step_buf)
+      executor.copy(x_buf, out_buf)
+      executor.memzero(step_buf)
 
       def loop_body():
-        thunky.call_jax(is_even, step_buf, branch_pred_buf)
-        thunky.cond(
+        executor.call_jax(is_even, step_buf, branch_pred_buf)
+        executor.cond(
             branch_pred_buf,
-            lambda: thunky.call_jax(add_const(3.0), out_buf),
-            lambda: thunky.call_jax(mul_const(2.0), out_buf),
+            lambda: executor.call_jax(add_const(3.0), out_buf),
+            lambda: executor.call_jax(mul_const(2.0), out_buf),
         )
-        thunky.call_jax(inc_int, step_buf)
+        executor.call_jax(inc_int, step_buf)
 
-      thunky.while_loop(
+      executor.while_loop(
           loop_cond_buf,
-          lambda: thunky.call_jax(check_lt(4), step_buf, loop_cond_buf),
+          lambda: executor.call_jax(check_lt(4), step_buf, loop_cond_buf),
           loop_body,
       )
 
     # Mixture 2: while_loop inside cond
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.bool_),
         )
     )
     def while_in_cond_prog(mode_buf, x_buf, out_buf, idx_buf, loop_cond_buf):
-      thunky.copy(x_buf, out_buf)
-      thunky.memzero(idx_buf)
-      thunky.cond(
+      executor.copy(x_buf, out_buf)
+      executor.memzero(idx_buf)
+      executor.cond(
           mode_buf,
-          lambda: thunky.while_loop(
+          lambda: executor.while_loop(
               loop_cond_buf,
-              lambda: thunky.call_jax(check_lt(3), idx_buf, loop_cond_buf),
+              lambda: executor.call_jax(check_lt(3), idx_buf, loop_cond_buf),
               lambda: (
-                  thunky.call_jax(add_const(5.0), out_buf),
-                  thunky.call_jax(inc_int, idx_buf),
+                  executor.call_jax(add_const(5.0), out_buf),
+                  executor.call_jax(inc_int, idx_buf),
               ),
           ),
-          lambda: thunky.while_loop(
+          lambda: executor.while_loop(
               loop_cond_buf,
-              lambda: thunky.call_jax(check_lt(2), idx_buf, loop_cond_buf),
+              lambda: executor.call_jax(check_lt(2), idx_buf, loop_cond_buf),
               lambda: (
-                  thunky.call_jax(mul_const(3.0), out_buf),
-                  thunky.call_jax(inc_int, idx_buf),
+                  executor.call_jax(mul_const(3.0), out_buf),
+                  executor.call_jax(inc_int, idx_buf),
               ),
           ),
       )
@@ -1726,7 +1726,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def increment_steps(steps_ref):
       steps_ref[...] = steps_ref[...] + jnp.int32(1)
 
-    @thunky.jit(
+    @executor.jit(
         scratch_shapes=(
             jax.ShapeDtypeStruct((), jnp.int32),
             jax.ShapeDtypeStruct((), jnp.bool_),
@@ -1736,21 +1736,21 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     def collatz_length(
         n_in_buf, steps_out_buf, n_buf, loop_cond_buf, is_even_buf
     ):
-      thunky.copy(n_in_buf, n_buf)
-      thunky.memzero(steps_out_buf)
+      executor.copy(n_in_buf, n_buf)
+      executor.memzero(steps_out_buf)
 
       def loop_body():
-        thunky.call_jax(check_is_even, n_buf, is_even_buf)
-        thunky.cond(
+        executor.call_jax(check_is_even, n_buf, is_even_buf)
+        executor.cond(
             is_even_buf,
-            lambda: thunky.call_jax(collatz_even, n_buf),
-            lambda: thunky.call_jax(collatz_odd, n_buf),
+            lambda: executor.call_jax(collatz_even, n_buf),
+            lambda: executor.call_jax(collatz_odd, n_buf),
         )
-        thunky.call_jax(increment_steps, steps_out_buf)
+        executor.call_jax(increment_steps, steps_out_buf)
 
-      thunky.while_loop(
+      executor.while_loop(
           loop_cond_buf,
-          lambda: thunky.call_jax(check_gt_one, n_buf, loop_cond_buf),
+          lambda: executor.call_jax(check_gt_one, n_buf, loop_cond_buf),
           loop_body,
       )
 
@@ -1797,10 +1797,10 @@ class ThunkyJaxTest(jtu.JaxTestCase):
 
       out_ref[...] = jax.lax.cond(p, true_branch, false_branch, val)
 
-    @thunky.jit
+    @executor.jit
     def thunky_calling_jax_control_flow(pred_buf, x_buf, out_buf):
-      thunky.memzero(out_buf)
-      thunky.call_jax(inner_jax_control_flow, pred_buf, x_buf, out_buf)
+      executor.memzero(out_buf)
+      executor.call_jax(inner_jax_control_flow, pred_buf, x_buf, out_buf)
 
     @jax.jit
     def outer_runner(pred, x):
@@ -1845,9 +1845,9 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_collective_group_rejects_non_collectives(self):
     """Verifies that thunky.collective_group rejects non-collective operations."""
 
-    @thunky.jit
+    @executor.jit
     def invalid_group_prog(a_buf, out_buf):
-      thunky.collective_group(lambda: thunky.copy(a_buf, out_buf))
+      executor.collective_group(lambda: executor.copy(a_buf, out_buf))
 
     a = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     with self.assertRaisesRegex(
@@ -1858,14 +1858,14 @@ class ThunkyJaxTest(jtu.JaxTestCase):
   def test_collective_group_lowering(self):
     """Tests thunky.collective_group MLIR lowering using an AbstractMesh."""
 
-    @thunky.jit
+    @executor.jit
     def grouped_collectives_prog(a_buf, b_buf, out_a_buf, out_b_buf):
-      thunky.collective_group(
+      executor.collective_group(
           lambda: (
-              thunky.all_reduce(
+              executor.all_reduce(
                   a_buf, out_a_buf, "x", reduction="sum"
               ),
-              thunky.collective_permute(
+              executor.collective_permute(
                   b_buf, out_b_buf, "x", source_target_pairs=((0, 1), (1, 0))
               ),
           )
@@ -1909,7 +1909,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
       # Sort / CustomCall with comparator computation
       out_sort_ref[...] = jnp.sort(x, axis=-1)
 
-    @thunky.jit
+    @executor.jit
     def thunky_prog(
         x_buf,
         tri_a_buf,
@@ -1919,7 +1919,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
         out_sort_buf,
     ):
       # Pass a sliced sub-buffer for out_sort_buf to verify non-zero base slice rebasing
-      thunky.call_jax(
+      executor.call_jax(
           complex_jax_fn,
           x_buf,
           tri_a_buf,
@@ -1980,7 +1980,7 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     """Verifies repeated eager @thunky.jit calls hit pe.trace_to_jaxpr cache."""
     trace_count = 0
 
-    @thunky.jit
+    @executor.jit
     def copy_thunk(src, dst):
       nonlocal trace_count
       trace_count += 1
@@ -1996,6 +1996,67 @@ class ThunkyJaxTest(jtu.JaxTestCase):
     copy_thunk(src2, dst)
     self.assertEqual(trace_count, 1)
     np.testing.assert_allclose(np.asarray(dst[...]), [5.0, 6.0, 7.0, 8.0])
+
+
+class ThunkyValidationTest(jtu.JaxTestCase):
+
+  def test_ptx_kernel_validation(self):
+    ref_a = AbstractRef(core.ShapedArray((4,), np.float32))
+    ref_b = AbstractRef(core.ShapedArray((4,), np.float32))
+
+    @executor.jit
+    def bad_written(a, b):
+      executor.ptx_kernel(
+          a, b, written=[False], kernel_name="k", ptx=ADD_ONE_PTX
+      )
+
+    with self.assertRaisesRegex(ValueError, "written length"):
+      jax.make_jaxpr(bad_written)(ref_a, ref_b)
+
+    @executor.jit
+    def bad_grid(a):
+      kwargs = {"grid_dim": (1, 1)}
+      executor.ptx_kernel(
+          a, written=[True], kernel_name="k", ptx=ADD_ONE_PTX, **kwargs
+      )
+
+    with self.assertRaisesRegex(ValueError, "grid_dim"):
+      jax.make_jaxpr(bad_grid)(ref_a)
+
+    @executor.jit
+    def bad_block(a):
+      kwargs = {"block_dim": (32,)}
+      executor.ptx_kernel(
+          a, written=[True], kernel_name="k", ptx=ADD_ONE_PTX, **kwargs
+      )
+
+    with self.assertRaisesRegex(ValueError, "block_dim"):
+      jax.make_jaxpr(bad_block)(ref_a)
+
+  def test_all_gather_and_reduce_scatter_size_validation(self):
+    mesh = jax.sharding.AbstractMesh(
+        (2,), ("x",), axis_types=(jax.sharding.AxisType.Manual,)
+    )
+    ref_4a = AbstractRef(core.ShapedArray((4,), np.float32))
+    ref_4b = AbstractRef(core.ShapedArray((4,), np.float32))
+    ref_8 = AbstractRef(core.ShapedArray((8,), np.float32))
+
+    @executor.jit
+    def bad_ag(src, dst):
+      executor.all_gather(src, dst, "x")
+
+    @executor.jit
+    def bad_rs(src, dst):
+      executor.reduce_scatter(src, dst, "x")
+
+    with jax.sharding.use_abstract_mesh(mesh):
+      with self.assertRaisesRegex(ValueError, "all_gather dst buffer size"):
+        jax.make_jaxpr(bad_ag)(ref_4a, ref_4b)
+      with self.assertRaisesRegex(ValueError, "reduce_scatter src buffer size"):
+        jax.make_jaxpr(bad_rs)(ref_4a, ref_4b)
+      # Matching sizes succeed.
+      jax.make_jaxpr(bad_ag)(ref_4a, ref_8)
+      jax.make_jaxpr(bad_rs)(ref_8, ref_4a)
 
 
 if __name__ == "__main__":

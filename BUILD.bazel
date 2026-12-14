@@ -83,6 +83,7 @@ wheel_sources(
         "//jax/_src/pallas/mosaic_gpu:layout_rules",
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
+        "//jax/executor",
         "//jax/experimental/array_serialization:serialization",
         "//jax/experimental/array_serialization:pytree_serialization",
         "//jax/experimental/jax2tf",

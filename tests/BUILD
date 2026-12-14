@@ -1219,6 +1219,7 @@ jax_py_test(
         "//jax/_src:internal_test_util",
         "//jax/_src:test_util",
         # "//jax/docs",
+        "//jax/executor",
         "//jax/pallas",
         "//jax/pallas:fuser",
         "//jax/pallas:mosaic_gpu",

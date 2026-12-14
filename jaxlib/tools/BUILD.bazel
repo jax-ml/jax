@@ -816,10 +816,10 @@ compare_srcs_and_test_deps_test(
         paths = [
             "jax/experimental/jax2tf/tests/multiprocess",
             "tests",
+            "tests/executor",
             "tests/mosaic",
             "tests/multiprocess",
             "tests/pallas",
-            "tests/thunky",
         ],
     ),
 )

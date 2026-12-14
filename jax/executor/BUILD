@@ -14,35 +14,19 @@
 
 load(
     "//jaxlib:jax.bzl",
-    "py_deps",
     "pytype_strict_library",
 )
 
 package(
     default_applicable_licenses = [],
-    default_visibility = [
-        "//jax:internal",
-    ],
+    default_visibility = ["//jax:internal"],
 )
 
 pytype_strict_library(
-    name = "thunky",
-    srcs = [
-        "__init__.py",
-        "thunky.py",
-    ],
+    name = "executor",
+    srcs = ["__init__.py"],
+    visibility = ["//visibility:public"],
     deps = [
-        "//jax",
-        "//jax/_src:api",
-        "//jax/_src:core",
-        "//jax/_src:dtypes",
-        "//jax/_src:flattree",
-        "//jax/_src:lax",
-        "//jax/_src:mesh",
-        "//jax/_src:mlir",
-        "//jax/_src:partial_eval",
-        "//jax/_src:sharding_impls",
-        "//jax/_src:tree_util",
-        "//jax/_src/lib",
-    ] + py_deps("numpy"),
+        "//jax/_src/executor",
+    ],
 )

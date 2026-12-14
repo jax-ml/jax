@@ -21,7 +21,7 @@ import jax
 from jax import shard_map
 from jax._src import config
 from jax._src import test_util as jtu
-from jax._src.thunky import thunky
+from jax._src.executor import executor
 import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec as P
 import numpy as np
@@ -30,8 +30,8 @@ config.parse_flags_with_absl()
 
 
 def _jax_executable_to_mlir_text(compiled: jax.stages.Compiled) -> str:
-  with thunky.make_ir_context():
-    return str(thunky.jax_executable_to_mlir(compiled))
+  with executor.make_ir_context():
+    return str(executor.jax_executable_to_mlir(compiled))
 
 
 class ThunkyCollectiveTest(jtu.JaxTestCase):
@@ -51,9 +51,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.all_reduce executes AllReduceThunk across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def ar_thunky(src_buf, dst_buf):
-      thunky.all_reduce(
+      executor.all_reduce(
           src_buf,
           dst_buf,
           "x",
@@ -83,9 +83,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.all_gather executes AllGatherThunk across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def ag_thunky(src_buf, dst_buf):
-      thunky.all_gather(
+      executor.all_gather(
           src_buf,
           dst_buf,
           "x",
@@ -115,9 +115,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.reduce_scatter executes ReduceScatterThunk across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def rs_thunky(src_buf, dst_buf):
-      thunky.reduce_scatter(
+      executor.reduce_scatter(
           src_buf,
           dst_buf,
           "x",
@@ -151,9 +151,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.all_to_all executes AllToAllThunk across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def a2a_thunky(src_buf, dst_buf):
-      thunky.all_to_all(
+      executor.all_to_all(
           src_buf,
           dst_buf,
           "x",
@@ -191,9 +191,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies all_to_all with has_split_dimension=False executes across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def tuple_all_to_all(src0_ref, src1_ref, dst0_ref, dst1_ref):
-      thunky.all_to_all(
+      executor.all_to_all(
           (src0_ref, src1_ref),
           (dst0_ref, dst1_ref),
           "x",
@@ -227,9 +227,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.collective_permute executes CollectivePermuteThunk across 2 GPUs."""
     mesh = Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def cp_thunky(src_buf, dst_buf):
-      thunky.collective_permute(
+      executor.collective_permute(
           src_buf,
           dst_buf,
           "x",
@@ -259,9 +259,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     """Verifies thunky.collective_permute executes with non-participating ranks across 2 GPUs."""
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def permute_one_way(src_ref, dst_ref):
-      thunky.collective_permute(
+      executor.collective_permute(
           src_ref,
           dst_ref,
           "x",
@@ -297,13 +297,13 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     def jitted_jax_collective_fn(a_ref, out_ref):
       out_ref[...] = jax.lax.psum(a_ref[...], "x") * 2.0
 
-    @thunky.jit
+    @executor.jit
     def splice_collective_thunky(x_buf, out_buf):
-      thunky.call_jax(jax_collective_fn, x_buf, out_buf)
+      executor.call_jax(jax_collective_fn, x_buf, out_buf)
 
-    @thunky.jit
+    @executor.jit
     def splice_jitted_collective_thunky(x_buf, out_buf):
-      thunky.call_jax(jitted_jax_collective_fn, x_buf, out_buf)
+      executor.call_jax(jitted_jax_collective_fn, x_buf, out_buf)
 
     @jax.jit
     @shard_map(mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False)
@@ -352,8 +352,8 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
         jax.ShapeDtypeStruct((32,), jnp.float32, sharding=s),
         jax.ShapeDtypeStruct((64,), jnp.float32, sharding=s),
     ).compile()
-    with thunky.make_ir_context():
-      mlir_mod = thunky.jax_executable_to_mlir(compiled)
+    with executor.make_ir_context():
+      mlir_mod = executor.jax_executable_to_mlir(compiled)
 
     main_func = [
         op.operation
@@ -379,9 +379,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
           b_ref[...], "x", perm=[(0, 1), (1, 0)]
       )
 
-    @thunky.jit
+    @executor.jit
     def thunky_two_pperms(a_buf, b_buf, out_a_buf, out_b_buf):
-      thunky.call_jax(_jax_two_pperms, a_buf, b_buf, out_a_buf, out_b_buf)
+      executor.call_jax(_jax_two_pperms, a_buf, b_buf, out_a_buf, out_b_buf)
 
     @jax.jit
     @shard_map(
@@ -413,10 +413,10 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     def compute_kernel(y_ref, out_ref):
       out_ref[...] = y_ref[...] * 3.0 + 1.0
 
-    @thunky.jit
+    @executor.jit
     def overlap_thunky(x_buf, y_buf, ar_out_buf, comp_out_buf):
       def comm_work():
-        thunky.all_reduce(
+        executor.all_reduce(
             x_buf,
             ar_out_buf,
             "x",
@@ -424,13 +424,13 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
         )
 
       # Launch AllReduce asynchronously on the communication stream
-      comm_tok = thunky.async_start(
+      comm_tok = executor.async_start(
           comm_work, stream_id=0, stream_kind="communication"
       )
       # Run compute kernel concurrently on the main execution stream
-      thunky.call_jax(compute_kernel, y_buf, comp_out_buf)
+      executor.call_jax(compute_kernel, y_buf, comp_out_buf)
       # Synchronize communication stream back to the main stream
-      thunky.async_done(comm_tok)
+      executor.async_done(comm_tok)
 
     @jax.jit
     @shard_map(
@@ -485,7 +485,7 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
 
     if multistream:
 
-      @thunky.jit(
+      @executor.jit(
           scratch_shapes=(
               [
                   jax.ShapeDtypeStruct((m_block, k_dim), dtype)
@@ -515,9 +515,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
         tok_c = {}
 
         def start_comm(step_idx):
-          return thunky.async_start(
+          return executor.async_start(
               lambda src=bufs[step_idx - 1], dst=bufs[step_idx]: (
-                  thunky.collective_permute(
+                  executor.collective_permute(
                       src, dst, "x", source_target_pairs=ring_pairs
                   )
               ),
@@ -526,9 +526,9 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
           )
 
         def start_gemm(step_idx):
-          return thunky.async_start(
+          return executor.async_start(
               lambda a_buf=bufs[step_idx], out_slice=c_ring_slices[step_idx]: (
-                  thunky.call_jax(matmul_fn, a_buf, b_local_buf, out_slice)
+                  executor.call_jax(matmul_fn, a_buf, b_local_buf, out_slice)
               ),
               stream_id=(step_idx % 2),
               stream_kind="computation",
@@ -543,12 +543,12 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
 
         # Each subsequent Gemm s waits only on tok_a[s] (arrival of bufs[s])
         for s in range(1, num_devices):
-          thunky.async_done(tok_a[s])
+          executor.async_done(tok_a[s])
           tok_c[s] = start_gemm(s)
 
         # Wait for all compute streams before final coalesced reorder
         for s in range(num_devices):
-          thunky.async_done(tok_c[s])
+          executor.async_done(tok_c[s])
 
         def unroll_fn(c_ring_ref, dev_id_ref, c_out_ref):
           d = dev_id_ref[...]
@@ -559,11 +559,11 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
               .reshape(m_block * num_devices, n_block)
           )
 
-        thunky.call_jax(unroll_fn, c_ring_buf, dev_id_buf, c_out_buf)
+        executor.call_jax(unroll_fn, c_ring_buf, dev_id_buf, c_out_buf)
 
     else:
 
-      @thunky.jit(
+      @executor.jit(
           scratch_shapes=(
               [jax.ShapeDtypeStruct((m_block, k_dim), dtype) for _ in range(2)],
           )
@@ -586,8 +586,8 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
           # Overlap CollectivePermute for the next ring step with the current step's GEMM
           if step < num_devices - 1:
             next_a = scratch_bufs[step % 2]
-            comm_tok = thunky.async_start(
-                lambda src=curr_a, dst=next_a: thunky.collective_permute(
+            comm_tok = executor.async_start(
+                lambda src=curr_a, dst=next_a: executor.collective_permute(
                     src, dst, "x", source_target_pairs=ring_pairs
                 ),
                 stream_id=0,
@@ -605,7 +605,7 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
 
               return _step_fn
 
-            thunky.call_jax(
+            executor.call_jax(
                 make_step_matmul_fn(step),
                 curr_a,
                 b_local_buf,
@@ -615,20 +615,20 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
           else:
             # At step `step`, device `d` holds row block `(d - step) % num_devices` of A.
             # Switch on dev_id_buf (int32) to write GEMM output directly into that row slice of C.
-            thunky.switch(
+            executor.switch(
                 dev_id_buf,
                 [
                     lambda c_slice=c_slices[
                         (d - step) % num_devices
                     ], a_buf=curr_a: (
-                        thunky.call_jax(matmul_fn, a_buf, b_local_buf, c_slice)
+                        executor.call_jax(matmul_fn, a_buf, b_local_buf, c_slice)
                     )
                     for d in range(num_devices)
                 ],
             )
 
           if step < num_devices - 1:
-            thunky.async_done(comm_tok)
+            executor.async_done(comm_tok)
 
     @jax.jit
     @shard_map(
@@ -690,14 +690,14 @@ class ThunkyCollectiveTest(jtu.JaxTestCase):
     devices = jax.devices()[:2]
     mesh = Mesh(np.array(devices), ("x",))
 
-    @thunky.jit
+    @executor.jit
     def grouped_collectives_prog(a_buf, b_buf, out_a_buf, out_b_buf):
-      thunky.collective_group(
+      executor.collective_group(
           lambda: (
-              thunky.all_reduce(
+              executor.all_reduce(
                   a_buf, out_a_buf, "x", reduction="sum"
               ),
-              thunky.collective_permute(
+              executor.collective_permute(
                   b_buf, out_b_buf, "x", source_target_pairs=((0, 1), (1, 0))
               ),
           )
