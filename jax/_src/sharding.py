@@ -177,6 +177,17 @@ class Sharding:
     return {d for d in self.device_set
             if d.process_index == d.client.process_index()}
 
+  def _addressable_shard_map(
+      self, global_shape: Shape
+  ) -> tuple[Mapping[Device, Index], Mapping[Device, int]] | None:
+    """Returns addressable `(indices, replica_ids)` keyed by device.
+
+    `indices` follows `_addressable_device_assignment` order. Returns `None`
+    when callers should fall back to `devices_indices_map` and
+    `device_replica_id_map`.
+    """
+    return None
+
   def addressable_devices_indices_map(
       self, global_shape: Shape) -> Mapping[Device, Index | None]:
     """A mapping from addressable devices to the slice of array data each contains.

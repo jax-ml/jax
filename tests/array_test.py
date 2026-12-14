@@ -14,18 +14,22 @@
 
 import concurrent.futures
 import contextlib
+import gc
 import math
 import unittest
+import weakref
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import array
 from jax._src import core
+from jax._src import named_sharding
 from jax._src import op_shardings
 from jax._src import test_util as jtu
 from jax._src import xla_bridge as xb
 from jax._src.lib import _jax
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.layout import Layout
 from jax._src.mesh import AbstractMesh, AxisType, Mesh
@@ -35,6 +39,7 @@ from jax._src.sharding_impls import (
     GSPMDSharding,
     NamedSharding,
     SingleDeviceSharding,
+    device_replica_id_map,
     make_single_device_sharding,
 )
 from jax._src.util import safe_zip
@@ -1150,6 +1155,29 @@ class JaxArrayTest(jtu.JaxTestCase):
     )
 
 
+def _make_fake_multihost_devices(
+    num_devices: int, devices_per_process: int, local_pid: int
+) -> np.ndarray:
+  class _FakeClient:
+    def process_index(self):
+      return local_pid
+
+  class _FakeDevice:
+    def __init__(self, dev_id, pid, client):
+      self.id = dev_id
+      self.process_index = pid
+      self.client = client
+      self.platform = 'cpu'
+      self.device_kind = 'cpu'
+
+  client = _FakeClient()
+  return np.array(
+      [_FakeDevice(i, i // devices_per_process, client)
+       for i in range(num_devices)],
+      dtype=object,
+  )
+
+
 class ShardingTest(jtu.JaxTestCase):
 
   def test_mesh_pspec_sharding_interface(self):
@@ -1178,6 +1206,216 @@ class ShardingTest(jtu.JaxTestCase):
     s.devices_indices_map((8,))
     c = common_devices_indices_map.cache_info()
     self.assertEqual(c.currsize, 1)
+
+  @unittest.skipIf(
+      jaxlib_extension_version < 540, 'Requires jaxlib_extension_version >= 540'
+  )
+  @jtu.thread_unsafe_test()  # cache_info isn't thread-safe
+  def test_named_sharding_local_indices_and_replica_ids(self):
+    devs = _make_fake_multihost_devices(16, 2, local_pid=5)
+    # Place local devices at non-adjacent flat positions (5 and 7) with non-zero
+    # x/y/z coordinates, reversed device-ID order, and a size-1 axis.
+    mesh_devices = devs.reshape(2, 4, 2, 1).transpose(1, 2, 0, 3)[:, ::-1, :, :]
+    mesh = Mesh(mesh_devices, ('x', 'y', 'z', 'one'))
+    explicit_mesh = Mesh(
+        mesh_devices, ('x', 'y', 'z', 'one'), (AxisType.Explicit,) * 4)
+    disjoint_mesh = Mesh(devs[:4].reshape(2, 2), ('x', 'y'))  # 0 local devices
+    sentinel = object()
+
+    (sym_b,) = jax.export.symbolic_shape('b')
+    cases = [
+        (mesh, P(), (8, 4)),
+        (mesh, P(), ()),
+        (mesh, P('x', 'y', 'z'), (8, 6, 4)),
+        (mesh, P('x'), (8, 4)),
+        (mesh, P(None, 'z'), (8, 4, 3)),
+        (mesh, P(('z', 'x'), 'y'), (16, 6)),
+        (mesh, P('z', 'one'), (4, 5)),
+        (mesh, P(('y', 'one'), 'x'), (6, 8)),
+        (mesh, P('x', None, None), (8,)),
+        (mesh, P(P.UNCONSTRAINED, 'y'), (8, 4)),
+        (mesh, P('x', 'z'), (0, 4)),
+        (mesh, P('x'), (8, sym_b)),
+        (explicit_mesh, P('x', reduced={'z'}), (8, 4)),
+        (disjoint_mesh, P('x'), (8, 4)),
+    ]
+    for m, spec, shape in cases:
+      with self.subTest(spec=spec, shape=shape):
+        s = NamedSharding(m, spec)
+        idx_misses = common_devices_indices_map.cache_info().misses
+        rep_misses = device_replica_id_map.cache_info().misses
+        local_idx = s.addressable_devices_indices_map(shape)
+        # Both data-backed and data=None addressable Shards use the local path.
+        for data in (sentinel, None):
+          shards = [
+              (d, array.Shard(d, s, shape, data)) for d in m.local_devices
+          ]
+          got_idx = {d: sh.index for d, sh in shards}
+          got_rep = {d: sh.replica_id for d, sh in shards}
+          self.assertEqual(
+              common_devices_indices_map.cache_info().misses, idx_misses)
+          self.assertEqual(
+              device_replica_id_map.cache_info().misses, rep_misses)
+          self.assertDictEqual(got_idx, dict(local_idx))
+
+        global_idx = s.devices_indices_map(shape)
+        global_rep = device_replica_id_map(s, shape)
+        self.assertEqual(
+            list(local_idx.items()),
+            [(d, global_idx[d]) for d in s._addressable_device_assignment])
+        self.assertDictEqual(
+            got_rep, {d: global_rep[d] for d in m.local_devices})
+
+        # Non-local shards still resolve via global maps regardless of `data`.
+        remote = next(
+            d for d in m.devices.flat if d not in m._local_devices_set)
+        for data in (None, sentinel):
+          remote_shard = array.Shard(remote, s, shape, data)
+          self.assertEqual(remote_shard.index, global_idx[remote])
+          self.assertEqual(remote_shard.replica_id, global_rep[remote])
+
+  @unittest.skipIf(
+      jaxlib_extension_version < 540, 'Requires jaxlib_extension_version >= 540'
+  )
+  @jtu.thread_unsafe_test()  # cache_info isn't thread-safe
+  def test_named_sharding_local_map_fallbacks_and_errors(self):
+    devs = _make_fake_multihost_devices(16, 2, local_pid=5)
+    mesh_devices = devs.reshape(4, 2, 2, 1)
+    mesh = Mesh(mesh_devices, ('x', 'y', 'z', 'one'))
+    explicit_mesh = Mesh(
+        mesh_devices, ('x', 'y', 'z', 'one'), (AxisType.Explicit,) * 4)
+    disjoint_mesh = Mesh(devs[:4].reshape(2, 2), ('x', 'y'))  # 0 local devices
+    sentinel = object()
+
+    # Custom _logical_device_ids falls back to the global maps.
+    s_ldi = NamedSharding(
+        mesh, P('x', 'z'), _logical_device_ids=tuple(reversed(range(16))))
+    global_idx = s_ldi.devices_indices_map((8, 4))
+    global_rep = device_replica_id_map(s_ldi, (8, 4))
+    self.assertDictEqual(
+        dict(s_ldi.addressable_devices_indices_map((8, 4))),
+        {d: global_idx[d] for d in mesh.local_devices})
+    for d in mesh.local_devices:
+      sh = array.Shard(d, s_ldi, (8, 4), sentinel)
+      self.assertEqual(sh.index, global_idx[d])
+      self.assertEqual(sh.replica_id, global_rep[d])
+
+    # Sharded symbolic and >int64 dims fall back cleanly to the global maps.
+    (sym_b,) = jax.export.symbolic_shape('b')
+    sym_s = NamedSharding(mesh, P('x'))
+    for fallback_shape in ((4 * sym_b, 8), (1 << 80,)):
+      with self.subTest(shape=fallback_shape):
+        global_idx = sym_s.devices_indices_map(fallback_shape)
+        self.assertDictEqual(
+            dict(sym_s.addressable_devices_indices_map(fallback_shape)),
+            {d: global_idx[d] for d in mesh.local_devices})
+
+    # Unreduced, Manual, and invalid shapes preserve existing errors.
+    manual_mesh = Mesh(
+        mesh_devices, ('x', 'y', 'z', 'one'),
+        (AxisType.Manual, AxisType.Auto, AxisType.Auto, AxisType.Auto))
+    with self.assertRaises(NotImplementedError):
+      NamedSharding(manual_mesh, P('y', 'z')).addressable_devices_indices_map(
+          (8, 4))
+    with self.assertRaises(NotImplementedError):
+      NamedSharding(
+          explicit_mesh, P('x', unreduced={'z'})
+      ).addressable_devices_indices_map((8,))
+    with self.assertRaisesRegex(
+        IndivisibleError, 'NamedSharding.*partitioned 4 times'):
+      NamedSharding(mesh, P('x')).addressable_devices_indices_map((6,))
+    with self.assertRaisesRegex(
+        IndivisibleError, 'NamedSharding.*partitioned 2 times'):
+      NamedSharding(disjoint_mesh, P('x')).addressable_devices_indices_map((3,))
+    with self.assertRaises(AssertionError):
+      NamedSharding(mesh, P('x', 'y')).addressable_devices_indices_map((8,))
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'AbstractMesh'):
+      NamedSharding(
+          mesh.abstract_mesh, P('x')
+      ).addressable_devices_indices_map((8,))
+
+    # Fully addressable meshes reuse the shared global map, skipping local maps.
+    local_s = NamedSharding(Mesh(devs[10:12], ('x',)), P('x'))
+    local_misses = named_sharding._addressable_shard_map.cache_info().misses
+    self.assertIs(local_s.addressable_devices_indices_map((4,)),
+                  local_s.devices_indices_map((4,)))
+    local_shard = array.Shard(devs[10], local_s, (4,))
+    self.assertEqual((local_shard.index, local_shard.replica_id),
+                     ((slice(0, 2),), 0))
+    self.assertEqual(
+        named_sharding._addressable_shard_map.cache_info().misses, local_misses)
+
+    for empty_mesh in (Mesh(np.empty((), dtype=object), ()),
+                       Mesh(np.empty((0, 2), dtype=object), ('x', 'y'))):
+      self.assertEmpty(empty_mesh.local_devices)
+      self.assertIsNone(
+          NamedSharding(empty_mesh, P())._addressable_shard_map(()))
+
+  @unittest.skipIf(
+      jaxlib_extension_version < 540, 'Requires jaxlib_extension_version >= 540'
+  )
+  def test_named_sharding_local_map_cpp_validation(self):
+    devs = _make_fake_multihost_devices(16, 2, local_pid=5)
+    dl = xc.DeviceList(tuple(devs))
+    empty_dl = xc.DeviceList(())
+    for bad_dl, bad_sizes, bad_axes, exc in [
+        (dl, (4, 4), (0,), TypeError),
+        (dl, (4, 4), ([0],), TypeError),
+        (dl, (0, 4), (), ValueError),
+        (dl, (-4, -4), (), ValueError),
+        (dl, (True, 16), (), ValueError),
+        (dl, (1 << 80,), (), ValueError),
+        (empty_dl, (1 << 32, 1 << 32), (), ValueError),
+        (empty_dl, (), (), ValueError),
+        (dl, (4, 2), (), ValueError),
+        (dl, (4, 4), ((2,),), ValueError),
+        (dl, (4, 4), ((-1,),), ValueError),
+        (dl, (4, 4), ((True,),), ValueError),
+        (dl, (4, 4), ((1 << 80,),), ValueError),
+        (dl, (4, 4), ((0, 0),), ValueError),
+        (dl, (4, 4), ((0,), (0,)), ValueError),
+    ]:
+      with self.subTest(sizes=bad_sizes, axes=bad_axes), self.assertRaises(exc):
+        _jax.named_addressable_shard_map(bad_dl, bad_sizes, bad_axes, (16, 16))
+    for bad_shape in ((True,), (-16,), (1 << 80,)):
+      with self.subTest(shape=bad_shape):
+        self.assertIsNone(
+            _jax.named_addressable_shard_map(dl, (4, 4), ((0,),), bad_shape))
+    local_dl = xc.DeviceList(tuple(devs[10:12]))
+    self.assertIsNone(
+        _jax.named_addressable_shard_map(local_dl, (2,), ((0,),), (4,)))
+
+  @unittest.skipIf(
+      jaxlib_extension_version < 540, 'Requires jaxlib_extension_version >= 540'
+  )
+  @jtu.thread_unsafe_test()  # cache_info isn't thread-safe
+  def test_named_sharding_local_cache_evicts_with_mesh(self):
+    devs = _make_fake_multihost_devices(8, 2, local_pid=0)
+    mesh = Mesh(devs.reshape(4, 2), ('x', 'y'))
+    mesh_ref = weakref.ref(mesh)
+    shardings = [NamedSharding(mesh, spec)
+                 for spec in (P(), P('x'), P(('x', 'y')))]
+    # Clear check_pspec's strong mesh ref to isolate local-map cache eviction.
+    jax.clear_caches()
+    for s, shape in zip(shardings, [(), (8, 4), (16,)], strict=True):
+      self.assertLen(s.addressable_devices_indices_map(shape), 2)
+      for d in devs[:2]:
+        sh = array.Shard(d, s, shape)
+        _ = sh.index, sh.replica_id
+      del sh, s
+    del shardings
+
+    self.assertEqual(common_devices_indices_map.cache_info().currsize, 0)
+    self.assertEqual(device_replica_id_map.cache_info().currsize, 0)
+    self.assertEqual(named_sharding._named_shard_shape.cache_info().currsize, 0)
+    self.assertEqual(
+        named_sharding._addressable_shard_map.cache_info().currsize, 3)
+
+    del mesh
+    gc.collect()
+    self.assertIsNone(mesh_ref())
+    self.assertEqual(
+        named_sharding._addressable_shard_map.cache_info().currsize, 0)
 
   @parameterized.named_parameters(
       ("mesh_x_y", P("x", "y")),

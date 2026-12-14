@@ -297,51 +297,76 @@ bool PyDeviceList::IsFullyAddressable() {
   return *is_fully_addressable_;
 }
 
+const PyDeviceList::AddressableDevicesInfo&
+PyDeviceList::PopulateAddressableDevices() {
+  if (addressable_devices_.has_value()) {
+    return *addressable_devices_;
+  }
+  AddressableDevicesInfo info;
+  switch (device_list_.index()) {
+    case 0: {
+      CHECK(py_client_.get() != nullptr);
+      absl::InlinedVector<xla::ifrt::Device*, 1> addressable_devices;
+      const int process_index = py_client_->process_index();
+      const absl::Span<xla::ifrt::Device* const> devices =
+          std::get<0>(device_list_)->devices();
+      for (size_t i = 0; i < devices.size(); ++i) {
+        if (devices[i]->ProcessIndex() == process_index) {
+          addressable_devices.push_back(devices[i]);
+          info.indices.push_back(static_cast<int64_t>(i));
+        }
+      }
+      info.device_list = make_nb_class<PyDeviceList>(
+          py_client_,
+          xla::ValueOrThrow(
+              py_client_->ifrt_client()->MakeDeviceList(addressable_devices)));
+      break;
+    }
+    case 1: {
+      const nb::tuple& device_list = std::get<1>(device_list_);
+      std::vector<nb::object> addressable_devices;
+      for (size_t i = 0; i < device_list.size(); ++i) {
+        nb::handle device = device_list[i];
+        if (nb::cast<int>(device.attr("process_index")) ==
+            nb::cast<int>(device.attr("client").attr("process_index")())) {
+          addressable_devices.push_back(nb::borrow(device));
+          info.indices.push_back(static_cast<int64_t>(i));
+        }
+      }
+      info.device_list = make_nb_class<PyDeviceList>(
+          xla::MutableSpanToNbTuple(absl::MakeSpan(addressable_devices)));
+      break;
+    }
+    default:
+      throw nb::value_error("Unrecognized DeviceList type");
+  }
+  // Re-check in case Python calls suspended the self lock or released the GIL;
+  // overwriting a published entry would dangle returned `indices` spans.
+  if (!addressable_devices_.has_value()) {
+    addressable_devices_ = std::move(info);
+  }
+  return *addressable_devices_;
+}
+
 /*static*/ nb_class_ptr<PyDeviceList> PyDeviceList::AddressableDeviceList(
     nb_class_ptr<PyDeviceList> self) {
   nb::ft_object_guard lock(self);
   if (self->IsFullyAddressable()) {
-    // Do not cache this result in `addressable_device_list_`. Otherwise, it
-    // will create a cycle that prevents deletion of this object.
+    // Do not cache this result in `addressable_devices_`. Otherwise, it will
+    // create a cycle that prevents deletion of this object.
     return self;
   }
-  if (!self->addressable_device_list_.has_value()) {
-    switch (self->device_list_.index()) {
-      case 0: {
-        absl::InlinedVector<xla::ifrt::Device*, 1> addressable_devices;
-        const int process_index =
-            self->py_client_ ? self->py_client_->process_index() : 0;
-        for (xla::ifrt::Device* device :
-             std::get<0>(self->device_list_)->devices()) {
-          if (device->ProcessIndex() == process_index) {
-            addressable_devices.push_back(device);
-          }
-        }
-        self->addressable_device_list_ = make_nb_class<PyDeviceList>(
-            self->py_client_,
-            xla::ValueOrThrow(self->py_client_->ifrt_client()->MakeDeviceList(
-                addressable_devices)));
-        break;
-      }
-      case 1: {
-        auto device_list = std::get<1>(self->device_list_);
-        std::vector<nb::object> addressable_devices;
-        for (size_t i = 0; i < device_list.size(); ++i) {
-          nb::object device = device_list[i];
-          if (nb::cast<int>(device.attr("process_index")) ==
-              nb::cast<int>(device.attr("client").attr("process_index")())) {
-            addressable_devices.push_back(std::move(device));
-          }
-        }
-        self->addressable_device_list_ = make_nb_class<PyDeviceList>(
-            xla::MutableSpanToNbTuple(absl::MakeSpan(addressable_devices)));
-        break;
-      }
-      default:
-        throw nb::value_error("Unrecognized DeviceList type");
-    }
+  return nb::borrow<nb_class_ptr<PyDeviceList>>(
+      self->PopulateAddressableDevices().device_list);
+}
+
+/*static*/ std::optional<absl::Span<const int64_t>>
+PyDeviceList::AddressableDeviceIndices(const nb_class_ptr<PyDeviceList>& self) {
+  nb::ft_object_guard lock(self);
+  if (self->IsFullyAddressable()) {
+    return std::nullopt;
   }
-  return nb::cast<nb_class_ptr<PyDeviceList>>(*self->addressable_device_list_);
+  return self->PopulateAddressableDevices().indices;
 }
 
 const absl::flat_hash_set<int>& PyDeviceList::ProcessIndices() {

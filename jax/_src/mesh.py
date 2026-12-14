@@ -432,8 +432,9 @@ class Mesh(BaseMesh, contextlib.ContextDecorator):
 
   @functools.cached_property
   def local_devices(self):
-    return [d for d in self.devices.flat
-            if d.process_index == d.client.process_index()]
+    if self.empty:  # 0-D empty Mesh wraps DeviceList((None,)).
+      return []
+    return list(self._internal_device_list.addressable_device_list)
 
   @functools.cached_property
   def abstract_mesh(self):

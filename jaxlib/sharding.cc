@@ -19,13 +19,17 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -33,7 +37,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/types/span.h"
 #include "nanobind/nanobind.h"
+#include "nanobind/stl/optional.h"  // IWYU pragma: keep
+#include "nanobind/stl/pair.h"  // IWYU pragma: keep
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "jaxlib/hash_util.h"
@@ -283,6 +290,181 @@ GSPMDSharding::GSPMDSharding(nb_class_ptr<PyDeviceList> devices,
   type_ = nanobind::type<GSPMDSharding>().inc_ref().ptr();
 }
 
+namespace {
+
+// Keeps `try_cast`'s default `convert=true` to accept `__index__` ints (e.g.,
+// `np.integer`), which unlike `convert=false` also accepts `bool`.
+std::optional<int64_t> TryCastNonNegativeInt64(nb::handle obj) {
+  int64_t value = 0;
+  if (nb::isinstance<nb::bool_>(obj) || !nb::try_cast<int64_t>(obj, value) ||
+      value < 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+struct DimSharding {
+  // Major-to-minor mesh axes with size > 1; empty emits `slice(None)`.
+  absl::InlinedVector<size_t, 2> axes;
+  int64_t shard_size = 0;
+};
+
+struct ShardLayout {
+  absl::InlinedVector<int64_t, 8> axis_sizes;
+  absl::InlinedVector<int64_t, 8> axis_strides;
+  absl::InlinedVector<DimSharding, 8> dims;
+  absl::InlinedVector<size_t, 8> replicated_axes;
+};
+
+// Linearizes `flat_idx`'s mesh coordinates along major-to-minor `axes` (0 if
+// empty).
+int64_t AxisIndex(const ShardLayout& layout, int64_t flat_idx,
+                  absl::Span<const size_t> axes) {
+  int64_t idx = 0;
+  for (size_t a : axes) {
+    idx = idx * layout.axis_sizes[a] +
+          (flat_idx / layout.axis_strides[a]) % layout.axis_sizes[a];
+  }
+  return idx;
+}
+
+nb::tuple ShardIndex(const ShardLayout& layout, int64_t flat_idx,
+                     nb::handle full_slice) {
+  nb::tuple_builder index(layout.dims.size());
+  for (const DimSharding& dim_spec : layout.dims) {
+    if (dim_spec.axes.empty()) {
+      index.put(full_slice);
+    } else {
+      const int64_t k = AxisIndex(layout, flat_idx, dim_spec.axes);
+      index.put(
+          nb::slice(k * dim_spec.shard_size, (k + 1) * dim_spec.shard_size));
+    }
+  }
+  return index.commit();
+}
+
+int64_t ShardReplicaId(const ShardLayout& layout, int64_t flat_idx) {
+  return AxisIndex(layout, flat_idx, layout.replicated_axes);
+}
+
+// Returns `std::nullopt` if `dim_axes` exceeds rank or a sharded dim isn't a
+// divisible non-negative int64, leaving symbolic dims and shape errors to
+// Python. Throws on invalid `axis_sizes` or `dim_axes`.
+std::optional<ShardLayout> ParseShardLayout(int num_devices,
+                                            nb::tuple axis_sizes,
+                                            nb::tuple dim_axes,
+                                            nb::sequence global_shape) {
+  const size_t num_axes = axis_sizes.size();
+  ShardLayout layout;
+  layout.axis_sizes.resize(num_axes);
+  layout.axis_strides.resize(num_axes);
+  int64_t total_devices = 1;
+  for (size_t a = num_axes; a > 0; --a) {
+    std::optional<int64_t> axis_size =
+        TryCastNonNegativeInt64(axis_sizes[a - 1]);
+    if (!axis_size.has_value() || *axis_size == 0 ||
+        total_devices > std::numeric_limits<int64_t>::max() / *axis_size) {
+      throw nb::value_error("axis_sizes must be positive ints fitting int64");
+    }
+    layout.axis_sizes[a - 1] = *axis_size;
+    layout.axis_strides[a - 1] = total_devices;
+    total_devices *= *axis_size;
+  }
+  if (total_devices != num_devices) {
+    throw nb::value_error("product(axis_sizes) must equal len(device_list)");
+  }
+
+  const size_t rank = nb::len(global_shape);
+  if (dim_axes.size() > rank) {
+    return std::nullopt;
+  }
+
+  layout.dims.resize(rank);
+  absl::InlinedVector<bool, 8> seen_axis(num_axes, false);
+  absl::InlinedVector<bool, 8> is_sharded(num_axes, false);
+  for (size_t d = 0; d < dim_axes.size(); ++d) {
+    nb::handle entry = dim_axes[d];
+    if (!nb::isinstance<nb::tuple>(entry)) {
+      throw nb::type_error("dim_axes entries must be tuples");
+    }
+    int64_t num_shards = 1;
+    for (nb::handle axis_obj : nb::borrow<nb::tuple>(entry)) {
+      std::optional<int64_t> raw_axis = TryCastNonNegativeInt64(axis_obj);
+      if (!raw_axis.has_value() ||
+          static_cast<uint64_t>(*raw_axis) >= num_axes) {
+        throw nb::value_error("dim_axes entry out of range");
+      }
+      const size_t axis = static_cast<size_t>(*raw_axis);
+      if (seen_axis[axis]) {
+        throw nb::value_error("duplicate axis in dim_axes");
+      }
+      seen_axis[axis] = true;
+      // Drop size-1 axes so 1-shard dims emit `slice(None)`, not `slice(0, n)`.
+      if (layout.axis_sizes[axis] > 1) {
+        layout.dims[d].axes.push_back(axis);
+        num_shards *= layout.axis_sizes[axis];
+      }
+    }
+    if (layout.dims[d].axes.empty()) {
+      continue;
+    }
+    std::optional<int64_t> dim = TryCastNonNegativeInt64(global_shape[d]);
+    if (!dim.has_value() || *dim % num_shards != 0) {
+      return std::nullopt;
+    }
+    layout.dims[d].shard_size = *dim / num_shards;
+    // Zero-sized dims keep `dims[d].axes` to emit `slice(0, 0)`, but all shards
+    // share that slice so their axes also stay in `replicated_axes`.
+    if (*dim != 0) {
+      for (size_t axis : layout.dims[d].axes) {
+        is_sharded[axis] = true;
+      }
+    }
+  }
+
+  // Ascending mesh-axis order (largest row-major stride first) numbers
+  // replicas in first-seen device order, matching `device_replica_id_map`.
+  for (size_t a = 0; a < num_axes; ++a) {
+    if (!is_sharded[a] && layout.axis_sizes[a] > 1) {
+      layout.replicated_axes.push_back(a);
+    }
+  }
+  return layout;
+}
+
+// Returns `({device: slice_tuple}, {device: replica_id})` for addressable
+// devices of a row-major mesh in `addressable_device_list` order, or
+// `std::nullopt` if `device_list` is fully addressable or `ParseShardLayout`
+// returns `std::nullopt`. `dim_axes` maps each leading array dim to a
+// major-to-minor tuple of mesh-axis indices; omitted mesh axes are replicated.
+std::optional<std::pair<nb::dict, nb::dict>> NamedAddressableShardMap(
+    nb_class_ptr<PyDeviceList> device_list, nb::tuple axis_sizes,
+    nb::tuple dim_axes, nb::sequence global_shape) {
+  std::optional<ShardLayout> layout =
+      ParseShardLayout(device_list->Len(), axis_sizes, dim_axes, global_shape);
+  if (!layout.has_value()) {
+    return std::nullopt;
+  }
+  std::optional<absl::Span<const int64_t>> addr_indices =
+      PyDeviceList::AddressableDeviceIndices(device_list);
+  if (!addr_indices.has_value()) {
+    return std::nullopt;
+  }
+
+  nb::slice full_slice = nb::slice(nb::none(), nb::none(), nb::none());
+  nb::dict index_by_device;
+  nb::dict replica_id_by_device;
+  for (int64_t flat_idx : *addr_indices) {
+    nb::object dev = device_list->GetItem(static_cast<int>(flat_idx));
+    index_by_device[dev] = ShardIndex(*layout, flat_idx, full_slice);
+    replica_id_by_device[dev] = nb::int_(ShardReplicaId(*layout, flat_idx));
+  }
+  return std::make_pair(std::move(index_by_device),
+                        std::move(replica_id_by_device));
+}
+
+}  // namespace
+
 void RegisterSharding(nb::module_& m) {
   nb::class_<Sharding>(m, "Sharding").def(nb::init<>());
 
@@ -337,6 +519,10 @@ void RegisterSharding(nb::module_& m) {
       .def_prop_ro("_internal_device_list",
                    &GSPMDSharding::internal_device_list);
   GSPMDSharding::InitializeType();
+
+  m.def("named_addressable_shard_map", &NamedAddressableShardMap,
+        nb::arg("device_list"), nb::arg("axis_sizes"), nb::arg("dim_axes"),
+        nb::arg("global_shape"));
 }
 
 }  // namespace jax

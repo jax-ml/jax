@@ -97,6 +97,11 @@ class Shard:
 
   @functools.cached_property
   def index(self) -> Index:
+    shard_map = self._sharding._addressable_shard_map(self._global_shape)
+    if shard_map is not None:
+      indices, _ = shard_map
+      if (index := indices.get(self.device)) is not None:
+        return index
     try:
       device_indices_map_fn = self._sharding.devices_indices_map
     except AttributeError:
@@ -109,6 +114,11 @@ class Shard:
 
   @functools.cached_property
   def replica_id(self) -> int:
+    shard_map = self._sharding._addressable_shard_map(self._global_shape)
+    if shard_map is not None:
+      _, replica_ids = shard_map
+      if (replica_id := replica_ids.get(self.device)) is not None:
+        return replica_id
     return device_replica_id_map(self._sharding, self._global_shape)[self.device]
 
   @property

@@ -15,12 +15,15 @@
 from __future__ import annotations
 
 import collections
+from collections.abc import Mapping
 import dataclasses
 import functools
 import math
 from typing import Any
 
-from jax._src.util import use_cpp_class, cache, use_cpp_method, unzip3
+from jax._src.util import (
+    use_cpp_class, cache, use_cpp_method, unzip3, weakref_lru_cache)
+from jax._src.lib import _jax, jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.lib.mlir.dialects import sdy
 from jax._src import mesh as mesh_lib
@@ -231,6 +234,36 @@ class NamedSharding(jsharding.Sharding):
   def shard_shape(self, global_shape: Shape) -> Shape:
     return _named_shard_shape(self, global_shape)
 
+  @functools.cached_property
+  def _addressable_shard_map_mesh(self) -> mesh_lib.Mesh | None:
+    mesh = self.mesh
+    # Check `mesh.empty` before `_internal_device_list` (0-D empty Mesh wraps
+    # `DeviceList((None,))`). Fully addressable meshes fall back to reuse the
+    # shared global cache.
+    if (jaxlib_extension_version >= 540
+        and isinstance(mesh, mesh_lib.Mesh)
+        and not mesh.empty
+        and self._logical_device_ids is None
+        and not mesh._any_axis_manual
+        and not self.spec.unreduced
+        and not mesh._internal_device_list.is_fully_addressable):
+      return mesh
+    return None
+
+  def _addressable_shard_map(
+      self, global_shape: Shape
+  ) -> tuple[Mapping[Device, Index], Mapping[Device, int]] | None:
+    if (mesh := self._addressable_shard_map_mesh) is None:
+      return None
+    return _addressable_shard_map(mesh, self.spec, global_shape)
+
+  def addressable_devices_indices_map(
+      self, global_shape: Shape) -> Mapping[Device, Index | None]:
+    if (shard_map := self._addressable_shard_map(global_shape)) is not None:
+      indices, _ = shard_map
+      return indices
+    return jsharding._addressable_devices_indices_map(self, global_shape)
+
   def is_equivalent_to(self, other, ndim: int) -> bool:
     if (isinstance(self.mesh, mesh_lib.AbstractMesh) and
         isinstance(other.mesh, mesh_lib.AbstractMesh)):
@@ -285,6 +318,26 @@ def _named_shard_shape(sharding: NamedSharding, shape: Shape) -> Shape:
   num_ways_dim_sharded.extend([1] * (len(shape) - len(partitions)))
   return jsharding._divide_shape_by_partitions(
       sharding, shape, num_ways_dim_sharded)
+
+
+# Cache weakly on `mesh` so retired meshes release their entries (and share
+# across `memory_kind`). `spec.reduced` axes are omitted from `dim_axes` so C++
+# treats them as replicated, matching `named_sharding_to_xla_hlo_sharding`
+# (unlike `get_replicated_axes`).
+@weakref_lru_cache(maxsize=4096, trace_context_in_key=False)
+def _addressable_shard_map(
+    mesh: mesh_lib.Mesh, spec: PartitionSpec, shape: Shape
+) -> tuple[Mapping[Device, Index], Mapping[Device, int]] | None:
+  axis_pos = {name: i for i, name in enumerate(mesh.axis_names)}
+  dim_axes: list[tuple[int, ...]] = []
+  for dim_spec in strip_trailing_nones(list(spec.partitions)):
+    if dim_spec is None or dim_spec is PartitionSpec.UNCONSTRAINED:
+      dim_axes.append(())
+    else:
+      axes = dim_spec if isinstance(dim_spec, tuple) else (dim_spec,)
+      dim_axes.append(tuple(axis_pos[a] for a in axes))
+  return _jax.named_addressable_shard_map(
+      mesh._internal_device_list, mesh.axis_sizes, tuple(dim_axes), shape)
 
 
 def get_replicated_axes(spec, mesh):

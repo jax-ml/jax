@@ -20,9 +20,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "nanobind/nanobind.h"
 #include "jaxlib/nb_class_ptr.h"
 #include "jaxlib/py_client.h"
@@ -59,6 +62,13 @@ class PyDeviceList {
   static nb_class_ptr<PyDeviceList> AddressableDeviceList(
       nb_class_ptr<PyDeviceList> self);
 
+  // Returns the indices of addressable devices in `self` in ascending order, or
+  // `std::nullopt` when `self` is fully addressable. The span stays valid for
+  // the lifetime of `*self`. Requires the GIL in GIL mode. Acquires the self
+  // lock in non-GIL mode.
+  static std::optional<absl::Span<const int64_t>> AddressableDeviceIndices(
+      const nb_class_ptr<PyDeviceList>& self ABSL_ATTRIBUTE_LIFETIME_BOUND);
+
   // Requires the GIL in GIL mode. Acquires the self lock in non-GIL mode.
   static absl::StatusOr<nanobind::object> DefaultMemoryKind(
       nb_class_ptr<PyDeviceList> self);
@@ -77,6 +87,13 @@ class PyDeviceList {
   static void Register(nanobind::module_& m);
 
  private:
+  struct AddressableDevicesInfo {
+    // Stored as `nanobind::object` because `nb_class_ptr<PyDeviceList>`
+    // requires `PyDeviceList` to be a complete type.
+    nanobind::object device_list;
+    std::vector<int64_t> indices;
+  };
+
   nanobind::tuple AsTuple() const;
 
   // Methods below require GIL.
@@ -99,6 +116,9 @@ class PyDeviceList {
   // instead of `ifrt_device_list_` to support duck-typed device objects.
   // Requires the GIL or self lock.
   void PopulateMemoryKindInfoForDuckTypedDevices();
+
+  // Requires `!IsFullyAddressable()` and the self lock or GIL.
+  const AddressableDevicesInfo& PopulateAddressableDevices();
 
   // Requires the self lock or GIL is held.
   bool IsFullyAddressable();
@@ -126,8 +146,10 @@ class PyDeviceList {
   // `xla::ifrt::DeviceList`.
   // Populated on demand. Guarded by the object's self lock.
   std::optional<bool> is_fully_addressable_;
-  // Populated on demand. Guarded by the object's self lock.
-  std::optional<nanobind::object> addressable_device_list_;
+  // Populated once on demand when not fully addressable. Guarded by the
+  // object's self lock; `indices` is immutable thereafter so spans from
+  // `AddressableDeviceIndices` stay valid after unlocking.
+  std::optional<AddressableDevicesInfo> addressable_devices_;
   // Populated on demand. Guarded by the object's self lock.
   std::optional<absl::flat_hash_set<int>> process_indices_;
   // Populated on demand. Guarded by the object's self lock.

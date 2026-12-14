@@ -20,9 +20,11 @@ import unittest
 from absl.testing import parameterized
 import jax
 from jax._src import array
+from jax._src import sharding as jsharding
 from jax._src import sharding_impls
 from jax._src import test_multiprocess as jt_multiprocess
 from jax._src import test_util as jtu
+from jax._src.lib import jaxlib_extension_version
 from jax._src.sharding_impls import make_single_device_sharding
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -1138,6 +1140,82 @@ class CrossHostTransferTest(jt_multiprocess.MultiProcessTest):
       np.testing.assert_array_equal(z.addressable_shards[0].data, x)
     else:
       self.assertEmpty(z.addressable_shards)
+
+  @jtu.thread_unsafe_test()  # cache_info isn't thread-safe
+  def test_named_sharding_addressable_shards_skip_global_maps(self):
+    if jaxlib_extension_version < 540:
+      self.skipTest("Requires jaxlib_extension_version >= 540")
+    if jax.process_count() < 2:
+      self.skipTest("Requires multiple processes.")
+    # Span all global devices first so every >=2-process topology (including
+    # <8-device configs) exercises sharded and replicated local lookups.
+    full_mesh = jax.sharding.Mesh(np.array(jax.devices()), ("d",))
+    for spec, global_shape, local_data in [
+        (
+            P("d"),
+            (2 * full_mesh.size,),
+            np.arange(2 * len(full_mesh.local_devices), dtype=np.float32),
+        ),
+        (P(), (), np.array(0, dtype=np.float32)),
+    ]:
+      with self.subTest(full_mesh_spec=spec):
+        dist_s = jax.sharding.NamedSharding(full_mesh, spec)
+        jax.clear_caches()
+        dist_arr = jax.make_array_from_process_local_data(
+            dist_s, local_data, global_shape=global_shape)
+        local_map = dist_s.addressable_devices_indices_map(global_shape)
+        got = {sh.device: (sh.index, sh.replica_id)
+               for sh in dist_arr.addressable_shards}
+        self.assertEqual(
+            jsharding.common_devices_indices_map.cache_info().currsize, 0)
+        self.assertEqual(
+            sharding_impls.device_replica_id_map.cache_info().currsize, 0)
+
+        global_idx = dist_s.devices_indices_map(global_shape)
+        global_rep = sharding_impls.device_replica_id_map(dist_s, global_shape)
+        self.assertEqual(
+            list(local_map.items()),
+            [(d, global_idx[d]) for d in dist_s._addressable_device_assignment])
+        self.assertDictEqual(
+            got, {d: (global_idx[d], global_rep[d]) for d in got})
+        for sh in dist_arr.global_shards:
+          self.assertEqual(sh.index, global_idx[sh.device])
+          self.assertEqual(sh.replica_id, global_rep[sh.device])
+
+    if jax.device_count() < 8:
+      return
+    mesh = jtu.create_mesh((2, 2, 2), ("x", "y", "z"), iota_order=True)
+    for spec, shape in [
+        (P(), ()),
+        (P("x"), (8, 4)),
+        (P(("z", "x"), "y"), (16, 6)),
+    ]:
+      with self.subTest(spec=spec, shape=shape):
+        s = jax.sharding.NamedSharding(mesh, spec)
+        shard_shape = s.shard_shape(shape)
+        bufs = [
+            jax.device_put(np.zeros(shard_shape, dtype=np.float32), d)
+            for d in s._addressable_device_assignment
+        ]
+        arr = jax.make_array_from_single_device_arrays(
+            shape, s, bufs, dtype=np.float32)
+        jax.clear_caches()
+        local_map = s.addressable_devices_indices_map(shape)
+        got = {sh.device: (sh.index, sh.replica_id)
+               for sh in arr.addressable_shards}
+        if not s.is_fully_addressable:
+          self.assertEqual(
+              jsharding.common_devices_indices_map.cache_info().currsize, 0)
+          self.assertEqual(
+              sharding_impls.device_replica_id_map.cache_info().currsize, 0)
+
+        global_idx = s.devices_indices_map(shape)
+        global_rep = sharding_impls.device_replica_id_map(s, shape)
+        self.assertEqual(
+            list(local_map.items()),
+            [(d, global_idx[d]) for d in s._addressable_device_assignment])
+        self.assertDictEqual(
+            got, {d: (global_idx[d], global_rep[d]) for d in got})
 
 
 if __name__ == "__main__":
