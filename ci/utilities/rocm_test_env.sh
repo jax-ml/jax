@@ -60,7 +60,12 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # different partitions report different bandwidth and jax.distributed.initialize
 # fails the topology fingerprint check. Remove once amd-smi is fixed.
 export XLA_PJRT_GPU_VALIDATE_TOPOLOGY=0
-export XLA_FLAGS="--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_nccl_comm_splitting=false --xla_gpu_enable_command_buffer= --xla_gpu_blas_max_algorithms=8"
+# First-time RCCL clique init on gfx950 DPX VF runners can spike past 60s when
+# comm splitting is disabled, so skewed sub-clique init can trip
+# GpuExecutable's default 10s+30s rendezvous abort (SIGABRT). Raise the
+# terminate timeout to 120s (130s total with the 10s warning), staying well
+# below faulthandler_timeout=300 so real deadlocks still fail promptly.
+export XLA_FLAGS="--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_nccl_comm_splitting=false --xla_gpu_enable_command_buffer= --xla_gpu_blas_max_algorithms=8 --xla_gpu_executable_terminate_timeout=120"
 
 # Deselected by both subsets, listed here so the two runs cannot drift apart.
 # Expanded unquoted by the callers, which is why no entry may contain a space.
