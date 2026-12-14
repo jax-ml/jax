@@ -2389,6 +2389,8 @@ jax_multiplatform_test(
     tags = ["multiaccelerator"],
     deps = [
         "//jax/experimental:layout",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",

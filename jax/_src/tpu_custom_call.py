@@ -412,9 +412,12 @@ def _compact_json_object(**kwargs: Any) -> bytes:
   ).encode("ascii")
 
 
-@tpu_custom_call_p.def_abstract_eval
-def _tpu_custom_call_abstract_eval(*_, out_avals, **__):
-  return out_avals
+@tpu_custom_call_p.def_effectful_abstract_eval
+def _tpu_custom_call_abstract_eval(*_, out_avals, has_side_effects, **__):
+  effs: set[core.effects.Effect] = set()
+  if has_side_effects == TpuSideEffectType.SIDE_EFFECTING:
+    effs.add(core.effects.custom_call_side_effect)
+  return out_avals, effs
 
 
 def _avals_to_layouts(avals) -> Sequence[Sequence[int]]:

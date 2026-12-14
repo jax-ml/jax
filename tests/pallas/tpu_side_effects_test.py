@@ -113,6 +113,44 @@ class SideEffectsTest(jtu.JaxTestCase):
     self.assertNotIn("custom_call", shlo_dataflow)
     self.assertNotIn("custom-call", hlo_dataflow)
 
+  @parameterized.parameters([False, True])
+  def test_side_effecting_dce_nested_jit(self, use_pl_kernel):
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    out_shape = jax.ShapeDtypeStruct.like(x)
+    mesh = pltpu.TensorCoreMesh(axis_name="core", num_cores=1)
+
+    for side_effect_type, expected in [
+        (pltpu.SideEffectType.PURE, False),
+        (pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING, False),
+        (pltpu.SideEffectType.SIDE_EFFECTING, True),
+        (True, True),
+    ]:
+      with self.subTest(side_effect_type=side_effect_type):
+        params = pltpu.CompilerParams(has_side_effects=side_effect_type)
+        if use_pl_kernel:
+          call = pl.kernel(
+              pltpu.sync_copy, out_type=out_shape, mesh=mesh,
+              compiler_params=params,
+          )
+        else:
+          call = pl.pallas_call(
+              pltpu.sync_copy, out_shape=out_shape, compiler_params=params,
+          )
+        inner = jax.jit(call)
+        outer = jax.jit(lambda z: (inner(z), z)[1])
+
+        lowered = outer.lower(x)
+        shlo = lowered.as_text()
+        hlo = lowered.compile().as_text()
+        if expected:
+          self.assertIn("custom_call", shlo)
+          self.assertIn("has_side_effect = true", shlo)
+          self.assertIn("custom-call", hlo)
+          self.assertIn("custom_call_has_side_effect=true", hlo)
+        else:
+          self.assertNotIn("custom_call", shlo)
+          self.assertNotIn("custom-call", hlo)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
