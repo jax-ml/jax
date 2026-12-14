@@ -847,7 +847,11 @@ class IndexingTest(jtu.JaxTestCase):
       self.assertEqual(primitives, expected)
     else:
       # May or may not contain convert_element_type.
-      self.assertIn(len(primitives), [5, 6])
+      expected_lens = [5, 6]
+      if np.iinfo(dtypes.canonicalize_dtype(dtype)).max > np.iinfo(np.int32).max:
+        # Indices wider than int32 are also clamped (min, max) before the cast.
+        expected_lens = [8]
+      self.assertIn(len(primitives), expected_lens)
       self.assertEqual(primitives[:3], [lax.lt_p, lax.add_p, lax.select_n_p])
       self.assertEqual(primitives[-2:], [lax.broadcast_in_dim_p, lax.gather_p])
 
@@ -1123,7 +1127,9 @@ class IndexingTest(jtu.JaxTestCase):
 
     # Non-scalar indices produce a gather
     jaxpr = jax.make_jaxpr(lambda x, i: x[i])(jnp.ones((4,)), jnp.array([2, 3]))
-    self.assertIn(len(jaxpr.eqns), (5, 6))  # depending on X64 mode
+    # 5 eqns, or 8 in X64 mode where int64 indices are clamped (min, max) and
+    # cast to int32.
+    self.assertIn(len(jaxpr.eqns), (5, 8))
     self.assertEqual(jaxpr.eqns[-1].primitive, lax.gather_p)
 
   def testTrivialGatherIsntGenerated(self):
@@ -1241,6 +1247,50 @@ class IndexingTest(jtu.JaxTestCase):
       self.assertArraysEqual(x2d[idx_dtype(v), 0], jnp.array(18.0))
       self.assertArraysEqual(
           x2d[jnp.array(v, dtype=idx_dtype), 0], jnp.array(18.0)
+      )
+
+  @parameterized.parameters(
+      ([2**31, 2**32, 2**32 + 3, 2**63 - 1], -1),
+      ([-(2**31) - 11, -(2**32) - 7, -(2**32) + 3, -(2**63)], 0),
+  )
+  def testSignedOutOfBoundsIndexing(self, values, clip_index):
+    # int64 indices outside the int32 range must not wrap when narrowed to
+    # int32. Signed counterpart of testUnsignedOutOfBoundsIndexing.
+    if not config.enable_x64.value:
+      self.skipTest("int64 requires x64 mode")
+    x = jnp.arange(10.0)
+    idx = jnp.array(values, dtype=np.int64)
+    expected_clip = jnp.full(len(values), x[clip_index])
+    expected_fill = jnp.full(len(values), jnp.nan)
+    expected_set_clip = x.at[clip_index].set(-1.0)
+
+    self.assertArraysEqual(x[idx], expected_clip)
+    self.assertArraysEqual(x.at[idx].get(mode="clip"), expected_clip)
+    self.assertArraysEqual(x.at[idx].get(mode="fill"), expected_fill)
+    self.assertArraysEqual(x.at[idx].set(-1.0, mode="clip"), expected_set_clip)
+    self.assertArraysEqual(x.at[idx].set(-1.0, mode="drop"), x)
+    self.assertArraysEqual(jnp.take_along_axis(x, idx, axis=0), expected_fill)
+    self.assertArraysEqual(
+        jnp.take_along_axis(x, idx, axis=0, mode="clip"), expected_clip
+    )
+    self.assertArraysEqual(
+        jnp.put_along_axis(x, idx, -1.0, axis=0, inplace=False, mode="clip"),
+        expected_set_clip,
+    )
+    self.assertArraysEqual(
+        jnp.put_along_axis(x, idx, -1.0, axis=0, inplace=False, mode="drop"), x
+    )
+    self.assertArraysEqual(jnp.take(x, idx, mode="fill"), expected_fill)
+    self.assertArraysEqual(jnp.take(x, idx, mode="clip"), expected_clip)
+
+    # Scalar signed index in 1D gather and 2D dynamic_slice
+    x2d = jnp.arange(20.0).reshape(10, 2)
+    for v in values:
+      self.assertArraysEqual(x[np.int64(v)], x[clip_index])
+      self.assertArraysEqual(x[jnp.array(v, dtype=np.int64)], x[clip_index])
+      self.assertArraysEqual(x2d[np.int64(v), 0], x2d[clip_index, 0])
+      self.assertArraysEqual(
+          x2d[jnp.array(v, dtype=np.int64), 0], x2d[clip_index, 0]
       )
 
   def testBooleanIndexingWithEmptyResult(self):
