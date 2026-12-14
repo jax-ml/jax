@@ -9331,6 +9331,37 @@ class Remat3Test(RematTest):
     self.assertIs(eqn.primitive, pe.eval_jaxpr_p)
     self.assertLen(eqn.params['call_jaxpr'].eqns, 11)  # 10 sins + inner call
 
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_remat_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    def lowered_text(collect):
+      @partial(jax.remat, policy=jax.checkpoint_policies.checkpoint_dots)
+      def body(x, w):
+        m = jnp.dot(x, x)
+        n = jnp.dot(w, w)
+        cycle = [m * n]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return jnp.sin(n) + m * n
+      g = jax.jit(jax.grad(lambda x, w: body(x, w).sum(), argnums=(0, 1)))
+      s = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+      traced = g.trace(s, s)
+      return str(traced.jaxpr), traced.lower().as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_without_gc, mlir_without_gc = lowered_text(False)
+      jaxpr_with_gc, mlir_with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(jaxpr_without_gc, jaxpr_with_gc)
+    self.assertEqual(mlir_without_gc, mlir_with_gc)
+
 
 @jtu.with_config(jax_pprint_use_color=False)
 class JaxprTest(jtu.JaxTestCase):
@@ -10392,6 +10423,69 @@ class GarbageCollectionTest(jtu.JaxTestCase):
     gc.collect()
 
     assert x_np_weakref() is None
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_auto_dce_jaxpr_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c1 = np.ones((4,), dtype=np.float32)
+    c2 = np.full((4,), 2.0, dtype=np.float32)
+    aval = core.ShapedArray((4,), jnp.float32)
+
+    def trace_once(collect):
+      def f(x):
+        cycle = [x + c1, x * 3.0]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return [jnp.sin(x + c2) + c1]
+      dbg = api_util.debug_info('test_auto_dce', f, (aval,), {})
+      wf = lu.wrap_init(f, debug_info=dbg)
+      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(wf, [aval], auto_dce=True)
+      return jaxpr, consts
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_no_gc, consts_no_gc = trace_once(False)
+      jaxpr_gc, consts_gc = trace_once(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(str(jaxpr_no_gc), str(jaxpr_gc))
+    self.assertNotIn('mul', str(jaxpr_no_gc))
+    self.assertLen(consts_no_gc, 2)
+    self.assertAllClose(consts_no_gc, consts_gc)
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_jit_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c = np.arange(4, dtype=np.float32) + 5.0
+    d = np.arange(4, dtype=np.float32) + 9.0
+
+    def lowered_text(collect):
+      def f(x):
+        t = jax.lax.convert_element_type(jnp.asarray(c), jnp.float32)
+        cycle = [t]
+        cycle.append(cycle)
+        del cycle, t
+        if collect:
+          gc.collect()
+        return x * d + c
+      s = jax.ShapeDtypeStruct((4,), jnp.float32)
+      return jax.jit(f).lower(s).as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      without_gc = lowered_text(False)
+      with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(without_gc, with_gc)
 
 
 class OverrideLoweringTest(jtu.JaxTestCase):

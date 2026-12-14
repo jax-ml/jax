@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from functools import partial
+import gc
 import itertools as it
 import math
 import operator as op
@@ -1039,6 +1040,36 @@ class ShardMapTest(jtu.JaxTestCase):
     args = np.arange(4 * 4.).reshape(4, 4),
     jtu.check_grads(g, args, 2, ['fwd'])
     jtu.check_grads(jax.jit(g), args, 2, ['fwd'])
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_grad_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    mesh = jtu.create_mesh((2,), 'x')
+
+    def lowered_text(collect):
+      def body(x, w):
+        m = jax.lax.stop_gradient(jnp.exp(x))
+        cycle = [m * w]
+        cycle.append(cycle)  # dead eqn kept alive until the gc runs
+        del cycle
+        if collect:
+          gc.collect()
+        return jnp.tanh(jnp.sin(w)) + m * w
+      f = shard_map(body, mesh=mesh, in_specs=P('x'), out_specs=P('x'))
+      g = jax.jit(jax.grad(lambda x, w: f(x, w).sum(), argnums=(0, 1)))
+      s = jax.ShapeDtypeStruct((8,), jnp.float32)
+      return g.lower(s, s).as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      without_gc = lowered_text(False)
+      with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(without_gc, with_gc)
 
   def test_linearize_basic(self):
     mesh = jtu.create_mesh((2, 2), ('x', 'y'))

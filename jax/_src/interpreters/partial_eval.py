@@ -1607,16 +1607,32 @@ class JaxprStackFrame:
     #   transitively free constant Vars.
     # * we now have equations with dangling Var references.
     # If we snapshot the Vars first we won't have this problem.
-    constvars, constvals = unzip2(self.constvar_to_val.copy().items())
+    constvar_to_val = self.constvar_to_val.copy()
     eqns = self.get_eqns()
     outvars = [t.val for t in out_tracers]
+    if self.auto_dce:
+      # Weakrefs only drop dead eqns once Python frees them, which for
+      # reference cycles depends on when the gc runs, so finish the job here.
+      live = {v for v in outvars if type(v) is Var}
+      live_eqns = []
+      for eqn in eqns[::-1]:
+        if eqn.effects or not live.isdisjoint(eqn.outvars):
+          live_eqns.append(eqn)
+          live.update(v for v in eqn.invars if type(v) is Var)
+      eqns = live_eqns[::-1]
+    # Which consts are alive, and their creation order, also depend on the gc,
+    # so keep only used consts in order of first use.
+    used = it.chain((v for e in eqns for v in e.invars), outvars)
+    consts = {v: constvar_to_val[v] for v in used
+              if type(v) is Var and v in constvar_to_val}
+    constvars, constvals = list(consts), list(consts.values())
     effs = make_jaxpr_effects(constvars, self.invars, outvars, eqns)
 
     all_vars = it.chain(constvars, self.invars, outvars)
     is_high = self.is_high or any(v.aval.is_high for v in all_vars)
 
     jaxpr = Jaxpr(constvars, self.invars, outvars, eqns, effs, debug_info, is_high)
-    return jaxpr, list(constvals)
+    return jaxpr, constvals
 
   def newvar(self, aval):
     return self.gensym(aval)
