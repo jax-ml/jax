@@ -18,6 +18,7 @@ import re
 import sys
 import unittest
 from typing import cast as type_cast
+from unittest import mock
 
 import numpy as np
 
@@ -382,6 +383,21 @@ class CacheKeyTest(jtu.JaxTestCase):
       elif os.getenv("LIBTPU_INIT_ARGS") is not None:
         del os.environ["LIBTPU_INIT_ARGS"]
       sys.argv = orig_argv
+
+  @jtu.thread_unsafe_test()  # env vars are not thread-safe
+  def test_repeated_xla_flag_order(self):
+    flag = "--xla_tpu_spmd_rng_bit_generator_unsafe"
+    flags = [f"{flag}=false", f"{flag}=true"]
+    with mock.patch.object(sys, "argv", []), mock.patch.dict(
+        os.environ, {"XLA_FLAGS": "", "LIBTPU_INIT_ARGS": " ".join(flags)}
+    ):
+      hash1 = self.get_hashed_value(cache_key._hash_xla_flags, [])
+      os.environ["LIBTPU_INIT_ARGS"] = " ".join(reversed(flags))
+      hash2 = self.get_hashed_value(cache_key._hash_xla_flags, [])
+
+    self.assertNotEqual(hash1, hash2)
+    old_hash = hashlib.sha256("".join(flags).encode()).hexdigest()
+    self.assertNotIn(old_hash, (hash1, hash2))
 
   def filled_compile_options(self):
     compile_options = xla_client.CompileOptions()

@@ -396,12 +396,23 @@ def _hash_xla_flags(hash_obj, extra_flag_prefixes: list[str]):
 
   # N.B. all XLA flags that take an argument must use '=' and not a space
   # (e.g. --xla_force_host_platform_device_count=8) (I think).
-  for flag in sorted(xla_flags):
-    if flag.split("=")[0] in xla_flags_to_exclude_from_cache_key:
+  flags_by_name = {}
+  for flag in xla_flags:
+    name = flag.partition("=")[0]
+    if name in xla_flags_to_exclude_from_cache_key:
       logger.debug("Not including XLA flag in cache key: %s", flag)
       continue
-    logger.debug("Including XLA flag in cache key: %s", flag)
-    _hash_string(hash_obj, flag)
+    flags_by_name.setdefault(name, []).append(flag)
+
+  # Preserve the existing sort order for distinct flags and input order for
+  # repeats, where the last value wins.
+  for flags in sorted(flags_by_name.values(), key=min):
+    for flag in flags:
+      logger.debug("Including XLA flag in cache key: %s", flag)
+      if len(flags) > 1:
+        # Avoid reusing old keys that ignored the order of repeated flags.
+        hash_obj.update(b"\0")
+      _hash_string(hash_obj, flag)
 
 
 def _hash_string(hash_obj, str_var):
