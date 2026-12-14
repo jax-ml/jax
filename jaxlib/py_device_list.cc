@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
-#include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "nanobind/make_iterator.h"
@@ -267,32 +266,39 @@ std::string PyDeviceList::Str() {
 nb::tuple PyDeviceList::Dump() const { return AsTuple(); }
 
 bool PyDeviceList::IsFullyAddressable() {
-  if (!is_fully_addressable_.has_value()) {
-    ProcessIndices();
-    CHECK(process_indices_.has_value());
-    if (process_indices_->empty()) {
-      is_fully_addressable_ = true;
-    } else if (process_indices_->size() > 1) {
-      is_fully_addressable_ = false;
-    } else {
-      CHECK_EQ(process_indices_->size(), 1);
-      int process_index;
-      switch (device_list_.index()) {
-        case 0: {
-          process_index = py_client_ ? py_client_->process_index() : 0;
+  if (is_fully_addressable_.has_value()) {
+    return *is_fully_addressable_;
+  }
+  bool all_addressable = true;
+  switch (device_list_.index()) {
+    case 0: {
+      const int process_index = py_client_ ? py_client_->process_index() : 0;
+      for (const xla::ifrt::Device* device :
+           std::get<0>(device_list_)->devices()) {
+        if (device->ProcessIndex() != process_index) {
+          all_addressable = false;
           break;
         }
-        case 1: {
-          process_index =
-              nb::cast<int>(std::get<1>(device_list_)[0].attr("client").attr(
-                  "process_index")());
-          break;
-        }
-        default:
-          throw nb::value_error("Unrecognized DeviceList type");
       }
-      is_fully_addressable_ = *process_indices_->begin() == process_index;
+      break;
     }
+    case 1: {
+      for (nb::handle device : std::get<1>(device_list_)) {
+        if (nb::cast<int>(device.attr("process_index")) !=
+            nb::cast<int>(device.attr("client").attr("process_index")())) {
+          all_addressable = false;
+          break;
+        }
+      }
+      break;
+    }
+    default:
+      throw nb::value_error("Unrecognized DeviceList type");
+  }
+  // Python attribute lookups in case 1 can release the GIL or suspend the self
+  // lock, allowing another caller to populate `is_fully_addressable_`.
+  if (!is_fully_addressable_.has_value()) {
+    is_fully_addressable_ = all_addressable;
   }
   return *is_fully_addressable_;
 }

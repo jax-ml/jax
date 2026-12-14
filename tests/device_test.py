@@ -86,6 +86,106 @@ class DeviceTest(jtu.JaxTestCase):
     self.assertTrue(dl.is_fully_addressable)
     self.assertEqual(dl.addressable_device_list, dl)
 
+  def test_device_list_is_fully_addressable(self):
+    self.assertTrue(
+        xc.DeviceList(tuple(jax.local_devices())).is_fully_addressable
+    )
+
+    class FakeClient:
+
+      def __init__(self, pid):
+        self._pid = pid
+
+      def process_index(self):
+        return self._pid
+
+    class FakeDevice:
+
+      def __init__(self, client, pid):
+        self.client = client
+        self.process_index = pid
+
+    c0, c2 = FakeClient(0), FakeClient(2)
+    self.assertTrue(
+        xc.DeviceList(
+            (FakeDevice(c0, 0), FakeDevice(c0, 0))
+        ).is_fully_addressable
+    )
+    self.assertTrue(
+        xc.DeviceList(
+            (FakeDevice(c2, 2), FakeDevice(c2, 2))
+        ).is_fully_addressable
+    )
+    self.assertFalse(
+        xc.DeviceList(
+            (FakeDevice(c0, 1), FakeDevice(c0, 1))
+        ).is_fully_addressable
+    )
+    for pids in ((0, 1), (1, 0)):
+      dl = xc.DeviceList(tuple(FakeDevice(c0, p) for p in pids))
+      self.assertFalse(dl.is_fully_addressable)
+      self.assertEqual(dl.process_indices, {0, 1})
+
+    if jaxlib_extension_version >= 540:
+
+      class UnreachedDevice:
+        client = c0
+
+        @property
+        def process_index(self):
+          raise AssertionError('expected short-circuit before trailing device')
+
+      self.assertFalse(
+          xc.DeviceList(
+              (FakeDevice(c0, 0), FakeDevice(c0, 1), UnreachedDevice())
+          ).is_fully_addressable
+      )
+      d0, d2_local, d2_remote = (
+          FakeDevice(c0, 0),
+          FakeDevice(c2, 2),
+          FakeDevice(c2, 0),
+      )
+      dl_mixed_local = xc.DeviceList((d0, d2_local))
+      self.assertTrue(dl_mixed_local.is_fully_addressable)
+      self.assertIs(dl_mixed_local.addressable_device_list, dl_mixed_local)
+      self.assertEqual(dl_mixed_local.process_indices, {0, 2})
+      dl_mixed_remote = xc.DeviceList((d0, d2_remote))
+      self.assertFalse(dl_mixed_remote.is_fully_addressable)
+      self.assertEqual(tuple(dl_mixed_remote.addressable_device_list), (d0,))
+
+    if jaxlib_extension_version >= 537:
+      entered, proceed = threading.Event(), threading.Event()
+      block = True
+
+      class BlockingDevice:
+        client = c0
+
+        def __init__(self, pid):
+          self._pid = pid
+
+        @property
+        def process_index(self):
+          nonlocal block
+          if self._pid == 1 and block:
+            block = False
+            entered.set()
+            proceed.wait()
+          return self._pid
+
+      dl = xc.DeviceList((BlockingDevice(0), BlockingDevice(1)))
+      results = []
+      t = threading.Thread(
+          target=lambda: results.append(dl.is_fully_addressable)
+      )
+      t.start()
+      self.assertTrue(entered.wait(timeout=5.0))
+      try:
+        self.assertFalse(dl.is_fully_addressable)
+      finally:
+        proceed.set()
+        t.join()
+      self.assertEqual(results, [False])
+
   @absltest.skipIf(
       jaxlib_extension_version < 537,
       'Requires jaxlib_extension_version >= 537',
@@ -96,6 +196,7 @@ class DeviceTest(jtu.JaxTestCase):
     block = True
 
     class FakeDevice:
+      client = jax.devices()[0].client
 
       def __init__(self, pid):
         self.pid = pid
