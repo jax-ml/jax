@@ -37,6 +37,7 @@ from jax import lax
 from jax import sharding
 from jax._src import config
 from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lib.mlir import ir
@@ -4213,11 +4214,14 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
   def test_ref_union_deprecated_alias(self):
     if self.is_wg_semantics():
       self.skipTest("Does not depend on lowering semantics.")
+    msg = "jax.pallas.mosaic_gpu.RefUnion is deprecated"
     for mod in (jax.pallas.mosaic_gpu, jax.experimental.pallas.mosaic_gpu):
-      with self.assertWarnsRegex(
-          DeprecationWarning, "jax.pallas.mosaic_gpu.RefUnion is deprecated"
-      ):
-        self.assertIs(mod.RefUnion, pl.RefUnion)
+      if deprecations.is_accelerated_attribute(mod, "RefUnion"):
+        with self.assertRaisesRegex(AttributeError, msg):
+          _ = mod.RefUnion
+      else:
+        with self.assertWarnsRegex(DeprecationWarning, msg):
+          self.assertIs(mod.RefUnion, pl.RefUnion)
 
   @parameterized.parameters(
       ("assign", "can't be assigned to"),
