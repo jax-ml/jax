@@ -102,6 +102,10 @@ def linearize_subtrace_2(f: Callable, is_vjp: bool,
   out_tangents = tuple(t for t, nz in zip(out_tangents, nzs_out) if nz)
   out_tangents = map(partial(tangent_trace.to_jaxpr_tracer, source_info=source_info), out_tangents)
   jaxpr, consts = tangent_trace.to_jaxpr(out_tangents, debug_info.with_unknown_names(), source_info)
+  # Drop unused consts now. Which dead consts and equations are still alive
+  # here depends on when the garbage collector ran, and that would otherwise
+  # leak into the order of the residuals.
+  jaxpr, consts = _dce_consts(jaxpr, consts)
   which_env = [(isinstance(c, pe.DynamicJaxprTracer) and
                 getattr(c._trace, 'tag', None) is tag) for c in consts]
   jaxpr = pe.move_envvars(jaxpr, tuple(which_env))
@@ -227,7 +231,27 @@ def _dce_consts(jaxpr, consts):
   jaxpr, used_inputs = pe.dce_jaxpr(
       jaxpr, [True] * len(jaxpr.outvars),
       [False] * len(consts) + [True] * (len(jaxpr.invars) - len(consts)))
-  return jaxpr, [c for c, used in zip(consts, used_inputs[:len(consts)]) if used]
+  consts = [c for c, used in zip(consts, used_inputs[:len(consts)]) if used]
+  # Const tracers are created on first use, including by equations that are
+  # dead but not yet collected, so creation order depends on when the garbage
+  # collector ran. Reorder by first use in the DCE'd jaxpr instead.
+  n = len(consts)
+  pos = {v: i for i, v in enumerate(jaxpr.invars[:n])}
+  order: list[int] = []
+  seen: set[int] = set()
+  def visit(v):
+    i = pos.get(v) if type(v) is core.Var else None
+    if i is not None and i not in seen:
+      seen.add(i)
+      order.append(i)
+  for eqn in jaxpr.eqns:
+    for v in eqn.invars:
+      visit(v)
+  for v in jaxpr.outvars:
+    visit(v)
+  order += [i for i in range(n) if i not in seen]
+  invars = [jaxpr.invars[i] for i in order] + list(jaxpr.invars[n:])
+  return jaxpr.replace(invars=invars), [consts[i] for i in order]
 
 def _strip_tracer(tracer_type, tag, x):
    if isinstance(x, tracer_type) and x._trace.tag is tag:
