@@ -623,7 +623,7 @@ class JVPTrace(Trace):
     nz_tangents_in = [t for z, t in zip(in_zeros, tangents_in) if not z]
     with core.set_current_trace(self.parent_trace):
       tangents_out = custom_lin_p.bind(
-          *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
+          *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd.call_wrapped(),
           out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
     return map(partial(maybe_jvp_tracer, self), primals_out, tangents_out)
 
@@ -813,7 +813,7 @@ class LinearizeTrace(Trace):
     nz_tangents_in = [t for z, t in zip(in_zeros, tangents_in) if not z]
     with core.set_current_trace(self.tangent_trace):
       tangents_out = custom_lin_p.bind(
-          *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
+          *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd.call_wrapped(),
           out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
     tangent_nzs_out = [type(t) is not Zero for t in tangents_out]
     return map(partial(maybe_linearize_tracer, self), primals_out, tangent_nzs_out, tangents_out)

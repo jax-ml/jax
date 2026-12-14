@@ -877,19 +877,26 @@ class custom_vjp[ReturnValue]:
       _check_for_aliased_refs(self.fun, (), debug_fun, dyn_args)
       f_ = _check_primal_refs(f_)
     flat_fun, out_type = _flatten_fun_nokwargs(f_, in_tree)
-    flat_fwd, out_trees = _flatten_fwd(
-        fwd_, self.symbolic_zeros, debug_fun, debug_fwd, in_tree, out_type)
-    if self.with_accums:
-      bwd_ = self.bwd
-      if self.nondiff_argnums:
-        bwd_ = partial(self.bwd, *[args[i] for i in self.nondiff_argnums])
-      flat_bwd = lu.wrap_init(
-          _FlatBwdWithAccums(bwd_, in_tree, in_avals, out_trees,
-                             self.symbolic_zeros),
-          debug_info=debug_bwd)
-    else:
-      flat_bwd = _flatten_bwd(bwd, in_tree, in_avals, out_trees, self.fun,
-                              self.symbolic_zeros, self.with_logs)
+    symbolic_zeros, with_logs = self.symbolic_zeros, self.with_logs
+    primal, with_accums = self.fun, self.with_accums
+    bwd_ = self.bwd
+    if with_accums and self.nondiff_argnums:
+      bwd_ = partial(self.bwd, *[args[i] for i in self.nondiff_argnums])
+
+    def make_rules():
+      flat_fwd, trees = _flatten_fwd(
+          fwd_, symbolic_zeros, debug_fun, debug_fwd, in_tree, out_type)
+      if with_accums:
+        rule = lu.wrap_init(
+            _FlatBwdWithAccums(bwd_, in_tree, in_avals, trees, symbolic_zeros),
+            debug_info=debug_bwd)
+      else:
+        rule = _flatten_bwd(bwd, in_tree, in_avals, trees, primal,
+                            symbolic_zeros, with_logs)
+      return flat_fwd, lu.wrap_init(lambda: rule, debug_info=debug_bwd), trees
+
+    flat_fwd, flat_bwd, trees = make_rules()
+    out_trees = pe.CustomVJPTrees(trees, make_rules)
     out_flat = custom_vjp_call_p.bind(*args_flat, subfuns=(flat_fun, flat_fwd, flat_bwd),
                                       out_trees=out_trees,
                                       symbolic_zeros=self.symbolic_zeros)
@@ -1208,27 +1215,39 @@ class CustomVJPCallPrimitive(core.Primitive):
     fwd_jaxpr_thunk = new_params.pop('fwd_jaxpr_thunk')
     fun = lu.wrap_init(core.jaxpr_as_fun(call_jaxpr),
                        debug_info=call_jaxpr.debug_info)
-    fwd = lift_fwd(num_consts, fwd_jaxpr_thunk)
     const_avals, _ = split_list(call_jaxpr.in_avals, [num_consts])
-    bwd = _handle_consts_in_bwd(new_params.pop('bwd'), const_avals)
+    debug_bwd = new_params.pop('bwd').debug_info
+
+    def make_rules():
+      fwd, bwd, trees = lift_fwd(num_consts, fwd_jaxpr_thunk, debug_bwd)
+      return fwd, _handle_consts_in_bwd(bwd, const_avals), trees
+
+    fwd, bwd, trees = make_rules()
+    new_params['out_trees'] = pe.CustomVJPTrees(trees, make_rules)
     new_params['subfuns'] = (fun, fwd, bwd)
     return new_params
 
-def lift_fwd(num_consts: int, fwd_jaxpr_thunk: lu.WrappedFun) -> lu.WrappedFun:
-  def fwd(*args):
+def lift_fwd(num_consts: int, fwd_jaxpr_thunk: lu.WrappedFun, debug_bwd):
+  @lu.transformation_with_aux2
+  def fwd(f, store, *args):
     vals, nonzeros = args[::2], args[1::2]
     assert len(vals) == len(nonzeros)
     _, primals = split_list(vals, [num_consts])
     const_nonzeros, in_nonzeros = split_list(nonzeros, [num_consts])
     if any(const_nonzeros): raise ad.CustomVJPException()
-    fwd_jaxpr, fwd_consts = fwd_jaxpr_thunk.call_wrapped(*in_nonzeros)
+    fwd_jaxpr, fwd_consts, trees, bwd = f(*in_nonzeros)
+    store.store((trees, bwd))
     return core.eval_jaxpr(fwd_jaxpr, fwd_consts, *primals)
-  return lu.wrap_init(fwd, debug_info=fwd_jaxpr_thunk.debug_info)
+  fwd_, aux = fwd(fwd_jaxpr_thunk)
+  bwd = lu.wrap_init(lambda: aux()[1], debug_info=debug_bwd)
+  return fwd_, bwd, lambda: aux()[0]
 
 def _handle_consts_in_bwd(bwd: lu.WrappedFun, const_avals) -> lu.WrappedFun:
   return prepend_input_cts(bwd, tuple(Zero(a) for a in const_avals))
 
-def prepend_input_cts(bwd: lu.WrappedFun, cts: tuple) -> lu.WrappedFun:
+@lu.transformation2
+def prepend_input_cts(f, cts):
+  bwd = f()
   if not bwd.transforms and isinstance(bwd.f, ad.CustomBwdWithAccums):
     return lu.wrap_init(_PrependCtsBwdWithAccums(bwd.f, cts),
                         debug_info=bwd.debug_info)
@@ -1275,8 +1294,6 @@ def _custom_vjp_call_dce(
     return [False] * len(eqn.invars), None
   call_jaxpr: core.Jaxpr = eqn.params["call_jaxpr"]
   fwd_jaxpr_thunk = eqn.params["fwd_jaxpr_thunk"]
-  bwd: lu.WrappedFun = eqn.params["bwd"]
-  out_trees: Callable[[], tuple[PyTreeDef, PyTreeDef, list[int | None]]] = eqn.params["out_trees"]
   dce_call_jaxpr: core.Jaxpr
   used_ins: Sequence[bool]
   dce_call_jaxpr, used_ins = _cached_closed_call_dce_instantiate(
@@ -1286,17 +1303,18 @@ def _custom_vjp_call_dce(
   @partial(lu.wrap_init, debug_info=fwd_jaxpr_thunk.debug_info)
   @pe._memoize
   def dce_fwd_jaxpr_thunk(*zeros):
-    fwd_jaxpr_, fwd_consts_ = fwd_jaxpr_thunk.call_wrapped(*zeros)
+    fwd_jaxpr_, fwd_consts_, trees, rule = fwd_jaxpr_thunk.call_wrapped(*zeros)
     fwd_jaxpr = fwd_jaxpr_.with_consts(fwd_consts_)
-    _, res_tree, fwds = out_trees()
+    _, res_tree, fwds = trees
     num_res_out = res_tree.num_leaves - sum(f is not None for f in fwds)
     dce_fwd_jaxpr, _ = _cached_closed_call_dce_instantiate(
         fwd_jaxpr, (True,) * num_res_out + tuple(used_outs))
-    return dce_fwd_jaxpr, dce_fwd_jaxpr.consts
+    bwd_ = dce_bwd(rule, res_tree.num_leaves)
+    return dce_fwd_jaxpr, dce_fwd_jaxpr.consts, trees, bwd_
 
-  def dce_bwd(*args):
-    _, res_tree, _ = out_trees()
-    res, cts = split_list(args, [res_tree.num_leaves])
+  @lu.transformation2
+  def dce_bwd(f, num_res, *args):
+    res, cts = split_list(args, [num_res])
     cts_ = iter(cts)
     all_cts = []
     for used, aval in zip(used_outs, call_jaxpr.out_avals):
@@ -1305,16 +1323,13 @@ def _custom_vjp_call_dce(
       else:
         all_cts.append(SymbolicZero(aval.to_ct_aval()))
     assert next(cts_, None) is None
-    return bwd.call_wrapped(*res, *all_cts)
+    return f(*res, *all_cts)
 
-  dce_bwd_wrapped = lu.wrap_init(dce_bwd,
-                                 debug_info=bwd.debug_info)
   outvars = [v for used, v in zip(used_outs, eqn.outvars) if used]
   new_params = dict(
       eqn.params,
       call_jaxpr=dce_call_jaxpr,
       fwd_jaxpr_thunk=dce_fwd_jaxpr_thunk,
-      bwd=dce_bwd_wrapped,
   )
   new_eqn = pe.new_jaxpr_eqn(
       eqn.invars, outvars, eqn.primitive, new_params,

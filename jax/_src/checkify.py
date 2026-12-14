@@ -1168,17 +1168,20 @@ def custom_vjp_call_rule(ctx: CheckifyContext, in_err, enabled_errors, *in_vals,
   checkified_fun, fun_metadata = _flatten_and_get_error_metadata_thunk(
       checkified_fun)
 
-  fwd = custom_derivatives.lift_fwd(num_consts, fwd_jaxpr_thunk)
-  def checkified_fwd(*args):
-    # TODO(lenamartens, sharadmv): why not checkify here?
-    return fwd.call_wrapped(*args[2 * num_errs:])  # drop the errs' (val, nz)s
+  def make_checkified_rules():
+    fwd, bwd_, trees = custom_derivatives.lift_fwd(
+        num_consts, fwd_jaxpr_thunk, bwd.debug_info)
+    def checkified_fwd(*args):
+      # TODO(lenamartens, sharadmv): why not checkify here?
+      return fwd.call_wrapped(*args[2 * num_errs:])  # drop the errs' (val, nz)s
+    wrapped = lu.wrap_init(checkified_fwd, debug_info=fwd_jaxpr_thunk.debug_info)
+    bwd_ = custom_derivatives.prepend_input_cts(
+        bwd_, (None,) * (num_errs + num_consts))
+    fwd_, out_tree = flatten_fun_output(wrapped)
+    return fwd_, bwd_, trees, out_tree
 
-  # TODO(necula): the fwd result_paths are not quite the same as fun_jaxpr
-  checkified_fwd_wrapped = lu.wrap_init(checkified_fwd,
-                                        debug_info=fwd_jaxpr_thunk.debug_info)
-  bwd_ = custom_derivatives.prepend_input_cts(
-      bwd, (None,) * (num_errs + num_consts))
-  checkified_fwd_wrapped, fwd_out_tree = flatten_fun_output(checkified_fwd_wrapped)
+  checkified_fwd_wrapped, bwd_, trees, fwd_out_tree = make_checkified_rules()
+  out_trees = pe.CustomVJPTrees(trees, lambda: make_checkified_rules()[:3])
   all_outs = custom_derivatives.custom_vjp_call_p.bind(
       *err_vals, *in_vals, out_trees=out_trees, symbolic_zeros=symbolic_zeros,
       subfuns=(checkified_fun, checkified_fwd_wrapped, bwd_))

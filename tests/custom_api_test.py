@@ -3642,6 +3642,46 @@ class CustomVJPTest(jtu.JaxTestCase):
     _ = jax.vjp(f_, 2., 3.)
     _ = jax.vjp(lambda x: f_(x, 3.), 2.)  # don't crash!
 
+  @parameterized.named_parameters(('jit', jax.jit), ('remat', jax.checkpoint))
+  def test_symbolic_zeros_residuals_per_call(self, transform):
+    # https://github.com/jax-ml/jax/issues/43434
+    @jax.custom_vjp
+    def mul(x, w):
+      return x * w
+
+    def fwd(x, w):
+      return x.value * w.value, (w.value, x.value if w.perturbed else None)
+
+    def bwd(res, g):
+      w, x = res
+      return g * w, None if x is None else g * x
+
+    mul.defvjp(fwd, bwd, symbolic_zeros=True)
+    f = transform(mul)
+    self.assertAllClose(jax.grad(lambda x, w: f(f(x, w), 5.), (0, 1))(3., 2.),
+                        (10., 15.), check_dtypes=False)
+
+  def test_symbolic_zeros_reuse_pullback(self):
+    @jax.tree_util.register_static
+    class Trainable(int): pass
+
+    @jax.custom_vjp
+    def mul(x, w):
+      return x * w
+
+    def fwd(x, w):
+      return x.value * w.value, (x.value, w.value, Trainable(w.perturbed))
+
+    def bwd(res, g):
+      x, w, trainable = res
+      return g * w, g * x if trainable else None
+
+    mul.defvjp(fwd, bwd, symbolic_zeros=True)
+    f = jax.jit(mul)
+    _, pullback = jax.vjp(f, 3., 2.)
+    self.assertAllClose(jax.grad(f)(3., 2.), 2., check_dtypes=False)
+    self.assertAllClose(pullback(1.), (2., 3.), check_dtypes=False)
+
   def test_no_retracing_per_call_site(self):
     @jax.custom_vjp
     def f(x):

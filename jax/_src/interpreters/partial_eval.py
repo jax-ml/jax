@@ -113,6 +113,17 @@ class EffectHandle:
   parents : list[Tracer]
   recipe : JaxprEqnRecipe
 
+@dataclass(frozen=True, slots=True)
+class CustomVJPTrees:
+  # Each forward trace owns its stores. Simultaneous traces with different
+  # symbolic zeros must never reset or populate each other's residuals.
+  trees: Callable[[], tuple[PyTreeDef, PyTreeDef, list[int | None]]]
+  fresh: Callable[[], tuple[lu.WrappedFun, lu.WrappedFun, Callable]]
+
+  def __call__(self):
+    return self.trees()
+
+
 class JaxprTrace(Trace):
 
   def __init__(self, parent_trace:Trace, name_stack: source_info_util.NameStack, tag:TraceTag):
@@ -285,9 +296,10 @@ class JaxprTrace(Trace):
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
     @_memoize
     def fwd_jaxpr_thunk(*zeros):
-      fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
+      fwd_, bwd_, trees = out_trees.fresh()
+      fwd_ = _interleave_fun(fwd_.with_unknown_names(), zeros)
       fwd_jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals)
-      return fwd_jaxpr, consts
+      return fwd_jaxpr, consts, trees(), bwd_.call_wrapped()
 
     name_stack = self._current_truncated_name_stack()
     source = source_info_util.current().replace(name_stack=name_stack)
@@ -1899,7 +1911,7 @@ class DynamicJaxprTrace(core.Trace):
   def process_custom_vjp_call(self, prim: core.Primitive,
                               fun: lu.WrappedFun,
                               fwd: lu.WrappedFun, bwd: lu.WrappedFun, tracers, /, *,
-                              out_trees: Callable[[], tuple[PyTreeDef, PyTreeDef, list[int | None]]],
+                              out_trees: CustomVJPTrees,
                               symbolic_zeros: bool):
     if self.requires_low:
       with core.set_current_trace(self):
@@ -1925,18 +1937,15 @@ class DynamicJaxprTrace(core.Trace):
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
     @_memoize
     def fwd_jaxpr_from_zeros(*zeros):
-      for store in fwd.stores: store and store.reset()
-      fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
+      fwd_, bwd_, trees = out_trees.fresh()
+      fwd_ = _interleave_fun(fwd_.with_unknown_names(), zeros)
       jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
       for c in consts:
         if isinstance(c, DynamicJaxprTracer) and c._trace is self:
           raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
-      return jaxpr, consts
-
-    def out_trees_():
-      out_tree, res_tree, input_fwds = out_trees()
+      out_tree, res_tree, input_fwds = trees()
       input_fwds = [f if f is None else f + num_consts for f in input_fwds]
-      return out_tree, res_tree, input_fwds
+      return jaxpr, consts, (out_tree, res_tree, input_fwds), bwd_.call_wrapped()
 
     const_tracers = map(to_jaxpr_tracer, consts)
     return self.emit_eqn(
@@ -1944,7 +1953,7 @@ class DynamicJaxprTrace(core.Trace):
         dict(call_jaxpr=closed_fun_jaxpr,
              fwd_jaxpr_thunk=fwd_jaxpr_from_zeros,
              num_consts=num_consts,
-             bwd=bwd, out_trees=out_trees_,
+             bwd=bwd, out_trees=out_trees,
              symbolic_zeros=symbolic_zeros),
         core.positional_effects(closed_fun_jaxpr),
         source_info=source_info)

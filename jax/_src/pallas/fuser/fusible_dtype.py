@@ -423,10 +423,18 @@ def _custom_vjp_call_physicalize_rule(
   new_jaxpr = physicalize_closed_jaxpr(call_jaxpr)
   fun = lu.wrap_init(core.jaxpr_as_fun(new_jaxpr),
                      debug_info=call_jaxpr.debug_info)
-  fwd = custom_derivatives.lift_fwd(num_consts, fwd_jaxpr_thunk)
-  fwd_physicalized = _physicalize_transform(fwd)
   const_avals, _ = util.split_list(new_jaxpr.in_avals, [num_consts])
-  bwd_physicalized = _physicalize_transform_bwd(bwd, const_avals)
+
+  def make_rules():
+    fwd, bwd_, trees = custom_derivatives.lift_fwd(
+        num_consts, fwd_jaxpr_thunk, bwd.debug_info)
+    bwd_physicalized = lu.wrap_init(
+        lambda: _physicalize_transform_bwd(bwd_.call_wrapped(), const_avals),
+        debug_info=bwd.debug_info)
+    return _physicalize_transform(fwd), bwd_physicalized, trees
+
+  fwd_physicalized, bwd_physicalized, trees = make_rules()
+  kwargs['out_trees'] = pe.CustomVJPTrees(trees, make_rules)
   kwargs['subfuns'] = (fun, fwd_physicalized, bwd_physicalized)
   return custom_derivatives.custom_vjp_call_p.bind(*args, **kwargs)
 

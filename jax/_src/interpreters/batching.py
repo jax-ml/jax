@@ -296,20 +296,35 @@ class BatchTrace(Trace):
     fwd_in_dims = [d for in_dim in in_dims for d in [in_dim, None]]
 
     fun, out_dims1 = batch_subtrace(fun, self.tag, self.axis_data, in_dims)
-    fwd, out_dims2 = batch_subtrace(fwd, self.tag, self.axis_data, fwd_in_dims)
+    tag, axis_data, name = self.tag, self.axis_data, fun.debug_info.func_name
 
-    def bwd_in_dims():
-      _, _, input_fwds = out_trees()
-      pruned_dims = iter(out_dims2())
-      full_dims = [next(pruned_dims) if f is None else in_dims[f] for f in input_fwds]
-      return [*full_dims, *pruned_dims]
+    def batch_rules(fwd, bwd, trees):
+      fwd, dims = batch_subtrace(fwd, tag, axis_data, fwd_in_dims)
 
-    bwd = batch_custom_vjp_bwd(bwd, self.tag, self.axis_data, bwd_in_dims, in_dims,
-                               lambda: len(out_trees()[2]), fun.debug_info.func_name)
+      def bwd_in_dims():
+        _, _, input_fwds = trees()
+        pruned_dims = iter(dims())
+        full_dims = [next(pruned_dims) if i is None else in_dims[i] for i in input_fwds]
+        return [*full_dims, *pruned_dims]
+
+      @lu.transformation2
+      def batch_bwd(f):
+        return batch_custom_vjp_bwd(
+            f(), tag, axis_data, bwd_in_dims, in_dims,
+            lambda: len(trees()[2]), name)
+      return fwd, batch_bwd(bwd), dims
+
+    def make_rules():
+      fwd_, bwd_, trees = out_trees.fresh()
+      fwd_, bwd_, _ = batch_rules(fwd_, bwd_, trees)
+      return fwd_, bwd_, trees
+
+    fwd, bwd, out_dims2 = batch_rules(fwd, bwd, out_trees)
+    batched_trees = pe.CustomVJPTrees(out_trees, make_rules)
     avals = tuple(core.typeof(x) for x in in_vals)
     out_vals = prim.bind_with_trace(self.parent_trace,
                                     tuple(in_vals), avals,
-                                    dict(subfuns=(fun, fwd, bwd), out_trees=out_trees, symbolic_zeros=symbolic_zeros))
+                                    dict(subfuns=(fun, fwd, bwd), out_trees=batched_trees, symbolic_zeros=symbolic_zeros))
     fst, out_dims = lu.merge_linear_aux(out_dims1, out_dims2)
     if not fst:
       _, res_tree, input_fwds = out_trees()
