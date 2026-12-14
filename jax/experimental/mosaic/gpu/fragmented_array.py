@@ -4292,6 +4292,55 @@ class FragmentedArray:
     )
     fa.store_untiled(ref)
 
+  def fetch_scalar_atomic(
+      self,
+      ref: ir.Value,
+      atomic: Literal["add", "max", "min", "and", "or", "xor"],
+      *,
+      scope: utils.ThreadSubset = utils.ThreadSubset.WARPGROUP,
+      scratch: ir.Value,
+  ) -> FragmentedArray:
+    """Atomically updates `ref`; returns old value via 8B/WG SMEM `scratch`."""
+    if not isinstance(self.layout, WGSplatFragLayout) or math.prod(self.shape) != 1:
+      raise NotImplementedError("Requires a single-element splat layout")
+    elem_ty = self.mlir_dtype
+    ref_ty = ir.MemRefType(ref.type)
+    if math.prod(ref_ty.shape) != 1 or ref_ty.element_type != elem_ty:
+      raise ValueError(f"Expected 1-element {elem_ty} memref, got {ref_ty}")
+    if scope != utils.ThreadSubset.WARPGROUP:
+      raise NotImplementedError(f"Unsupported scope: {scope}")
+    if not utils.is_smem_ref(scratch):
+      raise ValueError(f"Expected SMEM scratch memref, got {scratch.type}")
+    if isinstance(elem_ty, ir.F32Type) and atomic == "add":
+      ptx_type = "f32"
+    elif isinstance(elem_ty, ir.IntegerType) and elem_ty.width in (32, 64):
+      # PTX has no atom.add.s64; unsigned u64 addition is identical.
+      is_s = self.is_signed and not (atomic == "add" and elem_ty.width == 64)
+      prefix = "b" if atomic in ("and", "or", "xor") else ("s" if is_s else "u")
+      ptx_type = f"{prefix}{elem_ty.width}"
+    else:
+      raise NotImplementedError(f"Unsupported scalar atomic: {atomic} on {elem_ty}")
+    base_ptr = utils.memref_ptr(ref)
+    if not (is_smem := utils.is_smem_ref(ref)):
+      if base_ptr.type.address_space == 0:
+        base_ptr = llvm.addrspacecast(llvm.PointerType.get(1), base_ptr)
+      elif base_ptr.type.address_space != 1:
+        raise ValueError(f"Unsupported address space: {base_ptr.type.address_space}")
+    scope_space = "cta.shared::cta" if is_smem else "gpu.global"
+    slot_ptr = utils.getelementptr(
+        utils.memref_ptr(scratch), [utils.warpgroup_idx()], ir.IntegerType.get_signless(64)
+    )
+    with utils.when(utils.single_thread_predicate(scope)):
+      old_val = utils.inline_ptx(
+          f"atom.relaxed.{scope_space}.{atomic}.{ptx_type} $0, [$1], $2;",
+          base_ptr, self.registers.flat[0], result_types=elem_ty, has_side_effects=True,
+      )
+      llvm.store(old_val, slot_ptr, alignment=8)
+    utils.warpgroup_barrier()
+    result = llvm.load(elem_ty, slot_ptr, alignment=8)
+    utils.warpgroup_barrier()  # Finish reads before slot reuse.
+    return FragmentedArray.splat(result, self.shape, is_signed=self.is_signed)
+
   def store_tiled_async(
       self,
       ref: ir.Value,

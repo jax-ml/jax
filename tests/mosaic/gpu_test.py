@@ -965,6 +965,27 @@ class WGMMALayoutTest(TestCase):
     )(inp)
     np.testing.assert_array_equal(result, expected)
 
+  @parameterized.parameters(jnp.int32, jnp.uint32, jnp.int64, jnp.uint64, jnp.float32)
+  def test_fetch_scalar_atomic(self, dtype):
+    if dtype in (jnp.int64, jnp.uint64) and not config.enable_x64.value:
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+    def kernel(_, counter, out, smem):
+      old = mgpu.FragmentedArray.splat(
+          c(3, dtype_to_ir_type(dtype)), (), is_signed=is_signed(dtype)
+      ).fetch_scalar_atomic(counter, "add", scratch=smem)
+      memref.store(old.registers.item(), out, [gpu.thread_id(gpu.Dimension.x)])
+    init = jnp.asarray(10, dtype=dtype)
+    olds, final = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (256, 1, 1), (), jax.ShapeDtypeStruct((256,), dtype),
+        jax.ShapeDtypeStruct((2, 2), jnp.int32), inout_shape=init,
+    )(init)
+    olds = olds.reshape(2, 128)
+    np.testing.assert_array_equal(final, dtype(16))
+    np.testing.assert_array_equal(
+        olds[np.argsort(olds[:, 0])],
+        np.full((2, 128), [[10], [13]], dtype=dtype),
+    )
+
   @parameterized.product(
       dtype=[jnp.float8_e5m2fnuz, jnp.float8_e5m2, jnp.float8_e4m3b11fnuz,
              jnp.float8_e4m3fn, jnp.float8_e4m3fnuz],
