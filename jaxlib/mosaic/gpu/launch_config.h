@@ -113,4 +113,20 @@ struct MosaicKernelSpec {
 }  // namespace gpu
 }  // namespace mosaic
 
+extern "C" {
+
+// Populates `cfg` from the JIT'd host function's kernel launch arguments.
+// Defined alongside MosaicKernelSpec (in the same DSO as custom_call) so
+// heap allocations and deallocations stay inside one static libc++ instance.
+void mosaic_gpu_build_kernel_spec(mosaic::gpu::MosaicKernelSpec* cfg,
+                                  uint32_t grid_x, uint32_t grid_y,
+                                  uint32_t grid_z, uint32_t cluster_x,
+                                  uint32_t cluster_y, uint32_t cluster_z,
+                                  uint32_t block_x, uint32_t block_y,
+                                  uint32_t block_z, uint32_t smem_bytes,
+                                  int32_t uses_pdl, int32_t num_args,
+                                  void** arg_ptrs, const int32_t* arg_bytes);
+
+}  // extern "C"
+
 #endif  // THIRD_PARTY_PY_JAX_JAXLIB_MOSAIC_GPU_LAUNCH_CONFIG_H_

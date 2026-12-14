@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/ffi/api/ffi.h"
 #include "xla/ffi/ffi_interop.h"
 #include "xla/ffi/ffi_registry.h"
+#include "xla/pjrt/host_callback.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/dlpack_types.h"
 #include "xla/python/nb_numpy.h"
@@ -444,6 +445,89 @@ nb::tuple PyFfiAnyBuffer::DLPackDevice() const {
   return nb::make_tuple(static_cast<int32_t>(device_type_), device_ordinal_);
 }
 
+// GPU buffer callback FFI handlers live in _jax (rather than the GPU plugin
+// extensions) so they execute in the same .so and nanobind internals where
+// PyFfiContext and PyFfiAnyBuffer are registered. They only depend on DLPack
+// device enums and the C XLA_FFI_Api.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonCudaCallback, (XlaBufferCallback<kDLCUDA>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonCudaCallbackCmdBuffer, (XlaBufferCallback<kDLCUDA>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets(),
+    {ffi::Traits::kCmdBufferCompatible});
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonRocmCallback, (XlaBufferCallback<kDLROCM>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonRocmCallbackCmdBuffer, (XlaBufferCallback<kDLROCM>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets(),
+    {ffi::Traits::kCmdBufferCompatible});
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonOneapiCallback, (XlaBufferCallback<kDLOneAPI>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    kXlaBufferPythonOneapiCallbackCmdBuffer, (XlaBufferCallback<kDLOneAPI>),
+    ffi::Ffi::Bind()
+        .Ctx<ffi::Context>()
+        .Ctx<ffi::DeviceOrdinal>()
+        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+        .Attr<uint64_t>("index")
+        .RemainingArgs()
+        .RemainingRets(),
+    {ffi::Traits::kCmdBufferCompatible});
+
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "xla_buffer_python_gpu_callback",
+                         "CUDA", kXlaBufferPythonCudaCallback);
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                         "xla_buffer_python_gpu_callback_cmd_buffer", "CUDA",
+                         kXlaBufferPythonCudaCallbackCmdBuffer);
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "xla_buffer_python_gpu_callback",
+                         "ROCM", kXlaBufferPythonRocmCallback);
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                         "xla_buffer_python_gpu_callback_cmd_buffer", "ROCM",
+                         kXlaBufferPythonRocmCallbackCmdBuffer);
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "xla_buffer_python_gpu_callback",
+                         "ONEAPI", kXlaBufferPythonOneapiCallback);
+XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                         "xla_buffer_python_gpu_callback_cmd_buffer", "ONEAPI",
+                         kXlaBufferPythonOneapiCallbackCmdBuffer);
+
 void RegisterFfiApis(nb::module_& m) {
   nb::module_ ffi_module =
       m.def_submodule("ffi", "Python bindings for the XLA FFI.");
@@ -509,6 +593,39 @@ void RegisterFfiApis(nb::module_& m) {
                       xla::ValueOrThrowWrapper(&PyFfiContext::stream));
   context.def_prop_ro("device_ordinal",
                       xla::ValueOrThrowWrapper(&PyFfiContext::device_ordinal));
+
+  // Exposes the _jax-owned GPU buffer callback FFI handlers as capsules so
+  // PJRT GPU plugins can register them across the C ABI without cross-.so
+  // nanobind type lookups.
+  ffi_module.def(
+      "buffer_callback_handlers",
+      [](std::string_view platform) -> nb::dict {
+        nb::dict dict;
+        if (platform == "CUDA") {
+          dict["xla_buffer_python_gpu_callback"] =
+              nb::capsule(std::bit_cast<void*>(&kXlaBufferPythonCudaCallback));
+          dict["xla_buffer_python_gpu_callback_cmd_buffer"] = nb::capsule(
+              std::bit_cast<void*>(&kXlaBufferPythonCudaCallbackCmdBuffer));
+        } else if (platform == "ROCM") {
+          dict["xla_buffer_python_gpu_callback"] =
+              nb::capsule(std::bit_cast<void*>(&kXlaBufferPythonRocmCallback));
+          dict["xla_buffer_python_gpu_callback_cmd_buffer"] = nb::capsule(
+              std::bit_cast<void*>(&kXlaBufferPythonRocmCallbackCmdBuffer));
+        } else if (platform == "ONEAPI" || platform == "SYCL") {
+          dict["xla_buffer_python_gpu_callback"] = nb::capsule(
+              std::bit_cast<void*>(&kXlaBufferPythonOneapiCallback));
+          dict["xla_buffer_python_gpu_callback_cmd_buffer"] = nb::capsule(
+              std::bit_cast<void*>(&kXlaBufferPythonOneapiCallbackCmdBuffer));
+        } else {
+          throw nb::value_error(
+              absl::StrFormat(
+                  "Unsupported platform for buffer callback handlers: %s",
+                  platform)
+                  .c_str());
+        }
+        return dict;
+      },
+      nb::arg("platform"));
 
   // Custom-call targets.
   m.def(

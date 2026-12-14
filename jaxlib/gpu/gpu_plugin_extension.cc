@@ -15,7 +15,11 @@ limitations under the License.
 
 #include "jaxlib/gpu/gpu_plugin_extension.h"
 
+#include <Python.h>
+
 #include <cstddef>
+#include <exception>
+#include <string>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -32,6 +36,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_gpu_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
+#include "xla/pjrt/exceptions.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/tsl/python/lib/core/numpy.h"
 #include "xla/util.h"
@@ -204,10 +209,47 @@ absl::Status RegisterCustomType(const PJRT_Api* c_api,
   return absl::OkStatus();
 }
 
+// Translates xla::XlaRuntimeError into _jax.JaxRuntimeError locally within the
+// GPU plugin extension. When each extension statically links libc++ and uses
+// isolated nanobind internals, _jax's translator is not visible here and
+// nanobind's default translator would otherwise downgrade XlaRuntimeError to a
+// plain RuntimeError.
+void TranslateXlaRuntimeError(const std::exception_ptr& p, void*) {
+  try {
+    if (p) {
+      std::rethrow_exception(p);
+    }
+  } catch (const xla::XlaRuntimeError& e) {
+    int code = static_cast<int>(absl::StatusCode::kUnknown);
+    std::string msg(e.what());
+    if (e.status().has_value()) {
+      code = static_cast<int>(e.status()->code());
+    }
+    try {
+      // Lazily import the canonical Python JaxRuntimeError class so no C++
+      // nanobind state is shared across .so / libc++ boundaries.
+#ifdef PLATFORM_GOOGLE
+      nb::object exc_type =
+          nb::module_::import_("jax.jaxlib._jax").attr("JaxRuntimeError");
+#else
+      nb::object exc_type =
+          nb::module_::import_("jaxlib._jax").attr("JaxRuntimeError");
+#endif
+      nb::object exc_inst = exc_type(msg, code);
+      PyErr_SetObject(exc_type.ptr(), exc_inst.ptr());
+    } catch (nb::python_error&) {
+      PyErr_SetString(PyExc_RuntimeError, msg.c_str());
+    }
+  }
+}
+
 }  //  namespace
 
 void BuildGpuPluginExtension(nanobind::module_& m) {
   tsl::ImportNumpy();
+  // Register a local XlaRuntimeError translator for this extension's
+  // nanobind internals.
+  nb::register_exception_translator(TranslateXlaRuntimeError);
 
   m.def(
       "register_custom_call_target",

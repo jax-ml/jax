@@ -18,11 +18,9 @@ limitations under the License.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
-#include <numeric>
 #include <utility>
 
 #include "third_party/gpus/cuda/include/cuda.h"
-#include "jaxlib/mosaic/gpu/launch_config.h"
 
 namespace {
 template <typename... Args>
@@ -312,37 +310,4 @@ void mosaic_gpu_init_tma_im2col_desc(
 }
 
 // Fills `cfg` with the kernel spec.
-// Called by the JIT'd host function.
-// arg_ptrs[i] points at the i-th kernel argument value slot.
-// arg_bytes[i] == 0 => device pointer argument; the slot holds the pointer.
-// arg_bytes[i]  > 0 => host (byval) argument; the slot holds the payload,
-//                      which is copied into `cfg->host_bytes`.
-// Pre: arg_ptrs.size() == arg_bytes.size() == num_args.
-void mosaic_gpu_build_kernel_spec(mosaic::gpu::MosaicKernelSpec* cfg,
-                                  uint32_t grid_x, uint32_t grid_y,
-                                  uint32_t grid_z, uint32_t cluster_x,
-                                  uint32_t cluster_y, uint32_t cluster_z,
-                                  uint32_t block_x, uint32_t block_y,
-                                  uint32_t block_z, uint32_t smem_bytes,
-                                  int32_t uses_pdl, int32_t num_args,
-                                  void** arg_ptrs, const int32_t* arg_bytes) {
-  cfg->grid = {grid_x, grid_y, grid_z};
-  cfg->block = {block_x, block_y, block_z};
-  cfg->cluster = {cluster_x, cluster_y, cluster_z};
-  cfg->smem_bytes = smem_bytes;
-  cfg->uses_pdl = uses_pdl;
-
-  cfg->Clear();
-  // Pre-allocate space for arguments.
-  cfg->Reserve(num_args,
-               std::accumulate(arg_bytes, arg_bytes + num_args, size_t{0}));
-
-  for (int32_t i = 0; i < num_args; ++i) {
-    if (arg_bytes[i] > 0) {  // Host (byval) argument: copy the blob.
-      cfg->AddHostArg(arg_ptrs[i], arg_bytes[i]);
-    } else {  // Device pointer argument: the slot holds the pointer value.
-      cfg->AddDeviceArg(*reinterpret_cast<void**>(arg_ptrs[i]));
-    }
-  }
-}
 }

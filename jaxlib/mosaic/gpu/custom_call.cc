@@ -56,11 +56,16 @@ limitations under the License.
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ExecutionEngine/JITSymbol.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
+#include "llvm/ExecutionEngine/Orc/CoreContainers.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
+#include "llvm/ExecutionEngine/Orc/Shared/ExecutorSymbolDef.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -759,6 +764,21 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> CreateAndInitJIT(
   // to find the host and init functions and resolve all library calls.
   {
     auto& main_jd = lljit->getMainJITDylib();
+    // Register mosaic_gpu_build_kernel_spec directly in this DSO so
+    // MosaicKernelSpec is allocated, populated, and destroyed within the same
+    // static libc++ / operator new/delete instance rather than crossing into
+    // libmosaic_gpu_runtime.so.
+    llvm::orc::SymbolMap local_symbols;
+    local_symbols[lljit->mangleAndIntern("mosaic_gpu_build_kernel_spec")] =
+        llvm::orc::ExecutorSymbolDef{
+            llvm::orc::ExecutorAddr::fromPtr(&mosaic_gpu_build_kernel_spec),
+            llvm::JITSymbolFlags::Exported};
+    if (auto err = main_jd.define(
+            llvm::orc::absoluteSymbols(std::move(local_symbols)))) {
+      return absl::InternalError(absl::StrFormat(
+          "Failed to define mosaic_gpu_build_kernel_spec: %s",
+          llvm::toString(std::move(err))));
+    }
     auto generator_or_error =
         llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
             global_prefix);
@@ -2123,7 +2143,7 @@ extern "C" {
 void MosaicGpuLaunch(void* kernel, CUfunction function, void* stream,
                      void** buffers, int device_ordinal) {
   auto* k = reinterpret_cast<CompiledKernel*>(kernel);
-  MosaicKernelSpec cfg;
+  mosaic::gpu::MosaicKernelSpec cfg;
   k->host_func(&cfg, buffers);
   absl::Status launch_status = MosaicGpuLaunchKernel(
       function, reinterpret_cast<CUstream>(stream), &cfg, *k, device_ordinal);
@@ -2136,7 +2156,7 @@ __attribute__((visibility("default"))) void** MosaicGpuCompile(
     const char* module, int num_module_bytes) {
   // We should make sure that NVPTX target is initialized before
   // getting cuda compute capability
-  EnsureLLVMNVPTXTargetIsRegistered();
+  mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
   auto cc = GetCudaComputeCapability();
   if (!cc.ok()) {
     return nullptr;
@@ -2158,14 +2178,32 @@ __attribute__((visibility("default"))) void** MosaicGpuCompile(
 }
 
 __attribute__((visibility("default"))) void MosaicGpuUnload(void** tuple_ptr) {
-  delete reinterpret_cast<CompiledKernel*>(tuple_ptr[2]);
-  delete[] tuple_ptr;
+  // Prevent C++ exceptions from unwinding across this extern "C" boundary.
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    delete reinterpret_cast<CompiledKernel*>(tuple_ptr[2]);
+    delete[] tuple_ptr;
+#if defined(__cpp_exceptions)
+  } catch (...) {
+    std::abort();
+  }
+#endif
 }
 
 __attribute__((visibility("default"))) void MosaicGpuClearKernelCache() {
-  auto& cache = GetKernelCache();
-  absl::MutexLock lock(cache.mutex);
-  cache.kernels.clear();
+  // Prevent C++ exceptions from unwinding across this extern "C" boundary.
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    auto& cache = GetKernelCache();
+    absl::MutexLock lock(cache.mutex);
+    cache.kernels.clear();
+#if defined(__cpp_exceptions)
+  } catch (...) {
+    std::abort();
+  }
+#endif
 }
 
 }  // extern "C"

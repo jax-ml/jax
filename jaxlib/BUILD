@@ -800,6 +800,7 @@ cc_library(
         "@xla//xla/service:custom_call_target_registry",
         "@xla//xla/tsl/platform:statusor",
     ],
+    alwayslink = 1,
 )
 
 cc_library(

@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
@@ -131,6 +132,11 @@ ffi::Error XlaBufferCallback(ffi::Context ctx, int32_t device_ordinal,
   try {
     callback(*nb::borrow<nb::args>(nb_args.commit()));
   } catch (nb::python_error& e) {
+    return ffi::Error::Internal(
+        absl::StrFormat("Error when calling buffer callback: %s", e.what()));
+  } catch (const std::exception& e) {
+    // Prevent C++ exceptions (e.g., nb::cast_error) from unwinding across the
+    // C FFI handler and static libc++abi boundaries.
     return ffi::Error::Internal(
         absl::StrFormat("Error when calling buffer callback: %s", e.what()));
   }
