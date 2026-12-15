@@ -1139,7 +1139,10 @@ jax_multiplatform_test(
     },
     shard_count = {
         "cpu": 20,
-        "gpu": 20,
+        "gpu": if_oss(
+            40,
+            google_value = 20,
+        ),
         "tpu": 20,
     },
     deps = py_deps([
