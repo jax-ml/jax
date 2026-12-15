@@ -3467,6 +3467,19 @@ class APITest(jtu.JaxTestCase):
     self.assertArraysEqual(float0_array.transpose(),
                            np.zeros((4, 2), dtype=float0))
 
+  def test_float0_constant_lowering(self):
+    def return_float0():
+      return (
+          np.zeros((), dtype=float0),
+          np.zeros((2, 4), dtype=float0),
+          np.zeros((0, 4), dtype=float0),
+      )
+
+    hlo = jax.jit(return_float0).lower().as_text()
+    self.assertIn("stablehlo.constant dense<false> : tensor<i1>", hlo)
+    self.assertIn("stablehlo.constant dense<false> : tensor<2x4xi1>", hlo)
+    self.assertIn("stablehlo.constant dense<> : tensor<0x4xi1>", hlo)
+
   def test_float0_error(self):
     # float0 is incompatible with other dtypes
     float0_array = jax.grad(lambda x: x+0., allow_int=True)(1)

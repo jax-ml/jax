@@ -2474,6 +2474,46 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
         with self.assertNoWarnings():
           self._lower_tpu(run)
 
+  def test_bool_kernel_xla_metadata_tags_custom_call(self):
+    from jax._src import xla_metadata
+
+    def noop_kernel(in_ref, out_ref):
+      del in_ref, out_ref
+
+    def noop_kernel_0():
+      pass
+
+    def scalar_bool_kernel(x):
+      with xla_metadata.set_xla_metadata(_custom_call_attribute="test_tag"):
+        return pl.kernel(
+            noop_kernel,
+            out_type=jax.ShapeDtypeStruct((1,), jnp.bool_),
+            mesh=self.tc_mesh,
+        )(x)
+
+    def void_kernel():
+      with xla_metadata.set_xla_metadata(_custom_call_attribute="void_tag"):
+        return pl.kernel(noop_kernel_0, out_type=(), mesh=self.tc_mesh)()
+
+    with self._abstract_tpu_mesh("TPU7x"):
+      hlo = self._lower_tpu(
+          scalar_bool_kernel, jax.ShapeDtypeStruct((), jnp.bool_)
+      ).as_text()
+      void_hlo = self._lower_tpu(void_kernel).as_text()
+    self.assertRegex(
+        hlo, r'custom_call @tpu_custom_call.*_custom_call_attribute = "test_tag"'
+    )
+    self.assertNotRegex(
+        hlo, r'stablehlo\.broadcast_in_dim.*_custom_call_attribute'
+    )
+    self.assertNotRegex(
+        hlo, r'stablehlo\.convert.*_custom_call_attribute.*-> tensor<.*i32>'
+    )
+    self.assertRegex(
+        void_hlo,
+        r'custom_call @tpu_custom_call.*_custom_call_attribute = "void_tag"',
+    )
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

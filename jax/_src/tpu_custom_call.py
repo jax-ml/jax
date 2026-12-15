@@ -496,6 +496,8 @@ def _tpu_custom_call_lowering(
     metadata_dict["xla_allow_dce_side_effecting_op"] = ir.StringAttr.get("true")
   if metadata_dict:
     call.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(metadata_dict)
+  mlir.wrap_compute_type_in_place(ctx, call.operation)
+  mlir.wrap_xla_metadata_in_place(ctx, call.operation)
   return call.results
 
 

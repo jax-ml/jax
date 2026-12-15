@@ -365,7 +365,11 @@ def _ndarray_constant_handler(val: np.ndarray | np.generic,
     staged into the XLA Computation.
   """
   if val.dtype == dtypes.float0:
-    return _numpy_array_constant(np.zeros(val.shape, dtype=np.bool_))
+    if val.size == 0:
+      return _numpy_array_constant(np.zeros(val.shape, dtype=np.bool_))
+    return hlo.constant(ir.DenseElementsAttr.get_splat(
+        ir.RankedTensorType.get(val.shape, ir.IntegerType.get_signless(1)),
+        ir.BoolAttr.get(False)))
   elif 0 in val.strides and val.size > 0:
     zero_stride_axes, = np.where(np.equal(0, val.strides))
     other_axes, = np.where(np.not_equal(0, val.strides))

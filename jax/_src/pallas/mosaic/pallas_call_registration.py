@@ -316,7 +316,8 @@ def _lower_to_custom_call(
       _jaxpr_kernel_aval_to_mosaic(x) for x in physical_out_avals
   ]
   cast_ctx = ctx.replace(avals_out=kernel_in_avals)
-  in_nodes = mlir.lower_fun(_maybe_cast_inputs)(cast_ctx, *in_nodes)
+  with xla_metadata.clear_xla_metadata():
+    in_nodes = mlir.lower_fun(_maybe_cast_inputs)(cast_ctx, *in_nodes)
 
   # Dynamic grid bounds have to go at the front.
   dynamic_grid_args, args = (
@@ -779,9 +780,10 @@ def mpmd_map_tpu_lowering_rule(
           avals_in=[aval],
           avals_out=[aval.update(shape=(1,))]
       )
-      return mlir.lower_fun(lambda x: x[None], multiple_results=False)(
-          expand_ctx, in_node
-      )[0]
+      with xla_metadata.clear_xla_metadata():
+        return mlir.lower_fun(lambda x: x[None], multiple_results=False)(
+            expand_ctx, in_node
+        )[0]
     return in_node
   in_nodes = [
       _maybe_expand_scalar_input(is_scalar, in_node, aval)
