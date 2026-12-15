@@ -283,7 +283,7 @@ class JaxprTrace(Trace):
     closed_jaxpr = convert_constvars_jaxpr(jaxpr)
 
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
-    @_memoize
+    @partial(_memoize_with_stores, stores=fwd.stores)
     def fwd_jaxpr_thunk(*zeros):
       fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
       fwd_jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals)
@@ -1939,9 +1939,8 @@ class DynamicJaxprTrace(core.Trace):
     closed_fun_jaxpr = convert_constvars_jaxpr(fun_jaxpr)
 
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
-    @_memoize
+    @partial(_memoize_with_stores, stores=fwd.stores)
     def fwd_jaxpr_from_zeros(*zeros):
-      for store in fwd.stores: store and store.reset()
       fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
       jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
       for c in consts:
@@ -1987,6 +1986,20 @@ def _memoize(fn):
       with core.set_current_trace(None):
         out = cells[args] = fn(*args)
     return out
+  return memoized
+
+def _memoize_with_stores(fn, *, stores=()):
+  cells = {}
+  def memoized(*args):
+    if args not in cells:
+      with core.set_current_trace(None), lu.store_scope(fresh=stores) as vals:
+        ans = fn(*args)
+      items = tuple((s, v) for s, v in vals.items()
+                    if v is not lu._EMPTY_STORE_VALUE)
+      cells.setdefault(args, (ans, items))
+    ans, items = cells[args]
+    lu.set_stores(items)
+    return ans
   return memoized
 
 def _custom_vjp_closure_error(name, tracer):

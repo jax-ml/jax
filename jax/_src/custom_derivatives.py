@@ -1284,7 +1284,7 @@ def _custom_vjp_call_dce(
   assert all(used_ins)
 
   @partial(lu.wrap_init, debug_info=fwd_jaxpr_thunk.debug_info)
-  @pe._memoize
+  @pe._memoize_with_stores
   def dce_fwd_jaxpr_thunk(*zeros):
     fwd_jaxpr_, fwd_consts_ = fwd_jaxpr_thunk.call_wrapped(*zeros)
     fwd_jaxpr = fwd_jaxpr_.with_consts(fwd_consts_)

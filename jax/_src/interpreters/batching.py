@@ -312,9 +312,7 @@ class BatchTrace(Trace):
                                     dict(subfuns=(fun, fwd, bwd), out_trees=out_trees, symbolic_zeros=symbolic_zeros))
     fst, out_dims = lu.merge_linear_aux(out_dims1, out_dims2)
     if not fst:
-      _, res_tree, input_fwds = out_trees()
-      num_res = res_tree.num_leaves - sum(f is not None for f in input_fwds)
-      _, out_dims = split_list(out_dims, [num_res])
+      _, out_dims = split_list(out_dims, [len(out_dims) - len(out_vals)])
     src = source_info_util.current()
     return [BatchTracer(self, v, d, src) for v, d in zip(out_vals, out_dims)]
 

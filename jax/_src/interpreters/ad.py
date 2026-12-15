@@ -608,10 +608,10 @@ class JVPTrace(Trace):
              symbolic_zeros=symbolic_zeros))
     fwd_in = [(p, type(t) is not Zero) for p, t in zip(primals_in, tangents_in)]
     fwd_in = [x for pair in fwd_in for x in pair]
-    with core.set_current_trace(self.parent_trace):
-      res_and_primals_out = fwd.call_wrapped(*fwd_in)
-
-    _, res_tree, input_fwds = out_trees()
+    with lu.store_scope() as store_values:
+      with core.set_current_trace(self.parent_trace):
+        res_and_primals_out = fwd.call_wrapped(*fwd_in)
+      _, res_tree, input_fwds = out_trees()
     num_res_out = res_tree.num_leaves - sum(f is not None for f in input_fwds)
     res_out, primals_out = split_list(res_and_primals_out, [num_res_out])
     res_out_ = iter(res_out)
@@ -624,7 +624,8 @@ class JVPTrace(Trace):
     with core.set_current_trace(self.parent_trace):
       tangents_out = custom_lin_p.bind(
           *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
-          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
+          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros,
+          store_values=tuple(store_values.items()))
     return map(partial(maybe_jvp_tracer, self), primals_out, tangents_out)
 
 
@@ -798,10 +799,10 @@ class LinearizeTrace(Trace):
              symbolic_zeros=symbolic_zeros))
     fwd_in = [(p, type(t) is not Zero) for p, t in zip(primals_in, tangents_in)]
     fwd_in_flat = [x for pair in fwd_in for x in pair]   # flatten
-    with core.set_current_trace(self.parent_trace):
-      res_and_primals_out = fwd.call_wrapped(*fwd_in_flat)
-
-    _, res_tree, input_fwds = out_trees()
+    with lu.store_scope() as store_values:
+      with core.set_current_trace(self.parent_trace):
+        res_and_primals_out = fwd.call_wrapped(*fwd_in_flat)
+      _, res_tree, input_fwds = out_trees()
     num_res_out = res_tree.num_leaves - sum(f is not None for f in input_fwds)
     res_out, primals_out = split_list(res_and_primals_out, [num_res_out])
     res_out_ = iter(res_out)
@@ -814,7 +815,8 @@ class LinearizeTrace(Trace):
     with core.set_current_trace(self.tangent_trace):
       tangents_out = custom_lin_p.bind(
           *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
-          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
+          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros,
+          store_values=tuple(store_values.items()))
     tangent_nzs_out = [type(t) is not Zero for t in tangents_out]
     return map(partial(maybe_linearize_tracer, self), primals_out, tangent_nzs_out, tangents_out)
 
@@ -1208,16 +1210,18 @@ class CustomBwdWithValAccums(CustomBwdWithAccums):
         acc.accum(replace_rule_output_symbolic_zeros(ct))
     return logs
 
-def _custom_lin_transpose_fancy(cts_out, *invals, num_res,
-                                bwd: lu.WrappedFun, out_avals,
-                                symbolic_zeros, in_zeros):
+def _custom_lin_transpose_fancy(
+    cts_out, *invals, num_res, bwd: lu.WrappedFun, out_avals,
+    symbolic_zeros, in_zeros, store_values=()):
   res, accums = split_list(invals, [num_res])
   res = [core.stage_p.bind(x)
          if not isinstance(x, core.Array) and type(x) in core.literalable_types
          and not core.is_literalable(x)
          else x for x in res]
   cts_out = map(replace_internal_symbolic_zeros, cts_out)
-  with source_info_util.extend_traceback(), source_info_util.TracebackScope():
+  with (source_info_util.extend_traceback(),
+        source_info_util.TracebackScope(),
+        lu.store_scope(store_values)):
     if not bwd.transforms and isinstance(bwd.f, CustomBwdWithAccums):
       accums_ = iter(accums)
       all_accums = [None if z else next(accums_) for z in in_zeros]
@@ -1235,6 +1239,7 @@ def _custom_lin_pp_rule(eqn: core.JaxprEqn, context: core.JaxprPpContext,
                         settings: core.JaxprPpSettings) -> core.pp.Doc:
   params = dict(eqn.params)
   params.pop("out_avals")
+  params.pop("store_values", None)
   params["bwd"] = params.pop("bwd").debug_info.func_name
   return core._pp_eqn(eqn.replace(params=params), context, settings)
 core.pp_eqn_rules[custom_lin_p] = _custom_lin_pp_rule

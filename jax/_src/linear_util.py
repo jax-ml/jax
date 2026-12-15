@@ -64,11 +64,13 @@ data must be immutable, because it will be stored in function memoization tables
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections import ChainMap
+from collections.abc import Callable, Hashable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 import time
 from typing import Any
-from collections.abc import Hashable
 import weakref
 
 from jax._src import config
@@ -93,23 +95,35 @@ class Store:
   def __init__(self):
     self._val = _EMPTY_STORE_VALUE
 
+  def _get(self):
+    scope = _store_scope.get()
+    return self._val if scope is None else scope.get(self, self._val)
+
+  def _set(self, val):
+    scope = _store_scope.get()
+    if scope is not None and self in scope:
+      scope[self] = val
+    else:
+      self._val = val
+
   def store(self, val):
-    if self._val is not _EMPTY_STORE_VALUE:
+    if self:
       raise StoreException("Store occupied")
-    self._val = val
+    self._set(val)
 
   def reset(self):
     # This should only be called in exceptional circumstances (e.g. debugging).
-    self._val = _EMPTY_STORE_VALUE
+    self._set(_EMPTY_STORE_VALUE)
 
   @property
   def val(self):
-    if not self:
+    val = self._get()
+    if val is _EMPTY_STORE_VALUE:
       raise StoreException("Store empty")
-    return self._val
+    return val
 
   def __nonzero__(self):
-    return self._val is not _EMPTY_STORE_VALUE
+    return self._get() is not _EMPTY_STORE_VALUE
 
   __bool__ = __nonzero__
 
@@ -128,7 +142,7 @@ class EqualStore:
       self._store.store(val)
     except StoreException as e:
       try:
-        okay = bool(self._store._val == val)
+        okay = bool(self._store.val == val)
       except:
         raise e from None
       else:
@@ -137,6 +151,37 @@ class EqualStore:
 
   def reset(self):
     self._store.reset()
+
+
+_store_scope: ContextVar[ChainMap[Store, Any] | None] = ContextVar(
+    "store_scope", default=None)
+
+@contextmanager
+def store_scope(
+    vals: Sequence[tuple[Store, Any]] = (),
+    fresh: Sequence[Store | EqualStore | None] = (),
+) -> Iterator[dict[Store, Any]]:
+  """Context-local Store values; yields the dict of values set in this scope."""
+  local: dict[Store, Any] = dict(vals)
+  for s in fresh:
+    if s is not None:
+      local[s._store if isinstance(s, EqualStore) else s] = _EMPTY_STORE_VALUE
+  parent = _store_scope.get()
+  token = _store_scope.set(
+      ChainMap(local) if parent is None else parent.new_child(local))
+  try:
+    yield local
+  finally:
+    _store_scope.reset(token)
+
+def set_stores(vals: Sequence[tuple[Store, Any]]) -> None:
+  """Sets Store values in the innermost store_scope, or globally if none."""
+  scope = _store_scope.get()
+  if scope is not None:
+    scope.update(vals)
+  else:
+    for store, val in vals:
+      store._val = val
 
 
 class WrappedFun:
