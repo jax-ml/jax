@@ -1975,7 +1975,6 @@ class WeirdTupleTy(hijax.HiType):
       src_sem,
       dst_sem,
       device_id,
-      device_id_type,
       priority,
       add,
   ) -> None:
@@ -1992,9 +1991,7 @@ class WeirdTupleTy(hijax.HiType):
     desc_x1 = pltpu.make_async_copy(src_x1_ref, dst_x1_ref, dst_sem)
     desc_x1.start(priority=priority, add=add)
 
-  def dma_wait(
-      self, src_ref, dst_ref, src_sem, dst_sem, device_id, device_id_type
-  ):
+  def dma_wait(self, src_ref, dst_ref, src_sem, dst_sem, device_id):
     assert device_id is None
     assert src_sem is None
 

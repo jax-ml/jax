@@ -44,13 +44,6 @@ P = jax.sharding.PartitionSpec
 class InterpretDistributedTest(jtu.JaxTestCase):
   def setUp(self):
     super().setUp()
-    self.enter_context(
-        jtu.ignore_warning(
-            category=DeprecationWarning,
-            message='jax.experimental.pallas.DeviceIdType is deprecated',
-        )
-    )
-
     if not jtu.test_device_matches(['cpu']):
       self.skipTest('CPU-only test')
 
