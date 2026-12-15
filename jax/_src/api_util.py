@@ -27,11 +27,11 @@ from jax._src import dtypes
 from jax._src.state.types import AbstractRef
 from jax._src.tree_util import (
     PyTreeDef, tree_flatten, tree_unflatten, treedef_children,
-    broadcast_prefix, prefix_errors, none_leaf_registry,
+    prefix_errors, none_leaf_registry,
     broadcast_flattened_prefix_with_treedef, treedef_is_leaf, tree_structure,
     tracing_registry)
 from jax._src import linear_util as lu
-from jax._src.util import (safe_map, HashableFunction, Unhashable, safe_zip,
+from jax._src.util import (safe_map, Unhashable, safe_zip,
                            weakref_lru_cache)
 from jax._src import traceback_util
 
@@ -496,30 +496,6 @@ def flatten_axis_resources(what, tree, shardings, tupled_args):
   # At this point we've failed to find a tree prefix error.
   assert False, "Please open a bug report!"  # This should be unreachable.
 
-
-def flat_out_axes(
-    f: lu.WrappedFun, out_spec: Any
-) -> tuple[lu.WrappedFun, Callable]:
-  leaves, treedef = tree_flatten(out_spec)
-  f, out_axes = _flat_out_axes(f, tuple(leaves), treedef)
-  return f, HashableFunction(out_axes, closure=(tuple(leaves), treedef))
-
-@lu.transformation_with_aux2
-def _flat_out_axes(_fun, _store, _leaves, _treedef, *args, **kwargs):
-  ans = _fun(*args, **kwargs)
-  spec = tree_unflatten(_treedef, _leaves)
-  try:
-    spec_flat = tuple(broadcast_prefix(spec, ans, is_leaf=lambda x: x is None))
-  except ValueError:
-    e, *_ = prefix_errors(spec, ans)
-    # TODO(mattjj): currently hardcoded for pmap; generalize to vmap in followup
-    msg, = e('pmap out_axes').args
-    msg += ("\n\nThe full pytree is the output of the pmapped function. Ensure "
-            "that the `out_axes` argument to `pmap` is a pytree prefix of the "
-            "pmapped function's output.")
-    raise ValueError(msg) from None
-  _store.store(spec_flat)
-  return ans
 
 def check_callable(fun):
   # In Python 3.10+, the only thing stopping us from supporting staticmethods

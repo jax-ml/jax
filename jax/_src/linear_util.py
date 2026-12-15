@@ -287,19 +287,6 @@ def wrap_init(f: Callable, params=None, *, debug_info: DebugInfo) -> WrappedFun:
   fun = WrappedFun(f, partial(f, **params_dict), (), (), params, None, debug_info)
   return fun
 
-def annotate(f: WrappedFun, in_type: core.InputType | None) -> WrappedFun:
-  assert f.in_type is None
-  if in_type is None:
-    return f
-  _check_input_type(in_type)
-  return WrappedFun(f.f, f.f_transformed, f.transforms, f.stores, f.params,
-                    in_type, f.debug_info)
-
-def _check_input_type(in_type: core.InputType) -> None:
-  # Check that in_type is syntactically well-formed
-  assert type(in_type) is tuple
-  assert all(isinstance(a, core.AbstractValue) for a in in_type)
-
 def cache(call: Callable, *,
           explain: Callable[[WrappedFun, bool, dict, tuple, float], None] | None = None):
   """Memoization decorator for functions taking a WrappedFun as first argument.

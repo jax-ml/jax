@@ -34,7 +34,6 @@ from jax._src import debugging
 from jax._src import dtypes
 from jax._src import flattree as ft
 from jax._src import lax
-from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
 from jax._src import numpy as jnp
 from jax._src import pjit
@@ -5306,7 +5305,7 @@ def _custom_jvp_call_lowering_rule(
     ctx: LoweringRuleContext,
     *args,
     call_jaxpr: jax_core.Jaxpr,
-    jvp_jaxpr_fun: lu.WrappedFun,
+    jvp_jaxpr_fun,
     num_consts: int,
     symbolic_zeros: bool,
 ):
