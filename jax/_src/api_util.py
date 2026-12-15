@@ -685,7 +685,7 @@ def debug_info(
   considered static for tracing purposes should be included, and designated
   using `static_argnums` and `static_argnames`.
 
-  See docstring for linear_util.DebugInfo.
+  See docstring for core.DebugInfo.
   """
   res = getattr(fun, "__fun_debug_info__", None)
   if res is not None:
@@ -782,7 +782,7 @@ def _non_static_arg_names(fn_signature: inspect.Signature | None,
                      key=lambda name_x: name_x[0])
     ordered_args = positional + keyword
 
-  return tuple(f'{name}{lu._clean_keystr_arg_names(path)}'
+  return tuple(f'{name}{core._clean_keystr_arg_names(path)}'
                for name, x in ordered_args
                for path, l in tracing_registry.flatten_with_path(x)[0]
                if l is not static)

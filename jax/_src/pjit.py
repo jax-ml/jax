@@ -34,7 +34,6 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects as effects_lib
-from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
 from jax._src import op_shardings
 from jax._src import profiler
@@ -567,7 +566,7 @@ def _trace_for_jit(
     from jax.experimental.key_reuse._core import check_key_reuse_jaxpr  # pyrefly: ignore[missing-import]
     check_key_reuse_jaxpr(jaxpr)
 
-  result_paths = tuple(f"result{lu._clean_keystr_arg_names(path)}"
+  result_paths = tuple(f"result{core._clean_keystr_arg_names(path)}"
                        for path in out_avals.paths)
   jaxpr._debug_info = jaxpr.debug_info._replace(result_paths=result_paths)
 
@@ -1999,7 +1998,7 @@ def _pjit_transpose_fancy(
       raise e2 from None  # great
     else:
       # If control reaches this line, we got a NaN on the output of `compiled`
-      # but not `fun.call_wrapped` on the same arguments. Let's tell the user.
+      # but not `backward_pass3` on the same arguments. Let's tell the user.
       api_util._raise_no_nan_in_deoptimized(e)
 
   # pyrefly: ignore[unbound-name]  # pyrefly#2219

@@ -64,19 +64,16 @@ data must be immutable, because it will be stored in function memoization tables
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
-import re
 import time
-from typing import Any, NamedTuple
+from typing import Any
 from collections.abc import Hashable
-import warnings
 import weakref
 
 from jax._src import config
 from jax._src import core
 from jax._src import traceback_util
-from jax._src.tree_util import KeyPath, generate_key_paths, keystr
 from jax._src.util import curry, fun_name, register_cache
 
 
@@ -277,133 +274,10 @@ def transformation_with_aux2(
   fun = fun.with_unknown_names() if unk_names else fun
   return fun, out_thunk
 
-class InitialResultPaths:
-  pass
-initial_result_paths = InitialResultPaths()
-
-class DebugInfo(NamedTuple):
-  """Debugging info about a func, its arguments, and results."""
-  traced_for: str             # e.g. 'jit', 'scan', etc
-
-  func_src_info: str
-  """e.g. ``f'{fun.__name__} at {filename}:{lineno}'`` or ``'{fun.__name__}'`` if
-  we have no source location information. The first word is always the function
-  name, which may be '<unknown>'.
-  """
-
-  arg_names: tuple[str, ...] | None
-  """The paths of the flattened non-static argnames,
-  for example ``('x', 'dict_arg["a"]', ...)``.
-  Uses the empty string for the args that do not correspond to
-  user-named arguments, e.g., tangent args in ``jax.jvp``, or for arguments that
-  we are not yet tracking properly. The value ``None`` denotes argument names.
-
-  At the moment, ``arg_names`` accuracy is best-effort.
-  Use ``safe_arg_names`` to detect and handle an unexpected
-  number of elements in ``arg_names``.
-  """
-
-  result_paths: tuple[str, ...] | InitialResultPaths | Callable[[], tuple[str, ...]] | None
-  """The paths to the flattened results, e.g., `('result[0]', result[1])` for a
-  function that returns a tuple of arrays, or `(result,)` for a function that
-  returns a single array. The value `None` denotes unknown paths.
-
-  When we first create a `DebugInfo`, we may use the value
-  `initial_result_paths`, which we replace with a thunk when we put the
-  debug info into a `lu.WrappedFun`, before we start tracing. After tracing,
-  we call `self.resolve_result_paths()` to execute the thunk and replace
-  the result paths with a tuple.
-
-  Use `safe_result_paths` to detect and handle an unexpected
-  number of elements in `result_paths`.
-  """
-
-  def resolve_result_paths(self) -> DebugInfo:
-    """Return a debug info with resolved result paths."""
-    assert self.result_paths is not initial_result_paths
-    if callable(self.result_paths):
-      paths = tuple(self.result_paths())
-      return self._replace(result_paths=paths)
-    return self
-
-  @property
-  def func_name(self) -> str:
-    return self.func_src_info.split(" ")[0]
-
-  def replace_func_name(self, name: str) -> DebugInfo:
-    func_src_comps = self.func_src_info.split(" ")
-    func_src_comps[0] = name
-    return self._replace(func_src_info=" ".join(func_src_comps))
-
-  def set_result_paths(self, ans):
-    result_paths = tuple(f"result{_clean_keystr_arg_names(path)}"
-                         for path, _ in generate_key_paths(ans))
-    return self._replace(result_paths=result_paths)
-
-  @property
-  def func_filename(self) -> str | None:
-    m = _re_func_src_info.match(self.func_src_info)
-    if not m: return None
-    return m.group(3)
-
-  @property
-  def func_lineno(self) -> int | None:
-    m = _re_func_src_info.match(self.func_src_info)
-    if not m or m.group(4) is None: return None
-    return int(m.group(4))
-
-  def safe_arg_names(self, expected_count: int) -> tuple[str, ...]:
-    """Get the arg_names with a safety check."""
-    self.assert_arg_names(expected_count)
-    if self.arg_names is not None:
-      return self.arg_names
-    return ("",) * expected_count
-
-  def assert_arg_names(self, expected_count: int):
-    assert self.arg_names is None or len(self.arg_names) == expected_count, (
-        expected_count, self)
-
-  def filter_arg_names(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
-    """Keep only the arg_names for which `keep` is True."""
-    if self.arg_names is None:
-      return None
-    return tuple(v for v, b in zip(self.safe_arg_names(len(keep)), keep) if b)
-
-  def safe_result_paths(self, expected_count: int) -> tuple[str, ...]:
-    """Get the result paths with a safety check. Empty paths mean unknown."""
-    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
-    self.assert_result_paths(expected_count)
-    if self.result_paths is not None:
-      return self.result_paths
-
-    return ("",) * expected_count
-
-  def assert_result_paths(self, expected_count: int):
-    if self.result_paths is None:
-      return
-    assert isinstance(self.result_paths, tuple), self
-    assert len(self.result_paths) == expected_count, (expected_count, self)
-
-  def filter_result_paths(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
-    """Keep only the result_paths for which `keep` is True."""
-    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
-    if self.result_paths is None: return None
-    return tuple(v for v, b in zip(self.result_paths, keep) if b)
-
-  def with_unknown_names(self) -> DebugInfo:
-    return self._replace(arg_names=None, result_paths=None)
-
-
-_re_func_src_info = re.compile(r"([^ ]+)( at (.+):(\d+))?$")
-
-def _missing_debug_info(for_what: str) -> DebugInfo:
-  warnings.warn(
-      f"{for_what} is missing a DebugInfo object. "
-      "This behavior is deprecated, use api_util.debug_info() to "
-      "construct a proper DebugInfo object and propagate it to this function. "
-      "See https://github.com/jax-ml/jax/issues/26480 for more details.",
-      DeprecationWarning, stacklevel=2)
-  return DebugInfo("missing_debug_info", "<missing_debug_info>", None, None)
+InitialResultPaths = core.InitialResultPaths
+initial_result_paths = core.initial_result_paths
+DebugInfo = core.DebugInfo
+_missing_debug_info = core._missing_debug_info
 
 def wrap_init(f: Callable, params=None, *, debug_info: DebugInfo) -> WrappedFun:
   """Wraps function `f` as a `WrappedFun`, suitable for transformation."""
@@ -412,13 +286,6 @@ def wrap_init(f: Callable, params=None, *, debug_info: DebugInfo) -> WrappedFun:
   debug_info = debug_info._replace(result_paths=None)
   fun = WrappedFun(f, partial(f, **params_dict), (), (), params, None, debug_info)
   return fun
-
-
-# We replace <flat index 0> with 0
-_re_clean_keystr_arg_names = re.compile(r"<flat index ([^>]+)>")
-def _clean_keystr_arg_names(k: KeyPath) -> str:
-  res = keystr(k)
-  return _re_clean_keystr_arg_names.sub(r"\1", res)
 
 def annotate(f: WrappedFun, in_type: core.InputType | None) -> WrappedFun:
   assert f.in_type is None
