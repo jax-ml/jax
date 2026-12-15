@@ -16,5 +16,14 @@
 This module is an alias of :mod:`jax.pallas.tpu_sc`, which is the preferred
 import path.
 """
+import typing
 
-from jax.pallas.tpu_sc import *  # noqa: F403
+import jax.pallas.tpu_sc as _tpu_sc
+
+if typing.TYPE_CHECKING:
+  from jax.pallas.tpu_sc import *  # noqa: F403
+else:
+  from jax.experimental.pallas._deprecated_alias import deprecated_alias as _deprecated_alias
+  __getattr__, __dir__, __all__ = _deprecated_alias(__name__, _tpu_sc)
+  del _deprecated_alias
+del _tpu_sc, typing

@@ -17,5 +17,14 @@
 This module is an alias of :mod:`jax.pallas.fuser`, which is the preferred
 import path.
 """
+import typing
 
-from jax.pallas.fuser import *  # noqa: F403
+import jax.pallas.fuser as _fuser
+
+if typing.TYPE_CHECKING:
+  from jax.pallas.fuser import *  # noqa: F403
+else:
+  from jax.experimental.pallas._deprecated_alias import deprecated_alias as _deprecated_alias
+  __getattr__, __dir__, __all__ = _deprecated_alias(__name__, _fuser)
+  del _deprecated_alias
+del _fuser, typing

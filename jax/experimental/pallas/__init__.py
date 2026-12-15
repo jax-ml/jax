@@ -21,8 +21,6 @@ See the Pallas documentation at
 https://docs.jax.dev/en/latest/pallas/index.html.
 """
 
-from jax.pallas import *  # noqa: F403
-
 # Deprecated APIs not exported from jax.pallas.
 from jax._src.pallas.core import core_map as _deprecated_core_map
 from jax._src.pallas.primitives import DeviceIdType as _deprecated_DeviceIdType
@@ -77,15 +75,17 @@ _deprecations = {
         None,
     ),
 }
-del _pallas
 
 import typing
 if typing.TYPE_CHECKING:
+  from jax.pallas import *  # noqa: F403
   DeviceIdType = _deprecated_DeviceIdType
   core_map = _deprecated_core_map
   reciprocal = _deprecated_reciprocal
 else:
-  from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
-  __getattr__ = _deprecation_getattr(__name__, _deprecations)
-  del _deprecation_getattr
-del typing
+  from jax.experimental.pallas._deprecated_alias import deprecated_alias as _deprecated_alias
+  __getattr__, __dir__, __all__ = _deprecated_alias(
+      __name__, _pallas, _deprecations
+  )
+  del _deprecated_alias
+del _pallas, typing
