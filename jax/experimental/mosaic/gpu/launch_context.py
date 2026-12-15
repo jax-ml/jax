@@ -80,6 +80,8 @@ ORIGINAL_KERNEL_ARG_ATTR = "mosaic_gpu.original_kernel_arg"
 DEVICE_ID_ATTR = "mosaic_gpu.device_id_load"
 # Attribute used to mark that a kernel requires multicast support
 USES_MULTIMEM_ATTR = "mosaic_gpu.multimem_used"
+# Attribute used to mark that a kernel uses Programmatic Dependent Launch.
+USES_PDL_ATTR = "mosaic_gpu.uses_pdl"
 # Module attribute storing per-parameter remote memory access mode
 # (ParameterMemoryMode: LOCAL=1, PEER=2, SYMMETRIC=3, matching
 # MosaicGpuKernelProto.ParameterMemoryMode) for each kernel buffer argument.
@@ -2614,6 +2616,13 @@ class LaunchContext:
   def await_cp_async_copy(self, allow_groups: int):
     nvvm.cp_async_wait_group(allow_groups)
     utils.warpgroup_barrier()
+
+  def griddepcontrol_wait(self) -> None:
+    self.module.operation.attributes[USES_PDL_ATTR] = ir.UnitAttr.get()
+    utils.inline_ptx("griddepcontrol.wait;")
+
+  def griddepcontrol_launch_dependents(self) -> None:
+    utils.inline_ptx("griddepcontrol.launch_dependents;")
 
   def _ensure_nvshmem_decls(self):
     if self.is_device_collective or self.device_collective_metadata is not None:

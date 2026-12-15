@@ -3477,7 +3477,7 @@ griddepcontrol_wait_p.multiple_results = True
 
 @griddepcontrol_wait_p.def_effectful_abstract_eval
 def _griddepcontrol_wait_abstract_eval():
-  return (), {gpu_core._memory_effect, gpu_core._pdl_effect}
+  return (), {gpu_core._memory_effect}
 
 
 @lowering.register_lowering_rule(
@@ -3493,11 +3493,8 @@ def _griddepcontrol_wait_abstract_eval():
     griddepcontrol_wait_p, *gpu_core.WGxWARP_SEMANTICS
 )
 def _griddepcontrol_wait_lowering(ctx: lowering.LoweringRuleContext):
-  void = ir.Type.parse("!llvm.void")
   with lowering._wrap_in_custom_primitive_if_wg(ctx, []):
-    llvm_dialect.inline_asm(
-        void, [], "griddepcontrol.wait;", "", has_side_effects=True
-    )
+    ctx.launch_ctx.griddepcontrol_wait()
   return ()
 
 
@@ -3532,11 +3529,8 @@ def _griddepcontrol_launch_dependents_abstract_eval():
 def _griddepcontrol_launch_dependents_lowering(
     ctx: lowering.LoweringRuleContext,
 ):
-  void = ir.Type.parse("!llvm.void")
   with lowering._wrap_in_custom_primitive_if_wg(ctx, []):
-    llvm_dialect.inline_asm(
-        void, [], "griddepcontrol.launch_dependents;", "", has_side_effects=True
-    )
+    ctx.launch_ctx.griddepcontrol_launch_dependents()
   return ()
 
 

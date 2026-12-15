@@ -524,10 +524,13 @@ class MemRefTest(TestCase):
     self.assertEqual(ptx().count("%cluster_ctaid.y"), 1)
     self.assertEqual(ptx().count("%ctaid.y"), 1)
 
-  def test_uses_pdl_mlir(self):
+  @parameterized.parameters(False, True)
+  def test_uses_pdl_mlir(self, wait):
     def body(ctx, src, dst, _):
-      del ctx
+      if wait:
+        ctx.griddepcontrol_wait()
       copy(src, dst)
+      ctx.griddepcontrol_launch_dependents()
 
     x = jax.ShapeDtypeStruct((128,), jnp.float32)
     module, _, _, _ = core._lower_as_gpu_kernel(
@@ -542,9 +545,11 @@ class MemRefTest(TestCase):
         lowering_semantics=mgpu.LoweringSemantics.Lane,
         module_name="test_module",
         kernel_name="test_kernel",
-        uses_pdl=True,
     )
-    self.assertIn("mosaic_gpu.uses_pdl", str(module))
+    module_str = str(module)
+    self.assertEqual("mosaic_gpu.uses_pdl" in module_str, wait)
+    self.assertEqual("griddepcontrol.wait;" in module_str, wait)
+    self.assertIn("griddepcontrol.launch_dependents;", module_str)
 
   @parameterized.parameters(
       (jnp.float16, 1, 16),
