@@ -16,9 +16,14 @@ Remember to align the itemized text with the first line of an item within a list
 * New features
 
   * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to {class}`jax.pallas.RefUnion`
-    (currently supported by the Mosaic GPU backend).
+    (currently supported by the Mosaic GPU and TPU backends).
 
 ### TPU
+
+* New features
+
+  * {func}`jax.pallas.run_scoped` now supports {class}`jax.pallas.RefUnion` for
+    VMEM and SMEM allocations on TensorCore.
 
 * Deprecations
 

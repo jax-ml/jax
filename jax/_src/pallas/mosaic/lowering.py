@@ -610,6 +610,11 @@ def aval_to_ir_type(
     allow_extended_types: bool = True,
     kernel_type: tpu_core.CoreType,
 ):
+  if isinstance(aval, pallas_core.AbstractRefUnion):
+    raise NotImplementedError(
+        "RefUnion is not supported in `scratch_shapes` or `scratch_types` on"
+        " TPU; use `pl.run_scoped` instead."
+    )
   if allow_extended_types and should_physicalize_dtype(aval.dtype):
     if isinstance(aval, state.AbstractRef):
       # pyrefly: ignore[bad-argument-type]
@@ -1986,7 +1991,9 @@ def _compute_name_stack_updates(
 
 
 def jaxpr_subcomp(
-    ctx: LoweringContext, jaxpr: jax_core.Jaxpr, *args: ir.Value | AccRef
+    ctx: LoweringContext,
+    jaxpr: jax_core.Jaxpr,
+    *args: ir.Value | AccRef | _RefUnionBundle,
 ) -> list[ir.Value]:
   assert not jaxpr.constvars
   env = {}
@@ -2006,7 +2013,9 @@ def jaxpr_subcomp(
     return atom.val if isinstance(atom, jax_core.Literal) else env[atom]
 
   def write_env(var: jax_core.Var, val):
-    is_valid_type = isinstance(val, (ir.Value, KeyScalarBundle, AccRef))
+    is_valid_type = isinstance(
+        val, (ir.Value, KeyScalarBundle, AccRef, _RefUnionBundle)
+    )
     assert is_valid_type, type(val)
     env[var] = val
 
@@ -2187,8 +2196,8 @@ def _ensure_mlir_value(val: object, aval: ShapedAbstractValue) -> ir.Value:
 
 def _ensure_valid_argument(
     val: object, aval: ShapedAbstractValue
-) -> ir.Value | AccRef | KeyScalarBundle:
-  if isinstance(val, (AccRef, KeyScalarBundle)):
+) -> ir.Value | AccRef | KeyScalarBundle | _RefUnionBundle:
+  if isinstance(val, (AccRef, KeyScalarBundle, _RefUnionBundle)):
     return val
   return _ensure_mlir_value(val, aval)
 
@@ -2538,6 +2547,12 @@ def _transform_ref(
   assumption = None
   for transform in transforms:
     match transform:
+      case pallas_core.ExtractAliasedRef(_, idx):
+        ref = ref.refs[idx]
+        member_aval = transform.transform_type(ref_ty)
+        ref_block_shape = _maybe_physicalize_block_shape(
+            member_aval, member_aval.shape
+        )
       case NDIndexer():
         ref, ref_block_shape = _slice_memref(
             ref, transform, ref_ty, ref_block_shape
@@ -2634,6 +2649,17 @@ class KeyScalarBundle:
   """
   key_shape: tuple[int, ...]
   scalars: Sequence[ir.OpResult]
+
+
+@functools.partial(
+    tree_util._register_dataclass,
+    data_fields=["refs"],
+    meta_fields=[],
+    registry=ft.tracing_registry,
+)
+@dataclasses.dataclass(frozen=True)
+class _RefUnionBundle:
+  refs: tuple[ir.Value, ...]
 
 def _canonicalize_transforms_to_indexer(
       ref_aval,
@@ -5662,7 +5688,44 @@ def _poison_memref(ref: ir.Value):
 
 def _alloc_value(
     aval: jax_core.AbstractValue | ShapedAbstractValue, *, ctx: LoweringRuleContext
-) -> ir.Value | AccRef:
+) -> ir.Value | AccRef | _RefUnionBundle:
+  if isinstance(aval, pallas_core.AbstractRefUnion):
+    if ctx.lowering_context.kernel_type is not tpu_core.CoreType.TC:
+      raise NotImplementedError(
+          "RefUnion is only supported on TensorCore, got"
+          f" {ctx.lowering_context.kernel_type}."
+      )
+    # TODO(slebedev): Remove once minimum jaxlib includes `tpu.AllocaUnionOp`.
+    if not hasattr(tpu, "AllocaUnionOp"):
+      raise NotImplementedError("RefUnion requires a newer jaxlib.")
+    # TODO(slebedev): Remove after 2027-01-09 once `_FWD_COMPAT_VERSION >= 22`.
+    if ctx.forward_compatible or ctx.lowering_context.backend is None:
+      raise NotImplementedError(
+          "RefUnion is not supported in forward-compatible mode or without a"
+          " TPU backend."
+      )
+    # TODO(slebedev): Remove once minimum libtpu is >= 0.0.55.
+    if not ctx.is_libtpu_at_least("0.0.55"):
+      raise NotImplementedError("RefUnion requires libtpu >= 0.0.55.")
+    memory_space = tpu_core.memory_space_to_tpu_memory_space(
+        aval.memory_space, ctx.lowering_context.kernel_type
+    )
+    if memory_space not in (VMEM, SMEM):
+      raise ValueError(
+          "RefUnion on TPU only supports VMEM and SMEM, got"
+          f" {aval.memory_space}."
+      )
+    group_sizes = [
+        len(leaves)
+        for group in aval.refs
+        if (leaves := tree_util.tree_leaves(group))
+    ]
+    result_types = map(ctx.aval_to_ir_type, tree_util.tree_leaves(aval.refs))
+    op = tpu.AllocaUnionOp(result_types, group_sizes)
+    if pallas_core.poison_buffers_enabled():
+      for res in op.results:
+        _poison_memref(res)
+    return _RefUnionBundle(tuple(op.results))
   if isinstance(aval, state.AbstractRef):
     kernel_type = ctx.lowering_context.kernel_type
     memory_space = tpu_core.memory_space_to_tpu_memory_space(
@@ -5720,10 +5783,13 @@ def _run_scoped_lowering_rule(
   old_accumulator_offsets = ctx.lowering_context.accumulator_offsets[:]
   with ir.InsertionPoint(region.body):
     args = map(lambda aval: _alloc_value(aval, ctx=ctx), in_avals)
-    block_shapes = tuple(a.shape if isinstance(a, state.AbstractRef) else None
-                         for a in in_avals)
-    block_shapes = tuple(map(_maybe_physicalize_block_shape,
-                             in_avals, block_shapes))
+    block_shapes = tuple(
+        _maybe_physicalize_block_shape(a, a.shape)
+        if isinstance(a, state.AbstractRef)
+        and not isinstance(a, pallas_core.AbstractRefUnion)
+        else None
+        for a in in_avals
+    )
     lowering_ctx = ctx.lowering_context.replace(
         block_shapes=(*ctx.block_shapes, *block_shapes)
     )
@@ -6157,8 +6223,11 @@ def _lower_single_transformed_ref(
 
   def new_f(*newf_args):
     prev, (x,), rest = split_list(newf_args, [len(prev_args), 1])
+    block_shape = (
+        None if isinstance(aval, pallas_core.AbstractRefUnion) else aval.shape
+    )
     new_x, _ = _transform_ref(
-        x, aval, ref_ty.ref.shape, ref.transforms, kernel_type=kernel_type
+        x, aval, block_shape, ref.transforms, kernel_type=kernel_type
     )
     return f(*prev, new_x, *rest)
 
