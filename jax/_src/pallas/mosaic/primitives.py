@@ -417,6 +417,10 @@ def _dma_start_to_lojax(
     *args, tree, device_id_type, priority, add, _unsafe_no_write_effect: bool = False
 ):
   del _unsafe_no_write_effect
+  if device_id_type is not primitives.DeviceIdType.MESH:
+    raise NotImplementedError(
+        f"Unsupported device_id_type in dma_start: {device_id_type}"
+    )
   src_ref, dst_ref, dst_sem, src_sem, device_id = _dma_unflatten(tree, args)
   src_ref_aval = jax_core.typeof(_get_ref(src_ref))
   dst_ref_aval = jax_core.typeof(_get_ref(dst_ref))
@@ -435,7 +439,6 @@ def _dma_start_to_lojax(
       dst_sem,
       device_id=device_id,
       priority=priority,
-      device_id_type=device_id_type,
       add=add,
   )
   return []
@@ -659,6 +662,10 @@ def _dma_wait_to_lojax(
     *args, tree, device_id_type, is_wait_send: bool, _unsafe_no_write_effect: bool = False
 ):
   del _unsafe_no_write_effect
+  if device_id_type is not primitives.DeviceIdType.MESH:
+    raise NotImplementedError(
+        f"Unsupported device_id_type in dma_wait: {device_id_type}"
+    )
   if is_wait_send:
     raise NotImplementedError(
         "wait_read/wait_send not implemented in LoJAX yet.")
@@ -680,7 +687,6 @@ def _dma_wait_to_lojax(
       src_sem,
       dst_sem,
       device_id=device_id,
-      device_id_type=device_id_type,
   )
   return []
 dma_wait_p.to_lojax = _dma_wait_to_lojax

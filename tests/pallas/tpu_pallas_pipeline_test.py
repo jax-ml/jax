@@ -2727,7 +2727,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
           src_sem: state.TransformedRef,
           dst_sem: state.TransformedRef,
           device_id: jax.Array | int | None,
-          device_id_type: pl.DeviceIdType,
           priority: int,
           add: bool,
       ) -> None:
@@ -2746,7 +2745,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
             src_sem,
             dst_sem,
             device_id,
-            device_id_type,
             priority,
         ):
           if src_sem is not None:
@@ -2756,7 +2754,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
                 src_sem,
                 dst_sem,
                 device_id=device_id,
-                device_id_type=device_id_type,
             )
           else:
             assert device_id is None
@@ -2772,7 +2769,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
             src_sem,
             dst_sem,
             device_id,
-            device_id_type,
             priority,
         )
         _run_dma(
@@ -2781,12 +2777,11 @@ class PipelineHijaxTest(jtu.JaxTestCase):
             src_sem,
             dst_sem,
             device_id,
-            device_id_type,
             priority,
         )
 
       def dma_wait(
-          self, src_ref, dst_ref, src_sem, dst_sem, device_id, device_id_type
+          self, src_ref, dst_ref, src_sem, dst_sem, device_id
       ):
         assert isinstance(jax.typeof(src_ref.ref).inner_aval, ShapedArrayTuple)
         assert isinstance(jax.typeof(dst_ref.ref).inner_aval, ShapedArrayTuple)
@@ -2794,9 +2789,7 @@ class PipelineHijaxTest(jtu.JaxTestCase):
         src_ref, src_transforms = src_ref.ref._refs, src_ref.transforms
         dst_ref, dst_transforms = dst_ref.ref._refs, dst_ref.transforms
 
-        def _run_dma(
-            src_ref, dst_ref, src_sem, dst_sem, device_id, device_id_type
-        ):
+        def _run_dma(src_ref, dst_ref, src_sem, dst_sem, device_id):
           if src_sem is not None:
             desc = pltpu.make_async_remote_copy(
                 src_ref,
@@ -2804,7 +2797,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
                 src_sem,
                 dst_sem,
                 device_id=device_id,
-                device_id_type=device_id_type,
             )
           else:
             assert device_id is None
@@ -2820,7 +2812,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
             src_sem,
             dst_sem,
             device_id,
-            device_id_type,
         )
         _run_dma(
             state.TransformedRef(src_x1_ref, src_transforms),
@@ -2828,7 +2819,6 @@ class PipelineHijaxTest(jtu.JaxTestCase):
             src_sem,
             dst_sem,
             device_id,
-            device_id_type,
         )
 
     hijax.register_hitype(
