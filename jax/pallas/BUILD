@@ -96,7 +96,7 @@ pytype_strict_library(
 pytype_strict_library(
     name = "tpu_sc",
     srcs = ["tpu_sc.py"],
-    visibility = ["//jax/experimental:pallas_sc_users"],
+    visibility = ["//visibility:public"],
     deps = [
         "//jax/_src/pallas/mosaic:sc_core",
         "//jax/_src/pallas/mosaic:sc_primitives",
