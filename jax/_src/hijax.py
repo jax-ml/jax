@@ -31,7 +31,6 @@ from jax._src.api_util import (
     resolve_kwargs, infer_argnums_and_argnames, debug_info, is_hashable,
     dyn_args_fun, WrapHashably)
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
 from jax._src import pretty_printer as pp
 from jax._src import source_info_util
 from jax._src import stages
@@ -715,8 +714,8 @@ def _lin_from_jvp(self, nzs_in, *primals):
 
   dbg = debug_info('linearize_from_jvp', self.jvp, (primals, primals), {})
   out_primals_flat, nzs_out_flat, consts, _, linearized = ad.linearize_from_jvp(
-      lu.wrap_init(jvp_flat, debug_info=dbg), True, nzs_in_flat,
-      False, False, primals_flat, {})
+      jvp_flat, True, nzs_in_flat, False, False, primals_flat, {},
+      debug_info=dbg)
   out_primals = tree_unflatten(self.out_tree, out_primals_flat)
   nzs_out = api.mirror_tree_map(lambda x: x, self.out_tree, list(nzs_out_flat))
   return out_primals, DerivedLinearization(consts, linearized), nzs_out

@@ -766,7 +766,6 @@ class LinearizeTrace(Trace):
         self.parent_trace, tuple(primals_in), avals,
         dict(subfuns=(fun, jvp), symbolic_zeros=symbolic_zeros))
 
-    @partial(lu.wrap_init, debug_info=jvp.debug_info)
     def _f_jvp(primals, tangents):
       outs = jvp.call_wrapped(*primals, *tangents)
       primals_out, tangents_out = split_list(outs, [len(outs) // 2])
@@ -777,7 +776,8 @@ class LinearizeTrace(Trace):
       nonzeros_in = [type(t) is not Zero for t in tangents_in]
       primals_out, tangent_nzs_out, residuals, structured_residuals, linearized = \
           linearize_from_jvp(_f_jvp, True, nonzeros_in, symbolic_zeros,
-                             instantiate_zeros, primals_in, {})
+                             instantiate_zeros, primals_in, {},
+                             debug_info=jvp.debug_info)
 
     with core.set_current_trace(self.tangent_trace):
       tangents_out = linearized(residuals, structured_residuals, *tangents_in)
@@ -834,15 +834,14 @@ def fallback_linearize_rule(_prim: core.Primitive,
     msg = f"Differentiation rule for '{_prim}' not implemented"
     raise NotImplementedError(msg)
   debug_jvp = debug_info("linearize_prim_jvp", jvp, primals, params)
-  return linearize_from_jvp(lu.wrap_init(jvp, debug_info=debug_jvp),
-                            _prim.multiple_results, _nonzeros, False, False,
-                            primals, params)
+  return linearize_from_jvp(jvp, _prim.multiple_results, _nonzeros, False,
+                            False, primals, params, debug_info=debug_jvp)
 
-def linearize_from_jvp(jvp: lu.WrappedFun,
+def linearize_from_jvp(jvp: Callable,
                        multiple_results: bool,
                        nonzeros: Sequence[bool],
                        user_facing_symbolic_zeros: bool, instantiate_input_zeros: bool,
-                       primals, params):
+                       primals, params, debug_info: core.DebugInfo):
   current_name_stack = source_info_util.current_name_stack()
   with core.take_current_trace() as parent_trace:
     trace = pe.JaxprTrace(parent_trace, current_name_stack, core.TraceTag())
@@ -868,7 +867,7 @@ def linearize_from_jvp(jvp: lu.WrappedFun,
     with core.set_current_trace(trace):
       tangent_args = [trace.new_arg(pe.PartialVal.unknown(a)) if nz else make_zero(a)
                       for a, nz in zip(tangent_avals, nonzeros)]
-      out_primals, out_tangents = jvp.call_wrapped(
+      out_primals, out_tangents = jvp(
           tuple(primals), tuple(tangent_args), **params)
 
     if not multiple_results:
@@ -890,7 +889,7 @@ def linearize_from_jvp(jvp: lu.WrappedFun,
     in_tracers = [t for t, nz in zip(tangent_args, nonzeros) if nz]
     jaxpr, out_consts, _ = pe.tracers_to_jaxpr(
         in_tracers, out_nz_tracers, trace.effect_handles,
-        jvp.debug_info.with_unknown_names())
+        debug_info.with_unknown_names())
     jaxpr, out_consts = _dce_consts(jaxpr, out_consts)
 
     def linearized(residuals, _, *tangents):
