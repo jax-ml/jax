@@ -1139,10 +1139,16 @@ def _get_token_sharding(
   return ns._to_sdy_sharding(0)
 
 
-def _get_spmdaxis_ctx_mesh(mesh):
+def _concretize_mesh(mesh):
   if isinstance(mesh, AbstractMesh):
     concrete_mesh = get_concrete_mesh()
-    return concrete_mesh if not concrete_mesh.empty else mesh
+    if concrete_mesh.empty:
+      return mesh
+    if concrete_mesh.abstract_mesh == mesh:
+      return concrete_mesh
+    assert concrete_mesh.size == mesh.size
+    return pxla._abstract_to_concrete_mesh(
+        mesh, concrete_mesh._internal_device_list)
   return mesh
 
 
@@ -1151,7 +1157,7 @@ def _shard_map_lowering(
     out_specs, check_vma, newly_manual_axes):
   in_avals_ = [v.aval for v in jaxpr.invars]
   new_axis_context = sharding_impls.SPMDAxisContext(
-      _get_spmdaxis_ctx_mesh(mesh), newly_manual_axes | set(mesh.manual_axes))
+      _concretize_mesh(mesh), newly_manual_axes | set(mesh.manual_axes))
   sub_ctx = ctx.module_context.replace(axis_context=new_axis_context)
 
   effects = list(mlir.effects_lib.ordered_effects.filter_in(jaxpr.effects))
@@ -1319,8 +1325,7 @@ def _shard_map_impl(trace, prim, fun, args, *, mesh, in_specs,
   del prim
   _check_no_eager_ref_args(args)
   if isinstance(mesh, AbstractMesh):
-    concrete_mesh = get_concrete_mesh()
-    mesh = concrete_mesh if not concrete_mesh.empty else mesh
+    mesh = _concretize_mesh(mesh)
     mesh = get_mesh_from_args(args, mesh)
   cur_mesh = get_abstract_mesh()
   args_ = map(partial(_unmatch_spec, mesh, check_vma, cur_mesh, newly_manual_axes),

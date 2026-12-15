@@ -1697,6 +1697,65 @@ class ShardMapTest(jtu.JaxTestCase):
       shard_map(lambda x, y: (x, y), mesh=abstract_mesh, in_specs=P('x'),
                 out_specs=P('x'))(arr, arr_mesh2)
 
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_jit(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    @jax.jit
+    def f(x):
+      with jax.use_abstract_mesh(inner.abstract_mesh):
+        x = jax.reshard(x, NamedSharding(inner, spec))
+        y = jax.shard_map(body, out_specs=spec)(x)
+      return jax.reshard(y, P('p'))
+
+    out = f(x)
+    self.assertArraysEqual(out, np.array([1., 1., 5., 5.], dtype=np.float32))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('p')))
+
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_grad(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    @jax.jit
+    def f(x):
+      with jax.use_abstract_mesh(inner.abstract_mesh):
+        x = jax.reshard(x, NamedSharding(inner, spec))
+        y = jax.shard_map(body, mesh=inner.abstract_mesh, out_specs=spec)(x)
+      return jnp.sum(jax.reshard(y, P('p')) ** 2)
+
+    g = jax.grad(f)(x)
+    self.assertArraysEqual(g, np.array([4., 4., 20., 20.], dtype=np.float32))
+    self.assertEqual(g.sharding, NamedSharding(mesh, P('p')))
+
+  @jtu.with_explicit_mesh((4,), 'p')
+  def test_use_abstract_mesh_reshape_eager(self, mesh):
+    inner = Mesh(mesh.devices.reshape(2, 2), ('x', 'y'),
+                 (AxisType.Explicit, AxisType.Explicit))
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('p'))
+    spec = P(('x', 'y'))
+
+    def body(v):
+      return lax.psum(v, 'y')
+
+    with jax.use_abstract_mesh(inner.abstract_mesh):
+      x = jax.reshard(x, NamedSharding(inner, spec))
+      y = jax.shard_map(body, out_specs=spec)(x)
+    out = jax.reshard(y, P('p'))
+    self.assertArraysEqual(out, np.array([1., 1., 5., 5.], dtype=np.float32))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('p')))
+
   @parameterized.parameters([True, False])
   @jtu.run_on_devices('cpu', 'gpu', 'tpu')
   @jtu.thread_unsafe_test()
