@@ -26,16 +26,16 @@ import hypothesis as hp
 import hypothesis.strategies as hps
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic import sc_core
 from jax._src.pallas.mosaic import tpu_info
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import numpy as np
 
 

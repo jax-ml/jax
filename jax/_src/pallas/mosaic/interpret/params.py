@@ -133,7 +133,7 @@ class InterpretParams(SharedInterpretParams):
 
   To run a kernel under TPU interpret mode, pass an instance of
   ``InterpretParams`` as an argument for the ``interpret`` parameter of
-  :func:`jax.experimental.pallas.pallas_call` or
+  :func:`jax.pallas.pallas_call` or
   :func:`jax.experimental.pallas.core_map`.
 
   NOTE: If an exception is raised while interpreting a kernel, you must call

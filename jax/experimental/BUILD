@@ -384,13 +384,13 @@ pytype_strict_library(
     ],
     deps = [
         ":mosaic_gpu",
-        ":pallas",
-        ":pallas_mosaic_gpu",
         "//jax",
         "//jax/_src:dtypes",
         "//jax/_src:test_util",  # This is only to make them runnable as jax_multiplatform_test...
         "//jax/_src/lib",
         "//jax/extend:backend",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("numpy"),
 )
 
@@ -438,13 +438,13 @@ pytype_strict_library(
         ":pallas_tpu_ops_users",
     ],
     deps = [
-        ":pallas",
-        ":pallas_tpu",
         "//jax",
         "//jax/_src:dtypes",
         "//jax/_src:random",
         "//jax/_src:shard_map",
         "//jax/_src:util",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps("numpy"),
 )
 

@@ -1091,7 +1091,7 @@ def im2col_ref(
     view[r, dh, dw, c] == padded[n, h + dh, w + dw, c]
 
   The view can only be read by
-  :func:`jax.experimental.pallas.mosaic_gpu.copy_gmem_to_smem`, and must be
+  :func:`jax.pallas.mosaic_gpu.copy_gmem_to_smem`, and must be
   indexed as ``view.at[rows, *window_offsets, channels]``, where:
 
   * ``rows`` is a unit-stride slice selecting up to 1024 windows;

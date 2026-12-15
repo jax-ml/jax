@@ -167,7 +167,7 @@ def poison_buffers_enabled() -> bool:
 
 def debug_check(condition, message):
   """Check the condition if
-  :func:`~jax.experimental.pallas.enable_debug_checks` is set, otherwise
+  :func:`~jax.pallas.enable_debug_checks` is set, otherwise
   do nothing.
   """
   return checkify.debug_check(condition, message)
@@ -1550,9 +1550,9 @@ type ScratchShapeTree = (
 
 @dataclasses.dataclass(init=False, kw_only=True)
 class GridSpec:
-  """Encodes the grid parameters for :func:`jax.experimental.pallas.pallas_call`.
+  """Encodes the grid parameters for :func:`jax.pallas.pallas_call`.
 
-  See the documentation for :func:`jax.experimental.pallas.pallas_call`,
+  See the documentation for :func:`jax.pallas.pallas_call`,
   and also :ref:`pallas_grids_and_blockspecs` for a more detailed
   description of the parameters.
   """

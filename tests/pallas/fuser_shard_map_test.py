@@ -16,14 +16,14 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import core as jax_core
 from jax._src import test_util as jtu
 from jax._src import tpu_info
 from jax._src.pallas.fuser import fusible_dtype
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import fuser
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import fuser
+from jax.pallas import tpu as pltpu
 from jax.sharding import AxisType, PartitionSpec as P
 import numpy as np
 

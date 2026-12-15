@@ -25,6 +25,7 @@ from absl.testing import parameterized
 import hypothesis as hp
 import hypothesis.strategies as hps
 import jax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import deprecations
 from jax._src import hijax
@@ -34,9 +35,8 @@ from jax._src import test_util as jtu
 from jax._src import test_warning_util
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 
@@ -2727,7 +2727,7 @@ class PipelineHijaxTest(jtu.JaxTestCase):
           src_sem: state.TransformedRef,
           dst_sem: state.TransformedRef,
           device_id: jax.Array | int | None,
-          device_id_type: pl.DeviceIdType,
+          device_id_type,
           priority: int,
           add: bool,
       ) -> None:

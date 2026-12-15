@@ -29,11 +29,11 @@ from jax._src import test_util as jtu
 from jax._src.pallas import core
 
 try:
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 except ImportError:
   pltpu = None
+from jax import pallas as pl
 import jax.numpy as jnp
-from jax.experimental import pallas as pl
 from jax import export
 import numpy as np
 

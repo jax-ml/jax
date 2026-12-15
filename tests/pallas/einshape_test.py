@@ -21,12 +21,12 @@ from absl.testing import parameterized
 import hypothesis as hp
 from hypothesis import strategies as st
 import jax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 

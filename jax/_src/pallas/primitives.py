@@ -467,7 +467,7 @@ def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
          _function_name="swap") -> jax_typing.Array:
   """Swaps the value at the given index and returns the old value.
 
-  See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
+  See :func:`~jax.pallas.load` for the meaning of the arguments.
 
   Returns:
     The value stored in the ref prior to the swap.
@@ -483,7 +483,7 @@ def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
 def store(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None) -> None:
   """Stores a value at the given index.
 
-  See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
+  See :func:`~jax.pallas.load` for the meaning of the arguments.
   """
   _ = swap(x_ref_or_view, idx, val, mask=mask, eviction_policy=eviction_policy,
            _function_name="store")
@@ -607,7 +607,7 @@ def run_scoped(
 
   The positional and keyword arguments describe which reference types
   to allocate for each argument. Each backend has its own set of reference
-  types in addition to :class:`jax.experimental.pallas.MemoryRef`.
+  types in addition to :class:`jax.pallas.MemoryRef`.
 
   When ``collective_axes`` is specified, the same allocation will be returned for
   all programs that only differ in their program ids along the collective axes.
@@ -751,7 +751,7 @@ def get_global(what: pallas_core.ScratchShape) -> jax_typing.Array:
 
   Args:
     what: The reference type to allocate. Each backend has its own set of
-      reference types (e.g., :class:`jax.experimental.pallas.mosaic_gpu.SemaphoreType` for GPU).
+      reference types (e.g., :class:`jax.pallas.mosaic_gpu.SemaphoreType` for GPU).
 
   Example::
 

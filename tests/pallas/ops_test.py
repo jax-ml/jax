@@ -25,6 +25,7 @@ from absl.testing import parameterized
 import jax
 from jax import api_util
 from jax import lax
+from jax import pallas as pl
 from jax import random
 from jax._src import config
 from jax._src import dtypes
@@ -34,17 +35,16 @@ from jax._src import flattree as ft
 from jax._src import hypothesis_test_util as htu
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas import primitives as pallas_primitives
-from jax.experimental import pallas as pl
 from jax._src.interpreters import partial_eval as pe
 import jax.numpy as jnp
 import numpy as np
 
 if sys.platform != "win32":
   try:
-    from jax.experimental.pallas import mosaic_gpu as plgpu_mgpu
+    from jax.pallas import mosaic_gpu as plgpu_mgpu
   except ImportError:
     plgpu_mgpu = None
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 else:
   plgpu_mgpu = None
   pltpu = None

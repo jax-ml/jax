@@ -1427,7 +1427,7 @@ def matmul_push_rhs(
 
   Args:
     rhs: The right-hand side operand. Must be K x K where K is equal to
-      :data:`jax.experimental.pallas.tpu.TPUInfo.mxu_column_size` for the target
+      :data:`jax.pallas.tpu.TPUInfo.mxu_column_size` for the target
       TPU (obtained from `get_tpu_info`). If the matmul datatype is sub-byte,
       then the shape must be 2K x K if `transpose=False`, or K x 2K if
       `transpose=True`. Note that the matmul data type is determined by the LHS
@@ -1586,7 +1586,7 @@ def matmul_lhs_fifo(
   Args:
     lhs: The left-hand side operand. Must be M x K for M divisible by the number
       of sublanes multiplied by datatype packing and K equal to
-      :data:`jax.experimental.pallas.tpu.TPUInfo.mxu_column_size` for the target
+      :data:`jax.pallas.tpu.TPUInfo.mxu_column_size` for the target
       TPU (obtained from `get_tpu_info`). If the matmul datatype is sub-byte,
       then the shape must be M x 2K.
     mxu_index: The MXU to use.
@@ -1870,8 +1870,8 @@ def has_memory_space(
   annotation, this primitive emits a delayed check that is resolved against
   the physical memory space of ``ref`` at compilation time.
 
-  Use this with :func:`jax.lax.cond` or :func:`jax.experimental.pallas.when`
-  to specialize kernel branches for :data:`jax.experimental.pallas.ANY`
+  Use this with :func:`jax.lax.cond` or :func:`jax.pallas.when`
+  to specialize kernel branches for :data:`jax.pallas.ANY`
   references.
   """
   if isinstance(ref, state.TransformedRef):

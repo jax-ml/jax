@@ -1107,7 +1107,7 @@ def _pallas_call_state_discharge_rule(
   return updated_vals_in, rest
 
 
-@partial(api_boundary, repro_api_name="jax.experimental.pallas.pallas_call")
+@partial(api_boundary, repro_api_name="jax.pallas.pallas_call")
 def pallas_call(
     kernel: Callable[..., None],
     out_shape: Any,
@@ -1127,7 +1127,7 @@ def pallas_call(
 ) -> Callable[..., Any]:
   """Entry point for creating a Pallas kernel.
 
-  In contrast to :func:`jax.experimental.pallas.kernel`, this entry point
+  In contrast to :func:`jax.pallas.kernel`, this entry point
   assumes that the kernel will be executed over a ``grid``.
 
   See the `Pallas documentation <https://pallas.jax.dev>`_.
@@ -1143,12 +1143,12 @@ def pallas_call(
       must not be also given.
     grid: the iteration space, as a tuple of integers. The kernel is executed as
       many times as ``prod(grid)``. See details at :ref:`pallas_grid`.
-    in_specs: a PyTree of :class:`jax.experimental.pallas.BlockSpec` with a
+    in_specs: a PyTree of :class:`jax.pallas.BlockSpec` with a
       structure matching that of the positional arguments. The default value for
       ``in_specs`` specifies the whole array for all inputs, e.g., as
       ``pl.BlockSpec(x.shape, lambda *indices: (0,) * x.ndim)``. See details at
       :ref:`pallas_blockspec`.
-    out_specs: a PyTree of :class:`jax.experimental.pallas.BlockSpec` with a
+    out_specs: a PyTree of :class:`jax.pallas.BlockSpec` with a
       structure matching that of the outputs. The default value for
       ``out_specs`` specifies the whole array, e.g., as ``pl.BlockSpec(x.shape,
       lambda *indices: (0,) * x.ndim)``. See details at :ref:`pallas_blockspec`.
@@ -1170,7 +1170,7 @@ def pallas_call(
       {file}:{line}`.
     compiler_params: Optional compiler parameters. The value should be a
       backend-specific dataclass (for example,
-      :class:`jax.experimental.pallas.tpu.CompilerParams`).
+      :class:`jax.pallas.tpu.CompilerParams`).
     metadata: Optional dictionary of information about the kernel that will be
       serialized as JSON in the HLO. Can be used for debugging and analysis.
 

@@ -19,6 +19,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import core
 from jax._src import custom_derivatives
@@ -31,7 +32,6 @@ from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas.fuser import block_spec as block_spec_lib
 from jax._src.pallas.fuser import custom_fusion_lib
 from jax.experimental import checkify
-from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
 

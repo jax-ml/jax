@@ -34,6 +34,7 @@ from absl.testing import parameterized
 import jax
 from jax import export
 from jax import lax
+from jax import pallas as pl
 from jax import sharding
 from jax._src import config
 from jax._src import core as jax_core
@@ -50,10 +51,9 @@ from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import lowering as mgpu_lowering
 from jax._src.pallas.mosaic_gpu import pipeline as mgpu_pipeline
 from jax._src.state import types as state_types
-from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as _plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as _plgpu
 import numpy as np
 
 try:
@@ -4214,6 +4214,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
   def test_ref_union_deprecated_alias(self):
     if self.is_wg_semantics():
       self.skipTest("Does not depend on lowering semantics.")
+    import jax.experimental.pallas.mosaic_gpu  # pylint: disable=g-import-not-at-top
     msg = "jax.pallas.mosaic_gpu.RefUnion is deprecated"
     for mod in (jax.pallas.mosaic_gpu, jax.experimental.pallas.mosaic_gpu):
       if deprecations.is_accelerated_attribute(mod, "RefUnion"):

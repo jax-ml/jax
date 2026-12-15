@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import functools
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import json
 import re
 from absl.testing import absltest
@@ -22,9 +25,6 @@ from jax import lax
 from jax._src import shard_map
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 import numpy as np
 

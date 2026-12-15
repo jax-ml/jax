@@ -23,6 +23,7 @@ import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import core as jax_core
 from jax._src import hijax
@@ -31,12 +32,11 @@ from jax._src import tpu_custom_call
 from jax._src.lib.mlir import ir
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.state import primitives as state_primitives
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import fuser
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.ad_checkpoint
 import jax.numpy as jnp
+from jax.pallas import fuser
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import numpy as np
 
 

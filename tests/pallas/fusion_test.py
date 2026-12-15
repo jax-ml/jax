@@ -26,8 +26,8 @@ from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.pallas.fuser.fusible import disable_nested_fuse
-from jax.experimental.pallas import fuser
 import jax.numpy as jnp
+from jax.pallas import fuser
 import numpy as np
 
 jax.config.parse_flags_with_absl()

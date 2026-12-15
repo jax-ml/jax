@@ -14,6 +14,8 @@
 
 import dataclasses
 import functools
+from jax import pallas as pl
+from jax.pallas import mosaic_gpu as plgpu
 import math
 from typing import Any
 from absl.testing import absltest
@@ -23,8 +25,6 @@ from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic_gpu.interpret import interpret_pallas_call as mosaic_interpret
 from jax._src.pallas.mosaic_gpu.interpret.params import force_gpu_interpret_mode
 from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams as InterpretParams
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.pallas.ops.gpu import hopper_matmul_mgpu
 import jax.numpy as jnp
 import numpy as np

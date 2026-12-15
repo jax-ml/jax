@@ -32,6 +32,7 @@ from absl.testing import parameterized
 import jax
 from jax import api_util
 from jax import lax
+from jax import pallas as pl
 from jax._src import compilation_cache
 from jax._src import config
 from jax._src import core as jax_core
@@ -51,13 +52,12 @@ from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
 from jax.experimental import mesh_utils
 from jax.experimental import mosaic
-from jax.experimental import pallas as pl
 from jax.experimental.layout import Layout
 from jax.experimental.layout import with_layout_constraint
 from jax.experimental.mosaic.dialects import tpu
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu import example_kernel
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 

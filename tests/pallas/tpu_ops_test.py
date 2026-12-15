@@ -20,18 +20,18 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
 from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
 import numpy as np
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
 

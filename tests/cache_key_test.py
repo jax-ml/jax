@@ -25,7 +25,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
+from jax import pallas as pl
 from jax._src import cache_key
 from jax._src import compiler
 from jax._src import config

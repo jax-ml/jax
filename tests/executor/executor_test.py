@@ -26,8 +26,8 @@ from jax._src import test_util as jtu
 from jax._src.state import discharge as state_discharge
 from jax._src.state.types import AbstractRef, ReadEffect, WriteEffect
 from jax._src.executor import executor
-from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 from jax.sharding import Mesh
 import numpy as np
 

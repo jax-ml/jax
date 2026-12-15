@@ -18,9 +18,9 @@ import json
 
 from absl.testing import absltest
 import jax
+from jax import pallas
 from jax._src import test_util as jtu
 from jax._src.lib.mlir import ir
-from jax.experimental import pallas
 import jax.numpy as jnp
 
 jax.config.parse_flags_with_absl()

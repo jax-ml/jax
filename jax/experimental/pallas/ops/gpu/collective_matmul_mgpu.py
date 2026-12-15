@@ -19,11 +19,11 @@ import itertools
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
+from jax import pallas as pl
 from jax.experimental.mosaic.gpu import profiler
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.pallas.ops.gpu import hopper_matmul_mgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 
 
 MatmulDimension = hopper_matmul_mgpu.MatmulDimension

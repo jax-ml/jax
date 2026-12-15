@@ -15,9 +15,9 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
 from jax.experimental.pallas.ops.tpu.ragged_paged_attention import (
     dynamic_validate_inputs,
     ragged_paged_attention,

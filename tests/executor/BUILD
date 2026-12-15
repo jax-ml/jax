@@ -38,7 +38,7 @@ jax_multiplatform_test(
         "//jax/executor",
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas:mosaic_gpu",
         "//jaxlib/thunky:test_custom_calls",
     ] + py_deps([
         "absl/testing",
@@ -71,7 +71,7 @@ jax_multiplatform_test(
         "//jax/executor",
         "//jax/experimental:mosaic_gpu",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",

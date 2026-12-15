@@ -17,15 +17,15 @@ from __future__ import annotations
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import rng_order as ro
 from jax._src.pallas.fuser import block_spec
 from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
 from jax._src.random import prng
 import jax._src.test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 

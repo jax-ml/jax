@@ -19,11 +19,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import numpy as jnp
+from jax import pallas as pl
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic import error_handling
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 

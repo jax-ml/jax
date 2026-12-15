@@ -127,7 +127,7 @@ def force_tpu_interpret_mode(params: InterpretParams = InterpretParams()):
 
   Args:
     params: an instance of :class:`InterpretParams`.  Any call to
-      :func:`jax.experimental.pallas.pallas_call` or
+      :func:`jax.pallas.pallas_call` or
       :func:`jax.experimental.pallas.core_map` that is traced under this context
       manager will be run with ``interpret=params``.  When ``params`` is not
       ``None``, this will cause those calls to run with TPU interpret mode.

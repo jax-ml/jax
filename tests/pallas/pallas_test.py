@@ -26,6 +26,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax import random
 from jax._src import checkify
 from jax._src import config
@@ -36,7 +37,6 @@ from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
 import jax.numpy as jnp
 import numpy as np
@@ -44,8 +44,8 @@ import numpy as np
 os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.5"
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
-  from jax.experimental.pallas import mosaic_gpu as plmgpu
+  from jax.pallas import mosaic_gpu as plmgpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
   plmgpu = None

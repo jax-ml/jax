@@ -83,7 +83,7 @@ pytype_strict_library(
         "//jax/_src/lib",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps("numpy"),
 )
 
@@ -174,7 +174,7 @@ pytype_strict_library(
         "//jax/_src:util",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ],
 )
 
