@@ -845,6 +845,19 @@ def _run_state_impl(*args: Any, jaxpr: core.Jaxpr,
 run_state_p.def_impl(_run_state_impl)
 mlir.register_lowering(run_state_p, mlir.lower_fun(_run_state_impl))
 
+def _run_state_partition_rule(in_avals, out_avals, *, jaxpr, which_linear,
+                              is_initialized):
+  del in_avals, out_avals, which_linear
+  if not all(is_initialized):
+    raise NotImplementedError(
+        "Uninitialized Refs are not supported in partitioning.")
+  def partition(*args):
+    from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+    discharged = discharge_state(jaxpr)
+    return pxla.partition_eval_jaxpr(discharged, discharged.consts, *args)
+  return partition
+core.collective_rules[run_state_p] = _run_state_partition_rule
+
 def _run_state_abstract_eval(*avals: core.AbstractValue, jaxpr: core.Jaxpr,
                              which_linear: tuple[bool, ...],
                              is_initialized: tuple[bool, ...]):

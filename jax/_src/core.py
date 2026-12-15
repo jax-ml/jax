@@ -3499,6 +3499,7 @@ class PartitioningRule:
   per_shard_params: dict[str, Any] | None = None
 
 collective_rules: dict[Primitive, Callable[..., Any]] = {}
+noop_partition_primitives: set[Primitive] = set()
 
 
 # ------------------- Call -------------------
