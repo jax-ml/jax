@@ -391,7 +391,7 @@ class BufferedRefBase:
 
   @property
   def is_manual(self):
-    return self.buffer_type == BufferType.MANUAL
+    return self.buffer_type == BufferType["MANUAL"]
 
   @property
   def is_trivial_windowing(self) -> bool:
