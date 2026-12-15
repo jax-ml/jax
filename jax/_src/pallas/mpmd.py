@@ -44,6 +44,7 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import pallas_call
 from jax._src.state import discharge as state_discharge
+from jax._src.state import types as state_types
 from jax._src.typing import Array
 
 
@@ -171,7 +172,14 @@ def _mpmd_map_abstract_eval(
         f" {[None if not isinstance(a, state.AbstractRef) else a.manual_axis_type for a in in_avals]}"
     )
 
-  # TODO(slebedev): Handle pinned buffers as in ``pallas_call``.
+  if missing := {
+      i
+      for i, a in enumerate(in_avals)
+      if isinstance(a, state_types.AbstractLinVal)
+  } - set(input_output_aliases):
+    raise ValueError(
+        f"input pinned buffers without input_output_aliases: {missing}"
+    )
   outin_aliases = {
       out_idx: in_idx for in_idx, out_idx in input_output_aliases.items()
   }
@@ -258,10 +266,20 @@ def _mpmd_map_discharge_rule(
       for arg, aval, memory_space in zip(args, ctx.in_avals, in_memory_spaces)
   )
 
-  write_indices = sorted(write_indices)
+  # A pinned ref discharges to a linear value, which may only be consumed
+  # once. Thread every pinned ref through the kernel as an output, even when
+  # the kernel only reads it, so the pinned buffer reaches `Unpin` via the
+  # kernel output instead of directly alongside the kernel input.
+  pinned_indices = {
+      i
+      for i, (aval, arg) in enumerate(zip(ctx.in_avals, args))
+      if isinstance(aval, state.AbstractRef)
+      and isinstance(jax_core.typeof(arg), state_types.AbstractLinVal)
+  }
+  out_indices = sorted(write_indices | pinned_indices)
   num_in = len(ctx.in_avals)
   num_out_orig = len(out_avals)
-  num_out_new = len(write_indices)
+  num_out_new = len(out_indices)
 
   new_jaxprs = []
   all_meshes = (*meshes, *external_meshes)
@@ -282,7 +300,7 @@ def _mpmd_map_discharge_rule(
     in_avals_trace, orig_out_avals_trace, scratch_avals_trace = util.split_list(
         all_in_avals, [num_in, num_out_orig]
     )
-    new_out_avals_trace = [ctx.in_avals[i] for i in write_indices]
+    new_out_avals_trace = [ctx.in_avals[i] for i in out_indices]
     tracing_avals = (
         in_avals_trace
         + orig_out_avals_trace
@@ -307,7 +325,7 @@ def _mpmd_map_discharge_rule(
       ctx.in_avals[outin_aliases[i]] if i in outin_aliases else a
       for i, a in enumerate(out_avals)
   ]
-  new_out_avals = [ctx.in_avals[i] for i in write_indices]
+  new_out_avals = [ctx.in_avals[i] for i in out_indices]
   updated_out_avals = [
       state_discharge.discharged_aval(
           a, discharge=True, strip_memory_space=ctx.strip_memory_space
@@ -316,7 +334,7 @@ def _mpmd_map_discharge_rule(
   ]
 
   new_aliases = dict(input_output_aliases)
-  for out_idx, in_idx in enumerate(write_indices):
+  for out_idx, in_idx in enumerate(out_indices):
     new_aliases[in_idx] = num_out_orig + out_idx
 
   res = mpmd_map_p.bind(
@@ -337,7 +355,7 @@ def _mpmd_map_discharge_rule(
   # Split the results into original outputs and updated refs.
   ans, updated_refs = util.split_list(res, [num_out_orig])
   new_invals = [None] * len(ctx.in_avals)
-  for out_idx, in_idx in enumerate(write_indices):
+  for out_idx, in_idx in enumerate(out_indices):
     ms = pallas_core.get_memory_space_aval(ctx.in_avals[in_idx])
     new_invals[in_idx] = state_discharge.constrain(
         updated_refs[out_idx], ms, ctx.strip_memory_space
