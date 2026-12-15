@@ -67,6 +67,33 @@ def _mpmath_rsqrt(x):
   return 1 / mpmath.sqrt(x)
 
 
+@jax.jit
+def rsqrt_grad(x):
+  return jax.vmap(jax.grad(lax.rsqrt))(x)
+
+
+def _mpmath_rsqrt_grad(x):
+  if x < 0:
+    return mpmath.nan
+  if x == 0:
+    return -mpmath.inf
+  if mpmath.isinf(x):
+    return -0.0
+  return -mpmath.mpf("0.5") / (x * mpmath.sqrt(x))
+
+
+_RSQRT_INTERESTING_POINTS = [
+    float.fromhex(h)
+    for h in (
+        "0x1.fff002p-27",
+        "0x1.000080005p-620",
+        "0x1.00018f5913816p-458",
+        "0x1.f81ab000eb7d9p+479",
+        "0x1.0000000000002p+484",
+    )
+]
+
+
 @jtu.thread_unsafe_test_class()
 class RsqrtTest(jtu.JaxTestCase):
 
@@ -82,20 +109,53 @@ class RsqrtTest(jtu.JaxTestCase):
         ("tpu_7x", {f32: 1.0}),
     ]
     # Worst-case inputs across math libraries from Gladman et al.
-    interesting_points = [
-        float.fromhex(h)
-        for h in (
-            "0x1.fff002p-27",
-            "0x1.000080005p-620",
-            "0x1.00018f5913816p-458",
-            "0x1.f81ab000eb7d9p+479",
-            "0x1.0000000000002p+484",
-        )
-    ]
     util.check_unary_precision(
         self,
         lax.rsqrt,
         util.mpmath_reference(_mpmath_rsqrt, lambda x: np.reciprocal(np.sqrt(x))),
+        dtype,
+        bounds=bounds,
+        interesting_points=_RSQRT_INTERESTING_POINTS,
+    )
+
+
+@jtu.thread_unsafe_test_class()
+class RsqrtGradTest(jtu.JaxTestCase):
+
+  @parameterized.named_parameters(*DTYPE_PARAMS)
+  def test_rsqrt_grad_accuracy(self, dtype):
+    # grad(rsqrt)(x) is evaluated as -0.5 * (rsqrt(x) / x). When x is small
+    # enough that rsqrt(x) / x overflows finfo.max even though -0.5 * rsqrt(x) / x
+    # is still finite (the top binade [2^emax, 2^(emax+1))), the result
+    # prematurely overflows to -inf (~2^nmant ULPs).
+    bounds = [
+        (
+            ["cpu", "gpu"],
+            {
+                bf16: 128.0,
+                f16: 1024.0,
+                f32: 8388608.0,
+                f64: 4503599627370496.0,
+            },
+        ),
+        ("tpu", {bf16: 128.0, f32: 8388608.0}),
+    ]
+    finfo = jnp.finfo(dtype)
+    interesting_points = [
+        *_RSQRT_INTERESTING_POINTS,
+        # Premature overflow (rsqrt(x) / x == 2^maxexp), true overflow
+        # (0.5 * x^(-3/2) == 2^maxexp), and underflow (0.5 * x^(-3/2) == tiny).
+        2.0 ** (-2.0 * finfo.maxexp / 3.0),
+        2.0 ** (-2.0 * (finfo.maxexp + 1) / 3.0),
+        2.0 ** (-2.0 * (finfo.minexp + 1) / 3.0),
+    ]
+    util.check_unary_precision(
+        self,
+        rsqrt_grad,
+        util.mpmath_reference(
+            _mpmath_rsqrt_grad,
+            lambda x: -0.5 * np.reciprocal(x * np.sqrt(x)),
+        ),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -695,6 +755,7 @@ class ComplexAbsTest(jtu.JaxTestCase):
 
 util.register_benchmark(jnp.sqrt)
 util.register_benchmark(lax.rsqrt)
+util.register_benchmark(rsqrt_grad)
 util.register_benchmark(jnp.cbrt)
 util.register_benchmark(jnp.square)
 util.register_benchmark(jnp.reciprocal)
