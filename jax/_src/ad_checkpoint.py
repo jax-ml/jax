@@ -955,7 +955,8 @@ def name_jvp(primals, tangents, *, name):
 ad.primitive_jvps[name_p] = name_jvp
 
 mlir.register_lowering(name_p, lambda ctx, x, *, name: [x])
-core.noop_partition_primitives.add(name_p)
+core.collective_rules[name_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 def name_batcher(args, dims, *, name):
   (x,), (d,) = args, dims

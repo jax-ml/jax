@@ -120,7 +120,8 @@ def _stop_gradient_impl[T](x: T) -> T:
 stop_gradient_p : Primitive = Primitive('stop_gradient')
 stop_gradient_p.def_impl(_stop_gradient_impl)
 stop_gradient_p.def_abstract_eval(lambda x: x)
-core.noop_partition_primitives.add(stop_gradient_p)
+core.collective_rules[stop_gradient_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 # User-facing version of `Zero`
