@@ -998,7 +998,8 @@ class GetVmapParams(NamedTuple):
     )
 
 _float_elements = hps.floats(min_value=-100.0, max_value=100.0,
-                             allow_nan=False, allow_infinity=False)
+                             allow_nan=False, allow_infinity=False,
+                             width=32)
 
 @hps.composite
 def get_vmap_params(draw):
