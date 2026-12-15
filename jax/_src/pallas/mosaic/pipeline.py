@@ -702,6 +702,12 @@ class BufferedRef(BufferedRefBase):
           "use_lookahead=True requires input buffer_count >= 2, got"
           f" buffer_count={buffer_count!r} for {buffer_type}."
       )
+    if use_lookahead and any(
+        isinstance(bd, Indirect) for bd in spec.block_shape or ()
+    ):
+      raise ValueError(
+          "use_lookahead=True is not supported with Indirect block dimensions."
+      )
     if _window_aliases_source(spec.memory_space, source_memory_space):
       if buffer_memory_space is HBM:
         if source_memory_space not in (ANY, HBM):
@@ -1455,7 +1461,8 @@ class Scheduler:
               max_num_fetches=1,
           )
       else:
-        if step == 0:
+        # Indirect indices cannot be compared as scalars; conservatively refetch.
+        if step == 0 or buffered_ref.has_indirect:
           predicate = self.first_step & in_bounds
           fetch_indices = self.fetch_indices[step]
         else:

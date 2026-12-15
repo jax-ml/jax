@@ -1907,6 +1907,15 @@ class PallasCallMultipleBufferedPipelineTest(jtu.JaxTestCase):
       with self.assertRaisesRegex(ValueError, msg):
         make_ref(spec, jnp.float32, count, grid_rank=2, use_lookahead=True)
 
+  def test_lookahead_disallowed_with_indirect(self):
+    spec = pl.BlockSpec((pl.Indirect(8), 128), lambda i: (i, 0))
+    with self.assertRaisesRegex(
+        ValueError, 'use_lookahead=True is not supported with Indirect'
+    ):
+      pltpu.BufferedRef.input(
+          spec, jnp.float32, buffer_count=2, grid_rank=1, use_lookahead=True
+      )
+
   @parameterized.product(use_compiler_pipeline_emitter=[False, True])
   def test_single_buffered_output(self, use_compiler_pipeline_emitter):
     if (

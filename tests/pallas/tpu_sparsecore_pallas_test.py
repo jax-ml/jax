@@ -3624,8 +3624,15 @@ class PipelineTest(PallasSCTest):
     y = gather_emit(data, indices)
     np.testing.assert_array_equal(y, jnp.take(data, indices, axis=0))
 
-  @parameterized.product(kind=["ref", "array"])
-  def test_gather_via_indirect(self, kind):
+  @parameterized.parameters(
+      *(
+          dict(kind=k, buffer_count=b, num_steps=4)
+          for k, b in itertools.product(["ref", "array"], [2, 3])
+      ),
+      # Fewer grid steps than buffers.
+      dict(kind="ref", buffer_count=3, num_steps=1),
+  )
+  def test_gather_via_indirect(self, kind, buffer_count, num_steps):
     self.skip_if_tc_tiling()
     if plsc.get_sparse_core_info().num_cores < 2:
       self.skipTest("Test requires at least 2 SparseCores, but got "
@@ -3635,7 +3642,6 @@ class PipelineTest(PallasSCTest):
         core_axis_name="core", subcore_axis_name="subcore", num_cores=2
     )
     num_rows = 32
-    num_steps = 4
     x = jnp.arange(num_rows * self.num_lanes).reshape(num_rows, self.num_lanes)
     keys = jax.random.split(jax.random.key(42), num_steps)
     indices = jax.vmap(
@@ -3666,6 +3672,7 @@ class PipelineTest(PallasSCTest):
                       indices_ref.at[i] if kind == "ref" else indices_ref[i],
                       0,
                   ),
+                  pipeline_mode=pl.Buffered(buffer_count),
               ),
           ),
           out_specs=pl.BlockSpec(
