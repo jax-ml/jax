@@ -7372,16 +7372,15 @@ class ExplicitMXUTest(jtu.JaxTestCase):
 class MatmulPushRhsTransposeStagingRegisterTest(jtu.JaxTestCase):
   """Regression tests for https://github.com/jax-ml/jax/issues/43438.
 
-  When transpose=True, the libtpu compiler maps staging_register to hardware
-  MSR registers inconsistently between matmul_push_rhs and matmul_lhs_fifo /
-  matmul_acc_lhs.  Specifically, staging_register=1 with transpose=True causes
-  the push to target msra (register 0) while the subsequent load targets msrb
-  (register 1), leaving msra undrained and triggering "FIFO kMsrA0 full" on
-  the second pass.  JAX validates this combination at trace time.
+  The libtpu compiler maps staging_register to hardware MSR registers
+  inconsistently between matmul_push_rhs and matmul_lhs_fifo / matmul_acc_lhs,
+  regardless of transpose.  Any staging_register != 0 causes the push to target
+  the wrong register, leaving it undrained and triggering "FIFO full" on the
+  second pass.  JAX validates this at trace time.
   """
 
   def test_staging_register_nonzero_with_transpose_raises(self):
-    """staging_register != 0 combined with transpose=True must raise ValueError."""
+    """staging_register != 0 with transpose=True must raise ValueError."""
     m, k = 128, 128
     rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
 
@@ -7392,7 +7391,26 @@ class MatmulPushRhsTransposeStagingRegisterTest(jtu.JaxTestCase):
 
     with self.assertRaisesRegex(
         ValueError,
-        r"matmul_push_rhs with transpose=True requires staging_register=0",
+        r"matmul_push_rhs requires staging_register=0",
+    ):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, k), jnp.float32),
+      )(rhs)
+
+  def test_staging_register_nonzero_without_transpose_raises(self):
+    """staging_register != 0 with transpose=False must also raise ValueError."""
+    m, k = 128, 128
+    rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
+
+    def kernel(rhs_ref, _out_ref):
+      pltpu.matmul_push_rhs(
+          rhs_ref[...], staging_register=1, mxu_index=0, transpose=False
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"matmul_push_rhs requires staging_register=0",
     ):
       pl.pallas_call(
           kernel,
@@ -7419,14 +7437,14 @@ class MatmulPushRhsTransposeStagingRegisterTest(jtu.JaxTestCase):
       if "staging_register" in str(e):
         raise
 
-  def test_staging_register_nonzero_without_transpose_does_not_raise(self):
-    """staging_register != 0 without transpose must NOT raise at trace time."""
+  def test_staging_register_zero_without_transpose_does_not_raise(self):
+    """staging_register=0 with transpose=False must NOT raise at trace time."""
     m, k = 128, 128
     rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
 
     def kernel(rhs_ref, _out_ref):
       pltpu.matmul_push_rhs(
-          rhs_ref[...], staging_register=1, mxu_index=0, transpose=False
+          rhs_ref[...], staging_register=0, mxu_index=0, transpose=False
       )
 
     # Must not raise ValueError from the new validation.
