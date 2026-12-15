@@ -43,7 +43,6 @@ from jax._src import api_util
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
-from jax._src import dtypes
 from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import partial_eval as pe
@@ -188,6 +187,7 @@ def _bcoo_todense(data: Array, indices: Array, *, spinfo: SparseInfo
   """
   return bcoo_todense_p.bind(jnp.asarray(data), jnp.asarray(indices), spinfo=spinfo)
 
+@bcoo_todense_p.def_impl
 def _bcoo_todense_impl(data, indices, *, spinfo):
   shape = spinfo.shape
   n_batch, n_sparse, _, _ = _validate_bcoo(data, indices, shape)
@@ -232,7 +232,6 @@ ad.primitive_transposes[bcoo_todense_p] = _bcoo_todense_transpose
 batching.primitive_batchers[bcoo_todense_p] = _bcoo_todense_batching_rule
 mlir.register_lowering(bcoo_todense_p, mlir.lower_fun(
     _bcoo_todense_impl, multiple_results=False))
-dispatch.simple_impl(bcoo_todense_p)
 
 #--------------------------------------------------------------------
 # bcoo_fromdense
@@ -287,10 +286,10 @@ def _bcoo_fromdense(mat: Array, *, nse: int, n_batch: int = 0, n_dense: int = 0,
   """
   mat = jnp.asarray(mat)
   nse = core.concrete_or_error(operator.index, nse, _TRACED_NSE_ERROR)
-  index_dtype = dtypes.canonicalize_dtype(index_dtype)
   return bcoo_fromdense_p.bind(mat, nse=nse, n_batch=n_batch, n_dense=n_dense,
                                index_dtype=index_dtype)
 
+@bcoo_fromdense_p.def_impl
 def _bcoo_fromdense_impl(mat, *, nse, n_batch, n_dense, index_dtype):
   mat = jnp.asarray(mat)
   n_sparse = mat.ndim - n_dense - n_batch
@@ -362,7 +361,6 @@ ad.primitive_transposes[bcoo_fromdense_p] = _bcoo_fromdense_transpose
 batching.primitive_batchers[bcoo_fromdense_p] = _bcoo_fromdense_batching_rule
 mlir.register_lowering(bcoo_fromdense_p, mlir.lower_fun(
     _bcoo_fromdense_impl, multiple_results=True))
-dispatch.simple_impl(bcoo_fromdense_p)
 
 #----------------------------------------------------------------------
 # bcoo_extract
@@ -411,6 +409,7 @@ def _bcoo_extract(indices: Array, arr: Array, *, assume_unique=True) -> Array:
   """
   return bcoo_extract_p.bind(indices, arr, assume_unique=assume_unique)
 
+@bcoo_extract_p.def_impl
 def _bcoo_extract_impl(indices, arr, *, assume_unique):
   arr = jnp.asarray(arr)
   props = _validate_bcoo_indices(indices, arr.shape)
@@ -497,7 +496,6 @@ ad.primitive_transposes[bcoo_extract_p] = _bcoo_extract_transpose
 batching.primitive_batchers[bcoo_extract_p] = _bcoo_extract_batching_rule
 mlir.register_lowering(bcoo_extract_p, mlir.lower_fun(
     _bcoo_extract_impl, multiple_results=False))
-dispatch.simple_impl(bcoo_extract_p)
 
 #----------------------------------------------------------------------
 # bcoo_transpose
@@ -552,6 +550,7 @@ def _validate_permutation(data, indices, permutation, shape):
                               f"got permutation {permutation}, with {n_dense=}.")
   return batch_perm, sparse_perm, dense_perm
 
+@bcoo_transpose_p.def_impl
 def _bcoo_transpose_impl(data, indices, *, permutation: Sequence[int], spinfo: SparseInfo):
   batch_perm, sparse_perm, dense_perm = _validate_permutation(data, indices, permutation, spinfo.shape)
   n_batch = len(batch_perm)
@@ -601,7 +600,6 @@ ad.primitive_transposes[bcoo_transpose_p] = _bcoo_transpose_transpose
 batching.primitive_batchers[bcoo_transpose_p] = _bcoo_transpose_batch_rule
 mlir.register_lowering(bcoo_transpose_p, mlir.lower_fun(
     _bcoo_transpose_impl, multiple_results=True))
-dispatch.simple_impl(bcoo_transpose_p)
 
 #----------------------------------------------------------------------
 # bcoo_dot_general
@@ -1023,6 +1021,7 @@ def _bcoo_dot_general_sampled_simple2(A, B, indices, *, dimension_numbers, preci
     raise ValueError("too many batch dimensions.")
 
 
+@bcoo_dot_general_sampled_p.def_impl
 def _bcoo_dot_general_sampled_impl(A, B, indices, *, dimension_numbers):
   A = jnp.asarray(A)
   B = jnp.asarray(B)
@@ -1086,7 +1085,6 @@ batching.primitive_batchers[bcoo_dot_general_sampled_p] = _bcoo_dot_general_samp
 mlir.register_lowering(
     bcoo_dot_general_sampled_p,
     mlir.lower_fun(_bcoo_dot_general_sampled_impl, multiple_results=False))
-dispatch.simple_impl(bcoo_dot_general_sampled_p)
 
 #----------------------------------------------------------------------
 # bcoo_spdot_general
@@ -1155,6 +1153,7 @@ def _bcoo_spdot_general_unbatched(lhs_data, lhs_indices, rhs_data, rhs_indices, 
   # See https://github.com/jax-ml/jax/issues/10163.
   return _bcoo_sum_duplicates(out_data, out_indices, spinfo=SparseInfo(shape=out_shape), nse=out_nse)
 
+@bcoo_spdot_general_p.def_impl
 def _bcoo_spdot_general_impl(lhs_data, lhs_indices, rhs_data, rhs_indices, *, lhs_spinfo: SparseInfo, rhs_spinfo: SparseInfo,
                              dimension_numbers, preferred_element_type):
   lhs_shape = lhs_spinfo.shape
@@ -1295,7 +1294,6 @@ batching.primitive_batchers[bcoo_spdot_general_p] = _bcoo_spdot_general_batch_ru
 ad.primitive_jvps[bcoo_spdot_general_p] = _bcoo_spdot_general_jvp
 mlir.register_lowering(bcoo_spdot_general_p, mlir.lower_fun(
     _bcoo_spdot_general_impl, multiple_results=True))
-dispatch.simple_impl(bcoo_spdot_general_p)
 
 
 #----------------------------------------------------------------------
@@ -1319,6 +1317,7 @@ def bcoo_sort_indices(mat: BCOO) -> BCOO:
   return BCOO((data, indices), shape=mat.shape, indices_sorted=True,
               unique_indices=mat.unique_indices)
 
+@bcoo_sort_indices_p.def_impl
 def _bcoo_sort_indices_impl(data, indices, *, spinfo):
   props = _validate_bcoo(data, indices, spinfo.shape)
   if props.n_sparse == 0:
@@ -1380,7 +1379,6 @@ _bcoo_sort_indices_hlo = mlir.lower_fun(
 ad.primitive_jvps[bcoo_sort_indices_p] = _bcoo_sort_indices_jvp
 batching.primitive_batchers[bcoo_sort_indices_p] = _bcoo_sort_indices_batching_rule
 mlir.register_lowering(bcoo_sort_indices_p, _bcoo_sort_indices_hlo)
-dispatch.simple_impl(bcoo_sort_indices_p)
 
 
 #----------------------------------------------------------------------

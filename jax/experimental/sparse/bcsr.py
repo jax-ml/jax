@@ -39,7 +39,6 @@ from jax._src import api_util
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
-from jax._src import dtypes
 from jax._src.lax.lax import DotDimensionNumbers, _dot_general_batch_dim_nums
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.interpreters import ad
@@ -226,11 +225,11 @@ def _bcsr_fromdense(mat: ArrayLike, *, nse: int, n_batch: int = 0, n_dense: int 
   """
   mat = jnp.asarray(mat)
   nse = core.concrete_or_error(operator.index, nse, _TRACED_NSE_ERROR)
-  index_dtype = dtypes.canonicalize_dtype(index_dtype)
   return bcsr_fromdense_p.bind(mat, nse=nse, n_batch=n_batch, n_dense=n_dense,
                                index_dtype=index_dtype)
 
 
+@bcsr_fromdense_p.def_impl
 def _bcsr_fromdense_impl(mat, *, nse, n_batch, n_dense, index_dtype):
   mat = jnp.asarray(mat)
   n_sparse = mat.ndim - n_dense - n_batch
@@ -302,7 +301,6 @@ ad.primitive_transposes[bcsr_fromdense_p] = _bcsr_fromdense_transpose
 batching.primitive_batchers[bcsr_fromdense_p] = _bcsr_fromdense_batching_rule
 mlir.register_lowering(bcsr_fromdense_p, mlir.lower_fun(
     _bcsr_fromdense_impl, multiple_results=True))
-dispatch.simple_impl(bcsr_fromdense_p)
 
 
 #----------------------------------------------------------------------
@@ -341,6 +339,7 @@ def _bcsr_todense(data: ArrayLike, indices: ArrayLike, indptr: ArrayLike, *,
                              jnp.asarray(indptr), spinfo=spinfo)
 
 
+@bcsr_todense_p.def_impl
 def _bcsr_todense_impl(data, indices, indptr, *, spinfo):
   shape = spinfo.shape
   bcoo_indices = _bcsr_to_bcoo(indices, indptr, shape=shape)
@@ -379,7 +378,6 @@ ad.primitive_transposes[bcsr_todense_p] = _bcsr_todense_transpose
 batching.primitive_batchers[bcsr_todense_p] = _bcsr_todense_batching_rule
 mlir.register_lowering(bcsr_todense_p, mlir.lower_fun(
     _bcsr_todense_impl, multiple_results=False))
-dispatch.simple_impl(bcsr_todense_p)
 
 
 #--------------------------------------------------------------------
@@ -401,6 +399,7 @@ def bcsr_extract(indices: ArrayLike, indptr: ArrayLike, mat: ArrayLike) -> Array
   return bcsr_extract_p.bind(indices, indptr, mat)
 
 
+@bcsr_extract_p.def_impl
 def _bcsr_extract_impl(indices, indptr, mat):
   mat = jnp.asarray(mat)
   bcoo_indices = _bcsr_to_bcoo(indices, indptr, shape=mat.shape)
@@ -453,7 +452,6 @@ ad.primitive_transposes[bcsr_extract_p] = _bcsr_extract_transpose
 batching.primitive_batchers[bcsr_extract_p] = _bcsr_extract_batching_rule
 mlir.register_lowering(bcsr_extract_p, mlir.lower_fun(
     _bcsr_extract_impl, multiple_results=False))
-dispatch.simple_impl(bcsr_extract_p)
 
 
 #----------------------------------------------------------------------
