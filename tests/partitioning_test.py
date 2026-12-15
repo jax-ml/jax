@@ -3346,15 +3346,62 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
         out, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
     )
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false(self, mesh):
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return jnp.sum(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    hlo = f.lower(x).as_text()
+    self.assertEqual(hlo.count('sdy.manual_computation'), 1)
+    self.assertNotIn('all_reduce', hlo)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false_auto_axes(self, mesh):
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return jax.sharding.auto_axes(jnp.sum, out_sharding=P())(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    self.assertEqual(f.lower(x).as_text().count('sdy.manual_computation'), 1)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false_nested_jit(self, mesh):
+    @jax.jit
+    def inner(b):
+      return jnp.sum(b)
+
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return inner(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    self.assertEqual(f.lower(x).as_text().count('sdy.manual_computation'), 1)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
   @jtu.with_explicit_mesh((2,), ('x',))
-  def test_partition_eval_jaxpr_requires_jax_partitioning(self, mesh):
+  def test_local_jax_partitioning_false_with_jax_to_pallas_errors(self, mesh):
     def f(a):
       with mesh.jax_partitioning(False):
         return a + 1.0
 
     x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
-    with self.assertRaisesRegex(ValueError, 'jax_partitioning'):
-      jax.jit(f).lower(x)
+    with jax.jax_to_pallas(True):
+      with self.assertRaisesRegex(
+          ValueError,
+          'Cannot lower `add` in `partition_eval_jaxpr` with'
+          ' `jax_to_pallas=True` when `jax_partitioning` is not enabled',
+      ):
+        jax.jit(f).lower(x)
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_while_cond_ordered_effects(self, mesh):

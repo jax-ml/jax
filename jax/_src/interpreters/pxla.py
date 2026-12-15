@@ -1124,15 +1124,18 @@ def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
               eqn.source_info.traceback, name_stack=name_stack),
           eqn.ctx.manager):
       if not config.jax_partitioning.value:
-        raise ValueError(
-            f'Cannot lower `{prim}` in `partition_eval_jaxpr` when'
-            ' `jax_partitioning` is not enabled.')
-      mesh = get_abstract_mesh()
-      if not mesh.empty and not mesh.are_all_axes_explicit_or_manual:
-        raise ValueError(
-            f'Cannot lower `{prim}` with `jax_partitioning` when mesh has Auto'
-            f' axes: {mesh}')
-      ans = _partition_with_shard_map(cache, prim, mesh, eqn, invals)
+        if config.jax_to_pallas.value:
+          raise ValueError(
+              f'Cannot lower `{prim}` in `partition_eval_jaxpr` with'
+              ' `jax_to_pallas=True` when `jax_partitioning` is not enabled.')
+        ans = prim.bind(*invals, **prim.get_bind_params(eqn.params))
+      else:
+        mesh = get_abstract_mesh()
+        if not mesh.empty and not mesh.are_all_axes_explicit_or_manual:
+          raise ValueError(
+              f'Cannot lower `{prim}` with `jax_partitioning` when mesh has'
+              f' Auto axes: {mesh}')
+        ans = _partition_with_shard_map(cache, prim, mesh, eqn, invals)
     if prim.multiple_results:
       util.foreach(write, eqn.outvars, ans)
     else:
