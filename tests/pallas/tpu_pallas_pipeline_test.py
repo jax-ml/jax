@@ -4211,6 +4211,8 @@ class EmitPipelinePrefetchTest(jtu.JaxTestCase):
       ('dynamic_grid_and_scalar', 2, False, False, True, False),
       ('multicore', 2, False, False, False, True),
       ('multicore_lookahead', 2, True, False, False, True),
+      ('in_kernel', 2, False, False, False, False, jnp.float32, True),
+      ('multicore_in_kernel', 2, False, False, False, True, jnp.float32, True),
   )
   def test_1d_copy_prefetch(
       self,
@@ -4220,6 +4222,7 @@ class EmitPipelinePrefetchTest(jtu.JaxTestCase):
       dynamic: bool,
       multicore: bool,
       dtype: jnp.dtype = jnp.float32,
+      in_kernel: bool = False,
   ):
     if multicore:
       num_cores = pltpu.get_tpu_info().num_cores
@@ -4276,13 +4279,18 @@ class EmitPipelinePrefetchTest(jtu.JaxTestCase):
           out_specs=out_spec,
           dimension_semantics=dim_semantics,
           core_axis_name=core_axis_name,
-          mesh=mesh,
+          mesh=None if in_kernel else mesh,
           _explicit_indices=True,
       )
-      pref = async_prefetch(x)
+      if in_kernel:
+        def copy_kernel(x_hbm_ref, o_hbm_ref):
+          pref = async_prefetch(x_hbm_ref)
+          pipeline(x_hbm_ref, o_hbm_ref, allocations=pref)
+      else:
+        pref = async_prefetch(x)
 
-      def copy_kernel(x_hbm_ref, o_hbm_ref):
-        pipeline(x_hbm_ref, o_hbm_ref, allocations=pref)
+        def copy_kernel(x_hbm_ref, o_hbm_ref):
+          pipeline(x_hbm_ref, o_hbm_ref, allocations=pref)
 
       run_kernel = pl.kernel(
           copy_kernel,
@@ -4681,7 +4689,8 @@ class EmitPipelinePrefetchTest(jtu.JaxTestCase):
     x = jnp.arange(32 * 128, dtype=jnp.float32).reshape((32, 128))
     np.testing.assert_allclose(run(x), x + 1)
 
-  def test_p1b_no_pipelining_prefetch(self):
+  @parameterized.product(in_kernel=[False, True])
+  def test_p1b_no_pipelining_prefetch(self, in_kernel):
     mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
 
     @jax.jit
@@ -4703,18 +4712,19 @@ class EmitPipelinePrefetchTest(jtu.JaxTestCase):
           grid=(4,),
           in_specs=[in_spec],
           out_specs=out_spec,
-          mesh=mesh,
+          mesh=None if in_kernel else mesh,
           no_pipelining=True,
           _explicit_indices=True,
       )
-      pref = async_prefetch(x)
+      pref = None if in_kernel else async_prefetch(x)
 
       @pl.kernel(
           out_type=jax.ShapeDtypeStruct((32, 128), jnp.float32),
           mesh=mesh,
       )
       def copy_kernel(x_hbm_ref, o_hbm_ref):
-        pipeline(x_hbm_ref, o_hbm_ref, allocations=pref)
+        allocations = async_prefetch(x_hbm_ref) if in_kernel else pref
+        pipeline(x_hbm_ref, o_hbm_ref, allocations=allocations)
 
       return copy_kernel(x)
 

@@ -3688,7 +3688,8 @@ class PipelineTest(PallasSCTest):
         kernel(x, indices), jnp.take(x, indices, axis=0)
     )
 
-  def test_explicit_sc_tiling_1d(self):
+  @parameterized.product(async_prefetch=[False, True])
+  def test_explicit_sc_tiling_1d(self, async_prefetch):
     self.skip_if_tc_tiling("The test uses SC tiling.")
 
     num_steps = 4
@@ -3702,19 +3703,29 @@ class PipelineTest(PallasSCTest):
     def kernel(x_hbm_ref, o_hbm_ref):
       spec = pl.BlockSpec((self.num_lanes,), lambda i: (i,))
 
-      @functools.partial(
-          pltpu.emit_pipeline,
+      def body(step, x_ref, o_ref):
+        del step  # Unused.
+        o_ref[...] = x_ref[...] + 1
+
+      kwargs = dict(
           grid=(num_steps,),
-          in_specs=spec,
           out_specs=spec,
           tiling=pltpu.Tiling.SPARSE_CORE,
           _explicit_indices=True,
       )
-      def pipeline(step, x_ref, o_ref):
-        del step  # Unused.
-        o_ref[...] = x_ref[...] + 1
-
-      pipeline(x_hbm_ref, o_hbm_ref)
+      if async_prefetch:
+        in_spec = pl.BlockSpec(
+            (self.num_lanes,),
+            lambda i: (i,),
+            pipeline_mode=pl.Buffered(buffer_count=2, prefetched_count=1),
+        )
+        pipeline, prefetch = pltpu.emit_pipeline_with_async_prefetch(
+            body, in_specs=[in_spec], **kwargs
+        )
+        allocations = prefetch(x_hbm_ref)
+        pipeline(x_hbm_ref, o_hbm_ref, allocations=allocations)
+      else:
+        pltpu.emit_pipeline(body, in_specs=spec, **kwargs)(x_hbm_ref, o_hbm_ref)
 
     np.testing.assert_array_equal(kernel(x), x + 1)
 
