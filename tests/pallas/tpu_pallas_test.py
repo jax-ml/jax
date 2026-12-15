@@ -141,12 +141,17 @@ class TPUPipelineModeTest(ptu.PallasTPUTest):
         .compile()
         .as_text()
     )
-    pattern = (
-        r'"used_scoped_memory_configs":\[\{"memory_space":"1",.*?"size":"(\d+)"'
-    )
+    vmem_usages = [
+        int(cfg['size'])
+        for raw in re.findall(
+            r'"used_scoped_memory_configs"\s*:\s*(\[[^\]]*\])', compiled
+        )
+        for cfg in json.loads(raw)
+        if str(cfg.get('memory_space')) == '1'
+    ]
+    self.assertNotEmpty(vmem_usages)
     expected_vmem_usage = block_size * 4 * (2 + x_pmode.buffer_count + y_pmode.buffer_count)
-    vmem_usage = int(re.search(pattern, compiled).group(1))
-    self.assertEqual(vmem_usage, expected_vmem_usage)
+    self.assertEqual(vmem_usages[0], expected_vmem_usage)
     z = vadd(x, y)
     np.testing.assert_allclose(z, x + y)
 
