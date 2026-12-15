@@ -149,6 +149,7 @@ def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
 
   Returns:
     V_minus, V_plus: Isometries into the eigenspaces described in the docstring.
+    error: Frobenius norm of the off-diagonal block `V2^H H V1`.
   """
   # Choose an initial guess: the `rank` largest-norm columns of P.
   N, _ = P.shape
@@ -193,9 +194,9 @@ def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
   one = jnp.ones(1, dtype=np.int32)
   V1, V2, _, error = lax.while_loop(cond_f, body_f, (V1, V2, one, error))
   if swap:
-    return V2, V1
+    return V2, V1, error
   else:
-    return V1, V2
+    return V1, V2, error
 
 
 def split_spectrum(H, n, split_point, V0=None):
@@ -220,6 +221,7 @@ def split_spectrum(H, n, split_point, V0=None):
       `split_point`.
     V_plus: An isometry from the input space of `V0` to `H_plus`.
     rank: The dynamic size of the m subblock.
+    error: Frobenius norm of the discarded off-diagonal block `V_plus^H H V_minus`.
   """
   N, _ = H.shape
   H_shift = H - (split_point * jnp.eye(N, dtype=split_point.dtype)).astype(H.dtype)
@@ -236,7 +238,7 @@ def split_spectrum(H, n, split_point, V0=None):
   # the subspace iteration involves computing the QR decomposition of a
   # matrix of size n x rank.
   swap = rank_plus < rank_minus
-  V_minus, V_plus = lax.cond(
+  V_minus, V_plus, error = lax.cond(
       swap,
       lambda: _projector_subspace(P_plus, H, n, rank_plus, swap=True),
       lambda: _projector_subspace(P_minus, H, n, rank_minus, swap=False),
@@ -246,7 +248,7 @@ def split_spectrum(H, n, split_point, V0=None):
   if V0 is not None:
     V_minus = tensor_contractions.dot(V0, V_minus)
     V_plus = tensor_contractions.dot(V0, V_plus)
-  return H_minus, V_minus, H_plus, V_plus, rank_minus
+  return H_minus, V_minus, H_plus, V_plus, rank_minus, error
 
 
 # To help understand the iterative version of the algorithm, the original
@@ -391,6 +393,7 @@ def _eigh_work(H, n, termination_size, subset_by_index):
     # The recursive case of the algorithm, specialized to a static block size
     # of B.
     H = _slice(blocks, (offset, 0), (b, b), (B, B))
+    H = 0.5 * (H + H.conj().T)
 
     def nearly_diagonal_case(agenda, blocks, eigenvectors):
       blocks = _update_slice(blocks, jnp.diag(H)[:, None], (offset, 0), (b, 1))
@@ -405,10 +408,75 @@ def _eigh_work(H, n, termination_size, subset_by_index):
 
     def default_case(agenda, blocks, eigenvectors):
       V = _slice(eigenvectors, (0, offset), (n, b), (N, B))
-      # TODO: Improve this?
-      split_point = reductions.nanmedian(_mask(jnp.diag(ufuncs.real(H)), (b,), np.nan))
-      H_minus, V_minus, H_plus, V_plus, rank = split_spectrum(
-          H, b, split_point, V0=V)
+      diag = jnp.diag(ufuncs.real(H))
+      median = reductions.nanmedian(_mask(diag, (b,), np.nan))
+      # Compute the mean and standard deviation of H's eigenvalues: for
+      # Hermitian H, trace(H) / b is the mean eigenvalue and
+      # ||H - mean * I||_F^2 = sum_i (lambda_i - mean)^2.
+      b_real = b.astype(diag.dtype)
+      mean = jnp.sum(_mask(diag, (b,))) / b_real
+      H_centered = _mask(
+          H - (mean * jnp.eye(B, dtype=diag.dtype)).astype(H.dtype), (b, b)
+      )
+      spread = jnp_linalg.norm(H_centered) / ufuncs.sqrt(b_real)
+      # Try the diagonal median first (k = 0) so typical inputs pay no extra
+      # QDWH call. If that shift produces a trivial split (rank 0 or b) or a
+      # large off-diagonal backward error (for example when it lands on an
+      # eigenvalue, leaving QDWH's polar factor non-unitary), retry with
+      # perturbed shifts (Nakatsukasa and Higham, section 5.1).
+      #
+      # For k = 1..6 we try mean +/- f * spread with f = 1/7, 3/7, 5/7.
+      # Because the eigenvalues cannot all lie closer than `spread` to `mean`,
+      # max(lambda_max - mean, mean - lambda_min) >= spread, so for every f in
+      # (0, 1) at least one of mean + f * spread or mean - f * spread lies
+      # strictly inside (lambda_min, lambda_max). Both signs are needed for
+      # skewed spectra (e.g. one negative outlier and many zeros, where a
+      # positive offset lies above the entire spectrum); starting with smaller
+      # odd fractions keeps splits closer to balanced and avoids 0 and 1/2.
+      #
+      # Keep the lowest-error attempt that strictly splits the block so large
+      # matrices whose rounding error exceeds `split_tol` still return a result
+      # rather than NaN; emit NaN only if no attempt splits with finite error.
+      max_attempts = 7
+      split_tol = 100.0 * eps * H0_norm
+
+      def is_nontrivial(rank):
+        return (rank > 0) & (rank < b)
+
+      def cond_f(state):
+        k, _, _, _, _, best_rank, best_err = state
+        return (
+            (k < max_attempts)
+            & ufuncs.isfinite(norm)
+            & ~(is_nontrivial(best_rank) & (best_err <= split_tol))
+        )
+
+      def body_f(state):
+        k, *best = state
+        best_err = best[-1]
+        step = ((k + 1) // 2).astype(diag.dtype)
+        sign = jnp.where(k % 2 == 1, 1, -1).astype(diag.dtype)
+        frac = (2 * step - 1) / max_attempts
+        split_point = jnp.where(k == 0, median, mean + sign * frac * spread)
+        candidate = split_spectrum(H, b, split_point)
+        rank, err = candidate[4], candidate[5]
+        better = is_nontrivial(rank) & (err < best_err)
+        best = lax.cond(better, lambda: candidate, lambda: tuple(best))
+        return (k + 1, *best)
+
+      zeros = lax.full_like(H, 0)
+      init = (
+          jnp.array(0, np.int32), zeros, zeros, zeros, zeros,
+          # Use full_like to preserve H's varying manual axes under shard_map.
+          lax.full_like(H, 0, dtype=np.int32, shape=()),
+          lax.full_like(norm, np.inf),
+      )
+      _, H_minus, V_minus, H_plus, V_plus, rank, _ = lax.while_loop(
+          cond_f, body_f, init
+      )
+      V_minus = tensor_contractions.dot(V, V_minus)
+      V_plus = tensor_contractions.dot(V, V_plus)
+      valid = is_nontrivial(rank)
 
       # Update state for *_minus.
       updated_minus_state = (
@@ -416,7 +484,7 @@ def _eigh_work(H, n, termination_size, subset_by_index):
           _update_slice(eigenvectors, V_minus, (0, offset), (n, rank)),
           agenda.push(_Subproblem(offset, rank)),
       )
-      should_update_minus = should_update_range(
+      should_update_minus = valid & should_update_range(
           offset, offset + rank, subset_by_index
       )
       blocks, eigenvectors, agenda = lax.cond(
@@ -436,7 +504,7 @@ def _eigh_work(H, n, termination_size, subset_by_index):
           agenda.push(_Subproblem(offset + rank, (b - rank))),
       )
 
-      should_update_plus = should_update_range(
+      should_update_plus = valid & should_update_range(
           offset + rank, offset + b, subset_by_index
       )
       blocks, eigenvectors, agenda = lax.cond(
@@ -445,7 +513,24 @@ def _eigh_work(H, n, termination_size, subset_by_index):
           lambda: (blocks, eigenvectors, agenda),
       )
 
-      return agenda, blocks, eigenvectors
+      # If no attempt split the block with finite error, emit NaNs instead of
+      # re-pushing it so the outer loop is guaranteed to terminate.
+      nan = (complex(np.nan, np.nan)
+             if dtypes.issubdtype(H.dtype, np.complexfloating) else np.nan)
+      return lax.cond(
+          valid,
+          lambda: (agenda, blocks, eigenvectors),
+          lambda: (
+              agenda,
+              _update_slice(
+                  blocks, lax.full_like(H, nan, shape=(B, 1)),
+                  (offset, 0), (b, 1)),
+              _update_slice(
+                  eigenvectors,
+                  lax.full_like(eigenvectors, nan, shape=(N, B)),
+                  (0, offset), (n, b)),
+          ),
+      )
 
     # If the matrix is nearly diagonal or has a tiny Frobenius norm compared to
     # the original input matrix,, terminate the execution. This is necessary to
@@ -571,9 +656,25 @@ def eigh(
     return eig_vals, eig_vecs
 
   n = N if n is None else n
+  # Guard upfront in addition to the in-loop check: an off-diagonal Inf makes
+  # `off_diag_norm <= 5 * eps * norm` evaluate `inf <= inf` (True) and would
+  # silently return the diagonal, and padded inputs with n <= termination_size
+  # bypass `recursive_case` altogether.
+  is_finite = jnp.all(ufuncs.isfinite(_mask(H, (n, n))))
+  nan = (complex(np.nan, np.nan)
+         if dtypes.issubdtype(H.dtype, np.complexfloating) else np.nan)
   with config.default_matmul_precision(precision):
-    eig_vals, eig_vecs = _eigh_work(
-        H, n, termination_size=termination_size, subset_by_index=subset_by_index
+    eig_vals, eig_vecs = lax.cond(
+        is_finite,
+        lambda h: _eigh_work(
+            h, n, termination_size=termination_size,
+            subset_by_index=subset_by_index,
+        ),
+        lambda h: (
+            lax.full_like(h, nan, shape=(N,)),
+            lax.full_like(h, nan, shape=(N, N)),
+        ),
+        H,
     )
   eig_vals = _mask(ufuncs.real(eig_vals), (n,), np.nan)
   if sort_eigenvalues or compute_slice:

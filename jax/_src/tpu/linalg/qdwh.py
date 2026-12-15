@@ -118,7 +118,7 @@ def _use_cholesky(u, m, n, params):
   return e * u + a_minus_e * z
 
 
-def _qdwh(x, m, n, max_iterations, eps):
+def _qdwh(x, m, n, is_hermitian, max_iterations, eps):
   """QR-based dynamically weighted Halley iteration for polar decomposition."""
 
   # Estimates `alpha` and `beta = alpha * l`, where `alpha` is an estimate of
@@ -179,6 +179,8 @@ def _qdwh(x, m, n, max_iterations, eps):
 
     u_prev = u
     u = update_fn(u, m, n, params)
+    if is_hermitian:
+      u = (u + u.T.conj()) / 2
 
     if test_convergence:
       is_not_converged = jnp_linalg.norm(u - u_prev) > tol_norm
@@ -250,8 +252,9 @@ def qdwh(
   Args:
     x: A full-rank matrix, with shape `M x N`. The matrix may be padded up to
       that size from a smaller true shape (``dynamic_shape``).
-    is_hermitian: True if `x` is Hermitian. Default to `False`. This parameter
-      is currently unused, but exists for backward compatibility.
+    is_hermitian: True if `x` is Hermitian. Default to `False`. When `True`,
+      each iterate is re-symmetrized to prevent rounding noise from breaking
+      Hermiticity on singular or nearly singular inputs.
     eps: The final result will satisfy ``|x_k - x_k-1| < |x_k| *
       (4*eps)**(1/3)`` where `x_k` is the iterate.
     max_iterations: Iterations will terminate after this many steps even if the
@@ -286,6 +289,8 @@ def qdwh(
     m, n = M, N
 
   with config.default_matmul_precision('float32'):
-    u, h, num_iters, is_converged = _qdwh(x, m, n, max_iterations, eps)
+    u, h, num_iters, is_converged = _qdwh(
+        x, m, n, is_hermitian, max_iterations, eps
+    )
 
   return u, h, num_iters, is_converged

@@ -87,6 +87,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
 * Bug fixes
+  * Fixed {func}`jax.numpy.linalg.eigh` and {func}`jax.lax.linalg.eigh` on TPU
+    for matrices larger than 256 rows: singular or trivial QDWH split points
+    are now retried with perturbed shifts instead of silently returning wrong
+    eigenvalues, and non-finite inputs now return `nan` instead of hanging
+    ({jax-issue}`#43429`).
   * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
     `start` and `stop` and expands it along `axis`, as NumPy does. Previously
     it returned the wrong shape or values, or raised an error.
