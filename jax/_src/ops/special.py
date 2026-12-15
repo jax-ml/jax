@@ -122,25 +122,37 @@ def _logsumexp_impl(
   return _logsumexp(a, axis, b, keepdims, return_sign, where)
 
 
-@custom_derivatives.custom_jvp
-def _logsumexp_weighted_exp(exp_a, a, b):
-  del a
-  return lax.mul(exp_a, b)
+@partial(custom_derivatives.custom_jvp, nondiff_argnums=(3,))
+def _logsumexp_weights(a, b, where, axis):
+  return _logsumexp(a, axis, b, True, True, where, weights=True)
 
 
-@_logsumexp_weighted_exp.defjvp
-def _logsumexp_weighted_exp_jvp(primals, tangents):
-  exp_a, _, b = primals
-  _, a_dot, b_dot = tangents
-  # Guarding exp_a changes the coefficient of b_dot. The logit derivative
-  # still follows the original mask, so it need not transpose those guards.
-  a_dot = jnp.where(b != 0, a_dot, 0)
-  a_term = lax.mul(lax.mul(exp_a, a_dot), b)
-  b_term = lax.mul(exp_a, b_dot)
-  return lax.mul(exp_a, b), lax.add(a_term, b_term)
+@_logsumexp_weights.defjvp
+def _logsumexp_weights_jvp(axis, primals, tangents):
+  a_dot, b_dot, _ = tangents
+  value, sign, p, q = _logsumexp_weights(*primals, axis)
+  # p = b * q, q = exp(a) / sum(b * exp(a)). Differentiate the
+  # normalized responses directly, including at zero weights.
+  def total(x):
+    return reductions.sum(x, axis=axis, keepdims=True)
+
+  # If one term carries most of the mass, computing 1 - p for it may
+  # lose the entire complement. Use sum(p) = 1 and sum(dp) = 0 instead.
+  # Signed weights may give more than one entry above one half.
+  dominant = p > 0.5
+  pivot = dominant & (total(dominant) == 1)
+  anchor = total(jnp.where(pivot, a_dot, 0))
+  delta = a_dot - anchor
+  b_term = q * b_dot
+  residual = total(p * delta + b_term)
+  centered_dot = delta - residual
+  dp = p * centered_dot + b_term
+  dp = jnp.where(pivot, -total(jnp.where(pivot, 0, dp)), dp)
+  return ((value, sign, p, q),
+          (anchor + residual, lax.full_like(sign, 0), dp, q * centered_dot))
 
 
-def _logsumexp(a, axis, b, keepdims, return_sign, where, *, weight_jvp=False):
+def _logsumexp(a, axis, b, keepdims, return_sign, where, *, weights=False):
   if where is not None:
     a = jnp.where(where, a, 0)
   if b is not None:
@@ -157,27 +169,33 @@ def _logsumexp(a, axis, b, keepdims, return_sign, where, *, weight_jvp=False):
   amax_with_dims = amax if keepdims else lax.expand_dims(amax, pos_dims)
 
   center = amax_with_dims.astype(a_arr.dtype)
-  restore = (weight_jvp and b is not None
-             and not dtypes.issubdtype(a_arr.dtype, np.complexfloating))
-  if restore:
-    # A zero weight masks the maximum, but its tangent still sees exp(a - center).
-    # Keep nonfinite and overflowing zero-weight terms out of the product.
+  exp_a = lax.exp(lax.sub(a_for_max, center))
+  terms = lax.mul(exp_a, b_arr) if b is not None else exp_a
+  sumexp = terms.sum(axis=dims, keepdims=keepdims, where=where)
+  if weights:
+    # The primal masks zero weights. Their derivatives still need the
+    # unmasked logits. Normalize before exponentiating if exp(a - center)
+    # would overflow even though the final coefficient fits.
+    sign = lax.sign(sumexp)
+    # For a singular sum, defer division until after tangent reduction.
+    # In particular, opposing weighted terms may cancel exactly.
+    scale = jnp.where(sumexp == 0, 1, sumexp)
+    log_abs = lax.log(abs(scale))
     finite = ufuncs.isfinite(a_arr)
-    shifted = lax.sub(jnp.where(nonzero | finite, a_arr, center), center)
+    shifted = lax.sub(jnp.where(finite, a_arr, center), center)
     max_value = a_arr.dtype.type(dtypes.finfo(a_arr.dtype).max)
     log_max = np.log(float(max_value))
     limit = a_arr.dtype.type(log_max)
     if float(limit) < log_max:
       limit = np.nextafter(limit, max_value)
-    shifted = jnp.where(nonzero | (finite & (shifted < limit)), shifted, -np.inf)
-  else:
-    shifted = lax.sub(a_for_max, center)
-  exp_a = lax.exp(shifted)
-  if restore:
-    exp_a = _logsumexp_weighted_exp(exp_a, a_arr, b_arr)
-  elif b is not None:
-    exp_a = lax.mul(exp_a, b_arr)
-  sumexp = exp_a.sum(axis=dims, keepdims=keepdims, where=where)
+    normalized = shifted - log_abs
+    valid = finite & (normalized < limit)
+    restored = lax.sign(scale) * lax.exp(jnp.where(valid, normalized, -np.inf))
+    q = jnp.where(nonzero, exp_a / scale, restored)
+    p = terms / scale
+    if where is not None:
+      p, q = jnp.where(where, p, 0), jnp.where(where, q, 0)
+    return lax.log(abs(sumexp)) + amax, sign, p, q
   sign = lax.sign(sumexp)
   if return_sign or not np.issubdtype(a_arr.dtype, np.complexfloating):
     sumexp = abs(sumexp)
@@ -211,13 +229,32 @@ def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
     )
     return api.jvp(f, (a,), (a_dot,))
   else:
-    weight_jvp = not isinstance(b_dot, ad_util.SymbolicZero)
-    if not weight_jvp:
+    if isinstance(b_dot, ad_util.SymbolicZero):
       b_dot = ad_util.zeros_like_aval(b_dot.aval)
-    f = lambda a_, b_: _logsumexp(
-        a_, axis, b_, keepdims, return_sign, where, weight_jvp=weight_jvp
-    )
-    return api.jvp(f, (a, b), (a_dot, b_dot))
+    if (np.issubdtype(jnp.asarray(a).dtype, np.complexfloating) or
+        np.issubdtype(jnp.asarray(b).dtype, np.complexfloating)):
+      f = lambda a_, b_: _logsumexp(a_, axis, b_, keepdims, return_sign, where)
+      return api.jvp(f, (a, b), (a_dot, b_dot))
+    a, b = promote_args_inexact("logsumexp", a, b)
+    value, sign, p, q = _logsumexp_weights(a, b, where, axis)
+    # Integer constants carry float0 tangents, which cannot be multiplied.
+    if dtypes.dtype(a_dot) == dtypes.float0:
+      a_dot = lax.full_like(a, 0)
+    if dtypes.dtype(b_dot) == dtypes.float0:
+      b_dot = lax.full_like(b, 0)
+    a_dot = jnp.where((sign == 0) & (b == 0), 0, a_dot)
+    tangent = reductions.sum(p * a_dot + q * b_dot, axis=axis,
+                             keepdims=True, where=where)
+    tangent = tangent / jnp.where(sign == 0, 0., 1.)
+    if not keepdims:
+      pos_dims, _ = _reduction_dims(p, axis)
+      value, sign = lax.squeeze(value, pos_dims), lax.squeeze(sign, pos_dims)
+      tangent = lax.squeeze(tangent, pos_dims)
+    if return_sign:
+      return (value, sign), (tangent, lax.full_like(sign, 0))
+    with config.debug_nans(False):
+      value = jnp.where(sign < 0, jnp.array(np.nan, dtype=value.dtype), value)
+    return value, jnp.where(sign < 0, 0, tangent)
 
 
 @overload
