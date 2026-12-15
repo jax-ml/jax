@@ -2415,8 +2415,8 @@ def _random_gamma_abstract_eval(key_aval, a_aval, *, log_space, out_sharding):
         f'random_gamma leading shape of a {a_aval.shape} must match key shape'
         f' {key_aval.shape}.')
   out_sharding = canonicalize_sharding(out_sharding, 'random_gamma')
-  sharding = prng.resolve_random_sharding(
-      random_gamma_p, _random_gamma_sharding_rule,
+  sharding = lax.lax_utils.call_sharding_rule(
+      random_gamma_p, _random_gamma_sharding_rule, None, None,
       key_aval, a_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_gamma', key_aval, a_aval)
   return a_aval.update(
@@ -2955,10 +2955,10 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
   if not dtypes.issubdtype(dtype, np.integer):
     raise ValueError(f'random_poisson requires an integer dtype, got {dtype}.')
   out_sharding = canonicalize_sharding(out_sharding, 'poisson')
-  sharding = prng.resolve_random_sharding(
+  sharding = lax.lax_utils.call_sharding_rule(
       _random_poisson_p,
       partial(_random_gamma_sharding_rule, name='random_poisson'),
-      key_aval, lam_aval, out_sharding=out_sharding)
+      None, None, key_aval, lam_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_poisson', key_aval, lam_aval)
   return core.ShapedArray(
       lam_aval.shape, dtype, sharding=sharding,

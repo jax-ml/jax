@@ -673,20 +673,10 @@ def _random_split_sharding_rule(keys_aval, *, shape, out_sharding):
   new_spec = (*keys_aval.sharding.spec, *[None] * len(shape))
   return keys_aval.sharding.update(spec=new_spec)
 
-def resolve_random_sharding(prim, sh_rule, *avals, out_sharding, **kwargs):
-  if out_sharding is not None and out_sharding.mesh._any_axis_explicit:
-    out_s = sh_rule(*avals, out_sharding=out_sharding, **kwargs)
-    lax.lax_utils.call_ur_rule(
-        prim, None, out_s, None, *avals, out_sharding=out_sharding, **kwargs)
-    lax.lax_utils._check_no_collectives(prim, [out_s], avals)
-    return out_s
-  return lax.lax_utils.call_sharding_rule(
-      prim, sh_rule, None, None, *avals, out_sharding=out_sharding, **kwargs)
-
 @random_split_p.def_abstract_eval
 def random_split_abstract_eval(keys_aval, *, shape, out_sharding):
-  out_sharding = resolve_random_sharding(
-      random_split_p, _random_split_sharding_rule, keys_aval,
+  out_sharding = lax.lax_utils.call_sharding_rule(
+      random_split_p, _random_split_sharding_rule, None, None, keys_aval,
       shape=shape, out_sharding=out_sharding)
   return keys_shaped_array(keys_aval.dtype._impl, (*keys_aval.shape, *shape),
                            out_sharding, keys_aval.mat)
@@ -1007,8 +997,8 @@ def random_bits_abstract_eval(
     _check_random_bits_order(bit_width, num_streams, shape, order)
   out_shape = (*keys_aval.shape, *shape)
   out_dtype = dtypes.dtype(f'uint{bit_width}')
-  sharding = resolve_random_sharding(
-      random_bits_p, _random_split_sharding_rule, keys_aval,
+  sharding = lax.lax_utils.call_sharding_rule(
+      random_bits_p, _random_split_sharding_rule, None, None, keys_aval,
       shape=shape, out_sharding=out_sharding)
   out_aval = core.ShapedArray(
       out_shape, out_dtype, sharding=sharding, manual_axis_type=keys_aval.mat)

@@ -7876,6 +7876,12 @@ class ShardingInTypesTest(jtu.JaxTestCase):
           jnp.ones((8, 4, 2), np.float32), axes=(2,), out_sharding=s)),
       ('broadcasted_iota',
        lambda s: lax.broadcasted_iota(np.int32, (8, 4), 0, out_sharding=s)),
+      ('random_split',
+       lambda s: prng.random_split(jax.random.key(0), (8, 4), out_sharding=s)),
+      ('random_gamma', lambda s: jax.random.gamma(
+          jax.random.key(0), 2.0, shape=(8, 4), out_sharding=s)),
+      ('random_poisson', lambda s: jax.random.poisson(
+          jax.random.key(0), 2.0, shape=(8, 4), out_sharding=s)),
   )
   def test_empty_context_mesh_explicit_out_sharding(self, fun):
     mesh = jax.sharding.AbstractMesh((2,), ('x',), (AxisType.Explicit,))
