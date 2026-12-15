@@ -24,7 +24,7 @@ from jax._src import test_util as jtu
 import jax.numpy as jnp
 import jax.scipy.special
 from jax import random
-from jax import jacfwd, jit
+from jax import jit
 from jax.example_libraries import stax
 from jax.experimental.jet import jet, fact, zero_series
 from jax import lax
@@ -35,13 +35,18 @@ def jvp_taylor(fun, primals, series):
   # Computes the Taylor series the slow way, with nested jvp.
   order, = set(map(len, series))
   primals = tuple(jnp.asarray(p) for p in primals)
-  def composition(eps):
-    taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
-                         for i in range(len(terms))) for terms in series]
-    nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
-    return fun(*nudged_args)
+  def deriv(f):
+    return lambda x: jax.jvp(f, (x,), (1.,))[1]
+  @jit
+  def compute_terms(primals, series):
+    def composition(eps):
+      taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
+                           for i in range(len(terms))) for terms in series]
+      nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
+      return fun(*nudged_args)
+    return [repeated(deriv, i+1)(composition)(0.) for i in range(order)]
   primal_out = fun(*primals)
-  terms_out = [repeated(jacfwd, i+1)(composition)(0.) for i in range(order)]
+  terms_out = compute_terms(primals, series)
   return primal_out, terms_out
 
 def repeated(f, n):
