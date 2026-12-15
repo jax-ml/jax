@@ -4079,13 +4079,106 @@ def _argmin_lowering_rule(ctx: LoweringRuleContext, x, axes, index_dtype):
   )
 
 
+# Heuristic bounds for the chunked minor-axis top_k path.
+_TOP_K_CHUNK_SIZE = 128
+_TOP_K_CHUNKED_MAX_N = 32768
+_TOP_K_CHUNKED_MIN_K = 8
+_TOP_K_CHUNKED_MAX_STEPS = 4096
+
+
+def _top_k_chunked_impl(operand, *, k: int, axis: int, carried_idx=None):
+  # Pre-reduce fixed-size chunks along the minor axis before running lax.argmax
+  # on a single chunk.
+  n = operand.shape[axis]
+  chunk_size = _TOP_K_CHUNK_SIZE
+  num_chunks = math.ceil(n / chunk_size)
+
+  def _split_chunks(x, pad_val):
+    res = [
+        lax.slice_in_dim(x, c * chunk_size, (c + 1) * chunk_size, axis=axis)
+        for c in range(n // chunk_size)
+    ]
+    if rem := n % chunk_size:
+      tail = lax.slice_in_dim(x, n - rem, n, axis=axis)
+      pad_config = [(0, 0, 0)] * x.ndim
+      pad_config[axis] = (0, chunk_size - rem, 0)
+      res.append(lax.pad(tail, pad_val, pad_config))
+    return res
+
+  min_val = jnp.array(-jnp.inf, dtype=operand.dtype)
+  chunks = _split_chunks(operand, min_val)
+  carried_chunks = (
+      _split_chunks(carried_idx.astype(jnp.int32), jnp.int32(-1))
+      if carried_idx is not None
+      else None
+  )
+
+  index_dtype = jnp.int16 if operand.dtype == jnp.bfloat16 else jnp.int32
+  # Reduce chunk indices in operand.dtype (exact for small integer chunk IDs).
+  assert 2 <= num_chunks <= 256
+  chunk_iota = lax.broadcasted_iota(index_dtype, chunks[0].shape, axis)
+  chunk_consts = [jnp.array(c, dtype=operand.dtype) for c in range(num_chunks)]
+  neg_one = jnp.array(-1, dtype=operand.dtype)
+
+  vals = []
+  idxs = []
+  for step in range(k):
+    m, best_c = chunks[0], chunk_consts[0]
+    best_carried = None if carried_chunks is None else carried_chunks[0]
+    for c in range(1, num_chunks):
+      take = chunks[c] > m
+      m = jnp.where(take, chunks[c], m)
+      best_c = jnp.where(take, chunk_consts[c], best_c)
+      if carried_chunks is not None and best_carried is not None:
+        best_carried = jnp.where(take, carried_chunks[c], best_carried)
+
+    win_pos = lax_internal.argmax(m, axis=axis, index_dtype=index_dtype)
+    val = jnp.max(m, axis=axis)
+    is_win = chunk_iota == jnp.expand_dims(win_pos, axis)
+    win_c_at_pos = jnp.where(is_win, best_c, neg_one)
+
+    if best_carried is not None:
+      global_idx = jnp.max(
+          jnp.where(is_win, best_carried, jnp.int32(-1)), axis=axis
+      )
+    else:
+      win_c = (
+          jnp.max(win_c_at_pos, axis=axis).astype(jnp.float32).astype(jnp.int32)
+      )
+      global_idx = win_c * chunk_size + win_pos.astype(jnp.int32)
+
+    vals.append(val)
+    idxs.append(global_idx)
+
+    if step < k - 1:
+      chunks = [
+          jnp.where(win_c_at_pos == c_val, min_val, chunk)
+          for chunk, c_val in zip(chunks, chunk_consts)
+      ]
+
+  return jnp.stack(vals, axis=axis), jnp.stack(idxs, axis=axis)
+
+
 def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   # Note: This iterative argmax implementation assumes the input has at least k
   # values distinct from -inf. If the input contains fewer than k values
   # distinct from -inf, all remaining elements will be tied at -inf after
-  # masking, which may cause repeated indices in the output. We keep this
-  # behavior to avoid adding expensive defensive masking logic.
+  # masking, which may cause repeated indices in the output. NaN handling is
+  # also unspecified in Pallas top_k. We keep this behavior to avoid adding
+  # expensive defensive masking logic.
   axis = axis % operand.ndim
+  if (
+      k >= _TOP_K_CHUNKED_MIN_K
+      and operand.ndim >= 2
+      and axis == operand.ndim - 1
+      and all(isinstance(d, int) for d in operand.shape)
+      and _TOP_K_CHUNK_SIZE < operand.shape[axis] <= _TOP_K_CHUNKED_MAX_N
+      and k * math.ceil(operand.shape[axis] / _TOP_K_CHUNK_SIZE)
+      <= _TOP_K_CHUNKED_MAX_STEPS
+  ):
+    return _top_k_chunked_impl(
+        operand, k=k, axis=axis, carried_idx=carried_idx
+    )
   index_dtype = jnp.int16 if operand.dtype == jnp.bfloat16 else jnp.int32
   iota = lax.broadcasted_iota(index_dtype, operand.shape, axis)
   min_val = jnp.array(-jnp.inf, dtype=operand.dtype)
