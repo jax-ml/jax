@@ -38,6 +38,7 @@ limitations under the License.
 #include "jaxlib/thunky/proto_to_thunks.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_group_thunk.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"

@@ -59,6 +59,7 @@ limitations under the License.
 #include "jaxlib/thunky/thunk_proto_util.h"
 #include "riegeli/bytes/string_reader.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/copy_thunk.pb.h"
 #include "xla/backends/gpu/runtime/p2p_thunk_common.h"
