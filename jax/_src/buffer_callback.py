@@ -20,6 +20,7 @@ import numpy as np
 
 from jax._src import core
 from jax._src import dispatch
+from jax._src import dlpack
 from jax._src import effects
 from jax._src import ffi
 from jax._src import tree_util
@@ -28,11 +29,24 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.lib import ffi as ffi_lib
+from jax._src.lib import jaxlib_extension_version
 
 export = util.set_module("jax.experimental.buffer_callback")
 Buffer = export(ffi_lib.Buffer)
 ExecutionStage = export(ffi_lib.ExecutionStage)
 ExecutionContext = export(ffi_lib.ExecutionContext)
+
+_SUPPORTED_PLATFORMS = ("cpu", "cuda", "rocm", "oneapi")
+
+if jaxlib_extension_version >= 540:
+  for _name, _handler in ffi_lib.buffer_callback_handlers().items():
+    for _plat in _SUPPORTED_PLATFORMS:
+      if _plat == "cpu" and _name.endswith("_cmd_buffer"):
+        continue
+      _xla_platform = "cpu" if _plat == "cpu" else _plat.upper()
+      ffi.register_ffi_target(
+          _name, _handler, platform=_xla_platform, api_version=1
+      )
 
 
 def buffer_callback(
@@ -236,16 +250,17 @@ def _buffer_callback_lowering(
   if len(ctx.module_context.platforms) > 1:
     raise NotImplementedError("multi-platform lowering for buffer_callback")
   platform = ctx.module_context.platforms[0]
-  target_name = {
-      "cpu": "xla_buffer_python_cpu_callback",
-      "cuda": "xla_buffer_python_gpu_callback",
-      "rocm": "xla_buffer_python_gpu_callback",
-      "oneapi": "xla_buffer_python_gpu_callback",
-  }.get(platform)
-  if target_name is None:
+  if platform not in _SUPPORTED_PLATFORMS:
     raise ValueError(f"`buffer_callback` not supported on {platform} backend.")
 
-  if command_buffer_compatible and platform in ("cuda", "rocm", "oneapi"):
+  if jaxlib_extension_version >= 540:
+    target_name = "xla_buffer_python_callback"
+  elif platform == "cpu":
+    target_name = "xla_buffer_python_cpu_callback"
+  else:
+    target_name = "xla_buffer_python_gpu_callback"
+
+  if command_buffer_compatible and platform != "cpu":
     target_name += "_cmd_buffer"
 
   def wrapped_callback(exec_ctx, *args: Any):
@@ -263,5 +278,8 @@ def _buffer_callback_lowering(
       has_side_effect=has_side_effect,
       operand_output_aliases=dict(input_output_aliases),
   )
+  if jaxlib_extension_version >= 540:
+    device_type = np.int32(int(dlpack.PLATFORM_TO_DL_DEVICE[platform]))
+    return rule(ctx, *args, index=index, device_type=device_type)
   return rule(ctx, *args, index=index)
 mlir.register_lowering(buffer_callback_p, _buffer_callback_lowering)

@@ -33,9 +33,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
-#include "include/dlpack/dlpack.h"
 #include "nanobind/nanobind.h"
-#include "jaxlib/ffi.h"
 #include "jaxlib/free_threading.h"
 #include "xla/ffi/api/ffi.h"
 #include "xla/pjrt/host_callback.h"
@@ -48,6 +46,9 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace jax {
+
+namespace ffi = xla::ffi;
+namespace nb = nanobind;
 
 struct CpuTransposePlanCache {
   static ffi::TypeId id;
@@ -247,19 +248,6 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                          "xla_ffi_partitioned_python_cpu_callback", "HOST",
                          {kCpuTransposePlanCacheInstantiate, nullptr, nullptr,
                           kXlaFfiPythonCpuCallback});
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    kXlaBufferPythonCpuCallback, (XlaBufferCallback<kDLCPU>),
-    ffi::Ffi::Bind()
-        .Ctx<ffi::Context>()
-        .Ctx<ffi::DeviceOrdinal>()
-        .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
-        .Attr<uint64_t>("index")
-        .RemainingArgs()
-        .RemainingRets());
-
-XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "xla_buffer_python_cpu_callback",
-                         "HOST", kXlaBufferPythonCpuCallback);
 
 namespace {
 ffi::Error DceSinkImpl(ffi::AnyBuffer x) { return ffi::Error::Success(); }

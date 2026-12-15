@@ -45,7 +45,7 @@ ifrt_programs = _xla.ifrt_programs
 # Please suffix the version number with a brief description of your change
 # in a comment. The goal here is to force a merge conflict if two changes
 # attempt to grab the same version number.
-_version = 539  # Custom layout in batched_device_put
+_version = 540  # Generic xla_buffer_python_callback handler in _jax.ffi
 
 # An internal increasing version number for protecting jaxlib code against
 # xla changes.

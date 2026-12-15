@@ -50,10 +50,6 @@ nb::dict FfiHandlers() {
       EncapsulateFfiHandler(oneapi::kXlaFfiPythonGpuCallback);
   dict["xla_ffi_python_gpu_callback"] = gpu_callback_dict;
   dict["xla_ffi_partitioned_python_gpu_callback"] = gpu_callback_dict;
-  dict["xla_buffer_python_gpu_callback"] =
-      EncapsulateFfiHandler(oneapi::kXlaBufferPythonGpuCallback);
-  dict["xla_buffer_python_gpu_callback_cmd_buffer"] =
-      EncapsulateFfiHandler(oneapi::kXlaBufferPythonGpuCallbackCmdBuffer);
   dict["dce_sink"] =
       EncapsulateFfiHandler(oneapi::dce_sink_gpu_ffi);
   return dict;

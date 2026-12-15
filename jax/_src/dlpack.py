@@ -90,14 +90,18 @@ def _to_dlpack(x: Array, stream: int | Any | None,
   )
 
 
+PLATFORM_TO_DL_DEVICE: dict[str, DLDeviceType] = {
+    "cpu": DLDeviceType.kDLCPU,
+    "cuda": DLDeviceType.kDLCUDA,
+    "rocm": DLDeviceType.kDLROCM,
+    "oneapi": DLDeviceType.kDLOneAPI,
+}
+
 _DL_DEVICE_TO_PLATFORM = {
-    DLDeviceType.kDLCPU: "cpu",
-    DLDeviceType.kDLCUDA: "cuda",
+    **{v: k for k, v in PLATFORM_TO_DL_DEVICE.items()},
     DLDeviceType.kDLCUDAHost: "cuda",
-    DLDeviceType.kDLROCM: "rocm",
     DLDeviceType.kDLROCMHost: "rocm",
     DLDeviceType.kDLTPUHost: "tpu",
-    DLDeviceType.kDLOneAPI: "oneapi",
 }
 
 

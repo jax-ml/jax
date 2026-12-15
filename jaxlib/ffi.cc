@@ -20,6 +20,7 @@ limitations under the License.
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/ffi/api/ffi.h"
 #include "xla/ffi/ffi_interop.h"
 #include "xla/ffi/ffi_registry.h"
+#include "xla/pjrt/host_callback.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/dlpack_types.h"
 #include "xla/python/nb_numpy.h"
@@ -259,6 +261,110 @@ absl::Status PyRegisterCustomType(std::string_view type_name, nb::object type) {
       ffi::Ffi::RegisterTypeId(xla::ffi::GetXlaFfiApi(), type_name, type_id,
                                type_info ? *type_info : XLA_FFI_TypeInfo{}));
 }
+
+// Reads and destroys an XLA_FFI_Error through the originating C API table so
+// errors allocated by an out-of-binary PJRT plugin never cross .so boundaries
+// as absl::Status or mismatched operator delete.
+absl::Status TakeErrorViaApi(const XLA_FFI_Api* api, XLA_FFI_Error* error) {
+  XLA_FFI_Error_GetDetails_Args details{
+      .struct_size = XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE,
+      .error = error,
+  };
+  api->XLA_FFI_Error_GetDetails(&details);
+  absl::StatusCode code = absl::StatusCode::kUnknown;
+  if (details.errc > XLA_FFI_Error_Code_OK &&
+      details.errc <= XLA_FFI_Error_Code_UNAUTHENTICATED) {
+    code = static_cast<absl::StatusCode>(details.errc);
+  }
+  absl::Status status(code, details.message ? details.message : "");
+  XLA_FFI_Error_Destroy_Args destroy{
+      .struct_size = XLA_FFI_Error_Destroy_Args_STRUCT_SIZE,
+      .error = error,
+  };
+  api->XLA_FFI_Error_Destroy(&destroy);
+  return status;
+}
+
+// Platform-generic zero-copy buffer callback. Lives in _jax (rather than each
+// backend/plugin extension) so wrapping PyFfiContext/PyFfiAnyBuffer uses the
+// same .so and nanobind internals where those types are registered; the
+// DLPack device kind is supplied by lowering via the `device_type` attribute.
+ffi::Error XlaBufferCallback(ffi::Context ctx, int32_t device_ordinal,
+                             xla::FfiLoadedHostCallbacks* callbacks,
+                             uint64_t index, int32_t device_type,
+                             ffi::RemainingArgs args, ffi::RemainingRets rets) {
+  if (device_type <= 0) {
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "Invalid DLPack device_type for buffer callback: %d", device_type));
+  }
+  if (callbacks == nullptr || index >= callbacks->num_callbacks) {
+    return ffi::Error::InvalidArgument(
+        absl::StrFormat("Buffer callback index %u out of range", index));
+  }
+  DLDeviceType dl_device_type = static_cast<DLDeviceType>(device_type);
+
+  nb::gil_scoped_acquire gil;
+  if (!gil.is_valid()) {
+    return ffi::Error(
+        ffi::ErrorCode::kFailedPrecondition,
+        "Python interpreter is shutting down during buffer callback");
+  }
+  xla::HostCallbackScope cleanup;
+  try {
+    auto callback = nb::borrow<nb::callable>(
+        static_cast<PyObject*>(callbacks->callbacks[index]));
+    nb::tuple_builder nb_args(1 + args.size() + rets.size());
+
+    PyFfiContext py_ctx(ctx.api(), ctx.ctx(), XLA_FFI_ExecutionStage_EXECUTE);
+    nb_args.put(std::move(py_ctx));
+
+    for (size_t i = 0; i < args.size(); ++i) {
+      auto arg = args.get<ffi::AnyBuffer>(i);
+      if (arg.has_error()) {
+        return arg.error();
+      }
+      nb_args.put(PyFfiAnyBuffer(dl_device_type, device_ordinal, arg.value()));
+    }
+
+    for (size_t i = 0; i < rets.size(); ++i) {
+      auto ret = rets.get<ffi::AnyBuffer>(i);
+      if (ret.has_error()) {
+        return ret.error();
+      }
+      nb_args.put(PyFfiAnyBuffer(dl_device_type, device_ordinal, ret.value()));
+    }
+
+    callback(*nb::borrow<nb::args>(nb_args.commit()));
+  } catch (const std::exception& e) {
+    // Covers nb::python_error, nb::cast_error, etc., and prevents unwinding
+    // across the C FFI handler boundary.
+    return ffi::Error::Internal(
+        absl::StrFormat("Error when calling buffer callback: %s", e.what()));
+  }
+
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER(kXlaBufferPythonCallback, XlaBufferCallback,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::Context>()
+                           .Ctx<ffi::DeviceOrdinal>()
+                           .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+                           .Attr<uint64_t>("index")
+                           .Attr<int32_t>("device_type")
+                           .RemainingArgs()
+                           .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER(kXlaBufferPythonCallbackCmdBuffer, XlaBufferCallback,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::Context>()
+                           .Ctx<ffi::DeviceOrdinal>()
+                           .Ctx<ffi::UserData<xla::FfiLoadedHostCallbacks>>()
+                           .Attr<uint64_t>("index")
+                           .Attr<int32_t>("device_type")
+                           .RemainingArgs()
+                           .RemainingRets(),
+                       {ffi::Traits::kCmdBufferCompatible});
 }  // namespace
 
 PyFfiContext::PyFfiContext(const XLA_FFI_Api* api,
@@ -276,7 +382,7 @@ absl::StatusOr<uintptr_t> PyFfiContext::stream() const {
       .ctx = ctx_,
   };
   if (XLA_FFI_Error* error = api_->XLA_FFI_Stream_Get(&args)) {
-    return ffi::TakeStatus(error);
+    return TakeErrorViaApi(api_, error);
   }
   return std::bit_cast<uintptr_t>(args.stream);
 }
@@ -287,7 +393,7 @@ absl::StatusOr<int32_t> PyFfiContext::device_ordinal() const {
       .ctx = ctx_,
   };
   if (XLA_FFI_Error* error = api_->XLA_FFI_DeviceOrdinal_Get(&args)) {
-    return ffi::TakeStatus(error);
+    return TakeErrorViaApi(api_, error);
   }
   return args.device_ordinal;
 }
@@ -509,6 +615,17 @@ void RegisterFfiApis(nb::module_& m) {
                       xla::ValueOrThrowWrapper(&PyFfiContext::stream));
   context.def_prop_ro("device_ordinal",
                       xla::ValueOrThrowWrapper(&PyFfiContext::device_ordinal));
+
+  // Exposes the generic buffer callback FFI handlers as capsules so JAX can
+  // register them for CPU and any PJRT backend via register_ffi_target.
+  ffi_module.def("buffer_callback_handlers", []() -> nb::dict {
+    nb::dict dict;
+    dict["xla_buffer_python_callback"] =
+        nb::capsule(std::bit_cast<void*>(kXlaBufferPythonCallback));
+    dict["xla_buffer_python_callback_cmd_buffer"] =
+        nb::capsule(std::bit_cast<void*>(kXlaBufferPythonCallbackCmdBuffer));
+    return dict;
+  });
 
   // Custom-call targets.
   m.def(
