@@ -44,6 +44,13 @@ def is_sparse(x):
   return isinstance(x, sparse.JAXSparse)
 
 
+@functools.partial(jax.jit, static_argnames=('bdim',))
+def _stack_sparse(args, bdim):
+  expand = sparse.sparsify(functools.partial(lax.expand_dims, dimensions=[bdim]))
+  concat = sparse.sparsify(functools.partial(lax.concatenate, dimension=bdim))
+  return concat([expand(x) for x in args])
+
+
 class BatchedDotGeneralProperties(NamedTuple):
   lhs_shape: tuple[int, ...]
   rhs_shape: tuple[int, ...]
@@ -88,8 +95,10 @@ class SparseTestCase(jtu.JaxTestCase):
                                         atol=atol or tol, rtol=rtol or tol)
 
   def _CheckGradsSparse(self, dense_fun, sparse_fun, args_maker, *,
-                        argnums=None, modes=('fwd', 'rev'), atol=None, rtol=None):
+                        argnums=None, modes=('fwd', 'rev'), atol=None, rtol=None,
+                        check_jit=True):
     assert all(mode in ['fwd', 'rev'] for mode in modes)
+    maybe_jit = jax.jit if check_jit else (lambda f: f)
 
     args = args_maker()
     args_flat, tree = tree_util.tree_flatten(args)
@@ -108,13 +117,13 @@ class SparseTestCase(jtu.JaxTestCase):
       return tree_util.tree_map(sparse.todense, out, is_leaf=is_sparse)
 
     if 'rev' in modes:
-      result_de = jax.jacrev(dense_fun_flat, argnums=argnums_flat)(*args_flat)
-      result_sp = jax.jacrev(sparse_fun_flat, argnums=argnums_flat)(*args_flat)
+      result_de = jax.jit(jax.jacrev(dense_fun_flat, argnums=argnums_flat))(*args_flat)
+      result_sp = maybe_jit(jax.jacrev(sparse_fun_flat, argnums=argnums_flat))(*args_flat)
       self.assertAllClose(result_de, result_sp, atol=atol, rtol=rtol)
 
     if 'fwd' in modes:
-      result_de = jax.jacfwd(dense_fun_flat, argnums=argnums_flat)(*args_flat)
-      result_sp = jax.jacfwd(sparse_fun_flat, argnums=argnums_flat)(*args_flat)
+      result_de = jax.jit(jax.jacfwd(dense_fun_flat, argnums=argnums_flat))(*args_flat)
+      result_sp = maybe_jit(jax.jacfwd(sparse_fun_flat, argnums=argnums_flat))(*args_flat)
       self.assertAllClose(result_de, result_sp, atol=atol, rtol=rtol)
 
   def _random_bdims(self, *args):
@@ -127,15 +136,15 @@ class SparseTestCase(jtu.JaxTestCase):
     if bdims is None:
       bdims = self._random_bdims(*(arg.n_batch if is_sparse(arg) else arg.ndim
                                    for arg in args_maker()))
-    def concat(args, bdim):
-      return sparse.sparsify(functools.partial(lax.concatenate, dimension=bdim))(args)
-    def expand(arg, bdim):
-      return sparse.sparsify(functools.partial(lax.expand_dims, dimensions=[bdim]))(arg)
     def batched_args_maker():
       args = list(zip(*(args_maker() for _ in range(batch_size))))
-      return [arg[0] if bdim is None else concat([expand(x, bdim) for x in arg], bdim)
+      return [arg[0] if bdim is None else _stack_sparse(arg, bdim)
               for arg, bdim in safe_zip(args, bdims)]
-    self._CheckAgainstDense(jax.vmap(dense_fun, bdims), jax.vmap(sparse_fun, bdims), batched_args_maker,
+    dense_vmapped = jax.jit(jax.vmap(dense_fun, bdims))
+    sparse_vmapped = jax.vmap(sparse_fun, bdims)
+    if not check_jit:
+      sparse_vmapped = jax.jit(sparse_vmapped)
+    self._CheckAgainstDense(dense_vmapped, sparse_vmapped, batched_args_maker,
                             check_dtypes=check_dtypes, tol=tol, atol=atol, rtol=rtol, check_jit=check_jit,
                             canonicalize_dtypes=canonicalize_dtypes)
 
@@ -175,10 +184,10 @@ def _rand_sparse(shape: Sequence[int], dtype: DTypeLike, *,
     indptr_shape = (*batch_shape, sparse_shape[0] + 1)
     indices = jnp.array(
       rng.randint(0, sparse_shape[1], size=index_shape, dtype=int32))
-    indptr = jnp.sort(
+    indptr = np.sort(
       rng.randint(0, nse_int + 1, size=indptr_shape, dtype=int32), axis=-1)
-    indptr = indptr.at[..., 0].set(0)
-    return sparse.BCSR((data, indices, indptr), shape=shape)
+    indptr[..., 0] = 0
+    return sparse.BCSR((data, indices, jnp.array(indptr)), shape=shape)
 
 def rand_bcoo(rng: np.random.RandomState,
               rand_method: Callable[..., Any]=jtu.rand_default,

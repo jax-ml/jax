@@ -344,9 +344,9 @@ class BCOOTest(sptu.SparseTestCase):
     data, indices = sparse_bcoo._bcoo_fromdense(M, nse=nse, n_batch=n_batch, n_dense=n_dense)
 
     extract = partial(sparse_bcoo._bcoo_extract, indices)
-    j1 = jax.jacfwd(extract)(M)
-    j2 = jax.jacrev(extract)(M)
-    hess = jax.hessian(extract)(M)
+    j1 = jit(jax.jacfwd(extract))(M)
+    j2 = jit(jax.jacrev(extract))(M)
+    hess = jit(jax.hessian(extract))(M)
     self.assertArraysAllClose(j1, j2)
     self.assertEqual(j1.shape, data.shape + M.shape)
     self.assertEqual(hess.shape, data.shape + 2 * M.shape)
@@ -844,10 +844,10 @@ class BCOOTest(sptu.SparseTestCase):
   def test_bcoo_dot_general_sampled_ad(self, lhs_shape, rhs_shape, dtype, dimension_numbers, n_batch, n_dense):
     rng = jtu.rand_default(self.rng())
     sprng = sptu.rand_sparse(self.rng())
-    out_shape = lax.dot_general(
-        jnp.zeros(lhs_shape),
-        jnp.zeros(rhs_shape),
-        dimension_numbers=dimension_numbers,
+    out_shape = jax.eval_shape(
+        partial(lax.dot_general, dimension_numbers=dimension_numbers),
+        jax.ShapeDtypeStruct(lhs_shape, dtype),
+        jax.ShapeDtypeStruct(rhs_shape, dtype),
     ).shape
 
     lhs = rng(lhs_shape, dtype)
@@ -863,10 +863,10 @@ class BCOOTest(sptu.SparseTestCase):
           lhs, rhs, indices, dimension_numbers=dimension_numbers
       )
 
-    jf_dense = jax.jacfwd(dense_fun)(lhs, rhs, indices)
-    jf_sparse = jax.jacfwd(sparse_fun)(lhs, rhs, indices)
-    jr_dense = jax.jacrev(dense_fun)(lhs, rhs, indices)
-    jr_sparse = jax.jacrev(sparse_fun)(lhs, rhs, indices)
+    jf_dense = jit(jax.jacfwd(dense_fun))(lhs, rhs, indices)
+    jf_sparse = jit(jax.jacfwd(sparse_fun))(lhs, rhs, indices)
+    jr_dense = jit(jax.jacrev(dense_fun))(lhs, rhs, indices)
+    jr_sparse = jit(jax.jacrev(sparse_fun))(lhs, rhs, indices)
 
     self.assertAllClose(jf_sparse, jf_dense)
     self.assertAllClose(jr_sparse, jr_dense)
@@ -999,9 +999,9 @@ class BCOOTest(sptu.SparseTestCase):
       dense2 = sparse.BCOO((v2, B_indices), shape=B_shape).todense()
       return sparse1 @ dense2
 
-    sp_sp_jac = jax.jacfwd(sp_sp_product, argnums=1)(A_values, B_values)
-    sp_de_jac = jax.jacfwd(sp_de_product, argnums=1)(A_values, B_values)
-    de_de_jac = jax.jacfwd(de_de_product, argnums=1)(A_values, B_values)
+    sp_sp_jac = jit(jax.jacfwd(sp_sp_product, argnums=1))(A_values, B_values)
+    sp_de_jac = jit(jax.jacfwd(sp_de_product, argnums=1))(A_values, B_values)
+    de_de_jac = jit(jax.jacfwd(de_de_product, argnums=1))(A_values, B_values)
 
     self.assertAllClose(sp_sp_jac, de_de_jac)
     self.assertAllClose(sp_de_jac, de_de_jac)
@@ -1166,7 +1166,7 @@ class BCOOTest(sptu.SparseTestCase):
       return out
     self._CheckAgainstDense(dense_fun, sparse_fun, args_maker, check_jit=(nse is not None))
     if jnp.issubdtype(dtype, jnp.floating):
-      self._CheckGradsSparse(dense_fun, sparse_fun, args_maker)
+      self._CheckGradsSparse(dense_fun, sparse_fun, args_maker, check_jit=(nse is not None))
     if nse is not None:
       self._CheckBatchingSparse(dense_fun, sparse_fun, args_maker)
 
@@ -1236,8 +1236,8 @@ class BCOOTest(sptu.SparseTestCase):
     def sort_indices(data):
       return sparse.BCOO((data, M.indices), shape=M.shape).sort_indices().data
 
-    data_dot_fwd = jax.jacfwd(sort_indices)(M.data)
-    data_dot_rev = jax.jacrev(sort_indices)(M.data)
+    data_dot_fwd = jit(jax.jacfwd(sort_indices))(M.data)
+    data_dot_rev = jit(jax.jacrev(sort_indices))(M.data)
 
     self.assertAllClose(data_dot_fwd, data_dot_rev)
 
