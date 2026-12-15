@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "third_party/py/jax/tests/numerics/verified/trusted/tuple.h"
+#include "tests/numerics/verified/tuple.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,8 +28,9 @@ limitations under the License.
 #endif
 
 #undef HWY_TARGET_INCLUDE
-#define HWY_TARGET_INCLUDE \
-  "third_party/py/jax/tests/numerics/verified/tuple_test.cc"
+// clang-format off
+#define HWY_TARGET_INCLUDE "tests/numerics/verified/tests/tuple_test.cc"
+// clang-format on
 #include "hwy/foreach_target.h"
 #include "hwy/highway.h"
 
@@ -37,7 +38,7 @@ HWY_BEFORE_NAMESPACE();
 namespace jax::numerics_verified {
 namespace HWY_NAMESPACE {
 
-#include "third_party/py/jax/tests/numerics/verified/trusted/hwy_lane_inl.h"
+#include "tests/numerics/verified/hwy_lane_inl.h"
 
 namespace {
 

@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_TUPLE_H_
-#define JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_TUPLE_H_
+#ifndef JAX_TESTS_NUMERICS_VERIFIED_TUPLE_H_
+#define JAX_TESTS_NUMERICS_VERIFIED_TUPLE_H_
 
 #include <cstddef>
 #include <type_traits>
@@ -96,4 +96,4 @@ inline decltype(auto) Get(T&& t) {
 
 }  // namespace jax::numerics_verified
 
-#endif  // JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_TUPLE_H_
+#endif  // JAX_TESTS_NUMERICS_VERIFIED_TUPLE_H_

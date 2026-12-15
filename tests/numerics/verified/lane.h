@@ -13,12 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_LANE_H_
-#define JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_LANE_H_
+#ifndef JAX_TESTS_NUMERICS_VERIFIED_LANE_H_
+#define JAX_TESTS_NUMERICS_VERIFIED_LANE_H_
 
 #pragma STDC FP_CONTRACT OFF
 
-// TRUSTED COMPUTING BASE (TCB):
 // Bit-exact lane arithmetic primitives matching Lean's `KernelIR.Expr.eval`
 // (`UInt32`, `UInt64`, `Int64`, `Bool`) with zero C++ undefined behavior.
 //
@@ -119,4 +118,4 @@ struct ScalarLane {
 
 }  // namespace jax::numerics_verified
 
-#endif  // JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_LANE_H_
+#endif  // JAX_TESTS_NUMERICS_VERIFIED_LANE_H_

@@ -13,12 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// TRUSTED COMPUTING BASE (TCB):
 // Per-target Highway SIMD lane backends (`HwyRegLane`) with zero dependency on
 // `untrusted/`.
 //
 // Callers inside `HWY_NAMESPACE` must separately re-include
-// `untrusted/generated_kernels.h` (with `JAX_VERIFIED_REINCLUDE_KERNELS` and
+// `untrusted/generated_*_inl.h` (with `JAX_VERIFIED_REINCLUDE_KERNELS` and
 // `JAX_VERIFIED_GENERATED_NAMESPACE per_target_generated`).
 //
 // Intentionally lacks a traditional once-only include guard because Highway's
@@ -188,7 +187,7 @@ struct HwyRegLane {
   }
 };
 
-#ifdef JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_TUPLE_H_
+#ifdef JAX_TESTS_NUMERICS_VERIFIED_TUPLE_H_
 // `HWY_ATTR`-safe helpers for constructing and indexing right-nested `Pair`
 // tuples holding Highway SIMD vectors.
 HWY_INLINE Unit HwyMakeTuple() { return Unit{}; }
@@ -215,4 +214,4 @@ HWY_INLINE const auto& HwyGet(const T& t) {
     return HwyGet<I - 1, N - 1>(t.v1);
   }
 }
-#endif  // JAX_TESTS_NUMERICS_VERIFIED_TRUSTED_TUPLE_H_
+#endif  // JAX_TESTS_NUMERICS_VERIFIED_TUPLE_H_
