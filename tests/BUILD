@@ -1269,6 +1269,7 @@ jax_multiplatform_test(
     srcs = ["eigh_test.py"],
     backend_tags = {
         "cpu": ["nomsan"],  # Times out under msan.
+        "tpu": ["nomsan"],  # Times out under msan.
     },
     shard_count = 10,
     tags = [
