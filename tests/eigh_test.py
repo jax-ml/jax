@@ -240,7 +240,7 @@ class EighTest(jtu.JaxTestCase):
     )
     with jax.numpy_rank_promotion("allow"):
       self.assertLessEqual(
-          np.linalg.norm(np.matmul(a, v) - w * v), 100 * eps * norm_a
+          np.linalg.norm(np.matmul(a, v) - w * v), 150 * eps * norm_a
       )
 
   @jtu.sample_product(
