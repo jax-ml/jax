@@ -94,8 +94,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
           ((2, 2, 8), P('x', 'y', None), (0, 1), P(('y', 'x')), True, False),
           ((2, 8), P('x', 'y'), (0,), P(('y', 'x')), True, False),
           ((2, 2, 8), P('x', 'y', None), (0, 1), P('x'), True, True),
-          ((4, 8), P('x', 'y'), (0,), P(None), False, False),
-          ((4, 8), P('x', 'y'), (0,), P(('x', 'y')), False, False),
+          ((4, 8), P('x', 'y'), (0,), P(None), False, True),
+          ((4, 8), P('x', 'y'), (0,), P(('x', 'y')), True, False),
+          ((4, 8), P('x', None), (0,), P(('x', 'y')), True, False),
           ((2, 2, 4, 4), P('x', 'y', None, None), (0, 1), P('x', 'y'),
            True, False),
           (
@@ -121,12 +122,6 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       y = lax_op(x, axes=axes, out_sharding=out_s)
       self.assertEqual(jax.typeof(y).sharding.spec, out_spec)
       return y
-
-    uses_shmap = is_rs or bool(out_spec.reduced)
-    if not uses_shmap:
-      with self.assertRaises(NotImplementedError):
-        f.lower(arr)
-      return
 
     with mesh.jax_partitioning(False):
       self.assertNotIn('sdy.manual_computation', f.lower(arr).as_text())
@@ -185,9 +180,44 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
           ('dynamic_slice', 'reduce_scatter'),
           ('all_gather', 'all_reduce'),
       ),
+      (
+          P(None, 'z'),
+          P(None, 'z', unreduced={'x'}),
+          P(('x', 'y'), 'z'),
+          ('dynamic_slice', 'reduce_scatter'),
+          ('all_gather', 'all_reduce', 'collective_permute'),
+      ),
+      (
+          P(None, None),
+          P(None, None, unreduced={'x', 'z'}),
+          P(('x', 'y'), None),
+          ('dynamic_slice', 'reduce_scatter', 'all_reduce'),
+          ('all_gather', 'collective_permute'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(('x', 'z'), None),
+          ('reduce_scatter', 'collective_permute'),
+          ('all_gather', 'all_reduce'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(None, 'z'),
+          ('all_reduce', 'all_to_all'),
+          ('all_gather', 'reduce_scatter'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(None, None),
+          ('all_reduce', 'all_gather'),
+          ('reduce_scatter',),
+      ),
   )
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
-  def test_reshard_unreduced_with_free_slice(
+  def test_reshard_unreduced(
       self, arg_spec, unreduced_spec, out_spec, present_ops, absent_ops, mesh):
     np_x = np.arange(16, dtype=np.float32).reshape(4, 4)
     np_w = (np.arange(16, dtype=np.float32).reshape(4, 4) + 1.0) / 16.0
@@ -218,6 +248,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertIn(op_name, lowered_text)
     for op_name in absent_ops:
       self.assertNotIn(op_name, lowered_text)
+    if 'dynamic_slice' in present_ops and 'all_reduce' in present_ops:
+      self.assertLess(
+          lowered_text.index('dynamic_slice'), lowered_text.index('all_reduce'))
 
     with mesh.jax_partitioning(False):
       expected = reshard_out(u)
@@ -255,14 +288,34 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(out, expected)
 
     x_z = jax.device_put(np_x, P('z', None))
-    for bad_out in (P(None, None), P(None, 'z'), P(('x', 'z'), None)):
-      @jax.jit
-      def f_bad(a, dst=bad_out):
-        u = jax.reshard(a, P('z', None, unreduced={'x'}))
-        return jax.reshard(u, dst)
+    @jax.jit
+    def f_bad(a):
+      u = jax.reshard(a, P('z', None, unreduced={'x'}))
+      return jax.reshard(u, P('x', None))
 
-      with self.assertRaises(NotImplementedError):
-        f_bad.lower(x_z)
+    with self.assertRaises(NotImplementedError):
+      f_bad.lower(x_z)
+
+  @jtu.with_explicit_mesh((4, 2), ('x', 'y'))
+  def test_reduce_scatter_asymmetric_permute(self, mesh):
+    np_a = np.arange(32, dtype=np.float32).reshape(4, 8)
+    a = jax.device_put(np_a, P('x', 'y'))
+
+    @jax.jit
+    def f(v):
+      return lax.reduce_sum(v, (0,), out_sharding=P(('x', 'y')))
+
+    with mesh.jax_partitioning(False):
+      expected = f(a)
+
+    hlo = f.lower(a).as_text()
+    self.assertIn('reduce_scatter', hlo)
+    self.assertIn('collective_permute', hlo)
+    self.assertNotIn('all_reduce', hlo)
+
+    out = f(a)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(('x', 'y'))))
+    self.assertArraysEqual(out, expected)
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_unreduced_reshard_squeezes_without_reduce(self, mesh):

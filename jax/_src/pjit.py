@@ -2458,7 +2458,7 @@ def _lower_shaped_reshard(
     #                    -> f32[4@(y, x), 4]  reduce_scatter 'x'
     #
     # An axis after a reduced axis can't be sliced first: for f32[4@(x, y), 4]
-    # 'y' would land before 'x', so `reduce_fn` raises NotImplementedError.
+    # 'y' would land before 'x'; `reduce_fn` slices 'y' after scattering 'x'.
     lo_s = typeof(lo_val).sharding
     cur = [_tupleize_spec(p) for p in lo_s.spec.partitions]
     # The leading unreduced dims stay as they are.

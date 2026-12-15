@@ -11492,40 +11492,57 @@ def _reduce_collective_rule(
     per_shard_params=None):
   (in_aval,), (out_aval,) = in_avals, out_avals
   in_parts = in_aval.sharding.spec.partitions
-  out_parts = out_aval.sharding.spec.partitions
-  kept_parts = tuple(s for i, s in enumerate(in_parts) if i not in axes)
-  reduced_axes = flatten_spec_no_none(in_parts[i] for i in axes)
-
   to_tuple = lambda s: () if s is None else s if isinstance(s, tuple) else (s,)
+  kept_parts = [to_tuple(s) for i, s in enumerate(in_parts) if i not in axes]
+  out_parts = [to_tuple(s) for s in out_aval.sharding.spec.partitions]
+  reduced_axes = set(flatten_spec_no_none(in_parts[i] for i in axes))
+  mesh = get_abstract_mesh()
 
+  # 1. Reduce-scatter reduced axes onto output dims that keep all existing
+  #    axes (so current_axes + scatter_axes is a subset of out_axes and always
+  #    divides the dim). Reject dims that both drop a kept axis and add a
+  #    reduced axis instead of silently emitting a full-size all_gather
+  #    (e.g. f32[8@y]{U:x} -> f32[8@x]).
   scatters = []
-  scattered_axes = set()
-  for dim, (kept_s, out_s) in enumerate(safe_zip(kept_parts, out_parts)):
-    if out_s == kept_s:
-      continue
-    # A reduce-scatter adds reduced axes to the end of `kept_s`, e.g.
-    # `[2@x, 8@y] -> [8@(y, x)]`. Anything else (like `[8@(x, y)]`, `[8@x]`,
-    # or `[8@(y, z)]`) requires an additional reshard we don't handle here yet.
-    # TODO(rdyro): Support general `out_sharding` reshards on kept dims.
-    kept_t, out_t = to_tuple(kept_s), to_tuple(out_s)
-    scatter_axes = out_t[len(kept_t):]
-    if (scatter_fn is None or out_t[:len(kept_t)] != kept_t or
-        not set(scatter_axes).issubset(set(reduced_axes))):
-      raise NotImplementedError
-    scatters.append((dim, scatter_axes))
-    scattered_axes.update(scatter_axes)
+  if scatter_fn is not None and reduced_axes:
+    scattered_parts = []
+    for dim, (current_axes, out_axes) in enumerate(
+        safe_zip(kept_parts, out_parts)):
+      scatter_axes = tuple(axis for axis in out_axes if axis in reduced_axes)
+      if not scatter_axes:
+        scattered_parts.append(current_axes)
+        continue
+      if not set(current_axes).issubset(out_axes):
+        raise NotImplementedError
+      scatters.append((dim, scatter_axes))
+      scattered_parts.append(current_axes + scatter_axes)
+      reduced_axes = reduced_axes - set(scatter_axes)
+  else:
+    scattered_parts = kept_parts
 
-  all_reduce_axes = core.order_wrt_mesh(
-      get_abstract_mesh(), set(reduced_axes) - scattered_axes)
-  if not all_reduce_axes and not scatters:
+  all_reduce_axes = core.order_wrt_mesh(mesh, reduced_axes)
+  # 2. Plan any leftover kept-dim reshard after scattering. For example, for
+  #    f32[8@z]{U:x} -> f32[8@(x, z)], step 1 appends 'x' to give
+  #    scattered_parts = [('z', 'x')], so _plan_reshard emits the ppermute to
+  #    out_parts = [('x', 'z')].
+  reshard_steps = pjit._plan_reshard(scattered_parts, out_parts, mesh)
+  if not (scatters or all_reduce_axes or reshard_steps):
     return core.PartitioningRule(per_shard_params=per_shard_params)
 
   def out_collective(y):
     for dim, scatter_axes in scatters:
       y = scatter_fn(y, scatter_axes, scatter_dimension=dim, tiled=True)
+    # 3. Run a leading ReshardSlice before all_reduce to shrink its payload.
+    #    When scatter_fn is set, step 1 removed (or rejected) every reduced
+    #    axis in out_parts, so all_reduce_axes is disjoint from out_parts.
+    steps = reshard_steps
+    if (all_reduce_axes and scatter_fn is not None and steps and
+        isinstance(steps[0], pjit.ReshardSlice)):
+      y = pjit._apply_reshard_steps(y, steps[:1], mesh)
+      steps = steps[1:]
     if all_reduce_axes:
       y = all_reduce_fn(y, all_reduce_axes)
-    return y
+    return pjit._apply_reshard_steps(y, steps, mesh)
   return core.PartitioningRule(
       out_collective=out_collective, per_shard_params=per_shard_params)
 
