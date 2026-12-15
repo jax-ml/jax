@@ -800,6 +800,37 @@ class JitTest(jtu.BufferDonationTestCase):
     for x, y in zip(xs, ys):
       self.assertAllClose(x * 2 - 3., y)
 
+  def test_compile_on_different_thread_while_lowering(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43430.
+    # Calling compile() on a Lowered from a background thread must not race
+    # with the foreground thread reusing the same MLIR context for a new
+    # lowering (e.g. via an export.call or Pallas kernel).
+    spec = jax.ShapeDtypeStruct((6, 10), jnp.float32)
+    exported = jax.export.export(jit(jnp.tanh))(spec)
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+
+    errors = []
+
+    def turn(n):
+      try:
+        lowered = jit(lambda t: t * n - 3.0).lower(spec)
+        compiling = pool.submit(lowered.compile)
+        # Lower on this thread while compile() runs on the pool thread.
+        # Before the fix this raced on the shared MLIR context.
+        jit(lambda t: exported.call(t) + n).lower(spec)
+        compiling.result()
+      except Exception as e:  # pylint: disable=broad-except
+        errors.append(e)
+
+    threads = [threading.Thread(target=turn, args=(n,)) for n in range(50)]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+
+    if errors:
+      raise errors[0]
+
   def test_trivial_computations(self):
     x = jnp.array([1, 2, 3])
     y = jit(lambda x: x)(x)
