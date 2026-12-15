@@ -51,6 +51,8 @@ SCS = pltpu.CoreType.SC_SCALAR_SUBCORE
 # disabled for `MpmdAsyncTest`.
 _MIN_LIBTPU_VERSION_FOR_MPMD_ASYNC_MSA = "0.0.54"
 
+_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC = "0.0.55"
+
 
 def from_core_type(core_type):
   match core_type:
@@ -73,7 +75,7 @@ def from_core_type(core_type):
 
 
 def _tpu_custom_call_configs(lowered) -> list[dict[str, object]]:
-  """Returns the `custom_call_config` of every tpu_custom_call in `lowered`."""
+  """Returns the parsed ``backend_config`` of every tpu_custom_call."""
   configs = []
 
   def visit(op: ir.Operation) -> ir.WalkResult:
@@ -81,8 +83,9 @@ def _tpu_custom_call_configs(lowered) -> list[dict[str, object]]:
         ir.StringAttr(op.attributes["call_target_name"]).value
         == "tpu_custom_call"
     ):
-      config = json.loads(ir.StringAttr(op.attributes["backend_config"]).value)
-      configs.append(config["custom_call_config"])
+      configs.append(
+          json.loads(ir.StringAttr(op.attributes["backend_config"]).value)
+      )
     return ir.WalkResult.ADVANCE
 
   lowered.compiler_ir().operation.walk(visit)
@@ -196,7 +199,10 @@ class MpmdAsyncTest(jtu.JaxTestCase):
     ]
 
     for cfg in configs:
-      self.assertEqual(cfg.get("output_memory_space_colors"), expected_colors)
+      self.assertEqual(
+          cfg["custom_call_config"].get("output_memory_space_colors"),
+          expected_colors,
+      )
     out = f(x)
     np.testing.assert_array_equal(out, x + 1)
 
@@ -2513,6 +2519,462 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
         void_hlo,
         r'custom_call @tpu_custom_call.*_custom_call_attribute = "void_tag"',
     )
+
+
+class MpmdMixedTcScLoweringTest(_MpmdLoweringTestCase):
+  """AOT lowering and gating tests for mixed TC+SC MPMD kernels."""
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.is_libtpu_at_least(_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC):
+      self.skipTest(
+          "Mixed TensorCore and SparseCore kernels require libtpu >="
+          f" {_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC}"
+      )
+
+  @staticmethod
+  def _noop(*args):
+    del args
+
+  def _noop_kernel(self, meshes=None, *, out_type=None, **kernel_kwargs):
+    meshes = meshes or [self.tc_mesh, self.scs_mesh]
+    return pl.kernel(
+        [self._noop for _ in meshes],
+        mesh=meshes,
+        out_type=self._X_SPEC if out_type is None else out_type,
+        **kernel_kwargs,
+    )
+
+  @parameterized.parameters(
+      (1, {"tiling": "TILING_COMPACT", "core_ids": ["0"]}),
+      (2, {"tiling": "TILING_COMPACT"}),
+  )
+  def test_sc_only_active_core_count(self, num_sc_cores, expected):
+    scs_mesh = plsc.ScalarSubcoreMesh(
+        axis_name="s_core", num_cores=num_sc_cores
+    )
+    kernel = self._noop_kernel([scs_mesh, self.tc_mesh])
+    [config] = _tpu_custom_call_configs(self._lower_tpu(kernel, self._X_SPEC))
+    self.assertEqual(config["sparse_core_config"], expected)
+
+  @parameterized.parameters(
+      (
+          True,
+          None,
+          pltpu.CompilerParams(),
+          r"SparseCore scalar subcore.*get_barrier_semaphore\(\)",
+      ),
+      (True, None, pltpu.CompilerParams(skip_device_barrier=True), None),
+      (True, SCS, pltpu.CompilerParams(collective_id=0), None),
+      (
+          False,
+          TC,
+          pltpu.CompilerParams(collective_id=0),
+          r"get_barrier_semaphore\(\).*SparseCore scalar subcore",
+      ),
+      (
+          False,
+          SCV,
+          pltpu.CompilerParams(collective_id=0),
+          r"get_barrier_semaphore\(\).*SparseCore scalar subcore",
+      ),
+  )
+  def test_tc_cross_chip_comm_barrier_rules(
+      self, tc_remote, barrier_core, compiler_params, expected
+  ):
+    with self._abstract_tpu_mesh(shape=(2,), axis_names=("x",)):
+      mesh = jax.sharding.get_abstract_mesh()
+
+      def tc_fn(sem_ref):
+        if barrier_core == TC:
+          pltpu.get_barrier_semaphore()
+        if tc_remote:
+          neighbor = (jax.lax.axis_index("x") + 1) % 2
+          pl.semaphore_signal(sem_ref, 1, device_id={"x": neighbor})
+
+      def sc_fn(sem_ref):
+        del sem_ref
+        if barrier_core in (SCS, SCV):
+          pltpu.get_barrier_semaphore()
+
+      sc_mesh = self.scv_mesh if barrier_core == SCV else self.scs_mesh
+      kernel = pl.kernel(
+          [tc_fn, sc_fn],
+          mesh=[self.tc_mesh, sc_mesh],
+          out_type=pltpu.SemaphoreType.REGULAR(()) @ self.tc_mesh,
+          compiler_params=compiler_params,
+      )
+      sharded = jax.shard_map(
+          kernel,
+          mesh=mesh,
+          in_specs=(),
+          out_specs=jax.P(),
+          check_vma=False,
+      )
+      if expected is None:
+        self._lower_tpu(sharded)
+      else:
+        with self.assertRaisesRegex(NotImplementedError, expected):
+          self._lower_tpu(sharded)
+
+  @parameterized.parameters(
+      (NotImplementedError, "multi-core TensorCoreMesh", 2, {}),
+      (
+          NotImplementedError,
+          "scratch_types=",
+          1,
+          dict(scratch_types=[pltpu.HBM((8, 128), jnp.float32)]),
+      ),
+      (
+          NotImplementedError,
+          "vmem_limit_bytes=",
+          1,
+          dict(compiler_params=pltpu.CompilerParams(vmem_limit_bytes=1024)),
+      ),
+      (
+          ValueError,
+          "needs_layout_passes=False",
+          1,
+          dict(
+              compiler_params=pltpu.CompilerParams(needs_layout_passes=False)
+          ),
+      ),
+      (
+          ValueError,
+          r"Tiling\.SPARSE_CORE",
+          1,
+          dict(
+              compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=False)
+          ),
+      ),
+  )
+  def test_unsupported_kernel_options_rejected(
+      self, exc, expected, tc_num_cores, kernel_kwargs
+  ):
+    tc_mesh = pltpu.TensorCoreMesh(
+        axis_name="tc_core", num_cores=tc_num_cores
+    )
+    kernel = self._noop_kernel([tc_mesh, self.scs_mesh], **kernel_kwargs)
+    with self.assertRaisesRegex(exc, expected):
+      self._lower_tpu(kernel, self._X_SPEC)
+
+  @parameterized.parameters(
+      (pltpu.VMEM, "Memory space .*VMEM.* is not supported", SCV),
+      (pltpu.VMEM, "Size-1", TC, (1,)),
+      (pltpu.VMEM, "@ mesh", None, (8, 128), ValueError),
+  )
+  def test_unsupported_io_memory_space_rejected(
+      self,
+      space,
+      expected,
+      owner=None,
+      shape=(8, 128),
+      exc=NotImplementedError,
+  ):
+    sc_mesh = self.scv_mesh if owner == SCV else self.scs_mesh
+    out_type = space(shape, jnp.float32)
+    if owner is not None:
+      out_type = out_type @ (self.tc_mesh if owner == TC else sc_mesh)
+    kernel = self._noop_kernel([self.tc_mesh, sc_mesh], out_type=out_type)
+    with self.assertRaisesRegex(exc, expected):
+      self._lower_tpu(kernel, self._X_SPEC)
+
+  @parameterized.parameters(False, True)
+  def test_incompatible_external_mesh_ref_rejected(self, closed_over):
+    colliding_scs_mesh = plsc.ScalarSubcoreMesh(
+        axis_name=self.tc_mesh.axis_name, num_cores=1
+    )
+    sem_type = pltpu.SemaphoreType.REGULAR(()) @ colliding_scs_mesh
+
+    def run():
+      sem_ref = pl.empty_ref_like(sem_type)
+      if closed_over:
+        @pl.kernel(mesh=self.tc_mesh, out_type=())
+        def closed_kernel():
+          pl.semaphore_read(sem_ref)
+
+        closed_kernel()
+      else:
+        @pl.kernel(mesh=self.tc_mesh, out_type=())
+        def arg_kernel(arg_sem_ref):
+          del arg_sem_ref
+
+        arg_kernel(sem_ref)
+
+    with self.assertRaisesRegex(ValueError, "different axis name"):
+      self._lower_tpu(run)
+
+  def test_mixed_tc_sc_forward_compat_rejected(self):
+    kernel = self._noop_kernel()
+    with self.assertRaisesRegex(NotImplementedError, "forward-compatibility"):
+      with config.export_ignore_forward_compatibility(False):
+        jax.export.export(jax.jit(kernel), platforms=["tpu"])(self._X_SPEC)
+
+
+class MpmdMixedTcScKernelTest(PallasSCTest):
+  _SPEC = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+  _SMEM_SLICE_LEN = 8
+
+  def setUp(self):
+    super().setUp()
+    if pltpu.get_tpu_info().is_megacore:
+      self.skipTest("Mixed TC+SC MPMD is not supported in Megacore mode.")
+    if not jtu.is_libtpu_at_least(_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC):
+      self.skipTest(
+          "Mixed TC+SC MPMD requires libtpu >="
+          f" {_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC}"
+      )
+    self.tc_mesh = from_core_type(TC)
+    self.scs_mesh = from_core_type(SCS)
+    self.scv_mesh = from_core_type(SCV)
+
+  @classmethod
+  def _local_map(cls, src_ref, dst_ref, memory_space, transform_fn):
+    local_ref = jax.empty_ref(
+        jax.ShapeDtypeStruct(src_ref.shape, src_ref.dtype), memory_space
+    )
+    pltpu.sync_copy(src_ref, local_ref)
+    if memory_space == pltpu.SMEM:
+      @pl.loop(0, cls._SMEM_SLICE_LEN)
+      def _(col_idx):
+        local_ref[0, col_idx] = transform_fn(local_ref[0, col_idx])
+    else:
+      local_ref[...] = transform_fn(local_ref[...])
+    pltpu.sync_copy(local_ref, dst_ref)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="scs", sc_core_type=SCS),
+      dict(testcase_name="scv", sc_core_type=SCV),
+  )
+  def test_hbm_pingpong(self, sc_core_type):
+    num_sc_cores = self.sc_info.num_cores
+    target_sc_core = num_sc_cores - 1
+    if sc_core_type == SCS:
+      sc_mesh = plsc.ScalarSubcoreMesh(
+          axis_name="s_core", num_cores=num_sc_cores
+      )
+      sc_device_id = {"s_core": jnp.int32(target_sc_core)}
+    else:
+      num_subcores = min(2, self.sc_info.num_subcores)
+      sc_mesh = plsc.VectorSubcoreMesh(
+          core_axis_name="s_core",
+          subcore_axis_name="subcore",
+          num_cores=num_sc_cores,
+          num_subcores=num_subcores,
+      )
+      sc_device_id = {
+          "s_core": jnp.int32(target_sc_core),
+          "subcore": jnp.int32(num_subcores - 1),
+      }
+
+    def tc_fn(x_ref, buffer_ref, tc_sem, sc_sem, out_ref):
+      self._local_map(x_ref, buffer_ref, pltpu.VMEM, lambda value: value + 1)
+      pl.semaphore_signal(sc_sem.at[1], 1, device_id=sc_device_id)
+      pl.semaphore_wait(tc_sem, 1)
+      self._local_map(buffer_ref, out_ref, pltpu.VMEM, lambda value: value - 3)
+
+    def sc_fn(x_ref, buffer_ref, tc_sem, sc_sem, out_ref):
+      del x_ref, out_ref
+      is_target = jax.lax.axis_index("s_core") == target_sc_core
+      if sc_core_type == SCV:
+        is_target = is_target & (
+            jax.lax.axis_index("subcore") == sc_device_id["subcore"]
+        )
+
+      @pl.when(is_target)
+      def _():
+        pl.semaphore_wait(sc_sem.at[1], 1)
+        memory_space = pltpu.SMEM if sc_core_type == SCS else pltpu.VMEM
+        self._local_map(
+            buffer_ref, buffer_ref, memory_space, lambda value: value * 2
+        )
+        pl.semaphore_signal(tc_sem, 1, device_id={"tc_core": jnp.int32(0)})
+
+    @jax.jit
+    def run(x):
+      return pl.kernel(
+          [tc_fn, sc_fn], mesh=[self.tc_mesh, sc_mesh], out_type=self._SPEC
+      )(
+          x,
+          jax.empty_ref(self._SPEC),
+          pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ self.tc_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.REGULAR((2,)) @ sc_mesh),
+      )
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    mid = (
+        (x + 1).at[0, :self._SMEM_SLICE_LEN].multiply(2)
+        if sc_core_type == SCS
+        else 2 * (x + 1)
+    )
+    np.testing.assert_array_equal(run(x), mid - 3)
+
+  def test_shared_vmem(self):
+    def tc_fn(readonly_ref, shared_ref, tc_sem, sc_sem, out_vmem_ref):
+      shared_ref[...] = readonly_ref[...] + 1
+      pl.semaphore_signal(
+          sc_sem, 1, device_id={"s_core": jnp.int32(0), "subcore": jnp.int32(0)}
+      )
+      pl.semaphore_wait(tc_sem, 1)
+      out_vmem_ref[...] = shared_ref[...]
+
+    def sc_fn(readonly_ref, shared_ref, tc_sem, sc_sem, out_vmem_ref):
+      del out_vmem_ref
+      pl.semaphore_wait(sc_sem, 1)
+      local_ref = jax.empty_ref(self._SPEC, pltpu.VMEM)
+      readonly_local_ref = jax.empty_ref(self._SPEC, pltpu.VMEM)
+      pltpu.sync_copy(shared_ref, local_ref)
+      pltpu.sync_copy(readonly_ref, readonly_local_ref)
+      local_ref[...] += readonly_local_ref[...] + 10
+      pltpu.sync_copy(local_ref, shared_ref)
+      pl.semaphore_signal(tc_sem, 1, device_id={"tc_core": jnp.int32(0)})
+
+    @jax.jit
+    def run(x):
+      vmem_tc = pltpu.VMEM.like(x) @ self.tc_mesh
+
+      @pl.kernel(mesh=self.tc_mesh, out_type=vmem_tc)
+      def tc_produce(x_ref, out_vmem_ref):
+        pltpu.sync_copy(x_ref, out_vmem_ref)
+        out_vmem_ref[...] += 5
+
+      return pl.kernel(
+          [sc_fn, tc_fn], mesh=[self.scv_mesh, self.tc_mesh], out_type=vmem_tc
+      )(
+          jax.new_ref(tc_produce(x), memory_space=pltpu.VMEM @ self.tc_mesh),
+          jax.empty_ref(self._SPEC, pltpu.VMEM @ self.tc_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ self.tc_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ self.scv_mesh),
+      )
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    np.testing.assert_array_equal(run(x), 2 * (x + 5) + 11)
+
+  def test_cross_core_remote_copy(self):
+    def tc_fn(
+        x_ref,
+        shared_ref,
+        sc_send_sem,
+        tc_recv_sem,
+        tc_send_sem,
+        sc_recv_sem,
+        out_ref,
+    ):
+      pltpu.make_async_remote_copy(
+          x_ref,
+          shared_ref,
+          sc_send_sem,
+          tc_recv_sem,
+          device_id={"tc_core": jnp.int32(0)},
+      ).wait_recv()
+      shared_ref[...] += 1
+      pltpu.async_remote_copy(
+          shared_ref,
+          out_ref,
+          tc_send_sem,
+          sc_recv_sem,
+          device_id={"s_core": jnp.int32(0)},
+      ).wait_send()
+
+    def sc_fn(
+        x_ref,
+        shared_ref,
+        sc_send_sem,
+        tc_recv_sem,
+        tc_send_sem,
+        sc_recv_sem,
+        out_ref,
+    ):
+      pltpu.async_remote_copy(
+          x_ref,
+          shared_ref,
+          sc_send_sem,
+          tc_recv_sem,
+          device_id={"tc_core": jnp.int32(0)},
+      ).wait_send()
+      pltpu.make_async_remote_copy(
+          shared_ref,
+          out_ref,
+          tc_send_sem,
+          sc_recv_sem,
+          device_id={"s_core": jnp.int32(0)},
+      ).wait_recv()
+      self._local_map(
+          out_ref, out_ref, pltpu.SMEM, lambda value: value + 2
+      )
+
+    @jax.jit
+    def run(x):
+      semaphores = [
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ mesh)
+          for mesh in (
+              self.scs_mesh, self.tc_mesh, self.tc_mesh, self.scs_mesh
+          )
+      ]
+      return pl.kernel(
+          [tc_fn, sc_fn],
+          mesh=[self.tc_mesh, self.scs_mesh],
+          out_type=self._SPEC,
+      )(x, jax.empty_ref(self._SPEC, pltpu.VMEM @ self.tc_mesh), *semaphores)
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    np.testing.assert_array_equal(
+        run(x), (x + 1).at[0, :self._SMEM_SLICE_LEN].add(2)
+    )
+
+  def test_tc_mxu_dot_and_closed_over_scalars(self):
+    spec_ab = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    spec_c = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+
+    @jax.jit
+    def run(a, b, x):
+      scalar_sum = jnp.sum(x[0, :4], dtype=jnp.int32)
+
+      def tc_fn(a_ref, b_ref, x_ref, tc_out_ref, scs_out_ref, scv_out_ref):
+        del x_ref, scs_out_ref, scv_out_ref
+        a_vmem = jax.empty_ref(spec_ab, pltpu.VMEM)
+        b_vmem = jax.empty_ref(spec_ab, pltpu.VMEM)
+        c_vmem = jax.empty_ref(spec_c, pltpu.VMEM)
+        pltpu.sync_copy(a_ref, a_vmem)
+        pltpu.sync_copy(b_ref, b_vmem)
+        c_vmem[...] = jnp.dot(
+            a_vmem[...], b_vmem[...], preferred_element_type=jnp.float32
+        ) + scalar_sum.astype(jnp.float32)
+        pltpu.sync_copy(c_vmem, tc_out_ref)
+
+      def scs_fn(a_ref, b_ref, x_ref, tc_out_ref, scs_out_ref, scv_out_ref):
+        del a_ref, b_ref, tc_out_ref, scv_out_ref
+        self._local_map(
+            x_ref, scs_out_ref, pltpu.SMEM, lambda value: value + scalar_sum
+        )
+
+      def scv_fn(a_ref, b_ref, x_ref, tc_out_ref, scs_out_ref, scv_out_ref):
+        del a_ref, b_ref, tc_out_ref, scs_out_ref
+        self._local_map(
+            x_ref, scv_out_ref, pltpu.VMEM, lambda value: value + 2 * scalar_sum
+        )
+
+      return pl.kernel(
+          [tc_fn, scs_fn, scv_fn],
+          mesh=[self.tc_mesh, self.scs_mesh, self.scv_mesh],
+          out_type=(spec_c, self._SPEC, self._SPEC),
+      )(a, b, x)
+
+    key = jax.random.key(0)
+    a = jax.random.normal(key, (128, 128), dtype=jnp.bfloat16)
+    b = jax.random.normal(jax.random.fold_in(key, 1), (128, 128), jnp.bfloat16)
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    expected_sum = jnp.sum(x[0, :4], dtype=jnp.int32)
+    tc_out, scs_out, scv_out = run(a, b, x)
+    np.testing.assert_array_equal(
+        tc_out,
+        jnp.dot(a, b, preferred_element_type=jnp.float32)
+        + expected_sum.astype(jnp.float32),
+    )
+    np.testing.assert_array_equal(
+        scs_out, x.at[0, :self._SMEM_SLICE_LEN].add(expected_sum)
+    )
+    np.testing.assert_array_equal(scv_out, x + 2 * expected_sum)
 
 
 if __name__ == "__main__":

@@ -639,9 +639,6 @@ def mpmd_map_tpu_lowering_rule(
         "mpmd_map does not support dimension_semantics= in compiler_params="
     )
 
-  mpmd_meshes_map = {
-      mesh.core_type: mesh for mesh in [*meshes, *external_meshes]
-  }
   jax_mesh = None
   axis_context = ctx.module_context.axis_context
   if axis_context is not None:
@@ -667,6 +664,101 @@ def mpmd_map_tpu_lowering_rule(
           " use_compiler_pipeline_emitter."
       )
 
+  core_types: set[tpu_core.CoreType] = set()
+  has_multicore_tc = False
+  for mesh in meshes:
+    if not hasattr(mesh, "core_type") or not hasattr(
+        mesh, "dimension_semantics"
+    ):
+      raise ValueError(
+          "mpmd_map requires the mesh to define its ``core_type`` and"
+          " ``dimension_semantics``"
+      )
+    core_types.add(mesh.core_type)
+    match mesh.core_type:
+      case tpu_core.CoreType.TC:
+        has_multicore_tc |= mesh.num_cores > 1
+      case (
+          tpu_core.CoreType.SC_SCALAR_SUBCORE
+          | tpu_core.CoreType.SC_VECTOR_SUBCORE
+      ):
+        if not tpu_info.is_tpu_device():
+          raise ValueError(
+              "SparseCore kernels are only supported on TPU, but the current"
+              f" device is {tpu_info.get_device_kind()}."
+          )
+        info = tpu_info.get_tpu_info()
+        if not info.sparse_core:
+          raise ValueError(
+              "SparseCore is not available on the current device"
+              f" ({info.chip_version}), but the kernel type is set to"
+              " SparseCore."
+          )
+      case _:
+        raise ValueError(f"Unsupported kernel type: {mesh.core_type}")
+
+  is_mixed_tc_sc = len(core_types) > 1 and tpu_core.CoreType.TC in core_types
+  if is_mixed_tc_sc:
+    # TODO(rdyro): Remove once mixed TC+SC backend support lands.
+    if has_multicore_tc:
+      raise NotImplementedError(
+          "Mixed TensorCore and SparseCore mpmd_map does not support"
+          " multi-core TensorCoreMesh (num_cores > 1)."
+      )
+    if num_scratch > 0:
+      raise NotImplementedError(
+          "scratch_types= is not yet supported for mixed TensorCore and"
+          " SparseCore mpmd_map. Allocate core-local scratch inside the kernel"
+          " with jax.empty_ref or pl.run_scoped, and share buffers or"
+          " semaphores via external jax.empty_ref or out_type=."
+      )
+
+  io_avals = tuple(
+      v.aval for v in some_jaxpr.invars[: len(in_nodes) + len(out_avals)]
+  )
+  for aval in io_avals:
+    ms = pallas_core.get_memory_space_aval(aval)
+    if (
+        has_multicore_tc
+        and tpu_core.unwrap_core_memory_space(ms) == tpu_core.MemorySpace.VMEM
+    ):
+      raise NotImplementedError(
+          "TensorCoreMesh does not support VMEM inputs/outputs when there"
+          " are >1 cores. Use HBM or ANY instead."
+      )
+    if len(core_types) > 1 and ms in (
+        tpu_core.MemorySpace.VMEM,
+        tpu_core.MemorySpace.SMEM,
+        tpu_core.MemorySpace.CMEM,
+        tpu_core.MemorySpace.SEMAPHORE,
+    ):
+      raise ValueError(
+          f"Memory space {ms!r} must be qualified with a mesh (e.g."
+          f" pltpu.{ms!r} @ mesh) in multi-kernel mpmd_map."
+      )
+    if is_mixed_tc_sc:
+      if ms in (None, tpu_core.MemorySpace.HBM):
+        continue
+      if isinstance(ms, pallas_core.CoreMemorySpace):
+        if ms.memory_space == tpu_core.MemorySpace.SEMAPHORE:
+          continue
+        if (
+            ms.memory_space == tpu_core.MemorySpace.VMEM
+            and ms.mesh.core_type == tpu_core.CoreType.TC
+        ):
+          # SparseCore memory-space coloring skips size-1 arrays, leaving them
+          # in HBM.
+          if aval.size == 1:
+            raise NotImplementedError(
+                "Size-1 (effective-scalar) VMEM inputs/outputs are not"
+                " supported for mixed TensorCore and SparseCore mpmd_map."
+            )
+          continue
+      raise NotImplementedError(
+          f"Memory space {ms!r} is not supported for inputs/outputs of mixed"
+          " TensorCore and SparseCore mpmd_map."
+      )
+
   with (
       mlir_ctx,
       ir.Location.unknown(mlir_ctx),
@@ -674,56 +766,6 @@ def mpmd_map_tpu_lowering_rule(
   ):
     mosaic_module = ir.Module.create()
     for mesh, jaxpr in zip(meshes, jaxprs, strict=True):
-      if not hasattr(mesh, "core_type") or not hasattr(
-          mesh, "dimension_semantics"
-      ):
-        raise ValueError(
-            "mpmd_map requires the mesh to define its ``core_type`` and"
-            " ``dimension_semantics``"
-        )
-
-      match kernel_type := mesh.core_type:
-        case tpu_core.CoreType.TC:
-          if mpmd_meshes_map is not None and mpmd_meshes_map.keys() != {
-              tpu_core.CoreType.TC
-          }:
-            raise NotImplementedError(
-                "mpmd_map does not support TC kernels yet."
-            )
-          if mesh.num_cores > 1:
-            actual_invars = (
-                jaxpr.invars[:-num_scratch]
-                if num_scratch > 0
-                else jaxpr.invars
-            )
-            if any(
-                pallas_core.get_memory_space_aval(v.aval)
-                == tpu_core.MemorySpace.VMEM
-                for v in actual_invars
-            ):
-              raise NotImplementedError(
-                  "TensorCoreMesh does not support VMEM inputs/outputs when there"
-                  " are >1 cores. Use HBM or ANY instead."
-              )
-        case (
-            tpu_core.CoreType.SC_SCALAR_SUBCORE
-            | tpu_core.CoreType.SC_VECTOR_SUBCORE
-        ):
-          if not tpu_info.is_tpu_device():
-            raise ValueError(
-                "SparseCore kernels are only supported on TPU, but the current"
-                f" device is {tpu_info.get_device_kind()}."
-            )
-          info = tpu_info.get_tpu_info()
-          if not info.sparse_core:
-            raise ValueError(
-                "SparseCore is not available on the current device"
-                f" ({info.chip_version}), but the kernel type is set to"
-                " SparseCore."
-            )
-        case _:
-          raise ValueError(f"Unsupported kernel type: {kernel_type}")
-
       if any(is_scalar_input):
         jaxpr = _rewrite_jaxpr_for_lowering(
             jaxpr, mesh, (*meshes, *external_meshes)
@@ -765,7 +807,7 @@ def mpmd_map_tpu_lowering_rule(
   if name is None:
     name = "_".join(jaxpr.debug_info.func_name for jaxpr in jaxprs)
 
-  match [*{mesh.core_type for mesh in meshes}]:
+  match [*core_types]:
     case [kernel_type]:
       pass
     case _:

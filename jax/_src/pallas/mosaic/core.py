@@ -453,10 +453,14 @@ class TensorCoreMesh(pallas_core.Mesh):
     del effect
     return False
 
-  def check_is_compatible_with(self, other_mesh):
+  def check_is_compatible_with(self, other_mesh: pallas_core.Mesh):
     if isinstance(other_mesh, TensorCoreMesh) and self != other_mesh:
       raise ValueError("You can't use two different TensorCoreMeshes.")
-    # TODO: Add support for mpmd with SparseCore meshes.
+    if other_mesh.core_type in (
+        CoreType.SC_SCALAR_SUBCORE,
+        CoreType.SC_VECTOR_SUBCORE,
+    ):
+      return other_mesh.check_is_compatible_with(self)
     return super().check_is_compatible_with(other_mesh)
 
   @property
