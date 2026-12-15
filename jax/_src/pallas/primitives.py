@@ -40,6 +40,7 @@ from jax._src import tree_util
 from jax._src import typing as jax_typing
 from jax._src import util
 from jax._src.interpreters import ad
+from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 import jax._src.lax as lax
 from jax._src.pallas import core as pallas_core
@@ -47,7 +48,6 @@ from jax._src.pallas import utils as pallas_utils
 from jax._src.state import discharge as state_discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as sp
-from jax.interpreters import mlir
 
 
 Slice = indexing.Slice

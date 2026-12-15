@@ -21,7 +21,6 @@ import dataclasses
 import json
 from typing import cast
 
-import jax
 from jax._src import core as jax_core
 from jax._src import dtypes
 from jax._src import flattree as ft
@@ -30,6 +29,7 @@ from jax._src import sharding_impls
 from jax._src import state
 from jax._src import tpu_custom_call
 from jax._src import xla_metadata
+from jax._src.basearray import Array
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lib.mlir import ir
@@ -262,18 +262,18 @@ def _jaxpr_kernel_aval_to_mosaic(
 ) -> jax_core.AbstractValue:
   match aval:
     case state_types.AbstractLinVal():
-      if dtypes.issubdtype(aval.dtype, jax.numpy.bool_):
+      if dtypes.issubdtype(aval.dtype, dtypes.bool_):
         raise NotImplementedError  # TODO(mattjj,sharadmv)
       return aval
     case jax_core.ShapedArray():
-      if dtypes.issubdtype(aval.dtype, jax.numpy.bool_):
+      if dtypes.issubdtype(aval.dtype, dtypes.bool_):
         return aval.update(dtype=lowering.BOOL_MEMREF_TYPE)
       return aval
     case _:
       raise ValueError(f"Unsupported JAX aval type: {type(aval)}")
 
 
-def _jax_value_to_mosaic_value(x: jax.Array) -> jax.Array:
+def _jax_value_to_mosaic_value(x: Array) -> Array:
   if dtypes.issubdtype(x.dtype, dtypes.bool_):
     return x.astype(lowering.BOOL_MEMREF_TYPE)
   return x
@@ -388,8 +388,8 @@ def _lower_to_custom_call(
       opt_level=mosaic_params.opt_level,
   )
   _maybe_cast_to_bool = (
-      lambda x, aval: x.astype(jax.numpy.bool_)
-      if aval.dtype == jax.numpy.bool_
+      lambda x, aval: x.astype(dtypes.bool_)
+      if aval.dtype == dtypes.bool_
       else x
   )
 
@@ -539,7 +539,7 @@ def _rewrite_jaxpr_for_lowering(
       if core_type == tpu_core.CoreType.TC:
         refs.append(arg)
       elif core_type == tpu_core.CoreType.SC_SCALAR_SUBCORE:
-        smem_ref = jax.empty_ref(
+        smem_ref = jax_core.empty_ref(
             jax_core.ShapedArray((1,), arg.dtype),
             memory_space=tpu_core.MemorySpace.SMEM,
         )
@@ -548,7 +548,7 @@ def _rewrite_jaxpr_for_lowering(
         refs.append(smem_ref)
       elif core_type == tpu_core.CoreType.SC_VECTOR_SUBCORE:
         num_lanes = sc_core.get_sparse_core_info().num_lanes
-        vmem_ref = jax.empty_ref(
+        vmem_ref = jax_core.empty_ref(
             jax_core.ShapedArray((num_lanes,), arg.dtype),
             memory_space=tpu_core.MemorySpace.VMEM,
         )

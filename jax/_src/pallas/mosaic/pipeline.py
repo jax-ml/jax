@@ -27,17 +27,19 @@ import math
 import sys
 from typing import Any, Literal
 
-import jax
-from jax import lax
-from jax import tree_util
+from jax._src import api
 from jax._src import api_util
 from jax._src import config
 from jax._src import core as jax_core
 from jax._src import deprecations
 from jax._src import effects
 from jax._src import flattree as ft
+from jax._src import lax
+from jax._src import numpy as jnp
 from jax._src import source_info_util
 from jax._src import state
+from jax._src import tree
+from jax._src import tree_util
 from jax._src import util as jax_util
 from jax._src.interpreters import batching
 from jax._src.interpreters import partial_eval as pe
@@ -62,7 +64,7 @@ from jax._src.state import discharge as state_discharge
 from jax._src.state import indexing
 from jax._src.state import ReadEffect, WriteEffect
 from jax._src.tree_util import tracing_registry
-import jax.numpy as jnp
+from jax._src.typing import Array
 import numpy as np
 
 cdiv = utils.cdiv
@@ -87,7 +89,7 @@ GridDimensionSemantics = tpu_core.GridDimensionSemantics
 PARALLEL = tpu_core.PARALLEL
 ARBITRARY = tpu_core.ARBITRARY
 SemaphoreType = tpu_core.SemaphoreType
-SemaphoreTuple = jax.Array
+SemaphoreTuple = Array
 Tiling = tpu_info.Tiling
 
 is_transformed_ref = lambda x: isinstance(x, state.TransformedRef)
@@ -110,7 +112,7 @@ def _fori_loop(lower, upper, body_fun, init_val):
 
 
 def _create_blocked_slice(
-    block_index: jax.Array | int,
+    block_index: Array | int,
     block_size: int,
     dim_size: int,
     tiling: int | None,
@@ -133,8 +135,8 @@ def _create_blocked_slice(
   return ds(block_start, rounded_size)
 
 
-def _create_bounded_slice(slice_start: jax.Array | int,
-                          slice_size: jax.Array | int,
+def _create_bounded_slice(slice_start: Array | int,
+                          slice_size: Array | int,
                           block_size: int,
                           dim_size: int,
                           tiling: int | None):
@@ -158,9 +160,9 @@ def _create_bounded_slice(slice_start: jax.Array | int,
 
 
 def _make_block_slice(
-    block_index: jax.Array, block_size: BlockDim | int | None, size: int,
+    block_index: Array, block_size: BlockDim | int | None, size: int,
     tiling: int | None
-) -> Slice | slice | int | jax.Array:
+) -> Slice | slice | int | Array:
   # Computes a slice given a block index and block size. In the default case,
   # we return slice(block_index * block_size, (block_index + 1) * block_size).
   # However, if the total size of the ref does not divide block size and we are
@@ -215,16 +217,16 @@ def _tuples_differ(xs, ys):
        _differ(x.stride, y.stride)),
       False,
   )
-  diffs = jax.tree.map(
+  diffs = tree.map(
       lambda x, y: _slices_differ(x, y) if _is_slice(x) else _differ(x, y),
       xs, ys, is_leaf=_is_slice
   )
-  return functools.reduce(_or, jax.tree.leaves(diffs), False)
+  return functools.reduce(_or, tree.leaves(diffs), False)
 
 
 def _tuple_all_binop(binop, xs, ys):
   """Dynamic reduce_all calculation with a user-provided comparison op."""
-  differences = jax.tree.leaves(jax.tree.map(binop, xs, ys))
+  differences = tree.leaves(tree.map(binop, xs, ys))
   return functools.reduce(lambda x, y: x & y, differences, True)
 
 _tuple_lt = functools.partial(_tuple_all_binop, lambda x, y: x < y)
@@ -253,7 +255,7 @@ def _spec_has_trivial_windowing(spec, grid, full_shape):
     return True
   static_dummy_grid = tuple(d if isinstance(d, int) else 2 for d in grid)
   with pallas_core.tracing_grid_env(static_dummy_grid, mapped_dims=()):
-    jaxpr = jax.make_jaxpr(spec.index_map)(*[jnp.int32(0)] * len(grid))
+    jaxpr = api.make_jaxpr(spec.index_map)(*[jnp.int32(0)] * len(grid))
   # Refs can be mutated while the pipeline is running so we should not assume
   # that they are constant.
   if any(isinstance(v.aval, state.AbstractRef) for v in jaxpr.constvars):
@@ -557,7 +559,7 @@ def _ref_to_value_aval(ref):
   return (
       jax_core.ShapedArray(shape=ref.shape, dtype=ref.dtype)
       if isinstance(ref, state.TransformedRef)
-      else jax.typeof(ref).inner_aval
+      else jax_core.typeof(ref).inner_aval
   )
 
 
@@ -586,26 +588,26 @@ class BufferedRef(BufferedRefBase):
     has_allocated_buffer: Whether the reference has an allocated buffer
       due to being in a different memory space than the source ref.
   """
-  _spec: pallas_core.BlockSpec = jax.tree.static()
-  _buffer_type: BufferType = jax.tree.static()
-  _in_buffer_count: int = jax.tree.static()
-  _out_buffer_count: int = jax.tree.static()
-  _grid_rank: int | None = jax.tree.static()
-  window_ref: jax.Ref | None
-  copy_in_slot: int | jax.Array | None
-  wait_in_slot: int | jax.Array | None
-  copy_out_slot: int | jax.Array | None
-  wait_out_slot: int | jax.Array | None
-  next_fetch: Sequence[jax.Array | int] | None
+  _spec: pallas_core.BlockSpec = tree.static()
+  _buffer_type: BufferType = tree.static()
+  _in_buffer_count: int = tree.static()
+  _out_buffer_count: int = tree.static()
+  _grid_rank: int | None = tree.static()
+  window_ref: jax_core.Ref | None
+  copy_in_slot: int | Array | None
+  wait_in_slot: int | Array | None
+  copy_out_slot: int | Array | None
+  wait_out_slot: int | Array | None
+  next_fetch: Sequence[Array | int] | None
   sem_recvs: SemaphoreTuple | None
   sem_sends: SemaphoreTuple | None
-  tiling: Tiling | None = jax.tree.static()
-  is_trivial_windowing: bool = jax.tree.static(default=False)
-  has_allocated_buffer: bool = jax.tree.static(default=False)
-  prefetched_count: int = jax.tree.static(default=0)
+  tiling: Tiling | None = tree.static()
+  is_trivial_windowing: bool = tree.static(default=False)
+  has_allocated_buffer: bool = tree.static(default=False)
+  prefetched_count: int = tree.static(default=0)
   # New style prefetch with folded emit_pipeline await. New is False here.
-  await_prefetch: bool = jax.tree.static(default=False)
-  output_wait_read_only: bool = jax.tree.static(default=False)
+  await_prefetch: bool = tree.static(default=False)
+  output_wait_read_only: bool = tree.static(default=False)
 
   @property
   def spec(self):
@@ -811,19 +813,19 @@ class BufferedRef(BufferedRefBase):
 
   def with_next_fetch(
       self,
-      next_fetch: Sequence[jax.Array | int] | None = None,
+      next_fetch: Sequence[Array | int] | None = None,
   ):
     return dataclasses.replace(self, next_fetch=next_fetch)
 
-  def with_window_ref(self, window_ref: jax.Ref | None):
+  def with_window_ref(self, window_ref: jax_core.Ref | None):
     return dataclasses.replace(self, window_ref=window_ref)
 
   def with_slot_index(
       self,
-      copy_in_slot: int | jax.Array | None = None,
-      copy_out_slot: int | jax.Array | None = None,
-      wait_in_slot: int | jax.Array | None = None,
-      wait_out_slot: int | jax.Array | None = None,
+      copy_in_slot: int | Array | None = None,
+      copy_out_slot: int | Array | None = None,
+      wait_in_slot: int | Array | None = None,
+      wait_out_slot: int | Array | None = None,
   ) -> BufferedRef:
     """Returns a new BufferedRef with the given slot index."""
     new_buf = self
@@ -979,7 +981,7 @@ class BufferedRef(BufferedRefBase):
     return self.with_slot_index(**{slot_kwarg: new_current_slot})
 
   def advance_copy_in_slot(
-      self, predicate: bool | jax.Array = True
+      self, predicate: bool | Array = True
   ) -> BufferedRef:
     """Switch to the next copy slot."""
     if not self.is_buffered or not self.is_input:
@@ -987,7 +989,7 @@ class BufferedRef(BufferedRefBase):
     return self._advance_slot(self.copy_in_slot, "copy_in_slot", predicate)
 
   def advance_wait_in_slot(
-      self, predicate: bool | jax.Array = True
+      self, predicate: bool | Array = True
   ) -> BufferedRef:
     """Switch to the next wait slot."""
     if not self.is_buffered or not self.is_input:
@@ -995,7 +997,7 @@ class BufferedRef(BufferedRefBase):
     return self._advance_slot(self.wait_in_slot, "wait_in_slot", predicate)
 
   def advance_copy_out_slot(
-      self, predicate: bool | jax.Array = True
+      self, predicate: bool | Array = True
   ) -> BufferedRef:
     """Switch to the next copy slot."""
     if not self.is_buffered or not self.is_output:
@@ -1003,7 +1005,7 @@ class BufferedRef(BufferedRefBase):
     return self._advance_slot(self.copy_out_slot, "copy_out_slot", predicate)
 
   def advance_wait_out_slot(
-      self, predicate: bool | jax.Array = True
+      self, predicate: bool | Array = True
   ) -> BufferedRef:
     """Switch to the next wait slot."""
     if not self.is_buffered or not self.is_output:
@@ -1115,7 +1117,7 @@ class BufferedRef(BufferedRefBase):
 def fetch_with_lookahead(buffered_ref, src_ref,
                          grid,
                          grid_offsets,
-                         predicate: jax.Array | bool = True,
+                         predicate: Array | bool = True,
                          max_num_fetches: int | None = None):
   """Fetch future blocks using unbounded lookahead.
 
@@ -1185,11 +1187,11 @@ def fetch_with_lookahead(buffered_ref, src_ref,
 
 # Helper to tree map over BufferedRefs as leaves.
 map_brefs = functools.partial(
-    jax.tree.map,
+    tree.map,
     is_leaf=lambda x: isinstance(x, BufferedRefBase)
 )
 bref_leaves = functools.partial(
-    jax.tree.leaves, is_leaf=lambda x: isinstance(x, BufferedRefBase)
+    tree.leaves, is_leaf=lambda x: isinstance(x, BufferedRefBase)
 )
 
 
@@ -1212,8 +1214,8 @@ def map_outputs(f, *args):
 
 
 def _filter_indices(
-    indices: tuple[int | jax.Array, ...], grid: tuple[int | jax.Array, ...]
-) -> tuple[int | jax.Array, ...]:
+    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...]
+) -> tuple[int | Array, ...]:
   return tuple(
       jnp.int32(0) if isinstance(g, int) and g == 1 else jnp.int32(i)
       for i, g in zip(indices, grid, strict=True)
@@ -1221,9 +1223,9 @@ def _filter_indices(
 
 
 def _next_index(
-    indices: tuple[int | jax.Array, ...], grid: tuple[int | jax.Array, ...],
+    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...],
     allow_overflow: bool = False,
-) -> tuple[int | jax.Array, ...]:
+) -> tuple[int | Array, ...]:
   """Increments the grid indices by one.
 
   Args:
@@ -1238,15 +1240,15 @@ def _next_index(
     The next grid indices.
   """
   out = []
-  carry: bool | jax.Array = True
+  carry: bool | Array = True
   for position, (i, g) in enumerate(
       reversed(list(zip(indices, grid, strict=True)))):
-    inc = jax.lax.select(carry, jnp.int32(i + 1), jnp.int32(i))
+    inc = lax.select(carry, jnp.int32(i + 1), jnp.int32(i))
     if allow_overflow and (position == len(grid) - 1):
       carry = False
     else:
       carry = inc == g
-    out.append(jax.lax.select(carry, jnp.int32(0), inc))
+    out.append(lax.select(carry, jnp.int32(0), inc))
   if allow_overflow:
     return tuple(reversed(out))
   else:
@@ -1254,14 +1256,14 @@ def _next_index(
 
 
 def _prev_index(
-    indices: tuple[int | jax.Array, ...], grid: tuple[int | jax.Array, ...]
-) -> tuple[int | jax.Array, ...]:
+    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...]
+) -> tuple[int | Array, ...]:
   out = []
-  borrow: bool | jax.Array = True
+  borrow: bool | Array = True
   for i, g in reversed(list(zip(indices, grid, strict=True))):
-    dec = jax.lax.select(borrow, jnp.int32(i - 1), jnp.int32(i))
+    dec = lax.select(borrow, jnp.int32(i - 1), jnp.int32(i))
     borrow = dec == -1
-    out.append(jax.lax.select(borrow, jnp.int32(g - 1), dec))
+    out.append(lax.select(borrow, jnp.int32(g - 1), dec))
   return _filter_indices(tuple(reversed(out)), grid)
 
 
@@ -1270,10 +1272,10 @@ class Scheduler:
 
   def __init__(
       self,
-      step: int | jax.Array,
-      indices: tuple[int | jax.Array, ...],
-      grid: tuple[int | jax.Array, ...],
-      grid_offsets: tuple[int | jax.Array, ...],
+      step: int | Array,
+      indices: tuple[int | Array, ...],
+      grid: tuple[int | Array, ...],
+      grid_offsets: tuple[int | Array, ...],
       num_stages: int,
       trace_scopes=True,
       _explicit_indices: bool = False,
@@ -1342,7 +1344,7 @@ class Scheduler:
   @contextlib.contextmanager
   def _named_scope(self, name):
     if self.trace_scopes:
-      with jax.named_scope(name):
+      with api.named_scope(name):
         yield
     else:
       yield
@@ -1592,10 +1594,10 @@ class Scheduler:
 def _filter_specs_and_refs(specs: Any, refs: Any):
   """Replaces unwindowed block specs and their corresponding refs with None."""
   is_no_spec = lambda s: s is None or s is pallas_core.no_block_spec
-  filt_specs = jax.tree.map(
+  filt_specs = tree.map(
       lambda s, r: None if is_no_spec(s) else s, specs, refs, is_leaf=is_no_spec
   )
-  filt_refs = jax.tree.map(
+  filt_refs = tree.map(
       lambda s, r: None if is_no_spec(s) else r, specs, refs, is_leaf=is_no_spec
   )
   return filt_specs, filt_refs
@@ -1665,7 +1667,7 @@ def _make_pipeline_allocations(
         is_trivial_windowing=is_trivial,
         prefetched_count=prefetched_count,
     )
-  in_brefs = jax.tree.map(make_input_bref, in_specs, in_refs)
+  in_brefs = tree.map(make_input_bref, in_specs, in_refs)
   def make_output_bref(out_spec, out_ref):
     out_aval = _ref_to_value_aval(out_ref)
     buffer_count = 2
@@ -1696,7 +1698,7 @@ def _make_pipeline_allocations(
         tiling=tiling,
         is_trivial_windowing=is_trivial,
     )
-  out_brefs = jax.tree.map(make_output_bref, out_specs, out_refs)
+  out_brefs = tree.map(make_output_bref, out_specs, out_refs)
   return (*in_brefs, *out_brefs)
 
 def _resolve_core_info(core_axis: tuple[int | str, ...] | int | str | None):
@@ -1705,14 +1707,14 @@ def _resolve_core_info(core_axis: tuple[int | str, ...] | int | str | None):
   elif isinstance(core_axis, int):
     return num_programs(core_axis), program_id(core_axis)
   else:
-    return jax.lax.axis_size(core_axis), jax.lax.axis_index(core_axis)
+    return lax.axis_size(core_axis), lax.axis_index(core_axis)
 
 def _partition_grid(
-    grid: tuple[int | jax.Array, ...],
+    grid: tuple[int | Array, ...],
     dimension_semantics: tuple[GridDimensionSemantics, ...] | None,
     num_cores: int | None = None,
-    core_id: jax.Array | int | None = None,
-) -> tuple[tuple[int | jax.Array, ...], tuple[int | jax.Array, ...]]:
+    core_id: Array | int | None = None,
+) -> tuple[tuple[int | Array, ...], tuple[int | Array, ...]]:
   assert not ((num_cores is None) ^ (core_id is None)), (
       "Either both num_cores and core_id should be provided, or neither.")
   if num_cores is None or core_id is None:
@@ -1825,10 +1827,10 @@ def _partition_grid(
   return new_grid, offsets
 
 
-def sync_copy(src: jax.Ref | BufferedRef, dst: jax.Ref | BufferedRef, indices):
+def sync_copy(src: jax_core.Ref | BufferedRef, dst: jax_core.Ref | BufferedRef, indices):
   """Perform a synchronous copy from src to dst."""
   bref: BufferedRef
-  hbm_ref: jax.Ref
+  hbm_ref: jax_core.Ref
   if isinstance(src, BufferedRef):
     bref = src
     if isinstance(dst, BufferedRef):
@@ -1865,14 +1867,14 @@ class PipelineStep:
       grid is partitioned along some ``core_axis``, each core has its own
       independent local index over its partition of the grid.
   """
-  index: tuple[jax.Array, ...]
-  local_index: jax.Array
+  index: tuple[Array, ...]
+  local_index: Array
 
 
 def _emit_pipeline(
     body,
     *,
-    grid: tuple[int | jax.Array, ...],
+    grid: tuple[int | Array, ...],
     in_specs=(),
     out_specs=(),
     tiling: Tiling | None = None,
@@ -1881,7 +1883,7 @@ def _emit_pipeline(
     no_pipelining: bool = False,
     output_wait_read_only: bool = False,
     num_cores: int | None = None,
-    core_id: jax.Array | int | None = None,
+    core_id: Array | int | None = None,
     _explicit_indices: bool = False,
 ):
   """Creates a function to emit a manual pallas pipeline.
@@ -1911,7 +1913,7 @@ def _emit_pipeline(
       its first argument. This parameter is meant for internal use only.
   """
 
-  if any(not isinstance(d, (int, jax.Array)) for d in grid):
+  if any(not isinstance(d, (int, Array)) for d in grid):
     grid_types = tuple(type(d) for d in grid)
     raise ValueError(
         f"Grid must consist of Python integers and JAX Arrays: {grid_types}"
@@ -1991,7 +1993,7 @@ def _emit_pipeline(
           lambda b: dataclasses.replace(b, output_wait_read_only=True),
           allocations)
 
-    alloc_brefs = jax.tree.leaves(
+    alloc_brefs = tree.leaves(
         allocations, is_leaf=lambda x: isinstance(x, BufferedRefBase)
     )
     max_buffer_count = max(
@@ -2239,11 +2241,11 @@ def emit_pipeline_with_allocations(
 @tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class EmitPipelinePrimitiveArgs:
-  all_index_map_consts: tuple[jax.Array, ...]
-  dynamic_grid_spec: tuple[jax.Array, ...]
-  core_id: jax.Array | None
-  body_consts: tuple[jax.Array, ...]
-  refs_flat: tuple[jax.Array | state.TransformedRef | state.AbstractRef, ...]
+  all_index_map_consts: tuple[Array, ...]
+  dynamic_grid_spec: tuple[Array, ...]
+  core_id: Array | None
+  body_consts: tuple[Array, ...]
+  refs_flat: tuple[Array | state.TransformedRef | state.AbstractRef, ...]
   allocations: Any | None = None
 
   @property
@@ -2278,7 +2280,7 @@ def _jaxpr_has_primitive(
 def emit_pipeline(
     body,
     *,
-    grid: tuple[int | jax.Array, ...],
+    grid: tuple[int | Array, ...],
     in_specs=(),
     out_specs=(),
     tiling: Tiling | None = None,
@@ -2437,7 +2439,7 @@ def emit_pipeline(
         grid_mapping.block_mappings, flat_alloc_brefs
     ):
       if bref is not None and (bref.is_buffered or bref.has_allocated_buffer):
-        aval = jax.tree.map(_ref_aval, bref.initialize_slots().current_ref)
+        aval = tree.map(_ref_aval, bref.initialize_slots().current_ref)
         if len(tracing_registry.flatten(aval, is_transformed_ref)[0]) != 1:
           raise ValueError(
               "PyTree window views must have one leaf per source ref."
@@ -2887,11 +2889,11 @@ def emit_pipeline_to_jaxpr(
           idx for i, idx in enumerate(ps.index)
           if i not in grid_mapping.vmapped_dims)
       ps = dataclasses.replace(ps, index=original_indices)
-      if any(len(jax.tree.leaves(a)) != 1 for a in args):
+      if any(len(tree.leaves(a)) != 1 for a in args):
         raise ValueError(
             "PyTree window views must have one leaf per source ref."
         )
-      args = tuple(jax.tree.leaves(args))
+      args = tuple(tree.leaves(args))
       indices_consts_args = (
           (ps, local_grid_sizes),
           all_args.body_consts,
@@ -2925,7 +2927,7 @@ def emit_pipeline_to_jaxpr(
 
     # run the actual pipeline function
     allocations = (
-        tuple(jax.tree.leaves(all_args.allocations,
+        tuple(tree.leaves(all_args.allocations,
                               is_leaf=lambda x: isinstance(x, BufferedRefBase)))
         if all_args.allocations is not None else None
     )
@@ -3007,7 +3009,7 @@ def _emit_pipeline_to_lojax(
   with config._check_vma(False):
     closed_lo_jaxpr = pe.lower_jaxpr2(closed_hi_jaxpr)
 
-  refs_avals = [jax.typeof(x) for x in all_args.refs_flat]
+  refs_avals = [jax_core.typeof(x) for x in all_args.refs_flat]
   lo_flat_refs, new_refs_tree = tracing_registry.flatten(
       refs_tree.unflatten([
           aval.lower_val(x)

@@ -21,15 +21,16 @@ import contextlib
 import dataclasses
 from typing import Any
 
-import jax
 from jax._src import core as jax_core
+from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
+from jax._src import tree
 from jax._src import tree_util
+from jax._src import typing
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import types as state_types
-import jax.numpy as jnp
 
 
 class SparseCorePushStreamWarning(UserWarning):
@@ -209,7 +210,7 @@ class VectorSubcoreMesh(pallas_core.Mesh):
     yield
 
 
-def supported_shapes(dtype: jax.typing.DTypeLike) -> Sequence[tuple[int, ...]]:
+def supported_shapes(dtype: typing.DTypeLike) -> Sequence[tuple[int, ...]]:
   """Returns all supported array shapes for the given dtype on SparseCore."""
   sc_info = get_sparse_core_info()
   num_lanes = sc_info.num_lanes
@@ -233,7 +234,7 @@ class Indices:
   """
 
   values: Any
-  ignored_value: int | None = jax.tree.static(default=None)
+  ignored_value: int | None = tree.static(default=None)
 
   def pretty_print(
       self, context: jax_core.JaxprPpContext, *, print_dtype: bool = True

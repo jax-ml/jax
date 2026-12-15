@@ -23,10 +23,9 @@ import math
 import string
 from typing import Any, Literal, TYPE_CHECKING, cast
 
-import jax
-from jax import api_util
-from jax import lax
 from jax._src import ad_util
+from jax._src import api
+from jax._src import api_util
 from jax._src import checkify
 from jax._src import config
 from jax._src import core as jax_core
@@ -34,9 +33,12 @@ from jax._src import custom_derivatives
 from jax._src import debugging
 from jax._src import dtypes
 from jax._src import flattree as ft
+from jax._src import lax
 from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
+from jax._src import numpy as jnp
 from jax._src import pjit
+from jax._src import random as jax_random
 from jax._src import source_info_util
 from jax._src import state
 from jax._src import traceback_util
@@ -84,7 +86,6 @@ from jax._src.util import safe_map
 from jax._src.util import safe_zip
 from jax._src.util import split_list
 from jax.experimental.mosaic.dialects import tpu
-import jax.numpy as jnp
 import numpy as np
 
 NDIndexer = indexing.NDIndexer
@@ -1415,7 +1416,7 @@ def lower_jaxpr_into_pipelined_module(
     ) in _mosaic_lowering_dynamic_shape_env.placeholder_to_dim_expr.items():
       top_level_names = list(env.keys())
       if dim_expr not in top_level_names:
-        jitted_eval = jax.jit(
+        jitted_eval = api.jit(
             jax_core.evaluate_shape,
             static_argnames=(
                 "shape",
@@ -1424,7 +1425,7 @@ def lower_jaxpr_into_pipelined_module(
             keep_unused=True,
         )
         stablehlo = export(
-            jitted_eval, platforms=[jax.devices()[0].platform]
+            jitted_eval, platforms=[xla_bridge.devices()[0].platform]
         )(
             (dim_expr,), tuple(args_dimvars), *(env[v] for v in args_dimvars)
         ).mlir_module()
@@ -3926,7 +3927,7 @@ def _fold_and_get_constant_value(x):
     return None
 
 
-@register_lowering_rule(lax.stop_gradient_p)
+@register_lowering_rule(ad_util.stop_gradient_p)
 def _stop_gradient_lowering_rule(_: LoweringRuleContext, x):
   return x
 
@@ -4066,7 +4067,7 @@ def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   idxs = []
   curr = operand
   for _ in range(k):
-    idx = lax.argmax(curr, axis=axis, index_dtype=index_dtype)
+    idx = lax_internal.argmax(curr, axis=axis, index_dtype=index_dtype)
     val = jnp.max(curr, axis=axis)
     mask = iota == jnp.expand_dims(idx, axis)
     if carried_idx is not None:
@@ -4255,7 +4256,7 @@ def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype):
 
 
 @register_lowering_rule(
-    lax.mulhi_p,
+    lax_internal.mulhi_p,
     kernel_types=[*tpu_core.CoreType],
     ensure_mlir_values=False,
 )
@@ -4353,30 +4354,30 @@ def _sign_lowering_rule(ctx: LoweringRuleContext, x):
     if jnp.issubdtype(x.dtype, jnp.floating):
       # On modern TPUs, stay in 16-bit for bf16.
       if dtype == jnp.bfloat16 and tpu_has_native_bf16:
-        ix = lax.bitcast_convert_type(x, jnp.uint16)
+        ix = lax_internal.bitcast_convert_type(x, jnp.uint16)
         sign_bit = lax.bitwise_and(ix, jnp.uint16(0x8000))
         sign_val_i = lax.bitwise_or(jnp.uint16(0x3F80), sign_bit)
-        sign_val = lax.bitcast_convert_type(sign_val_i, jnp.bfloat16)
+        sign_val = lax_internal.bitcast_convert_type(sign_val_i, jnp.bfloat16)
         # By checking abs(x) > 0.0 we handle NaN and +/-0.0.
         return jnp.where(jnp.abs(x) > 0.0, sign_val, x)
 
       # f32 path for f32 inputs or older TPUs.
       x32 = x.astype(jnp.float32)
-      ix = lax.bitcast_convert_type(x32, jnp.uint32)
+      ix = lax_internal.bitcast_convert_type(x32, jnp.uint32)
       sign_bit = lax.bitwise_and(ix, jnp.uint32(0x80000000))
       sign_val_i = lax.bitwise_or(jnp.uint32(0x3F800000), sign_bit)
-      sign_val = lax.bitcast_convert_type(sign_val_i, jnp.float32)
+      sign_val = lax_internal.bitcast_convert_type(sign_val_i, jnp.float32)
       # By checking abs(x32) > 0.0 we handle NaN and +/-0.0.
       res = jnp.where(jnp.abs(x32) > 0.0, sign_val, x32)
 
       if dtype == jnp.bfloat16:
         assert not tpu_has_native_bf16
         # Drop the rightmost 16 bits, which are all zero.
-        res_i = lax.bitcast_convert_type(res, jnp.uint32)
+        res_i = lax_internal.bitcast_convert_type(res, jnp.uint32)
         res_u16 = lax.convert_element_type(
             lax.shift_right_logical(res_i, jnp.uint32(16)), jnp.uint16
         )
-        return lax.bitcast_convert_type(res_u16, jnp.bfloat16)
+        return lax_internal.bitcast_convert_type(res_u16, jnp.bfloat16)
       return res.astype(dtype)
 
     if jnp.issubdtype(x.dtype, jnp.signedinteger):
@@ -5358,7 +5359,7 @@ def _num_programs_lowering_rule(ctx: LoweringRuleContext, *, axis: int):
   return tpu.iteration_bound(i)
 
 
-@register_lowering_rule(lax.tile_p)
+@register_lowering_rule(lax_internal.tile_p)
 def _tile_lowering_rule(ctx: LoweringRuleContext, x, *, reps):
   del ctx  # Unused.
   for axis, repeats in enumerate(reps):
@@ -6103,7 +6104,7 @@ def lower_with_transformed_refs(
   # If block_shapes is not provided, infer them from the avals.
   if block_shapes is None:
     aval_leaves, tree = tpu_primitives._dma_flatten(avals)
-    aval_shapes = jax.tree.map(lambda x: x.shape, aval_leaves)
+    aval_shapes = tree_util.tree_map(lambda x: x.shape, aval_leaves)
     (block_shapes,) = _dma_unflatten(tree, aval_shapes)
   args = list(zip(args, avals, block_shapes))
   return _lower_transformed_refs(f, [], args, kernel_type=kernel_type)
@@ -6451,7 +6452,7 @@ def random_bits_lowering(ctx: LoweringRuleContext, keys, *, bit_width, shape,
       return (impl.random_bits(key, bit_width, shape),)
   else:
     def _proxy_fn(key, bit_width, shape):
-      key = jax.random.key_data(key).astype(jnp.uint32)
+      key = jax_random.key_data(key).astype(jnp.uint32)
       return prng._call_impl_random_bits(impl, key, bit_width, shape, num_streams)
   bits_lowering = lower_fun(_proxy_fn)
   return bits_lowering(ctx, keys, bit_width=bit_width, shape=shape)
@@ -6524,11 +6525,11 @@ def _check_lowering_rule(
   if not pallas_core.debug_checks_enabled():
     return []
 
-  error = jax.tree.unflatten(err_tree, err_args)
+  error = tree_util.tree_unflatten(err_tree, err_args)
   [pred] = error._pred.values()
   [exception_tree] = error._metadata.values()
   [payload] = error._payload.values()
-  exception = jax.tree.unflatten(exception_tree, payload)
+  exception = tree_util.tree_unflatten(exception_tree, payload)
   assert isinstance(exception, checkify.FailedCheckError)
   assert isinstance(exception, checkify.FailedCheckError)
 
@@ -6543,7 +6544,7 @@ def _check_lowering_rule(
 @register_lowering_rule(threefry2x32.threefry2x32_p)
 def _threefry2x32_lowering(ctx: LoweringRuleContext, k1, k2, m1, m2):
   def _lower_fun(k1, k2, m1, m2):
-    with jax.named_scope("threefry2x32"):
+    with api.named_scope("threefry2x32"):
       res = threefry2x32._threefry2x32_lowering(k1, k2, m1, m2, use_rolled_loops=False)
     return res
 
@@ -6660,7 +6661,7 @@ def _dim_as_value_lowering(ctx: LoweringRuleContext, *, dim):
 @register_lowering_rule(
     tpu_primitives.touch_p, kernel_types=[*tpu_core.CoreType]
 )
-def _touch_lowering_rule(ctx: LoweringRuleContext, x: jax.Array):
+def _touch_lowering_rule(ctx: LoweringRuleContext, x: Array):
   del ctx, x
   return []
 
@@ -6715,7 +6716,7 @@ def _matmul_acc_lhs_lowering_rule(
     acc_transforms_tree,
 ):
   del ctx
-  acc_transforms = jax.tree.unflatten(acc_transforms_tree, flat_acc_transforms)
+  acc_transforms = tree_util.tree_unflatten(acc_transforms_tree, flat_acc_transforms)
   if acc_transforms:
     raise NotImplementedError("Transforms not supported for matmul_acc_lhs.")
   staged_rhs_kwarg: dict[str, Any] = {}
@@ -6732,7 +6733,7 @@ def _matmul_pop_lowering_rule(
     *flat_acc_transforms,
     acc_transforms_tree,
 ):
-  acc_transforms = jax.tree.unflatten(acc_transforms_tree, flat_acc_transforms)
+  acc_transforms = tree_util.tree_unflatten(acc_transforms_tree, flat_acc_transforms)
   if acc_transforms:
     raise NotImplementedError("Transforms not supported for matmul_pop.")
   return tpu.matmul_pop(
@@ -6763,7 +6764,7 @@ def _matmul_pop_fifo_lowering_rule(
     *,
     mxu_index: int,
     shape: tuple[int, int],
-    dtype: jax.typing.DTypeLike,
+    dtype: DTypeLike,
 ):
   return tpu.matmul_pop_fifo(
       ir.VectorType.get(

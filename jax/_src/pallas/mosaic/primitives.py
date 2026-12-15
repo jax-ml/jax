@@ -20,12 +20,12 @@ import dataclasses
 import logging
 from typing import Any
 
-import jax
 from jax._src import core as jax_core
 from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
+from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
 from jax._src import random as jax_random
 from jax._src import state
@@ -35,6 +35,8 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.lax import convolution
 from jax._src.lax import lax
+from jax._src.lax import parallel as lax_parallel
+from jax._src.lax import slicing as lax_slicing
 from jax._src.pallas import core as pl_core
 from jax._src.pallas import primitives
 from jax._src.pallas import utils as pallas_utils
@@ -44,20 +46,19 @@ from jax._src.state import discharge as state_discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as sp
 from jax._src.state import types as state_types
-from jax._src.typing import DTypeLike
-import jax.numpy as jnp
+from jax._src.typing import Array, DTypeLike
 
 Slice = indexing.Slice
 
 map, unsafe_map = util.safe_map, map
 zip, unsafe_zip = util.safe_zip, zip
 
-IntDeviceId = int | jax.Array
+IntDeviceId = int | Array
 MultiDimDeviceId = tuple[IntDeviceId, ...] | Mapping[Any, IntDeviceId]
 Ref = state.AbstractRef | state.TransformedRef
 
 
-def repeat(x: jax.Array, repeats: int, axis: int) -> jax.Array:
+def repeat(x: Array, repeats: int, axis: int) -> Array:
   axis = util.canonicalize_axis(axis, x.ndim)
   reps = [repeats if i == axis else 1 for i in range(x.ndim)]
   return jnp.tile(x, reps)
@@ -66,7 +67,7 @@ def repeat(x: jax.Array, repeats: int, axis: int) -> jax.Array:
 bitcast_p = jax_core.Primitive("bitcast")
 
 
-def bitcast(x: jax.Array, ty: DTypeLike, dim: int = -2) -> jax.Array:
+def bitcast(x: Array, ty: DTypeLike, dim: int = -2) -> Array:
   """Bitcasts an array to a different dtype, preserving its rank.
 
   The size of dimension ``dim`` is scaled by the ratio of the source and target
@@ -137,13 +138,13 @@ def _bitcast_lowering_rule(ctx: mlir.LoweringRuleContext, x, *, ty, dim):
       *leading, n = x.shape
       packing = dst_bitwidth // src_bitwidth
       x = x.reshape(*leading, n // packing, packing)
-      y = jax.lax.bitcast_convert_type(x, ty)
+      y = lax.bitcast_convert_type(x, ty)
     elif src_bitwidth > dst_bitwidth:
-      y = jax.lax.bitcast_convert_type(x, ty)
+      y = lax.bitcast_convert_type(x, ty)
       *leading, n, packing = y.shape
       y = y.reshape(*leading, n * packing)
     else:
-      y = jax.lax.bitcast_convert_type(x, ty)
+      y = lax.bitcast_convert_type(x, ty)
     return jnp.moveaxis(y, -1, dim)
 
   return mlir.lower_fun(_bitcast, multiple_results=False)(ctx, x)
@@ -167,13 +168,13 @@ roll_p = jax_core.Primitive("roll")
 
 
 def roll(
-    x: jax.Array,
-    shift: jax.Array | int,
+    x: Array,
+    shift: Array | int,
     axis: int,
     *,
     stride: int | None = None,
     stride_axis: int | None = None,
-) -> jax.Array:
+) -> Array:
   if isinstance(shift, int) and shift < 0:
     raise ValueError("shift must be non-negative.")
   if axis < 0 or axis >= len(x.shape):
@@ -560,31 +561,31 @@ def dma_start_discharge_rule(
         pallas_utils.strides_from_shape(mesh_shape),
     )
     device_id, non_mesh_axes = primitives.device_id_to_logical(
-        mesh_context, device_id, device_id_type, jax.lax.axis_index
+        mesh_context, device_id, device_id_type, lax_parallel.axis_index
     )
     if non_mesh_axes:
       raise NotImplementedError(
           f"Non-mesh axes not implemented in dma_start_p: {non_mesh_axes}"
       )
     shard_axis = nonempty_axes[0]
-    my_axis = jax.lax.axis_index(shard_axis)
+    my_axis = lax_parallel.axis_index(shard_axis)
     # Compute the update that is being sent to the current device.
-    who_copy_to_me = jax.lax.all_gather(device_id, shard_axis) == my_axis
+    who_copy_to_me = lax_parallel.all_gather(device_id, shard_axis) == my_axis
     # TODO(justinfu): Add a checkify for verifying there is at most one source.
     # TODO(justinfu): Handle the case where no other device is copying to
     # this device.
     index = jnp.argmax(who_copy_to_me, axis=0)
-    global_updates = jax.lax.all_gather(updates, shard_axis)
-    updates = jax.lax.dynamic_index_in_dim(
+    global_updates = lax_parallel.all_gather(updates, shard_axis)
+    updates = lax_slicing.dynamic_index_in_dim(
         global_updates, index, axis=0, keepdims=False)
 
     # Handle asymmetrical indexing when devices do not share the same
     # dst_transform.
     global_dst_transforms = tree_util.tree_map(
-        lambda x: jax.lax.all_gather(x, shard_axis), dst_transforms
+        lambda x: lax_parallel.all_gather(x, shard_axis), dst_transforms
     )
     dst_transforms = tree_util.tree_map(
-        lambda x: jax.lax.dynamic_index_in_dim(
+        lambda x: lax_slicing.dynamic_index_in_dim(
             x, index, axis=0, keepdims=False
         ),
         global_dst_transforms,
@@ -1009,7 +1010,7 @@ def _prng_seed_abstract_eval(*_):
   return [], {prng_effect}
 
 
-def prng_seed(*seeds: int | jax.Array) -> None:
+def prng_seed(*seeds: int | Array) -> None:
   """Sets the seed for PRNG.
 
   Args:
@@ -1259,8 +1260,8 @@ def _unpack_elementwise_abstract_eval(
 
 
 def with_memory_space_constraint(
-    x: jax.Array, memory_space: Any
-) -> jax.Array:
+    x: Array, memory_space: Any
+) -> Array:
   """Constrains the memory space of an array.
 
   This primitive does not change the value of ``x``, but it constrains the
@@ -1292,7 +1293,7 @@ def with_memory_space_constraint(
   return sp.with_memory_space_constraint(x, memory_space)
 
 
-def load(ref: Ref, *, mask: jax.Array | None = None) -> jax.Array:
+def load(ref: Ref, *, mask: Array | None = None) -> Array:
   """Loads an array from the given ref.
 
   If ``mask`` is not specified, this function has the same semantics as
@@ -1308,7 +1309,7 @@ def load(ref: Ref, *, mask: jax.Array | None = None) -> jax.Array:
   return primitives.load(ref, None, mask=mask)
 
 
-def store(ref: Ref, val: jax.Array, *, mask: jax.Array | None = None) -> None:
+def store(ref: Ref, val: Array, *, mask: Array | None = None) -> None:
   """Stores a value to the given ref.
 
   If ``mask`` is not specified, this function has the same semantics as
@@ -1326,9 +1327,9 @@ touch_p = jax_core.Primitive("add_dependency")
 touch_p.multiple_results = True
 
 
-def touch(ref: jax.Array | state.TransformedRef) -> None:
+def touch(ref: Array | state.TransformedRef) -> None:
   """Adds a fake read-write dependency to the given ref."""
-  ref_leaves = jax.tree.leaves(ref)
+  ref_leaves = tree_util.tree_leaves(ref)
   ref_leaves = [ref.ref if isinstance(ref, state.TransformedRef) else ref
                 for ref in ref_leaves]
   for ref in ref_leaves:
@@ -1336,7 +1337,7 @@ def touch(ref: jax.Array | state.TransformedRef) -> None:
 
 
 @touch_p.def_effectful_abstract_eval
-def _touch_abstract_eval(ref: jax.Array):
+def _touch_abstract_eval(ref: Array):
   return [], {state.ReadEffect(0), state.WriteEffect(0)}
 
 
@@ -1353,7 +1354,7 @@ trace_value_p = jax_core.Primitive("trace_value")
 trace_value_p.multiple_results = True
 
 
-def trace_value(label: str, value: jax.Array) -> None:
+def trace_value(label: str, value: Array) -> None:
   """Emit a scalar value to the current xprof trace scope.
 
   This appends a dynamic scalar value to the enclosing trace region.
@@ -1404,7 +1405,7 @@ matmul_push_rhs_p.multiple_results = True
 
 
 def matmul_push_rhs(
-    rhs: jax.Array,
+    rhs: Array,
     staging_register: int,
     mxu_index: int,
     *,
@@ -1444,7 +1445,7 @@ def matmul_push_rhs(
 
 
 @matmul_push_rhs_p.def_effectful_abstract_eval
-def _matmul_push_rhs_abstract_eval(ref: jax.Array, **_):
+def _matmul_push_rhs_abstract_eval(ref: Array, **_):
   del ref  # Unused.
   return [], {mxu_effect}
 
@@ -1455,7 +1456,7 @@ matmul_acc_lhs_p.multiple_results = True
 
 def matmul_acc_lhs(
     acc: Ref,
-    lhs: jax.Array,
+    lhs: Array,
     load_staged_rhs: int | None = None,
 ) -> None:
   """Performs a matrix multiplication in a specific MXU.
@@ -1519,7 +1520,7 @@ def _matmul_acc_lhs_abstract_eval(
 matmul_pop_p = jax_core.Primitive("matmul_pop")
 
 
-def matmul_pop(acc: Ref) -> jax.Array:
+def matmul_pop(acc: Ref) -> Array:
   """Returns the result of a matrix multiplication from a specific MXU and zeroes the accumulator.
 
   If the result is not ready yet (the MXU is still busy), the operation blocks.
@@ -1564,7 +1565,7 @@ matmul_lhs_fifo_p.multiple_results = True
 
 
 def matmul_lhs_fifo(
-    lhs: jax.Array,
+    lhs: Array,
     mxu_index: int,
     *,
     load_staged_rhs: int | None = None,
@@ -1603,7 +1604,7 @@ def matmul_lhs_fifo(
 
 
 @matmul_lhs_fifo_p.def_effectful_abstract_eval
-def _matmul_lhs_fifo_abstract_eval(lhs: jax.Array, **_):
+def _matmul_lhs_fifo_abstract_eval(lhs: Array, **_):
   del lhs  # Unused.
   return [], {mxu_effect}
 
@@ -1613,9 +1614,9 @@ matmul_pop_fifo_p = jax_core.Primitive("matmul_pop_fifo")
 
 def matmul_pop_fifo(
     shape: tuple[int, int],
-    dtype: jax.typing.DTypeLike,
+    dtype: DTypeLike,
     mxu_index: int,
-) -> jax.Array:
+) -> Array:
   """Pops the result of a matrix multiplication from the result FIFO of the chosen MXU.
 
   If the result is not ready yet (the MXU is still busy), the operation blocks.
@@ -1651,9 +1652,9 @@ conv_p = jax_core.Primitive("conv")
 
 
 def conv(
-    lhs: jax.Array,
-    rhs: jax.Array,
-    acc: jax.Array | None = None,
+    lhs: Array,
+    rhs: Array,
+    acc: Array | None = None,
     *,
     dimension_numbers: tuple[str, str, str] | convolution.ConvDimensionNumbers,
     window_strides: Sequence[int] | None = None,
@@ -1665,7 +1666,7 @@ def conv(
     batch_group_count: int = 1,
     precision: lax.PrecisionLike = None,
     preferred_element_type: DTypeLike | None = None,
-) -> jax.Array:
+) -> Array:
   """General N-D convolution operator for TPU Mosaic Pallas kernels.
 
   Args:
@@ -1861,8 +1862,8 @@ has_memory_space_p = jax_core.Primitive("has_memory_space")
 
 
 def has_memory_space(
-    ref: jax.Ref | state.TransformedRef, memory_space: tpu_core.MemorySpace
-) -> jax.Array:
+    ref: jax_core.Ref | state.TransformedRef, memory_space: tpu_core.MemorySpace
+) -> Array:
   """Returns a dynamic boolean indicating whether ``ref`` is in ``memory_space``.
 
   Unlike ``ref.memory_space``, which returns the trace-time memory space
@@ -1880,7 +1881,7 @@ def has_memory_space(
       )
     ref_memory_space = ref.memory_space
   else:
-    ref_memory_space = jax.typeof(ref).memory_space
+    ref_memory_space = jax_core.typeof(ref).memory_space
   if ref_memory_space is not pl_core.MemorySpace.ANY:
     raise ValueError(
         f"Ref must have pl.ANY memory space, but got {ref_memory_space}"

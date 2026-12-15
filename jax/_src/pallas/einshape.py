@@ -69,12 +69,12 @@ from jax._src import api
 from jax._src import core as jax_core
 from jax._src import dispatch
 from jax._src import hijax
+from jax._src import numpy as jnp
 from jax._src import typing as jax_typing
 from jax._src.frozen_dict import FrozenDict
 from jax._src.interpreters import mlir
 from jax._src.lax import lax
 from jax._src.pallas import core as pallas_core
-import jax.numpy as jnp
 import numpy as np
 
 # TODO(slebedev): fix circular imports in the following:

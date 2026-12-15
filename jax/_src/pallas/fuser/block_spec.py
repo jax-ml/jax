@@ -31,39 +31,45 @@ import functools
 import threading
 from typing import Any, NamedTuple, Protocol, cast
 
-import jax
-from jax import lax
 from jax._src import ad_util
+from jax._src import api
+from jax._src import checkify
 from jax._src import config
 from jax._src import core
 from jax._src import custom_derivatives
 from jax._src import hijax
 from jax._src import linear_util as lu
+from jax._src import mesh as mesh_lib
+from jax._src import numpy as jnp
 from jax._src import pjit
+from jax._src import sharding as jax_sharding
 from jax._src import source_info_util
-from jax._src.random import prng
+from jax._src import tree
 from jax._src import tree_util
 from jax._src import typing
 from jax._src import util
 from jax._src.interpreters import partial_eval as pe
+from jax._src.lax import lax
+from jax._src.lax import slicing
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas import utils as pallas_utils
 from jax._src.pallas.fuser import fuser_utils
+from jax._src.random import core as random
+from jax._src.random import prng
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax._src.traceback_util import api_boundary
-import jax.numpy as jnp
 import numpy as np
 
 
 type ShapedAbstractValue = pallas_utils.ShapedAbstractValue
-type ExtraIndexMaps = Mapping[str, Callable[..., int | jax.Array]]
+type ExtraIndexMaps = Mapping[str, Callable[..., int | typing.Array]]
 
 
 pull_block_spec_rules: dict[core.Primitive, PullBlockSpecRuleFn] = {}
 stateful_primitives: set[core.Primitive] = {
-    lax.dynamic_update_slice_p,
+    slicing.dynamic_update_slice_p,
 }
 
 
@@ -343,7 +349,7 @@ def _nested_call_usage_env(jaxpr: core.Jaxpr, jaxpr_out_usages):
 class KernelEvalContext:
   prim: core.Primitive
   scalar_prefetch: Any | None
-  program_ids: tuple[int | jax.Array, ...]
+  program_ids: tuple[int | typing.Array, ...]
   avals_in: tuple[ShapedAbstractValue, ...]
   avals_out: tuple[ShapedAbstractValue, ...]
   in_block_specs: tuple[pallas_core.BlockSpec, ...]
@@ -555,10 +561,10 @@ def pull_block_spec(
     )
     del out_tree_
     jaxpr_out_usages = [{Usage.REGULAR}] * len(jaxpr.outvars)
-    block_specs_ = jax.tree.map(
+    block_specs_ = tree.map(
         _unwrap_block_spec_scalar_prefetch, out_block_specs
     )
-    flat_block_specs, out_tree = jax.tree.flatten(block_specs_)
+    flat_block_specs, out_tree = tree.flatten(block_specs_)
     jaxpr, used_consts, used_invars = pe.dce_jaxpr_consts(
         jaxpr,
         used_outputs=[True] * len(jaxpr.outvars),
@@ -592,14 +598,14 @@ def pull_block_spec(
     kernel_fn.scalar_prefetch = tuple(
         c for c, sp in zip(consts, _scalar_prefetch_mask(jaxpr, read_usage_env),
                            strict=True) if sp)
-    if non_scalars := [c for c in kernel_fn.scalar_prefetch if jnp.ndim(c) != 0]:
+    if non_scalars := [c for c in kernel_fn.scalar_prefetch if np.ndim(c) != 0]:
       raise ValueError(
           f'Fusion {jaxpr.debug_info.func_name} computes a block index from'
-          f' non-scalar values of shapes {[jnp.shape(c) for c in non_scalars]}.'
+          f' non-scalar values of shapes {[np.shape(c) for c in non_scalars]}.'
           ' Only scalars can be prefetched; index into the array outside the'
           ' fusion and close over the resulting scalar instead.')
-    in_block_specs = jax.tree.unflatten(in_tree, in_block_specs)
-    in_block_specs = jax.tree.map(
+    in_block_specs = tree.unflatten(in_tree, in_block_specs)
+    in_block_specs = tree.map(
         functools.partial(
             _wrap_block_spec_scalar_prefetch,
             num_grid_args=grid_len,
@@ -662,7 +668,7 @@ def _trace_index_map(
     ):
       return idx_map(*idxs)
 
-  return jax.make_jaxpr(traced)(arg_avals, sp_avals, pid_avals, extra_avals)
+  return api.make_jaxpr(traced)(arg_avals, sp_avals, pid_avals, extra_avals)
 
 
 def _compare_index_transforms(
@@ -907,7 +913,7 @@ def _maybe_cancel_aliased_read(
   Short-circuits `(idx - s) + s` back to `idx` so syntactic `compare_jaxprs`
   (and downstream index-map equality checks) succeed.
   """
-  if eqn.primitive is lax.slice_p:
+  if eqn.primitive is slicing.slice_p:
     read_window = tuple(
         (int(s), int(e - s))
         for s, e in zip(
@@ -980,7 +986,7 @@ def _maybe_cancel_aliased_read(
           strict=True,
       ):
         if size != dim and not any(
-            isinstance(v, (core.Tracer, jax.Array)) for v in jax.tree.leaves(x)
+            isinstance(v, (core.Tracer, typing.Array)) for v in tree.leaves(x)
         ):
           shifted = _offset_indexer(b, x, start, size, negate=True)
           _check_in_window(b, shifted, size)
@@ -992,9 +998,9 @@ def _maybe_cancel_aliased_read(
 
 # Shape-indexing primitives whose pull rules require a tuple `block_shape`.
 _REQUIRE_BLOCK_SHAPE_PRIMITIVES: frozenset[core.Primitive] = frozenset({
-    lax.slice_p,
-    lax.dynamic_slice_p,
-    lax.dynamic_update_slice_p,
+    slicing.slice_p,
+    slicing.dynamic_slice_p,
+    slicing.dynamic_update_slice_p,
     lax.concatenate_p,
     lax.stack_p,
     lax.unstack_p,
@@ -1087,7 +1093,7 @@ def _pull_block_transform(
     if all(bs is None for bs in eqn_out_block_transforms):
       if not any(Usage.REGULAR in read_usage_env(v) for v in eqn.outvars):
         continue
-      if eqn.primitive is lax.dynamic_update_slice_p:
+      if eqn.primitive is slicing.dynamic_update_slice_p:
         y, update, *_ = eqn.invars
         if y.aval.shape != update.aval.shape:
           raise NotImplementedError(
@@ -1141,7 +1147,7 @@ def _pull_block_transform(
       in_block_transforms = rule(ctx, eqn_out_block_transforms, **eqn.params)
     else:
       in_block_transforms = rule(ctx, eqn_out_block_transforms[0], **eqn.params)
-    if eqn.primitive is lax.dynamic_update_slice_p:
+    if eqn.primitive is slicing.dynamic_update_slice_p:
       (out_bt,) = eqn_out_block_transforms
       if out_bt is not None:
         y, update, *starts = eqn.invars
@@ -1169,7 +1175,7 @@ def _pull_block_transform(
                 'dynamic_update_slice must be a single unconsumed top-level'
                 f' update of an input:\n{jaxpr}'
             )
-    elif eqn.primitive in (lax.slice_p, lax.dynamic_slice_p):
+    elif eqn.primitive in (slicing.slice_p, slicing.dynamic_slice_p):
       (read_bt,) = eqn_out_block_transforms
       read_y, *_ = eqn.invars
       if (
@@ -1496,7 +1502,7 @@ def _get_fusion_values(
   )
   assert len(values) == len(jaxpr.constvars), (jaxpr, values)
 
-  if any(isinstance(v, jax.ref.Ref) for v in values) and not discharge_refs:
+  if any(isinstance(v, core.Ref) for v in values) and not discharge_refs:
     raise ValueError('Ref values are only supported in get_fusion_values when '
                      'discharge_refs is True.')
   if not discharge_refs:
@@ -1759,7 +1765,7 @@ def _unblocked_eval_rule(ctx: KernelEvalContext, *args, **params):
 
 @register_eval_rule(lax.select_n_p)
 def _select_n_eval_rule(ctx: KernelEvalContext, *args):
-  return jax.lax.select_n(*args)
+  return lax.select_n(*args)
 
 
 @register_pull_block_spec_rule(lax.select_n_p)
@@ -1774,9 +1780,12 @@ def _select_n_pull_block_spec_rule(
 
 @register_eval_rule(lax.clamp_p)
 def _clamp_eval_rule(
-    ctx: KernelEvalContext, min: jax.Array, x: jax.Array, max: jax.Array
+    ctx: KernelEvalContext,
+    min: typing.Array,
+    x: typing.Array,
+    max: typing.Array,
 ):
-  return jax.lax.clamp(min, x, max)
+  return lax.clamp(min, x, max)
 
 
 @register_pull_block_spec_rule(lax.clamp_p)
@@ -1796,7 +1805,7 @@ def _clamp_pull_block_spec_rule(
 
 
 @register_eval_rule(lax.squeeze_p)
-def _squeeze_eval_rule(ctx: KernelEvalContext, x: jax.Array, **params: Any):
+def _squeeze_eval_rule(ctx: KernelEvalContext, x: typing.Array, **params: Any):
   del ctx, params
   return x
 
@@ -1829,7 +1838,7 @@ def _squeeze_block_spec(
   )]
 
 
-def _squeeze_to_out_block_shape(ctx: KernelEvalContext, x: jax.Array):
+def _squeeze_to_out_block_shape(ctx: KernelEvalContext, x: typing.Array):
   """Squeezes size-1 input block axes that are `Squeezed()` on the output."""
   in_bs, *_ = ctx.in_block_specs
   (out_bs,) = ctx.out_block_specs
@@ -1849,7 +1858,7 @@ def _squeeze_to_out_block_shape(ctx: KernelEvalContext, x: jax.Array):
   return lax.squeeze(x, dims) if dims else x
 
 
-@register_eval_rule(lax.slice_p)
+@register_eval_rule(slicing.slice_p)
 def _slice_eval_rule(ctx, x, **params):
   del params
   x = _squeeze_to_out_block_shape(ctx, x)
@@ -1869,17 +1878,15 @@ def _maybe_static_check(pred: bool, msg: str, **fmt_kwargs):
   # out-of-bounds slice starts) will silently produce wrong results or
   # undefined behavior. This is a known sharp edge until Fuser has its own
   # validation pass.
-  from jax.experimental import checkify
-
-  if isinstance(pred, jax.Array):
+  if isinstance(pred, typing.Array):
     # `check_p` embeds callsite line numbers in its Error param, which would
     # cause `compare_jaxprs` to reject identical index maps from two callsites.
     if _sp_env.skip_checkify:
       return
     static_kwargs = {k: v for k, v in fmt_kwargs.items()
-                     if not isinstance(v, (jax.Array, np.ndarray))}
+                     if not isinstance(v, (typing.Array, np.ndarray))}
     dynamic_kwargs = {k: v for k, v in fmt_kwargs.items()
-                      if isinstance(v, (jax.Array, np.ndarray))}
+                      if isinstance(v, (typing.Array, np.ndarray))}
     for k, v in static_kwargs.items():
       msg = msg.replace(f'{{{k}}}', str(v))
     checkify.check(pred, msg, debug=True, **dynamic_kwargs)
@@ -1965,7 +1972,7 @@ def _offset_indexer(
   return indexer - offset if negate else indexer + offset
 
 
-@register_pull_block_spec_rule(lax.slice_p)
+@register_pull_block_spec_rule(slicing.slice_p)
 def _slice_rule(
     ctx: PullRuleContext,
     block_transform: BlockIndexTransform,
@@ -2042,7 +2049,7 @@ def _get_clamped_slice_starts(
   )
 
 
-@register_usage_rule(lax.dynamic_slice_p)
+@register_usage_rule(slicing.dynamic_slice_p)
 def _dynamic_slice_usage_rule(ctx, used_out: set[Usage], **params):
   del params
   if Usage.SCALAR_PREFETCH in used_out:
@@ -2054,13 +2061,13 @@ def _dynamic_slice_usage_rule(ctx, used_out: set[Usage], **params):
     return [set()] * len(ctx.avals_in)
 
 
-@register_eval_rule(lax.dynamic_slice_p)
+@register_eval_rule(slicing.dynamic_slice_p)
 def _dynamic_slice_eval_rule(ctx, x, *args, **params):
   del args, params
   return _squeeze_to_out_block_shape(ctx, x)
 
 
-@register_pull_block_spec_rule(lax.dynamic_slice_p)
+@register_pull_block_spec_rule(slicing.dynamic_slice_p)
 def _dynamic_slice_rule(
     ctx: PullRuleContext,
     block_transform: BlockIndexTransform,
@@ -2114,7 +2121,7 @@ def _dynamic_slice_rule(
   return [new_block_transform] + [None] * (len(ctx.avals_in) - 1)
 
 
-@register_usage_rule(lax.dynamic_update_slice_p)
+@register_usage_rule(slicing.dynamic_update_slice_p)
 def _dynamic_update_slice_usage_rule(ctx, used_out: set[Usage], **params):
   if any(params.values()):
     raise NotImplementedError(
@@ -2131,7 +2138,7 @@ def _dynamic_update_slice_usage_rule(ctx, used_out: set[Usage], **params):
     return [set()] * len(ctx.avals_in)
 
 
-@register_eval_rule(lax.dynamic_update_slice_p)
+@register_eval_rule(slicing.dynamic_update_slice_p)
 def _dynamic_update_slice_eval_rule(
     ctx, operand, update, *start_indices, **params
 ):
@@ -2178,7 +2185,7 @@ def _check_in_window(
   )
 
 
-@register_pull_block_spec_rule(lax.dynamic_update_slice_p)
+@register_pull_block_spec_rule(slicing.dynamic_update_slice_p)
 def _dynamic_update_slice_rule(
     ctx: PullRuleContext,
     block_transform: BlockIndexTransform,
@@ -2642,7 +2649,7 @@ def _concatenate_eval_rule(ctx: KernelEvalContext, *args, dimension):
   ):
     # Handle special case if the block contains all of the concatenated
     # array.
-    return jax.lax.concatenate(
+    return lax.concatenate(
         args, dimension=_ref_block_axis(block_shape, dimension)
     )
 
@@ -2664,10 +2671,10 @@ def _concatenate_eval_rule(ctx: KernelEvalContext, *args, dimension):
   for i in range(len(ctx.avals_in)):
     start, end = starts[i], ends[i]
     is_valid = (start <= block_idx) & (block_idx < end)
-    valid_index = jax.lax.select(is_valid, i, valid_index)
+    valid_index = lax.select(is_valid, i, valid_index)
   out_dtype = args[0].dtype
   args = [a.astype(jnp.float32) if a.dtype == jnp.bfloat16 else a for a in args]
-  valid_block = jax.lax.select_n(valid_index, *args)
+  valid_block = lax.select_n(valid_index, *args)
   return valid_block.astype(out_dtype)
 
 
@@ -2677,12 +2684,12 @@ def _stack_eval_rule(ctx: KernelEvalContext, *args, axis):
   if _is_squeezed(block_shape[axis]):
     assert len(args) == 1, len(args)
     return args[0]
-  return jax.lax.stack(args, axis=_ref_block_axis(block_shape, axis))
+  return lax.stack(args, axis=_ref_block_axis(block_shape, axis))
 
 
 @register_eval_rule(lax.unstack_p)
 def _unstack_eval_rule(ctx: KernelEvalContext, x, *, axis):
-  return jax.lax.unstack(
+  return lax.unstack(
       x, axis=_ref_block_axis(ctx.in_block_specs[0].block_shape, axis)
   )
 
@@ -2949,7 +2956,7 @@ def _broadcast_in_dim_eval_rule(
       if not _is_squeezed(block_shape[d])
   )
   shape = _ref_block_shape(block_shape)
-  return jax.lax.broadcast_in_dim(x, broadcast_dimensions=dims, shape=shape)
+  return lax.broadcast_in_dim(x, broadcast_dimensions=dims, shape=shape)
 
 
 @register_pull_block_spec_rule(lax.broadcast_in_dim_p)
@@ -2959,7 +2966,7 @@ def _broadcast_in_dim_pull_rule(
     *,
     shape: tuple[int, ...],
     broadcast_dimensions: tuple[int, ...],
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del sharding
 
@@ -3007,7 +3014,7 @@ def _transpose_eval_rule(
   assert next(block_dims_iter, None) is None
   permuted_block_dims = [expanded_block_dims[p] for p in permutation]
   new_permutation = [p for p in permuted_block_dims if p is not None]
-  return jax.lax.transpose(x, permutation=new_permutation)
+  return lax.transpose(x, permutation=new_permutation)
 
 
 @register_pull_block_spec_rule(lax.transpose_p)
@@ -3134,7 +3141,7 @@ def _convert_element_type_eval_rule(
     eval_ctx: KernelEvalContext, x, new_dtype, **params
 ):
   del eval_ctx, params
-  return jax.lax.convert_element_type(x, new_dtype)
+  return lax.convert_element_type(x, new_dtype)
 
 
 @register_pull_block_spec_rule(lax.convert_element_type_p)
@@ -3144,7 +3151,7 @@ def _convert_element_type_pull_rule(
     *,
     new_dtype: jnp.dtype,
     weak_type: bool,
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del ctx, new_dtype, weak_type, sharding
   return [block_transform]
@@ -3171,7 +3178,7 @@ def _pvary_pull_rule(
 @register_eval_rule(lax.bitcast_convert_type_p)
 def _bitcast_convert_type_eval_rule(eval_ctx: KernelEvalContext, x, new_dtype):
   del eval_ctx
-  return jax.lax.bitcast_convert_type(x, new_dtype)
+  return lax.bitcast_convert_type(x, new_dtype)
 
 
 @register_pull_block_spec_rule(lax.bitcast_convert_type_p)
@@ -3206,7 +3213,7 @@ def _random_bits_eval_rule(
   # This is the important part here: we fold in block indices into the key so
   # each block gets different random numbers.
   for idx in indices:
-    key = jax.random.fold_in(key, idx)
+    key = random.fold_in(key, idx)
   return prng.random_bits(
       key, bit_width=bit_width, shape=block_shape, num_streams=num_streams
   )
@@ -3233,7 +3240,7 @@ def _random_bits_pull_rule(
 @register_eval_rule(prng.random_wrap_p)
 def _random_wrap_eval_rule(eval_ctx: KernelEvalContext, arr, *, impl):
   del eval_ctx
-  return jax.random.wrap_key_data(arr, impl=impl)
+  return random.wrap_key_data(arr, impl=impl)
 
 
 @register_pull_block_spec_rule(prng.random_wrap_p)
@@ -3273,7 +3280,7 @@ def _iota_eval_rule(
   assert len(block_idx) == len(shape)
   iota_shape = _ref_block_shape(block_spec.block_shape)
   dim_ = _ref_block_axis(block_spec.block_shape, dimension)
-  local_iota = jax.lax.broadcasted_iota(dtype, iota_shape, dim_)
+  local_iota = lax.broadcasted_iota(dtype, iota_shape, dim_)
   match pallas_core._canonicalize_block_dim(block_spec.block_shape[dimension]):
     case pallas_core.Blocked(bs):
       offset = block_idx[dimension] * bs
@@ -3292,7 +3299,7 @@ def _iota_pull_rule(
     dtype: jnp.dtype,
     dimension: int,
     shape: tuple[int, ...],
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del ctx, sharding, dtype, shape
   match pallas_core._canonicalize_block_dim(
@@ -3332,7 +3339,7 @@ def _reshape_pull_rule(
     *,
     dimensions: tuple[int, ...] | None,
     new_sizes: tuple[int, ...],
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del sharding, new_sizes
   if dimensions is not None:
@@ -3593,7 +3600,7 @@ def _reduce_sum_eval_rule(
           f' {block_shape=}'
       )
   ref_block_axes = tuple(_ref_block_axis(block_shape, i) for i in axes)
-  return jax.lax.reduce_sum(x, axes=ref_block_axes)
+  return lax.reduce_sum(x, axes=ref_block_axes)
 
 
 # Higher order primitives
@@ -3629,9 +3636,9 @@ def _custom_derivative_usage_rule(
 # CustomVJPTraced invars are (*consts, *fwd_consts, *args); CustomJVPTraced
 # invars are (*consts, *args). in_avals[k] may be nested pytrees.
 def _hi_custom_ad_const_counts(prim) -> tuple[int, int]:
-  num_consts = len(jax.tree.leaves(prim.in_avals[0]))
+  num_consts = len(tree.leaves(prim.in_avals[0]))
   num_fwd_consts = (
-      len(jax.tree.leaves(prim.in_avals[1]))
+      len(tree.leaves(prim.in_avals[1]))
       if isinstance(prim, hijax.CustomVJPTraced) else 0
   )
   return num_consts, num_fwd_consts
@@ -3680,7 +3687,7 @@ def _block_specs_match(
   ):
     return True
   grid_avals = (core.ShapedArray((), jnp.int32),) * grid_len
-  sp_avals = jax.tree.map(core.typeof, scalar_prefetch or ())
+  sp_avals = tree.map(core.typeof, scalar_prefetch or ())
   return _compare_index_transforms(
       lambda idxs: _eval_block_spec_index_map(bs1, idxs),
       lambda idxs: _eval_block_spec_index_map(bs2, idxs),
@@ -3770,7 +3777,7 @@ def _custom_jvp_eval_rule(
         None,
     )
     ctx_mgr = (
-        jax.sharding.use_abstract_mesh(mesh)
+        mesh_lib.use_abstract_mesh(mesh)
         if mesh is not None
         else contextlib.nullcontext()
     )
@@ -3858,7 +3865,7 @@ def _custom_jvp_eval_rule(
   # Force classic custom_jvp_call_p so checkify effects from pl.ds work in
   # primal bodies and backend lowering sees custom_jvp_call_p directly.
   with config.custom_jvp3(False):
-    @jax.custom_jvp
+    @custom_derivatives.custom_jvp
     def fn(*primals):
       return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
 
@@ -3887,7 +3894,7 @@ def _custom_derivative_eval_rule(
   # Force classic custom_vjp_call_p so checkify effects from pl.ds work under
   # custom_vjp3=True and backend lowering sees custom_vjp_call_p directly.
   with config.custom_vjp3(False):
-    @jax.custom_vjp
+    @custom_derivatives.custom_vjp
     def fn(*primals):
       return _call_jaxpr_eval_rule(ctx, *primals, jaxpr=call_jaxpr)
 
@@ -4017,7 +4024,7 @@ def _custom_call_hi_primitive_eval_rule(
         call_jaxpr=_prim.traced.jaxpr,
         num_consts=sum(_hi_custom_ad_const_counts(_prim)),
     )
-  return jax.tree.leaves(_prim.block_eval_rule(ctx, *args))
+  return tree.leaves(_prim.block_eval_rule(ctx, *args))
 
 
 @functools.partial(api_boundary, repro_api_name="fuser.push_block_spec")
@@ -4064,7 +4071,7 @@ def push_block_spec(
     )
     # Only unwrap/wrap when scalar prefetch is active to preserve spec identity.
     if grid_len is not None:
-      flat_block_specs = jax.tree.map(
+      flat_block_specs = tree.map(
           _unwrap_block_spec_scalar_prefetch, flat_block_specs
       )
     jaxpr, _, in_tree, out_tree = fuser_utils.make_jaxpr(f, *args, **kwargs)
@@ -4082,7 +4089,7 @@ def push_block_spec(
         strict_mode=strict_mode,
     )
     if grid_len is not None:
-      out_bs = jax.tree.map(
+      out_bs = tree.map(
           functools.partial(
               _wrap_block_spec_scalar_prefetch,
               num_grid_args=grid_len,
@@ -4094,7 +4101,7 @@ def push_block_spec(
       out_type = tree_util.tree_unflatten(
           out_tree,
           [
-              jax.ShapeDtypeStruct(
+              api.ShapeDtypeStruct(
                   v.aval.shape,
                   v.aval.dtype,
                   manual_axis_type=(
@@ -4149,7 +4156,7 @@ def push_pull_block_spec(
       shape, memory space, or pipeline mode differs from its pushed spec.
   """
   def wrapper(values, *args, **kwargs):
-    values_block_specs = jax.tree.map(
+    values_block_specs = tree.map(
         lambda _: pallas_core.no_block_spec, values
     )
     out_block_specs, out_type = push_block_spec(
@@ -4417,7 +4424,7 @@ def _convert_element_type_push_rule(
     *,
     new_dtype: jnp.dtype,
     weak_type: bool,
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del ctx, new_dtype, weak_type, sharding
   return block_spec
@@ -4564,7 +4571,7 @@ def _reshape_push_rule(
     *,
     dimensions: tuple[int, ...] | None,
     new_sizes: tuple[int, ...],
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del sharding, new_sizes
   if dimensions is not None:
@@ -4643,7 +4650,7 @@ def _broadcast_in_dim_push_rule(
     *,
     shape: tuple[int, ...],
     broadcast_dimensions: tuple[int, ...],
-    sharding: jax.sharding.Sharding,
+    sharding: jax_sharding.Sharding,
 ):
   del sharding
   in_aval = ctx.avals_in[0]
@@ -4691,7 +4698,7 @@ def _push_identical_indices(
 
   def _norm_i32(x):
     if (
-        isinstance(x, (int, np.integer, jax.Array))
+        isinstance(x, (int, np.integer, typing.Array))
         and not isinstance(x, (bool, np.bool_))
     ):
       return jnp.int32(x)
@@ -4703,13 +4710,13 @@ def _push_identical_indices(
   first_map = index_maps[0]
   if any(m != first_map for m in index_maps[1:]):
     sp = _get_scalar_prefetch() or ()
-    arg_avals, sp_avals = (jax.tree.map(core.typeof, x) for x in (args, sp))
-    pid_avals = jax.tree.map(core.typeof, _sp_env.program_ids)
-    extra_avals = jax.tree.map(core.typeof, _sp_env.extra_indices)
+    arg_avals, sp_avals = (tree.map(core.typeof, x) for x in (args, sp))
+    pid_avals = tree.map(core.typeof, _sp_env.program_ids)
+    extra_avals = tree.map(core.typeof, _sp_env.extra_indices)
 
     def _to_jaxpr(imap):
       return _trace_index_map(
-          lambda *a: jax.tree.map(_norm_i32, imap(*a)), arg_avals, sp_avals,
+          lambda *a: tree.map(_norm_i32, imap(*a)), arg_avals, sp_avals,
           pid_avals, extra_avals, preselected=_sp_env.preselected,
       )
 
@@ -4788,7 +4795,7 @@ def _concatenate_push_rule(
   )
 
 
-@register_push_block_spec_rule(lax.dynamic_update_slice_p)
+@register_push_block_spec_rule(slicing.dynamic_update_slice_p)
 def _dynamic_update_slice_push_rule(
     ctx: PushRuleContext,
     operand_block_spec: pallas_core.BlockSpec,

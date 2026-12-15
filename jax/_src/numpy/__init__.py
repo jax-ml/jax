@@ -52,6 +52,7 @@ from numpy import (
     character as character,
     generic as generic,
     dtype as dtype,
+    signedinteger as signedinteger,
     unsignedinteger as unsignedinteger,
 )
 from jax._src import dtypes as dtypes
@@ -149,6 +150,7 @@ from jax._src.numpy.lax_numpy import (
     split as split,
     squeeze as squeeze,
     stack as stack,
+    tile as tile,
     trace as trace,
     transpose as transpose,
     tril as tril,
@@ -177,6 +179,7 @@ from jax._src.numpy.reductions import (
     max as max,
     mean as mean,
     median as median,
+    min as min,
     nanstd as nanstd,
     prod as prod,
     sum as sum,
@@ -227,6 +230,7 @@ from jax._src.numpy.ufuncs import (
     logical_and as logical_and,
     logical_not as logical_not,
     logical_or as logical_or,
+    logical_xor as logical_xor,
     maximum as maximum,
     minimum as minimum,
     mod as mod,

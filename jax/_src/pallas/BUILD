@@ -44,7 +44,6 @@ pytype_library(
         "//jax:internal",
     ] + jax_visibility("pallas"),
     deps = [
-        "//jax",
         "//jax/_src:ad",
         "//jax/_src:ad_util",
         "//jax/_src:api",
