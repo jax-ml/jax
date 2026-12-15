@@ -2450,6 +2450,102 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       ).lower(x, sharded_idx)
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_nan(self, mesh):
+    x = jax.device_put(np.arange(8., dtype=np.float32).reshape(4, 2), P('x', 'y'))
+    idx = jax.device_put(np.array([[1], [2], [-1], [5]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(
+          x, idx, axis=0, wrap_negative_indices=False, out_sharding=P(None, 'y'))
+
+    out = f(x, idx)
+    expected = np.array(
+        [[2., 3.], [4., 5.], [np.nan, np.nan], [np.nan, np.nan]], dtype=np.float32)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None, 'y')))
+    self.assertArraysEqual(out, expected)
+    self.assertEqual(f.lower(x, idx).as_text().count('stablehlo.all_reduce'), 1)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_grad(self, mesh):
+    x = jax.device_put(np.arange(8., dtype=np.float32).reshape(2, 4),
+                       P('x', 'y'))
+    idx = jax.device_put(np.array([[1, 5], [2, -1]], dtype=np.int32), P('x'))
+
+    @jax.jit
+    def f(x, idx):
+      y = jnp.take_along_axis(x, idx, axis=-1, wrap_negative_indices=False,
+                              out_sharding=P('x', None))
+      return jnp.sum(y ** 2)
+
+    g = jax.grad(f)(x, idx)
+    expected = np.array([[0., 2., 0., 0.], [0., 0., 12., 0.]], dtype=np.float32)
+    self.assertEqual(g.sharding, NamedSharding(mesh, P('x', 'y')))
+    self.assertArraysEqual(g, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_fill_bool(self, mesh):
+    np_inp = np.array(
+        [[False, True], [False, False], [True, False], [False, False]])
+    x = jax.device_put(np_inp, P('x'))
+    idx = jax.device_put(np.array([[1], [2], [4]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(x, idx, axis=0, out_sharding=P(None, None))
+
+    out = f(x, idx)
+    expected = np.array([[False, False], [True, False], [True, True]])
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None, None)))
+    self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_fill_multidim(self, mesh):
+    x = jax.device_put(np.arange(12, dtype=np.int32).reshape(4, 3), P('x'))
+    rows = jax.device_put(np.array([1, 2, 5, 0], dtype=np.int32), P())
+    cols = jax.device_put(np.array([2, 0, 1, 4], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, rows, cols):
+      return x.at[rows, cols].get(
+          mode='fill', fill_value=-1, out_sharding=P(None))
+
+    out = f(x, rows, cols)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None)))
+    self.assertArraysEqual(out, np.array([5, 6, -1, -1], dtype=np.int32))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_reduced(self, mesh):
+    x = jax.device_put(
+        np.arange(8., dtype=np.float32).reshape(4, 2),
+        P('x', None, reduced={'y'}))
+    idx = jax.device_put(np.array([[1], [2], [5]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(
+          x, idx, axis=0, out_sharding=P(None, None, reduced={'y'}))
+
+    out = f(x, idx)
+    expected = np.array([[2., 3.], [4., 5.], [np.nan, np.nan]],
+                        dtype=np.float32)
+    self.assertEqual(
+        out.sharding, NamedSharding(mesh, P(None, None, reduced={'y'})))
+    self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_float8_e8m0fnu_raises(self, mesh):
+    x = jax.device_put(np.ones((4, 2), dtype=jnp.float8_e8m0fnu), P('x'))
+    idx = jax.device_put(np.array([[1], [2]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(x, idx, axis=0, out_sharding=P(None, None))
+
+    with self.assertRaises(NotImplementedError):
+      f.lower(x, idx)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_scatter(self, mesh):
     x = jax.device_put(
         np.arange(16, dtype=np.float32).reshape(4, 4), P(None, 'y'))
