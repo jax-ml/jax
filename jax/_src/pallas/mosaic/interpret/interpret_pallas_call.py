@@ -216,6 +216,7 @@ def _initialize_shared_memory(
               num_devices, action=_clear_shared_memory
           ),
           logging_mode=interpret_params.logging_mode,
+          exact_dma_clock_slots=interpret_params.exact_dma_clock_slots,
       )
   assert _shared_memory.num_cores == num_cores
   return token
@@ -1139,7 +1140,7 @@ def dma_start(
       dst_transforms,
       src_sem,
       dst_sem,
-      virtual_device_id = shared_memory.get_random_virtual_device_id(),
+      virtual_device_id = shared_memory.get_dma_virtual_device_id(),
       clock=clock,  # pyrefly: ignore[bad-argument-type]
       source_info=source_info,
   )
