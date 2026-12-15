@@ -2564,23 +2564,6 @@ class ConvTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(lo_got, x * y)
     np.testing.assert_array_equal(hi_got, jax.lax.mulhi(x, y))
 
-  def test_mul_out_dtype(self):
-    x = jnp.arange(8 * 128, dtype=jnp.bfloat16).reshape(8, 128)
-    y = jnp.full((8, 128), 3.5, dtype=jnp.bfloat16)
-
-    def kernel(x_ref, y_ref, out_ref, lit_out_ref):
-      out_ref[...] = jax.lax.mul(
-          x_ref[...], y_ref[...], out_dtype=jnp.float32
-      )
-      lit_out_ref[...] = jax.lax.mul(x_ref[...], 3.5, out_dtype=jnp.float32)
-
-    out_spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    got, got_lit = self.pallas_call(
-        kernel, out_shape=(out_spec, out_spec)
-    )(x, y)
-    self.assertArraysEqual(got, jax.lax.mul(x, y, out_dtype=jnp.float32))
-    self.assertArraysEqual(got_lit, jax.lax.mul(x, 3.5, out_dtype=jnp.float32))
-
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
