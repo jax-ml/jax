@@ -307,6 +307,14 @@ numerical accuracy, you might want to set the precision to ``float32``.
   Even if you pass in 32-bit operands to a matrix multiplication, they will be
   rounded to ``bfloat16`` unless ``float32`` precision is requested.
 
+.. warning::
+  ``jnp.float8_e4m3fn`` matrix multiplication is not natively supported on
+  TPUv5 and TPUv6e and is emulated for efficiency. As a result, it is not
+  guaranteed to be bitwise equivalent to native execution; in particular,
+  ``NaN`` inputs may not propagate as ``NaN``. If your kernel requires strict
+  ``NaN`` propagation on these generations, cast ``jnp.float8_e4m3fn`` operands
+  to ``jnp.bfloat16`` before calling ``lax.dot`` or ``lax.dot_general``.
+
 Transposition
 ^^^^^^^^^^^^^
 
