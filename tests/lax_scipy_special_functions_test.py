@@ -475,8 +475,18 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
          float(finfo.tiny), 1e-5, 0.5, 1.0, 2.0, 10.0, 15.5, 35.0, 50.0, 100.0,
          220.0, 1000.0, float(finfo.max), np.inf],
         dtype=finfo.dtype)
-    x_grad = jnp.asarray([-50.5, -5.5, -0.5, 0.5, 1.0, 2.5, 10.0, 15.5],
-                         dtype=finfo.dtype)
+    # Pad to x.shape so disable_jit / debug_nans reuses compiled kernels.
+    x_grad = jnp.asarray(
+        np.resize(
+            np.asarray([-50.5, -5.5, -0.5, 0.5, 1.0, 2.5, 10.0, 15.5],
+                       dtype=finfo.dtype),
+            x.shape,
+        )
+    )
+    nan_inputs = [
+        jnp.asarray(np.full(x.shape, v, dtype=finfo.dtype))
+        for v in (-1.0, -2.0, -100.0, -float(finfo.max), -np.inf, np.nan)
+    ]
     f = lsp_special.gamma
     df = jax.grad(lambda x: f(x).sum())
     if with_jit:
@@ -484,10 +494,10 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     with jax.debug_nans(True), jax.disable_jit(not with_jit):
       f(x)  # Doesn't crash
       df(x_grad)
-      for nan_input in (-1.0, -2.0, -100.0, -float(finfo.max), -np.inf, np.nan):
+      for nan_x in nan_inputs:
         with self.assertRaisesRegex(FloatingPointError,
                                     "invalid value \\(nan\\)"):
-          f(jnp.asarray(nan_input, dtype=finfo.dtype))
+          f(nan_x)
 
   @jtu.sample_product(dtype=float_dtypes)
   def test_log_ndtr_accuracy(self, dtype):
@@ -842,11 +852,14 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     df = jax.grad(lambda a, y: f(a, y).sum(), argnums=argnums)
     if with_jit:
       f, df = jax.jit(f), jax.jit(df)
+    # Match (a, y) shape so disable_jit / debug_nans reuses compiled kernels.
+    a_nan = jnp.asarray(np.full(a.shape, 2.0, dtype=finfo.dtype))
+    y_nan = jnp.asarray(np.full(y.shape, 1.5, dtype=finfo.dtype))
     with jax.debug_nans(True), jax.disable_jit(not with_jit):
       f(a, y)  # Doesn't crash
       df(a, y)
       with self.assertRaisesRegex(FloatingPointError, "invalid value \\(nan\\)"):
-        f(2.0, 1.5)
+        f(a_nan, y_nan)
 
   @parameterized.parameters("gammaincinv", "gammainccinv")
   def testGammaIncInvGradsAtEndpoints(self, op):
@@ -1028,12 +1041,11 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     eps = {dtypes.bfloat16: 1e-1, np.float16: 1e-2, np.float32: 1e-3,
            np.float64: 1e-6}[dtype]
     f = lambda y: lsp_special.betaincinv(a, b, y)
-    jtu.check_grads(f, (y,), order=1, modes=["fwd", "rev"],
+    # Finite differences of lower precision JVPs are too noisy for order 2.
+    # check_grads(order=2) already checks order=1 as well.
+    order = 2 if dtype == np.float64 else 1
+    jtu.check_grads(f, (y,), order=order, modes=["fwd", "rev"],
                     atol=tol, rtol=tol, eps=eps)
-    if dtype == np.float64:
-      # Finite differences of lower precision JVPs are too noisy for order 2.
-      jtu.check_grads(f, (y,), order=2, modes=["fwd", "rev"],
-                      atol=tol, rtol=tol, eps=eps)
     # Implicit function theorem: dx/dy = 1 / pdf(x).
     x = lsp_special.betaincinv(a, b, y)
     pdf = jax.vmap(jax.grad(lsp_special.betainc, argnums=2))(a, b, x)
