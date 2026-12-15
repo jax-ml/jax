@@ -8800,6 +8800,11 @@ def _ragged_dot_general_sharding_rule(
       f' group_sizes mesh = {group_sizes.sharding.mesh}')
   del reduction_order
 
+  if not mesh_set:
+    if out_sharding is not None:
+      return out_sharding
+    return core.get_cur_mesh_sharding()
+
   if out_sharding is None:
     raise NotImplementedError(
       "Explicit sharding inference for ragged_dot_general is not currently"
