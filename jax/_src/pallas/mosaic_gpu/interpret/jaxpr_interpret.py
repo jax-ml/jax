@@ -932,7 +932,9 @@ class JaxprInterpreter:
         # `fence.proxy.async.shared::cta`: makes this thread's generic-proxy
         # SMEM accesses visible to the async proxy, as `commit_smem` does.
         return thread_callback(gpu_callbacks.commit_smem)
-      case "tcgen05_fence_before_thread_sync" | "<lambda>":
+      case (
+          "tcgen05_fence_before_thread_sync" | "_warpgroup_barrier" | "<lambda>"
+      ):
         # `tcgen05.fence::before_thread_sync` and `warpgroup_barrier` order
         # a warpgroup's own operations. No-op from perspective of interp mode.
         return token, []

@@ -28,6 +28,7 @@ from jax._src.pallas import mpmd
 from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
+from jax.experimental.mosaic import gpu as mgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import llvm
 import numpy as np
@@ -489,6 +490,12 @@ def dynamic_scheduling_loop(
             try_cancel_buffer.at[slot], grid_names=grid_names
         )
         inline_ptx(_FENCE_PROXY_ASYNC_GENERIC_RELEASE_SHARED_CTA)
+        if cluster_axes:
+          # A `ClusterBarrier` emits only one arrival per warpgroup per target
+          # CTA, so sync every thread in the warpgroup after reading
+          # `try_cancel_buffer` and running the proxy release fence before
+          # releasing the slot.
+          _warpgroup_barrier()
         gpu_primitives.barrier_arrive(cancel_used_barrier.at[slot])
         return (grid_idx, success, wave_step + jnp.int32(1), user_carry)
 
@@ -520,6 +527,11 @@ _FENCE_PROXY_ASYNC_GENERIC_ACQUIRE_SHARED_CLUSTER = (
 _FENCE_PROXY_ASYNC_GENERIC_RELEASE_SHARED_CTA = (
     "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;"
 )
+
+
+@gpu_primitives.inline_mgpu()
+def _warpgroup_barrier(_):
+  mgpu.warpgroup_barrier()
 
 
 def inline_ptx(asm: str):

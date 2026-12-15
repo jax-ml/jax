@@ -3030,6 +3030,40 @@ class InterpretTest(jtu.JaxTestCase):
         kernel(), np.arange(math.prod(grid), dtype=np.int32).reshape(grid)
     )
 
+  @jtu.parameterized.product(
+      inline_mgpu=['ignore', '_hack_model_inline_mgpu_tokamax']
+  )
+  def test_dynamic_scheduling_loop_cluster(self, inline_mgpu):
+    grid = (2,)
+    cluster = (2,)
+
+    def _kernel(o_ref):
+      block = jax.lax.axis_index('x')
+      cluster_idx = jax.lax.axis_index('c')
+
+      @plgpu.dynamic_scheduling_loop(
+          ('x',), cluster_axes=('c',), thread_axis='wg'
+      )
+      def _(loop_info: plgpu.NDLoopInfo):
+        o_ref[*loop_info.index, cluster_idx] = jnp.int32(
+            block * cluster[0] + cluster_idx
+        )
+
+    kernel = plgpu.kernel(
+        _kernel,
+        out_type=jax.ShapeDtypeStruct((*grid, *cluster), jnp.int32),
+        grid=grid,
+        grid_names=('x',),
+        cluster=cluster,
+        cluster_names=('c',),
+        num_threads=1,
+        thread_name='wg',
+        interpret=InterpretParams(inline_mgpu=inline_mgpu),
+    )
+
+    expected = np.arange(math.prod(grid) * math.prod(cluster), dtype=np.int32)
+    np.testing.assert_array_equal(kernel(), expected.reshape((*grid, *cluster)))
+
   def test_exception_in_kernel_is_reported(self):
     @functools.partial(
         plgpu.kernel,

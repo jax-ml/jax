@@ -11749,6 +11749,56 @@ class HelpersTest(PallasTest):
     # Every CTA must have processed every work item.
     np.testing.assert_array_equal(result, token)
 
+  def test_dynamic_work_scheduling_cluster_with_slow_warps(self):
+    if not jtu.is_cuda_compute_capability_at_least("10.0"):
+      self.skipTest("Only works on a GPU with capability >= sm100a")
+
+    # With `cluster=(2,)`, `cancel_used_barrier` is a `ClusterBarrier` signaled
+    # only by warp 0 of each warpgroup (threads 0 and 8). Trailing warps
+    # (`warp_id % 4 != 0`) must finish reading `try_cancel_buffer[slot]` before
+    # CTA 0 can advance and overwrite that slot with a subsequent
+    # `try_cluster_cancel` multicast.
+    @plgpu.inline_mgpu()
+    def delay_trailing_warps(_):
+      i32 = ir.IntegerType.get_signless(32)
+      warp_in_wg = arith_dialect.remui(
+          mgpu.utils.warp_idx(sync=False), mgpu.utils.c(4, i32)
+      )
+      is_trailing = arith_dialect.cmpi(
+          arith_dialect.CmpIPredicate.ne, warp_in_wg, mgpu.utils.c(0, i32)
+      )
+      with mgpu.utils.when(is_trailing):
+        mgpu.utils.nanosleep(mgpu.utils.c(100_000, i32))
+
+    def body(token_gmem, out_gmem, _):
+      cluster_idx = lax.axis_index("c")
+
+      @plgpu.dynamic_scheduling_loop(("x",), cluster_axes=("c",))
+      def loop_body(loop_info: plgpu.NDLoopInfo):
+        out_gmem[*loop_info.index, cluster_idx] = token_gmem[0]
+
+        @pl.when(cluster_idx == 1)
+        def _():
+          delay_trailing_warps()
+
+    grid = (4 * jax.devices()[0].core_count,)
+    token = np.random.randint(1, np.iinfo(np.int32).max, dtype=np.int32)
+    max_shared_memory = jax.local_devices()[0].shared_memory_per_block_optin
+    with mgpu.core.artificial_shared_memory_limit(None):
+      result = self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((*grid, 2), jnp.int32),
+          grid=grid,
+          grid_names=("x",),
+          cluster=(2,),
+          cluster_names=("c",),
+          scratch_types=[
+              plgpu.SMEM((int(0.9 * max_shared_memory),), jnp.int8)
+          ],
+      )(jnp.full((1,), token, jnp.int32))
+
+    np.testing.assert_array_equal(result, token)
+
   def test_dynamic_work_scheduling_with_carry(self):
     if not jtu.is_cuda_compute_capability_at_least("10.0"):
       self.skipTest("Only works on a GPU with capability >= sm100a")
