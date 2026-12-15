@@ -1245,6 +1245,7 @@ cc_library(
         "@xla//xla/pjrt/c_api_client:pjrt_c_api_client",
         "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:nb_absl_flat_hash_map",
+        "@xla//xla/python:nb_absl_flat_hash_set",
         "@xla//xla/python:nb_absl_inlined_vector",
         "@xla//xla/python:nb_absl_span",
         "@xla//xla/python:nb_helpers",

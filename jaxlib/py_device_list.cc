@@ -20,11 +20,11 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
@@ -32,7 +32,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "nanobind/make_iterator.h"
 #include "nanobind/nanobind.h"
-#include "nanobind/stl/set.h"  // IWYU pragma: keep
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "jaxlib/hash_util.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
+#include "xla/python/nb_absl_flat_hash_set.h"  // IWYU pragma: keep
 #include "xla/python/types.h"
 #include "xla/util.h"
 
@@ -344,11 +344,11 @@ bool PyDeviceList::IsFullyAddressable() {
   return nb::cast<nb_class_ptr<PyDeviceList>>(*self->addressable_device_list_);
 }
 
-const std::set<int>& PyDeviceList::ProcessIndices() {
+const absl::flat_hash_set<int>& PyDeviceList::ProcessIndices() {
   if (process_indices_.has_value()) {
     return *process_indices_;
   }
-  std::set<int> process_indices;
+  absl::flat_hash_set<int> process_indices;
   switch (device_list_.index()) {
     case 0: {
       for (const xla::ifrt::Device* device :
