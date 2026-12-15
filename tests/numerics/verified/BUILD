@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 licenses(["notice"])
@@ -19,6 +20,17 @@ licenses(["notice"])
 package(
     default_applicable_licenses = [],
     default_visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "constants",
+    testonly = True,
+    hdrs = ["constants.h"],
+    deps = [
+        "//tests/numerics/verified/trusted:lane",
+        "//tests/numerics/verified/trusted:tuple",
+        "//tests/numerics/verified/untrusted:generated_base",
+    ],
 )
 
 cc_test(
@@ -36,12 +48,45 @@ cc_test(
 cc_test(
     name = "lane_test",
     srcs = ["lane_test.cc"],
+    copts = ["-ffp-contract=off"],
     deps = [
         "//tests/numerics/verified/trusted:hwy_lane",
         "//tests/numerics/verified/trusted:lane",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/types:span",
         "@highway//:hwy",
+        "@xla//xla/tsl/platform:test",
+        "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "bigint_test",
+    srcs = ["bigint_test.cc"],
+    deps = [
+        "//tests/numerics/verified/trusted:hwy_lane",
+        "//tests/numerics/verified/trusted:lane",
+        "//tests/numerics/verified/trusted:tuple",
+        "//tests/numerics/verified/untrusted:generated_base",
+        "@com_google_absl//absl/numeric:int128",
+        "@highway//:hwy",
+        "@xla//xla/tsl/platform:test",
+        "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "ball_test",
+    srcs = ["ball_test.cc"],
+    copts = ["-ffp-contract=off"],
+    deps = [
+        ":constants",
+        "//tests/numerics/verified/trusted:hwy_lane",
+        "//tests/numerics/verified/trusted:lane",
+        "//tests/numerics/verified/trusted:tuple",
+        "//tests/numerics/verified/untrusted:generated_base",
+        "@highway//:hwy",
+        "@highway//:hwy_test_util",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
     ],

@@ -39,12 +39,14 @@ struct HwyRegLane {
                 "HwyRegLane requires fixed-width 64-bit SIMD.");
   using DU64 = hn::ScalableTag<uint64_t>;
   using DI64 = hn::ScalableTag<int64_t>;
+  using DF64 = hn::ScalableTag<double>;
   using DU32 = hn::Rebind<uint32_t, DU64>;
   static constexpr size_t kWidth = HWY_LANES(uint64_t);
 
   using U32 = hn::Vec<DU32>;
   using U64 = hn::Vec<DU64>;
   using I64 = hn::Vec<DI64>;
+  using F64 = hn::Vec<DF64>;
   // Canonical all-zeros (false) or all-ones (true) per 64-bit lane.
   struct Mask {
     hn::Vec<DU64> v;
@@ -53,6 +55,9 @@ struct HwyRegLane {
   static HWY_INLINE U32 ConstU32(uint32_t c) { return hn::Set(DU32(), c); }
   static HWY_INLINE U64 ConstU64(uint64_t c) { return hn::Set(DU64(), c); }
   static HWY_INLINE I64 ConstI64(int64_t c) { return hn::Set(DI64(), c); }
+  static HWY_INLINE F64 ConstF64Bits(uint64_t bits) {
+    return hn::Set(DF64(), std::bit_cast<double>(bits));
+  }
   static HWY_INLINE Mask ConstMask(bool c) {
     return Mask{hn::Set(DU64(), c ? ~uint64_t{0} : uint64_t{0})};
   }
@@ -185,6 +190,40 @@ struct HwyRegLane {
   }
   static HWY_INLINE I64 Select(Mask c, I64 t, I64 f) {
     return hn::BitwiseIfThenElse(hn::BitCast(DI64(), c.v), t, f);
+  }
+
+  static HWY_INLINE F64 U64BitsToF64(U64 x) { return hn::BitCast(DF64(), x); }
+  static HWY_INLINE U64 F64ToU64Bits(F64 x) { return hn::BitCast(DU64(), x); }
+  static HWY_INLINE F64 AddF64(F64 a, F64 b) { return hn::Add(a, b); }
+  static HWY_INLINE F64 SubF64(F64 a, F64 b) { return hn::Sub(a, b); }
+  static HWY_INLINE F64 MulF64(F64 a, F64 b) { return hn::Mul(a, b); }
+  static HWY_INLINE F64 DivF64(F64 a, F64 b) { return hn::Div(a, b); }
+  static HWY_INLINE F64 SqrtF64(F64 a) { return hn::Sqrt(a); }
+  static HWY_INLINE F64 FmaF64(F64 a, F64 b, F64 c) {
+#if HWY_NATIVE_FMA
+    return hn::MulAdd(a, b, c);
+#else
+    HWY_ALIGN double av[kWidth], bv[kWidth], cv[kWidth], rv[kWidth];
+    hn::Store(a, DF64(), av);
+    hn::Store(b, DF64(), bv);
+    hn::Store(c, DF64(), cv);
+    for (size_t w = 0; w < kWidth; ++w) rv[w] = std::fma(av[w], bv[w], cv[w]);
+    return hn::Load(DF64(), rv);
+#endif
+  }
+  static HWY_INLINE F64 NegF64(F64 a) { return hn::Neg(a); }
+  static HWY_INLINE F64 AbsF64(F64 a) { return hn::Abs(a); }
+  static HWY_INLINE Mask LtF64(F64 a, F64 b) {
+    return Mask{hn::BitCast(DU64(), hn::VecFromMask(DF64(), hn::Lt(a, b)))};
+  }
+  static HWY_INLINE Mask LeF64(F64 a, F64 b) {
+    return Mask{hn::BitCast(DU64(), hn::VecFromMask(DF64(), hn::Le(a, b)))};
+  }
+  static HWY_INLINE Mask EqF64(F64 a, F64 b) {
+    return Mask{hn::BitCast(DU64(), hn::VecFromMask(DF64(), hn::Eq(a, b)))};
+  }
+  static HWY_INLINE F64 Select(Mask c, F64 t, F64 f) {
+    return hn::BitwiseIfThenElse(hn::BitCast(DF64(), c.v), t, f);
   }
 };
 

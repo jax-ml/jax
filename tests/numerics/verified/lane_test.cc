@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cfenv>  // NOLINT(build/c++11)
 #include <cstddef>
@@ -50,6 +51,15 @@ namespace HWY_NAMESPACE {
 
 namespace {
 
+struct F64 {
+  uint64_t bits;
+  constexpr bool operator==(const F64& o) const { return bits == o.bits; }
+};
+
+constexpr F64 F64FromDouble(double v) {
+  return F64{std::bit_cast<uint64_t>(v)};
+}
+
 struct ScalarHarness {
   using Lane = ScalarLane;
   static constexpr size_t kWidth = 1;
@@ -57,11 +67,15 @@ struct ScalarHarness {
   static uint32_t Load(const uint32_t* p) { return p[0]; }
   static uint64_t Load(const uint64_t* p) { return p[0]; }
   static int64_t Load(const int64_t* p) { return p[0]; }
+  static double Load(const F64* p) { return std::bit_cast<double>(p[0].bits); }
   static bool Load(const bool* p) { return p[0]; }
 
   static void Store(uint32_t v, uint32_t* out) { out[0] = v; }
   static void Store(uint64_t v, uint64_t* out) { out[0] = v; }
   static void Store(int64_t v, int64_t* out) { out[0] = v; }
+  static void Store(double v, F64* out) {
+    out[0] = F64{std::bit_cast<uint64_t>(v)};
+  }
   static void Store(bool v, bool* out) { out[0] = v; }
 };
 
@@ -77,6 +91,11 @@ struct HwyHarness {
   }
   static HWY_INLINE HwyRegLane::I64 Load(const int64_t* p) {
     return hn::LoadU(HwyRegLane::DI64(), p);
+  }
+  static HWY_INLINE HwyRegLane::F64 Load(const F64* p) {
+    uint64_t bits[kWidth];
+    for (size_t w = 0; w < kWidth; ++w) bits[w] = p[w].bits;
+    return hn::BitCast(HwyRegLane::DF64(), hn::LoadU(HwyRegLane::DU64(), bits));
   }
   static HWY_INLINE HwyRegLane::Mask Load(const bool* p) {
     HWY_ALIGN uint64_t raw[kWidth];
@@ -94,6 +113,11 @@ struct HwyHarness {
   }
   static HWY_INLINE void Store(HwyRegLane::I64 v, int64_t* out) {
     hn::StoreU(v, HwyRegLane::DI64(), out);
+  }
+  static HWY_INLINE void Store(HwyRegLane::F64 v, F64* out) {
+    uint64_t bits[kWidth];
+    hn::StoreU(hn::BitCast(HwyRegLane::DU64(), v), HwyRegLane::DU64(), bits);
+    for (size_t w = 0; w < kWidth; ++w) out[w] = F64{bits[w]};
   }
   static HWY_INLINE void Store(HwyRegLane::Mask v, bool* out) {
     HWY_ALIGN uint64_t raw[kWidth];
@@ -696,6 +720,253 @@ void RunMasksAndSelect() {
 
 }  // namespace
 
+namespace {
+
+// Canonical IEEE-754 binary64 bit patterns for boundary and NaN tests.
+constexpr F64 kPosZero{0x0000000000000000ull};
+constexpr F64 kNegZero{0x8000000000000000ull};
+constexpr F64 kPosSubMin{0x0000000000000001ull};  // 2^-1074 (min subnormal)
+constexpr F64 kNegSubMin{0x8000000000000001ull};
+constexpr F64 kPosDblMin{0x0010000000000000ull};  // 2^-1022 (min normal)
+constexpr F64 kNegDblMin{0x8010000000000000ull};
+constexpr F64 kPosDblMax{0x7fefffffffffffffull};  // (2 - 2^-52) * 2^1023
+constexpr F64 kNegDblMax{0xffefffffffffffffull};
+constexpr F64 kPosInf{0x7ff0000000000000ull};
+constexpr F64 kNegInf{0xfff0000000000000ull};
+constexpr F64 kPosQNaN{0x7ff8000000000000ull};  // canonical quiet NaN
+constexpr F64 kNegQNaN{0xfff8000000000000ull};
+constexpr F64 kPayloadNaN{0x7ff8000000001234ull};  // quiet NaN with payload
+constexpr F64 kSNaN{0x7ff0000000000001ull};        // signaling NaN
+
+constexpr bool IsF64NaN(F64 f) {
+  return (((f.bits >> 52) & 0x7ffull) == 0x7ffull) &&
+         ((f.bits & 0x000fffffffffffffull) != 0ull);
+}
+
+// Checks exact 64-bit preservation for ConstF64Bits, U64BitsToF64,
+// F64ToU64Bits, sign-bit flipping/clearing (NegF64, AbsF64), and per-lane
+// Select across signed zeros, subnormals, infinities, and
+// quiet/signaling/payload NaNs.
+template <typename H>
+void RunF64BitcastsSignAndSelect() {
+  using L = typename H::Lane;
+  constexpr size_t kW = H::kWidth;
+  constexpr std::array<F64, 15> kAllBits = {
+      kPosZero,
+      kNegZero,
+      F64FromDouble(1.0),
+      F64FromDouble(-1.0),
+      kPosSubMin,
+      kNegSubMin,
+      kPosDblMin,
+      kPosDblMax,
+      kNegDblMax,
+      kPosInf,
+      kNegInf,
+      kPosQNaN,
+      kNegQNaN,
+      kPayloadNaN,
+      kSNaN,
+  };
+
+  for (F64 f : kAllBits) {
+    F64 got[kW];
+    H::Store(L::ConstF64Bits(f.bits), got);
+    for (size_t w = 0; w < kW; ++w) EXPECT_EQ(got[w].bits, f.bits);
+  }
+
+  std::vector<UnaryCase<uint64_t, F64>> u64_to_f64;
+  std::vector<UnaryCase<F64, uint64_t>> f64_to_u64;
+  std::vector<UnaryCase<F64, F64>> neg_cases, abs_cases;
+  for (F64 f : kAllBits) {
+    u64_to_f64.push_back({f.bits, f});
+    f64_to_u64.push_back({f, f.bits});
+    neg_cases.push_back({f, F64{f.bits ^ (uint64_t{1} << 63)}});
+    abs_cases.push_back({f, F64{f.bits & ~(uint64_t{1} << 63)}});
+  }
+  CheckUnary<H>(L::U64BitsToF64, absl::MakeConstSpan(u64_to_f64));
+  CheckUnary<H>(L::F64ToU64Bits, absl::MakeConstSpan(f64_to_u64));
+  CheckUnary<H>(L::NegF64, absl::MakeConstSpan(neg_cases));
+  CheckUnary<H>(L::AbsF64, absl::MakeConstSpan(abs_cases));
+
+  auto select_fn = [](auto c, auto t, auto f) { return L::Select(c, t, f); };
+  CheckTernary<H, bool, F64, F64, F64>(
+      select_fn, {
+                     {true, kNegZero, kPosZero, kNegZero},
+                     {false, kNegZero, kPosZero, kPosZero},
+                     {true, kPayloadNaN, kPosQNaN, kPayloadNaN},
+                     {false, kPayloadNaN, kSNaN, kSNaN},
+                 });
+}
+
+// Checks IEEE-754 binary64 round-to-nearest-even arithmetic (Add, Sub, Mul,
+// Div, Sqrt, Fma) across subnormals, overflow, signed zeros, invalid/NaN
+// propagation, and fused FmaF64 versus unfused AddF64(MulF64).
+template <typename H>
+void RunF64ArithmeticAndRounding() {
+  using L = typename H::Lane;
+  constexpr size_t kW = H::kWidth;
+
+  CheckBinary<H, F64, F64, F64>(
+      L::AddF64,
+      {
+          // Ties-to-even at 1.0: midpoint rounds down to even (1.0) and up to
+          // even (1 + 2^-51).
+          {F64FromDouble(1.0), F64FromDouble(0x1p-53), F64FromDouble(1.0)},
+          {F64FromDouble(1.0 + 0x1p-52), F64FromDouble(0x1p-53),
+           F64FromDouble(1.0 + 0x1p-51)},
+          // Subnormal addition (no FTZ/DAZ).
+          {kPosSubMin, kPosSubMin, F64{0x0000000000000002ull}},
+          // Overflow threshold: DBL_MAX + 0.5 ULP (2^970) overflows to +inf,
+          // while just below 0.5 ULP stays DBL_MAX.
+          {kPosDblMax, F64FromDouble(0x1p970), kPosInf},
+          {kPosDblMax, F64FromDouble(0x1p970 - 0x1p917), kPosDblMax},
+          // IEEE-754 signed-zero addition rules in RNE.
+          {kNegZero, kNegZero, kNegZero},
+          {kPosZero, kNegZero, kPosZero},
+          {kNegZero, kPosZero, kPosZero},
+      });
+  CheckBinary<H, F64, F64, F64>(
+      L::SubF64,
+      {
+          // Normal-to-subnormal step: 2^-1022 - 2^-1074 = max subnormal.
+          {F64FromDouble(0x1p-1022), F64FromDouble(0x1p-1074),
+           F64{0x000fffffffffffffull}},
+          {kNegZero, kPosZero, kNegZero},
+          {kPosZero, kNegZero, kPosZero},
+          {F64FromDouble(1.0), F64FromDouble(1.0), kPosZero},
+      });
+  CheckBinary<H, F64, F64, F64>(
+      L::MulF64, {
+                     {F64FromDouble(0x1p-1022), F64FromDouble(0.5),
+                      F64FromDouble(0x1p-1023)},
+                     {kNegZero, F64FromDouble(2.0), kNegZero},
+                     {kNegZero, F64FromDouble(-2.0), kPosZero},
+                     {kPosDblMax, F64FromDouble(2.0), kPosInf},
+                     {kNegDblMax, F64FromDouble(2.0), kNegInf},
+                 });
+  CheckBinary<H, F64, F64, F64>(
+      L::DivF64,
+      {
+          {F64FromDouble(1.0), kPosZero, kPosInf},
+          {F64FromDouble(1.0), kNegZero, kNegInf},
+          {F64FromDouble(-1.0), kPosInf, kNegZero},
+          {F64FromDouble(1.0), kPosInf, kPosZero},
+          {F64FromDouble(3.0), F64FromDouble(2.0), F64FromDouble(1.5)},
+      });
+  CheckUnary<H, F64, F64>(
+      L::SqrtF64, {
+                      {kPosZero, kPosZero},
+                      {kNegZero, kNegZero},
+                      {F64FromDouble(4.0), F64FromDouble(2.0)},
+                      {F64FromDouble(2.0), F64FromDouble(0x1.6a09e667f3bcdp+0)},
+                      {kPosInf, kPosInf},
+                  });
+
+  // Fused FMA vs unfused add(mul): (1 + 2^-27)(1 - 2^-27) - 1 = -2^-54 exact
+  // with FMA, whereas unfused rounds the product to 1.0 and cancels to +0.0.
+  constexpr F64 kFA = F64FromDouble(1.0 + 0x1p-27);
+  constexpr F64 kFB = F64FromDouble(1.0 - 0x1p-27);
+  constexpr F64 kFC = F64FromDouble(-1.0);
+  CheckTernary<H, F64, F64, F64, F64>(
+      L::FmaF64, {
+                     {kFA, kFB, kFC, F64FromDouble(-0x1p-54)},
+                     {F64FromDouble(1.0), F64FromDouble(2.0),
+                      F64FromDouble(3.0), F64FromDouble(5.0)},
+                 });
+  CheckTernary<H, F64, F64, F64, F64>(
+      [](auto a, auto b, auto c) { return L::AddF64(L::MulF64(a, b), c); },
+      {{kFA, kFB, kFC, kPosZero}});
+
+  auto expect_bin_nan = [&](F64 a, F64 b, auto op) {
+    F64 ab[kW] = {}, bb[kW] = {}, got[kW];
+    ab[0] = a;
+    bb[0] = b;
+    H::Store(op(H::Load(ab), H::Load(bb)), got);
+    EXPECT_TRUE(IsF64NaN(got[0]));
+  };
+  auto expect_un_nan = [&](F64 a, auto op) {
+    F64 ab[kW] = {}, got[kW];
+    ab[0] = a;
+    H::Store(op(H::Load(ab)), got);
+    EXPECT_TRUE(IsF64NaN(got[0]));
+  };
+  auto expect_ter_nan = [&](F64 a, F64 b, F64 c, auto op) {
+    F64 ab[kW] = {}, bb[kW] = {}, cb[kW] = {}, got[kW];
+    ab[0] = a;
+    bb[0] = b;
+    cb[0] = c;
+    H::Store(op(H::Load(ab), H::Load(bb), H::Load(cb)), got);
+    EXPECT_TRUE(IsF64NaN(got[0]));
+  };
+
+  // Invalid operations (0/0, inf-inf, 0*inf, sqrt(-1), etc.) must yield NaN.
+  expect_bin_nan(kPosZero, kPosZero, L::DivF64);
+  expect_bin_nan(kPosInf, kPosInf, L::SubF64);
+  expect_bin_nan(kPosInf, kNegInf, L::AddF64);
+  expect_bin_nan(kPosZero, kPosInf, L::MulF64);
+  expect_bin_nan(kPosInf, kPosInf, L::DivF64);
+  expect_un_nan(F64FromDouble(-1.0), L::SqrtF64);
+  expect_ter_nan(kPosZero, kPosInf, F64FromDouble(1.0), L::FmaF64);
+  expect_ter_nan(F64FromDouble(1.0), kPosInf, kNegInf, L::FmaF64);
+
+  // Quiet NaN in any operand position must propagate NaN.
+  expect_bin_nan(kPosQNaN, F64FromDouble(1.0), L::AddF64);
+  expect_bin_nan(F64FromDouble(1.0), kPosQNaN, L::AddF64);
+  expect_bin_nan(kPosQNaN, F64FromDouble(1.0), L::SubF64);
+  expect_bin_nan(F64FromDouble(1.0), kPosQNaN, L::SubF64);
+  expect_bin_nan(kPosQNaN, F64FromDouble(1.0), L::MulF64);
+  expect_bin_nan(F64FromDouble(1.0), kPosQNaN, L::MulF64);
+  expect_bin_nan(kPosQNaN, F64FromDouble(1.0), L::DivF64);
+  expect_bin_nan(F64FromDouble(1.0), kPosQNaN, L::DivF64);
+  expect_un_nan(kPosQNaN, L::SqrtF64);
+  expect_ter_nan(kPosQNaN, F64FromDouble(1.0), F64FromDouble(1.0), L::FmaF64);
+  expect_ter_nan(F64FromDouble(1.0), kPosQNaN, F64FromDouble(1.0), L::FmaF64);
+  expect_ter_nan(F64FromDouble(1.0), F64FromDouble(1.0), kPosQNaN, L::FmaF64);
+}
+
+// Checks ordered binary64 EqF64, LtF64, and LeF64 across subnormals, normals,
+// and infinities, including -0.0 == +0.0 and unordered NaNs returning false.
+template <typename H>
+void RunF64Comparisons() {
+  using L = typename H::Lane;
+  constexpr std::array<F64, 11> kOrdered = {
+      kNegInf,  kNegDblMax, F64FromDouble(-1.0), kNegDblMin,         kNegSubMin,
+      kPosZero, kPosSubMin, kPosDblMin,          F64FromDouble(1.0), kPosDblMax,
+      kPosInf,
+  };
+  std::vector<BinaryCase<F64, F64, bool>> eq_c, lt_c, le_c;
+  for (size_t i = 0; i < kOrdered.size(); ++i) {
+    for (size_t j = 0; j < kOrdered.size(); ++j) {
+      eq_c.push_back({kOrdered[i], kOrdered[j], i == j});
+      lt_c.push_back({kOrdered[i], kOrdered[j], i < j});
+      le_c.push_back({kOrdered[i], kOrdered[j], i <= j});
+    }
+  }
+  for (F64 a : {kPosZero, kNegZero}) {
+    for (F64 b : {kPosZero, kNegZero}) {
+      eq_c.push_back({a, b, true});
+      lt_c.push_back({a, b, false});
+      le_c.push_back({a, b, true});
+    }
+  }
+  for (F64 nan_f : {kPosQNaN, kNegQNaN, kPayloadNaN, kSNaN}) {
+    for (F64 other : {kPosZero, F64FromDouble(1.0), kPosInf, nan_f}) {
+      eq_c.push_back({nan_f, other, false});
+      eq_c.push_back({other, nan_f, false});
+      lt_c.push_back({nan_f, other, false});
+      lt_c.push_back({other, nan_f, false});
+      le_c.push_back({nan_f, other, false});
+      le_c.push_back({other, nan_f, false});
+    }
+  }
+  CheckBinary<H>(L::EqF64, absl::MakeConstSpan(eq_c));
+  CheckBinary<H>(L::LtF64, absl::MakeConstSpan(lt_c));
+  CheckBinary<H>(L::LeF64, absl::MakeConstSpan(le_c));
+}
+
+}  // namespace
+
 void ScalarConstantsAndConversions() {
   RunConstantsAndConversions<ScalarHarness>();
 }
@@ -729,6 +1000,23 @@ void HwyComparisons() { RunComparisons<HwyHarness>(); }
 void ScalarMasksAndSelect() { RunMasksAndSelect<ScalarHarness>(); }
 void HwyMasksAndSelect() { RunMasksAndSelect<HwyHarness>(); }
 
+void ScalarF64BitcastsSignAndSelect() {
+  RunF64BitcastsSignAndSelect<ScalarHarness>();
+}
+void HwyF64BitcastsSignAndSelect() {
+  RunF64BitcastsSignAndSelect<HwyHarness>();
+}
+
+void ScalarF64ArithmeticAndRounding() {
+  RunF64ArithmeticAndRounding<ScalarHarness>();
+}
+void HwyF64ArithmeticAndRounding() {
+  RunF64ArithmeticAndRounding<HwyHarness>();
+}
+
+void ScalarF64Comparisons() { RunF64Comparisons<ScalarHarness>(); }
+void HwyF64Comparisons() { RunF64Comparisons<HwyHarness>(); }
+
 }  // namespace HWY_NAMESPACE
 }  // namespace jax::numerics_verified
 HWY_AFTER_NAMESPACE();
@@ -756,6 +1044,12 @@ HWY_EXPORT(ScalarComparisons);
 HWY_EXPORT(HwyComparisons);
 HWY_EXPORT(ScalarMasksAndSelect);
 HWY_EXPORT(HwyMasksAndSelect);
+HWY_EXPORT(ScalarF64BitcastsSignAndSelect);
+HWY_EXPORT(HwyF64BitcastsSignAndSelect);
+HWY_EXPORT(ScalarF64ArithmeticAndRounding);
+HWY_EXPORT(HwyF64ArithmeticAndRounding);
+HWY_EXPORT(ScalarF64Comparisons);
+HWY_EXPORT(HwyF64Comparisons);
 
 struct LaneParam {
   bool is_scalar;
@@ -850,6 +1144,29 @@ TEST_P(LaneTest, Comparisons) {
 TEST_P(LaneTest, MasksAndSelect) {
   RunForParam([] { HWY_DYNAMIC_DISPATCH(ScalarMasksAndSelect)(); },
               [] { HWY_DYNAMIC_DISPATCH(HwyMasksAndSelect)(); });
+}
+
+// Tests exact f64 bit-casts, sign-bit ops, and Select including -0.0 and NaNs.
+TEST_P(LaneTest, F64BitcastsSignAndSelect) {
+  RunForParam([] { HWY_DYNAMIC_DISPATCH(ScalarF64BitcastsSignAndSelect)(); },
+              [] { HWY_DYNAMIC_DISPATCH(HwyF64BitcastsSignAndSelect)(); });
+}
+
+// Tests IEEE-754 RNE f64 arithmetic, NaNs, and fused vs unfused FmaF64.
+TEST_P(LaneTest, F64ArithmeticAndRounding) {
+  RunForParam([] { HWY_DYNAMIC_DISPATCH(ScalarF64ArithmeticAndRounding)(); },
+              [] { HWY_DYNAMIC_DISPATCH(HwyF64ArithmeticAndRounding)(); });
+}
+
+// Tests ordered f64 comparisons, signed-zero equality, and unordered NaNs.
+TEST_P(LaneTest, F64Comparisons) {
+  RunForParam([] { HWY_DYNAMIC_DISPATCH(ScalarF64Comparisons)(); },
+              [] { HWY_DYNAMIC_DISPATCH(HwyF64Comparisons)(); });
+}
+
+// Tests that the default FP environment uses IEEE-754 RNE without FTZ/DAZ.
+TEST(FpEnvironmentTest, DefaultIsIeee754RneNoFtz) {
+  EXPECT_EQ(CheckFpEnvironment(), nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllLanes, LaneTest,
