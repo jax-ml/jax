@@ -1939,6 +1939,33 @@ class MpmdTest(PallasSCTest):
     total_mismatches = int(np.sum(mismatches[:, 0]))
     np.testing.assert_equal(total_mismatches, 0)
 
+  def test_scv_unqualified_semaphore_output(self):
+    scv_mesh = from_core_type(SCV)
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32)
+
+    @jax.jit
+    def run(x):
+      @pl.kernel(mesh=scv_mesh, out_type=pltpu.SemaphoreType.REGULAR(()))
+      def produce_sem(sem_ref):
+        pl.semaphore_signal(sem_ref, 1)
+
+      sem_ref = jax.new_ref(produce_sem(), memory_space=pltpu.SEMAPHORE)
+
+      @pl.kernel(
+          mesh=scv_mesh,
+          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+          scratch_types=[pltpu.VMEM.like(x)],
+      )
+      def consume_sem(x_ref, semaphore_ref, out_ref, vmem_ref):
+        pl.semaphore_wait(semaphore_ref, 1)
+        pltpu.sync_copy(x_ref, vmem_ref)
+        vmem_ref[...] += 1
+        pltpu.sync_copy(vmem_ref, out_ref)
+
+      return consume_sem(x, sem_ref)
+
+    np.testing.assert_array_equal(run(x), x + 1)
+
 
 @dataclasses.dataclass(frozen=True)
 class WeirdTuple:

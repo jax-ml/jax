@@ -68,44 +68,23 @@ def _get_memory_space_from_aval(
   match ms:
     case tpu_core.MemorySpace.HBM:
       return tpu_custom_call.MemorySpace.HBM
-    case tpu_core.MemorySpace.VMEM:
-      match kernel_type:
-        case tpu_core.CoreType.TC:
-          return tpu_custom_call.MemorySpace.VMEM
-        case tpu_core.CoreType.SC_VECTOR_SUBCORE:
-          return tpu_custom_call.MemorySpace.SC_VECTOR_VMEM
-        case _:
-          raise ValueError(f"Invalid kernel type for VMEM: {kernel_type}")
-    case tpu_core.MemorySpace.SMEM:
-      match kernel_type:
-        case tpu_core.CoreType.SC_SCALAR_SUBCORE:
-          return tpu_custom_call.MemorySpace.SC_SCALAR_SMEM
-        case tpu_core.CoreType.SC_VECTOR_SUBCORE:
-          return tpu_custom_call.MemorySpace.SC_VECTOR_SMEM
-        case tpu_core.CoreType.TC:
-          return tpu_custom_call.MemorySpace.SMEM
-        case _:
-          raise ValueError(f"Invalid kernel type for SMEM: {kernel_type}")
-    case tpu_core.MemorySpace.SEMAPHORE:
-      match kernel_type:
-        case tpu_core.CoreType.SC_SCALAR_SUBCORE:
-          return tpu_custom_call.MemorySpace.SC_SCALAR_SEMAPHORE_MEM
-        case tpu_core.CoreType.TC:
-          return tpu_custom_call.MemorySpace.SEMAPHORE_MEM
-        case _:
-          raise ValueError(f"Invalid kernel type for semaphore: {kernel_type}")
     case jax_core.MemorySpace.Host:
       return tpu_custom_call.MemorySpace.HOST
-    case pallas_core.CoreMemorySpace(tpu_core.MemorySpace.VMEM, mesh):
-      match mesh.core_type:
+  if isinstance(ms, pallas_core.CoreMemorySpace):
+    ms, core_type = ms.memory_space, ms.mesh.core_type
+  else:
+    core_type = kernel_type
+  match ms:
+    case tpu_core.MemorySpace.VMEM:
+      match core_type:
         case tpu_core.CoreType.TC:
           return tpu_custom_call.MemorySpace.VMEM
         case tpu_core.CoreType.SC_VECTOR_SUBCORE:
           return tpu_custom_call.MemorySpace.SC_VECTOR_VMEM
         case _:
-          raise ValueError(f"Invalid core type for VMEM: {mesh.core_type}")
-    case pallas_core.CoreMemorySpace(tpu_core.MemorySpace.SMEM, mesh):
-      match mesh.core_type:
+          raise ValueError(f"Invalid core type for VMEM: {core_type}")
+    case tpu_core.MemorySpace.SMEM:
+      match core_type:
         case tpu_core.CoreType.SC_SCALAR_SUBCORE:
           return tpu_custom_call.MemorySpace.SC_SCALAR_SMEM
         case tpu_core.CoreType.SC_VECTOR_SUBCORE:
@@ -113,9 +92,9 @@ def _get_memory_space_from_aval(
         case tpu_core.CoreType.TC:
           return tpu_custom_call.MemorySpace.SMEM
         case _:
-          raise ValueError(f"Invalid core type for SMEM: {mesh.core_type}")
-    case pallas_core.CoreMemorySpace(tpu_core.MemorySpace.SEMAPHORE, mesh):
-      match mesh.core_type:
+          raise ValueError(f"Invalid core type for SMEM: {core_type}")
+    case tpu_core.MemorySpace.SEMAPHORE:
+      match core_type:
         case tpu_core.CoreType.SC_SCALAR_SUBCORE:
           return tpu_custom_call.MemorySpace.SC_SCALAR_SEMAPHORE_MEM
         case tpu_core.CoreType.SC_VECTOR_SUBCORE:
@@ -123,12 +102,10 @@ def _get_memory_space_from_aval(
         case tpu_core.CoreType.TC:
           return tpu_custom_call.MemorySpace.SEMAPHORE_MEM
         case _:
-          raise ValueError(
-              f"Invalid core type for semaphore: {mesh.core_type}"
-          )
+          raise ValueError(f"Invalid core type for semaphore: {core_type}")
     case _:
-      pass
-  return None
+      # Uncolored spaces (including VMEM_SHARED, which has no HLO color yet).
+      return None
 
 
 def _get_memory_spaces_from_avals(
