@@ -170,12 +170,7 @@ def _qdwh(x, m, n, is_hermitian, max_iterations, eps):
 
   def iteration(k, state, update_fn, coefs, test_convergence):
     u, _ = state
-
-    if coefs is None:
-      # As l → 1, the coefficients a, b, c → 3, 1, 3, which is Halley's method.
-      params = get_chol_params(3, 1, 3)
-    else:
-      params = lax.dynamic_index_in_dim(coefs, k, keepdims=False)
+    params = lax.dynamic_index_in_dim(coefs, k, keepdims=False)
 
     u_prev = u
     u = update_fn(u, m, n, params)
@@ -196,33 +191,39 @@ def _qdwh(x, m, n, is_hermitian, max_iterations, eps):
     body = functools.partial(iteration, coefs=coefs, **kwargs)
     return lax.fori_loop(0, len(coefs), body, (u, not_converged))
 
-  u, _ = iterate(
+  u, is_not_converged = iterate(
       u, coefs=qr_coefs, update_fn=_use_qr, test_convergence=False
   )
-  u, is_not_converged = iterate(
-      u, coefs=chol_coefs, update_fn=_use_cholesky, test_convergence=True
+
+  # Run the precomputed Cholesky steps and, if u has not yet converged,
+  # continue with Halley's method (as l → 1, a, b, c → 3, 1, 3) in one loop so
+  # XLA only compiles a single Cholesky body.
+  num_qr = len(qr_coefs)
+  num_chol = len(chol_coefs)
+  all_chol_coefs = jnp.array(
+      chol_coefs + [get_chol_params(3, 1, 3)], dtype=x.dtype
   )
 
-  # If l has converged but u still has not, continue with Halley's method
-  # (coef = None) until convergence.
   def cond_fun(state):
     k, _, is_not_converged = state
-    return jnp.logical_and(is_not_converged, k < max_iterations)
+    return jnp.logical_or(
+        k < num_qr + num_chol,
+        jnp.logical_and(is_not_converged, k < max_iterations),
+    )
 
   def body_fun(state):
     k, u, is_not_converged = state
     u, is_not_converged = iteration(
-        k,
+        jnp.minimum(k - num_qr, num_chol),
         (u, is_not_converged),
-        coefs=None,
+        coefs=all_chol_coefs,
         update_fn=_use_cholesky,
         test_convergence=True,
     )
     return k + 1, u, is_not_converged
 
-  k = len(qr_coefs) + len(chol_coefs)
   num_iters, u, is_not_converged = lax.while_loop(
-      cond_fun, body_fun, (k, u, is_not_converged)
+      cond_fun, body_fun, (num_qr, u, is_not_converged)
   )
 
   # Applies Newton-Schulz refinement for better accuracy.

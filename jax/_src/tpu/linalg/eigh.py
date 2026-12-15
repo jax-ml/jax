@@ -127,7 +127,7 @@ def _update_slice(operand, update, start_indices, update_dims):
   return lax.slice(operand, [0] * operand.ndim, operand_shape)
 
 
-def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
+def _projector_subspace(P, H, n, rank, maxiter=2):
   """Decomposes the `n x n` rank `rank` Hermitian projector `P` into
 
   an `n x rank` isometry `V_minus` such that `P = V_minus @ V_minus.conj().T`
@@ -145,7 +145,6 @@ def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
     n: the true (dynamic) shape of `P`.
     rank: Rank of `P`.
     maxiter: Maximum number of iterations.
-    swap: If true, the two outputs spaces are swapped.
 
   Returns:
     V_minus, V_plus: Isometries into the eigenspaces described in the docstring.
@@ -164,8 +163,12 @@ def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
   H_norm = jnp_linalg.norm(H)
   thresh = 10.0 * float(dtypes.finfo(X.dtype).eps) * H_norm
 
-  # First iteration skips the matmul.
-  def body_f_after_matmul(X):
+  def body_f(args):
+    V1, _, j, _ = args
+    # First iteration skips the matmul (V1 holds the initial guess X).
+    X = lax.cond(
+        j == 0, lambda v: v, lambda v: tensor_contractions.dot(P, v), V1
+    )
     Q, _ = jnp_linalg.qr(X, mode="complete")
     # V1 = Q[:, :rank]
     # V2 = Q[:, rank:]
@@ -176,27 +179,19 @@ def _projector_subspace(P, H, n, rank, maxiter=2, swap=False):
     error_matrix = tensor_contractions.dot(V2.conj().T, H)
     error_matrix = tensor_contractions.dot(error_matrix, V1)
     error = jnp_linalg.norm(error_matrix)
-    return V1, V2, error
+    return V1, V2, j + 1, error
 
   def cond_f(args):
     _, _, j, error = args
     still_counting = j < maxiter
     unconverged = error > thresh
-    return ufuncs.logical_and(still_counting, unconverged)[0]
+    return (j == 0) | ufuncs.logical_and(still_counting, unconverged)
 
-  def body_f(args):
-    V1, _, j, _ = args
-    X = tensor_contractions.dot(P, V1)
-    V1, V2, error = body_f_after_matmul(X)
-    return V1, V2, j + 1, error
-
-  V1, V2, error = body_f_after_matmul(X)
-  one = jnp.ones(1, dtype=np.int32)
-  V1, V2, _, error = lax.while_loop(cond_f, body_f, (V1, V2, one, error))
-  if swap:
-    return V2, V1, error
-  else:
-    return V1, V2, error
+  init = (
+      X, lax.full_like(X, 0), jnp.array(0, np.int32), lax.full_like(H_norm, 0)
+  )
+  V1, V2, _, error = lax.while_loop(cond_f, body_f, init)
+  return V1, V2, error
 
 
 def split_spectrum(H, n, split_point, V0=None):
@@ -238,11 +233,11 @@ def split_spectrum(H, n, split_point, V0=None):
   # the subspace iteration involves computing the QR decomposition of a
   # matrix of size n x rank.
   swap = rank_plus < rank_minus
-  V_minus, V_plus, error = lax.cond(
-      swap,
-      lambda: _projector_subspace(P_plus, H, n, rank_plus, swap=True),
-      lambda: _projector_subspace(P_minus, H, n, rank_minus, swap=False),
-  )
+  P = jnp.where(swap, P_plus, P_minus)
+  rank = jnp.where(swap, rank_plus, rank_minus)
+  V1, V2, error = _projector_subspace(P, H, n, rank)
+  V_minus = jnp.where(swap, V2, V1)
+  V_plus = jnp.where(swap, V1, V2)
   H_minus = (V_minus.conj().T @ H) @ V_minus
   H_plus = (V_plus.conj().T @ H) @ V_plus
   if V0 is not None:
