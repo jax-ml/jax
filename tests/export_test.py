@@ -2607,6 +2607,30 @@ class JaxExportTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(Exception, expect_error):
       _ = get_exported(jax.jit(f_jax))(jax.ShapeDtypeStruct((3, 4), x.dtype))
 
+  def test_export_side_effects(self):
+    try:
+      from jax import pallas as pl
+      from jax.pallas import tpu as pltpu
+    except ImportError:
+      self.skipTest("Pallas TPU is not available")
+    x_spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    inner = jax.jit(
+        pl.pallas_call(
+            kernel,
+            out_shape=x_spec,
+            compiler_params=pltpu.CompilerParams(has_side_effects=True),
+        )
+    )
+    exp = get_exported(
+        jax.jit(lambda z: (inner(z), z * 2)[1]), platforms=["tpu"]
+    )(x_spec)
+    self.assertEqual(exp.unordered_effects, (effects.custom_call_side_effect,))
+    self.assertEqual(exp.mlir_module().count("tpu_custom_call"), 1)
+
   # On tpu ragged_dot does not zero out the output, hence in the case `sum
   # (group_sizes) < m`, the rows that are not routed to any experts remain
   # uninitialized. For that reason `group_sizes` sum up to `m` for all test

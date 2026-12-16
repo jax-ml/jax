@@ -1897,6 +1897,16 @@ kernel_local_effects.add_type(checkify.ErrorEffect)
 kernel_local_effects.add_type(CommsEffect)
 
 
+def has_side_effects(compiler_params: Any) -> bool:
+  if (getattr(compiler_params, "profile_space", 0) or 0) > 0:
+    return True
+  side_effects = getattr(compiler_params, "has_side_effects", False)
+  if isinstance(side_effects, bool):
+    return side_effects
+  from jax._src.pallas.mosaic import core as tpu_core  # pyrefly: ignore[missing-import]
+  return side_effects is tpu_core.SideEffectType.SIDE_EFFECTING
+
+
 def get_interpret_effects(interpret: Any) -> Set[effects.Effect]:
   if (mosaic_tpu_interpret is not None
       and isinstance(interpret, mosaic_tpu_interpret.InterpretParams)):

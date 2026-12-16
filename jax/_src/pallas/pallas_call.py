@@ -15,7 +15,7 @@
 """Module for calling pallas functions from JAX."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from functools import partial
 import math
@@ -97,7 +97,9 @@ def _pallas_call_abstract_eval(
 ):
   del params  # Unused.
 
-  effs: Set[jax_core.Effect] = {*pallas_core.get_interpret_effects(interpret)}
+  effs: set[jax_core.Effect] = {*pallas_core.get_interpret_effects(interpret)}
+  if pallas_core.has_side_effects(compiler_params):
+    effs.add(effects.custom_call_side_effect)
 
   # closed-over refs and dynamic grid bounds aren't reflected in
   # input_output_aliases, though they are present in `avals`, so split them off
@@ -794,17 +796,9 @@ def _pallas_call_dce_rule(
   if (not any(used_outs) and
       not any(live for x, live in zip(eqn.invars, live_ins)
               if isinstance(x.aval, state.AbstractRef)) and
-      not pe.has_effects(eqn, live_ins) and
-      not _has_side_effects(eqn.params['compiler_params'])):
+      not pe.has_effects(eqn, live_ins)):
     return [False] * len(eqn.invars), None
   return [True] * len(eqn.invars), eqn
-
-def _has_side_effects(compiler_params) -> bool:
-  side_effects = getattr(compiler_params, 'has_side_effects', False)
-  if isinstance(side_effects, bool):
-    return side_effects
-  from jax._src.pallas.mosaic import core as tpu_core  # pyrefly: ignore[missing-import]
-  return side_effects is tpu_core.SideEffectType.SIDE_EFFECTING
 
 pe.dce_rules[pallas_call_p] = _pallas_call_dce_rule
 

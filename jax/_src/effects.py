@@ -62,6 +62,17 @@ class Effect:
   """A generic side-effect."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class CustomCallSideEffect(Effect):
+  """An unordered side-effect for custom calls that must not be DCE'd."""
+
+  def __str__(self) -> str:
+    return "CustomCallSideEffect"
+
+
+custom_call_side_effect = CustomCallSideEffect()
+
+
 @functools.total_ordering
 @dataclasses.dataclass(eq=True, frozen=True, slots=True)
 class ErrorEffect(Effect):
@@ -150,3 +161,9 @@ custom_derivatives_allowed_effects.add_type(ErrorEffect)
 remat_allowed_effects.add_type(ErrorEffect)
 
 partial_eval_kept_effects: EffectTypeSet = EffectTypeSet()
+
+lowerable_effects.add_type(CustomCallSideEffect)
+control_flow_allowed_effects.add_type(CustomCallSideEffect)
+custom_derivatives_allowed_effects.add_type(CustomCallSideEffect)
+remat_allowed_effects.add_type(CustomCallSideEffect)
+partial_eval_kept_effects.add_type(CustomCallSideEffect)

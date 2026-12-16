@@ -99,9 +99,11 @@ def _mpmd_map_abstract_eval(
     meshes,
     **params,
 ):
-  del params, compiler_params  # Unused.
+  del params  # Unused.
 
   effs = {*pallas_core.get_interpret_effects(interpret)}
+  if pallas_core.has_side_effects(compiler_params):
+    effs.add(effects.custom_call_side_effect)
   all_mesh_axis_names = {
       eff.name
       for jaxpr in jaxprs

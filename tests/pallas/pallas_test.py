@@ -972,6 +972,138 @@ class PallasCallDCETest(jtu.JaxTestCase):
         f = lambda x: (self.add_one(x, compiler_params=params), x)[1]
         self.assertEqual(self.num_pallas_calls_after_dce(f, x), expected)
 
+  def test_dce_has_side_effects_nested_jit(self):
+    if not pltpu:
+      self.skipTest("Pallas TPU is not available")
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    def count_after_dce(f, *args, prim="jit"):
+      jaxpr = jax.make_jaxpr(f)(*args).jaxpr
+      dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+      return sum(e.primitive.name == prim for e in dced.eqns)
+
+    def count_tpu_calls(f, *args):
+      return (
+          jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+          .count("tpu_custom_call")
+      )
+
+    for has_side_effects, expected in [
+        (False, 0), (True, 1),
+        (pltpu.SideEffectType.PURE, 0),
+        (pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING, 0),
+        (pltpu.SideEffectType.SIDE_EFFECTING, 1)]:
+      params = pltpu.CompilerParams(has_side_effects=has_side_effects)
+      call = pl.pallas_call(kernel, out_shape=x, compiler_params=params)
+      inner_jit = jax.jit(call)
+      inner_pl_kernel = jax.jit(
+          pl.kernel(
+              pltpu.sync_copy,
+              out_type=x,
+              mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=1),
+              compiler_params=params,
+          )
+      )
+      with self.subTest(has_side_effects=has_side_effects):
+        outer_jit = lambda z: (inner_jit(z), z * 2)[1]
+        self.assertEqual(count_after_dce(outer_jit, x), expected)
+        self.assertEqual(count_tpu_calls(outer_jit, x), expected)
+
+        outer_mpmd = lambda z: (inner_pl_kernel(z), z * 2)[1]
+        self.assertEqual(count_after_dce(outer_mpmd, x), expected)
+        if jtu.is_device_tpu():
+          self.assertEqual(count_tpu_calls(outer_mpmd, x), expected)
+
+        scan_fn = lambda z: (
+            lax.scan(lambda c, _: (call(c), None), z, None, length=2), z * 2
+        )[1]
+        self.assertEqual(count_tpu_calls(scan_fn, x), expected)
+
+        cond_fn = lambda p, z: (lax.cond(p, call, lambda y: y, z), z * 2)[1]
+        self.assertEqual(
+            count_tpu_calls(cond_fn, jax.ShapeDtypeStruct((), jnp.bool_), x),
+            expected,
+        )
+
+  def test_dce_has_side_effects_transforms(self):
+    if not pltpu:
+      self.skipTest("Pallas TPU is not available")
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    bx = jax.ShapeDtypeStruct((4, 8, 128), jnp.float32)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    params = pltpu.CompilerParams(has_side_effects=True)
+    inner = jax.jit(pl.pallas_call(kernel, out_shape=x, compiler_params=params))
+
+    for name, f, args in [
+        ("vmap", lambda z: (jax.vmap(inner)(z), z * 2)[1], (bx,)),
+        ("jvp", lambda z: jax.jvp(lambda w: (inner(w), w * 2)[1], (z,), (z,)),
+         (x,)),
+        ("grad", jax.grad(lambda a, b: (inner(b), jnp.sum(a * 2))[1]), (x, x)),
+        ("remat", lambda z: (jax.checkpoint(lambda w: (inner(w), w * 2)[1])(z),
+                             z * 2)[1], (x,)),
+    ]:
+      with self.subTest(transform=name):
+        text = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+        self.assertEqual(text.count("tpu_custom_call"), 1)
+
+  def test_dce_tpu_custom_call_side_effects(self):
+    if not pltpu:
+      self.skipTest("Pallas TPU is not available")
+    from jax._src import tpu_custom_call
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    for tpu_se, expected in [
+        (tpu_custom_call.TpuSideEffectType.PURE, 0),
+        (tpu_custom_call.TpuSideEffectType.DATAFLOW_SIDE_EFFECTING, 0),
+        (tpu_custom_call.TpuSideEffectType.SIDE_EFFECTING, 1),
+    ]:
+      with self.subTest(tpu_custom_call_se=tpu_se):
+        @jax.jit
+        def inner_tcc(z):
+          return tpu_custom_call.tpu_custom_call_p.bind(
+              z, config=None, has_side_effects=tpu_se, kernel_name="test",
+              out_avals=(jax_core.ShapedArray(x.shape, x.dtype),),
+              input_output_aliases=(), metadata=None,
+          )[0]
+        jaxpr = jax.make_jaxpr(lambda z: (inner_tcc(z), z)[1])(x).jaxpr
+        dced, _ = pe.dce_jaxpr(jaxpr, [True])
+        self.assertLen([e for e in dced.eqns if e.primitive.name == "jit"],
+                       expected)
+
+  def test_dce_profile_space_nested_jit(self):
+    if not plmgpu:
+      self.skipTest("Pallas Mosaic GPU is not available")
+    x = jax.ShapeDtypeStruct((8, 16), jnp.float32)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    for profile_space, profile_dir, expected in [
+        (0, "", 0), (1, self.create_tempdir().full_path, 1),
+    ]:
+      params = plmgpu.CompilerParams(
+          profile_space=profile_space, profile_dir=profile_dir
+      )
+      for name, call in [
+          ("pallas_call",
+           pl.pallas_call(kernel, out_shape=x, compiler_params=params)),
+          ("pl.kernel",
+           pl.kernel(kernel, out_type=x, mesh=plmgpu.Mesh(),
+                     compiler_params=params)),
+      ]:
+        with self.subTest(profile_space=profile_space, api=name):
+          inner = jax.jit(call)
+          jaxpr = jax.make_jaxpr(lambda v: (inner(v), v * 2)[1])(x).jaxpr
+          dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+          self.assertLen(
+              [e for e in dced.eqns if e.primitive.name == "jit"], expected
+          )
+
   @parameterized.parameters([False, True])
   def test_dce_closed_over_ref(self, read_ref):
     def f(x):
