@@ -3903,7 +3903,7 @@ mlir.register_lowering(
 core.collective_rules[scatter_max_p] = _scatter_collective_rule
 
 
-def _real_dtype(dtype): return np.finfo(dtype).dtype
+def _real_dtype(dtype): return dtypes.finfo(dtype).dtype
 
 
 def _scatter_addsub_lower_gpu(

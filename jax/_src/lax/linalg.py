@@ -2663,7 +2663,7 @@ def _svd_gpu_sub_lowering(ctx, operand, *, full_matrices, compute_uv,
     vt = hlo.transpose(
         vt,
         mlir.dense_int_array(tuple(range(nb)) + (nb + 1, nb)))
-    if np.issubdtype(operand_aval.dtype, np.complexfloating):
+    if dtypes.issubdtype(operand_aval.dtype, np.complexfloating):
       vt = hlo.complex(hlo.real(vt), hlo.negate(hlo.imag(vt)))
     if not full_matrices and not econ:
       nd = len(operand_aval.shape)

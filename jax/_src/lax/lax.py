@@ -837,6 +837,7 @@ def real(x: ArrayLike) -> Array:
 
   Returns:
     Array of the same shape as ``x`` containing its real part. Will have dtype
+    bfloat16 if ``x.dtype == bcomplex32``, float16 if ``x.dtype == complex32``,
     float32 if ``x.dtype == complex64``, or float64 if ``x.dtype == complex128``.
 
   See also:
@@ -859,6 +860,7 @@ def imag(x: ArrayLike) -> Array:
 
   Returns:
     Array of the same shape as ``x`` containing its imaginary part. Will have dtype
+    bfloat16 if ``x.dtype == bcomplex32``, float16 if ``x.dtype == complex32``,
     float32 if ``x.dtype == complex64``, or float64 if ``x.dtype == complex128``.
 
   See also:
@@ -883,8 +885,9 @@ def complex(x: ArrayLike, y: ArrayLike) -> Array:
 
   Returns:
     The complex array with the real part given by ``x``, and the imaginary
-    part given by ``y``. For inputs of dtype float32 or float64, the result
-    will have dtype complex64 or complex128 respectively.
+    part given by ``y``. For inputs of dtype bfloat16, float16, float32, or
+    float64, the result will have dtype bcomplex32, complex32, complex64, or
+    complex128 respectively.
 
   See also:
     - :func:`jax.lax.real`: elementwise extract real part.
@@ -904,10 +907,13 @@ def conj(x: ArrayLike) -> Array:
   and  `stablehlo.complex`_.
 
   Args:
-    x: input array. Must have complex dtype.
+    x: input array. Must have complex or floating-point dtype (``bfloat16``,
+      ``float16``, ``float32``, ``float64``, ``bcomplex32``, ``complex32``,
+      ``complex64``, or ``complex128``).
 
   Returns:
-    Array of the same shape and dtype as ``x`` containing its complex conjugate.
+    Array of the same shape as ``x`` containing its complex conjugate. Real
+    inputs are promoted to their corresponding complex dtype.
 
   See also:
     - :func:`jax.lax.complex`: elementwise construct complex number.
@@ -5167,7 +5173,10 @@ for t in itertools.chain(
 
 _fixed_dtype = \
     lambda dtype: lambda *args, **kwargs: np.dtype(dtype)
-_complex_basetype = lambda dtype, **kwargs: np.abs(np.zeros((), dtype)).dtype
+def _complex_basetype(dtype, **kwargs):
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return dtypes.finfo(dtype).dtype
+  return np.dtype(dtype)
 
 _strip_weak_type = lambda *args, **_: False
 
@@ -5505,7 +5514,7 @@ def _unary_with_accuracy_pp_rule(eqn, context, settings):
 
 _float = {np.floating}
 _complex = {np.complexfloating}
-_complex_elem_types = {np.float32, np.float64}
+_complex_elem_types = {np.float16, dtypes.bfloat16, np.float32, np.float64}
 _int = {np.integer}
 _bool = {np.bool_}
 _signedint = {np.signedinteger}
@@ -5627,7 +5636,7 @@ def _log2_lower(ctx, x, accuracy):
   if ctx.is_forward_compat():
     x_aval, = ctx.avals_in
     log_x = hlo.log(x, result_accuracy=accuracy_attr(accuracy))
-    if np.issubdtype(x_aval.dtype, np.complexfloating):
+    if dtypes.issubdtype(x_aval.dtype, np.complexfloating):
       re = hlo.real(log_x)
       im = hlo.imag(log_x)
       real_dtype = _real_dtype(x_aval.dtype)
@@ -5995,8 +6004,18 @@ def _complex_transpose_rule(t, x, y):
     else:
       return [None, _unbroadcast(y.aval, imag(neg(t)))]
 
+_REAL_TO_COMPLEX_DTYPE: dict[type, np.dtype] = {
+    dtypes.bfloat16: dtypes._bcomplex32_dtype,
+    np.float16: dtypes._complex32_dtype,
+    np.float32: np.dtype(np.complex64),
+    np.float64: np.dtype(np.complex128),
+}
+
 def _complex_dtype(dtype, *args, **kwargs):
-  return (np.zeros((), dtype) + np.zeros((), np.complex64)).dtype
+  dtype = np.dtype(getattr(dtype, 'dtype', dtype))
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return dtype
+  return _REAL_TO_COMPLEX_DTYPE[dtype.type]
 complex_p = naryop(_complex_dtype, [_complex_elem_types, _complex_elem_types],
                   'complex')
 ad.deflinear2(complex_p, _complex_transpose_rule)
@@ -7113,7 +7132,7 @@ pe.const_fold_rules[convert_element_type_p] = _convert_elt_type_folding_rule
 pe.forwarding_rules[convert_element_type_p] = _convert_elt_type_fwd_rule
 core.pp_eqn_rules[convert_element_type_p] = _convert_elt_type_pp_rule
 
-def _real_dtype(dtype): return np.finfo(dtype).dtype
+def _real_dtype(dtype): return dtypes.finfo(dtype).dtype
 
 def _convert_element_type_lower(ctx, operand, *, new_dtype, weak_type,
                                 sharding):

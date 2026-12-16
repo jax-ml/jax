@@ -3080,7 +3080,7 @@ def _is_supported_cumred(inp, axis, reverse):
       and inp.shape[axis] > 0
       and inp.sharding.spec[axis] is None
       and inp.dtype != np.bool_
-      and not np.issubdtype(inp.dtype, np.complexfloating)
+      and not dtypes.issubdtype(inp.dtype, np.complexfloating)
   )
 
 def _cumred_gpu_lowering(

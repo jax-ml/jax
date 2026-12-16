@@ -1478,5 +1478,192 @@ class TestPromotionTables(jtu.JaxTestCase):
     self.assertEqual(x.shape, (64,))
 
 
+class CustomComplexTest(jtu.JaxTestCase):
+
+  def _skip_if_stablehlo_too_old(self):
+    # Also checks jaxlib's own StableHLO, since CPU reports no plugin version.
+    required = '1.27.0'
+    if not jtu.stablehlo_version_at_least(required) or (
+        mlir.hlo.get_smaller_version(
+            mlir.hlo.get_current_version(), required
+        )
+        != required
+    ):
+      self.skipTest(
+          f'complex32/bcomplex32 lowering requires StableHLO >= {required}'
+      )
+
+  @parameterized.parameters(custom_complex_dtypes)
+  def testCustomComplexPredicates(self, dtype):
+    scalar = dtype.type(1 + 2j)
+    self.assertTrue(jnp.iscomplexobj(scalar))
+    self.assertFalse(jnp.isrealobj(scalar))
+    # List inputs fall back to jnp.asarray; trace to avoid XLA execution.
+    list_results = []
+    jax.make_jaxpr(
+        lambda: list_results.extend([
+            jnp.iscomplexobj([scalar, scalar]),
+            jnp.isrealobj([scalar, scalar]),
+        ])
+    )()
+    self.assertEqual(list_results, [True, False])
+    arr = np.zeros((2,), dtype=dtype)
+    self.assertTrue(jnp.iscomplexobj(arr))
+    self.assertFalse(jnp.isrealobj(arr))
+    sds = jax.ShapeDtypeStruct((2,), dtype)
+    self.assertTrue(jnp.iscomplexobj(sds))
+    self.assertFalse(jnp.isrealobj(sds))
+
+  @parameterized.parameters(
+      (np.dtype(dtypes.complex32), np.dtype(np.float16), 'complex<f16>'),
+      (np.dtype(dtypes.bcomplex32), np.dtype(dtypes.bfloat16), 'complex<bf16>'),
+  )
+  def testCustomComplexConstruction(self, complex_dtype, real_dtype, mlir_ty):
+    r = jax.ShapeDtypeStruct((4,), real_dtype)
+    self.assertEqual(jax.eval_shape(jax.lax.complex, r, r).dtype, complex_dtype)
+
+    # lax.conj on float16/bfloat16 produces complex32/bcomplex32, while
+    # jnp.conj/jnp.real/jnp.imag preserve real dtypes.
+    self.assertEqual(jax.eval_shape(jax.lax.conj, r).dtype, complex_dtype)
+    self.assertEqual(jax.eval_shape(jnp.conj, r).dtype, real_dtype)
+    self.assertEqual(jax.eval_shape(jnp.real, r).dtype, real_dtype)
+    self.assertEqual(jax.eval_shape(jnp.imag, r).dtype, real_dtype)
+
+    self._skip_if_stablehlo_too_old()
+    lowered_complex = jax.jit(jax.lax.complex).lower(r, r).as_text()
+    self.assertIn('stablehlo.complex', lowered_complex)
+    self.assertIn(mlir_ty, lowered_complex)
+
+    lowered_conj = jax.jit(jax.lax.conj).lower(r).as_text()
+    self.assertIn('stablehlo.complex', lowered_conj)
+    self.assertIn(mlir_ty, lowered_conj)
+    jax.jit(lambda x: jax.jvp(jax.lax.conj, (x,), (x,))).lower(r)
+    jax.jit(
+        lambda x, ct: jax.vjp(jax.lax.conj, x)[1](ct)
+    ).lower(r, jax.ShapeDtypeStruct((4,), complex_dtype))
+
+    def roundtrip(re, im):
+      c = jnp.conj(jax.lax.complex(re, im))
+      return jnp.real(c) + jnp.imag(c)
+
+    def vjp_fn(re, im, ct):
+      _, pullback = jax.vjp(roundtrip, re, im)
+      return pullback(ct)
+
+    vjp_lowered = jax.jit(vjp_fn).lower(r, r, r).as_text()
+    self.assertIn(mlir_ty, vjp_lowered)
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), np.dtype(np.float16), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), np.dtype(dtypes.bfloat16), 'complex<bf16>'),
+      ],
+      op_info=[
+          ('lax_real', jax.lax.real, False, 'stablehlo.real'),
+          ('jnp_real', jnp.real, False, 'stablehlo.real'),
+          ('lax_imag', jax.lax.imag, False, 'stablehlo.imag'),
+          ('jnp_imag', jnp.imag, False, 'stablehlo.imag'),
+          ('lax_conj', jax.lax.conj, True, 'stablehlo.complex'),
+          ('jnp_conj', jnp.conj, True, 'stablehlo.complex'),
+          ('lax_abs', jax.lax.abs, False, 'stablehlo.abs'),
+          ('jnp_abs', jnp.abs, False, 'stablehlo.abs'),
+      ],
+  )
+  def testCustomComplexExtractors(self, dtype_info, op_info):
+    complex_dtype, real_dtype, mlir_ty = dtype_info
+    _, fn, returns_complex, expected_hlo_op = op_info
+    expected_dtype = complex_dtype if returns_complex else real_dtype
+    z = jax.ShapeDtypeStruct((4,), complex_dtype)
+    ct = jax.ShapeDtypeStruct((4,), expected_dtype)
+
+    self.assertEqual(jax.eval_shape(fn, z).dtype, expected_dtype)
+    self._skip_if_stablehlo_too_old()
+    lowered = jax.jit(fn).lower(z).as_text()
+    self.assertIn(expected_hlo_op, lowered)
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda x: jax.jvp(fn, (x,), (x,))).lower(z)
+    jax.jit(lambda x, c: jax.vjp(fn, x)[1](c)).lower(z, ct)
+    jax.jit(jax.vmap(fn)).lower(jax.ShapeDtypeStruct((2, 4), complex_dtype))
+
+  @parameterized.parameters(custom_complex_dtypes)
+  def testCustomComplexRfftRejected(self, dtype):
+    z = jax.ShapeDtypeStruct((4,), dtype)
+    with self.assertRaisesRegex(ValueError, 'only real valued inputs'):
+      jax.eval_shape(lambda x: jax.lax.fft(x, 'rfft', (4,)), z)
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+      ],
+      op=[
+          jax.lax.neg,
+          jax.lax.sign,
+          jax.lax.exp,
+          jax.lax.exp2,
+          jax.lax.log,
+          jax.lax.log2,
+          jax.lax.expm1,
+          jax.lax.log1p,
+          jax.lax.sin,
+          jax.lax.cos,
+          jax.lax.tan,
+          jax.lax.sinh,
+          jax.lax.cosh,
+          jax.lax.tanh,
+          jax.lax.sqrt,
+          jax.lax.rsqrt,
+      ],
+  )
+  def testCustomComplexUnaryOpsLowering(self, dtype_info, op):
+    self._skip_if_stablehlo_too_old()
+    dtype, mlir_ty = dtype_info
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    lowered = jax.jit(op).lower(x).as_text()
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda a: jax.jvp(op, (a,), (a,))).lower(x)
+    jax.jit(jax.vmap(op)).lower(jax.ShapeDtypeStruct((2, 4), dtype))
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+      ],
+      op=[
+          jax.lax.add,
+          jax.lax.sub,
+          jax.lax.mul,
+          jax.lax.div,
+          jax.lax.pow,
+      ],
+  )
+  def testCustomComplexBinaryOpsLowering(self, dtype_info, op):
+    self._skip_if_stablehlo_too_old()
+    dtype, mlir_ty = dtype_info
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    lowered = jax.jit(op).lower(x, x).as_text()
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda a, b: jax.jvp(op, (a, b), (a, b))).lower(x, x)
+    jax.jit(jax.vmap(op)).lower(
+        jax.ShapeDtypeStruct((2, 4), dtype),
+        jax.ShapeDtypeStruct((2, 4), dtype),
+    )
+
+  @parameterized.parameters(
+      (np.dtype(dtypes.complex32), 'complex<f16>'),
+      (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+  )
+  def testCustomComplexReductionAndDotLowering(self, dtype, mlir_ty):
+    self._skip_if_stablehlo_too_old()
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    mat = jax.ShapeDtypeStruct((4, 4), dtype)
+    sum_lowered = jax.jit(jnp.sum).lower(x).as_text()
+    self.assertIn(mlir_ty, sum_lowered)
+    dot_lowered = jax.jit(
+        lambda a, b: jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())))
+    ).lower(mat, mat).as_text()
+    self.assertIn(mlir_ty, dot_lowered)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
