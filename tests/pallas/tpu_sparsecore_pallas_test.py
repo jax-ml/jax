@@ -4262,13 +4262,17 @@ class LoweringCacheTest(jtu.JaxTestCase):
         kernel,
         mesh=scv_mesh,
         scratch_types=scratch,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=False, has_side_effects=True
+        ),
     )
     k_true = pl.kernel(
         kernel,
         mesh=scv_mesh,
         scratch_types=scratch,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=True, has_side_effects=True
+        ),
     )
     with self.assertRaisesRegex(
         NotImplementedError,

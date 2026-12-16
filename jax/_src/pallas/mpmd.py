@@ -360,6 +360,10 @@ state_discharge.register_discharge_rule(mpmd_map_p)(_mpmd_map_discharge_rule)
 def _mpmd_map_dce_rule(
     used_outs: list[bool], live_ins: list[bool], eqn: pe.JaxprEqn
 ) -> tuple[list[bool], pe.JaxprEqn | None]:
+  if (not any(used_outs) and
+      not pe.has_effects(eqn, live_ins) and
+      not pallas_call._has_side_effects(eqn.params["compiler_params"])):
+    return [False] * len(eqn.invars), None
   return [True] * len(eqn.invars), eqn
 
 pe.dce_rules[mpmd_map_p] = _mpmd_map_dce_rule

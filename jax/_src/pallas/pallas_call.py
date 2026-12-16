@@ -800,6 +800,8 @@ def _pallas_call_dce_rule(
   return [True] * len(eqn.invars), eqn
 
 def _has_side_effects(compiler_params) -> bool:
+  if (getattr(compiler_params, 'profile_space', 0) or 0) > 0:
+    return True
   side_effects = getattr(compiler_params, 'has_side_effects', False)
   if isinstance(side_effects, bool):
     return side_effects

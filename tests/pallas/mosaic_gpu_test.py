@@ -11992,6 +11992,53 @@ class MosaicGPUDCETest(jtu.JaxTestCase):
         dced, _ = pe.dce_jaxpr(jaxpr, [], live_inputs=False)
         self.assertEqual([e.primitive.name for e in dced.eqns], [prim_name])
 
+  def test_warp_map_kernel_local_effects_prevent_dce(self):
+    barrier = plgpu.Barrier(num_arrivals=1).get_ref_aval()
+
+    def body(barrier_ref):
+      @plgpu.warp_map
+      def _(_):
+        plgpu.barrier_arrive(barrier_ref)
+
+    jaxpr = jax.make_jaxpr(body)(barrier).jaxpr
+    dced, _ = pe.dce_jaxpr(jaxpr, [], live_inputs=False)
+    self.assertEqual(
+        sum(e.primitive.name == "mpmd_map" for e in dced.eqns), 1
+    )
+
+  def test_profile_space_prevents_dce(self):
+    x = jnp.zeros((8, 16), jnp.float32)
+    params = plgpu.CompilerParams(
+        profile_space=1, profile_dir=self.create_tempdir().full_path
+    )
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    for use_pl_kernel, prim_name in [(True, "mpmd_map"), (False, "pallas_call")]:
+      with self.subTest(use_pl_kernel=use_pl_kernel):
+        def f(v):
+          if use_pl_kernel:
+            pl.kernel(
+                kernel,
+                out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+                mesh=plgpu.Mesh(),
+                compiler_params=params,
+            )(v)
+          else:
+            pl.pallas_call(
+                kernel,
+                out_shape=jax.ShapeDtypeStruct(v.shape, v.dtype),
+                compiler_params=params,
+            )(v)
+          return v
+
+        jaxpr = jax.make_jaxpr(f)(x).jaxpr
+        dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+        self.assertEqual(
+            sum(e.primitive.name == prim_name for e in dced.eqns), 1
+        )
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

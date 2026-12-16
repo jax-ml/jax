@@ -56,6 +56,7 @@ from jax.experimental.layout import Layout
 from jax.experimental.layout import with_layout_constraint
 from jax.experimental.mosaic.dialects import tpu
 from jax.experimental.pallas.ops.tpu import example_kernel
+import jax.ad_checkpoint
 import jax.numpy as jnp
 from jax.pallas import tpu as pltpu
 import numpy as np
@@ -8340,6 +8341,163 @@ class PallasCallRefUnionTest(ptu.PallasTPUTest):
             ),
             out_shape=out_shape,
         )()
+
+
+class MpmdMapDCETest(jtu.JaxTestCase):
+
+  def _add_one(self, v, *, compiler_params=None, interpret=False):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...] + 1.0
+
+    return pl.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+        mesh=mesh,
+        interpret=interpret,
+        compiler_params=compiler_params,
+    )(v)
+
+  def _assert_dced_mpmd_count(self, f, arg, expected_count):
+    jaxpr = jax.make_jaxpr(f)(arg).jaxpr
+    dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+    self.assertEqual(
+        sum(e.primitive.name == 'mpmd_map' for e in dced.eqns),
+        expected_count,
+    )
+
+  def test_dce_outputs_and_side_effects(self):
+    x = jnp.ones((8, 128), jnp.float32)
+    self._assert_dced_mpmd_count(lambda v: (self._add_one(v), v)[1], x, 0)
+    self._assert_dced_mpmd_count(self._add_one, x, 1)
+    self._assert_dced_mpmd_count(
+        lambda v: (self._add_one(v, interpret=pltpu.InterpretParams()), v)[1],
+        x,
+        1,
+    )
+    for side_effect, expected in [
+        (False, 0),
+        (True, 1),
+        (pltpu.SideEffectType.PURE, 0),
+        (pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING, 0),
+        (pltpu.SideEffectType.SIDE_EFFECTING, 1),
+    ]:
+      with self.subTest(has_side_effects=side_effect):
+        params = pltpu.CompilerParams(has_side_effects=side_effect)
+        f = lambda v, p=params: (self._add_one(v, compiler_params=p), v)[1]
+        self._assert_dced_mpmd_count(f, x, expected)
+
+  def test_dce_debug_print_kept(self):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      def kernel(x_ref):
+        pl.debug_print('val={}', x_ref[0, 0])
+
+      pl.kernel(kernel, out_type=(), mesh=mesh)(v)
+      return v
+
+    self._assert_dced_mpmd_count(f, x, 1)
+
+  @parameterized.parameters(False, True)
+  def test_dce_closed_over_ref(self, read_ref):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(jnp.zeros_like(v))
+
+      def kernel(x_ref, o_ref):
+        r[...] = x_ref[...] * 2.0
+        o_ref[...] = x_ref[...]
+
+      pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+          mesh=mesh,
+      )(v)
+      return r[...] if read_ref else v
+
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    (eqn,) = [e for e in jaxpr.eqns if e.primitive.name == 'mpmd_map']
+    self.assertTrue(
+        any(isinstance(v.aval, jax.ref.AbstractRef) for v in eqn.invars)
+    )
+    self._assert_dced_mpmd_count(f, x, int(read_ref))
+
+  @parameterized.parameters(False, True)
+  def test_dce_explicit_ref(self, read_ref):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(v)
+
+      def kernel(r_ref):
+        r_ref[...] = r_ref[...] * 2.0
+
+      pl.kernel(kernel, out_type=(), mesh=mesh)(r)
+      return r[...] if read_ref else v
+
+    self._assert_dced_mpmd_count(f, x, int(read_ref))
+
+  def test_dce_read_only_live_ref(self):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(v)
+
+      def kernel(r_ref, o_ref):
+        o_ref[...] = r_ref[...] + 1.0
+
+      pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+          mesh=mesh,
+      )(r)
+      return r[...]
+
+    self._assert_dced_mpmd_count(f, x, 0)
+
+  @parameterized.named_parameters(
+      ('saved_residual', True, 1),
+      ('unsaved_residual', False, 2),
+  )
+  def test_dce_remat_residual(self, save_residual, expected_count):
+    if jax.config.jax_remat3 and not jax.config.jax_custom_vjp3:
+      self.skipTest(
+          'remat3 only rematerializes custom_vjp under jax_custom_vjp3'
+      )
+    x = jnp.ones((8, 128), jnp.float32)
+
+    @jax.custom_vjp
+    def op(v):
+      return self._add_one(v)
+
+    def op_fwd(v):
+      y = self._add_one(v)
+      res = jax.ad_checkpoint.checkpoint_name(y[:1], 'saved_res')
+      return y, (v, res)
+
+    def op_bwd(res, g):
+      v, saved = res
+      return (g * (v + saved),)
+
+    op.defvjp(op_fwd, op_bwd)
+    policy = (
+        jax.checkpoint_policies.save_only_these_names('saved_res')
+        if save_residual
+        else jax.checkpoint_policies.nothing_saveable
+    )
+    loss = lambda v: jnp.sum(jax.remat(op, policy=policy)(v))
+    jaxpr = jax.jit(jax.grad(loss)).trace(x).lojax.jaxpr
+    mpmd_count = sum(
+        e.primitive.name == 'mpmd_map' for e in jtu.iter_eqns(jaxpr)
+    )
+    self.assertEqual(mpmd_count, expected_count)
 
 
 if __name__ == '__main__':
