@@ -59,6 +59,7 @@ pytype_strict_library(
         "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:custom_derivatives",
+        "//jax/_src:flattree",
         "//jax/_src:hijax",
         "//jax/_src:lax",
         "//jax/_src:mesh",

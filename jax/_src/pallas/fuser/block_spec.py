@@ -37,6 +37,7 @@ from jax._src import checkify
 from jax._src import config
 from jax._src import core
 from jax._src import custom_derivatives
+from jax._src import flattree as ft
 from jax._src import hijax
 from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
@@ -3995,9 +3996,10 @@ def _trace_hi_jvp_jaxpr(prim: hijax.CustomJVPTraced, *zeros: bool):
     return [*p_out, *(t for t in t_out if not isinstance(t, ad_util.Zero))]
 
   debug_info = prim.traced.jaxpr.debug_info.with_unknown_names()
-  jvp_jaxpr, _, jvp_consts = pe.trace_to_jaxpr_dynamic(
-      lu.wrap_init(_jvp, debug_info=debug_info), in_avals
+  jvp_jaxpr, _ = pe.trace_to_jaxpr_nocache(
+      _jvp, ft.flatten_args(*in_avals), debug_info
   )
+  jvp_jaxpr, jvp_consts = pe.separate_consts(jvp_jaxpr)
   return jvp_jaxpr, jvp_consts, out_zeros
 
 
