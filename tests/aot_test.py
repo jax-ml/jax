@@ -23,13 +23,14 @@ from jax._src import config
 from jax._src import core
 from jax._src import monitoring
 from jax._src import test_util as jtu
-from jax._src.state.types import AbstractRef
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
+from jax._src.state.types import AbstractRef
 from jax.experimental import topologies
 from jax.experimental.serialize_executable import (
+    _JaxPjrtPickler,
     deserialize_and_load,
     serialize,
-    _JaxPjrtPickler,
 )
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -727,6 +728,35 @@ class JaxAotTest(jtu.JaxTestCase):
     version_bytes = py_exec.get_executable_version()
     self.assertIsInstance(version_bytes, bytes)
     self.assertNotEmpty(version_bytes)
+
+  @unittest.skipIf(jaxlib_extension_version < 540, 'Requires jaxlib >= 540')
+  def test_cache_key_and_load_cached_executable(self):
+    x = jax.device_put(jnp.ones((2, 2), jnp.float32), jax.local_devices()[0])
+    py_exec = jax.jit(lambda x: x + 1).lower(x).compile().runtime_executable()
+    client, key = py_exec.client, py_exec.cache_key
+    devices = xc.DeviceList(tuple(py_exec.local_devices()))
+    if client.runtime_type == 'pjrt_ifrt':
+      self.assertIsNone(key)
+      for kw in (
+          {},
+          dict(compile_options=xc.CompileOptions(), host_callbacks=[]),
+      ):
+        with self.assertRaisesRegex(
+            jax.errors.JaxRuntimeError, 'UNIMPLEMENTED'
+        ):
+          client.load_cached_executable(b'deadbeef01234567', devices, **kw)
+    elif key is not None:
+      self.assertIsInstance(key, bytes)
+      self.assertNotEmpty(key)
+      reloaded = client.load_cached_executable(key, executable_devices=devices)
+      self.assertEqual(reloaded.cache_key, key)
+      (out,) = reloaded.execute_sharded(
+          [x]
+      ).disassemble_into_single_device_arrays()
+      self.assertArraysEqual(np.asarray(out[0]), np.asarray(x + 1))
+      miss = key[:-1] + (b'1' if key[-1:] == b'0' else b'0')
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'NOT_FOUND'):
+        client.load_cached_executable(miss, executable_devices=devices)
 
   @jtu.run_on_devices('tpu')
   def test_tpu_aot_memory_analysis_temp_size(self):
