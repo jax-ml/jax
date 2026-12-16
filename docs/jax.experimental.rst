@@ -23,6 +23,7 @@ Experimental Modules
     jax.experimental.key_reuse
     jax.experimental.mesh_utils
     jax.experimental.multihost_utils
+    jax.experimental.protobuf
     jax.experimental.random
     jax.experimental.serialize_executable
     jax.experimental.sparse
