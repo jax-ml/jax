@@ -1885,6 +1885,7 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     lowered_iota = iota_fn.lower().as_text()
     self.assertIn('sdy.manual_computation', lowered_iota)
     self.assertNotIn('4x6xui64', lowered_iota)
+    self.assertNotIn('0xui', lowered_iota)
 
     @jax.jit
     def f(k):

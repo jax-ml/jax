@@ -1073,7 +1073,10 @@ def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
         _empty_traceback, name_stack=source_info_util.current_name_stack()):
       if prule.in_collective is not None:
         xs = prule.in_collective(*xs)
-      xs = xs[0] if prim is pjit.reshard_p else prim.bind(*xs, **bind_params)
+      if prule.bind_prim:
+        xs = prim.bind(*xs, **bind_params)
+      elif not prim.multiple_results:
+        xs, = xs
       if prule.out_collective is not None:
         xs = prule.out_collective(xs)
     ys = list(xs) if prim.multiple_results else [xs]

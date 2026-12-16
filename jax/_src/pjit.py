@@ -2925,14 +2925,14 @@ def _reshard_collective_rule(
     raise NotImplementedError
 
   if in_s.spec.partitions == out_s.spec.partitions:
-    return core.PartitioningRule()
+    return core.PartitioningRule(bind_prim=False)
 
   steps = _plan_reshard(in_s.spec.partitions, out_s.spec.partitions, mesh)
 
   def in_collective(x):
     return (_apply_reshard_steps(x, steps, mesh),)
 
-  return core.PartitioningRule(in_collective=in_collective)
+  return core.PartitioningRule(in_collective=in_collective, bind_prim=False)
 
 mlir.register_lowering(reshard_p, _reshard_hlo_lowering)
 core.collective_rules[reshard_p] = _reshard_collective_rule

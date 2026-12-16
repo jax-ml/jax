@@ -1328,14 +1328,11 @@ def _iota_2x32_shape_collective_rule(
     return core.PartitioningRule(
         per_shard_params={'shape': shape, 'out_sharding': None})
   local_shape = out_aval.sharding.shard_shape(shape)
-  def out_collective(_):
+  def in_collective():
     shard_indices = [
         None if p is None else parallel.axis_index(p) for p in parts]
     return _per_shard_iota_2x32(local_shape, shape, shard_indices)
-  # Dummy 0-size per-shard op; `out_collective` computes the local counters.
-  return core.PartitioningRule(
-      per_shard_params={'shape': (0,), 'out_sharding': None},
-      out_collective=out_collective)
+  return core.PartitioningRule(in_collective=in_collective, bind_prim=False)
 
 
 mlir.register_lowering(iota_2x32_shape_p, iota_2x32_shape_lowering)

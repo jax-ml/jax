@@ -3620,6 +3620,8 @@ class PartitioningRule:
   in_collective: Callable | None = None
   out_collective: Callable | None = None
   per_shard_params: dict[str, Any] | None = None
+  # If False, the operands after in_collective are already the local results.
+  bind_prim: bool = True
 
 collective_rules: dict[Primitive, Callable[..., Any]] = {}
 noop_partition_primitives: set[Primitive] = set()
