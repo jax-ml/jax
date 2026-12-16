@@ -38,7 +38,6 @@ from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
 from jax._src import jaxpr_util
-from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import op_shardings
 from jax._src import pjit
@@ -1094,14 +1093,14 @@ def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
 
 @weakref_lru_cache
 def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
-  f = lu.wrap_init(partial(partition_eval_jaxpr, jaxpr, jaxpr.consts),
-                   debug_info=jaxpr.debug_info)
+  f = partial(partition_eval_jaxpr, jaxpr, jaxpr.consts)
+  in_avals = ft.flatten_args(*map(_clear_mat, jaxpr.in_avals))
   # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
   # instead of dropping it.
   with (_partitioning_cache.ctx(), config._check_vma(False),
         config.UserContext(config.xla_metadata_context_manager, None)):
-    out, _, consts = pe.trace_to_jaxpr_dynamic(f, map(_clear_mat, jaxpr.in_avals))
-  return core.Jaxpr(out, consts).replace(debug_info=jaxpr.debug_info)
+    out, _ = pe.trace_to_jaxpr_nocache(f, in_avals, jaxpr.debug_info)
+  return out.replace(debug_info=jaxpr.debug_info)
 
 
 partition_fun = mlir.partition_fun

@@ -3695,8 +3695,10 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     with (jtu.count_jit_tracing_cache_miss() as count,
           jtu.collect_lowered_jaxprs() as lowered):
       ir_text = jax.jit(f).lower(x).as_text(debug_info=True)
-    # 1 each for f, layer, remat, sin shard_map, add shard_map.
-    self.assertEqual(count(), 5)
+    # 1 each for f, layer, remat, sin shard_map, add shard_map, plus 3 for
+    # partition_jaxpr tracing f, layer, and remat via trace_to_jaxpr_nocache
+    # (which fires test_event("trace_to_jaxpr"), unlike trace_to_jaxpr_dynamic).
+    self.assertEqual(count(), 8)
     self.assertIn('first', ir_text)
     self.assertIn('second', ir_text)
 
