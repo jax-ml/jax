@@ -124,21 +124,11 @@ class RsqrtGradTest(jtu.JaxTestCase):
 
   @parameterized.named_parameters(*DTYPE_PARAMS)
   def test_rsqrt_grad_accuracy(self, dtype):
-    # grad(rsqrt)(x) is evaluated as -0.5 * (rsqrt(x) / x). When x is small
-    # enough that rsqrt(x) / x overflows finfo.max even though -0.5 * rsqrt(x) / x
-    # is still finite (the top binade [2^emax, 2^(emax+1))), the result
-    # prematurely overflows to -inf (~2^nmant ULPs).
     bounds = [
-        (
-            ["cpu", "gpu"],
-            {
-                bf16: 128.0,
-                f16: 1024.0,
-                f32: 8388608.0,
-                f64: 4503599627370496.0,
-            },
-        ),
-        ("tpu", {bf16: 128.0, f32: 8388608.0}),
+        ("cpu", {bf16: 1.0, f16: 1.5, f32: 2.5, f64: 2.5}),
+        ("gpu", {bf16: 1.0, f16: 1.5, f32: 3.0, f64: 2.0}),
+        ([*TPU_EUPV1, "tpu_v5p"], {f32: 4.5}),
+        (["tpu_v6e", "tpu_7x"], {f32: 3.0}),
     ]
     finfo = jnp.finfo(dtype)
     interesting_points = [

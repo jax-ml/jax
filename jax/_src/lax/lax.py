@@ -6145,7 +6145,7 @@ core.pp_eqn_rules[sqrt_p] = _unary_with_accuracy_pp_rule
 rsqrt_p = standard_unop(_float | _complex, 'rsqrt')
 ad.defjvp2(
     rsqrt_p,
-    lambda g, ans, x, **kwargs: mul(g, mul(_const(x, -0.5), div(ans, x))),
+    lambda g, ans, x, **kwargs: mul(g, div(mul(_const(x, -0.5), ans), x)),
 )
 mlir.register_lowering(rsqrt_p, partial(_nary_lower_hlo, hlo.rsqrt))
 core.pp_eqn_rules[rsqrt_p] = _unary_with_accuracy_pp_rule
