@@ -855,6 +855,10 @@ jax_multiplatform_test(
             "//tests/config:is_tsan": 5,
             "//conditions:default": 1,
         }),
+        "tpu": select({
+            "//tests/config:is_tsan": 4,
+            "//conditions:default": 1,
+        }),
     },
     deps = py_deps([
         "absl/testing",
