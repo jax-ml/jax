@@ -242,6 +242,26 @@ def _mpmd_map_discharge_rule(
         ):
           write_indices.add(write_index)
 
+  # Semaphore-typed AbstractRef inputs must always be returned as aliased
+  # outputs so that the custom call receives the correct memory-space color
+  # (input_memory_space_colors only supports HBM/VMEM/SMEM, not semaphore
+  # spaces).  A used semaphore gains a WriteEffect and is handled above;
+  # an unused one (body does ``del sem_ref``) has no effect and would be
+  # treated as a plain HBM scalar, causing "bytes not a multiple of 32"
+  # on SCS or "non-persistent argument must be in core-local memory" on
+  # mixed TC+SCS kernels.  Include every semaphore ref in write_indices so
+  # it is passed through as an aliased output with the right color.
+  # See https://github.com/jax-ml/jax/issues/43544.
+  for i, aval in enumerate(ctx.in_avals):
+    if (
+        i not in input_output_aliases
+        and i not in write_indices
+        and isinstance(aval, state.AbstractRef)
+        and isinstance(aval.inner_aval, jax_core.ShapedArray)
+        and jnp.issubdtype(aval.inner_aval.dtype, pallas_core.semaphore_dtype)
+    ):
+      write_indices.add(i)
+
   default_memory_space = _default_memory_space(meshes)
   in_memory_spaces = [
       pallas_core.get_memory_space_aval(aval) for aval in ctx.in_avals
