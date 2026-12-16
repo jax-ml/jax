@@ -1025,9 +1025,8 @@ class RoundTripToJaxTest(tf_test_util.JaxToTfTestCase):
 
     self.assertAllClose(f_jax(x), f_rt(x))
     # TODO: clean this up b/191117111: it should fail with a clear error
-    # The following results in a confusing error:
-    # TypeError: tf.Graph captured an external symbolic tensor.
-    with self.assertRaises(TypeError):
+    # The following results in a confusing error that depends on TF internals.
+    with self.assertRaises(Exception):
       _ = jax.grad(f_rt)(x)
 
   def test_call_tf_under_function_context(self):
