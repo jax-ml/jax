@@ -1129,6 +1129,24 @@ jax2tf_default_native_serialization = bool_state(
     )
 )
 
+# TODO(b/593224548): Canonicalize unconditionally and remove this flag by
+# 2027-03-31.
+jax2tf_call_tf_canonicalize_symbol_names = bool_state(
+    name='jax2tf_call_tf_canonicalize_symbol_names',
+    default=bool_env('JAX2TF_CALL_TF_CANONICALIZE_SYMBOL_NAMES', False),
+    help=(
+        'If True, call_tf renames the functions of the lowered TF function '
+        'deterministically (e.g. `layer_1_while_cond_1686285_const_0__.3` -> '
+        '`layer_while_cond_const____0__`). TF names generated '
+        'functions with a process-global counter, so without renaming the '
+        'same jitted function can lower to different symbol names, and '
+        'different compilation cache keys, in different processes. Off by '
+        'default to keep the lowered names unchanged for existing users.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
 jax_serialization_version = int_state(
     name='jax_serialization_version',
     default=int_env('JAX_SERIALIZATION_VERSION', 0),  # We use 0 to detect default.

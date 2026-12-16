@@ -15,7 +15,9 @@
 from collections.abc import Callable
 import contextlib
 from functools import partial
+import importlib
 import os
+import re
 import unittest
 
 from absl import logging
@@ -29,6 +31,7 @@ from jax import numpy as jnp
 from jax._src import config
 from jax._src import dlpack
 from jax._src import test_util as jtu
+from jax._src.interpreters import mlir
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import hlo
 from jax.experimental import jax2tf
@@ -41,6 +44,63 @@ except ImportError:
   tf = None
 
 jax.config.parse_flags_with_absl()
+
+# The `call_tf` module: `jax2tf.call_tf` is the function of the same name. It
+# imports TensorFlow, which this test tolerates missing.
+call_tf_lib = (
+    None
+    if tf is None
+    else importlib.import_module("jax.experimental.jax2tf.call_tf")
+)
+
+_FUNC_NAME_RE = re.compile(r"func\.func (?:public|private) @([\w.]+)\(")
+_CANONICALIZE_MODULE_TEXT = """
+module {
+  func.func public @main() {
+    func.call @while_body_10_grad_12() : () -> ()
+    stablehlo.custom_call @custom_op() {
+      called_computations = [@__inference_my_fn_230]
+    } : () -> ()
+    stablehlo.composite "my.comp" () {
+      decomposition = @"CustomGradient-123"
+    } : () -> ()
+    func.call @xla.sdy.manual_computation_body() : () -> ()
+    func.call @fn.fwd.xla.sdy.manual_computation_body_14() : () -> ()
+    func.call @fn.shmap_body_1() : () -> ()
+    return
+  }
+  func.func private @while_body_10_grad_12() { return }
+  func.func private @unreachable_42() { return }
+  func.func private @__inference_my_fn_230() { return }
+  func.func private @"CustomGradient-123"() { return }
+  func.func private @xla.sdy.manual_computation_body() { return }
+  func.func private @fn.fwd.xla.sdy.manual_computation_body_14() { return }
+  func.func private @fn.shmap_body_1() { return }
+}
+"""
+_CANONICALIZED_MODULE_TEXT = """
+module {
+  func.func public @main() {
+    func.call @while_body_grad__0__() : () -> ()
+    stablehlo.custom_call @custom_op() {
+      called_computations = [@__inference_my_fn__1__]
+    } : () -> ()
+    stablehlo.composite "my.comp" () {
+      decomposition = @CustomGradient__2__
+    } : () -> ()
+    func.call @xla.sdy.manual_computation_body() : () -> ()
+    func.call @fn.fwd.xla.sdy.manual_computation_body_14() : () -> ()
+    func.call @fn.shmap_body_1() : () -> ()
+    return
+  }
+  func.func private @while_body_grad__0__() { return }
+  func.func private @__inference_my_fn__1__() { return }
+  func.func private @CustomGradient__2__() { return }
+  func.func private @xla.sdy.manual_computation_body() { return }
+  func.func private @fn.fwd.xla.sdy.manual_computation_body_14() { return }
+  func.func private @fn.shmap_body_1() { return }
+}
+"""
 
 
 def _maybe_jit(with_jit: bool, func: Callable) -> Callable:
@@ -672,6 +732,114 @@ class CallTfTest(tf_test_util.JaxToTfTestCase):
 
     lower_no_effect = jax.jit(jax2tf.call_tf(tf.math.sin, has_side_effects=False)).lower(x)
     self.assertEmpty(lower_no_effect._lowering.compile_args["unordered_effects"])
+
+  @parameterized.named_parameters(
+      # All digit runs (TF counters, scope digits and suffixes) are stripped
+      # and the index is appended.
+      (
+          "while_cond",
+          "layer_1_while_cond_1686285_const_0__.3",
+          "layer_while_cond_const____0__",
+      ),
+      (
+          # XLA's `NameUniquer` rewrites a leading `__` to `a_`, e.g. for a
+          # reloaded SavedModel `tf.while_loop` with a load-time counter.
+          "reloaded_saved_model",
+          "a_inference_while_cond_5_103_const_0__.3",
+          "a_inference_while_cond_const____0__",
+      ),
+      (
+          "while_body_grad",
+          "while_body_10_grad_12",
+          "while_body_grad__0__",
+      ),
+      (
+          "cond_true",
+          "cond_true_42",
+          "cond_true__0__",
+      ),
+      (
+          "inference",
+          "__inference_cond_fn_230",
+          "__inference_cond_fn__0__",
+      ),
+      (
+          "custom_gradient",
+          "CustomGradient-123",
+          "CustomGradient__0__",
+      ),
+      (
+          "dot_suffix",
+          "cond_wrapper.4",
+          "cond_wrapper__0__",
+      ),
+  )
+  def test_canonicalize_symbol_name(self, name, expected_name):
+    with mlir.make_ir_context():
+      module = ir.Module.parse(f"""
+          module {{
+            func.func public @main() {{
+              func.call @"{name}"() : () -> ()
+              return
+            }}
+            func.func private @"{name}"() {{ return }}
+          }}
+      """)
+      call_tf_lib._canonicalize_symbol_names(module)
+      self.assertEqual(
+          _FUNC_NAME_RE.findall(str(module)), ["main", expected_name]
+      )
+
+  def test_canonicalize_symbol_names(self):
+    with mlir.make_ir_context():
+      module = ir.Module.parse(_CANONICALIZE_MODULE_TEXT)
+      call_tf_lib._canonicalize_symbol_names(module)
+      expected = ir.Module.parse(_CANONICALIZED_MODULE_TEXT)
+      # The unreachable function is dropped, the others are renamed in order
+      # (including their uses), and `main` and Shardy/shmap functions are kept.
+      self.assertEqual(str(module), str(expected))
+
+  @parameterized.named_parameters(
+      ("canonicalized", True), ("tf_names", False)
+  )
+  def test_lowering_independent_of_tf_function_counter(self, canonicalize):
+    # TF names `tf.while_loop` functions with a process-global counter, so a
+    # second trace of the same TF function gets different names unless
+    # `call_tf` renames them.
+    def f_tf(x):
+      with tf.name_scope("layer_1"):
+        return tf.while_loop(
+            lambda i, acc: i < 3,
+            lambda i, acc: (i + 1, acc + x),
+            [tf.constant(0), tf.zeros_like(x)],
+        )[1]
+
+    def lower_text():
+      f_jax = jax.jit(jax2tf.call_tf(tf.function(f_tf, autograph=False)))
+      return f_jax.lower(np.ones((3,), np.float32)).as_text(debug_info=False)
+
+    with config.jax2tf_call_tf_canonicalize_symbol_names(canonicalize):
+      first = lower_text()
+      # Trace unrelated TF functions to advance TF's function name counter.
+      for _ in range(3):
+        tf.function(f_tf, autograph=False).get_concrete_function(
+            tf.TensorSpec((5,), tf.float32)
+        )
+      second = lower_text()
+
+    if canonicalize:
+      self.assertEqual(first, second)
+      self.assertEqual(
+          _FUNC_NAME_RE.findall(first),
+          [
+              "main",
+              "layer_while_cond_const____0__",
+              "call_tf_callable_flat_tf",
+          ],
+      )
+    else:
+      # Off by default: the TF names (and the lowering) are unchanged.
+      self.assertNotEqual(first, second)
 
   def test_module_documentation(self):
     def cos_tf(x):
