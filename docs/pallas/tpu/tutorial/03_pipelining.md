@@ -265,28 +265,26 @@ def add(x: jax.Array, y: jax.Array) -> jax.Array:
 
 ## Reductions and Accumulation
 
-Reductions (like summing over a dimension) are a special case in pipelining
-because they require both reading and writing to the same output buffer across
-multiple iterations.
+Reductions (like summing over a dimension) are the one case where a value has
+to survive from one grid step to the next. Outside a pipeline you would keep a
+running total in a register or a scratch buffer, add into it in a loop, and
+write it out once at the end. That is exactly what we want here too — the
+question is just *where that accumulator lives*.
 
-`emit_pipeline` handles this efficiently using a buffer reuse optimization
-(sometimes called "immediate revisiting"). If the data slice for a buffer
-between two consecutive iterations is the same, `emit_pipeline` will not issue a
-new memory transfer for that buffer. Instead, it reuses the same VMEM buffer
-from the previous iteration. This allows values accumulated in one iteration to
-be visible in the next without going back to HBM.
+`emit_pipeline` does not give the body a variable that persists across steps.
+The body is called afresh at every grid step, and the only state it is handed
+is the `Ref`s the pipeline manages for it. So the accumulator has to be
+`o_vmem`, the output block buffer — and that buffer belongs to the pipeline,
+not to you. The pipeline decides when it gets written back to HBM and when its
+VMEM slot is recycled for a different block.
 
-To use this optimization correctly for reductions:
-
-1.  *Grid order*: The reduction dimension(s) must be the minormost (last)
-    dimension(s) of your grid. This ensures that we finish all accumulation for
-    a block while it sits in VMEM, and only write it back to HBM once when the
-    inner loop finishes.
-2.  *Accumulator*: You must manually zero-out the accumulator on the first step
-    of the reduction.
+In pallas, we handle this by requiring that the reduction dimension(s) must be the minormost (last)
+dimension(s) of your grid. The grid is traversed in row-major order, so the
+minormost dimension is the one that advances on every step. This means that every grid step with the same minormost dimension will be able to reuse the same VMEM slot. We only need to write the value to HBM when we reach the end of a row and have to starting working on a new one. 
 
 Here is an example of how to write a 3D-to-2D sum reduction kernel over the
-trailing axis using `pl.kernel`:
+trailing axis using `pl.kernel`. Note that you must manually zero-out the accumulator on the first step
+of the reduction.
 
 ```{code-cell}
 def sum_body(step: pltpu.PipelineStep, x_vmem: jax.Ref, o_vmem: jax.Ref):
@@ -323,8 +321,11 @@ VMEM until the final `k` iteration for that `(i, j)` block finishes.
 
 ```{warning}
 If you put the reduction dimension on an outer axis of the grid, you risk
-incorrectness. In general, `emit_pipeline` will not read outputs back from HBM;
-all accumulation across loop iterations must happen on consecutive iterations.
+incorrectness. `emit_pipeline` will not read outputs back from
+HBM, so when the pipeline returns to an output block it did not visit on the
+immediately preceding step, it accumulates into a fresh buffer rather than the
+earlier partial sum. All accumulation across loop iterations must happen on
+consecutive iterations.
 ```
 
 In the next chapter, we will combine all of these ideas to write a matrix
