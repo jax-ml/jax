@@ -332,10 +332,6 @@ def cache(call: Callable, *,
   register_cache(memoized_fun, str(call))
   return memoized_fun
 
-@transformation2
-def hashable_partial(f, *args):
-  return f(*args)
-
 
 def merge_linear_aux(aux1, aux2):
   try:

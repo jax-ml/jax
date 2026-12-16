@@ -54,7 +54,7 @@ from jax._src.tree_util import tree_map
 from jax._src.tree_util import tree_unflatten
 from jax._src.typing import Array
 from jax._src.util import (split_list, safe_map, safe_zip, unzip3,
-                           weakref_lru_cache, HashableWrapper, foreach)
+                           weakref_lru_cache, foreach)
 
 
 source_info_util.register_exclusion(__file__)
@@ -345,50 +345,16 @@ def _flatten_and_get_error_metadata_thunk(f, store, *invals):
   store.store((out_tree, set(error._pred.keys())))
   return out_vals
 
-@lu.transformation_with_aux2
-def _record_num_codes(f, store, *invals):
-  error, out, num_codes = f(*invals)
-  store.store(num_codes)
-  return error, out
-
 def default_checkify_rule(primitive: core.Primitive, ctx: CheckifyContext,
                           error: Error, enabled_errors, *invals: core.Value,
                           **params: Any) -> tuple[Error, Sequence[core.Value]]:
   """Default rule for primitives in `checkify` interpreter."""
-  if 'call_jaxpr' not in params:
-    # Default non-HOP case: just call primitive and don't update error.
-    return error, primitive.bind(*invals, **params)
-
-  # Code below handles call- and map-primitives, by recursively calling
-  # checkify_jaxpr.
-  err_vals, err_tree = jtu.tree_flatten(error)
-  num_error_vals = len(err_vals)
-  if 'donated_invars' in params:
-    params = dict(params, donated_invars=(*[False]*num_error_vals,
-                                          *params['donated_invars']))
-
-  # call_jaxpr handling
-  call_jaxpr = params.pop('call_jaxpr')
-  if isinstance(call_jaxpr, core.Jaxpr):  # jaxpr with attached consts
-    jaxpr, consts = call_jaxpr, call_jaxpr.consts
-  else:
-    jaxpr, consts = call_jaxpr, ()
-  consts_ = tuple(HashableWrapper(c) for c in consts)
-  start_code = ctx.current_code
-  partial_checkify = lu.hashable_partial(
-      lu.wrap_init(checkify_jaxpr_flat_hashable, debug_info=jaxpr.debug_info),
-      start_code, jaxpr, consts_, enabled_errors, err_tree)
-  partial_checkify, num_codes_thunk = _record_num_codes(partial_checkify)
-  partial_checkify, metadata = _flatten_and_get_error_metadata_thunk(
-      partial_checkify)
-
-  all_vals = primitive.bind(*err_vals, *invals, subfuns=(partial_checkify,),
-                            **params)
-
-  ctx.advance(num_codes_thunk())
-  out_tree, _ = metadata()
-  error, out_vals = tree_unflatten(out_tree, all_vals)
-  return error, out_vals
+  del ctx, enabled_errors
+  if 'call_jaxpr' in params:
+    raise NotImplementedError(
+        f"Checkify rule for '{primitive}' not implemented.")
+  # Default non-HOP case: just call primitive and don't update error.
+  return error, primitive.bind(*invals, **params)
 
 def checkify_jaxpr(ctx: CheckifyContext, jaxpr: core.Jaxpr, enabled_errors,
                    error: Error, *args) -> tuple[Error, list[core.Value]]:
@@ -433,14 +399,6 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
     for v in dead: del env[v]
 
   return error, map(read_env, jaxpr.outvars)
-
-def checkify_jaxpr_flat_hashable(start_code: int, jaxpr: core.Jaxpr,
-                                 hashable_consts, enabled_errors,
-                                 err_tree: PyTreeDef, *args):
-  consts = tuple(c.x for c in hashable_consts)
-  sub_ctx = CheckifyContext(start_code)
-  error, out = checkify_jaxpr_flat(sub_ctx, jaxpr, consts, enabled_errors, err_tree, *args)
-  return error, out, sub_ctx.current_code - start_code
 
 @lu.transformation_with_aux2
 def flatten_fun_output(f, store, *args):
