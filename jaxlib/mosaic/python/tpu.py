@@ -17,6 +17,8 @@
 # ruff: noqa: F401
 # ruff: noqa: F403
 
+import inspect
+
 from ._tpu_enum_gen import *
 from . import _tpu_ops_gen
 from ._tpu_ops_gen import *
@@ -110,6 +112,31 @@ def reinterpret_cast(
       dynamic_offset=dynamic_offset,
       dynamic_sizes=dynamic_sizes,
       dynamic_strides=dynamic_strides,
+      loc=loc,
+      ip=ip,
+  ).result
+
+
+def memref_reshape(
+    result,
+    input,
+    dynamic_sizes=None,
+    *,
+    loc=None,
+    ip=None,
+):
+  if dynamic_sizes is None:
+    dynamic_sizes = []
+  # jaxlib can be built against an XLA whose tpu.memref_reshape predates the
+  # dynamic_sizes operand, where the generated builder rejects the argument.
+  # TODO(willfroom): Remove once the pinned XLA has the operand.
+  init_params = inspect.signature(_tpu_ops_gen.MemRefReshapeOp.__init__)
+  if not dynamic_sizes and "dynamic_sizes" not in init_params.parameters:
+    return _tpu_ops_gen.MemRefReshapeOp(result, input, loc=loc, ip=ip).result
+  return _tpu_ops_gen.MemRefReshapeOp(
+      result,
+      input,
+      dynamic_sizes,
       loc=loc,
       ip=ip,
   ).result
