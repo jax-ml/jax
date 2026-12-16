@@ -1705,18 +1705,18 @@ class CollectiveBarrierRef:
     if self.barrier.num_barriers != 1:
       raise ValueError("Can only arrive on a single barrier")
 
+    # We need to synchronize the threads before arriving, as not all threads
+    # arrive on the barrier.
+    if orders_tensor_core:
+      before_thread_sync(sync_threads=True)
+    else:
+      warpgroup_barrier()
+
     if self.cluster_mask is None:
       pred = single_thread_predicate(ThreadSubset.WARPGROUP)
       if predicate is not None:
         pred = arith.andi(predicate, pred)
-      return self.barrier.arrive(
-          predicate=pred, orders_tensor_core=orders_tensor_core
-      )
-
-    if orders_tensor_core:
-      # We need to synchronize the threads after `::before_thread_sync`, as
-      # not all threads arrive on the barrier.
-      before_thread_sync(sync_threads=True)
+      return self.barrier.arrive(predicate=pred)
 
     i32 = ir.IntegerType.get_signless(32)
     thread_in_warpgroup = arith.remui(thread_idx(), c(WARPGROUP_SIZE, i32))
