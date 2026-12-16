@@ -26,7 +26,6 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
 from jax._src import sharding_impls
 from jax._src import tree_util
@@ -552,13 +551,10 @@ def _call_jax_abstract_eval(
       else core.ShapedArray(s[1], s[2])
       for s, ref_flag in zip(slice_specs, is_ref)
   ]
-  flat_avals, in_tree = jax.tree.flatten(in_fn_avals)
   dbg = jax.api_util.debug_info("thunky_call_jax", fn, in_fn_avals, {})
-  flat_fn, _ = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
+  closed_jaxpr, _ = pe.trace_to_jaxpr_nocache(
+      fn, ft.flatten_args(*in_fn_avals), dbg
   )
-  jaxpr, out_avals, consts = pe.trace_to_jaxpr_dynamic(flat_fn, flat_avals)
-  closed_jaxpr = jaxpr.with_consts(consts)
   var_to_idx = {v: i for i, v in enumerate(closed_jaxpr.invars)}
   effs: set[Any] = {thunk_effect}
   for eff in closed_jaxpr.effects:
@@ -589,17 +585,16 @@ def call_jax(fn: Any, *args: Any) -> Any:
       else core.ShapedArray(s[1], s[2])
       for s, ref_flag in zip(slice_specs, is_ref)
   ]
-  _, in_tree = jax.tree.flatten(in_fn_avals)
   dbg = jax.api_util.debug_info("thunky_call_jax", fn, in_fn_avals, {})
-  flat_fn, out_tree_thunk = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
+  _, out_avals_ft = pe.trace_to_jaxpr_nocache(
+      fn, ft.flatten_args(*in_fn_avals), dbg
   )
-  _, out_avals, _ = pe.trace_to_jaxpr_dynamic(flat_fn, in_fn_avals)
   out_refs = [
-      core.empty_ref(core.ShapedArray(a.shape, a.dtype)) for a in out_avals
+      core.empty_ref(core.ShapedArray(a.shape, a.dtype)) for a in out_avals_ft
   ]
   out_specs = tuple(
-      (0, tuple(int(d) for d in a.shape), np.dtype(a.dtype)) for a in out_avals
+      (0, tuple(int(d) for d in a.shape), np.dtype(a.dtype))
+      for a in out_avals_ft
   )
   num_in = len(args)
 
@@ -607,7 +602,7 @@ def call_jax(fn: Any, *args: Any) -> Any:
     in_args = all_args[:num_in]
     out_ref_args = all_args[num_in:]
     res = fn(*in_args)
-    flat_res, _ = jax.tree.flatten(res)
+    flat_res = ft.flatten(res)
     for out_r, val in zip(out_ref_args, flat_res):
       out_r[...] = val
 
@@ -618,10 +613,9 @@ def call_jax(fn: Any, *args: Any) -> Any:
       is_ref=is_ref + tuple(True for _ in out_refs),
       fn=_fn_with_out_refs,
   )
-  out_tree = out_tree_thunk()
-  if not out_avals:
+  if not out_refs:
     return None
-  return jax.tree.unflatten(out_tree, out_refs)
+  return out_avals_ft.update(out_refs).unflatten()
 
 
 # --- call_executor_p (Nested @executor.jit Splicing Primitive) ---
@@ -732,13 +726,9 @@ cond_p.def_effectful_abstract_eval(_cond_abstract_eval)
 def _trace_zero_arg_fn(
     fn: Callable[[], None], name: str
 ) -> tuple[core.Jaxpr, list[Any]]:
-  _, in_tree = jax.tree.flatten(())
   dbg = jax.api_util.debug_info(name, fn, (), {})
-  flat_fn, _ = jax.api_util.flatten_fun_nokwargs(
-      lu.wrap_init(fn, debug_info=dbg), in_tree
-  )
-  jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(flat_fn, [])
-  return jaxpr, consts
+  jaxpr, _ = pe.trace_to_jaxpr_nocache(fn, ft.flatten_args(), dbg)
+  return pe.separate_consts(jaxpr)
 
 
 def switch(
