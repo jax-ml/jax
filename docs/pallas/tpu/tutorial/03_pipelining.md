@@ -129,18 +129,6 @@ specify three main things:
 3.  **The Body Function:** The actual computation to perform on the blocks in
     VMEM.
 
-To query which grid iteration the current program is executing inside
-`pltpu.emit_pipeline`, pass `_explicit_indices=True` so the body receives a
-`step: pltpu.PipelineStep` as its first argument before the block `Ref`s, and
-read **`step.index[axis]`** to get the index for the specified grid dimension
-(instead of the deprecated `pl.program_id(axis)`).
-
-## Automating Pipelines with `emit_pipeline`
-
-On TPUs, when using the {func}`pl.kernel <jax.pallas.kernel>` API
-with a mesh, we can use `pltpu.emit_pipeline` inside our kernel to automatically
-generate the double-buffered loop.
-
 Here is an example of a pipelined matrix addition on a single TensorCore:
 
 ```{code-cell}
@@ -149,31 +137,82 @@ import jax.numpy as jnp
 from jax import pallas as pl
 from jax.pallas import tpu as pltpu
 
-
-# 1. Define the core computation acting on VMEM blocks
-def add_body(
-    step: pltpu.PipelineStep, x_vmem: jax.Ref, y_vmem: jax.Ref, o_vmem: jax.Ref
-):
-  del step
-  o_vmem[...] = x_vmem[...] + y_vmem[...]
-
-
-# 2. Define the kernel that emits the pipeline
+# Define the kernel that emits the pipeline
 def add_kernel(x_hbm: jax.Ref, y_hbm: jax.Ref, o_hbm: jax.Ref):
   # emit_pipeline handles the double buffering and async copies
   pltpu.emit_pipeline(
       add_body,
+
+      # 1. Our grid shape depends on our input shape
       grid=(x_hbm.shape[0] // 128, x_hbm.shape[1] // 128),
+
+      # 2. Iteration (i,j) reads blocks(i,j) from x_hbm and y_hbm ...
       in_specs=[
           pl.BlockSpec(block_shape=(128, 128), index_map=lambda i, j: (i, j)),
           pl.BlockSpec(block_shape=(128, 128), index_map=lambda i, j: (i, j)),
       ],
+      # ... and writes to block (i,j) in o_hbm
+      out_specs=pl.BlockSpec(
+          block_shape=(128, 128), index_map=lambda i, j: (i, j)
+      )
+  )(x_hbm, y_hbm, o_hbm)
+
+# 3. Define the core computation acting on VMEM blocks
+def add_body(
+    x_vmem: jax.Ref, y_vmem: jax.Ref, o_vmem: jax.Ref
+):
+  o_vmem[...] = x_vmem[...] + y_vmem[...]
+```
+
+### Deeper Pipelines with Multiple Buffering
+
+Double buffering hides exactly one block's worth of transfer time behind one
+block's worth of compute. That is only enough when the two take about the same
+time, and for the `add_kernel` above they do not. Each grid step copies in two
+`(128, 128)` blocks, runs a single vector add over them, and copies one block
+back out: three HBM transfers for one cheap elementwise op. The add finishes
+long before the next pair of blocks has arrived, so the core idles for the rest
+of every step:
+
+![Double Buffering Stall](../../../_static/pallas/pipelining_stall.svg)
+
+The fix is more buffers: with `n` buffers the pipeline can keep `n - 1`
+copies in flight at once, and those transfers overlap each other instead of
+being issued one per step.
+
+![Deeper Pipeline](../../../_static/pallas/pipelining_deep_buffering.svg)
+
+On TPU, buffer depth is set per argument via
+`pipeline_mode=pl.Buffered(buffer_count=n)` on the `BlockSpec`:
+
+```{code-cell}
+def deep_add_kernel(x_hbm: jax.Ref, y_hbm: jax.Ref, o_hbm: jax.Ref):
+  pltpu.emit_pipeline(
+      add_body,
+      grid=(x_hbm.shape[0] // 128, x_hbm.shape[1] // 128),
+      in_specs=[
+          # 4 buffers: up to 3 input copies in flight at a time.
+          pl.BlockSpec(
+              block_shape=(128, 128),
+              index_map=lambda i, j: (i, j),
+              pipeline_mode=pl.Buffered(buffer_count=4),
+          ),
+          pl.BlockSpec(
+              block_shape=(128, 128),
+              index_map=lambda i, j: (i, j),
+              pipeline_mode=pl.Buffered(buffer_count=4),
+          ),
+      ],
       out_specs=pl.BlockSpec(
           block_shape=(128, 128), index_map=lambda i, j: (i, j)
       ),
-      _explicit_indices=True,
   )(x_hbm, y_hbm, o_hbm)
 ```
+
+The tradeoff is VMEM: `buffer_count=4` on a `(128, 128)` float32 block costs
+256KiB per input instead of 128KiB. Deeper pipelines buy latency tolerance with
+space, so raise `buffer_count` only on the arguments whose copies are actually
+on the critical path, and only as far as VMEM allows.
 
 ### Parallelizing Across Cores
 
@@ -226,28 +265,26 @@ def add(x: jax.Array, y: jax.Array) -> jax.Array:
 
 ## Reductions and Accumulation
 
-Reductions (like summing over a dimension) are a special case in pipelining
-because they require both reading and writing to the same output buffer across
-multiple iterations.
+Reductions (like summing over a dimension) are the one case where a value has
+to survive from one grid step to the next. Outside a pipeline you would keep a
+running total in a register or a scratch buffer, add into it in a loop, and
+write it out once at the end. That is exactly what we want here too — the
+question is just *where that accumulator lives*.
 
-`emit_pipeline` handles this efficiently using a buffer reuse optimization
-(sometimes called "immediate revisiting"). If the data slice for a buffer
-between two consecutive iterations is the same, `emit_pipeline` will not issue a
-new memory transfer for that buffer. Instead, it reuses the same VMEM buffer
-from the previous iteration. This allows values accumulated in one iteration to
-be visible in the next without going back to HBM.
+`emit_pipeline` does not give the body a variable that persists across steps.
+The body is called afresh at every grid step, and the only state it is handed
+is the `Ref`s the pipeline manages for it. So the accumulator has to be
+`o_vmem`, the output block buffer — and that buffer belongs to the pipeline,
+not to you. The pipeline decides when it gets written back to HBM and when its
+VMEM slot is recycled for a different block.
 
-To use this optimization correctly for reductions:
-
-1.  *Grid order*: The reduction dimension(s) must be the minormost (last)
-    dimension(s) of your grid. This ensures that we finish all accumulation for
-    a block while it sits in VMEM, and only write it back to HBM once when the
-    inner loop finishes.
-2.  *Accumulator*: You must manually zero-out the accumulator on the first step
-    of the reduction.
+In pallas, we handle this by requiring that the reduction dimension(s) must be the minormost (last)
+dimension(s) of your grid. The grid is traversed in row-major order, so the
+minormost dimension is the one that advances on every step. This means that every grid step with the same minormost dimension will be able to reuse the same VMEM slot. We only need to write the value to HBM when we reach the end of a row and have to starting working on a new one. 
 
 Here is an example of how to write a 3D-to-2D sum reduction kernel over the
-trailing axis using `pl.kernel`:
+trailing axis using `pl.kernel`. Note that you must manually zero-out the accumulator on the first step
+of the reduction.
 
 ```{code-cell}
 def sum_body(step: pltpu.PipelineStep, x_vmem: jax.Ref, o_vmem: jax.Ref):
@@ -284,8 +321,11 @@ VMEM until the final `k` iteration for that `(i, j)` block finishes.
 
 ```{warning}
 If you put the reduction dimension on an outer axis of the grid, you risk
-incorrectness. In general, `emit_pipeline` will not read outputs back from HBM;
-all accumulation across loop iterations must happen on consecutive iterations.
+incorrectness. `emit_pipeline` will not read outputs back from
+HBM, so when the pipeline returns to an output block it did not visit on the
+immediately preceding step, it accumulates into a fresh buffer rather than the
+earlier partial sum. All accumulation across loop iterations must happen on
+consecutive iterations.
 ```
 
 In the next chapter, we will combine all of these ideas to write a matrix
