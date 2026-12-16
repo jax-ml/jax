@@ -1478,6 +1478,7 @@ py_library(
     name = "tpu_pallas_mpmd_test_lib",
     testonly = True,
     srcs = ["tpu_pallas_mpmd_test.py"],
+    type_checking = False,
     visibility = if_oss(
         [],
         google_value = ["//tests/pallas/google:__pkg__"],

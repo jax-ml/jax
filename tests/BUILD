@@ -20,7 +20,6 @@ load(
     "jax_py_test",
     "jax_test_file_visibility",
     "py_deps",
-    "pytype_test",
 )
 
 licenses(["notice"])
@@ -1953,9 +1952,10 @@ jax_py_test(
     ]),
 )
 
-pytype_test(
+jax_py_test(
     name = "typing_test",
     srcs = ["typing_test.py"],
+    type_checking = True,
     deps = [
         "//jax",
         "//jax/_src:test_util",

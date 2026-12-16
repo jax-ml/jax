@@ -16,7 +16,7 @@ load(
     "//jaxlib:jax.bzl",
     "jax_visibility",
     "py_deps",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -26,7 +26,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fuser",
     srcs = [
         "__init__.py",
@@ -42,7 +42,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "block_spec",
     srcs = [
         "block_spec.py",
@@ -77,7 +77,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_fusion",
     srcs = [
         "custom_fusion_lib.py",
@@ -98,7 +98,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusible",
     srcs = [
         "fusible.py",
@@ -120,7 +120,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusion",
     srcs = [
         "fusion.py",
@@ -131,7 +131,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxpr_fusion",
     srcs = [
         "jaxpr_fusion.py",
@@ -161,7 +161,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusible_dtype",
     srcs = [
         "fusible_dtype.py",
@@ -190,7 +190,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_evaluate",
     srcs = ["custom_evaluate.py"],
     deps = [
@@ -201,7 +201,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fuser_utils",
     srcs = ["fuser_utils.py"],
     deps = [

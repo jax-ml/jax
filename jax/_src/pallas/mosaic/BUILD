@@ -14,7 +14,12 @@
 
 # Package for Mosaic-specific Pallas extensions
 
-load("//jaxlib:jax.bzl", "jax_visibility", "py_deps", "pytype_library", "pytype_strict_library")
+load(
+    "//jaxlib:jax.bzl",
+    "jax_visibility",
+    "py_deps",
+    "py_library",
+)
 
 package(
     default_applicable_licenses = [],
@@ -23,7 +28,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = [
         "__init__.py",
@@ -45,7 +50,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "error_handling",
     srcs = ["error_handling.py"],
     deps = [
@@ -55,9 +60,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "primitives",
     srcs = ["primitives.py"],
+    strict_deps = False,
     visibility = ["//jax:internal"] + jax_visibility("pallas/mosaic/primitives"),
     deps = [
         ":core",
@@ -78,9 +84,10 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
+    strict_deps = False,
     deps = [
         ":core",
         ":helpers",
@@ -109,7 +116,7 @@ pytype_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lowering",
     srcs = ["lowering.py"],
     visibility = [
@@ -153,7 +160,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_lowering",
     srcs = [
         "sc_lowering.py",
@@ -178,7 +185,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_core",
     srcs = [
         "sc_core.py",
@@ -198,7 +205,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_primitives",
     srcs = [
         "sc_primitives.py",
@@ -224,9 +231,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
+    strict_deps = False,
     deps = [
         ":core",
         ":helpers",
@@ -248,9 +256,10 @@ pytype_library(
     ] + py_deps("numpy"),
 )
 
-pytype_library(
+py_library(
     name = "random",
     srcs = ["random.py"],
+    strict_deps = False,
     deps = [
         ":primitives",
         "//jax/_src:api",
@@ -261,7 +270,7 @@ pytype_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "helpers",
     srcs = ["helpers.py"],
     deps = [
@@ -277,7 +286,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_info",
     srcs = ["tpu_info.py"],
     visibility = ["//jax:internal"] + jax_visibility("pallas/mosaic/tpu_info"),
@@ -286,9 +295,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "prefetch",
     srcs = ["prefetch.py"],
+    strict_deps = False,
     deps = [
         ":core",
         ":helpers",

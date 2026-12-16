@@ -21,8 +21,8 @@ load(
     "jax_test_util_visibility",
     "jax_visibility",
     "py_deps",
+    "py_library",
     "py_library_providing_imports_info",
-    "pytype_strict_library",
 )
 
 package(
@@ -35,7 +35,7 @@ exports_files(
     visibility = jax_export_file_visibility,
 )
 
-pytype_strict_library(
+py_library(
     name = "init",
     srcs = [
         "__init__.py",
@@ -46,7 +46,7 @@ pytype_strict_library(
 )
 
 # JAX-private test utilities.
-pytype_strict_library(
+py_library(
     # This build target is required in order to use private test utilities in jax._src.test_util,
     # and its visibility is intentionally restricted to discourage its use outside JAX itself.
     # JAX does provide some public test utilities (see jax/test_util.py);
@@ -86,7 +86,7 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "hypothesis_test_util",
     srcs = ["hypothesis_test_util.py"],
     visibility = [
@@ -98,7 +98,7 @@ pytype_strict_library(
     ] + py_deps(["hypothesis"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "indexing",
     srcs = ["indexing.py"],
     deps = [
@@ -109,7 +109,7 @@ pytype_strict_library(
 )
 
 # TODO(necula): break the internal_test_util into smaller build targets.
-pytype_strict_library(
+py_library(
     name = "internal_test_util",
     srcs = [
         "internal_test_util/__init__.py",
@@ -142,7 +142,7 @@ pytype_strict_library(
     ) + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "internal_test_harnesses",
     srcs = ["internal_test_util/test_harnesses.py"],
     visibility = ["//jax:internal"] + jax_internal_test_harnesses_visibility,
@@ -164,7 +164,7 @@ pytype_strict_library(
     ) + py_deps("numpy") + py_deps("absl/testing"),
 )
 
-pytype_strict_library(
+py_library(
     name = "test_multiprocess",
     srcs = ["test_multiprocess.py"],
     visibility = ["//jax:internal"],
@@ -181,7 +181,7 @@ pytype_strict_library(
     ) + py_deps("absl-all") + py_deps("portpicker"),
 )
 
-pytype_strict_library(
+py_library(
     name = "internal_export_back_compat_test_util",
     srcs = ["internal_test_util/export_back_compat_test_util.py"],
     visibility = [
@@ -202,7 +202,7 @@ pytype_strict_library(
     ) + py_deps("numpy") + py_deps("absl/logging"),
 )
 
-pytype_strict_library(
+py_library(
     name = "internal_export_back_compat_test_data",
     srcs = glob([
         "internal_test_util/export_back_compat_test_data/*.py",
@@ -214,7 +214,7 @@ pytype_strict_library(
     deps = py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "abstract_arrays",
     srcs = ["abstract_arrays.py"],
     deps = [
@@ -229,7 +229,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "avals",
     srcs = ["avals.py"],
     deps = [
@@ -243,7 +243,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "ad_util",
     srcs = ["ad_util.py"],
     deps = [
@@ -255,7 +255,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "api",
     srcs = [
         "api.py",
@@ -308,7 +308,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "api_util",
     srcs = ["api_util.py"],
     deps = [
@@ -323,10 +323,10 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "basearray",
     srcs = ["basearray.py"],
-    pytype_srcs = ["basearray.pyi"],
+    pyi_srcs = ["basearray.pyi"],
     deps = [
         ":deprecations",
         ":named_sharding",
@@ -337,7 +337,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "blocked_sampler",
     srcs = ["blocked_sampler.py"],
     deps = [
@@ -347,7 +347,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "buffer_callback",
     srcs = ["buffer_callback.py"],
     deps = [
@@ -364,7 +364,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "callback",
     srcs = ["callback.py"],
     deps = [
@@ -389,7 +389,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "checkify",
     srcs = ["checkify.py"],
     visibility = ["//jax:internal"] + jax_visibility("checkify"),
@@ -423,7 +423,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "cloud_tpu_init",
     srcs = ["cloud_tpu_init.py"],
     deps = [
@@ -432,7 +432,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "compilation_cache_internal",
     srcs = ["compilation_cache.py"],
     visibility = ["//jax:internal"] + jax_visibility("compilation_cache"),
@@ -447,7 +447,7 @@ pytype_strict_library(
     ] + py_deps("numpy") + py_deps("zstandard"),
 )
 
-pytype_strict_library(
+py_library(
     name = "cache_key",
     srcs = ["cache_key.py"],
     visibility = ["//jax:internal"] + jax_visibility("compilation_cache"),
@@ -457,7 +457,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "compilation_cache_interface",
     srcs = ["compilation_cache_interface.py"],
     deps = [":util"],
@@ -515,7 +515,7 @@ py_library_providing_imports_info(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lru_cache",
     srcs = ["lru_cache.py"],
     deps = [
@@ -524,7 +524,7 @@ pytype_strict_library(
     ] + py_deps("filelock"),
 )
 
-pytype_strict_library(
+py_library(
     name = "config",
     srcs = ["config.py"],
     deps = [
@@ -534,19 +534,19 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "execution_options",
     srcs = ["execution_options.py"],
     deps = ["//jax/_src/lib"],
 )
 
-pytype_strict_library(
+py_library(
     name = "logging_config",
     srcs = ["logging_config.py"],
     deps = ["//jax/_src/lib"],
 )
 
-pytype_strict_library(
+py_library(
     name = "compiler",
     srcs = ["compiler.py"],
     visibility = ["//jax:internal"] + jax_visibility("compiler"),
@@ -565,7 +565,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = [
         "core.py",
@@ -597,7 +597,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "literals",
     srcs = ["literals.py"],
     deps = [
@@ -607,12 +607,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_api_util",
     srcs = ["custom_api_util.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_batching",
     srcs = ["custom_batching.py"],
     deps = [
@@ -632,7 +632,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_derivatives",
     srcs = ["custom_derivatives.py"],
     deps = [
@@ -656,7 +656,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_partitioning",
     srcs = ["custom_partitioning.py"],
     deps = [
@@ -678,7 +678,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_partitioning_sharding_rule",
     srcs = ["custom_partitioning_sharding_rule.py"],
     deps = [
@@ -686,7 +686,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "debugger",
     srcs = glob(["debugger/**/*.py"]),
     deps = [
@@ -700,7 +700,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "debugging",
     srcs = [
         "debugging.py",
@@ -729,12 +729,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "deprecations",
     srcs = ["deprecations.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "dlpack",
     srcs = ["dlpack.py"],
     deps = [
@@ -751,7 +751,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "dtypes",
     srcs = [
         "dtypes.py",
@@ -765,7 +765,7 @@ pytype_strict_library(
     ] + py_deps("ml_dtypes") + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "earray",
     srcs = ["earray.py"],
     deps = [
@@ -780,12 +780,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "effects",
     srcs = ["effects.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "environment_info",
     srcs = ["environment_info.py"],
     deps = [
@@ -794,7 +794,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "error_check",
     srcs = ["error_check.py"],
     deps = [
@@ -812,7 +812,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "export",
     srcs = glob([
         "export/**/*.py",
@@ -845,7 +845,7 @@ pytype_strict_library(
     ] + py_deps("flatbuffers") + py_deps("numpy") + py_deps("opt_einsum"),
 )
 
-pytype_strict_library(
+py_library(
     name = "ffi",
     srcs = ["ffi.py"],
     deps = [
@@ -866,7 +866,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "flatten_util",
     srcs = [
         "flatten_util.py",
@@ -880,12 +880,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "frozen_dict",
     srcs = ["frozen_dict.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "gpu_info",
     srcs = ["gpu_info.py"],
     deps = [
@@ -896,18 +896,18 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "hardware_utils",
     srcs = ["hardware_utils.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "hashable_array",
     srcs = ["hashable_array.py"],
     deps = py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "image",
     srcs = glob([
         "image/**/*.py",
@@ -923,7 +923,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lax_reference",
     srcs = ["lax_reference.py"],
     visibility = ["//jax:internal"] + jax_visibility("lax_reference"),
@@ -934,12 +934,12 @@ pytype_strict_library(
     ] + py_deps("numpy") + py_deps("scipy") + py_deps("opt_einsum"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lazy_loader",
     srcs = ["lazy_loader.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxpr_util",
     srcs = ["jaxpr_util.py"],
     deps = [
@@ -953,7 +953,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mesh",
     srcs = ["mesh.py"],
     deps = [
@@ -964,7 +964,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "ad",
     srcs = ["interpreters/ad.py"],
     visibility = [
@@ -987,7 +987,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "batching",
     srcs = ["interpreters/batching.py"],
     visibility = ["//jax:internal"] + jax_visibility("batching"),
@@ -1008,7 +1008,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "mlir",
     srcs = ["interpreters/mlir.py"],
     visibility = ["//jax:internal"] + jax_visibility("mlir"),
@@ -1042,12 +1042,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "monitoring",
     srcs = ["monitoring.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "op_shardings",
     srcs = ["op_shardings.py"],
     deps = [
@@ -1055,7 +1055,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "scipy",
     srcs = glob([
         "scipy/**/*.py",
@@ -1080,12 +1080,12 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sourcemap",
     srcs = ["sourcemap.py"],
 )
 
-pytype_strict_library(
+py_library(
     name = "partial_eval",
     srcs = ["interpreters/partial_eval.py"],
     visibility = ["//jax:internal"] + jax_visibility("partial_eval"),
@@ -1107,7 +1107,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "remat",
     srcs = ["interpreters/remat.py"],
     deps = [
@@ -1124,7 +1124,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "partition_spec",
     srcs = ["partition_spec.py"],
     deps = [
@@ -1133,19 +1133,19 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "path",
     srcs = ["path.py"],
     deps = py_deps("epath"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pickle_util",
     srcs = ["pickle_util.py"],
     deps = [":profiler"] + py_deps("cloudpickle"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pretty_printer",
     srcs = ["pretty_printer.py"],
     visibility = ["//jax:internal"] + jax_visibility("pretty_printer"),
@@ -1156,7 +1156,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "profiler",
     srcs = ["profiler.py"],
     deps = [
@@ -1168,7 +1168,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pmap",
     srcs = [
         "pmap.py",
@@ -1193,7 +1193,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "public_test_util",
     srcs = [
         "public_test_util.py",
@@ -1206,7 +1206,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sharding",
     srcs = ["sharding.py"],
     deps = [
@@ -1217,7 +1217,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "shard_map",
     srcs = ["shard_map.py"],
     deps = [
@@ -1250,7 +1250,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "hijax",
     srcs = ["hijax.py"],
     deps = [
@@ -1278,7 +1278,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "stages",
     srcs = ["stages.py"],
     visibility = ["//jax:internal"] + jax_visibility("stages"),
@@ -1303,7 +1303,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "compute_on",
     srcs = ["compute_on.py"],
     deps = [
@@ -1325,7 +1325,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "program_order",
     srcs = ["program_order.py"],
     deps = [
@@ -1348,7 +1348,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "reduction_order",
     srcs = ["reduction_order.py"],
     deps = [
@@ -1356,13 +1356,13 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "rng_order",
     srcs = ["rng_order.py"],
     deps = py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_metadata",
     srcs = ["xla_metadata.py"],
     deps = [
@@ -1382,7 +1382,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_metadata_lib",
     srcs = ["xla_metadata_lib.py"],
     deps = [
@@ -1391,7 +1391,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "layout",
     srcs = ["layout.py"],
     deps = [
@@ -1404,7 +1404,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sharding_impls",
     srcs = ["sharding_impls.py"],
     visibility = ["//jax:internal"],
@@ -1426,7 +1426,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "named_sharding",
     srcs = ["named_sharding.py"],
     deps = [
@@ -1440,7 +1440,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "nn",
     srcs = glob([
         "nn/**/*.py",
@@ -1499,7 +1499,7 @@ py_library_providing_imports_info(
     ] + py_deps("numpy") + py_deps("opt_einsum"),
 )
 
-pytype_strict_library(
+py_library(
     name = "internal_mesh_utils",
     srcs = ["mesh_utils.py"],
     deps = [
@@ -1507,7 +1507,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "source_info_util",
     srcs = ["source_info_util.py"],
     visibility = ["//jax:internal"] + jax_visibility("source_info_util"),
@@ -1517,7 +1517,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "state_types",
     srcs = [
         "state/__init__.py",
@@ -1540,7 +1540,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu",
     srcs = glob([
         "tpu/**/*.py",
@@ -1560,7 +1560,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "flattree",
     srcs = ["flattree.py"],
     visibility = ["//jax:internal"] + jax_visibility("flattree"),
@@ -1571,13 +1571,13 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tree",
     srcs = ["tree.py"],
     deps = [":tree_util"],
 )
 
-pytype_strict_library(
+py_library(
     name = "tree_util",
     srcs = ["tree_util.py"],
     visibility = ["//jax:internal"] + jax_visibility("tree_util"),
@@ -1588,7 +1588,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "traceback_util",
     srcs = ["traceback_util.py"],
     visibility = ["//jax:internal"] + jax_visibility("traceback_util"),
@@ -1599,7 +1599,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "typing",
     srcs = [
         "typing.py",
@@ -1607,7 +1607,7 @@ pytype_strict_library(
     deps = [":basearray"] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_custom_call",
     srcs = ["tpu_custom_call.py"],
     visibility = ["//jax:internal"] + jax_visibility("tpu_custom_call"),
@@ -1630,7 +1630,7 @@ pytype_strict_library(
     ]) + py_deps("numpy") + py_deps("absl/flags"),
 )
 
-pytype_strict_library(
+py_library(
     name = "util",
     srcs = ["util.py"],
     visibility = ["//jax:internal"] + jax_visibility("util"),
@@ -1641,7 +1641,7 @@ pytype_strict_library(
 )
 
 # TODO(phawkins): break up this SCC.
-pytype_strict_library(
+py_library(
     name = "xla_bridge",
     srcs = [
         "clusters/__init__.py",
@@ -1665,7 +1665,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "cudnn",
     srcs = glob(["cudnn/**/*.py"]),
     deps = [
@@ -1689,7 +1689,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "extend_src",
     srcs = glob(include = ["extend/**/*.py"]),
     deps = [
@@ -1698,7 +1698,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "random",
     srcs = [
         "random/__init__.py",
@@ -1738,13 +1738,13 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "ref",
     srcs = ["ref.py"],
     deps = [":core"],
 )
 
-pytype_strict_library(
+py_library(
     name = "stateful_rng",
     srcs = [
         "random/stateful_rng.py",
@@ -1762,7 +1762,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_transform",
     srcs = ["xla_transform.py"],
     deps = [

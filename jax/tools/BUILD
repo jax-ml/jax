@@ -18,7 +18,6 @@ load(
     "py_deps",
     "py_library",
     "py_test",
-    "pytype_strict_library",
 )
 
 licenses(["notice"])
@@ -45,6 +44,7 @@ py_library(
         "ignore_for_dep=third_party.py.jax.experimental.jax2tf",
         "ignore_for_dep=third_party.py.tensorflow",
     ],
+    type_checking = False,
     deps = [
         "//jax",
     ] + py_deps("absl-all"),
@@ -59,7 +59,7 @@ py_library(
     ] + py_deps("absl-all") + py_deps("tensorflow_core"),
 )
 
-pytype_strict_library(
+py_library(
     name = "evaluate_sampler_bias_lib",
     srcs = ["evaluate_sampler_bias.py"],
     deps = [

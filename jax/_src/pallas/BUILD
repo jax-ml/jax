@@ -16,7 +16,7 @@ load(
     "//jaxlib:jax.bzl",
     "jax_visibility",
     "py_deps",
-    "pytype_library",
+    "py_library",
 )
 
 package(
@@ -26,7 +26,7 @@ package(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pallas",
     srcs = [
         "__init__.py",
@@ -40,6 +40,7 @@ pytype_library(
         "primitives.py",
         "utils.py",
     ],
+    strict_deps = False,
     visibility = [
         "//jax:internal",
     ] + jax_visibility("pallas"),
@@ -77,11 +78,12 @@ pytype_library(
     ] + py_deps("numpy"),
 )
 
-pytype_library(
+py_library(
     name = "pallas_test_util",
     srcs = [
         "pallas_test_util.py",
     ],
+    strict_deps = False,
     deps = [
         ":pallas",
         "//jax/_src:test_util",

@@ -15,7 +15,7 @@
 load(
     "//jaxlib:jax.bzl",
     "py_deps",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -25,7 +25,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "executor",
     srcs = [
         "__init__.py",

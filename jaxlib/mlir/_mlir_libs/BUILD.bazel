@@ -14,7 +14,6 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
-load("//jaxlib:jax.bzl", "pytype_library")
 load(
     "//jaxlib:pywrap.bzl",
     "nanobind_pywrap_extension",
@@ -251,7 +250,7 @@ py_library(
 
 symlink_inputs(
     name = "_mlir_libs",
-    rule = pytype_library,
+    rule = py_library,
     symlinked_inputs = {"srcs": {
         ".": [
             "@llvm-project//mlir/python:MlirLibsPyFiles",

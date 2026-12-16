@@ -24,8 +24,8 @@ load(
     "pallas_sc_internal_users",
     "pallas_tpu_ops_users",
     "py_deps",
+    "py_library",
     "py_library_providing_imports_info",
-    "pytype_strict_library",
     "serialize_executable_internal_users",
 )
 
@@ -84,7 +84,7 @@ package_group(
     packages = serialize_executable_internal_users,
 )
 
-pytype_strict_library(
+py_library(
     name = "buffer_callback",
     srcs = [
         "buffer_callback.py",
@@ -95,7 +95,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "checkify",
     srcs = [
         "checkify.py",
@@ -108,7 +108,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "colocated_python",
     srcs = [
         "colocated_python/__init__.py",
@@ -137,7 +137,7 @@ pytype_strict_library(
     ] + py_deps("numpy") + py_deps("cloudpickle"),
 )
 
-pytype_strict_library(
+py_library(
     name = "compilation_cache",
     srcs = [
         "compilation_cache/__init__.py",
@@ -147,7 +147,7 @@ pytype_strict_library(
     deps = ["//jax/_src:compilation_cache_internal"],
 )
 
-pytype_strict_library(
+py_library(
     name = "compute_on",
     srcs = ["compute_on.py"],
     visibility = ["//visibility:public"],
@@ -156,7 +156,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "overlap",
     srcs = ["overlap.py"],
     visibility = ["//visibility:public"],
@@ -165,7 +165,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_partitioning",
     srcs = ["custom_partitioning.py"],
     visibility = ["//visibility:public"],
@@ -175,7 +175,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "jet",
     srcs = ["jet.py"],
     visibility = ["//visibility:public"],
@@ -192,7 +192,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "key_reuse",
     srcs = glob(["key_reuse/**/*.py"]),
     visibility = ["//jax:internal"],
@@ -215,7 +215,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "layout",
     srcs = ["layout.py"],
     visibility = ["//visibility:public"],
@@ -225,7 +225,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mesh_utils",
     srcs = ["mesh_utils.py"],
     visibility = ["//visibility:public"],
@@ -234,7 +234,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mosaic",
     srcs = [
         "mosaic/__init__.py",
@@ -261,7 +261,8 @@ py_library_providing_imports_info(
         "@cuda_nvcc//:nvdisasm",
         "@cuda_nvvm//:nvvm",
     ]),
-    lib_rule = pytype_strict_library,
+    strict_deps = True,
+    type_checking = True,
     visibility = [
         ":mosaic_gpu_users",
     ],
@@ -298,7 +299,7 @@ py_library_providing_imports_info(
     ] + py_deps("absl-all") + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "mosaic_gpu_test_util",
     testonly = True,
     srcs = ["mosaic/gpu/test_util.py"],
@@ -309,7 +310,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "multihost_utils",
     srcs = ["multihost_utils.py"],
     visibility = ["//visibility:public"],
@@ -329,7 +330,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "ode",
     srcs = ["ode.py"],
     visibility = ["//visibility:public"],
@@ -341,7 +342,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas",
     srcs = glob(
         [
@@ -365,7 +366,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_fuser",
     srcs = ["pallas/fuser.py"],
     visibility = [
@@ -377,7 +378,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_experimental_gpu_ops",
     srcs = ["//jax/experimental/pallas/ops/gpu:mgpu_ops"],
     visibility = [
@@ -395,7 +396,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_mosaic_gpu",
     srcs = ["pallas/mosaic_gpu.py"],
     visibility = [
@@ -407,7 +408,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_tpu",
     srcs = ["pallas/tpu.py"],
     visibility = ["//visibility:public"],
@@ -420,7 +421,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_tpu_sc",
     srcs = ["pallas/tpu_sc.py"],
     visibility = [
@@ -432,7 +433,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_tpu_ops",
     srcs = glob(["pallas/ops/tpu/**/*.py"]),
     visibility = [
@@ -449,7 +450,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pjit",
     srcs = ["pjit.py"],
     visibility = ["//visibility:public"],
@@ -459,7 +460,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "hijax",
     srcs = ["hijax.py"],
     visibility = ["//visibility:public"],
@@ -473,7 +474,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "profiler",
     srcs = ["profiler.py"],
     visibility = ["//visibility:public"],
@@ -482,7 +483,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "random",
     srcs = ["random.py"],
     visibility = ["//visibility:public"],
@@ -491,7 +492,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "rnn",
     srcs = ["rnn.py"],
     visibility = ["//visibility:public"],
@@ -506,7 +507,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "serialize_executable",
     srcs = ["serialize_executable.py"],
     visibility = [":serialize_executable_users"],
@@ -516,7 +517,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "scheduling_groups",
     srcs = ["scheduling_groups.py"],
     visibility = ["//visibility:public"],
@@ -525,7 +526,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     # jax.experimental.shard_map is a legacy API and should not
     # be used in new code. Use jax.shard_map instead.
     name = "shard_map",
@@ -541,7 +542,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fused",
     srcs = ["fused.py"],
     visibility = ["//visibility:public"],
@@ -560,7 +561,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "source_mapper",
     srcs = glob(include = ["source_mapper/**/*.py"]),
     visibility = ["//visibility:public"],
@@ -573,7 +574,7 @@ pytype_strict_library(
     ] + py_deps("absl/flags"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sparse",
     srcs = glob(
         [
@@ -608,7 +609,7 @@ pytype_strict_library(
     ] + py_deps("numpy") + py_deps("scipy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sparse_test_util",
     srcs = [
         "sparse/test_util.py",
@@ -624,7 +625,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "topologies",
     srcs = ["topologies.py"],
     visibility = ["//visibility:public"],
@@ -637,7 +638,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "transfer",
     srcs = ["transfer.py"],
     visibility = [
@@ -651,7 +652,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_metadata",
     srcs = ["xla_metadata.py"],
     visibility = ["//visibility:public"],
@@ -661,7 +662,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "thunky",
     srcs = ["thunky.py"],
     visibility = [
@@ -689,7 +690,7 @@ py_library_providing_imports_info(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "donation_recovery",
     srcs = ["donation_recovery.py"],
     visibility = ["//visibility:public"],

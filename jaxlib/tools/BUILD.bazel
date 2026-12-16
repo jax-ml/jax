@@ -23,6 +23,8 @@ load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm")
 # TODO(Intel-tf): Update `sycl` with `oneapi` when xla changes to use `oneapi`.
 load("@local_config_sycl//sycl:build_defs.bzl", "if_sycl")
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load(
     "@xla//third_party/py:py_import.bzl",
     "py_import",
@@ -39,8 +41,6 @@ load(
     "get_test_suite_list",
     "if_pypi_cuda_wheel_deps",
     "jax_wheel",
-    "pytype_strict_library",
-    "pytype_test",
     "wheel_sources",
 )
 load("//jaxlib/rocm:rocm_version.bzl", "ROCM_MAJOR_VERSION")
@@ -59,7 +59,7 @@ genrule(
     cmd = "echo 'PLATFORM_TAGS_DICT = %s' > $@;" % PLATFORM_TAGS_DICT,
 )
 
-pytype_strict_library(
+py_library(
     name = "build_utils",
     srcs = [
         "build_utils.py",
@@ -196,7 +196,7 @@ jax_wheel(
 )
 
 # JAX plugin wheel targets.
-pytype_strict_library(
+py_library(
     name = "version",
     srcs = ["//jaxlib:version"],
 )
@@ -689,7 +689,7 @@ verify_manylinux_compliance_test(
     x86_64_compliance_tag = X86_64_MANYLINUX_TAG,
 )
 
-pytype_test(
+py_test(
     name = "jaxlib_wheel_size_test",
     srcs = [":wheel_size_test.py"],
     args = [
@@ -704,7 +704,7 @@ pytype_test(
     ],
 )
 
-pytype_test(
+py_test(
     name = "jax_cuda_plugin_wheel_size_test",
     srcs = [":wheel_size_test.py"],
     args = [
@@ -719,7 +719,7 @@ pytype_test(
     ],
 )
 
-pytype_test(
+py_test(
     name = "jax_cuda_pjrt_wheel_size_test",
     srcs = [":wheel_size_test.py"],
     args = [
@@ -734,7 +734,7 @@ pytype_test(
     ],
 )
 
-pytype_test(
+py_test(
     name = "mosaic_gpu_wheel_size_test",
     srcs = [":wheel_size_test.py"],
     args = [

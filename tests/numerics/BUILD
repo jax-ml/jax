@@ -42,6 +42,7 @@ py_library(
     name = "numerics_test_util",
     testonly = True,
     srcs = ["numerics_test_util.py"],
+    type_checking = False,
     deps = [
         "//jax",
         "//jax/_src:api",

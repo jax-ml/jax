@@ -25,9 +25,8 @@ load(
     "proto_library",
     "py_binary",
     "py_deps",
+    "py_library",
     "py_test",
-    "pytype_library",
-    "pytype_strict_library",
     "xla_python_packages",
 )
 load(
@@ -53,7 +52,7 @@ package_group(
     packages = xla_python_packages,
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxlib",
     data = [":ffi_headers"],
     deps = [
@@ -105,7 +104,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "jaxlib_files",
     srcs = [
         "cpu_sparse.py",
@@ -122,6 +121,7 @@ pytype_library(
         "xla_client.py",
         ":version",
     ],
+    strict_deps = False,
     deps = [
         ":_jax",
         "//jaxlib/cpu:_lapack",
@@ -354,6 +354,7 @@ nanobind_pywrap_extension(
 py_test(
     name = "weakref_lru_cache_test",
     srcs = ["weakref_lru_cache_test.py"],
+    type_checking = False,
     deps = [
         ":weakref_lru_cache",
         ":xla_client",
@@ -367,6 +368,7 @@ py_test(
 py_test(
     name = "weak_value_interner_test",
     srcs = ["weak_value_interner_test.py"],
+    type_checking = False,
     deps = [
         ":weakref_lru_cache",
         "//jax/_src:util",
@@ -1738,7 +1740,7 @@ cc_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "xla_client",
     srcs = ["xla_client.py"],
     visibility = [":xla_python"],
@@ -1754,6 +1756,7 @@ pytype_strict_library(
 py_test(
     name = "pytree_test",
     srcs = ["pytree_test.py"],
+    type_checking = False,
     deps = [
         ":_jax",
         ":xla_client",
@@ -1767,6 +1770,7 @@ py_test(
 py_test(
     name = "config_test",
     srcs = ["config_test.py"],
+    type_checking = False,
     deps = [
         ":_jax",
         ":xla_client",
@@ -1869,6 +1873,7 @@ nanobind_pywrap_extension(
 py_test(
     name = "exception_test",
     srcs = ["exception_test.py"],
+    type_checking = False,
     deps = [
         ":_jax",
         ":test_exceptions",

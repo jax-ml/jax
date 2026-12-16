@@ -46,6 +46,7 @@ py_library(
         "tf_test_util.py",
     ],
     strict_deps = False,
+    type_checking = False,
     # //:wheel_additives needs visibility to this target
     visibility = jax_visibility("tf_test_util") + if_oss(["//:__pkg__"]),
     deps = [
@@ -62,6 +63,7 @@ py_library(
         "converters.py",
         "model_harness.py",
     ],
+    type_checking = False,
     deps = [
         "//jax",
         "//jax/experimental/jax2tf",
@@ -271,6 +273,7 @@ py_binary(
     data = [
         "//jax/experimental/jax2tf/g3doc:convert_models_results",
     ],
+    type_checking = False,
     deps = [
         ":models_util",
         "//jax",

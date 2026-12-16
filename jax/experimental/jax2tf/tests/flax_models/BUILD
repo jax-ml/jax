@@ -28,6 +28,7 @@ package(
 py_library(
     name = "flax_models",
     srcs = glob(["*.py"]),
+    type_checking = False,
     deps = [
         "//jax",
         "//third_party/py/flax:core",

@@ -15,6 +15,7 @@
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load(
     "@xla//third_party/py:py_import.bzl",
     "py_import",
@@ -23,7 +24,6 @@ load(
     "//jaxlib:jax.bzl",
     "jax_source_package",
     "jax_wheel",
-    "pytype_test",
     "wheel_sources",
 )
 
@@ -189,7 +189,7 @@ py_import(
     zip_deps = [":wheel_additives"],
 )
 
-pytype_test(
+py_test(
     name = "jax_wheel_size_test",
     srcs = ["//jaxlib/tools:wheel_size_test.py"],
     args = [

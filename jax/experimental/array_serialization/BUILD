@@ -17,7 +17,7 @@ load(
     "jax_generate_backend_suites",
     "jax_multiplatform_test",
     "py_deps",
-    "pytype_library",
+    "py_library",
 )
 
 licenses(["notice"])
@@ -28,12 +28,13 @@ package(
 
 jax_generate_backend_suites()
 
-pytype_library(
+py_library(
     name = "serialization",
     srcs = [
         "__init__.py",
         "serialization.py",
     ],
+    strict_deps = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jax",
@@ -44,9 +45,10 @@ pytype_library(
     ]),
 )
 
-pytype_library(
+py_library(
     name = "pytree_serialization",
     srcs = ["pytree_serialization.py"],
+    strict_deps = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jax",
@@ -58,9 +60,10 @@ pytype_library(
     ]),
 )
 
-pytype_library(
+py_library(
     name = "pytree_serialization_utils",
     srcs = ["pytree_serialization_utils.py"],
+    strict_deps = False,
     deps = [
         "//jax",
     ] + py_deps([
@@ -81,9 +84,10 @@ jax_multiplatform_test(
     ],
 )
 
-pytype_library(
+py_library(
     name = "tensorstore_impl",
     srcs = ["tensorstore_impl.py"],
+    strict_deps = False,
     visibility = ["//visibility:public"],
     deps = ["//jax"] + py_deps([
         "numpy",
