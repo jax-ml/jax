@@ -10827,7 +10827,7 @@ class TracebackTest(jtu.JaxTestCase):
 
   def test_vmap_traceback(self):
     # TODO(dougalm): improve this
-    expected_depth = 7
+    expected_depth = 6
     init_depth = self.cur_depth()
 
     def foo(x):

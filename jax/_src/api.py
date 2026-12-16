@@ -1223,8 +1223,13 @@ def _vmap[F: Callable](
     args_flat, in_tree  = tree_flatten((args, kwargs), is_leaf=batching.is_vmappable)
     dbg = debug_info("vmap", fun, args, kwargs)
     api_util.check_no_transformed_refs_args(lambda: dbg, args_flat)
-    f = lu.wrap_init(fun, debug_info=dbg)
-    flat_fun, out_tree = batching.flatten_fun_for_vmap(f, in_tree)
+    out_tree_cell: list[PyTreeDef] = []
+    def flat_fun(*flat_args):
+      py_args, py_kwargs = tree_unflatten(in_tree, flat_args)
+      ans = fun(*py_args, **py_kwargs)
+      ans, out_tree = tree_flatten(ans, is_leaf=batching.is_vmappable)
+      out_tree_cell.append(out_tree)
+      return ans
     def _flatten_axes(name, tree, axes, **kw):
       try: return tuptree_flat(axes, tree, hijax._is_axis_spec)
       except ValueError: return flatten_axes(name, tree, axes, **kw)
@@ -1255,24 +1260,30 @@ def _vmap[F: Callable](
     try:
       axis_data = batching.AxisData(axis_name, axis_size_, spmd_axis_name,
                                     explicit_mesh_axis)
+      def out_dim_dests():
+        out_tree, = out_tree_cell
+        return _flatten_axes("vmap out_axes", out_tree, out_axes)
       out_flat, inferred_out_axes = batching.batch(
-          flat_fun, axis_data, in_axes_flat,
-          lambda: _flatten_axes("vmap out_axes", out_tree(), out_axes),
+          flat_fun, axis_data, in_axes_flat, out_dim_dests,
           sum_match=sum_match, transform_stack=transform_stack
-      ).call_wrapped(*args_flat)
+      )(*args_flat)
     except batching.SpecMatchError as e:
-      out_axes_flat = _flatten_axes("vmap out_axes", out_tree(), out_axes)
-      out_axes_full = tree_unflatten(out_tree(), out_axes_flat)
+      if not out_tree_cell:
+        raise
+      out_tree, = out_tree_cell
+      out_axes_flat = _flatten_axes("vmap out_axes", out_tree, out_axes)
+      out_axes_full = tree_unflatten(out_tree, out_axes_flat)
       pairs, _ = tree_flatten_with_path(out_axes_full, is_leaf=lambda x: x is None)
 
       path, _ = pairs[e.leaf_idx]
       raise ValueError(f'at vmap out_axes{keystr(path)}, got axis spec {e.dst} '
                        f'but output was batched on axis {e.src}') from None
+    out_tree, = out_tree_cell
     if any(d is batching.infer for d in tree_leaves(out_axes)):
-      return (tree_unflatten(out_tree(), out_flat),
-              mirror_tree_map(lambda x: x, out_tree(), inferred_out_axes))
+      return (tree_unflatten(out_tree, out_flat),
+              mirror_tree_map(lambda x: x, out_tree, inferred_out_axes))
     else:
-      return tree_unflatten(out_tree(), out_flat)
+      return tree_unflatten(out_tree, out_flat)
 
   return cast(F, vmap_f)
 
