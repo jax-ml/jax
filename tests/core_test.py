@@ -29,6 +29,7 @@ from jax import jvp, linearize, vjp, jit, make_jaxpr
 from jax.api_util import flatten_fun_nokwargs, debug_info
 from jax._src import config
 from jax._src import core
+from jax._src import flattree as ft
 from jax._src import linear_util as lu
 from jax._src import util
 from jax._src import test_util as jtu
@@ -380,13 +381,12 @@ class CoreTest(jtu.JaxTestCase):
         x1, x2 = c
         return (2 * x1, 2 * x2), None
       (x1, x2), _ = jax.lax.scan(body, (x, x), None, length=1)
-      return [x2]
+      return ft.flatten_list([x2])
 
     aval = core.ShapedArray((), jnp.dtype('int32'))
     pval = pe.PartialVal.unknown(aval)
-    jaxpr, _, _ = pe.trace_to_jaxpr_nounits(
-        lu.wrap_init(f, debug_info=debug_info("test", f, (0,), {})),
-        [pval], False)
+    jaxpr, _, _ = pe.trace_to_jaxpr_nounits_2(
+        f, [pval], False, debug_info=debug_info("test", f, (0,), {}))
     dropvar, b = jaxpr.eqns[0].outvars
     self.assertEqual(dropvar.aval, aval)
 

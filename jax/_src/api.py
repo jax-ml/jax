@@ -38,7 +38,6 @@ import numpy as np
 from contextlib import contextmanager
 
 from jax._src import api_util
-from jax._src import linear_util as lu
 from jax._src import flattree as ft
 from jax._src.tree_util import (
     tree_map, tree_flatten, tree_unflatten, tree_structure, tree_transpose,
@@ -2157,16 +2156,20 @@ def linear_transpose(fun: Callable, *primals, reduce_axes=()) -> Callable:
 
 def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
   primals_flat, in_tree = tree_flatten(primals)
-  flat_fun, out_info = _flatten_fun_nonzero_outs(
-      lu.wrap_init(fun,
-                   debug_info=debug_info("linear_transpose", fun, primals, {})),
-      in_tree)
+  dbg = debug_info("linear_transpose", fun, primals, {})
+  def flat_fun(*args_flat):
+    ans = fun(*tree_unflatten(in_tree, args_flat))
+    ans_flat, out_tree = tree_flatten(ans, is_leaf=_is_zero)
+    out_zeros = [_is_zero(x) for x in ans_flat]
+    nz_flat = [x for x, z in zip(ans_flat, out_zeros) if not z]
+    return ft.flatten_list(nz_flat).with_aux((out_tree, out_zeros))
   in_avals = [shaped_abstractify(x) for x in primals_flat]
   in_dtypes = [a.dtype for a in in_avals if not a.is_high]
 
   in_pvals = map(pe.PartialVal.unknown, in_avals)
-  jaxpr, out_pvals, const = pe.trace_to_jaxpr_nounits(flat_fun, in_pvals,
-                                                      instantiate=True)
+  jaxpr, out_pvals_ft, const = pe.trace_to_jaxpr_nounits_2(
+      flat_fun, in_pvals, instantiate=True, debug_info=dbg)
+  out_pvals, (out_tree, out_zeros) = out_pvals_ft.unpack_aux()
   jaxpr, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars), True)
   out_avals, _ = unzip2(out_pvals)
   out_dtypes = [a.dtype for a in out_avals if not a.is_high]
@@ -2177,7 +2180,6 @@ def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
     raise TypeError("linear_transpose only supports [float, complex, or float0] -> "
                     "[float, complex, or float0], and integer -> integer functions, "
                     f"but got {in_dtypes} -> {out_dtypes}.")
-  out_tree, out_zeros = out_info()
 
   @api_boundary
   def transposed_fun(const, out_cotangent):
@@ -2205,15 +2207,6 @@ def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
   return Partial(transposed_fun, const)
 
 _is_zero = lambda x: isinstance(x, ad.Zero)
-
-@lu.transformation_with_aux2
-def _flatten_fun_nonzero_outs(f: Callable, store: lu.Store,
-                              in_tree: PyTreeDef, *args_flat):
-  ans = f(*tree_unflatten(in_tree, args_flat))
-  ans_flat, out_tree = tree_flatten(ans, is_leaf=_is_zero)
-  out_zeros = [_is_zero(x) for x in ans_flat]
-  store.store((out_tree, out_zeros))
-  return [x for x, z in zip(ans_flat, out_zeros) if not z]
 
 
 @overload

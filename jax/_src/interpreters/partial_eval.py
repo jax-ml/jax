@@ -399,6 +399,27 @@ def trace_to_jaxpr_nounits(
       del trace, fun
       return jaxpr, out_pvals, consts
 
+@profiler.annotate_function
+def trace_to_jaxpr_nounits_2(
+    fun: Callable,
+    pvals: Sequence[PartialVal],
+    instantiate: bool | Sequence[bool] = False,
+    *,
+    debug_info: core.DebugInfo,
+) -> tuple[Jaxpr, ft.FlatTree, list[core.Value]]:
+  assert all(isinstance(pv, PartialVal) for pv in pvals), pvals
+  current_name_stack = source_info_util.current_name_stack()
+  with core.take_current_trace() as parent_trace:
+    trace = JaxprTrace(parent_trace, current_name_stack, TraceTag())
+    with core.ensure_no_leaks(trace):
+      with core.set_current_trace(trace):
+        out_tracers, jaxpr, consts, env = _trace_to_subjaxpr_nounits_no_lu_2(
+            fun, trace, instantiate, pvals, debug_info)
+      assert not env
+      out_pvals = out_tracers.map(lambda t: t.pval)
+      del trace, out_tracers
+    return jaxpr, out_pvals, consts
+
 # TODO(mattjj): superfluous wrapper...?
 @lu.transformation2
 def trace_to_subjaxpr_nounits(
@@ -485,7 +506,6 @@ def _trace_to_subjaxpr_nounits(f: Callable, trace: JaxprTrace,
 # The below variant implements an optimization where residuals which are also
 # inputs are indicated in auxiliary data rather than passed as outputs.
 # TODO(mattjj): update all callers to use this version, delete other version.
-@lu.transformation2
 def trace_to_subjaxpr_nounits_fwd(
     f: Callable,
     tag: TraceTag,
@@ -764,7 +784,7 @@ def partial_eval_jaxpr_nounits_fwd(
 def _partial_eval_jaxpr_nounits(
     jaxpr: Jaxpr, in_unknowns: Sequence[bool],
     instantiate: bool | Sequence[bool], fwd: bool | Sequence[bool]):
-  f = lu.wrap_init(core.jaxpr_as_fun(jaxpr), debug_info=jaxpr.debug_info)
+  f = core.jaxpr_as_fun(jaxpr)
 
   cell = []
   def fun(*known_vals_in):
@@ -774,7 +794,7 @@ def _partial_eval_jaxpr_nounits(
                 else PartialVal.known(next(known_vals_in_)) for uk in in_unknowns]
     assert next(known_vals_in_, None) is next(unknown_avals, None) is None
     jaxpr_unknown_, (fwds, out_pvals, residuals, ()) = trace_to_subjaxpr_nounits_fwd(
-        f, TraceTag(), jaxpr.debug_info, instantiate).call_wrapped(in_pvals)
+        f, TraceTag(), jaxpr.debug_info, instantiate, in_pvals)
     jaxpr_unknown = convert_constvars_jaxpr(jaxpr_unknown_)
     out_unknowns = [not pval.is_known() for pval in out_pvals]
     if type(fwd) is bool and not fwd:
@@ -798,7 +818,7 @@ def _partial_eval_jaxpr_nounits(
 
   known_avals = [a for a, uk in zip(jaxpr.in_avals, in_unknowns) if not uk]
   closed_jaxpr_known, _ = trace_to_jaxpr(
-      fun, ft.flatten_args(*known_avals), f.debug_info.with_unknown_names())
+      fun, ft.flatten_args(*known_avals), jaxpr.debug_info.with_unknown_names())
   (out_unknowns, jaxpr_unknown, res_avals, fwds), = cell
 
   if config.enable_checks.value:
