@@ -2547,6 +2547,27 @@ class MpmdCrossCoreLoweringValidationTest(_MpmdLoweringTestCase):
         r'custom_call @tpu_custom_call.*_custom_call_attribute = "void_tag"',
     )
 
+  def test_multicore_tc_vmem_io_validation(self):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc_core", num_cores=2)
+
+    @pl.kernel(mesh=tc_mesh, out_type=())
+    def kernel(vmem_ref):
+      del vmem_ref
+
+    def run_qualified():
+      kernel(jax.empty_ref(self._X_SPEC, pltpu.VMEM @ tc_mesh))
+
+    def run_unqualified():
+      kernel(jax.empty_ref(self._X_SPEC, pltpu.VMEM))
+
+    self._lower_tpu(run_qualified)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "TensorCoreMesh does not support VMEM inputs/outputs when there are"
+        " >1 cores",
+    ):
+      self._lower_tpu(run_unqualified)
+
 
 class MpmdMixedTcScLoweringTest(_MpmdLoweringTestCase):
   """AOT lowering and gating tests for mixed TC+SC MPMD kernels."""

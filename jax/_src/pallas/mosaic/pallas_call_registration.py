@@ -695,10 +695,10 @@ def mpmd_map_tpu_lowering_rule(
   )
   for aval in io_avals:
     ms = pallas_core.get_memory_space_aval(aval)
-    if (
-        has_multicore_tc
-        and tpu_core.unwrap_core_memory_space(ms) == tpu_core.MemorySpace.VMEM
-    ):
+    # Mesh-qualified VMEM (e.g. `pltpu.VMEM @ mesh`) is used by multi-core
+    # async pipeline prefetching (`prefetch.py`), so only reject unqualified
+    # `VMEM` inputs/outputs here.
+    if has_multicore_tc and ms == tpu_core.MemorySpace.VMEM:
       raise NotImplementedError(
           "TensorCoreMesh does not support VMEM inputs/outputs when there"
           " are >1 cores. Use HBM or ANY instead."
