@@ -19,10 +19,9 @@ path.
 """
 import typing
 
-from jax.pallas.tpu import *  # noqa: F403
-
 # Deprecated APIs not exported from jax.pallas.tpu.
 from jax._src.pallas.mosaic.pipeline import BufferedRefBase as _deprecated_BufferedRefBase
+import jax.pallas.tpu as _tpu
 
 
 _deprecations = {
@@ -49,9 +48,12 @@ _deprecations = {
 }
 
 if typing.TYPE_CHECKING:
+  from jax.pallas.tpu import *  # noqa: F403
   BufferedRefBase = _deprecated_BufferedRefBase
 else:
-  from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
-  __getattr__ = _deprecation_getattr(__name__, _deprecations)
-  del _deprecation_getattr
-del typing
+  from jax.experimental.pallas._deprecated_alias import deprecated_alias as _deprecated_alias
+  __getattr__, __dir__, __all__ = _deprecated_alias(
+      __name__, _tpu, _deprecations
+  )
+  del _deprecated_alias
+del _tpu, typing

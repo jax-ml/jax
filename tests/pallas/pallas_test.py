@@ -3188,6 +3188,59 @@ class PallasDeviceIdTest(jtu.JaxTestCase):
     self.assertEqual(union.update(), union)
     self.assertEqual(union.update_weak_type(False), union)
 
+  def test_experimental_pallas_deprecated_aliases(self):
+    import importlib
+    import types
+    from unittest import mock
+    from jax._src import deprecations
+    from jax.pallas import fuser as plfuser
+    from jax.experimental import pallas as exp_pl
+    from jax.experimental.pallas import fuser as exp_plfuser
+
+    aliases = [
+        (exp_pl, pl, "pallas_call"),
+        (exp_plfuser, plfuser, "fuse"),
+    ]
+    if sys.platform != "win32":
+      from jax.pallas import tpu_sc as plsc
+      from jax.experimental.pallas import mosaic_gpu as exp_plmgpu
+      from jax.experimental.pallas import tpu as exp_pltpu
+      from jax.experimental.pallas import tpu_sc as exp_plsc
+
+      aliases.extend([
+          (exp_pltpu, pltpu, "VMEM"),
+          (exp_plsc, plsc, "get_sparse_core_info"),
+          (exp_plmgpu, plmgpu, "GMEM"),
+      ])
+
+    self.assertFalse(deprecations.is_accelerated("jax-experimental-pallas"))
+    for exp_mod, mod, attr in aliases:
+      expected = sorted(
+          name
+          for name, value in vars(mod).items()
+          if not name.startswith("_") and not isinstance(value, types.ModuleType)
+      )
+      self.assertEqual(dir(exp_mod), expected)
+      self.assertIs(getattr(exp_mod, attr), getattr(mod, attr))
+      with self.assertRaisesRegex(AttributeError, "has no attribute"):
+        getattr(exp_mod, "nonexistent_attr")
+
+    state = deprecations._registered_deprecations["jax-experimental-pallas"]
+    with mock.patch.object(state, "accelerated", True):
+      for exp_mod, mod, attr in aliases:
+        with self.assertRaisesRegex(
+            AttributeError,
+            f"{exp_mod.__name__} is deprecated; use {mod.__name__} instead",
+        ):
+          _ = getattr(exp_mod, attr)
+      with self.assertRaises(ImportError):
+        from jax.experimental.pallas import pallas_call  # noqa: F401
+      with self.assertRaisesRegex(AttributeError, "pl.dot was deprecated"):
+        getattr(exp_pl, "dot")
+      self.assertIsNotNone(
+          importlib.import_module("jax.experimental.pallas.ops.tpu.matmul")
+      )
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

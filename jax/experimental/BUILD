@@ -342,12 +342,19 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "_pallas_deprecated_alias",
+    srcs = ["pallas/_deprecated_alias.py"],
+    deps = ["//jax/_src:deprecations"],
+)
+
+pytype_strict_library(
     name = "pallas",
     srcs = glob(
         [
             "pallas/**/*.py",
         ],
         exclude = [
+            "pallas/_deprecated_alias.py",
             "pallas/mosaic_gpu.py",
             "pallas/ops/gpu/**/*.py",
             "pallas/ops/tpu/**/*.py",
@@ -357,7 +364,7 @@ pytype_strict_library(
     ),
     visibility = ["//visibility:public"],
     deps = [
-        "//jax/_src:deprecations",
+        ":_pallas_deprecated_alias",
         "//jax/_src:source_info_util",
         "//jax/_src/pallas",
         "//jax/pallas",
@@ -372,6 +379,7 @@ pytype_strict_library(
         ":pallas_fuser_users",
     ],
     deps = [
+        ":_pallas_deprecated_alias",
         ":pallas",  # build_cleaner: keep
         "//jax/pallas:fuser",
     ],
@@ -402,7 +410,7 @@ pytype_strict_library(
         ":mosaic_gpu_users",
     ],
     deps = [
-        "//jax/_src:deprecations",
+        ":_pallas_deprecated_alias",
         "//jax/pallas:mosaic_gpu",
     ],
 )
@@ -412,8 +420,8 @@ pytype_strict_library(
     srcs = ["pallas/tpu.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":_pallas_deprecated_alias",
         ":pallas",  # build_cleaner: keep
-        "//jax/_src:deprecations",
         "//jax/_src/pallas/mosaic:core",
         "//jax/_src/pallas/mosaic:pipeline",
         "//jax/pallas:tpu",
@@ -427,6 +435,7 @@ pytype_strict_library(
         ":pallas_sc_users",
     ],
     deps = [
+        ":_pallas_deprecated_alias",
         ":pallas",  # build_cleaner: keep
         "//jax/pallas:tpu_sc",
     ],

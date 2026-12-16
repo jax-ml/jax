@@ -20,8 +20,6 @@ import path.
 These APIs are highly unstable and can change weekly. Use at your own risk.
 """
 
-from jax.pallas.mosaic_gpu import *  # noqa: F403
-
 import jax.pallas.mosaic_gpu as _mosaic_gpu
 
 _deprecations = {
@@ -37,15 +35,17 @@ _deprecations = {
         None,
     ),
 }
-del _mosaic_gpu
 
 import typing
 
 if typing.TYPE_CHECKING:
+  from jax.pallas.mosaic_gpu import *  # noqa: F403
   from jax.pallas.mosaic_gpu import RefUnion as RefUnion
 else:
-  from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
+  from jax.experimental.pallas._deprecated_alias import deprecated_alias as _deprecated_alias
 
-  __getattr__ = _deprecation_getattr(__name__, _deprecations)
-  del _deprecation_getattr
-del typing
+  __getattr__, __dir__, __all__ = _deprecated_alias(
+      __name__, _mosaic_gpu, _deprecations
+  )
+  del _deprecated_alias
+del _mosaic_gpu, typing
