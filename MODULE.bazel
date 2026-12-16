@@ -36,9 +36,9 @@ archive_override(
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-mvOGxZ6hJKM3WnWYprAA6cXybpcFqlw4Fuwg7kFeCwQ=",
-    strip_prefix = "rules_ml_toolchain-fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702.tar.gz"],
+    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
+    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
 )
 
 bazel_dep(name = "xla")
