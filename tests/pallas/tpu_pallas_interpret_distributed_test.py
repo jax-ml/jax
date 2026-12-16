@@ -19,6 +19,7 @@ contains only tests that use shard_map.
 """
 
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -27,6 +28,7 @@ from jax import lax
 from jax import pallas as pl
 from jax._src import shard_map
 from jax._src import test_util as jtu
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as interpret_lib
 import jax.numpy as jnp
 from jax.pallas import tpu as pltpu
 import numpy as np
@@ -1422,6 +1424,127 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     ):
       jax.block_until_ready(run(num_devices - 1))
     pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.named_parameters(
+      ("local_dma", "local_dma", False),
+      ("remote_dma", "remote_dma", True),
+      ("remote_dma_in_when", "remote_dma_in_when", True),
+      ("remote_dma_in_loop", "remote_dma_in_loop", True),
+      ("remote_signal", "remote_signal", True),
+      (
+          "collective_id",
+          "self_remote_dma",
+          False,
+          pltpu.CompilerParams(
+              collective_id=0, allow_collective_id_without_custom_barrier=True
+          ),
+      ),
+      ("tagged_barrier_semaphore", "tagged_remote_signal", False),
+      (
+          "skip_device_barrier",
+          "self_remote_dma",
+          False,
+          pltpu.CompilerParams(skip_device_barrier=True),
+      ),
+      ("core_signal", "core_signal", False),
+      ("core_axis_device_id_signal", "core_axis_device_id_signal", True),
+  )
+  def test_entry_barrier_only_for_communicating_kernels(
+      self, kind, expect_barrier, compiler_params=None
+  ):
+    pltpu.reset_tpu_interpret_mode_state()
+    peer = lambda: 1 - lax.axis_index("x")
+
+    def kernel(x_ref, o_ref, s1, s2):
+      if kind == "local_dma":
+        pltpu.async_copy(x_ref, o_ref, s1).wait()
+      elif kind in ("remote_dma", "self_remote_dma"):
+        target = peer() if kind == "remote_dma" else lax.axis_index("x")
+        pltpu.async_remote_copy(
+            x_ref, o_ref, s1, s2, device_id=(target,)
+        ).wait()
+      elif kind == "remote_dma_in_when":
+        @pl.when(lax.axis_index("x") == 0)
+        def _():
+          pltpu.async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait_send()
+        @pl.when(lax.axis_index("x") == 1)
+        def _():
+          pltpu.make_async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait_recv()
+      elif kind == "remote_dma_in_loop":
+        @pl.loop(0, 1)
+        def _(_):
+          pltpu.async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait()
+      elif kind == "remote_signal":
+        pl.semaphore_signal(s1, 1, device_id={"x": peer()})
+        pl.semaphore_wait(s1, 1)
+      elif kind == "tagged_remote_signal":
+        bar = pltpu.get_barrier_semaphore(tag="test_entry_barrier")
+        pl.semaphore_signal(bar, 1, device_id={"x": peer()}, core_index=0)
+        pl.semaphore_wait(bar, 1)
+      elif kind == "core_signal":
+        pl.semaphore_signal(s1, 1, core_index=1 - lax.axis_index("core"))
+        pl.semaphore_wait(s1, 1)
+      elif kind == "core_axis_device_id_signal":
+        pl.semaphore_signal(
+            s1, 1, device_id={"core": 1 - lax.axis_index("core")}
+        )
+        pl.semaphore_wait(s1, 1)
+      else:
+        raise ValueError(f"Unknown kernel kind: {kind}")
+
+    sem_type = (
+        pltpu.SemaphoreType.DMA if "dma" in kind else pltpu.SemaphoreType.REGULAR
+    )
+    interpret = pltpu.InterpretParams(detect_races=True)
+    out = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    if kind.startswith("core_"):
+      call = pl.kernel(
+          kernel,
+          mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=2),
+          out_type=out,
+          scratch_types=[sem_type(())] * 2,
+          compiler_params=compiler_params,
+          interpret=interpret,
+      )
+    else:
+      vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+      call = pl.pallas_call(
+          kernel,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[sem_type] * 2,
+          compiler_params=compiler_params,
+          interpret=interpret,
+      )
+
+    barrier = interpret_lib._barrier
+    calls = []
+
+    def counting_barrier(token, device_id):
+      calls.append(int(device_id))
+      return barrier(token, device_id)
+
+    mesh = jax.sharding.Mesh(jax.devices()[:2], ("x",))
+    fn = jax.jit(
+        shard_map.shard_map(
+            call,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    x = jnp.arange(8 * 256, dtype=jnp.float32).reshape((8, 256))
+    with mock.patch.object(interpret_lib, "_barrier", counting_barrier):
+      jax.block_until_ready(fn(x))
+    self.assertCountEqual(calls, [0, 1] if expect_barrier else [])
 
 
 if __name__ == "__main__":
