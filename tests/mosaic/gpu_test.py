@@ -4898,6 +4898,54 @@ class BarrierTest(TestCase):
     np.testing.assert_array_equal(y, np.ones((), dtype=np.int32))
 
   @parameterized.product(
+      collective_size=(1, 2),
+      orders_tensor_core=(False, True),
+  )
+  def test_collective_arrive_synchronizes_warpgroup(
+      self, collective_size, orders_tensor_core
+  ):
+    if orders_tensor_core and not jtu.is_cuda_compute_capability_at_least(
+        "10.0"
+    ):
+      self.skipTest("Only works on GPU with capability >= sm100")
+    i32 = ir.IntegerType.get_signless(32)
+    index = ir.IndexType.get()
+    cluster = (collective_size, 1, 1)
+
+    def kernel(ctx, dst, scratch):
+      del ctx
+      barrier, smem = scratch
+      memref.store(c(0, i32), smem, [])
+      gpu.barrier()
+
+      is_warp1 = arith.cmpi(
+          arith.CmpIPredicate.eq, warp_idx(sync=True), c(1, i32)
+      )
+      with when(is_warp1):
+        mgpu.nanosleep(c(500_000, i32))
+        memref.store(c(1, i32), smem, [])
+      barrier.arrive(orders_tensor_core=orders_tensor_core)
+      barrier.wait(orders_tensor_core=orders_tensor_core)
+
+      cta_idx = gpu.cluster_block_id(gpu.Dimension.x)
+      peer_idx = arith.subi(c(collective_size - 1, index), cta_idx)
+      peer = mgpu.get_cluster_ref(smem, gpu.Dimension.x, peer_idx)
+      with mgpu.single_thread():
+        memref.store(memref.load(peer, []), dst, [cta_idx])
+      barrier.arrive()
+      barrier.wait()
+
+    out_shape = jax.ShapeDtypeStruct((collective_size,), jnp.int32)
+    scratch = (
+        mgpu.ClusterBarrier((gpu.Dimension.x,)),
+        jax.ShapeDtypeStruct((), jnp.int32),
+    )
+    y = mgpu.as_gpu_kernel(
+        kernel, cluster, (128, 1, 1), (), out_shape, scratch, cluster=cluster
+    )()
+    np.testing.assert_array_equal(y, np.ones(collective_size, dtype=np.int32))
+
+  @parameterized.product(
       collective_dim=(0, 1, 2),
       cluster=list(itertools.product((1, 2, 4), repeat=3)),
   )
