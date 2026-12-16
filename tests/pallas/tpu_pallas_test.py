@@ -3362,6 +3362,33 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     self.assertTrue(np.all(y_i8 == -128))
     self.assertTrue(np.all(y_bool == True))
 
+  def test_poison_buffers_smem(self):
+    out_shape = (
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct((2, 3), jnp.float32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+        jax.ShapeDtypeStruct((2,), jnp.int8),
+        jax.ShapeDtypeStruct((2,), jnp.bool_),
+    )
+
+    def kernel(*out_refs):
+      for s, out_ref in zip(out_shape, out_refs):
+        ref = jax.empty_ref(s, memory_space=pltpu.SMEM)
+        for idx in np.ndindex(s.shape):
+          out_ref[idx] = ref[idx]
+
+    y_scalar, y_f32, y_i32, y_i8, y_bool = self.pallas_call(
+        kernel,
+        out_shape=out_shape,
+        out_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * len(out_shape),
+    )()
+
+    self.assertTrue(np.isnan(y_scalar))
+    self.assertTrue(np.all(np.isnan(y_f32)))
+    self.assertTrue(np.all(y_i32 == -(1 << 31)))
+    self.assertTrue(np.all(y_i8 == -128))
+    self.assertTrue(np.all(y_bool))
+
   @parameterized.parameters([
       pl.Buffered(1),
       pl.Buffered(2),

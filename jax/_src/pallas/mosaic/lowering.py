@@ -5655,7 +5655,7 @@ def _bitcast_convert_type_lowering_rule(
   return arith.bitcast(out_type, x)
 
 
-def _poison_memref(ref: ir.Value):
+def _poison_memref(ref: ir.Value, memory_space: AnyMemorySpace):
   memref_type = ref.type
   elem_type = memref_type.element_type
 
@@ -5673,17 +5673,31 @@ def _poison_memref(ref: ir.Value):
     )
 
   shape = memref_type.shape
-  if not shape:
-    memref.store(poison_val, ref, [])
-    return
+  zero = _make_index(0)
+  match memory_space:
+    case tpu_core.MemorySpace.VMEM:
+      vector_type = ir.VectorType.get(shape, elem_type)
+      poison_vec = vector.broadcast(vector_type, poison_val)
+      vector.store(poison_vec, ref, [zero] * len(shape))
+    case tpu_core.MemorySpace.SMEM:
+      one = _make_index(1)
+      bounds = [_make_index(d) for d in shape]
 
-  vector_type = ir.VectorType.get(shape, elem_type)
-  poison_vec = vector.broadcast(vector_type, poison_val)
+      # SMEM refs can be tiled, so loop per axis instead of flattening.
+      def _store(dim_idx: int, indices: list[ir.Value]):
+        if dim_idx == len(bounds):
+          memref.store(poison_val, ref, indices)
+          return
+        loop = scf.ForOp(zero, bounds[dim_idx], one)
+        with ir.InsertionPoint(loop.body):
+          _store(dim_idx + 1, [*indices, loop.induction_variable])
+          scf.yield_([])
 
-  index_type = ir.IndexType.get()
-  zero = arith.constant(index_type, 0)
-  indices = [zero] * len(shape)
-  vector.store(poison_vec, ref, indices)
+      _store(0, [])
+    case _:
+      raise NotImplementedError(
+          f"Buffer poisoning is not supported for {memory_space!r}."
+      )
 
 
 def _alloc_value(
@@ -5724,7 +5738,7 @@ def _alloc_value(
     op = tpu.AllocaUnionOp(result_types, group_sizes)
     if pallas_core.poison_buffers_enabled():
       for res in op.results:
-        _poison_memref(res)
+        _poison_memref(res, memory_space)
     return _RefUnionBundle(tuple(op.results))
   if isinstance(aval, state.AbstractRef):
     kernel_type = ctx.lowering_context.kernel_type
@@ -5757,7 +5771,7 @@ def _alloc_value(
     assert isinstance(memref_type, ir.MemRefType)
     res = memref.alloca(memref_type, [], [])
     if pallas_core.poison_buffers_enabled():
-      _poison_memref(res)
+      _poison_memref(res, memory_space)
     return res
   elif isinstance(aval, tpu_core.AbstractSemaphore):
     memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
