@@ -1808,7 +1808,7 @@ class StateControlFlowTest(jtu.JaxTestCase):
         v, acc = carry
         v[...] = v[...] + 1
         return v, acc + i
-      with config.mutable_array_checks(False), config.enable_checks(False):
+      with config.mutable_array_checks(False):
         _, total = lax.fori_loop(0, n, body, (x_view, jnp.int32(0)))
       return x_ref[...], total
 

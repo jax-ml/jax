@@ -49,7 +49,7 @@ from jax._src.errors import (
     ConcretizationTypeError, TracerArrayConversionError, TracerBoolConversionError,
     TracerIntegerConversionError, UnexpectedTracerError)
 from jax._src import flattree as ft
-from jax._src.tree_util import KeyPath, generate_key_paths, keystr, tree_map
+from jax._src.tree_util import KeyPath, keystr, tracing_registry, tree_map
 from jax._src import source_info_util
 from jax._src.util import (safe_zip, safe_map, curry, tuple_insert,
                            tuple_delete, cache, HashableWrapper,
@@ -148,7 +148,7 @@ class DebugInfo(NamedTuple):
 
   def set_result_paths(self, ans):
     result_paths = tuple(f"result{_clean_keystr_arg_names(path)}"
-                         for path, _ in generate_key_paths(ans))
+                         for path, _ in tracing_registry.flatten_with_path(ans)[0])
     return self._replace(result_paths=result_paths)
 
   @property
@@ -199,7 +199,7 @@ class DebugInfo(NamedTuple):
     """Keep only the result_paths for which `keep` is True."""
     assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
     if self.result_paths is None: return None
-    return tuple(v for v, b in unsafe_zip(self.result_paths, keep) if b)
+    return tuple(v for v, b in zip(self.result_paths, keep) if b)
 
   def with_unknown_names(self) -> DebugInfo:
     return self._replace(arg_names=None, result_paths=None)
