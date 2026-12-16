@@ -45,7 +45,7 @@ from jax._src.ad_checkpoint import saved_residuals
 from jax._src.mesh import AxisType, get_abstract_mesh, empty_concrete_mesh
 from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters.remat import remat_transform
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import tree_util
 from jax.custom_derivatives import SymbolicZero
 import jax.numpy as jnp
@@ -2391,10 +2391,11 @@ class ShardMapTest(jtu.JaxTestCase):
 
   def test_rewrite_process_call(self):
     def f(x):
-      sub = lu.wrap_init(
-        lambda x: [2. * x],
-        debug_info=api_util.debug_info("test", lambda x: [2. * x], (x,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      sub = lambda x: [2. * x]
+      dbg = api_util.debug_info("test", sub, (x,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          sub, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, x, call_jaxpr=jaxpr)[0] * x
 
     mesh = jtu.create_mesh((4,), ('x',))
@@ -2411,10 +2412,10 @@ class ShardMapTest(jtu.JaxTestCase):
     @jax.jit
     @partial(shard_map, mesh=mesh, in_specs=(P('x'),), out_specs=P('x'))
     def f(x):
-      sub = lu.wrap_init(
-        lambda: [2. * x],
-        debug_info=api_util.debug_info("test", lambda: [2. * x], (), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [])
+      sub = lambda: [2. * x]
+      dbg = api_util.debug_info("test", sub, (), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(sub, ft.flatten_args(), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, call_jaxpr=jaxpr)[0] * x
 
     x = jnp.arange(4.)

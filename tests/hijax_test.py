@@ -614,7 +614,7 @@ class HijaxTest(jtu.JaxTestCase):
 
   def test_closed_call(self):
     from jax._src import api_util
-    from jax._src import linear_util as lu
+    from jax._src import flattree as ft
 
     qx = QArray(
         arr=jnp.ones((2, 3), dtype=jnp.int8),
@@ -626,16 +626,14 @@ class HijaxTest(jtu.JaxTestCase):
 
     @jax.jit
     def test_fn(x):
-      flat_x, in_tree = jax.tree.flatten((x,))
-      dbg = api_util.debug_info('test_closed_call', f, flat_x, {})
-      flat_f, out_tree = api_util.flatten_fun_nokwargs(
-          lu.wrap_init(f, debug_info=dbg), in_tree
-      )
+      args_ft = ft.flatten_args(x)
+      dbg = api_util.debug_info('test_closed_call', f, (x,), {})
       from jax._src.interpreters import partial_eval as pe
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          flat_f, [core.typeof(v) for v in flat_x])
-      out = core.closed_call_p.bind(*consts, *flat_x, call_jaxpr=jaxpr)
-      return jax.tree.unflatten(out_tree(), out)
+      jaxpr, out_avals = pe.trace_to_jaxpr_nocache(
+          f, args_ft.map(core.typeof), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
+      out = core.closed_call_p.bind(*consts, *args_ft, call_jaxpr=jaxpr)
+      return out_avals.update(out).unflatten()
 
     res = test_fn(qx)
     self.assertIsInstance(res, QArray)
@@ -653,7 +651,7 @@ class HijaxTest(jtu.JaxTestCase):
 
   def test_closed_call_low_io(self):
     from jax._src import api_util
-    from jax._src import linear_util as lu
+    from jax._src import flattree as ft
 
     x = jnp.ones((2, 3), dtype=jnp.float32)
 
@@ -665,10 +663,10 @@ class HijaxTest(jtu.JaxTestCase):
     @jax.jit
     def test_fn(arr):
       dbg = api_util.debug_info('test_closed_call_low_io', f, [arr], {})
-      f_wrapped = lu.wrap_init(f, debug_info=dbg)
       from jax._src.interpreters import partial_eval as pe
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          f_wrapped, [core.typeof(arr)])
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          f, ft.flatten_args(core.typeof(arr)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       (out,) = core.closed_call_p.bind(*consts, arr, call_jaxpr=jaxpr)
       return out
 

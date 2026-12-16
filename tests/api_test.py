@@ -53,6 +53,7 @@ from jax._src import array
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
+from jax._src import flattree as ft
 from jax._src import state
 from jax._src import linear_util as lu
 from jax._src import test_util as jtu
@@ -7085,8 +7086,8 @@ class RematTest(jtu.JaxTestCase):
       def named_f(*args):
         my_f = lambda: (f(*args),)
         dbg = api_util.debug_info("test_remat", my_f, (), {})
-        jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-            lu.wrap_init(my_f, debug_info=dbg), [])
+        jaxpr, _ = pe.trace_to_jaxpr_nocache(my_f, ft.flatten_args(), dbg)
+        jaxpr, consts = pe.separate_consts(jaxpr)
         out, = core.eval_jaxpr_p.bind(*consts, call_jaxpr=jaxpr)
         return out
       return named_f
@@ -7141,8 +7142,9 @@ class RematTest(jtu.JaxTestCase):
     def call(f, *args):
       my_f = lambda *args: [f(*args)]
       dbg = api_util.debug_info("test_remat", my_f, args, {})
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          lu.wrap_init(my_f, debug_info=dbg), [core.typeof(x) for x in args])
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          my_f, ft.flatten_args(*(core.typeof(x) for x in args)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.eval_jaxpr_p.bind(*consts, *args, call_jaxpr=jaxpr)[0]
 
     f = call(add_one)

@@ -32,7 +32,6 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import hypothesis_test_util as htu
-from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 from jax._src import flattree as ft
 from jax._src.interpreters import partial_eval as pe
@@ -68,12 +67,6 @@ def trace_to_jaxpr(f: Callable, *args: Any):
       api_util.debug_info("state_test", f, (0,) * len(args), {}),
   )
 
-
-def wrap_init(f: Callable, nr_args: int):
-  # wrapper for lu.wrap_init with debugging info
-  return lu.wrap_init(
-      f,
-      debug_info=api_util.debug_info("state_test", f, (0,) * nr_args, {}))
 
 _cond = lambda fn: lambda *args: jax.lax.cond(jnp.array(True), fn, fn, *args)
 
@@ -865,8 +858,10 @@ class StateDischargeTest(jtu.JaxTestCase):
       def g(x):
         y_ref[...] = x + 1.0
         return []
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          wrap_init(g, 1), [core.typeof(x)])
+      dbg = api_util.debug_info("state_test", g, (0,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, x, call_jaxpr=jaxpr)
 
     y_ref_aval = shaped_array_ref((), jnp.float32)
@@ -1593,8 +1588,10 @@ class StateControlFlowTest(jtu.JaxTestCase):
     def f(x):
       y_ref = jax.new_ref(jnp.zeros_like(x))
       g_ = partial(g, y_ref)
-      sub = lu.wrap_init(g_, debug_info=api_util.debug_info("f", g, (x,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      dbg = api_util.debug_info("f", g, (x,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g_, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return prim.bind(*consts, x, call_jaxpr=jaxpr)[0]
     out = f(4.)
     np.testing.assert_array_equal(out, jnp.exp(4.))
