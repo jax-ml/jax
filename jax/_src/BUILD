@@ -996,6 +996,7 @@ pytype_strict_library(
         ":ad_util",
         ":config",
         ":core",
+        ":flattree",
         ":mesh",
         ":partial_eval",
         ":partition_spec",

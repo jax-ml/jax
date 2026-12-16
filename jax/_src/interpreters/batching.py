@@ -24,6 +24,7 @@ import numpy as np
 from jax._src import config
 from jax._src import core
 from jax._src.core import typeof
+from jax._src import flattree as ft
 from jax._src import source_info_util
 from jax._src import linear_util as lu
 from jax._src.partition_spec import PartitionSpec as P
@@ -402,10 +403,10 @@ def _batch_jaxpr2(
     axis_data,
     in_axes: tuple[int | NotMapped, ...],
   ) -> tuple[core.Jaxpr, tuple[int | NotMapped, ...]]:
-  f = lu.wrap_init(core.jaxpr_as_fun(closed_jaxpr),
-                   debug_info=closed_jaxpr.debug_info)
-  f, out_axes = _batch_jaxpr_inner(f, axis_data)
-  f = _batch_jaxpr_outer(f, axis_data, in_axes)
+  f = core.jaxpr_as_fun(closed_jaxpr)
+  def inner(tag, in_dims, *in_vals):
+    out_vals, out_axes = _batch_jaxpr_inner(f, axis_data, tag, in_dims, *in_vals)
+    return ft.flatten_list(out_vals).with_aux(out_axes)
   avals_in2 = []
   for aval, b in unsafe_zip(closed_jaxpr.in_avals, in_axes):
     if b is None:
@@ -419,8 +420,13 @@ def _batch_jaxpr2(
               varying=aval.mat.varying  | frozenset(axis_data.spmd_name))  # pyrefly: ignore[missing-attribute]
           aval = aval.update(manual_axis_type=mat)
       avals_in2.append(aval)
-  jaxpr_out, _, consts = pe.trace_to_jaxpr_dynamic(f, avals_in2)
-  return jaxpr_out.with_consts(consts), out_axes()
+  jaxpr_out, out_avals = pe.trace_to_jaxpr_nocache(
+      partial(_batch_jaxpr_outer, inner, in_axes),
+      ft.flatten_args(*avals_in2), closed_jaxpr.debug_info,
+      fun_returns_flat_tree=True)
+  jaxpr_out = jaxpr_out.replace(debug_info=closed_jaxpr.debug_info)
+  _, out_axes = out_avals.unpack_aux()
+  return jaxpr_out, out_axes
 
 def batch_jaxpr(closed_jaxpr, axis_data, in_batched, instantiate):
   inst = tuple(instantiate) if isinstance(instantiate, list) else instantiate
@@ -443,20 +449,25 @@ def batch_jaxpr_axes(closed_jaxpr, axis_data, in_axes, out_axes_dest):
 def _batch_jaxpr_axes(closed_jaxpr: core.Jaxpr,
                       axis_data: AxisData,
                       in_axes: Sequence[int], out_axes_dest: Sequence[int]):
-  f = lu.wrap_init(core.jaxpr_as_fun(closed_jaxpr),
-                   debug_info=closed_jaxpr.debug_info)
-  f, out_axes = _batch_jaxpr_inner(f, axis_data)
-  f, out_batched = _match_axes_jaxpr(f, axis_data, out_axes_dest, out_axes)
-  f = _batch_jaxpr_outer(f, axis_data, in_axes)
+  f = core.jaxpr_as_fun(closed_jaxpr)
+  def inner(tag, in_dims, *in_vals):
+    out_vals, out_axes = _batch_jaxpr_inner(f, axis_data, tag, in_dims, *in_vals)
+    out_vals, out_batched = _match_axes_jaxpr(
+        axis_data, out_axes_dest, out_axes, out_vals)
+    return ft.flatten_list(out_vals).with_aux(out_batched)
   avals_in = [core.unmapped_aval(axis_data.size, b, aval,
                                  axis_data.explicit_mesh_axis)
               if b is not None
               else aval for aval, b in unsafe_zip(closed_jaxpr.in_avals, in_axes)]
-  jaxpr_out, _, consts = pe.trace_to_jaxpr_dynamic(f, avals_in)
-  return jaxpr_out.with_consts(consts), out_batched()
+  jaxpr_out, out_avals = pe.trace_to_jaxpr_nocache(
+      partial(_batch_jaxpr_outer, inner, in_axes),
+      ft.flatten_args(*avals_in), closed_jaxpr.debug_info,
+      fun_returns_flat_tree=True)
+  jaxpr_out = jaxpr_out.replace(debug_info=closed_jaxpr.debug_info)
+  _, out_batched = out_avals.unpack_aux()
+  return jaxpr_out, out_batched
 
-@lu.transformation_with_aux2
-def _batch_jaxpr_inner(f, store, axis_data, tag, in_axes, *in_vals):
+def _batch_jaxpr_inner(f, axis_data, tag, in_axes, *in_vals):
   with core.take_current_trace() as parent_trace:
     trace = BatchTrace(parent_trace, tag, axis_data)
     in_tracers = [BatchTracer(trace, val, dim) if dim is not None else val
@@ -469,14 +480,9 @@ def _batch_jaxpr_inner(f, store, axis_data, tag, in_axes, *in_vals):
           core.add_explicit_mesh_axis_names(axis_data.explicit_mesh_axis)):
       outs = f(*in_tracers)
     out_vals, out_axes = unzip2(map(trace.to_batch_info, outs))
-  store.store(out_axes)
-  return out_vals
+  return out_vals, out_axes
 
-@lu.transformation_with_aux2
-def _match_axes_jaxpr(f, store, axis_data, out_axes_dest, out_axes, trace, in_axes,
-                      *in_vals):
-  out_vals = f(trace, in_axes, *in_vals)
-  out_axes = out_axes()
+def _match_axes_jaxpr(axis_data, out_axes_dest, out_axes, out_vals):
   out_axes_dest = [(None if src is None else 0)
                    if dst is zero_if_mapped else dst
                    for src, dst in unsafe_zip(out_axes, out_axes_dest)]
@@ -485,11 +491,9 @@ def _match_axes_jaxpr(f, store, axis_data, out_axes_dest, out_axes, trace, in_ax
     out_axes_dest = [out_axis_dest] * len(out_axes)
   out_vals = map(partial(matchaxis, axis_data), out_axes, out_axes_dest, out_vals)
   out_batched = [dst is not None for dst in out_axes_dest]
-  store.store(out_batched)
-  return out_vals
+  return out_vals, out_batched
 
-@lu.transformation2
-def _batch_jaxpr_outer(f, axis_data, in_dims, *in_vals):
+def _batch_jaxpr_outer(f, in_dims, *in_vals):
   in_dims = in_dims() if callable(in_dims) else in_dims
   in_dims = [canonicalize_axis(ax, np.ndim(x)) if isinstance(ax, int)
              else ax for x, ax in unsafe_zip(in_vals, in_dims)]  # pyrefly#2385
