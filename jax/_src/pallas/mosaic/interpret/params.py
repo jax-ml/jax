@@ -16,9 +16,13 @@ from collections.abc import Callable
 import dataclasses
 import enum
 from typing import Any, Literal
+import warnings
 
 from jax._src import callback
+from jax._src.typing import DeprecatedArg
 import numpy as np
+
+_DEPRECATED_ARG = DeprecatedArg()
 
 
 class LoggingMode(enum.Flag):
@@ -158,12 +162,7 @@ class InterpretParams(SharedInterpretParams):
       along grid dimensions with 'parallel' semantics and - the mapping of grid
       points to local (i.e. per-device) cores.
       Default: None.
-    allow_hbm_allocation_in_run_scoped: If `True`, allows the allocation of HBM
-      buffers (which are then shared across the cores in a device) in
-      `run_scoped`. While this behavior can be enabled in the interpreter,
-      allocating HBM buffers with `run_scoped` is not supported when executing
-      Pallas kernels on a real TPU.
-      Default: `False`.
+    allow_hbm_allocation_in_run_scoped: Deprecated and ignored.
     buffer_bounds: If "padded", reads and writes of a buffer are only considered
       out-of-bounds when they go beyond the 'padded shape' of a buffer. The
       amount of padding is determined by the TPU device kind that is being
@@ -193,12 +192,23 @@ class InterpretParams(SharedInterpretParams):
   grid_point_recorder: (
       Callable[[Any, tuple[np.int32, ...], np.int32], Any] | None
   ) = None
-  allow_hbm_allocation_in_run_scoped: bool = False
+  allow_hbm_allocation_in_run_scoped: bool | DeprecatedArg = _DEPRECATED_ARG
   buffer_bounds: Literal["logical", "padded"] = "logical"
   exact_dma_clock_slots: int | None = None
 
   def __post_init__(self):
     super().__post_init__()
+    if not isinstance(self.allow_hbm_allocation_in_run_scoped, DeprecatedArg):
+      # Deprecation added 2026 Dec 14
+      warnings.warn(
+          "InterpretParams.allow_hbm_allocation_in_run_scoped is deprecated"
+          " and ignored; it will be removed in a future release.",
+          category=DeprecationWarning,
+          stacklevel=3,
+      )
+      object.__setattr__(
+          self, "allow_hbm_allocation_in_run_scoped", _DEPRECATED_ARG
+      )
     if self.exact_dma_clock_slots is not None:
       if isinstance(self.exact_dma_clock_slots, bool):
         raise TypeError(

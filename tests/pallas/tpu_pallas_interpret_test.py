@@ -1075,9 +1075,7 @@ class InterpretTest(jtu.JaxTestCase):
       @pl.kernel(
           out_type=x,
           mesh=mesh,
-          interpret=pltpu.InterpretParams(
-              allow_hbm_allocation_in_run_scoped=False
-          ),
+          interpret=pltpu.InterpretParams(),
       )
       def kernel(x_ref, y_ref):
         def copy(hbm):
@@ -1099,39 +1097,23 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       first_core_to_copy=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_kernel(
-      self, first_core_to_copy, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_without_race(
+      self, first_core_to_copy, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
     second_core_to_copy = 1 if first_core_to_copy == 0 else 0
 
     @jax.jit
     def f(x):
-      # Thanks to the semaphore `sem` below, this test is race-free, and both
-      # cores access the shared HBM buffer entirely sequentially. If the
-      # runtime management of buffers were not done carefully, two issues
-      # could arise, each resulting in an attempt to access unallocated
-      # memory:
-      #  1. The first core to reach the `copy` function, inside the nested
-      #     `run_scoped`, might find that the shared HBM buffer has not been
-      #     allocated yet. This could happen if the other core were
-      #     repsonsible for allocating the HBM buffer when entering the nested
-      #     `run_scoped`; but that other core has not reached the nested
-      #     `run_scoped` yet, and hence has not allocated the HBM buffer yet.
-      #  2. The second core to reach the `copy` function might find that the
-      #     shared HBM buffer has been deallocated already. This could happen
-      #     if the other core (i.e. the first one to reach the `copy`
-      #     function) were responsible for deallocating the HBM buffer when
-      #     exiting the nested `run_scoped`. If that other core has already
-      #     run ahead to the end of the nested `run_scoped`, it will have
-      #     deallocated the HBM buffer.
+      # Thanks to the semaphore `sem` below, this test is race-free: both cores
+      # allocate a per-core VMEM buffer in the nested `run_scoped` and access
+      # the shared HBM output `y_ref` entirely sequentially.
       @pl.kernel(
           out_type=x,
           mesh=mesh,
           interpret=pltpu.InterpretParams(
-              detect_races=True, allow_hbm_allocation_in_run_scoped=True,
+              detect_races=True,
               dma_execution_mode=dma_execution_mode,
           ),
       )
@@ -1141,13 +1123,13 @@ class InterpretTest(jtu.JaxTestCase):
           def _():
             pl.semaphore_wait(sem, 1)
 
-          def copy(x_hbm_ref):
-            pltpu.sync_copy(x_ref, x_hbm_ref)
-            pltpu.sync_copy(x_hbm_ref, y_ref)
+          def copy(x_vmem_ref):
+            pltpu.sync_copy(x_ref, x_vmem_ref)
+            pltpu.sync_copy(x_vmem_ref, y_ref)
 
           pl.run_scoped(
               copy,
-              hbm_memory_space(x_ref.shape, x_ref.dtype),
+              pltpu.VMEM(x_ref.shape, x_ref.dtype),
           )
 
           @pl.when(jax.lax.axis_index('x') == first_core_to_copy)
@@ -1191,10 +1173,9 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       slow_core=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_kernel_with_race(
-      self, slow_core, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_with_race(
+      self, slow_core, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
 
@@ -1208,7 +1189,6 @@ class InterpretTest(jtu.JaxTestCase):
           mesh=mesh,
           interpret=pltpu.InterpretParams(
               detect_races=True,
-              allow_hbm_allocation_in_run_scoped=True,
               dma_execution_mode=dma_execution_mode,
               on_race='warn',
           ),
@@ -1216,28 +1196,23 @@ class InterpretTest(jtu.JaxTestCase):
       def kernel(x_ref, y_ref, z_ref, o_ref):
         """Copies `x_ref` to `z_ref` and computes `y_ref @ y_ref^t` into `o_ref`."""
         # The slow core performs an expensive matrix multiplication, and then
-        # copies from `x_ref` to `z_ref`, going through an HBM buffer that is
-        # shared between the two cores. The other core, aka. the fast core,
-        # proceeds directly to copying from `x_ref` to `z_ref`, going through
-        # the same shared HBM buffer. If the shared buffer were, incorrectly,
-        # deallocated by the fast core (once it is done copying from `x_ref`
-        # to `z_ref`) and then reallocated by the slow core (before it starts
-        # copying from `x_ref` to `z_ref`), we would not see any attempts of
-        # accessing unallocated memory. However, we would also not detect any
-        # races since the cores would operate on separate buffers.
-        def body(x_hbm_ref, vmem_ref_0, vmem_ref_1):
+        # copies from `x_ref` to the shared HBM output `z_ref` through a
+        # per-core VMEM buffer. The other core (the fast core) proceeds directly
+        # to copying from `x_ref` to `z_ref` without synchronizing, causing a
+        # write-write race on the shared HBM output `z_ref`.
+        def body(x_vmem_ref, vmem_ref_0, vmem_ref_1):
           @pl.when(jax.lax.axis_index('x') == slow_core)
           def _():
             pltpu.sync_copy(y_ref, vmem_ref_0)
             vmem_ref_1[...] = vmem_ref_0[...] @ jnp.transpose(vmem_ref_0[...])
             pltpu.sync_copy(vmem_ref_1, o_ref)
 
-          pltpu.sync_copy(x_ref, x_hbm_ref)
-          pltpu.sync_copy(x_hbm_ref, z_ref)
+          pltpu.sync_copy(x_ref, x_vmem_ref)
+          pltpu.sync_copy(x_vmem_ref, z_ref)
 
         pl.run_scoped(
             body,
-            hbm_memory_space(x.shape, x.dtype),
+            pltpu.VMEM(x.shape, x.dtype),
             pltpu.VMEM(y.shape, dtype=y.dtype),
             pltpu.VMEM((y.shape[0], y.shape[0]), dtype=y.dtype),
         )
@@ -1250,7 +1225,7 @@ class InterpretTest(jtu.JaxTestCase):
     )
     _, o = f(x, y)
     # We do not assert that the first result of `f` must be equal to `x`. This
-    # is because of the copying from `x` to the first result of `f` is racy, and
+    # is because the copying from `x` to the first result of `f` is racy, and
     # we should therefore not expect the first result of `f` to have a
     # well-defined value.
     np.testing.assert_array_equal(o, y @ jnp.transpose(y))
@@ -1703,7 +1678,6 @@ class InterpretTest(jtu.JaxTestCase):
         out_specs=pl.BlockSpec(memory_space=None),
         grid=(1,),
         interpret=pltpu.InterpretParams(
-            allow_hbm_allocation_in_run_scoped=True,
             uninitialized_memory='zero',
         ),
     )()

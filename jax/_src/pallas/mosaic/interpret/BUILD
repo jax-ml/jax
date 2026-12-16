@@ -34,6 +34,7 @@ py_library(
         ":utils",
         "//jax",
         "//jax/_src:callback",
+        "//jax/_src:typing",
     ] + py_deps("numpy"),
 )
 
