@@ -1802,6 +1802,23 @@ class StateControlFlowTest(jtu.JaxTestCase):
     self.assertAllClose(f(True), expected_true)
     self.assertAllClose(f(False), expected_false)
 
+  def test_transformed_ref_in_while_loop_carry(self):
+    @jax.jit
+    def f(n, idx):
+      x_ref = jax.new_ref(jnp.zeros((4,), dtype=jnp.int32))
+      x_view = x_ref.at[indexing.Slice(idx, 2)]
+      def body(i, carry):
+        v, acc = carry
+        v[...] = v[...] + 1
+        return v, acc + i
+      with config.mutable_array_checks(False), config.enable_checks(False):
+        _, total = lax.fori_loop(0, n, body, (x_view, jnp.int32(0)))
+      return x_ref[...], total
+
+    out, total = f(jnp.int32(3), jnp.int32(1))
+    self.assertArraysEqual(out, jnp.array([0, 3, 3, 0], dtype=jnp.int32))
+    self.assertArraysEqual(total, jnp.int32(3))
+
   @parameterized.named_parameters(
       ("remat", jax.remat), ("cond", _cond), ("jit", jax.jit),
       ("shard_map", partial(_shard_map, out_specs=P())))

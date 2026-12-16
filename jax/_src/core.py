@@ -199,7 +199,7 @@ class DebugInfo(NamedTuple):
     """Keep only the result_paths for which `keep` is True."""
     assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
     if self.result_paths is None: return None
-    return tuple(v for v, b in zip(self.result_paths, keep) if b)
+    return tuple(v for v, b in unsafe_zip(self.result_paths, keep) if b)
 
   def with_unknown_names(self) -> DebugInfo:
     return self._replace(arg_names=None, result_paths=None)
