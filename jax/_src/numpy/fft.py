@@ -1243,11 +1243,9 @@ def rfftfreq(n: int, d: ArrayLike = 1.0, *, dtype: DTypeLike | None = None,
         f"The n argument of jax.numpy.fft.rfftfreq must be positive. Got n = {n}."
     )
 
-  if n % 2 == 0:
-    k = jnp.arange(0, n // 2 + 1, dtype=dtype)
-
-  else:
-    k = jnp.arange(0, (n - 1) // 2 + 1, dtype=dtype)
+  # n // 2 + 1 is the right length for both even and odd n. Don't branch on
+  # n % 2: for a symbolic n the comparison is always False.
+  k = jnp.arange(0, n // 2 + 1, dtype=dtype)
 
   result = k / jnp.array(d * n, dtype=dtype)
 
