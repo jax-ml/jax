@@ -63,12 +63,12 @@ py_library(
 py_library(
     name = "primitives",
     srcs = ["primitives.py"],
-    strict_deps = False,
     visibility = ["//jax:internal"] + jax_visibility("pallas/mosaic/primitives"),
     deps = [
         ":core",
         "//jax/_src:batching",
         "//jax/_src:core",
+        "//jax/_src:deprecations",
         "//jax/_src:dtypes",
         "//jax/_src:effects",
         "//jax/_src:flattree",
@@ -87,7 +87,6 @@ py_library(
 py_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
-    strict_deps = False,
     deps = [
         ":core",
         ":helpers",
@@ -97,7 +96,6 @@ py_library(
         ":sc_lowering",
         ":tpu_info",
         "//jax/_src:basearray",
-        "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:dtypes",
         "//jax/_src:flattree",
@@ -106,10 +104,8 @@ py_library(
         "//jax/_src:mlir",
         "//jax/_src:partial_eval",
         "//jax/_src:sharding_impls",
-        "//jax/_src:source_info_util",
         "//jax/_src:tpu_custom_call",
-        "//jax/_src:tree_util",
-        "//jax/_src:util",
+        "//jax/_src:xla_metadata",
         "//jax/_src/lib",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic",
@@ -234,7 +230,6 @@ py_library(
 py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
-    strict_deps = False,
     deps = [
         ":core",
         ":helpers",
@@ -243,30 +238,37 @@ py_library(
         ":tpu_info",
         "//jax/_src:api",
         "//jax/_src:api_util",
+        "//jax/_src:batching",
+        "//jax/_src:config",
+        "//jax/_src:core",
+        "//jax/_src:deprecations",
+        "//jax/_src:effects",
         "//jax/_src:flattree",
         "//jax/_src:lax",
         "//jax/_src:numpy",
+        "//jax/_src:partial_eval",
+        "//jax/_src:source_info_util",
         "//jax/_src:tree",
         "//jax/_src:tree_util",
         "//jax/_src:typing",
         "//jax/_src:util",
         "//jax/_src/pallas",
         "//jax/_src/pallas/fuser:fusible_dtype",
-        "//jax/extend:backend",
     ] + py_deps("numpy"),
 )
 
 py_library(
     name = "random",
     srcs = ["random.py"],
-    strict_deps = False,
     deps = [
         ":primitives",
         "//jax/_src:api",
         "//jax/_src:blocked_sampler",
+        "//jax/_src:dtypes",
         "//jax/_src:numpy",
         "//jax/_src:random",
         "//jax/_src:typing",
+        "//jax/_src/pallas",
     ] + py_deps("numpy"),
 )
 
@@ -298,15 +300,12 @@ py_library(
 py_library(
     name = "prefetch",
     srcs = ["prefetch.py"],
-    strict_deps = False,
     deps = [
         ":core",
-        ":helpers",
         ":pipeline",
+        ":tpu_info",
         "//jax",
-        "//jax/_src:core",
         "//jax/_src:lax",
-        "//jax/_src:tree_util",
         "//jax/_src/pallas",
     ],
 )

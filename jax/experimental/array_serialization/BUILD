@@ -34,11 +34,17 @@ py_library(
         "__init__.py",
         "serialization.py",
     ],
-    strict_deps = False,
     visibility = ["//visibility:public"],
     deps = [
+        ":tensorstore_impl",
         "//jax",
-        "//jax/experimental/array_serialization:tensorstore_impl",
+        "//jax/_src:api",
+        "//jax/_src:layout",
+        "//jax/_src:sharding",
+        "//jax/_src:typing",
+        "//jax/_src:util",
+        "//jax/_src:xla_bridge",
+        "//jax/_src/lib",
     ] + py_deps([
         "absl/logging",
         "numpy",
@@ -48,12 +54,15 @@ py_library(
 py_library(
     name = "pytree_serialization",
     srcs = ["pytree_serialization.py"],
-    strict_deps = False,
     visibility = ["//visibility:public"],
     deps = [
+        ":pytree_serialization_utils",
+        ":tensorstore_impl",
         "//jax",
-        "//jax/experimental/array_serialization:pytree_serialization_utils",
-        "//jax/experimental/array_serialization:tensorstore_impl",
+        "//jax/_src:api_util",
+        "//jax/_src:layout",
+        "//jax/_src:path",
+        "//jax/_src:xla_bridge",
     ] + py_deps([
         "absl/logging",
         "numpy",
@@ -63,9 +72,9 @@ py_library(
 py_library(
     name = "pytree_serialization_utils",
     srcs = ["pytree_serialization_utils.py"],
-    strict_deps = False,
     deps = [
         "//jax",
+        "//jax/_src:export",
     ] + py_deps([
         "absl/logging",
         "numpy",
@@ -87,9 +96,14 @@ jax_multiplatform_test(
 py_library(
     name = "tensorstore_impl",
     srcs = ["tensorstore_impl.py"],
-    strict_deps = False,
     visibility = ["//visibility:public"],
-    deps = ["//jax"] + py_deps([
+    deps = [
+        "//jax",
+        "//jax/_src:api",
+        "//jax/_src:layout",
+        "//jax/_src:sharding_impls",
+        "//jax/_src:typing",
+    ] + py_deps([
         "numpy",
     ]),
 )

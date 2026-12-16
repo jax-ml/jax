@@ -158,7 +158,6 @@ py_library_providing_imports_info(
             "numpy/*.pyi",
         ],
     ),
-    strict_deps = False,
     type_checking = True,
     visibility = ["//visibility:public"],
     deps = [

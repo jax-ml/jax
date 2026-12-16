@@ -121,7 +121,6 @@ py_library(
         "xla_client.py",
         ":version",
     ],
-    strict_deps = False,
     deps = [
         ":_jax",
         "//jaxlib/cpu:_lapack",

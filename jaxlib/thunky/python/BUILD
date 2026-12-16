@@ -25,10 +25,10 @@ py_library(
         "thunky.py",
         "//jaxlib/thunky/dialect:_thunky_ops_gen.py",
     ],
-    strict_deps = False,
     type_checking = False,
     deps = [
         "//jaxlib/mlir",
+        "//jaxlib/mlir:core",
         "//jaxlib/mlir/_mlir_libs:_thunky_ext",
     ],
 )

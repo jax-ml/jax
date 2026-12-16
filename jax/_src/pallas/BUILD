@@ -40,6 +40,9 @@ py_library(
         "primitives.py",
         "utils.py",
     ],
+    # Circular imports with //third_party/py/jax/_src/pallas/mosaic:* and
+    # //third_party/py/jax/_src/pallas/fuser:block_spec (e.g. in einshape.py,
+    # pallas_call.py, mpmd.py) prevent declaring them as direct deps.
     strict_deps = False,
     visibility = [
         "//jax:internal",
@@ -49,13 +52,13 @@ py_library(
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:api_util",
-        "//jax/_src:basearray",
         "//jax/_src:batching",
         "//jax/_src:checkify",
         "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:custom_derivatives",
         "//jax/_src:debugging",
+        "//jax/_src:deprecations",
         "//jax/_src:dtypes",
         "//jax/_src:effects",
         "//jax/_src:export",
@@ -71,9 +74,11 @@ py_library(
         "//jax/_src:shard_map",
         "//jax/_src:source_info_util",
         "//jax/_src:traceback_util",
+        "//jax/_src:tree",
         "//jax/_src:tree_util",
         "//jax/_src:typing",
         "//jax/_src:util",
+        "//jax/_src:xla_metadata",
         "//jax/_src/lib",
     ] + py_deps("numpy"),
 )
@@ -83,7 +88,6 @@ py_library(
     srcs = [
         "pallas_test_util.py",
     ],
-    strict_deps = False,
     deps = [
         ":pallas",
         "//jax/_src:test_util",

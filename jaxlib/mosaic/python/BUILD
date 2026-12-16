@@ -28,11 +28,12 @@ py_library(
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_enums.py",
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_ops.py",
     ],
-    strict_deps = False,
     type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jaxlib/mlir",
+        "//jaxlib/mlir:core",
+        "//jaxlib/mlir:ir",
         "//jaxlib/mlir/_mlir_libs:_mosaic_gpu_ext",
     ],
 )
@@ -84,11 +85,12 @@ py_library(
         "_tpu_ops_gen.py",
         "tpu.py",
     ],
-    strict_deps = False,
     type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jaxlib/mlir",
+        "//jaxlib/mlir:arithmetic_dialect",
+        "//jaxlib/mlir:core",
         "//jaxlib/mlir/_mlir_libs:_tpu_ext_lib",
     ],
 )
