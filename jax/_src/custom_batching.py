@@ -23,7 +23,6 @@ from jax._src import api
 from jax._src import core
 from jax._src import flattree as ft
 from jax._src import custom_api_util
-from jax._src import linear_util as lu
 from jax._src import source_info_util
 from jax._src import traceback_util
 from jax._src import tree_util
@@ -228,13 +227,11 @@ def maybe_bdim_at_front(x, bdim):
 
 # Like batching.batch except (a) not curried and (b) returns inferred output
 # axes instead of accepting and matching a given spec of output axes. Assumes
-# `f` is pytree-flattened
-def vmap_unrestricted(f: lu.WrappedFun, *args, in_axes, axis_name, axis_size):
+# `f` returns a `FlatTree`.
+def vmap_unrestricted(f: Callable, *args, in_axes, axis_name, axis_size):
   axis_data = batching.AxisData(axis_name, axis_size, None, None)
   tag = core.TraceTag()
-  f, out_axes = batching.batch_subtrace(f, tag, axis_data, in_axes)
-  outs = f.call_wrapped(*args)
-  return outs, out_axes()
+  return batching.batch_subtrace_2(f, tag, axis_data, in_axes, args)
 
 
 ### custom_vmap_p rules
@@ -279,7 +276,6 @@ def custom_vmap_jvp(primals, tangents, *,
     extra_batched_ts = tree_map(lambda pb, tb: 0 if tb and not pb else None,
                                 in_batched_ps, in_batched_ts)
 
-    out_mutually_batched = lu.Store()
     flat_ps_ts, tree_ps_ts = tree_flatten((primals, tangents))
     flat_extra_batched_ps_ts, tree_ps_ts2 = tree_flatten(
         (extra_batched_ps, extra_batched_ts),
@@ -295,23 +291,23 @@ def custom_vmap_jvp(primals, tangents, *,
       out, out_batched = call_rule(rule, axis_size, mutually_batched, primals)
       check_vmap_rule_trees(
           rule, out_tree, tree_structure(out), tree_structure(out_batched))
-      out_mutually_batched.store(out_batched)
-      return out
+      return out, out_batched
 
     api_util.save_wrapped_fun_debug_info(to_jvp, call.debug_info)
-    def to_vmap_over_extra_batched_dims(primals, tangents):
-      return api.jvp(to_jvp, primals, tangents)
+    def to_vmap_over_extra_batched_dims_flat(*flat_args):
+      primals, tangents = tree_unflatten(tree_ps_ts, flat_args)
+      out_ps, out_ts, out_batched = api.jvp(
+          to_jvp, primals, tangents, has_aux=True)
+      flat_out, out_tree2 = tree_flatten((out_ps, out_ts))
+      return ft.flatten_list(flat_out).with_aux((out_tree2, out_batched))
 
-    to_vmap_over_extra_batched_dims_flat, out_tree2 = api_util.flatten_fun_nokwargs(
-        lu.wrap_init(to_vmap_over_extra_batched_dims,
-                     # TODO(necula): fix the debug_info calling convention
-                     debug_info=call.debug_info),
-        tree_ps_ts)
-
-    flat_out_ps_ts, flat_out_axes = vmap_unrestricted(
+    out_ps_ts_ft, flat_out_axes = vmap_unrestricted(
         to_vmap_over_extra_batched_dims_flat, *flat_ps_ts,
         in_axes=flat_extra_batched_ps_ts,
         axis_name=core.no_axis_name, axis_size=axis_size)
+    flat_out_ps_ts_ft, (out_tree2, out_mutually_batched) = (
+        out_ps_ts_ft.unpack_aux())
+    flat_out_ps_ts = list(flat_out_ps_ts_ft)
 
     n, ragged = divmod(len(flat_out_ps_ts), 2)
     assert not ragged
@@ -323,14 +319,14 @@ def custom_vmap_jvp(primals, tangents, *,
     flat_out_extra_batched_ts = [d is not None for d in flat_out_axes_t]
 
     out_ps, out_ts = tree_unflatten(
-        out_tree2(), [*flat_out_ps, *flat_out_ts])
+        out_tree2, [*flat_out_ps, *flat_out_ts])
     out_extra_batched_ps, out_extra_batched_ts = tree_unflatten(
-        out_tree2(), [*flat_out_extra_batched_ps, *flat_out_extra_batched_ts])
+        out_tree2, [*flat_out_extra_batched_ps, *flat_out_extra_batched_ts])
 
     out_batched_ps = tree_map(
-        operator.or_, out_mutually_batched.val, out_extra_batched_ps)
+        operator.or_, out_mutually_batched, out_extra_batched_ps)
     out_batched_ts = tree_map(
-        operator.or_, out_mutually_batched.val, out_extra_batched_ts)
+        operator.or_, out_mutually_batched, out_extra_batched_ts)
 
     return (out_ps, out_ts), (out_batched_ps, out_batched_ts)
 
