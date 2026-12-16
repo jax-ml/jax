@@ -244,7 +244,7 @@ def _copy_smem_to_gmem_abstract_eval(src, dst, *args, **params):
         f"shape {dst_shape}"
     )
 
-  return (), {state.ReadEffect(0), state.WriteEffect(1)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0), state.WriteEffect(1)}
 
 
 def _copy_smem_to_gmem_pp_eqn(
@@ -905,7 +905,7 @@ def _copy_gmem_to_smem_abstract_eval(src, dst, *args, has_barrier, **params):
         f" {partitioned_desc}"
     )
 
-  return (), {state.ReadEffect(0), state.WriteEffect(1)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0), state.WriteEffect(1)}
 
 
 def _copy_gmem_to_smem_pp_eqn(
@@ -1511,7 +1511,7 @@ async_prefetch_p.multiple_results = True
 def _async_prefetch_abstract_eval(ref, *args, **params):
   del args, params  # Unused.
   _check_ref(ref, "ref", gpu_core.GMEM)
-  return (), {state.ReadEffect(0)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0)}
 
 
 def _async_prefetch_pp_eqn(

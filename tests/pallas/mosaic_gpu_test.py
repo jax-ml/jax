@@ -41,6 +41,7 @@ from jax._src import core as jax_core
 from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
+from jax._src.interpreters import partial_eval as pe
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import arith as arith_dialect
 from jax._src.lib.mlir.dialects import gpu as gpu_dialect
@@ -11943,6 +11944,42 @@ class MosaicGPUPoisonTest(PallasTest, jtu.CudaArchSpecificTest):
           kernel,
           out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
       )()
+
+
+class MosaicGPUDCETest(jtu.JaxTestCase):
+
+  def test_copy_and_prefetch_prevent_dce(self):
+    gmem = plgpu.GMEM((8, 16), jnp.float32).get_ref_aval()
+    smem = plgpu.SMEM((8, 16), jnp.float32).get_ref_aval()
+    barrier = plgpu.Barrier(num_arrivals=1).get_ref_aval()
+
+    cases = [
+        (
+            "async_prefetch",
+            lambda g, s, b: plgpu.async_prefetch(g),
+            "async_prefetch",
+        ),
+        (
+            "copy_gmem_to_smem_barrier",
+            lambda g, s, b: plgpu.copy_gmem_to_smem(g, s, b),
+            "copy_gmem_to_smem",
+        ),
+        (
+            "copy_gmem_to_smem_no_barrier",
+            lambda g, s, b: plgpu.copy_gmem_to_smem(g, s, barrier=None),
+            "copy_gmem_to_smem",
+        ),
+        (
+            "copy_smem_to_gmem",
+            lambda g, s, b: plgpu.copy_smem_to_gmem(s, g),
+            "copy_smem_to_gmem",
+        ),
+    ]
+    for name, body, prim_name in cases:
+      with self.subTest(name):
+        jaxpr = jax.make_jaxpr(body)(gmem, smem, barrier).jaxpr
+        dced, _ = pe.dce_jaxpr(jaxpr, [], live_inputs=False)
+        self.assertEqual([e.primitive.name for e in dced.eqns], [prim_name])
 
 
 if __name__ == "__main__":
