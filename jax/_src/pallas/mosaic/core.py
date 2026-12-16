@@ -449,10 +449,6 @@ class TensorCoreMesh(pallas_core.Mesh):
   def dimension_semantics(self) -> Sequence[DimensionSemantics]:
     return [GridDimensionSemantics.PARALLEL]
 
-  def discharges_effect(self, effect: jax_core.Effect) -> Literal[False]:
-    del effect
-    return False
-
   def check_is_compatible_with(self, other_mesh: pallas_core.Mesh):
     if isinstance(other_mesh, TensorCoreMesh) and self != other_mesh:
       raise ValueError("You can't use two different TensorCoreMeshes.")
