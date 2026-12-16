@@ -184,6 +184,7 @@ pytype_strict_library(
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:core",
+        "//jax/_src:flattree",
         "//jax/_src:lax",
         "//jax/_src:partial_eval",
         "//jax/_src:sharding_impls",
