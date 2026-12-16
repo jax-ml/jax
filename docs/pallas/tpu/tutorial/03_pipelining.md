@@ -129,18 +129,6 @@ specify three main things:
 3.  **The Body Function:** The actual computation to perform on the blocks in
     VMEM.
 
-To query which grid iteration the current program is executing inside
-`pltpu.emit_pipeline`, pass `_explicit_indices=True` so the body receives a
-`step: pltpu.PipelineStep` as its first argument before the block `Ref`s, and
-read **`step.index[axis]`** to get the index for the specified grid dimension
-(instead of the deprecated `pl.program_id(axis)`).
-
-## Automating Pipelines with `emit_pipeline`
-
-On TPUs, when using the {func}`pl.kernel <jax.pallas.kernel>` API
-with a mesh, we can use `pltpu.emit_pipeline` inside our kernel to automatically
-generate the double-buffered loop.
-
 Here is an example of a pipelined matrix addition on a single TensorCore:
 
 ```{code-cell}
@@ -149,31 +137,82 @@ import jax.numpy as jnp
 from jax import pallas as pl
 from jax.pallas import tpu as pltpu
 
-
-# 1. Define the core computation acting on VMEM blocks
-def add_body(
-    step: pltpu.PipelineStep, x_vmem: jax.Ref, y_vmem: jax.Ref, o_vmem: jax.Ref
-):
-  del step
-  o_vmem[...] = x_vmem[...] + y_vmem[...]
-
-
-# 2. Define the kernel that emits the pipeline
+# Define the kernel that emits the pipeline
 def add_kernel(x_hbm: jax.Ref, y_hbm: jax.Ref, o_hbm: jax.Ref):
   # emit_pipeline handles the double buffering and async copies
   pltpu.emit_pipeline(
       add_body,
+
+      # 1. Our grid shape depends on our input shape
       grid=(x_hbm.shape[0] // 128, x_hbm.shape[1] // 128),
+
+      # 2. Iteration (i,j) reads blocks(i,j) from x_hbm and y_hbm ...
       in_specs=[
           pl.BlockSpec(block_shape=(128, 128), index_map=lambda i, j: (i, j)),
           pl.BlockSpec(block_shape=(128, 128), index_map=lambda i, j: (i, j)),
       ],
+      # ... and writes to block (i,j) in o_hbm
+      out_specs=pl.BlockSpec(
+          block_shape=(128, 128), index_map=lambda i, j: (i, j)
+      )
+  )(x_hbm, y_hbm, o_hbm)
+
+# 3. Define the core computation acting on VMEM blocks
+def add_body(
+    x_vmem: jax.Ref, y_vmem: jax.Ref, o_vmem: jax.Ref
+):
+  o_vmem[...] = x_vmem[...] + y_vmem[...]
+```
+
+### Deeper Pipelines with Multiple Buffering
+
+Double buffering hides exactly one block's worth of transfer time behind one
+block's worth of compute. That is only enough when the two take about the same
+time, and for the `add_kernel` above they do not. Each grid step copies in two
+`(128, 128)` blocks, runs a single vector add over them, and copies one block
+back out: three HBM transfers for one cheap elementwise op. The add finishes
+long before the next pair of blocks has arrived, so the core idles for the rest
+of every step:
+
+![Double Buffering Stall](../../../_static/pallas/pipelining_stall.svg)
+
+The fix is more buffers: with `n` buffers the pipeline can keep `n - 1`
+copies in flight at once, and those transfers overlap each other instead of
+being issued one per step.
+
+![Deeper Pipeline](../../../_static/pallas/pipelining_deep_buffering.svg)
+
+On TPU, buffer depth is set per argument via
+`pipeline_mode=pl.Buffered(buffer_count=n)` on the `BlockSpec`:
+
+```{code-cell}
+def deep_add_kernel(x_hbm: jax.Ref, y_hbm: jax.Ref, o_hbm: jax.Ref):
+  pltpu.emit_pipeline(
+      add_body,
+      grid=(x_hbm.shape[0] // 128, x_hbm.shape[1] // 128),
+      in_specs=[
+          # 4 buffers: up to 3 input copies in flight at a time.
+          pl.BlockSpec(
+              block_shape=(128, 128),
+              index_map=lambda i, j: (i, j),
+              pipeline_mode=pl.Buffered(buffer_count=4),
+          ),
+          pl.BlockSpec(
+              block_shape=(128, 128),
+              index_map=lambda i, j: (i, j),
+              pipeline_mode=pl.Buffered(buffer_count=4),
+          ),
+      ],
       out_specs=pl.BlockSpec(
           block_shape=(128, 128), index_map=lambda i, j: (i, j)
       ),
-      _explicit_indices=True,
   )(x_hbm, y_hbm, o_hbm)
 ```
+
+The tradeoff is VMEM: `buffer_count=4` on a `(128, 128)` float32 block costs
+256KiB per input instead of 128KiB. Deeper pipelines buy latency tolerance with
+space, so raise `buffer_count` only on the arguments whose copies are actually
+on the critical path, and only as far as VMEM allows.
 
 ### Parallelizing Across Cores
 

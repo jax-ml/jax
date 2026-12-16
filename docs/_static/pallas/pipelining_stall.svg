@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" width="100%" height="100%">
+  <style>
+    .bg { fill: #f8f9fa; stroke: #dadce0; stroke-width: 2; rx: 8; }
+    .box-copy-in { fill: #e8f0fe; stroke: #1a73e8; stroke-width: 2; rx: 4; }
+    .box-compute { fill: #e6f4ea; stroke: #1e8e3e; stroke-width: 2; rx: 4; }
+    .box-copy-out { fill: #fce8e6; stroke: #d93025; stroke-width: 2; rx: 4; }
+    .box-stall { fill: #fef7e0; stroke: #f9ab00; stroke-width: 2; stroke-dasharray: 4,3; rx: 4; }
+    .text-title { font-family: sans-serif; font-size: 16px; font-weight: bold; fill: #202124; text-anchor: middle; }
+    .text-label { font-family: sans-serif; font-size: 12px; fill: #202124; text-anchor: middle; }
+    .text-stall { font-family: sans-serif; font-size: 12px; font-weight: bold; fill: #b06000; text-anchor: middle; }
+    .text-header { font-family: sans-serif; font-size: 14px; font-weight: bold; fill: #5f6368; text-anchor: middle; }
+    .axis { stroke: #5f6368; stroke-width: 1; stroke-dasharray: 2,2; }
+    .arrow { stroke: #5f6368; stroke-width: 1.5; fill: none; }
+  </style>
+
+  <rect class="bg" x="10" y="10" width="780" height="280" />
+  <text x="400" y="35" class="text-title">Double Buffering: Compute Stalls on DMA</text>
+
+  <!-- Row Labels -->
+  <text x="25" y="118" class="text-header" style="text-anchor: start;">Copy In</text>
+  <text x="25" y="178" class="text-header" style="text-anchor: start;">Compute</text>
+  <text x="25" y="238" class="text-header" style="text-anchor: start;">Copy Out</text>
+
+  <!-- Grid Lines (one per time unit) -->
+  <line x1="150" y1="55" x2="150" y2="255" class="axis" />
+  <line x1="294" y1="55" x2="294" y2="255" class="axis" />
+  <line x1="438" y1="55" x2="438" y2="255" class="axis" />
+  <line x1="582" y1="55" x2="582" y2="255" class="axis" />
+  <line x1="726" y1="55" x2="726" y2="255" class="axis" />
+
+  <!-- Copy In: each block takes 3x as long as the add that consumes it -->
+  <rect class="box-copy-in" x="150" y="95" width="144" height="36" />
+  <text x="222" y="118" class="text-label">Copy In 0</text>
+  <rect class="box-copy-in" x="294" y="95" width="144" height="36" />
+  <text x="366" y="118" class="text-label">Copy In 1</text>
+  <rect class="box-copy-in" x="438" y="95" width="144" height="36" />
+  <text x="510" y="118" class="text-label">Copy In 2</text>
+  <rect class="box-copy-in" x="582" y="95" width="144" height="36" />
+  <text x="654" y="118" class="text-label">Copy In 3</text>
+
+  <!-- Compute: the add is short, so the core idles waiting for the next block -->
+  <rect class="box-compute" x="294" y="155" width="48" height="36" />
+  <text x="318" y="178" class="text-label">+0</text>
+  <rect class="box-stall" x="342" y="155" width="96" height="36" />
+  <text x="390" y="178" class="text-stall">STALL</text>
+  <rect class="box-compute" x="438" y="155" width="48" height="36" />
+  <text x="462" y="178" class="text-label">+1</text>
+  <rect class="box-stall" x="486" y="155" width="96" height="36" />
+  <text x="534" y="178" class="text-stall">STALL</text>
+  <rect class="box-compute" x="582" y="155" width="48" height="36" />
+  <text x="606" y="178" class="text-label">+2</text>
+  <rect class="box-stall" x="630" y="155" width="96" height="36" />
+  <text x="678" y="178" class="text-stall">STALL</text>
+
+  <!-- Copy Out -->
+  <rect class="box-copy-out" x="342" y="215" width="48" height="36" />
+  <text x="366" y="238" class="text-label">o0</text>
+  <rect class="box-copy-out" x="486" y="215" width="48" height="36" />
+  <text x="510" y="238" class="text-label">o1</text>
+  <rect class="box-copy-out" x="630" y="215" width="48" height="36" />
+  <text x="654" y="238" class="text-label">o2</text>
+
+  <!-- Time axis -->
+  <line x1="150" y1="270" x2="740" y2="270" class="arrow" />
+  <path d="M 734 265 L 742 270 L 734 275" class="arrow" />
+  <text x="440" y="287" class="text-label" style="fill: #5f6368;">Time</text>
+</svg>
