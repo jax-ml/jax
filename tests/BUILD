@@ -1726,6 +1726,7 @@ jax_multiplatform_test(
     backend_variant_args = {
         "cpu": ["--jax_num_generated_cases=40"],
         "cpu_x32": ["--jax_num_generated_cases=40"],
+        "gpu_a100": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 50,
