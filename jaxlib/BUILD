@@ -353,11 +353,7 @@ nanobind_pywrap_extension(
 py_test(
     name = "weakref_lru_cache_test",
     srcs = ["weakref_lru_cache_test.py"],
-    type_checking = False,
-    deps = [
-        ":weakref_lru_cache",
-        ":xla_client",
-    ] + py_deps([
+    deps = [":weakref_lru_cache"] + py_deps([
         "absl/flags",
         "absl/logging",
         "absl/testing",
@@ -367,11 +363,7 @@ py_test(
 py_test(
     name = "weak_value_interner_test",
     srcs = ["weak_value_interner_test.py"],
-    type_checking = False,
-    deps = [
-        ":weakref_lru_cache",
-        "//jax/_src:util",
-    ] + py_deps([
+    deps = ["//jax/_src:util"] + py_deps([
         "absl/flags",
         "absl/logging",
         "absl/testing",
@@ -1755,7 +1747,6 @@ py_library(
 py_test(
     name = "pytree_test",
     srcs = ["pytree_test.py"],
-    type_checking = False,
     deps = [
         ":_jax",
         ":xla_client",
@@ -1769,7 +1760,6 @@ py_test(
 py_test(
     name = "config_test",
     srcs = ["config_test.py"],
-    type_checking = False,
     deps = [
         ":_jax",
         ":xla_client",
@@ -1872,7 +1862,6 @@ nanobind_pywrap_extension(
 py_test(
     name = "exception_test",
     srcs = ["exception_test.py"],
-    type_checking = False,
     deps = [
         ":_jax",
         ":test_exceptions",

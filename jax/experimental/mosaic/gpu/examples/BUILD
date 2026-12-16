@@ -40,7 +40,6 @@ py_library(
 py_library(
     name = "matmul",
     srcs = ["matmul.py"],
-    type_checking = False,
     deps = [
         "//jax",
         "//jax/_src:mlir",
@@ -74,7 +73,6 @@ py_library(
 py_library(
     name = "flash_attention",
     srcs = ["flash_attention.py"],
-    type_checking = False,
     deps = [
         "//jax",
         "//jax/_src:mlir",

@@ -25,6 +25,7 @@ py_library(
         "thunky.py",
         "//jaxlib/thunky/dialect:_thunky_ops_gen.py",
     ],
+    # mlir-tblgen generated dialect bindings fail type checking.
     type_checking = False,
     deps = [
         "//jaxlib/mlir",

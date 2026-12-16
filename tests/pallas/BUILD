@@ -1478,7 +1478,6 @@ py_library(
     name = "tpu_pallas_mpmd_test_lib",
     testonly = True,
     srcs = ["tpu_pallas_mpmd_test.py"],
-    type_checking = False,
     visibility = if_oss(
         [],
         google_value = ["//tests/pallas/google:__pkg__"],
@@ -1491,6 +1490,7 @@ py_library(
         "//jax/_src:lax",
         "//jax/_src:test_util",
         "//jax/_src:tpu_custom_call",
+        "//jax/_src:xla_metadata",
         "//jax/_src/lib",
         "//jax/_src/pallas/fuser:fusible_dtype",
         "//jax/pallas",

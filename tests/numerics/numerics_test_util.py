@@ -1034,7 +1034,7 @@ def _fail_signed_zero(
     test_case,
     jax_fn: Callable,
     dtype,
-    signed_zero_errors: list[tuple[object, object]],
+    signed_zero_errors: list[tuple[Any, Any]],
     udt: np.dtype,
     itemsize: int,
     label: str = "",

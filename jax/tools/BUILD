@@ -44,7 +44,6 @@ py_library(
         "ignore_for_dep=third_party.py.jax.experimental.jax2tf",
         "ignore_for_dep=third_party.py.tensorflow",
     ],
-    type_checking = False,
     deps = [
         "//jax",
     ] + py_deps("absl-all"),

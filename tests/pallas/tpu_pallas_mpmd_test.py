@@ -199,8 +199,10 @@ class MpmdAsyncTest(jtu.JaxTestCase):
     ]
 
     for cfg in configs:
+      custom_call_config = cfg["custom_call_config"]
+      assert isinstance(custom_call_config, dict)
       self.assertEqual(
-          cfg["custom_call_config"].get("output_memory_space_colors"),
+          custom_call_config.get("output_memory_space_colors"),
           expected_colors,
       )
     out = f(x)
@@ -1097,7 +1099,7 @@ class MpmdTest(PallasSCTest):
     @jax.jit
     def fn(x):
       x_ref = jax.new_ref(x)
-      kernel(x_ref.reshape((-1, 128)))
+      kernel(x_ref.reshape((-1, 128)))  # pyrefly: ignore[missing-attribute]
       return jax.freeze(x_ref)
 
     np.testing.assert_array_equal(fn(x), x + 1)
@@ -1986,20 +1988,23 @@ class WeirdTupleTy(hijax.HiType):
   def dtype(self) -> jnp.dtype:
     return self.x0_aval.dtype
 
-  def lo_ty(self) -> list[jax_core.ShapedArray]:
+  def lo_ty(self) -> list[jax_core.AbstractValue]:
     return [self.x0_aval, self.x1_aval]
 
   def lower_val(self, hi_val: WeirdTuple) -> list[jax.Array]:
     assert isinstance(hi_val, WeirdTuple), f"Expected WeirdTuple, got {type(hi_val)}"
     return [hi_val.x0, hi_val.x1]
 
-  def raise_val(self, x0, x1) -> WeirdTuple:
+  def raise_val(self, *lo_vals) -> WeirdTuple:
+    x0, x1 = lo_vals
     return WeirdTuple(x0, x1)
 
   def get_ref_aval(self):
     from jax._src import state
 
-    return state.AbstractRef(self, memory_space=self.memory_space)
+    return state.AbstractRef(
+        self, memory_space=self.memory_space  # pyrefly: ignore[missing-attribute]
+    )
 
   def dma_start(
       self,
@@ -2245,7 +2250,9 @@ class MpmdPhysicalizeTest(jtu.JaxTestCase):
           return (x.update(dtype=jnp.float32), x.update(dtype=jnp.float32))
         raise NotImplementedError(type(x))
 
-      def abstract_pack(self, x, y):
+      def abstract_pack(self, *xs):
+        x, y = xs
+        del y
         if isinstance(x, jax_core.ShapedArray):
           return x.update(dtype=self)
         raise NotImplementedError(type(x))

@@ -28,6 +28,7 @@ py_library(
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_enums.py",
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_ops.py",
     ],
+    # mlir-tblgen generated dialect bindings fail type checking.
     type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
@@ -85,6 +86,7 @@ py_library(
         "_tpu_ops_gen.py",
         "tpu.py",
     ],
+    # mlir-tblgen generated dialect bindings fail type checking.
     type_checking = False,
     visibility = ["//visibility:public"],
     deps = [

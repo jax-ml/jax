@@ -46,7 +46,6 @@ py_library(
     strict_deps = False,
     # TODO: b/255503696: enable pytype
     tags = ["pytype_unchecked_annotations"],
-    type_checking = False,
     visibility = jax_visibility("jax2tf_internal"),
     deps = [
         "//jax",

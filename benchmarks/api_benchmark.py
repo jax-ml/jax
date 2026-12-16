@@ -532,9 +532,11 @@ def bench_remat_eager_retracing_overheads(state):
     f = double_compose(f)
   f = double_compose(checkpoint(f))
 
+  y = None
   while state:
     y, _ = jax.vjp(f, 3.)
-  y.block_until_ready()
+  if y is not None:
+    y.block_until_ready()
 
 @google_benchmark.register
 @google_benchmark.option.unit(google_benchmark.kMillisecond)
@@ -547,9 +549,11 @@ def bench_remat_eager_retracing_overheads_static_argnums(state):
     f = double_compose(f)
   f = double_compose(checkpoint(f, static_argnums=(1,)))
 
+  y = None
   while state:
     y, _ = jax.vjp(f, 3., True)
-  y.block_until_ready()
+  if y is not None:
+    y.block_until_ready()
 
 
 @google_benchmark.register
