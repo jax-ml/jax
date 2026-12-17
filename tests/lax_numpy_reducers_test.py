@@ -970,6 +970,48 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self.assertEqual(jnp.percentile(x, 50), 3.5)
 
   @jtu.sample_product(
+      op=["quantile", "nanquantile", "percentile", "nanpercentile"],
+      q_dtype=[np.float16, dtypes.bfloat16],
+  )
+  def testQuantileNarrowQDtype(self, op, q_dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/43554
+    q_val = 50.0 if "percentile" in op else 0.5
+    q = np.asarray(q_val, dtype=q_dtype)
+    is_nan_op = "nan" in op
+
+    values = [100000.0, 100001.0, np.nan] if is_nan_op else [100000.0, 100001.0]
+    x_high = np.array(values, dtype=np.float32)
+    jnp_fn = getattr(jnp, op)
+    np_fn = getattr(np, op)
+    np_ref = lambda a, q_: np_fn(a, float(q_)).astype(a.dtype)
+
+    args_maker_high = lambda: [x_high, q]
+    self._CheckAgainstNumpy(np_ref, jnp_fn, args_maker_high, check_dtypes=True)
+    self._CompileAndCheck(jnp_fn, args_maker_high, check_dtypes=True)
+
+    x_300 = np.arange(300, dtype=np.float32)
+    if is_nan_op:
+      x_300 = np.concatenate((x_300, np.array([np.nan], dtype=np.float32)))
+    args_maker_300 = lambda: [x_300, q]
+    self._CheckAgainstNumpy(np_ref, jnp_fn, args_maker_300, check_dtypes=True)
+
+    # Also verify weighted inverted_cdf works when q has narrower dtype than a/weights.
+    w_high = np.ones_like(x_high)
+    jnp_w_fn = lambda a, q_, w: jnp_fn(a, q_, weights=w, method="inverted_cdf")
+    np_w_fn = lambda a, q_, w: np_fn(
+        a, float(q_), weights=w, method="inverted_cdf").astype(a.dtype)
+    self._CheckAgainstNumpy(
+        np_w_fn, jnp_w_fn, lambda: [x_high, q, w_high], check_dtypes=True)
+
+  @unittest.skipIf(not config.enable_x64.value, "test requires X64")
+  def testQuantileFloat64NarrowQ(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43554
+    x = jnp.array([1e10, 1e10 + 1.0], dtype=jnp.float64)
+    out = jnp.quantile(x, jnp.array(0.5, dtype=jnp.float32))
+    self.assertEqual(out.dtype, jnp.float64)
+    self.assertEqual(out, 1e10 + 0.5)
+
+  @jtu.sample_product(
     [dict(a_shape=a_shape, axis=axis)
       for a_shape, axis in (
         ((), None),

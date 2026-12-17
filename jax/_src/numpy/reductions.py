@@ -2801,6 +2801,11 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
   if q_ndim > 1:
     raise ValueError(f"q must be have rank <= 1, got shape {q.shape}")
 
+  # Promote intermediate index and linear-interpolation operations so a
+  # narrower q.dtype does not truncate a.dtype values or round (n - 1).
+  with config.numpy_dtype_promotion('standard'):
+    calc_dtype = _upcast_f16(dtypes.result_type(a, q))
+  q = lax.convert_element_type(q, calc_dtype)
   a_shape = a.shape
   q_orig = q
 
@@ -2824,7 +2829,7 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
       a, weights = lax.sort_key_val(a, weights, dimension=axis)
     else:
       a = lax.sort(a, dimension=axis, is_stable=False)
-    counts = sum(lax.bitwise_not(lax._isnan(a)), axis=axis, dtype=q.dtype, keepdims=keepdims)
+    counts = sum(lax.bitwise_not(lax._isnan(a)), axis=axis, dtype=calc_dtype, keepdims=keepdims)
     shape_after_reduction = counts.shape
     q = lax.expand_dims(
       q, tuple(range(q_ndim, len(shape_after_reduction) + q_ndim)))
@@ -2859,7 +2864,7 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
       a, weights = lax.sort_key_val(a, weights, dimension=axis)
     else:
       a = lax.sort(a, dimension=axis, is_stable=False)
-    n = lax.convert_element_type(a_shape[axis], lax._dtype(q))
+    n = lax.convert_element_type(a_shape[axis], calc_dtype)
     q = lax.mul(q, n - 1)
     low = lax.floor(q)
     high = lax.ceil(q)
@@ -2890,8 +2895,8 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
                                         broadcast_dimensions=(0,))
 
   if method == "linear":
-    result = lax.add(lax.mul(low_value.astype(q.dtype), low_weight),
-                     lax.mul(high_value.astype(q.dtype), high_weight))
+    result = lax.add(lax.mul(low_value.astype(calc_dtype), low_weight),
+                     lax.mul(high_value.astype(calc_dtype), high_weight))
   elif method == "lower":
     result = low_value
   elif method == "higher":
@@ -2908,7 +2913,7 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
     bad_weights = lax.bitwise_or(lax.lt(weights, zeros), lax._isnan(weights))
     nan_data = lax._isnan(a)
     clean_weights = lax.select(lax.bitwise_or(bad_weights, nan_data), zeros, weights)
-    cum_weights = cumsum(clean_weights, axis=axis)
+    cum_weights = cumsum(lax.convert_element_type(clean_weights, calc_dtype), axis=axis)
     total_weight = lax_slicing.index_in_dim(cum_weights, -1, axis=axis, keepdims=keepdims)
     tw_f = lax.expand_dims(total_weight, tuple(range(q_ndim)))
     q_f = lax.reshape(q_orig, q_orig.shape + (1,) * total_weight.ndim)
@@ -2920,9 +2925,9 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
         lax.eq(cw_f, lax._const(cw_f, 0)))
     idx = sum(lax.convert_element_type(is_less, dtypes.default_int_dtype()), axis=axis + q_ndim, keepdims=keepdims)
     if squash_nans:
-      valid_counts = sum(lax.bitwise_not(nan_data), axis=axis, dtype=q.dtype, keepdims=keepdims)
+      valid_counts = sum(lax.bitwise_not(nan_data), axis=axis, dtype=calc_dtype, keepdims=keepdims)
     else:
-      valid_counts = lax.full_like(total_weight, a_shape[axis], dtype=q.dtype)
+      valid_counts = lax.full_like(total_weight, a_shape[axis], dtype=calc_dtype)
     limit = lax.sub(valid_counts, lax._const(valid_counts, 1))
     max_idx = lax.convert_element_type(limit, dtypes.default_int_dtype())
     max_idx_f = lax.expand_dims(max_idx, tuple(range(q_ndim)))
