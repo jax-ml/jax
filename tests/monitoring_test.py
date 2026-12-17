@@ -24,8 +24,27 @@ from jax._src import test_util as jtu
 
 class MonitoringTest(absltest.TestCase):
 
+  def setUp(self):
+    super().setUp()
+    self._orig_event_listeners = jax_src_monitoring.get_event_listeners()
+    self._orig_duration_listeners = (
+        jax_src_monitoring.get_event_duration_listeners()
+    )
+    self._orig_time_span_listeners = (
+        jax_src_monitoring.get_event_time_span_listeners()
+    )
+    self._orig_scalar_listeners = jax_src_monitoring.get_scalar_listeners()
+
   def tearDown(self):
     monitoring.clear_event_listeners()
+    for listener in self._orig_event_listeners:
+      monitoring.register_event_listener(listener)
+    for listener in self._orig_duration_listeners:
+      monitoring.register_event_duration_secs_listener(listener)
+    for listener in self._orig_time_span_listeners:
+      monitoring.register_event_time_span_listener(listener)
+    for listener in self._orig_scalar_listeners:
+      monitoring.register_scalar_listener(listener)
     super().tearDown()
 
   def test_record_event(self):

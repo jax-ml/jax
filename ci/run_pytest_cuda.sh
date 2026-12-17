@@ -53,7 +53,8 @@ export JAX_ENABLE_X64="$JAXCI_ENABLE_X64"
 
 # ==============================================================================
 # Calculate the optimal number of parallel processes for pytest
-# This will be the minimum of: GPU capacity, CPU core count, and a system RAM limit.
+# This will be the minimum of: GPU capacity (with a per-GPU cap), CPU core
+# count, a system RAM limit, and an overall worker cap.
 # ==============================================================================
 
 export gpu_count=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
@@ -70,9 +71,20 @@ echo "Reported memory per GPU: $memory_per_gpu_mib MiB"
 export memory_per_gpu_gib=$((memory_per_gpu_mib / 1024))
 echo "Effective memory per GPU: $memory_per_gpu_gib GiB"
 
-# Allow 3 GiB of GPU RAM per test.
+# Allow 3 GiB of GPU RAM per test, capped per GPU to avoid excessive GPU and
+# allocator contention on high-VRAM single-GPU slices (e.g. 1xB200 with 180 GiB
+# VRAM on a 1/8-host runner slice).
 export max_tests_per_gpu=$((memory_per_gpu_gib / 3))
-echo "Max tests per GPU (assuming 3GiB/test): $max_tests_per_gpu"
+if [[ $max_tests_per_gpu -lt 1 ]]; then
+  max_tests_per_gpu=1
+fi
+echo "Initial max tests per GPU (assuming 3GiB/test): $max_tests_per_gpu"
+
+max_tests_per_gpu_cap="${JAXCI_PYTEST_MAX_TESTS_PER_GPU:-28}"
+if [[ $max_tests_per_gpu_cap -gt 0 && $max_tests_per_gpu_cap -lt $max_tests_per_gpu ]]; then
+  max_tests_per_gpu=$max_tests_per_gpu_cap
+  echo "Capping max tests per GPU to: $max_tests_per_gpu"
+fi
 
 export num_processes=$((gpu_count * max_tests_per_gpu))
 echo "Initial number of processes based on GPU capacity: $num_processes"
@@ -86,6 +98,9 @@ echo "Total system RAM: $total_ram_gib GiB"
 
 # Set a safety limit for system RAM usage, e.g., 1/6th of total.
 export host_memory_limit=$((total_ram_gib / 6))
+if [[ $host_memory_limit -lt 1 ]]; then
+  host_memory_limit=1
+fi
 echo "Host memory process limit (1/6th of total RAM): $host_memory_limit"
 
 if [[ $num_cpu_cores -lt $num_processes ]]; then
@@ -96,6 +111,19 @@ fi
 if [[ $host_memory_limit -lt $num_processes ]]; then
   num_processes=$host_memory_limit
   echo "Adjusting num_processes to match host memory limit: $num_processes"
+fi
+
+# Cap total pytest-xdist workers to avoid severe collection, controller, and
+# per-GPU allocator contention on large multi-GPU hosts (e.g. 8xH100 running
+# -n 208 with 26 workers/GPU).
+max_processes_cap="${JAXCI_PYTEST_MAX_PROCESSES:-64}"
+if [[ $max_processes_cap -gt 0 && $max_processes_cap -lt $num_processes ]]; then
+  num_processes=$max_processes_cap
+  echo "Capping num_processes to overall worker limit: $num_processes"
+fi
+
+if [[ $num_processes -lt 1 ]]; then
+  num_processes=1
 fi
 
 echo "Final number of processes to run: $num_processes"
@@ -110,7 +138,10 @@ export XLA_FLAGS=--xla_gpu_force_compilation_parallelism=1
 
 echo "Running CUDA tests..."
 mkdir -p test-artifacts
-"$JAXCI_PYTHON" -m pytest -n $num_processes --tb=short --maxfail=20 \
+# Use work-stealing scheduling so idle workers rebalance long-running test
+# modules (e.g. Mosaic GPU / SciPy linalg) instead of straggling behind
+# --dist=load's static initial chunks.
+"$JAXCI_PYTHON" -m pytest -n "$num_processes" --dist=worksteal --tb=short --maxfail=20 \
 -o faulthandler_timeout=1800 --durations=20 \
 --junitxml=test-artifacts/junit.xml \
 tests examples \
