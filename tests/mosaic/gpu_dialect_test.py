@@ -3598,6 +3598,122 @@ class DialectLoweringTest(MosaicGpuTest):
         instr_ks.append({0: 32, 1: 64}[k_encoding])
     self.assertEqual(instr_ks, [64] * (k // 64))
 
+  def test_tcgen05_mma_smem_descriptor_version(self):
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 0)
+    )
+    m = n = 128
+    k = 64
+    with self.kernel():
+      f16 = ir.F16Type.get()
+      smem = mgpu_utils.smem()
+      tiled_ty = ir.MemRefType.get((m // 8, 1, 8, k), f16, memory_space=smem)
+      a, b = undefs(tiled_ty, tiled_ty)
+      tcgen05.mma(
+          tcgen05.TMEMRef(
+              undefs(i32),
+              (m, n),
+              ir.F32Type.get(),
+              tcgen05.tmem_default_layout(packing=1),
+          ),
+          a,
+          mgpu_utils.memref_transpose(b, (1, 0, 3, 2)),
+          a_swizzle=128,
+          b_swizzle=128,
+      )
+    self.assertTrue(self.module.operation.verify())
+
+    # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001.
+    mma_ops = [
+        op
+        for op in self.find_ops(llvm.InlineAsmOp)
+        if "tcgen05.mma" in op.asm_string.value
+    ]
+    self.assertNotEmpty(mma_ops)
+    for op in mma_ops:
+      desc_high_words = re.findall(
+          r"mov\.b64 ([ab])_desc, \{\1_desc_low, (\d+)\};",
+          op.asm_string.value,
+      )
+      self.assertCountEqual([name for name, _ in desc_high_words], ("a", "b"))
+      for _, high_word in desc_high_words:
+        self.assertEqual((int(high_word) >> (46 - 32)) & 0b111, 0b001)
+
+  @parameterized.named_parameters(
+      (
+          "scales",
+          (1, 1, 32, 16),
+          (128, 4),
+          ir.Float8E8M0FNUType.get,
+          tcgen05.scales_layout,
+          tcgen05.async_copy_scales_smem_to_tmem,
+          {},
+      ),
+      (
+          "b_scales_m64_collective",
+          (1, 1, 64, 16),
+          (256, 4),
+          ir.Float8E8M0FNUType.get,
+          tcgen05.b_scales_m64_collective_layout,
+          tcgen05.async_copy_scales_smem_to_tmem,
+          {"collective": True},
+      ),
+      (
+          "sparse_metadata",
+          (1, 1, 128, 64),
+          (128, 64),
+          lambda: ir.IntegerType.get_signless(2),
+          tcgen05.sparse_meta_layout,
+          tcgen05.async_copy_sparse_metadata_smem_to_tmem,
+          {},
+      ),
+      (
+          "operand",
+          (16, 1, 8, 64),
+          (128, 64),
+          ir.F16Type.get,
+          lambda: tcgen05.tmem_default_layout(packing=2),
+          tcgen05.async_copy_smem_to_tmem,
+          {"swizzle": 128},
+      ),
+  )
+  def test_tcgen05_cp_smem_descriptor_version(
+      self, smem_shape, tmem_shape, dtype_fn, layout_fn, copy_fn, kwargs
+  ):
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 0)
+    )
+    with self.kernel():
+      dtype = dtype_fn()
+      smem_ref = undefs(
+          ir.MemRefType.get(smem_shape, dtype, memory_space=mgpu_utils.smem())
+      )
+      tmem_ref = tcgen05.TMEMRef(undefs(i32), tmem_shape, dtype, layout_fn())
+      copy_fn(smem_ref, tmem_ref, **kwargs)
+    self.assertTrue(self.module.operation.verify())
+
+    # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001.
+    cp_ops = [
+        op
+        for op in self.find_ops(llvm.InlineAsmOp)
+        if "tcgen05.cp" in op.asm_string.value
+    ]
+    self.assertNotEmpty(cp_ops)
+    for op in cp_ops:
+      desc_op = op.operands[1].owner
+      self.assertIsInstance(desc_op, llvm.OrOp)
+      desc_const = desc_op.rhs.owner
+      self.assertIsInstance(desc_const, arith.ConstantOp)
+      self.assertEqual((desc_const.literal_value >> 46) & 0b111, 0b001)
+
 
 if hp is not None:
   @hps.composite

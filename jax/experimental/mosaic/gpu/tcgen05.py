@@ -40,12 +40,22 @@ TMEM_MAX_COLS = 512
 # (`tcgen05.alloc.exclusive`), which must be the only TMEM allocation that
 # exists at any point in time.
 TMEM_EXCLUSIVE_MAX_COLS = 576
-TCGEN05_SMEM_DESCRIPTOR_BIT = 1 << 46
 LAYOUT = fa.TCGEN05_LAYOUT
 TRANSPOSED_LAYOUT = fa.TCGEN05_TRANSPOSED_LAYOUT
 ROW_LAYOUT = fa.TCGEN05_ROW_LAYOUT
 COL_LAYOUT = fa.TCGEN05_COL_LAYOUT
 TMEM_NATIVE_LAYOUT = fa.TMEM_NATIVE_LAYOUT
+
+
+def _create_smem_descriptor(*args, **kwargs) -> mma_utils.SmemDescriptor:
+  # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001:
+  # https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-shared-memory-descriptor
+  return mma_utils.create_descriptor(*args, **kwargs, const_init=1 << 46)
+
+
+def _encode_smem_descriptor(*args, **kwargs) -> ir.Value:
+  # Same version field in bits 46-48 as `_create_smem_descriptor`.
+  return mma_utils.encode_descriptor(*args, **kwargs, const_init=1 << 46)
 
 
 def create_instr_descriptor(
@@ -595,14 +605,14 @@ def mma(
     a_operand = a.address
     a_fastest = mma_utils.Dim.K
   else:
-    a_operand = mma_utils.create_descriptor(
+    a_operand = _create_smem_descriptor(
         a,
         swizzle=a_swizzle,
         mn_size=m,
         logical_k_major=False,
     )
     a_fastest = a_operand.fastest_dim
-  b_desc = mma_utils.create_descriptor(
+  b_desc = _create_smem_descriptor(
       b,
       swizzle=b_swizzle,
       mn_size=n_group_elems,
@@ -2115,7 +2125,7 @@ def async_copy_scales_smem_to_tmem(
       store_addr = arith.addi(
           tmem_ref.address, arith.constant(i32, 4 * k_tile),
       )
-      desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+      desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
       _tcgen05_cp(
           "64x128b", store_addr, desc, multicast="warpx2::01_23", collective=collective,
       )
@@ -2156,7 +2166,7 @@ def async_copy_scales_smem_to_tmem(
         arith.constant(i32, 4 * smem_shape[0] * k_tile + 4 * mn_tile),
     )
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp(
         "32x128b", store_addr, desc, multicast="warpx4", collective=collective,
     )
@@ -2200,7 +2210,7 @@ def async_copy_sparse_metadata_smem_to_tmem(
     )
     store_ptr = arith.addi(tmem_ref.address, arith.constant(i32, 4 * k_tile))
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp("128x128b", store_ptr, desc, collective=collective)
 
 
@@ -2281,7 +2291,7 @@ def async_copy_smem_to_tmem(
           smem_minor_tile * cps_per_smem_minor_tile + cp_idx
       ) * tmem_cols_per_cp
       store_addr = arith.addi(tmem_ref.address, arith.constant(i32, tmem_col))
-      desc = mma_utils.encode_descriptor(
+      desc = _encode_smem_descriptor(
           load_ptr, leading_byte_offset, stride_byte_offset, swizzle
       )
       _tcgen05_cp(cp_shape, store_addr, desc, collective=collective)
