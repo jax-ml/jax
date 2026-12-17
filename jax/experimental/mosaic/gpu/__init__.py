@@ -33,6 +33,7 @@ from .core import (
 from .launch_context import (
     AsyncCopyImplementation as AsyncCopyImplementation,
     GLOBAL_BROADCAST as GLOBAL_BROADCAST,
+    L2CacheHint as L2CacheHint,
     LaunchContext as LaunchContext,
     MemRefTransform as MemRefTransform,
     CopyPartition as CopyPartition,
@@ -40,6 +41,7 @@ from .launch_context import (
     TMAReductionOp as TMAReductionOp,
     TileTransform as TileTransform,
     TransposeTransform as TransposeTransform,
+    VALID_L2_CACHE_HINTS as VALID_L2_CACHE_HINTS,
 )
 
 from .dialect_lowering import (

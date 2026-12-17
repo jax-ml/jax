@@ -3598,6 +3598,80 @@ class DialectLoweringTest(MosaicGpuTest):
         instr_ks.append({0: 32, 1: 64}[k_encoding])
     self.assertEqual(instr_ks, [64] * (k // 64))
 
+  def test_async_copy_l2_cache_hint_validation_guards(self):
+    i32 = ir.IntegerType.get_signless(32)
+    shape = (64, 64)
+    gmem_ty = ir.MemRefType.get(shape, ir.F32Type.get())
+    smem_ty = ir.MemRefType.get(
+        shape, ir.F32Type.get(), memory_space=mgpu_utils.smem()
+    )
+    barrier_ty = ir.MemRefType.get(
+        [], mgpu.dialect.BarrierType.get(), memory_space=mgpu_utils.smem()
+    )
+
+    with self.kernel() as launch_ctx:
+      gmem_ref, smem_ref, barrier_memref = undefs(gmem_ty, smem_ty, barrier_ty)
+      gmem_ref.owner.attributes[launch_context.ORIGINAL_KERNEL_ARG_ATTR] = (
+          ir.UnitAttr.get()
+      )
+      barrier = mgpu_utils.DialectBarrierRef.from_barrier_memref(
+          barrier_memref
+      ).barrier_ref
+
+      with self.assertRaisesRegex(ValueError, "Unsupported L2 cache hint"):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            barrier=barrier,
+            l2_cache_hint="invalid_hint",  # type: ignore[arg-type]
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "only supported for GMEM -> SMEM copies"
+      ):
+        launch_ctx.async_copy(
+            src_ref=smem_ref,
+            dst_ref=gmem_ref,
+            l2_cache_hint="evict_first",
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "only supported for GMEM -> SMEM copies"
+      ):
+        launch_ctx.async_copy(
+            src_ref=smem_ref,
+            dst_ref=gmem_ref,
+            l2_cache_hint="evict_normal",
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "CP_ASYNC implementation does not support l2_cache_hint"
+      ):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            implementation=launch_context.AsyncCopyImplementation.CP_ASYNC,
+            oob_mode=launch_context.OOBFillMode.PROMISE_IN_BOUNDS,
+            l2_cache_hint="evict_first",
+        )
+
+      gather_idxs = mgpu.FragmentedArray.splat(
+          arith.constant(i32, 0),
+          (64,),
+          layout=mgpu.TMA_INDICES_LAYOUT,
+          is_signed=False,
+      )
+      with self.assertRaisesRegex(
+          NotImplementedError, "Gather/scatter TMA does not support l2_cache_hint"
+      ):
+        launch_ctx.async_copy(
+            src_ref=gmem_ref,
+            dst_ref=smem_ref,
+            gmem_slice=(gather_idxs, slice(None)),
+            barrier=barrier,
+            l2_cache_hint="evict_first",
+        )
+
 
 if hp is not None:
   @hps.composite
