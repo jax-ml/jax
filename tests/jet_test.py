@@ -272,6 +272,30 @@ class JetTest(jtu.JaxTestCase):
   @jtu.skip_on_devices("tpu")
   def test_reduce_min(self): self.unary_check(lambda x: x.min(axis=1))
   @jtu.skip_on_devices("tpu")
+  def test_reduce_max_first(self): self.unary_check(partial(lax.reduce_max, axes=(1,), gradient_convention='first'))
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_min_first(self): self.unary_check(partial(lax.reduce_min, axes=(1,), gradient_convention='first'))
+
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_minmax_first_ties_multiaxis_and_zero_size(self):
+    x_base = jnp.array([[1.0, 5.0, 5.0], [5.0, 2.0, 5.0]])
+    t1 = jnp.arange(6, dtype=x_base.dtype).reshape(2, 3)
+    t2 = t1 * 10.0
+    x0 = jnp.zeros((3, 0, 5), dtype=np.float32)
+    t0 = jnp.ones_like(x0)
+    for op, x in [(lax.reduce_max, x_base), (lax.reduce_min, -x_base)]:
+      val, (s1, s2) = jet(
+          lambda a: op(a, (0, 1), gradient_convention='first'), (x,), ((t1, t2),))
+      self.assertAllClose((val, s1, s2), (x[0, 1], t1[0, 1], t2[0, 1]))
+      val0, (s0,) = jet(
+          lambda a: op(a, (1,), gradient_convention='first'), (x0,), ((t0,),))
+      self.assertEqual(val0.shape, (3, 5))
+      self.assertAllClose(s0, jnp.zeros((3, 5), dtype=np.float32))
+    with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
+      jet(lambda a: lax.reduce_max(a, (0,), reduction_order='linear',
+                                   gradient_convention='first'),
+          (x_base,), ((t1,),))
+  @jtu.skip_on_devices("tpu")
   def test_all_max(self):    self.unary_check(jnp.max)
   @jtu.skip_on_devices("tpu")
   def test_all_min(self):    self.unary_check(jnp.min)

@@ -65,6 +65,7 @@ from jax.tree_util import (register_pytree_node, tree_structure,
                            treedef_is_leaf, tree_flatten, tree_unflatten,)
 
 from jax._src import ad_util
+from jax._src import api
 from jax._src import core
 from jax._src import dispatch
 from jax._src import flattree as ft
@@ -759,6 +760,9 @@ def _gen_reduce_choose_taylor_rule(chooser_fun):
   def chooser_taylor_rule(primals_in, series_in, **params):
     operand, = primals_in
     gs, = series_in
+    if params.get("gradient_convention") == "first":
+      primal_out, f_jvp = api.linearize(partial(chooser_fun, **params), operand)
+      return primal_out, [f_jvp(g) for g in gs]
     primal_out = chooser_fun(operand, **params)
     axes = params.pop("axes", None)
     primal_dtype = gs[0].dtype
