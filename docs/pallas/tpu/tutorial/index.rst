@@ -22,3 +22,9 @@ programming.
    :maxdepth: 2
 
    01_tpus
+
+.. toctree::
+   :caption: Part 2: Intermediate Concepts
+   :maxdepth: 2
+
+   05_aliasing_mutation
