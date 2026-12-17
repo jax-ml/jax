@@ -4362,11 +4362,11 @@ def _abs_lowering_rule(ctx: LoweringRuleContext, x):
   raise NotImplementedError(aval_out.dtype)
 
 
-@register_lowering_rule(
-    lax.neg_p, kernel_types=[*tpu_core.CoreType], ensure_mlir_values=False
-)
+@register_lowering_rule(lax.neg_p, kernel_types=[*tpu_core.CoreType])
 def _neg_lowering_rule(ctx: LoweringRuleContext, x):
   (x_aval,) = ctx.avals_in
+  if jnp.issubdtype(x_aval.dtype, jnp.floating):
+    return arith.negf(x)
   new_ctx = ctx.replace(
       avals_in=(jax_core.ShapedArray((), x_aval.dtype), x_aval),
       block_shapes=((), *ctx.block_shapes)

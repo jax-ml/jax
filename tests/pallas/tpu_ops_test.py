@@ -1924,6 +1924,32 @@ class OpsTest(ptu.PallasTPUTest):
     result = self.pallas_call(kernel, out_shape=x)(x)
     np.testing.assert_array_equal(result, x)
 
+  @parameterized.parameters(
+      (jnp.float32, pltpu.VMEM),
+      (jnp.bfloat16, pltpu.VMEM),
+      (jnp.float32, pltpu.SMEM),
+  )
+  def test_neg(self, dtype, memory_space):
+    x = np.array(
+        [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan], dtype=dtype
+    )
+    if memory_space == pltpu.VMEM:
+      x = np.tile(x, (8, 16))
+
+    def kernel(x_ref, o_ref):
+      if memory_space == pltpu.VMEM:
+        o_ref[...] = -x_ref[...]
+      else:
+        for i in range(x.size):
+          o_ref[i] = -x_ref[i]
+
+    spec = pl.BlockSpec(memory_space=memory_space)
+    out = self.pallas_call(
+        kernel, out_shape=x, in_specs=[spec], out_specs=spec
+    )(x)
+    uint = np.dtype(f"uint{8 * x.dtype.itemsize}")
+    self.assertArraysEqual(np.asarray(out).view(uint), (-x).view(uint))
+
 
 class ConvTest(ptu.PallasTPUTest):
 
