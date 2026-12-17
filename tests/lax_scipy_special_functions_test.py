@@ -413,15 +413,33 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self.assertAllClose(lsp_special.dawsn(x), osp_special.dawsn(x))
 
   @jtu.sample_product(
-      n=[0, 1, 2, 3, 10, 50]
+      n=[0, 1, 2, 3, 4, 8, 9, 10, 50]
   )
   def testScipySpecialFunBernoulli(self, n):
     dtype = jnp.zeros(0).dtype  # default float dtype.
     scipy_op = lambda: osp_special.bernoulli(n).astype(dtype)
     lax_op = functools.partial(lsp_special.bernoulli, n)
     args_maker = lambda: []
-    self._CheckAgainstNumpy(scipy_op, lax_op, args_maker, atol=0, rtol=1E-5)
-    self._CompileAndCheck(lax_op, args_maker, atol=0, rtol=1E-5)
+    # scipy.special.bernoulli(4) truncates at k^-4 < 1e-15 (rel err ~1.7e-12).
+    rtol = {np.float32: 1e-5, np.float64: 1e-11}
+    self._CheckAgainstNumpy(scipy_op, lax_op, args_maker, atol=0, rtol=rtol)
+    self._CompileAndCheck(
+        lax_op, args_maker, atol=0, rtol={np.float32: 1e-5, np.float64: 1e-14}
+    )
+
+  def testScipySpecialFunBernoulliExact(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43577.
+    dtype = jnp.zeros(0).dtype
+    expected_even = np.array([
+        1, 1/6, -1/30, 1/42, -1/30, 5/66,
+        -691/2730, 7/6, -3617/510, 43867/798, -174611/330,
+    ], dtype=dtype)
+    actual = lsp_special.bernoulli(20)
+    self.assertArraysEqual(actual[:10:2], expected_even[:5])
+    rtol = {np.float32: 1e-5, np.float64: 1e-14}
+    self.assertAllClose(actual[::2], expected_even, atol=0, rtol=rtol)
+    self.assertArraysEqual(actual[1], jnp.array(-0.5, dtype=dtype))
+    self.assertArraysEqual(actual[3::2], jnp.zeros(9, dtype=dtype))
 
   @parameterized.parameters(
       ([-1, -1, 5, 5], [0, 2, -1, 7], False),
