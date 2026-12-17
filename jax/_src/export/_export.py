@@ -1709,7 +1709,7 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
       current_platform_idx = ctx.dim_var_values[0]
       case_platforms: Sequence[str] = module_platforms
     else:
-      current_platform_idx = cast(ir.Value, mlir.ir_constant(np.int32(0)))
+      current_platform_idx = mlir.ir_constant(np.int32(0))
       case_platforms = lowering_platforms
     # Compute the rule index based on the current platform
     i32_type = mlir.aval_to_ir_type(ctx.module_context, core.ShapedArray((), dtype=np.int32))
