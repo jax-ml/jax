@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import inspect
 import operator
-from functools import partial, lru_cache
+from functools import partial
 import re
 from typing import Any, NoReturn
 
@@ -31,7 +31,7 @@ from jax._src.tree_util import (
     broadcast_flattened_prefix_with_treedef, treedef_is_leaf, tree_structure,
     tracing_registry)
 from jax._src import linear_util as lu
-from jax._src.util import (safe_map, Unhashable, safe_zip,
+from jax._src.util import (cache, safe_map, Unhashable, safe_zip,
                            weakref_lru_cache)
 from jax._src import traceback_util
 
@@ -272,7 +272,7 @@ def _argnums_partial(_fun: Callable,
   return _fun(*args, **kwargs)
 
 
-@lru_cache(maxsize=4096)
+@cache(max_size=4096, trace_context_in_key=False)
 def donation_vector(donate_argnums, donate_argnames, in_tree,
                     kws: bool = True) -> tuple[bool, ...]:
   """Returns a tuple with a boolean value for each leaf in args and kwargs.
