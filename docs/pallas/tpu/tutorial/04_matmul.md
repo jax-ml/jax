@@ -5,7 +5,7 @@ jupytext:
     extension: .md
     format_name: myst
     format_version: 0.13
-    jupytext_version: 1.16.4
+    jupytext_version: 1.19.8
 kernelspec:
   display_name: Python 3 (ipykernel)
   language: python
@@ -272,16 +272,54 @@ what the chip is capable of, then we will be *compute bound*.
 
 Because matmul FLOPs are cubic in their input sizes and memory bandwidth usage
 is quadratic, we expect that we will get compute bound as we get bigger and
-bigger.
+bigger. Specifically, we can write out the intensity of a square `f32` matmul symbolically:
+$$
+\frac{\text{FLOPs}}{\text{bytes}} = \frac{2 n^3}{3 n^2 \cdot 4} = \frac{n}{6}
+$$
+
+so the condition for being compute bound is $n / 6 > I_\text{chip}$, i.e. $n > 6
+\, I_\text{chip}$, where $I_\text{chip}$ is the chip's arithmetic intensity (its
+FLOP/s divided by its memory bandwidth). With $I_\text{chip} \approx 240$ that
+means $n > 1440$: a $1024 \times 1024 \times 1024$ `f32` matmul, which is not a
+small matmul, is still memory bound. Two constants stand between us and the
+compute bound:
+
+1.  **The chip's arithmetic intensity, $I_\text{chip} \approx 240$ FLOPs/byte.**
+    This is by far the dominant term. In the time it takes to deliver one byte from HBM, the
+    MXUs could have done ~240 FLOPs. Accelerator FLOP/s have grown much faster
+    than HBM bandwidth across generations, so $I_\text{chip}$ has been going
+    *up* over time: every new chip pushes the crossover point further out, and a
+    kernel that was compute bound on an older chip can become memory bound on a
+    newer, faster one.
+2.  **The $6 = 12 \text{ bytes} / 2 \text{ FLOPs}$.** The 12 is three $n \times
+    n$ arrays (two inputs and one output) at 4 bytes each per element; the 2 is
+    the multiply and the add in each multiply-accumulate. This factor is why we
+    need $n$ to be *six times* the chip intensity rather than merely equal to
+    it, and it is the one constant we have some control over — which is the
+    subject of the next section.
+
+In other words, "bigger and bigger" is really "bigger than a few thousand", and
+the few thousand comes almost entirely from how imbalanced the hardware is. The
+asymptotics guarantee that a crossover exists; the constants put it out past
+where a lot of real matmuls live.
+
+It's also worth noting that this analysis assumed `m = k = n`. The
+cubic-vs-quadratic argument only buys us anything when *all three* dimensions
+grow. If one dimension stays small — say `m = 1`, as in autoregressive decoding
+— then the FLOPs are $2kn$ while the bytes are $(k + kn + n) \cdot
+\text{itemsize} \approx 4kn$, and the intensity is pinned near $0.5$ FLOPs/byte
+no matter how large `k` and `n` get. Such a matmul is hopelessly memory bound
+and no amount of growth will fix it; the only lever left is reducing the bytes.
 
 ### `bfloat16` matrix multiplication
 
-To make it easier for matrix multiplication to be compute bound on TPU, we could
-also use a smaller dtype for our inputs and outputs. The previous example used
+To make it easier for matrix multiplication to be compute bound on TPU, we can use a smaller dtype for our inputs and outputs. The previous example used
 `float32` inputs and outputs, but TPUs also support the `bfloat16` data type for
 matrix multiplication. On some chips, we will have the same FLOP/s (or higher)
 while *halving our memory bandwidth usage*. This makes it much easier to be
-compute bound for smaller matrices.
+compute bound for smaller matrices: in the analysis above, halving the bytes
+per element takes the 12 down to 6, so the condition becomes $n > 3 \,
+I_\text{chip}$ and the crossover moves from 1440 down to 720.
 
 Let's add `bf16` support to our matrix multiplication kernel.
 
@@ -383,6 +421,8 @@ as possible! There are two main constraints:
     the fewer loop iterations we will have in our pipeline. This will make the
     size of the bubbles at the beginning and end of the pipeline larger relative
     to the total pipeline and this overhead can be nontrivial.
+
+Ultimately, finding the right compromise between these two constraints is a matter of trial and error. You'll want to test your kernels on a large number of possible block sizes and find the settings that work best for your particular hardware and workload. 
 
 ## Templating the matrix multiplication
 
