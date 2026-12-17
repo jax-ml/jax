@@ -293,8 +293,11 @@ def transformation2(gen, fun: WrappedFun, *gen_static_args) -> WrappedFun:
 def transformation(gen, fun: WrappedFun, *gen_static_args) -> WrappedFun:
   def gen2(f, *args, **kwargs):
     gen_inst = gen(*args, **kwargs)
-    args_, kwargs_ = next(gen_inst)
-    return gen_inst.send(f(*args_, **kwargs_))
+    try:
+      args_, kwargs_ = next(gen_inst)
+      return gen_inst.send(f(*args_, **kwargs_))
+    finally:
+      gen_inst.close()
   return transformation2(gen2, fun, *gen_static_args)()
 
 # Backwards compat only. TODO: deprecate
@@ -302,10 +305,13 @@ def transformation(gen, fun: WrappedFun, *gen_static_args) -> WrappedFun:
 def transformation_with_aux(gen, fun: WrappedFun, *gen_static_args) -> WrappedFun:
   def gen2(f, store, *args, **kwargs):
     gen_inst = gen(*args, **kwargs)
-    args_, kwargs_ = next(gen_inst)
-    ans, aux = gen_inst.send(f(*args_, **kwargs_))
-    store.store(aux)
-    return ans
+    try:
+      args_, kwargs_ = next(gen_inst)
+      ans, aux = gen_inst.send(f(*args_, **kwargs_))
+      store.store(aux)
+      return ans
+    finally:
+      gen_inst.close()
   return transformation_with_aux2(gen2, fun, *gen_static_args)()
 
 @curry
