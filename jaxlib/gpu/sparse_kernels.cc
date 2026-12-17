@@ -284,6 +284,16 @@ static ffi::Error CsrFromDenseFfiV2(
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_analysis(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
+  int64_t actual_rows = 0, actual_cols = 0, actual_nnz = 0;
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      gpusparseSpMatGetSize(mat_b, &actual_rows, &actual_cols, &actual_nnz));
+  if (actual_nnz > nnz) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroyDnMat(mat_a));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroySpMat(mat_b));
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "csr_fromdense: number of nonzeros (%d) exceeds nse (%d)", actual_nnz,
+        nnz));
+  }
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_convert(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
@@ -551,6 +561,16 @@ static ffi::Error CooFromDenseFfiV2(gpuStream_t stream,
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_analysis(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
+  int64_t actual_rows = 0, actual_cols = 0, actual_nnz = 0;
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      gpusparseSpMatGetSize(mat_b, &actual_rows, &actual_cols, &actual_nnz));
+  if (actual_nnz > nnz) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroyDnMat(mat_a));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroySpMat(mat_b));
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "coo_fromdense: number of nonzeros (%d) exceeds nse (%d)", actual_nnz,
+        nnz));
+  }
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_convert(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
