@@ -269,6 +269,6 @@ jobs:
             --//jax:build_jaxlib="${BUILD_JAXLIB}" \
             --//jax:build_jax="${BUILD_JAX}" \
             --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON}" \
-            --action_env=JAX_ENABLE_X64="${ENABLE_X64}" \
+            --test_env=JAX_ENABLE_X64="${ENABLE_X64}" \
             --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${RBE_IMAGE}" \
             "${JAXCI_ROCM_LOCK_FLAG:-}"
