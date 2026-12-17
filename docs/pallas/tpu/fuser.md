@@ -5,7 +5,7 @@ jupytext:
     extension: .md
     format_name: myst
     format_version: 0.13
-    jupytext_version: 1.16.4
+    jupytext_version: 1.19.6
 kernelspec:
   display_name: Python 3
   language: python
@@ -28,7 +28,7 @@ y = matmul(x, w)                         # Pallas kernel (f32 output)
 out = jax.nn.relu(y + b)                 # bias and ReLU
 ```
 
-Without fusion, this runs as three separate passes over HBM:
+Without Pallas fusion, this runs as three separate passes over HBM:
 
 1. An XLA fusion reads `w_q` (`int8`) and writes dequantized `w` (`bfloat16`).
 2. The Pallas kernel reads `x` and `w` (`bfloat16`), and writes `y` (`float32`).
@@ -42,50 +42,6 @@ Counting only the large arrays (assuming the kernel streams weights once, as whe
 | Output | `4·M·N` (write `y`) + `4·M·N` (read `y`) + `4·M·N` (write `out`) = `12·M·N` | `4·M·N` |
 
 Writing hand-fused variants like `dequant_matmul_bias_relu` does not scale: models vary across prologues (`int8`/`int4` weights, block scales, transposes, buffer slices) and epilogues (activations, residuals, output quantization), causing a combinatorial explosion of kernels or flags. With `jax.pallas.fuser`, the kernel author writes `matmul` once with fusion hooks, and callers write plain JAX around it.
-
-## Mental model
-
-The fuser splits the problem into two halves:
-
-1. **Capture** (`@fuser.fuse` and `@fuser.fusible`): Traces the user's whole-array function, locates the single fusible kernel call, and cuts the computation there. Operations feeding each operand become an *input fusion*; operations consuming the kernel's result become an *output fusion*. Both are passed to the kernel wrapper as `fuser.Fusion` callbacks.
-2. **Blocking** (`get_fusion_values`, `pull_block_spec`, `push_block_spec`, `push_pull_block_spec`): A Pallas kernel never sees whole arrays — at each grid step it operates on one tile (*block*) per operand in VMEM, described by a `BlockSpec` `(block_shape, index_map)`. The fuser turns whole-array fusions into block-level functions and derives the `BlockSpec` for every captured array:
-   * **Pull** flows backward through an input fusion: given the kernel's demand for a block of `w`, derive which blocks of `w_q` and `w_scale` determine it.
-   * **Push, then pull** handles an output fusion: push the kernel's output `BlockSpec` forward to find the final output `BlockSpec`, then pull backward to derive `BlockSpec`s for any epilogue side inputs (like `b`).
-
-Inside the compiled program, input and output fusions run directly inside the pipeline compute body on VMEM:
-
-```text
-         HBM inputs (e.g. `x`, `w_q`, `w_scale`, `b`)
-                         |
-                         |  Pipelined DMA copy-in
-                         v
-              Input fusion ops (VMEM)
-            + Core Pallas kernel body
-            + Output fusion ops (VMEM)
-                         |
-                         |  Pipelined DMA copy-out
-                         v
-                  HBM outputs (`out`)
-```
-
-### Block locality
-
-Pulling requires each operation to be *block-local*: every block of the output must depend on one rectangular block of each operand, at a position determined by the output block index:
-
-| Operation | Result block | Operand block |
-|---|---|---|
-| Elementwise (`exp`, `relu`, `+`, `*`, casts) | `(bm, bn)` at `(i, j)` | `(bm, bn)` at `(i, j)` |
-| Broadcast `(1, N) -> (M, N)` | `(bm, bn)` at `(i, j)` | `(1, bn)` at `(0, j)` |
-| Transpose | `(bm, bn)` at `(i, j)` | `(bn, bm)` at `(j, i)` |
-| Static slice `a[s:s+M]` | `(bm, bn)` at `(i, j)` | `(bm, bn)` at `(i + s // bm, j)` if `s % bm == 0` |
-| `a.sum(axis=1)`, `a: (M, K)` | `(bm,)` at `(i,)` | `(bm, K)` at `(i, 0)` (full reduced axis) |
-| 2D `lhs @ rhs`, `(M, K) @ (K, N)` | `(bm, bn)` at `(i, j)` | `lhs`: `(bm, K)` at `(i, 0)`; `rhs`: `(K, bn)` at `(0, j)` |
-
-Operations that are not block-local along a tiled axis — such as `cumsum`, `sort`, FFTs, or arbitrary gathers — can only fuse if the block spans that entire axis. A static slice must start on a block boundary (`s % bm == 0`), and `lax.dynamic_slice` fuses when its runtime start index is hoisted via [scalar prefetch](#scalar-prefetch-in-index-maps).
-
-### Recomputation trade-off
-
-Fusion trades HBM bandwidth for on-chip recomputation. Because the kernel invokes input fusions whenever a grid step consumes a block, a matmul over an `(M // bm, N // bn)` grid dequantizes each weight block `(0, j)` once for every row block `i` (`M // bm` times). For cheap prologues in memory-bound kernels, this saves substantial HBM traffic; for expensive prologues in compute-bound kernels, it may be faster not to fuse. Output fusions typically run once per output block when writing back, so they add no recomputation.
 
 ```{code-cell}
 import functools
@@ -101,17 +57,11 @@ import numpy as np
 
 ## Kernel-side API: a fusible quantized matmul
 
-The kernel author controls the grid, tiling, and where input and output fusions run. Below we implement the quantized matmul from above using `pl.kernel` and `pltpu.emit_pipeline`. To keep the walkthrough focused, this kernel does not tile the contraction dimension `K`; for a full `K`-reduction pipelined matmul with accumulation in VMEM scratch and scalar prefetch, see [tpu_fusible_matmul_test.py](https://github.com/jax-ml/jax/blob/main/tests/pallas/tpu_fusible_matmul_test.py).
+Let's see this API in action. Below, we implement the quantized matmul from above using `pl.kernel` and `pltpu.emit_pipeline`. To keep the walkthrough focused, this kernel does not tile the contraction dimension `K`; for a full `K`-reduction pipelined matmul with accumulation in VMEM scratch and scalar prefetch, see [tpu_fusible_matmul_test.py](https://github.com/jax-ml/jax/blob/main/tests/pallas/tpu_fusible_matmul_test.py).
 
 ### The in-pipeline body
 
-`matmul_body` runs once per grid step inside `pltpu.emit_pipeline` (passing `_explicit_indices=True` so the pipeline passes a `pltpu.PipelineStep` as the first argument instead of relying on deprecated `pl.program_id` lookups). It receives:
-
-* `x_fusion_refs`, `w_fusion_refs`, `out_fusion_refs`: VMEM refs for the hoisted arrays closed over by each fusion.
-* `o_refs`: VMEM output ref(s) matching the output fusion's return structure.
-* `x_fn`, `w_fn`, `out_fn`: Block-level fusion callbacks with signature `(pids, scalar_prefetch, fusion_vals, *kernel_outputs)`.
-
-Fusion callbacks take and return **values** rather than refs, because JAX traces fusions as value-based computations; the body reads refs with `r.get()` and writes results back with `r.set(v)`.
+A matmul kernel using the fusion API looks a lot like the unfused version. As before, we run a `matmul_body` once per grid step inside `pltpu.emit_pipeline` . As before, this body function receives arguments representing its inputs and outputs in VMEM. But these aren't the arguments we'll be multiplying directly. Rather, they're the arguments to whatever functions `x_fn` and `w_fn` we might want to precompose with our matrix multiplication. Because there could be multiple such arguments, these are passed as *pytrees* of refs rather than single refs. Our `matmul_body` will take in these input callback functions `x_fn` and `w_fn`, along with an output callback function that will be given the output of our matmul. Callack functions have signature `(pids, scalar_prefetch, fusion_vals, *kernel_outputs)`. They take and return **values** rather than refs.
 
 ```{code-cell}
 def matmul_body(
@@ -146,14 +96,12 @@ def matmul_body(
 
 ### The `fusible` kernel wrapper
 
-Wrap the kernel launcher with `@fuser.fusible`. It accepts one `fuser.Fusion` per logical operand, plus a final parameter for the output fusion (`None` when the kernel's result is returned directly); keyword arguments stay static configuration. When called **outside** `@fuser.fuse`, `matmul(x, w)` still works like an ordinary function: each operand is wrapped in a trivial identity fusion and `out` is `None`.
+Once we have the matmul body, we can set up a jax function to call it with `pltpu.emit_pipeline` and `pl.kernel`. There are several big differences between the fused and unfused versions, however:
 
-Inside the wrapper, four steps wire the fusions into the pipeline:
-
-1. **Declare logical `BlockSpec`s** for `x`, `w`, and the raw accumulator `acc`, just as in an unfused kernel.
-2. **`fuser.get_fusion_values`** hoists every closed-over JAX array out of each fusion into explicit operands (and identifies any scalar-prefetch indices). For an output fusion, pass the abstract type(s) of the kernel's raw output (`acc_type`).
-3. **`fuser.pull_block_spec`** derives `BlockSpec`s backward for input fusions; **`fuser.push_pull_block_spec`** combines `push_block_spec` and `pull_block_spec` for output fusions to produce both the side-input `BlockSpec`s and the final output type and `BlockSpec`.
-4. **Launch `pl.kernel` + `pltpu.emit_pipeline`** over the hoisted arrays and derived `BlockSpec`s.
+- The function is wrapped in  `@fuser.fusible`, which sets up the underlying fusion machinery. 
+- The arguments are of type `fuser.Fusion[[], jax.Array]` rather than `jax.Array`. We can extract the input and output callback functions and their arguments from these `fuser.Fusion` values using the `fuser.get_fusion_values` function.
+- The `in_specs` argument to `emit_pipeline` must be passed special *fusion specs*, not the BlockSpecs we're used to. To translate an ordinary BlockSpec into a fusion spec, we use the `fuser.pull_block_spec` function. 
+- Similarly, the `out_specs` argument must be passed the fusion version of a BlockSpec as well. For this we use `fuser.push_pull_block_spec`.
 
 ```{code-cell}
 @fuser.fusible
@@ -217,15 +165,7 @@ def matmul(
 
 ## User-side API (`@fuser.fuse`)
 
-On the caller side, decorate ordinary JAX code with `@fuser.fuse`. For `(M, K, N) = (512, 256, 1024)` and `(bm, bn) = (128, 128)`, step 3 derives these `BlockSpec`s automatically so neither the `bfloat16` weights nor the raw `float32` matmul output is ever materialized in HBM:
-
-| Kernel operand | Shape & dtype | Block shape | Index map |
-|---|---|---|---|
-| `x` | `(512, 256)` `bf16` | `(128, 256)` | `(i, j) -> (i, 0)` |
-| `w_q` | `(256, 1024)` `int8` | `(256, 128)` | `(i, j) -> (0, j)` |
-| `w_scale` | `(1, 1024)` `bf16` | `(1, 128)` | `(i, j) -> (0, j)` |
-| `b` | `(1, 1024)` `f32` | `(1, 128)` | `(i, j) -> (0, j)` |
-| Output | `(512, 1024)` `f32` | `(128, 128)` | `(i, j) -> (i, j)` |
+On the caller side, decorate ordinary JAX code with `@fuser.fuse`.
 
 ```{code-cell}
 k0, k1, k2, k3 = jax.random.split(jax.random.key(0), 4)
@@ -332,11 +272,78 @@ expected_sc = output_fusion(
 np.testing.assert_allclose(out_sc, expected_sc, atol=1e-2, rtol=1e-2)
 ```
 
+## How it works
+
+Everything above is driven by two halves of the fuser:
+
+1. **Capture** (`@fuser.fuse` and `@fuser.fusible`): Traces the user's whole-array function, locates the single fusible kernel call, and cuts the computation there. Operations feeding each operand become an *input fusion*; operations consuming the kernel's result become an *output fusion*. Both are passed to the kernel wrapper as `fuser.Fusion` callbacks.
+2. **Blocking** (`get_fusion_values`, `pull_block_spec`, `push_block_spec`, `push_pull_block_spec`): A Pallas kernel never sees whole arrays — at each grid step it operates on one tile (*block*) per operand in VMEM, described by a `BlockSpec` `(block_shape, index_map)`. The fuser turns whole-array fusions into block-level functions and derives the `BlockSpec` for every captured array:
+   * **Pull** flows backward through an input fusion: given the kernel's demand for a block of `w`, derive which blocks of `w_q` and `w_scale` determine it.
+   * **Push, then pull** handles an output fusion: push the kernel's output `BlockSpec` forward to find the final output `BlockSpec`, then pull backward to derive `BlockSpec`s for any epilogue side inputs (like `b`).
+
+Inside the compiled program, input and output fusions run directly inside the pipeline compute body on VMEM:
+
+```text
+         HBM inputs (e.g. `x`, `w_q`, `w_scale`, `b`)
+                         |
+                         |  Pipelined DMA copy-in
+                         v
+              Input fusion ops (VMEM)
+            + Core Pallas kernel body
+            + Output fusion ops (VMEM)
+                         |
+                         |  Pipelined DMA copy-out
+                         v
+                  HBM outputs (`out`)
+```
+
+### Block locality
+
+Pulling requires each operation to be *block-local*: every block of the output must depend on one rectangular block of each operand, at a position determined by the output block index:
+
+| Operation | Result block | Operand block |
+|---|---|---|
+| Elementwise (`exp`, `relu`, `+`, `*`, casts) | `(bm, bn)` at `(i, j)` | `(bm, bn)` at `(i, j)` |
+| Broadcast `(1, N) -> (M, N)` | `(bm, bn)` at `(i, j)` | `(1, bn)` at `(0, j)` |
+| Transpose | `(bm, bn)` at `(i, j)` | `(bn, bm)` at `(j, i)` |
+| Static slice `a[s:s+M]` | `(bm, bn)` at `(i, j)` | `(bm, bn)` at `(i + s // bm, j)` if `s % bm == 0` |
+| `a.sum(axis=1)`, `a: (M, K)` | `(bm,)` at `(i,)` | `(bm, K)` at `(i, 0)` (full reduced axis) |
+| 2D `lhs @ rhs`, `(M, K) @ (K, N)` | `(bm, bn)` at `(i, j)` | `lhs`: `(bm, K)` at `(i, 0)`; `rhs`: `(K, bn)` at `(0, j)` |
+
+Operations that are not block-local along a tiled axis — such as `cumsum`, `sort`, FFTs, or arbitrary gathers — can only fuse if the block spans that entire axis. A static slice must start on a block boundary (`s % bm == 0`), and `lax.dynamic_slice` fuses when its runtime start index is hoisted via [scalar prefetch](#scalar-prefetch-in-index-maps).
+
+### Recomputation trade-off
+
+Fusion trades HBM bandwidth for on-chip recomputation. Because the kernel invokes input fusions whenever a grid step consumes a block, a matmul over an `(M // bm, N // bn)` grid dequantizes each weight block `(0, j)` once for every row block `i` (`M // bm` times). For cheap prologues in memory-bound kernels, this saves substantial HBM traffic; for expensive prologues in compute-bound kernels, it may be faster not to fuse. Output fusions typically run once per output block when writing back, so they add no recomputation.
+
 ## Other topics
 
 ### Scalar prefetch in index maps
 
-When an input fusion indexes into an array using a dynamic (traced) scalar, `get_fusion_values` extracts it as the third return value (`scalar_prefetch`). To read that index inside a pipeline's `index_map` without extra HBM round trips, allocate SMEM scratch buffers, copy the scalars in with `pltpu.sync_copy`, and bind those SMEM refs onto the pulled `BlockSpec`s using `fuser.block_spec_with_prefetch`. Setting `output_fusion_prefix=False` disables output fusion when a kernel does not support epilogues.
+The `matmul` kernel above cannot fuse an operand that is indexed dynamically:
+
+```python
+@jax.jit
+@fuser.fuse
+def matmul_dynamic(x_stack, idx, w_q):
+  return matmul(x_stack[idx], w_q.astype(jnp.bfloat16))
+
+matmul_dynamic(x_stack, 3, w_q)
+# ValueError: Fusion x_fn prefetches 1 scalars but was given 0
+```
+
+`idx` is a traced value, so the fuser classifies it as a *scalar prefetch* value rather than a regular array operand, and `get_fusion_values` returns it as its third result — which `matmul` throws away (`x_fn, x_fusion_vals, _ = fuser.get_fusion_values(x)`). The pulled index map still expects that scalar, so the call to `x_fn(pids, (), x_vals)` in `matmul_body` passes an empty scalar-prefetch tuple and fails. Nothing about the dynamic index is unfusible; the kernel simply has to plumb the scalar through.
+
+The rest of this section uses a deliberately minimal kernel — it just doubles its operand — so the prefetch plumbing is not buried under matmul machinery. The caller fuses the same dynamic index into it: `double_with_sp(x_stack[idx])`, where `x_stack` has shape `(4, 256, 256)` and `idx` is a runtime value. The input fusion is `x_stack[idx]`, so block `(i, j)` of the kernel operand lives at block `(idx, i, j)` of `x_stack`.
+
+That leading index is only known at runtime, so it cannot be baked into the `index_map` the way a static slice offset can. Index maps run on the scalar core to compute DMA addresses for each grid step; a value they read must already be in SMEM. *Scalar prefetch* is the mechanism for getting it there: the scalar is copied into SMEM once before the pipeline starts, and the index map reads it from that SMEM ref.
+
+Concretely:
+
+* `get_fusion_values` extracts the traced scalar as its third return value (`x_sp`).
+* `pull_block_spec` is given `scalar_prefetch_handler=fuser.make_scalar_prefetch_handler(0)`, telling it that pulled index maps may use the scalar-prefetch argument at position `0`.
+* The kernel copies the scalars into SMEM scratch with `pltpu.sync_copy`, then `fuser.block_spec_with_prefetch` binds those SMEM refs onto the pulled `BlockSpec`s so the pipeline's index maps can read them.
+* `output_fusion_prefix=False` on `fusible` disables output fusion, since this kernel does not support an epilogue.
 
 ```{code-cell}
 def double_body_with_sp(
