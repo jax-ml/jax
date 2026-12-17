@@ -352,7 +352,7 @@ ad.primitive_jvps[custom_vmap_p] = custom_vmap_jvp
 mlir.register_lowering(
     custom_vmap_p,
     mlir.lower_fun(custom_vmap_impl, multiple_results=True))
-core.collective_rules[custom_vmap_p] = mlir.partition_fun(
+core.decompose_partition_rules[custom_vmap_p] = mlir.partition_fun(
     custom_vmap_impl, multiple_results=True)
 custom_vmap_p.to_lojax = custom_vmap_impl
 

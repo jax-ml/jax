@@ -1032,28 +1032,27 @@ def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
   in_avals = tuple(v.aval for v in eqn.invars)
   out_avals = tuple(v.aval for v in eqn.outvars)
 
-  if not mesh.explicit_axes and not any(core.jaxprs_in_params(eqn.params)):
+  if (decompose_rule := core.decompose_partition_rules.get(prim)) is not None:
+    return decompose_rule(in_avals, out_avals, *invals, **eqn.params)
+
+  if not mesh.explicit_axes:
     return prim.bind(*invals, **prim.get_bind_params(eqn.params))
 
   rule = core.collective_rules.get(prim)
-  if rule is None and mesh.explicit_axes:
+  if rule is None:
     raise NotImplementedError(
         f'Partitioning rule for {prim} is not implemented.')
 
   key = PartitioningCacheKey(
       prim, eqn.ctx, in_avals, out_avals, tuple(sorted(eqn.params.items())))
-  can_cache = (bool(mesh.explicit_axes)
-               and prim not in mlir._uncacheable_primitives
-               and not any(core.jaxprs_in_params(eqn.params)))
+
+  can_cache = prim not in mlir._uncacheable_primitives
   if cache is not None and can_cache and (body := cache.get(key)) is not None:
     return body(*invals)
 
-  prule = None if rule is None else rule(in_avals, out_avals, **eqn.params)
-  if callable(prule):
-    return prule(*invals)
-
+  prule = rule(in_avals, out_avals, **eqn.params)
   assert prule is None or isinstance(prule, core.PartitioningRule)
-  if prule is None or not mesh.explicit_axes:
+  if prule is None:
     return prim.bind(*invals, **prim.get_bind_params(eqn.params))
 
   assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))

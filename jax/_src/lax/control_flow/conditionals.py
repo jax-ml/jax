@@ -1249,14 +1249,13 @@ def _cond_lowering(ctx, index, *args, branches, **params):
   ctx.set_tokens_out(mlir.TokenSet(dict(zip(ordered_effects, tokens))))
   return outputs
 
-def _cond_partition_rule(in_avals, out_avals, *, branches, **params):
+def _cond_partition_rule(in_avals, out_avals, *args, branches, **params):
   del in_avals, out_avals
-  return partial(
-      cond_p.bind, branches=tuple(map(pxla.partition_jaxpr, branches)),
-      **params)
+  return cond_p.bind(
+      *args, branches=tuple(map(pxla.partition_jaxpr, branches)), **params)
 
 mlir.register_lowering(cond_p, _cond_lowering)
-core.collective_rules[cond_p] = _cond_partition_rule
+core.decompose_partition_rules[cond_p] = _cond_partition_rule
 
 @register_discharge_rule(cond_p)
 def _cond_state_discharge_rule(ctx, index, *args,

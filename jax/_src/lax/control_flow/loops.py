@@ -1498,13 +1498,13 @@ ad.primitive_jvps[scan_p] = _scan_jvp
 ad.fancy_transposes[scan_p] = _scan_transpose_fancy
 ad.primitive_linearizations[scan_p] = _scan_linearize
 pe.custom_partial_eval_rules[scan_p] = _scan_partial_eval
-def _scan_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+def _scan_partition_rule(in_avals, out_avals, *args, jaxpr, **params):
   return pxla.partition_fun(_scan_impl, multiple_results=True)(
-      in_avals, out_avals, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+      in_avals, out_avals, *args, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
 
 mlir.register_lowering(
     scan_p, mlir.lower_fun(_scan_impl, multiple_results=True))
-core.collective_rules[scan_p] = _scan_partition_rule
+core.decompose_partition_rules[scan_p] = _scan_partition_rule
 batching.fancy_primitive_batchers[scan_p] = _scan_batching_rule
 core.custom_typechecks[scan_p] = partial(_scan_typecheck, False)
 pe.partial_eval_jaxpr_custom_rules[scan_p] = _scan_partial_eval_custom
@@ -2519,7 +2519,7 @@ batching.fancy_primitive_batchers[while_p] = _while_loop_batching_rule
 pe.partial_eval_jaxpr_custom_rules[while_p] = _while_partial_eval_custom
 core.custom_typechecks[while_p] = _while_typecheck
 
-def _while_partition_rule(in_avals, out_avals, *, cond_jaxpr, body_jaxpr,
+def _while_partition_rule(in_avals, out_avals, *args, cond_jaxpr, body_jaxpr,
                           **params):
   pred_aval, = cond_jaxpr.out_avals
   if any(pred_aval.sharding.spec):
@@ -2528,15 +2528,14 @@ def _while_partition_rule(in_avals, out_avals, *, cond_jaxpr, body_jaxpr,
         f' implemented; got {pred_aval.str_short(True)}.')
   if effects.ordered_effects.filter_in(cond_jaxpr.effects):
     return pxla.partition_fun(_while_with_cond_effects)(
-        in_avals, out_avals, cond_jaxpr=cond_jaxpr, body_jaxpr=body_jaxpr,
-        **params)
-  del in_avals, out_avals
-  return partial(
-      while_p.bind, cond_jaxpr=pxla.partition_jaxpr(cond_jaxpr),
+        in_avals, out_avals, *args, cond_jaxpr=cond_jaxpr,
+        body_jaxpr=body_jaxpr, **params)
+  return while_p.bind(
+      *args, cond_jaxpr=pxla.partition_jaxpr(cond_jaxpr),
       body_jaxpr=pxla.partition_jaxpr(body_jaxpr), **params)
 
 mlir.register_lowering(while_p, _while_lowering)
-core.collective_rules[while_p] = _while_partition_rule
+core.decompose_partition_rules[while_p] = _while_partition_rule
 state_discharge.register_discharge_rule(while_p)(_while_discharge_rule)
 pe.dce_rules[while_p] = _while_dce_rule
 

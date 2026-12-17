@@ -3553,7 +3553,7 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       return a
 
     ref_add_p.def_abstract_eval(ref_add_abstract_eval)
-    core.collective_rules[ref_add_p] = pxla.partition_fun(
+    core.decompose_partition_rules[ref_add_p] = pxla.partition_fun(
         ref_add_impl, multiple_results=False
     )
 
@@ -3793,6 +3793,32 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertIn('reshard', str(jaxpr))
     self.assertNotIn('reshard', str(pxla.partition_jaxpr(jaxpr)))
     self.assertArraysEqual(jax.jit(fn)(x), x)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_partition_jaxpr_decomposes_all_manual_random(self, mesh):
+    def per_shard(a):
+      k = jax.random.fold_in(jax.random.key(0), lax.axis_index('x'))
+      k1, k2, k3 = jax.random.split(k, 3)
+      bits = jax.random.bits(k1, (2,), dtype=jnp.uint32)
+      g = jax.random.gamma(k2, a)
+      p = jax.random.poisson(k3, a)
+      return bits, g, p
+
+    fn = jax.shard_map(per_shard, out_specs=(P('x'), P('x'), P('x')))
+    x = jax.device_put(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), P('x'))
+    part_str = str(pxla.partition_jaxpr(jax.make_jaxpr(fn)(x)))
+    self.assertNotIn('random_seed', part_str)
+    self.assertNotIn('random_fold_in', part_str)
+    self.assertNotIn('random_split', part_str)
+    self.assertNotIn('random_bits', part_str)
+    self.assertNotIn('random_gamma', part_str)
+    self.assertNotIn('random_poisson', part_str)
+    with mesh.jax_partitioning(False):
+      exp_bits, exp_g, exp_p = jax.jit(fn)(x)
+    out_bits, out_g, out_p = jax.jit(fn)(x)
+    self.assertArraysEqual(out_bits, exp_bits)
+    self.assertArraysEqual(out_g, exp_g)
+    self.assertArraysEqual(out_p, exp_p)
 
 
 if __name__ == '__main__':

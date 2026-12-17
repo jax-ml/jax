@@ -357,14 +357,14 @@ def _xla_metadata_call_lowering(ctx, *args, jaxpr, xla_metadata, ad_metadata):
   tokens_out = ctx.tokens_in.update_tokens(mlir.TokenSet(dict(zip(effects, tokens))))
   ctx.set_tokens_out(tokens_out)
   return out_nodes
-def _xla_metadata_call_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+def _xla_metadata_call_partition_rule(
+    in_avals, out_avals, *args, jaxpr, **params):
   del in_avals, out_avals
-  return partial(
-      xla_metadata_call_p.bind, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+  return xla_metadata_call_p.bind(
+      *args, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
 
 mlir.register_lowering(xla_metadata_call_p, _xla_metadata_call_lowering)
-core.collective_rules[xla_metadata_call_p] = (
-    _xla_metadata_call_partition_rule)
+core.decompose_partition_rules[xla_metadata_call_p] = _xla_metadata_call_partition_rule
 
 
 def _xla_metadata_call_batcher(axis_data, vals_in, dims_in, *, jaxpr,

@@ -34,6 +34,7 @@ from jax._src.interpreters.mlir import (
   aval_to_ir_types as aval_to_ir_types,
   collective_rules as collective_rules,
   core_call_lowering as core_call_lowering,
+  decompose_partition_rules as decompose_partition_rules,
   dense_int_array as dense_int_array,
   dense_int_elements as dense_int_elements,
   dtype_to_ir_type as dtype_to_ir_type,

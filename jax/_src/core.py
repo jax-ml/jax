@@ -3623,7 +3623,8 @@ class PartitioningRule:
   # If False, the operands after in_collective are already the local results.
   bind_prim: bool = True
 
-collective_rules: dict[Primitive, Callable[..., Any]] = {}
+collective_rules: dict[Primitive, Callable[..., PartitioningRule | None]] = {}
+decompose_partition_rules: dict[Primitive, Callable[..., Any]] = {}
 noop_partition_primitives: set[Primitive] = set()
 
 

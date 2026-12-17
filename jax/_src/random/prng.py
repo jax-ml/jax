@@ -607,16 +607,14 @@ def random_seed_lowering(ctx, seeds, *, impl):
       ctx, seed_lowering, seeds,
       avals_out=map(core.physical_aval, ctx.avals_out))
 
-def _random_seed_partition_rule(in_avals, out_avals, *, impl):
+def _random_seed_partition_rule(in_avals, out_avals, seeds, *, impl):
   aval, = in_avals
   seed = iterated_vmap_unary(aval.ndim, impl.seed)
-  f = mlir.partition_fun(seed, multiple_results=False)(in_avals, out_avals)
-  def fn(seeds):
-    return random_wrap_p.bind(f(seeds), impl=impl)
-  return fn
+  f = mlir.partition_fun(seed, multiple_results=False)
+  return random_wrap_p.bind(f(in_avals, out_avals, seeds), impl=impl)
 
 mlir.register_lowering(random_seed_p, random_seed_lowering)
-core.collective_rules[random_seed_p] = _random_seed_partition_rule
+core.decompose_partition_rules[random_seed_p] = _random_seed_partition_rule
 
 
 def _call_impl_split(
@@ -702,15 +700,13 @@ def _random_split_fn(aval, out_aval, shape):
       aval.ndim,
       lambda k: _call_impl_split(impl, k, shape, out_sharding=trail_s))
 
-def _random_split_partition_rule(in_avals, out_avals, *, shape, out_sharding):
-  del out_sharding
+def _random_split_partition_rule(
+    in_avals, out_avals, keys, *, shape, out_sharding):
   (aval,), (out_aval,) = in_avals, out_avals
   f = mlir.partition_fun(_random_split_fn(aval, out_aval, shape),
-                         multiple_results=False)(in_avals, out_avals)
-  def fn(keys):
-    return random_wrap_p.bind(f(random_unwrap_p.bind(keys)),
-                              impl=aval.dtype._impl)
-  return fn
+                         multiple_results=False)
+  out = f(in_avals, out_avals, random_unwrap_p.bind(keys))
+  return random_wrap_p.bind(out, impl=aval.dtype._impl)
 
 def random_split_lowering(ctx, keys, *, shape, out_sharding):
   aval, = ctx.avals_in
@@ -724,7 +720,7 @@ def random_split_lowering(ctx, keys, *, shape, out_sharding):
       avals_out=map(core.physical_aval, ctx.avals_out))
 
 mlir.register_lowering(random_split_p, random_split_lowering)
-core.collective_rules[random_split_p] = _random_split_partition_rule
+core.decompose_partition_rules[random_split_p] = _random_split_partition_rule
 
 
 def random_fold_in(keys, msgs):
@@ -770,19 +766,17 @@ def random_fold_in_lowering(ctx, keys, msgs):
       avals_in=[core.physical_aval(keys_aval), msgs_aval],
       avals_out=map(core.physical_aval, ctx.avals_out))
 
-def _random_fold_in_partition_rule(in_avals, out_avals):
+def _random_fold_in_partition_rule(in_avals, out_avals, keys, msgs):
   keys_aval, msgs_aval = in_avals
   impl = keys_aval.dtype._impl
   fold_in = iterated_vmap_binary_bcast(
       keys_aval.shape, msgs_aval.shape, impl.fold_in)
-  f = mlir.partition_fun(fold_in, multiple_results=False)(in_avals, out_avals)
-  def fn(keys, msgs):
-    return random_wrap_p.bind(f(random_unwrap_p.bind(keys), msgs), impl=impl)
-  return fn
+  f = mlir.partition_fun(fold_in, multiple_results=False)
+  out = f(in_avals, out_avals, random_unwrap_p.bind(keys), msgs)
+  return random_wrap_p.bind(out, impl=impl)
 
 mlir.register_lowering(random_fold_in_p, random_fold_in_lowering)
-core.collective_rules[random_fold_in_p] = (
-    _random_fold_in_partition_rule)
+core.decompose_partition_rules[random_fold_in_p] = _random_fold_in_partition_rule
 
 
 def _call_impl_raw_bits(
@@ -846,15 +840,13 @@ def raw_bits_lowering(ctx, keys, *, shape):
 mlir.register_lowering(raw_bits_p, raw_bits_lowering)
 
 
-def _raw_bits_partition_rule(in_avals, out_avals, *, shape):
+def _raw_bits_partition_rule(in_avals, out_avals, keys, *, shape):
   aval, = in_avals
   f = mlir.partition_fun(
       partial(raw_bits_impl_base, aval.dtype._impl, keys_ndim=aval.ndim,
-              shape=shape), multiple_results=True)(in_avals, out_avals)
-  def fn(keys):
-    return f(random_unwrap_p.bind(keys))
-  return fn
-core.collective_rules[raw_bits_p] = _raw_bits_partition_rule
+              shape=shape), multiple_results=True)
+  return f(in_avals, out_avals, random_unwrap_p.bind(keys))
+core.decompose_partition_rules[raw_bits_p] = _raw_bits_partition_rule
 
 
 def _raw_bits_to_random_bits(
@@ -1040,17 +1032,14 @@ def _random_bits_fn(aval, out_aval, bit_width, shape, num_streams, order):
 
 
 def _random_bits_partition_rule(
-    in_avals, out_avals, *, bit_width, shape, num_streams, out_sharding,
+    in_avals, out_avals, keys, *, bit_width, shape, num_streams, out_sharding,
     order=None):
   if order is not None:
     raise NotImplementedError
-  aval, = in_avals
-  out_aval, *_ = out_avals
+  (aval,), (out_aval, *_) = in_avals, out_avals
   bits = _random_bits_fn(aval, out_aval, bit_width, shape, num_streams, order)
-  f = mlir.partition_fun(bits, multiple_results=True)(in_avals, out_avals)
-  def fn(keys):
-    return f(random_unwrap_p.bind(keys))
-  return fn
+  f = mlir.partition_fun(bits, multiple_results=True)
+  return f(in_avals, out_avals, random_unwrap_p.bind(keys))
 
 
 def random_bits_lowering(
@@ -1066,7 +1055,7 @@ def random_bits_lowering(
       ctx, bits_lowering, keys, avals_in=[phys_in])
 
 mlir.register_lowering(random_bits_p, random_bits_lowering)
-core.collective_rules[random_bits_p] = _random_bits_partition_rule
+core.decompose_partition_rules[random_bits_p] = _random_bits_partition_rule
 
 
 # The following wrap/unwrap primitives are at least a stopgap for

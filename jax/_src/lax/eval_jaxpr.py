@@ -128,11 +128,10 @@ def _eval_jaxpr_remat(prim, trace, *args, call_jaxpr, **params):
   return primals_out, res_full, rem
 
 
-def _eval_jaxpr_partition_rule(prim, in_avals, out_avals, *, call_jaxpr,
+def _eval_jaxpr_partition_rule(prim, in_avals, out_avals, *args, call_jaxpr,
                                **params):
   del in_avals, out_avals
-  return partial(
-      prim.bind, call_jaxpr=pxla.partition_jaxpr(call_jaxpr), **params)
+  return prim.bind(*args, call_jaxpr=pxla.partition_jaxpr(call_jaxpr), **params)
 
 
 def register_call_primitive_rules(
@@ -157,8 +156,7 @@ def register_call_primitive_rules(
     lowering_rule = partial(
         mlir.core_call_lowering, name=name, inline_jax_late=inline_jax_late)
     mlir.register_lowering(prim, lowering_rule, cacheable=False)
-    core.collective_rules[prim] = partial(
-        _eval_jaxpr_partition_rule, prim)
+    core.decompose_partition_rules[prim] = partial(_eval_jaxpr_partition_rule, prim)
 
 def create_call_primitive(name: str, inline_jax_late: bool = True
                           ) -> core.Primitive:

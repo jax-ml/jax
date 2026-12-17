@@ -1501,10 +1501,10 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
 mlir.register_lowering(jit_p, _pjit_lowering, cacheable=False)
 
 
-def _pjit_partition_rule(in_avals, out_avals, *, jaxpr, **params):
+def _pjit_partition_rule(in_avals, out_avals, *args, jaxpr, **params):
   del in_avals, out_avals
-  return partial(jit_p.bind, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
-core.collective_rules[jit_p] = _pjit_partition_rule
+  return jit_p.bind(*args, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+core.decompose_partition_rules[jit_p] = _pjit_partition_rule
 
 def const_args_shardings(
     const_args: Sequence[Array | np.ndarray],

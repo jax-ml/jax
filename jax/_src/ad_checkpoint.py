@@ -849,32 +849,30 @@ def _remat_lowering(
   ctx.set_tokens_out(tokens_out)
   return outs
 
-def _remat_partition_rule(in_avals, out_avals, *, jaxpr, prevent_cse,
+def _remat_partition_rule(in_avals, out_avals, *args, jaxpr, prevent_cse,
                           differentiated, policy):
   del out_avals
-  def partition(*args):
-    cse = ((prevent_cse,) * len(args)
-           if isinstance(prevent_cse, bool) else prevent_cse)
-    new_cse = prevent_cse
-    if differentiated and any(cse):
-      _, barred_avals = partition_list(cse, in_avals)
-      other, barred = partition_list(cse, args)
-      barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
-      barred = barrier(barred_avals, barred_avals)(*barred)
-      args = merge_lists(cse, other, barred)
-      new_cse = False
-    new_jaxpr = pxla.partition_jaxpr(jaxpr)
-    if consts := new_jaxpr.consts:
-      new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
-      if isinstance(new_cse, tuple):
-        new_cse = (False,) * len(consts) + new_cse
-    return remat_p.bind(
-        *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
-        differentiated=differentiated, policy=policy)
-  return partition
+  cse = ((prevent_cse,) * len(args)
+         if isinstance(prevent_cse, bool) else prevent_cse)
+  new_cse = prevent_cse
+  if differentiated and any(cse):
+    _, barred_avals = partition_list(cse, in_avals)
+    other, barred = partition_list(cse, args)
+    barrier = pxla.partition_fun(lax_internal.optimization_barrier_p.bind)
+    barred = barrier(barred_avals, barred_avals, *barred)
+    args = tuple(merge_lists(cse, other, barred))
+    new_cse = False
+  new_jaxpr = pxla.partition_jaxpr(jaxpr)
+  if consts := new_jaxpr.consts:
+    new_jaxpr = pe.convert_constvars_jaxpr(new_jaxpr)
+    if isinstance(new_cse, tuple):
+      new_cse = (False,) * len(consts) + new_cse
+  return remat_p.bind(
+      *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
+      differentiated=differentiated, policy=policy)
 
 mlir.register_lowering(remat_p, _remat_lowering)
-core.collective_rules[remat_p] = _remat_partition_rule
+core.decompose_partition_rules[remat_p] = _remat_partition_rule
 
 
 def _remat_is_high(*_, jaxpr, **__) -> bool:
