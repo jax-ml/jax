@@ -1312,6 +1312,209 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       if oob_mode == plgpu.OOBFillMode.PROMISE_IN_BOUNDS:
         self.assertNotIn("min.u", ptx)
 
+  @parameterized.product(
+      l2_cache_hint=list(plgpu.L2CacheHint),
+      oob_mode=[
+          plgpu.OOBFillMode.ZEROS,
+          plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+      ],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_l2_cache_hint(self, l2_cache_hint, oob_mode):
+    self.assertIs(plgpu.L2CacheHint, mgpu.L2CacheHint)
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          oob_mode=oob_mode,
+          l2_cache_hint=l2_cache_hint,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      scratch_ref[...] = scratch_ref[...] + 1
+      plgpu.commit_smem()
+      plgpu.copy_smem_to_gmem(scratch_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      x = jax.random.normal(jax.random.key(0), shape, dtype=dtype)
+      np.testing.assert_allclose(kernel(x), x + 1.0)
+
+    ptx = output()
+    base_ptx = (
+        "cp.async.bulk.tensor.2d.shared::cta.global"
+        ".mbarrier::complete_tx::bytes"
+        if oob_mode == plgpu.OOBFillMode.ZEROS
+        else "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+    )
+    if l2_cache_hint is plgpu.L2CacheHint.EVICT_NORMAL:
+      self.assertNotIn("createpolicy", ptx)
+      self.assertNotIn("L2::cache_hint", ptx)
+      self.assertIn(base_ptx, ptx)
+    else:
+      policy = (
+          "evict_first"
+          if l2_cache_hint is plgpu.L2CacheHint.EVICT_FIRST
+          else "evict_last"
+      )
+      self.assertIn(f"createpolicy.fractional.L2::{policy}.b64", ptx)
+      self.assertIn(f"{base_ptx}.L2::cache_hint", ptx)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_l2_cache_hint_multicast(self):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, *shape), dtype),
+        cluster=(2,),
+        cluster_names=("x",),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      cluster_idx = lax.axis_index("x")
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          collective_axes="x",
+          l2_cache_hint=plgpu.L2CacheHint.EVICT_LAST,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      o_ref[cluster_idx] = scratch_ref[...]
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      x = jax.random.normal(jax.random.key(0), shape, dtype=dtype)
+      out = kernel(x)
+      np.testing.assert_array_equal(out[0], x)
+      np.testing.assert_array_equal(out[1], x)
+
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+    self.assertIn(".multicast::cluster.L2::cache_hint", ptx)
+
+  def test_copy_gmem_to_smem_l2_cache_hint_errors(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def invalid_hint_kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier_ref,
+          l2_cache_hint="bogus_hint",  # type: ignore[arg-type]
+      )
+      plgpu.barrier_wait(barrier_ref)
+      o_ref[...] = scratch_ref[...]
+
+    x = jnp.zeros(shape, dtype=dtype)
+    with self.assertRaisesRegex(TypeError, "Expected an L2CacheHint"):
+      jax.jit(invalid_hint_kernel).lower(x)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16),
+        scratch_types=[plgpu.SMEM((16, 16), jnp.int16), plgpu.Barrier()],
+    )
+    def im2col_kernel(o_ref, scratch_ref, barrier_ref):
+      o_im2col = plgpu.im2col_ref(o_ref, window_shape=(3, 3))
+      plgpu.copy_gmem_to_smem(
+          o_im2col.at[:16, 0, 0, :16],
+          scratch_ref,
+          barrier_ref,
+          l2_cache_hint=plgpu.L2CacheHint.EVICT_FIRST,
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "im2col copies do not support l2_cache_hint"
+    ):
+      jax.jit(im2col_kernel).lower()
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype)],
+    )
+    def cp_async_kernel(x_ref_gmem, o_ref, scratch_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem,
+          scratch_ref,
+          barrier=None,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          l2_cache_hint=plgpu.L2CacheHint.EVICT_FIRST,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = scratch_ref[...]
+
+    with mock.patch.object(
+        mgpu.utils, "get_arch", return_value=mgpu.utils.Arch(8, 0)
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "The cp.async implementation does not support l2_cache_hint",
+      ):
+        jax.jit(cp_async_kernel).lower(x)
+
+    if jtu.is_cuda_compute_capability_at_least("10.0") and (
+        not self.is_wg_semantics()
+        or hasattr(mgpu.dialect.AsyncLoadOp, "l2_cache_hint")
+    ):
+      out_shape = (64, 128)
+      gather_gmem_shape = (128, 192)
+
+      @functools.partial(
+          self.pallas_call,
+          out_shape=jax.ShapeDtypeStruct(out_shape, jnp.int32),
+          out_specs=plgpu.BlockSpec(memory_space=plgpu.SMEM),
+          in_specs=(
+              pl.BlockSpec(memory_space=plgpu.GMEM),
+              pl.BlockSpec(memory_space=plgpu.GMEM),
+          ),
+          scratch_shapes=[plgpu.Barrier()],
+      )
+      def gather_kernel(x_ref_gmem, idx_ref, o_ref, barrier_ref):
+        idxs = plgpu.load(
+            idx_ref, layout=plgpu.Layout.TMA_INDICES, optimized=False
+        )
+        plgpu.copy_gmem_to_smem(
+            x_ref_gmem.at[idxs, 64:],
+            o_ref,
+            barrier_ref,
+            l2_cache_hint=plgpu.L2CacheHint.EVICT_FIRST,
+        )
+        plgpu.barrier_wait(barrier_ref)
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "Gather/scatter TMA does not support l2_cache_hint"
+      ):
+        jax.jit(gather_kernel).lower(
+            jnp.zeros(gather_gmem_shape, jnp.int32),
+            jnp.arange(out_shape[0], dtype=jnp.uint32),
+        )
+
   @parameterized.parameters(
       plgpu.OOBFillMode.UNDEFINED, plgpu.OOBFillMode.PROMISE_IN_BOUNDS
   )
@@ -9277,6 +9480,75 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     result = f(a)
     np.testing.assert_array_equal(result, a)
 
+  @parameterized.parameters(
+      (plgpu.CopyPartition.PARTITIONED(0), plgpu.L2CacheHint.EVICT_FIRST),
+      (plgpu.CopyPartition.REPLICATED, plgpu.L2CacheHint.EVICT_LAST),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  @jtu.skip_under_pytest("Test fails under pytest in CI")
+  def test_copy_gmem_to_smem_leader_tracked_l2_cache_hint(
+      self, leader_tracked, l2_cache_hint
+  ):
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if self.is_wg_semantics() and not hasattr(
+        mgpu.dialect.AsyncLoadOp, "l2_cache_hint"
+    ):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+
+    block_size = (64, 64)
+    is_partitioned = isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED)
+    smem_size = (block_size[0] // 2, block_size[1]) if is_partitioned else block_size
+
+    def kernel(a_gmem, out_gmem, a_smem, tma_barrier, cluster_barrier):
+      cluster_idx = lax.axis_index("x")
+      plgpu.copy_gmem_to_smem(
+          a_gmem,
+          a_smem,
+          tma_barrier,
+          collective_axes="x",
+          leader_tracked=leader_tracked,
+          l2_cache_hint=l2_cache_hint,
+      )
+      @pl.when(cluster_idx == 0)
+      def _():
+        plgpu.barrier_wait(tma_barrier)
+      plgpu.barrier_arrive(cluster_barrier)
+      plgpu.barrier_wait(cluster_barrier)
+      if is_partitioned:
+        out_slice = pl.ds(cluster_idx * smem_size[0], smem_size[0])
+        out_gmem[out_slice] = a_smem[...]
+      else:
+        out_gmem[cluster_idx] = a_smem[...]
+
+    out_shape = block_size if is_partitioned else (2, *block_size)
+    f = self.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct(out_shape, jnp.float32),
+        cluster_names=("x",),
+        cluster=(2,),
+        scratch_types=(
+            plgpu.SMEM(smem_size, jnp.float32),
+            plgpu.Barrier(num_arrivals=1),
+            plgpu.ClusterBarrier(collective_axes=("x",)),
+        ),
+    )
+    a = jax.random.uniform(jax.random.key(0), shape=block_size, dtype=jnp.float32)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), jtu.capture_stdout() as output:
+      result = f(a)
+    if is_partitioned:
+      np.testing.assert_array_equal(result, a)
+    else:
+      np.testing.assert_array_equal(result[0], a)
+      np.testing.assert_array_equal(result[1], a)
+
+    ptx = output()
+    if is_partitioned:
+      self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+      self.assertIn(".cta_group::2.L2::cache_hint", ptx)
+    else:
+      self.assertIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+      self.assertIn(".multicast::cluster.cta_group::2.L2::cache_hint", ptx)
+
   def test_arrive_wait_on_tc_barrier(self):
     def kernel(out_ref, barrier):
       plgpu.barrier_arrive(barrier)
@@ -10991,6 +11263,36 @@ class PrettyPrintingTest(PallasTest):
       o_smem[...] = x_smem[...] + 1.0
 
     _ = str(jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32)))
+
+  def test_copy_gmem_to_smem_l2_cache_hint(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    def make_copy_kernel(l2_cache_hint):
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct(shape, dtype),
+          scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+      )
+      def kernel(x_gmem, o_gmem, x_smem, barrier):
+        plgpu.copy_gmem_to_smem(
+            x_gmem, x_smem, barrier, l2_cache_hint=l2_cache_hint
+        )
+        plgpu.barrier_wait(barrier)
+        o_gmem[...] = x_smem[...]
+
+      return kernel
+
+    def jaxpr_text(hint):
+      kernel = make_copy_kernel(hint)
+      return str(jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct(shape, dtype)))
+
+    self.assertNotIn("l2_cache_hint", jaxpr_text(None))
+    self.assertIn(
+        "l2_cache_hint=evict_normal", jaxpr_text(plgpu.L2CacheHint.EVICT_NORMAL)
+    )
+    self.assertIn(
+        "l2_cache_hint=evict_first", jaxpr_text(plgpu.L2CacheHint.EVICT_FIRST)
+    )
 
   def test_wgmma(self):
     transforms = self.default_transforms(dtype=jnp.float16)

@@ -14,6 +14,7 @@ Classes
    ClusterBarrier
    CompilerParams
    CopyPartition
+   L2CacheHint
    MemorySpace
    Mesh
    Layout
