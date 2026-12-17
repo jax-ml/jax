@@ -75,3 +75,18 @@ cc_test(
         "@xla//xla/tsl/platform:test_main",
     ],
 )
+
+cc_test(
+    name = "bigint_test",
+    srcs = ["tests/bigint_test.cc"],
+    deps = [
+        ":hwy_lane",
+        ":lane",
+        ":tuple",
+        "//tests/numerics/verified/untrusted:generated_base",
+        "@com_google_absl//absl/numeric:int128",
+        "@highway//:hwy",
+        "@xla//xla/tsl/platform:test",
+        "@xla//xla/tsl/platform:test_main",
+    ],
+)
