@@ -716,6 +716,8 @@ _primitives_needing_grid: set[jax_core.Primitive] = {
     primitives.program_id_p,
     lax.axis_index_p,
     pjit.jit_p,
+    jax_core.eval_jaxpr_p,
+    custom_fusion_lib.custom_fusion_p,
 }
 
 
@@ -728,6 +730,16 @@ def _is_acc_aval(aval: Any) -> bool:
 def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
   if eqn.primitive is pjit.jit_p:
     return _is_cacheable_jaxpr(eqn.params["jaxpr"])
+  # Currently we cannot cache eval_jaxpr_p or custom_fusion_p when a pltpu.ACC
+  # ref is created internally (or when the sub-jaxpr contains other uncacheable
+  # ops), so for the time-being we exclude those cases.
+  if eqn.primitive is jax_core.eval_jaxpr_p:
+    return _is_cacheable_jaxpr(eqn.params["call_jaxpr"])
+  if eqn.primitive is custom_fusion_lib.custom_fusion_p:
+    jaxpr = eqn.params["pallas_jaxpr"]
+    if jaxpr is None:
+      jaxpr = eqn.params["jaxpr"]
+    return _is_cacheable_jaxpr(jaxpr)
   return eqn.primitive not in _uncacheable_primitives and not any(
       _is_acc_aval(v.aval) for v in eqn.outvars
   )
@@ -735,7 +747,7 @@ def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
 
 @util.weakref_lru_cache(trace_context_in_key=False)
 def _is_cacheable_jaxpr(jaxpr: jax_core.Jaxpr) -> bool:
-  """Returns whether a pjit sub-jaxpr can be lowered into a cached FuncOp."""
+  """Returns whether a sub-jaxpr can be lowered into a cached FuncOp."""
   return not jaxpr.constvars and all(
       _is_cacheable_eqn(eqn) for eqn in jaxpr.eqns
   )

@@ -6810,6 +6810,18 @@ class MosaicLoweringCacheTest(jtu.JaxTestCase):
           )(x),
           4,
       ),
+      (
+          'nested_cacheable_eval_jaxpr',
+          lambda x: jax.jit(lambda y: y + pl.program_id(0)).trace(x)(x),
+          1,
+      ),
+      (
+          'nested_uncacheable_eval_jaxpr',
+          lambda x: jax.jit(
+              lambda y: lax.fori_loop(0, 2, lambda _, s: s + 1, y)
+          ).trace(x)(x),
+          2,
+      ),
   )
   def test_pjit_helper_cacheability(self, body_fn, expected_lowerings):
     helper = jax.jit(body_fn)
@@ -6842,21 +6854,23 @@ class MosaicLoweringCacheTest(jtu.JaxTestCase):
           jnp.float32,
       )
 
-      def single_call_kernel(x_ref, y_ref):
-        y_ref[...] = alloc_acc(x_ref[...])
+      for fn in (alloc_acc, alloc_acc.trace(x)):
 
-      def double_call_kernel(x_ref, y_ref):
-        @pl.run_scoped
-        def _():
-          y_ref[...] = alloc_acc(alloc_acc(x_ref[...]))
+        def single_call_kernel(x_ref, y_ref, fn=fn):
+          y_ref[...] = fn(x_ref[...])
 
-      jax.jit(pl.pallas_call(single_call_kernel, out_shape=x)).trace(x).lower(
-          lowering_platforms=('tpu',)
-      )
-      with self.assertRaisesRegex(ValueError, 'Accumulator space overflow'):
-        jax.jit(pl.pallas_call(double_call_kernel, out_shape=x)).trace(x).lower(
+        def double_call_kernel(x_ref, y_ref, fn=fn):
+          @pl.run_scoped
+          def _():
+            y_ref[...] = fn(fn(x_ref[...]))
+
+        jax.jit(pl.pallas_call(single_call_kernel, out_shape=x)).trace(x).lower(
             lowering_platforms=('tpu',)
         )
+        with self.assertRaisesRegex(ValueError, 'Accumulator space overflow'):
+          jax.jit(pl.pallas_call(double_call_kernel, out_shape=x)).trace(
+              x
+          ).lower(lowering_platforms=('tpu',))
 
 
 class ExplicitMXUTest(jtu.JaxTestCase):
@@ -6920,6 +6934,46 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       out = matmul(x, y).block_until_ready()
       out_ref = matmul_ref(x, y).block_until_ready()
       np.testing.assert_array_equal(out, out_ref)
+
+  def test_traced_acc_helper_no_offset_aliasing(self):
+    if not jtu.is_device_tpu_at_least(7):
+      self.skipTest('TPU generation too old')
+
+    lhs_spec = jax.ShapeDtypeStruct((32, 256), jnp.bfloat16)
+    rhs_spec = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    out_spec = jax.ShapeDtypeStruct((32, 256), jnp.float32)
+
+    def dot(lhs, rhs):
+      def body(acc):
+        pltpu.matmul_push_rhs(rhs, mxu_index=0, staging_register=0)
+        pltpu.matmul_acc_lhs(acc, lhs=lhs, load_staged_rhs=0)
+        return pltpu.matmul_pop(acc)
+
+      return pl.run_scoped(body, pltpu.ACC(0)(out_spec.shape, out_spec.dtype))
+
+    traced_dot = jax.jit(dot).trace(lhs_spec, rhs_spec)
+
+    def kernel(lhs_ref, rhs_ref, first_ref, diff_ref):
+      lhs, rhs = lhs_ref[...], rhs_ref[...]
+      first_ref[...] = traced_dot(lhs, rhs)
+
+      def with_outer(outer_acc):
+        pltpu.matmul_push_rhs(rhs, mxu_index=0, staging_register=0)
+        pltpu.matmul_acc_lhs(outer_acc, lhs=lhs, load_staged_rhs=0)
+        inner = traced_dot(lhs, rhs)
+        return pltpu.matmul_pop(outer_acc) - inner
+
+      diff_ref[...] = pl.run_scoped(
+          with_outer, pltpu.ACC(0)(out_spec.shape, out_spec.dtype)
+      )
+
+    lhs = jnp.ones(lhs_spec.shape, lhs_spec.dtype)
+    rhs = jnp.ones(rhs_spec.shape, rhs_spec.dtype)
+    first, diff = pl.pallas_call(kernel, out_shape=(out_spec, out_spec))(
+        lhs, rhs
+    )
+    np.testing.assert_array_equal(first, jnp.full(out_spec.shape, 256.0))
+    np.testing.assert_array_equal(diff, jnp.zeros(out_spec.shape))
 
   @parameterized.named_parameters(
       ('f32', jnp.float32, False),
