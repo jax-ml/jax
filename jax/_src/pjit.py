@@ -2009,18 +2009,20 @@ def _pjit_transpose_fancy(
 
 @weakref_lru_cache
 def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs):
-  cell = lambda: None
+  out_tree: PyTreeDef | None = None
   def transposed(*in_flat):
+    nonlocal out_tree
     primals_ctrefs, cts_in = tree_unflatten(in_tree, in_flat)
     args = ad.unproject_accums(specs, primals_ctrefs)
     logs = ad.backward_pass3(jaxpr, False, jaxpr.consts, args, cts_in)
     cts_out = [x.freeze() if isinstance(x, ad.ValAccum) else None for x in args]
-    outs, cell.out_tree = tree_flatten((cts_out, logs))  # pyrefly: ignore[missing-attribute]
+    outs, out_tree = tree_flatten((cts_out, logs))
     return outs
   dbg = jaxpr.debug_info.with_unknown_names()
   trans_jaxpr, _ = pe.trace_to_jaxpr(
       transposed, ft.flatten_args(*in_avals), dbg)
-  return trans_jaxpr, cell.out_tree  # pyrefly: ignore[missing-attribute]
+  assert out_tree is not None
+  return trans_jaxpr, out_tree
 ad.fancy_transposes[jit_p] = _pjit_transpose_fancy
 
 def _dce_jaxpr_pjit(

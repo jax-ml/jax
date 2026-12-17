@@ -332,7 +332,7 @@ def _lower_to_custom_call(
         raise ValueError("Metadata already contains mesh axes.")
       mesh_axes_list = list(mesh_axes)
       if all(isinstance(a, str) for a in mesh_axes):
-        mesh_axes_list = sorted(mesh_axes)  # pyrefly: ignore[bad-specialization]
+        mesh_axes_list = sorted(a for a in mesh_axes if isinstance(a, str))
       dict_metadata["mesh_axes"] = json.dumps(mesh_axes_list)
   out_nodes = mosaic.lower_module_to_custom_call(
       kernel_ctx,
