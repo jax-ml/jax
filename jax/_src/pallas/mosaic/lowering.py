@@ -2567,6 +2567,10 @@ def _transform_ref(
             ref, transform, ref_ty, ref_block_shape
         )
       case pallas_core.PadTransform():
+        if kernel_type != tpu_core.CoreType.TC:
+          raise NotImplementedError(
+              f"pad_ref is only supported on TensorCore. Got {kernel_type}."
+          )
         ref, ref_block_shape = _pad_memref(ref, transform, ref_block_shape)
       case state_types.MemorySpaceCastTransform():
         ref, ref_block_shape = _memory_space_cast_memref(
