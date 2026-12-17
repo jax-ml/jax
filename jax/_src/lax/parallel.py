@@ -940,11 +940,43 @@ def _reduction_batcher(prim, v, d, *, axes, axis_index_groups):
   # _reduction_with_positional_batcher moves all map dims to 0
   return val_out, d if d is None else 0
 
+def _batched_grouped_psum(v, d, axis_size, axis_index_groups):
+  if (any(not group for group in axis_index_groups) or
+      sum(map(len, axis_index_groups)) != axis_size):
+    raise ValueError("axis_index_groups must cover all indices exactly once")
+
+  if d is None and len({len(group) for group in axis_index_groups}) == 1:
+    return lax._const(v, len(axis_index_groups[0])) * v, None
+  if d is None:
+    v = lax.broadcast(v, (axis_size,))
+  elif d != 0:
+    v = _moveaxis(d, 0, v)
+
+  # Sum the rows into their groups, then give each row its group's sum.
+  group_ids = np.empty((axis_size, 1), dtype=np.int32)
+  for group_id, members in enumerate(axis_index_groups):
+    group_ids[list(members), 0] = group_id
+  tail_dims = tuple(range(1, v.ndim))
+  totals = slicing.scatter_add(
+      lax.full_like(v, 0, shape=(len(axis_index_groups), *v.shape[1:])),
+      group_ids, v,
+      slicing.ScatterDimensionNumbers(tail_dims, (0,), (0,)),
+      mode=slicing.GatherScatterMode.PROMISE_IN_BOUNDS)
+  return slicing.gather(
+      totals, group_ids,
+      slicing.GatherDimensionNumbers(tail_dims, (0,), (0,)),
+      (1, *v.shape[1:]), mode=slicing.GatherScatterMode.PROMISE_IN_BOUNDS), 0
+
+
 def _batched_reduction_collective(prim, if_unmapped, axis_data, vals_in,
                                   dims_in, axes, axis_index_groups):
   assert not prim.multiple_results
   (v,), (d,) = vals_in, dims_in
   del vals_in, dims_in
+
+  if (prim is psum_p and axis_index_groups is not None and
+      axes == (axis_data.name,)):
+    return _batched_grouped_psum(v, d, axis_data.size, axis_index_groups)
 
   if d is None:
     if axis_data.name in axes:

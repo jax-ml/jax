@@ -1126,6 +1126,29 @@ class BatchingTest(jtu.JaxTestCase):
     y = vmap(f)(a=jnp.array([1]), b=jnp.array([2]))  # doesn't work
     self.assertAllClose(x, y)
 
+  @parameterized.parameters(
+      (lax.psum, [4., 12., 4., 12., 12.]),
+      (lax.pmean, [2., 4., 2., 4., 4.]),
+  )
+  def testGroupedVmapCollective(self, collective, expected):
+    groups = [[2, 0], [4, 1, 3]]
+    f = vmap(lambda x: collective(x, 'i', axis_index_groups=groups),
+             axis_name='i', in_axes=1, out_axes=1)
+    x = jnp.array([[1., 2., 3., 4., 6.]])
+    self.assertAllClose(jit(f)(x), jnp.asarray(expected)[None, :])
+
+  def testGroupedVmapPsumGradient(self):
+    groups = [[2, 0], [4, 1, 3]]
+    f = vmap(lambda x: lax.psum(x, 'i', axis_index_groups=groups), axis_name='i')
+    self.assertAllClose(grad(lambda x: f(x).sum())(jnp.ones(5)),
+                        jnp.array([2., 3., 2., 3., 3.]))
+
+  def testGroupedVmapPsumRequiresFullAxis(self):
+    f = vmap(lambda x: lax.psum(x, 'i', axis_index_groups=[[0, 1]]),
+             axis_name='i')
+    with self.assertRaisesRegex(ValueError, 'must cover all indices exactly once'):
+      f(jnp.ones(3))
+
   def testGradOfPsum(self):
     a = jnp.ones(5)
     f = vmap(jax.grad(lambda x: -lax.psum(x, 'i')), out_axes=None, axis_name='i')
