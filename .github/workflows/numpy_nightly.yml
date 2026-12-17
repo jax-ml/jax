@@ -16,7 +16,7 @@ on:
         - 'yes'
         - 'no'
   schedule:
-    - cron: "0 */3 * * *" # Run once every 3 hours
+    - cron: "0 6 * * *" # Run once daily at 06:00 UTC
 
 permissions: {}
 concurrency:
