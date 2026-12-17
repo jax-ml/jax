@@ -1592,6 +1592,7 @@ jax_multiplatform_test(
     },
     backend_variant_args = {
         "gpu": ["--jax_num_generated_cases=40"],
+        "gpu_b200": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 50,
@@ -1731,6 +1732,7 @@ jax_multiplatform_test(
         "cpu": ["--jax_num_generated_cases=40"],
         "cpu_x32": ["--jax_num_generated_cases=40"],
         "gpu_a100": ["--jax_num_generated_cases=40"],
+        "gpu_b200": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 50,
@@ -1764,6 +1766,7 @@ jax_multiplatform_test(
         "cpu": ["--jax_num_generated_cases=40"],
         "cpu_x32": ["--jax_num_generated_cases=40"],
         "gpu": ["--jax_num_generated_cases=40"],
+        "gpu_b200": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 15,
