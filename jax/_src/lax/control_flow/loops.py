@@ -2851,7 +2851,7 @@ def map(f, xs, *, batch_size: int | None = None):
     else:
       scan_ys = None
 
-    flatten = lambda x: x.reshape(-1, *x.shape[2:])
+    flatten = lambda x: x.reshape(x.shape[0] * x.shape[1], *x.shape[2:])
     if scan_ys is None:
       ys = api.vmap(f)(remainder_xs)
     elif remainder_xs is not None:

@@ -2229,6 +2229,23 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     expected = jnp.array([])
     self.assertAllClose(ans, expected)
 
+  @jtu.sample_product(
+      n=[0, 1, 4, 5],
+      batch_size=[0, 2],
+  )
+  def testMapBatchSizeZeroSizeLeaf(self, n, batch_size):
+    # https://github.com/jax-ml/jax/issues/43575
+    f = lambda x: {
+        "a": x["a"] * 2,
+        "z1": jnp.zeros((0,)),
+        "z2": jnp.zeros((2, 0, 3)),
+        "z_in": x["z"],
+    }
+    xs = {"a": jnp.arange(float(n)), "z": jnp.zeros((n, 0))}
+    actual = lax.map(f, xs, batch_size=batch_size)
+    expected = jax.vmap(f)(xs)
+    self.assertAllClose(actual, expected)
+
   @jtu.thread_unsafe_test()  # Cache eviction means we might retrace
   def testCaching(self):
     def cond(x):
