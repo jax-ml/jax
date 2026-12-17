@@ -284,6 +284,18 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
     self._CompileAndCheck(jnp_fun_reduce, args_maker)
 
   @jtu.sample_product(
+      name=['logaddexp', 'logaddexp2'],
+      value=[1e20, 1e30, 1e36, -1e36, 3e38],
+  )
+  def test_logaddexp_reduce_large_values(self, name, value):
+    # Regression test for https://github.com/jax-ml/jax/issues/43580
+    jnp_fun = getattr(jnp, name).reduce
+    np_fun = getattr(np, name).reduce
+    args_maker = lambda: [np.array([value, value], dtype=np.float32)]
+    self._CheckAgainstNumpy(jnp_fun, np_fun, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
+
+  @jtu.sample_product(
       SCALAR_FUNCS,
       [{'shape': shape, 'axis': axis}
        for shape in all_shapes
