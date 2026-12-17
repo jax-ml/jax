@@ -1114,11 +1114,6 @@ class BufferedRef(BufferedRefBase):
     copy = self._copy_out_at(self.current_wait_out_slot, dst_ref, grid_indices)
     copy.wait_write()
 
-  def advance_next_fetch(self, grid):
-    if self.next_fetch is None:
-      raise ValueError("next_fetch is None")
-    return self.with_next_fetch(_next_index(tuple(self.next_fetch), grid))
-
 
 def fetch_with_lookahead(buffered_ref, src_ref,
                          grid,
