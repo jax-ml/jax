@@ -670,7 +670,9 @@ def ir_constant(x: Any, mlir_type: ir.Type | None = None) -> ir.Value:
   if mlir_type is None:
     dtype = getattr(x, "dtype", None)
     if dtype is None:
-      if isinstance(x, int):
+      if isinstance(x, bool):
+        mlir_type = ir.IntegerType.get_signless(1)
+      elif isinstance(x, int):
         mlir_type = ir.IntegerType.get_signless(32)
       elif isinstance(x, float):
         mlir_type = ir.F32Type.get()

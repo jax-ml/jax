@@ -6721,6 +6721,17 @@ class MosaicLoweringForLoopTest(jtu.JaxTestCase):
     x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
     jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
 
+  def test_fori_loop_literal_bool_carry(self):
+    # Returning a literal bool exercises `ir_constant` without an explicit type.
+    def kernel(out_ref):
+      carry = lax.fori_loop(0, 2, lambda _, __: False, False)
+      out_ref[...] = jnp.full(out_ref.shape, carry, out_ref.dtype)
+
+    f = pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    )
+    pl.lower_as_mlir(f, platforms=['tpu'])
+
 
 class PallasKernelMetadataTest(ptu.PallasTPUTest):
 
