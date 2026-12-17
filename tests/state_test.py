@@ -889,7 +889,7 @@ class IndexParam(NamedTuple):
 
 @hps.composite
 def index_params(draw):
-  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7), label='ref_shape')
+  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7))
   indexed_dims = draw(hps.lists(hps.booleans(),
                                 min_size=len(ref_shape),
                                 max_size=len(ref_shape)))
@@ -937,7 +937,7 @@ def maybe_tuple_insert(t: tuple[Any, ...], idx: int | None,
 
 @hps.composite
 def vmappable_index_params(draw, *, op_type: str):
-  axis_size = draw(hps.integers(min_value=1, max_value=7), label='axis_size')
+  axis_size = draw(hps.integers(min_value=1, max_value=7))
   index_param: IndexParam = draw(index_params())
   non_slice_idx_bdims = tuple(
       draw(hps.one_of(
