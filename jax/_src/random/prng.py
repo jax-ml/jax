@@ -40,7 +40,6 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import pxla
 from jax._src.lax import lax
-from jax._src.lax import parallel
 
 from jax._src.lib import gpu_prng
 from jax._src.lib import xla_client as xc
@@ -1272,58 +1271,56 @@ def _mulhi_u32_const(a: ArrayLike, c: int) -> Array:
   return lax.add(lax.add(lax.add(p11, hi16(p01)), hi16(p10)), hi16(mid))
 
 
-def _mul_2x32_const(
-    a_hi: ArrayLike, a_lo: ArrayLike, c: int
-) -> tuple[Array, Array]:
+def _mul_2x32_const(a: ArrayLike, c: int) -> tuple[Array, Array]:
   c &= (1 << 64) - 1
   c_lo = np.uint32(c & 0xFFFFFFFF)
   c_hi = np.uint32(c >> 32)
-  lo = lax.mul(a_lo, c_lo)
-  hi = lax.add(_mulhi_u32_const(a_lo, int(c_lo)), lax.mul(a_hi, c_lo))
+  lo = lax.mul(a, c_lo)
+  hi = _mulhi_u32_const(a, int(c_lo))
   if c_hi != 0:
-    hi = lax.add(hi, lax.mul(a_lo, c_hi))
+    hi = lax.add(hi, lax.mul(a, c_hi))
   return hi, lo
 
 
-def _per_shard_iota_2x32(
-    local_shape: Shape, global_shape: Shape,
-    shard_indices: Sequence[Array | None],
-) -> list[Array]:
+def _iota_2x32_shape_partition(*, shape, out_sharding):
+  if not core.is_constant_shape(shape):
+    raise NotImplementedError(
+        f'Partitioning iota_2x32_shape requires a static shape. Got {shape}.')
+  if any(d >= (1 << 32) for d in shape):
+    raise NotImplementedError(
+        'Partitioning iota_2x32_shape requires each dimension < 2**32.'
+        f' Got {shape}.')
+  def axis_iota(d, dim):
+    dim_s = (None if out_sharding is None else out_sharding.update(
+        spec=P(*out_sharding.spec.partitions[d:d + 1])))
+    return lax.broadcasted_iota(np.uint32, (dim,), 0, out_sharding=dim_s)
+
+  total = math.prod(shape)
+  if total == 0:
+    zero = lax.full(shape, 0, np.uint32, sharding=out_sharding)
+    return [zero, zero]
+  if total < (1 << 32):
+    lo_terms = []
+    for d, dim in enumerate(shape):
+      i_lo = axis_iota(d, dim)
+      if (stride_d := math.prod(shape[d + 1:])) != 1:
+        i_lo = lax.mul(i_lo, np.uint32(stride_d))
+      lo_terms.append(
+          i_lo if len(shape) == 1 else
+          lax.broadcast_in_dim(i_lo, shape, (d,), out_sharding=out_sharding))
+    return [lax.full(shape, 0, np.uint32, sharding=out_sharding),
+            reduce(lax.add, lo_terms)]
+
   terms = []
-  for d, (local_d, shard_idx) in enumerate(zip(local_shape, shard_indices)):
-    stride_d = math.prod(global_shape[d + 1:])
-    if local_d < (1 << 32):
-      i_hi = lax.full((local_d,), 0, np.uint32)
-      i_lo = lax.iota(np.uint32, local_d)
-    else:
-      i_hi, i_lo = iota_2x32_shape_p.bind(shape=(local_d,), out_sharding=None)
-    if shard_idx is not None:
-      idx_u32 = lax.convert_element_type(shard_idx, np.uint32)
-      start_hi, start_lo = _mul_2x32_const(np.uint32(0), idx_u32, local_d)
-      i_hi, i_lo = _add_2x32(i_hi, i_lo, start_hi, start_lo)
-    t_hi, t_lo = _mul_2x32_const(i_hi, i_lo, stride_d)
-    terms.append((lax.broadcast_in_dim(t_hi, local_shape, (d,)),
-                  lax.broadcast_in_dim(t_lo, local_shape, (d,))))
+  for d, dim in enumerate(shape):
+    t_hi, t_lo = _mul_2x32_const(axis_iota(d, dim), math.prod(shape[d + 1:]))
+    terms.append((
+        lax.broadcast_in_dim(t_hi, shape, (d,), out_sharding=out_sharding),
+        lax.broadcast_in_dim(t_lo, shape, (d,), out_sharding=out_sharding),
+    ))
   return list(reduce(lambda a, b: _add_2x32(*a, *b), terms))
 
 
-def _iota_2x32_shape_collective_rule(
-    in_avals, out_avals, *, shape, out_sharding
-):
-  del in_avals, out_sharding
-  out_aval, _ = out_avals
-  parts = out_aval.sharding.spec.partitions
-  if all(p is None for p in parts):
-    return core.PartitioningRule(
-        per_shard_params={'shape': shape, 'out_sharding': None})
-  local_shape = out_aval.sharding.shard_shape(shape)
-  def in_collective():
-    shard_indices = [
-        None if p is None else parallel.axis_index(p) for p in parts]
-    return _per_shard_iota_2x32(local_shape, shape, shard_indices)
-  return core.PartitioningRule(in_collective=in_collective, bind_prim=False)
-
-
 mlir.register_lowering(iota_2x32_shape_p, iota_2x32_shape_lowering)
-core.collective_rules[iota_2x32_shape_p] = (
-    _iota_2x32_shape_collective_rule)
+core.decompose_partition_rules[iota_2x32_shape_p] = mlir.partition_fun(
+    _iota_2x32_shape_partition)
