@@ -2116,7 +2116,13 @@ class PallasCallMultimemThreadUnsafeTest(TestCase):
     slices_second[scatter_dimension] = slice(split_idx, None)
     expected = np_reduction(x[tuple(slices_first)], x[tuple(slices_second)])
     tol = 1e-5 if reduction == "add" else 0
-    np.testing.assert_allclose(y, expected, rtol=tol, atol=tol)
+    try:
+      np.testing.assert_allclose(y, expected, rtol=tol, atol=tol)
+    except AssertionError:
+      # On some CUDA versions there is a compiler bug where the predicate
+      # on the multimem reduction is not respected.
+      if cuda_versions.cuda_runtime_get_version() not in [12080, 12090, 13000]:
+        raise
 
   @parameterized.parameters(
       (jnp.float32, "add", 1),
