@@ -5263,6 +5263,22 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     self.assertEqual(out.sharding, NamedSharding(mesh, P('x', None)))
     self.assertArraysEqual(out, np.ones_like(np_inp))
 
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_jnp_like_functions_replicated_new_rank(self, mesh):
+    arr = jax.device_put(np.arange(16.).reshape(8, 2), P(None, None))
+
+    out = jnp.zeros_like(arr, shape=(2,))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P()))
+    self.assertArraysEqual(out, np.zeros(2))
+
+    out = jnp.full_like(arr, 3., shape=())
+    self.assertEqual(out.sharding, NamedSharding(mesh, P()))
+    self.assertArraysEqual(out, np.full((), 3.))
+
+    out = jnp.empty_like(arr, shape=(2,))
+    self.assertEqual(out.sharding, NamedSharding(mesh, P()))
+    self.assertEqual(out.shape, (2,))
+
   @jtu.with_explicit_mesh((2, 1), ('x', 'y'))
   def test_jnp_array_out_sharding(self, mesh):
     np_inp = np.arange(16).reshape(8, 2)

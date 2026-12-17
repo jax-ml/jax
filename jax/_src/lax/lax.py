@@ -4715,6 +4715,9 @@ def full_like(x: ArrayLike | DuckTypedArray,
     )
     if use_x_sharding:
       sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      if (isinstance(sharding, NamedSharding)
+          and len(sharding.spec) > len(fill_shape)):
+        sharding = sharding.update(spec=sharding.spec.update(partitions=()))
   val = full(fill_shape, _convert_element_type(fill_value, dtype_, weak_type),
              sharding=sharding)
   val = _full_like_insert_pvary(val, x)
@@ -4781,6 +4784,10 @@ def empty_like(x: ArrayLike | DuckTypedArray, *,
     )
     if use_x_sharding:
       out_sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      if (isinstance(out_sharding, NamedSharding)
+          and len(out_sharding.spec) > len(fill_shape)):
+        out_sharding = out_sharding.update(
+            spec=out_sharding.spec.update(partitions=()))
 
   if (out_sharding is not None and out_sharding._is_concrete):
     broadcast_shape = out_sharding.shard_shape(fill_shape)
