@@ -18,7 +18,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import inspect
 import operator
 from functools import partial
-import re
 from typing import Any, NoReturn
 
 from jax._src import core
@@ -29,7 +28,7 @@ from jax._src.tree_util import (
     PyTreeDef, tree_flatten, tree_unflatten, treedef_children,
     prefix_errors, none_leaf_registry,
     broadcast_flattened_prefix_with_treedef, treedef_is_leaf, tree_structure,
-    tracing_registry)
+    tracing_registry, _HashableCallableShim)
 from jax._src import linear_util as lu
 from jax._src.util import (cache, safe_map, Unhashable, safe_zip,
                            weakref_lru_cache)
@@ -685,30 +684,27 @@ def save_wrapped_fun_debug_info(wrapper: Callable,
                                 dbg: core.DebugInfo) -> None:
   setattr(wrapper, "__fun_debug_info__", dbg)
 
-_fun_name_re = re.compile(r"(?:<built-in function (\S+)>)")
-
 # TODO(mattjj): make this function internal to this module
 def fun_sourceinfo(fun: Callable) -> str:
   # See DebugInfo.func_src_info
 
   # inspect.unwrap unwraps through multiple wrapped functions
   fun = inspect.unwrap(fun)
-  while isinstance(fun, partial):
-    fun = inspect.unwrap(fun.func)
+  while isinstance(fun, (partial, _HashableCallableShim)):
+    fun = inspect.unwrap(
+        fun.fun if isinstance(fun, _HashableCallableShim) else fun.func)
   try:
     filename = fun.__code__.co_filename
     lineno = fun.__code__.co_firstlineno
     return f"{fun.__name__} at {filename}:{lineno}"
   except AttributeError:
-    try:
-      fun_str = str(fun)
-    except:
-      return "<unknown>"
     # By contract, the function name has no spaces; also, we want to avoid
     # fun_sourceinfo of the form "<object Foo at 0x1234>", because it makes
     # lowering non-deterministic.
-    if m := _fun_name_re.match(fun_str):
-      return m.group(1)
+    if (inspect.isbuiltin(fun) and
+        (fun.__self__ is None or inspect.ismodule(fun.__self__)) and
+        " " not in fun.__name__):
+      return fun.__name__
     return "<unknown>"
 
 
