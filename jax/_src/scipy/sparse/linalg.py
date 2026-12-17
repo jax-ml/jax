@@ -564,8 +564,10 @@ def _gmres_incremental(A, b, x0, unit_residual, residual_norm, ptol, restart, M)
   carry = (0, residual_norm, V, R, beta_vec, givens)
   carry = lax.while_loop(loop_cond, arnoldi_qr_step, carry)
   k, residual_norm, V, R, beta_vec, _ = carry
-  del k  # Until we figure out how to pass this to the user.
 
+  # beta_vec[k] is the residual estimate, not a solution coefficient.
+  # If we stopped early, zero it before solving the padded system.
+  beta_vec = beta_vec.at[k].set(0)
   y = jsp_linalg.solve_triangular(R[:, :-1].T, beta_vec[:-1])
   dx = tree_map(lambda X: _dot(X[..., :-1], y), V)
 
