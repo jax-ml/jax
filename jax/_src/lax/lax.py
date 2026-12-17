@@ -11280,15 +11280,23 @@ reduce_prod_p = standard_primitive(
 ad.primitive_jvps[reduce_prod_p] = _reduce_prod_jvp_rule
 batching.defreducer(reduce_prod_p)
 
-def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_order=None):
+def _reduce_chooser_jvp_rule(prim, primals, tangents, **params):
   # TODO(mattjj): an alternative is to use variadic reduce to compute the chosen
   # locations in a single pass (rather than comparing equality) and use a
   # gather, and/or even push along the chosen elements of g (b/112040122)
+  (operand,), (g,) = primals, tangents
+  if type(g) is ad_util.Zero:
+    ans = prim.bind(operand, **params)
+    return ans, ad_util.p2tz(ans)
+  # Fix operand so the reduction and equality check see bitwise-equivalent values.
+  operand = fix_value_p.bind(operand)
+  ans = prim.bind(operand, **params)
+  axes = params['axes']
   shape = [1 if i in axes else d for i, d in enumerate(operand.shape)]
-  location_indicators = convert_element_type(
-      _eq_meet(operand, reshape(ans, shape)), g.dtype)
-  counts = reduce_sum(location_indicators, axes)
-  return div(reduce_sum(mul(g, location_indicators), axes), counts)
+  # Fix the bool mask so remat saves it rather than recomputing against ans.
+  mask = fix_value_p.bind(_eq_meet(operand, reshape(ans, shape)))
+  counts = reduce_sum(convert_element_type(mask, g.dtype), axes)
+  return ans, div(reduce_sum(select(mask, g, full_like(g, 0)), axes), counts)
 
 def _reduce_max_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
   del reduction_order
@@ -11302,7 +11310,7 @@ reduce_max_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_max'),
     ur_rule=_reduce_max_ur_rule)
-ad.defjvp2(reduce_max_p, _reduce_chooser_jvp_rule)
+ad.primitive_jvps[reduce_max_p] = partial(_reduce_chooser_jvp_rule, reduce_max_p)
 batching.fancy_primitive_batchers[reduce_max_p] = partial(
     _reduce_op_batcher, reduce_max_p)
 reduce_max_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
@@ -11320,7 +11328,7 @@ reduce_min_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_min'),
     ur_rule=_reduce_min_ur_rule)
-ad.defjvp2(reduce_min_p, _reduce_chooser_jvp_rule)
+ad.primitive_jvps[reduce_min_p] = partial(_reduce_chooser_jvp_rule, reduce_min_p)
 batching.defreducer(reduce_min_p)
 reduce_min_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_min_p.to_lojax = partial(_reduce_op_to_lojax, reduce_min_p)  # type: ignore
@@ -13021,6 +13029,37 @@ def _optimization_barrier_to_lojax(*hi_args):
   assert next(lo_outs, None) is None
   return hi_outs
 optimization_barrier_p.to_lojax = _optimization_barrier_to_lojax  # type: ignore
+
+
+def fix_value(operand: Any) -> Any:
+  """Fix ``operand`` so all consumers observe bitwise-equivalent values."""
+  return tree_util.tree_map(fix_value_p.bind, operand)
+
+
+fix_value_p = core.Primitive('fix_value')
+fix_value_p.def_impl(lambda x: x)
+fix_value_p.def_abstract_eval(lambda x: x)
+mlir.register_lowering(fix_value_p, _optimization_barrier_lowering_rule)
+core.noop_partition_primitives.add(fix_value_p)
+batching.defvectorized(fix_value_p)
+ad.defjvp(fix_value_p, lambda g, x: g)
+ad.primitive_transposes[fix_value_p] = lambda ct, x: [ct]
+pe.partial_eval_jaxpr_custom_rules[fix_value_p] = (
+    lambda saveable, unks_in, inst_in, eqn:
+    (None, eqn, [True], [True], []) if unks_in[0] else (eqn, None, [False], [False], []))
+
+def _fix_value_remat(trace, x):
+  del trace
+  from jax._src.ad_checkpoint import primal_left_tangent_right
+  out = remat.reduce_precision(fix_value_p.bind(x))
+  return out, out, primal_left_tangent_right
+remat.rules[fix_value_p] = _fix_value_remat
+
+fix_value_p.is_high = lambda aval: aval.is_high  # type: ignore
+def _fix_value_to_lojax(hi_x):
+  aval = core.typeof(hi_x)
+  return aval.raise_val(*(fix_value_p.bind(x) for x in aval.lower_val(hi_x)))
+fix_value_p.to_lojax = _fix_value_to_lojax  # type: ignore
 
 
 def _array_reduce_precision_handler(t, x):

@@ -29,6 +29,8 @@ import jax
 import jax.numpy as jnp
 from jax import dtypes
 from jax import lax
+from jax._src import config
+from jax._src import lax as lax_internal
 from jax._src import test_util as jtu
 from jax.test_util import check_grads
 
@@ -1826,6 +1828,105 @@ class LaxAutodiffTest(jtu.JaxTestCase):
       tiny = jnp.float64(1e-200)
       _, gy0 = jax.grad(lax.div, argnums=(0, 1))(jnp.float64(0.0), tiny)
       self.assertEqual(gy0, jnp.float64(0.0))
+
+  def test_fix_value_basic(self):
+    def f(x):
+      y = lax_internal.fix_value(jnp.sin(x))
+      return y * y + jnp.cos(y)
+
+    x = jnp.array([0.5, 1.0, -0.3], dtype=jnp.float32)
+    self.assertAllClose(f(x), jax.jit(f)(x))
+    self.assertAllClose(jax.vmap(f)(x), jax.jit(jax.vmap(f))(x))
+    tree = {'a': x, 'b': (x + 1.0,)}
+    self.assertAllClose(jax.jit(lax_internal.fix_value)(tree), tree)
+    check_grads(f, (x,), order=2, modes=['fwd', 'rev'])
+    check_grads(jax.jit(f), (x,), order=2, modes=['fwd', 'rev'])
+
+    # Zero-tangent fast path for reduce_max / reduce_min should not emit fix_value.
+    jaxpr = jax.make_jaxpr(jax.grad(lambda x, y: jnp.max(x) + jnp.sum(y), argnums=1))(x, x)
+    self.assertNotIn(lax_internal.fix_value_p, [e.primitive for e in jaxpr.jaxpr.eqns])
+
+  @jtu.sample_product(use_remat3=[False, True])
+  def test_fix_value_prevents_remat(self, use_remat3):
+    with config.remat3(use_remat3):
+      @partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+      def f(x):
+        y = lax_internal.fix_value(jnp.sin(x) + 1.0)
+        return jnp.sum(y * y)
+
+      x = jnp.array([0.5, 1.0, -0.3], dtype=jnp.float32)
+      expected = jax.value_and_grad(lambda x: jnp.sum((jnp.sin(x) + 1.0) ** 2))(x)
+      self.assertAllClose(jax.jit(jax.value_and_grad(f))(x), expected)
+      if not use_remat3:
+        remat_eqns = [e for e in jax.make_jaxpr(jax.grad(f))(x).jaxpr.eqns
+                      if e.primitive.name == 'remat2']
+        self.assertLen(remat_eqns, 1)
+        self.assertGreaterEqual(len(remat_eqns[0].invars), 2)
+
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_max_jvp_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43431
+    a = 0.9
+    rng = np.random.default_rng(1)
+    u = rng.standard_normal((300, 3))
+    qs = np.zeros((300, 4))
+    qs[:, 1:] = rng.uniform(1.5, 4.0, (300, 1)) * u / np.linalg.norm(u, axis=1)[:, None]
+    with jax.enable_x64():
+      qs = jnp.asarray(qs)
+      for op in (jnp.max, jnp.min):
+        def f(q, op=op):
+          d = q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - a * a
+          w = 2 * a * q[3]
+          return op(jnp.stack([d, w])) * jnp.sqrt(1 + jnp.square(w / d))
+        expected = jax.vmap(jax.jacfwd(f))(qs)
+        self.assertAllClose(jax.jit(jax.vmap(jax.grad(f)))(qs), expected, rtol=1e-10)
+        grad_f = jax.jit(jax.grad(f))
+        self.assertAllClose(jnp.stack([grad_f(q) for q in qs]), expected, rtol=1e-10)
+
+  @jtu.sample_product(use_remat3=[False, True])
+  def test_reduce_max_checkpoint_propagates_bool_mask(self, use_remat3):
+    with config.remat3(use_remat3):
+      @partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+      def f(x):
+        return jnp.sum(jnp.max(jnp.sin(x) * jnp.cos(x) + x, axis=-1))
+
+      x = jnp.linspace(-1.0, 1.0, 24, dtype=jnp.float32).reshape(4, 6)
+      self.assertAllClose(jax.jit(jax.grad(f))(x), jax.jacfwd(f)(x), rtol=1e-5)
+      if not use_remat3:
+        remat_eqns = [e for e in jax.make_jaxpr(jax.grad(f))(x).jaxpr.eqns
+                      if e.primitive.name == 'remat2']
+        self.assertLen(remat_eqns, 1)
+        res_avals = [v.aval for v in remat_eqns[0].invars]
+        # Saved residuals: bool mask and input x (not float intermediate y).
+        self.assertLen([a for a in res_avals if a.shape == x.shape and a.dtype == np.bool_], 1)
+        self.assertLen([a for a in res_avals if a.shape == x.shape and a.dtype == np.float32], 1)
+
+  def test_reduce_max_bfloat16_grad_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43431
+    x = jax.random.normal(jax.random.key(0), (64, 128), jnp.bfloat16)
+    w = (jax.random.normal(jax.random.key(1), (128, 128)) / 11).astype(jnp.bfloat16)
+    loss = lambda x: jnp.max(jax.nn.gelu(x @ w), axis=-1).astype(jnp.float32).sum()
+    g_eager, g_jit = jax.grad(loss)(x), jax.jit(jax.grad(loss))(x)
+    for g in (g_eager, g_jit):
+      self.assertEqual(int((g == 0).all(axis=1).sum()), 0)
+    self.assertAllClose(g_jit, g_eager, rtol=1e-2, atol=1e-2)
+
+  def test_reduce_max_masked_grad_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/41706
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(0), 4)
+    x = jax.random.normal(k1, (48, 6, 5), dtype=jnp.float32)
+    w = jax.random.normal(k2, (5, 8), dtype=jnp.float32)
+    b = jax.random.normal(k3, (8,), dtype=jnp.float32)
+    mask = jax.random.bernoulli(k4, 0.6, (48, 6, 1)).at[:, 0].set(True)
+
+    def f(b):
+      with jax.numpy_rank_promotion('allow'):
+        y = x @ w + 1.3862944 * b
+      return jnp.max(y, axis=1, where=mask, initial=-jnp.inf).sum()
+
+    expected = jnp.full((8,), 48 * 1.3862944, dtype=jnp.float32)
+    for g in (jax.grad(f)(b), jax.jit(jax.grad(f))(b)):
+      self.assertAllClose(g, expected, rtol=1e-4)
 
 
 if __name__ == '__main__':

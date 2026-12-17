@@ -94,6 +94,8 @@ from jax._src.lax.lax import (
   exp2_p as exp2_p,
   expm1 as expm1,
   expm1_p as expm1_p,
+  fix_value as fix_value,
+  fix_value_p as fix_value_p,
   floor as floor,
   floor_p as floor_p,
   fma as fma,
