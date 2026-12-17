@@ -13,6 +13,8 @@ Remember to align the itemized text with the first line of an item within a list
 
 ## Unreleased
 
+## Release with JAX 0.12.2
+
 * New features
 
   * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to {class}`jax.pallas.RefUnion`

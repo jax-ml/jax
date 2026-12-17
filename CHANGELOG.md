@@ -16,6 +16,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+## JAX 0.12.2
+
 * New features
   * Setting configuration option `jax_embedded_constants_max_bytes=-1` now
     embeds all closed-over constants in the lowered HLO code (disabling hoisting
@@ -68,6 +70,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     will raise a `TypeError` in a future release ({jax-issue}`#42951`,
     {jax-issue}`#43455`).
 * Changes
+  * Bumped the pinned `libtpu` dependency for `jax[tpu]` from `0.0.53.*` to
+    `0.0.55.*`.
   * Operations in {func}`jax.custom_vjp` backward rules now include their
     backward-rule source frames ahead of the forward call site.
   * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
