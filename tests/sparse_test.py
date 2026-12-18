@@ -34,6 +34,7 @@ from jax.experimental.sparse import _lowerings
 from jax import jit
 from jax import vmap
 from jax._src import test_util as jtu
+from jax._src.lib import jaxlib_extension_version
 import jax.numpy as jnp
 from jax._src.util import split_list
 import numpy as np
@@ -325,6 +326,8 @@ class cuSparseTest(sptu.SparseTestCase):
   )
   @jtu.run_on_devices("gpu")
   def test_fromdense_nse_too_small(self, fromdense):
+    if jaxlib_extension_version < 540:
+      self.skipTest("Requires jaxlib_extension_version >= 540")
     M = jnp.ones((4, 4), dtype=np.float32)
     with self.assertRaisesRegex(
         jax.errors.JaxRuntimeError,
