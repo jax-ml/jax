@@ -394,6 +394,11 @@ def MosaicGPU_AsyncLoadOp : Op<MosaicGPU_Dialect, "async_load",
 
     The `gmem_peer_id` parameter specifies a particular device id to load from
     in a multi-GPU setting.
+
+    The optional `l2_cache_hint` parameter specifies a 64-bit PTX L2 cache
+    eviction policy descriptor (e.g. from `createpolicy.fractional`) to attach
+    as `.L2::cache_hint` to the TMA load. Only supported with TMA (Hopper and
+    newer), when `barrier` is present.
   }];
 
   let arguments = (ins
@@ -404,6 +409,7 @@ def MosaicGPU_AsyncLoadOp : Op<MosaicGPU_Dialect, "async_load",
     OptionalAttr<MosaicGPU_CopyPartitionAttrInterface>:$leader_tracked,
     PtxPredicate:$predicate,
     Optional<I32>:$gmem_peer_id,
+    Optional<I64>:$l2_cache_hint,
 
     // Attributes
     DenseI64ArrayAttr:$slice_lengths,

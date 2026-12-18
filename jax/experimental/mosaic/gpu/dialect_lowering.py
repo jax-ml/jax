@@ -1196,6 +1196,8 @@ def _mgpu_async_load_op_lowering_rule(
           else lc.AsyncCopyImplementation.TMA
       ),
       gmem_peer_id=load_op.gmem_peer_id,
+      # Use getattr for compatibility with older jaxlib builds.
+      l2_cache_hint=getattr(load_op, "l2_cache_hint", None),
       **{} if is_cp_async else predicate,  # pyrefly: ignore[bad-argument-type]
   )
   return []

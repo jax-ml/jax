@@ -9294,6 +9294,100 @@ class MosaicGpuDialectTest(TestCase, jtu.JaxTestCase):
         (x[input_slice]).reshape(test_case.shape_sliced),
     )
 
+  @parameterized.parameters(
+      (mgpu.L2EvictionPolicy.EVICT_NORMAL, "evict_normal"),
+      (mgpu.L2EvictionPolicy.EVICT_FIRST, "evict_first"),
+      (mgpu.L2EvictionPolicy.EVICT_LAST, "evict_last"),
+      (mgpu.L2EvictionPolicy.EVICT_UNCHANGED, "evict_unchanged"),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_async_load_with_l2_cache_hint(self, policy, ptx_policy):
+    shape = (64, 64)
+    dtype = jnp.bfloat16
+
+    def kernel_body(
+        ctx: launch_context.LaunchContext,
+        in_gmem_ref: ir.Value,
+        result_gmem_ref: ir.Value,
+        smem: list[ir.Value],
+    ):
+      del ctx
+      smem_ref, tma_barrier = smem
+      i32 = ir.IntegerType.get_signless(32)
+      zero = arith.constant(i32, 0)
+      memref_bytes = 2 * math.prod(shape)
+      tma_barrier.arrive_expect_tx(memref_bytes)
+      cache_hint = mgpu.create_l2_cache_hint(policy)
+      mgpu_dialect.async_load(
+          source=in_gmem_ref,
+          destination=smem_ref,
+          barrier=tma_barrier.as_barrier_memref(),
+          indices=[zero, zero],
+          slice_lengths=list(shape),
+          collective=ir.ArrayAttr.get([]),
+          l2_cache_hint=cache_hint,
+      )
+      tma_barrier.wait()
+      mgpu_dialect.async_store(
+          source=smem_ref,
+          destination=result_gmem_ref,
+          indices=[zero, zero],
+          slice_lengths=list(shape),
+      )
+      nvvm.cp_async_bulk_wait_group(0)
+      utils.warpgroup_barrier()
+
+    jax_shape = jax.ShapeDtypeStruct(shape, dtype)
+    kernel = mgpu.as_gpu_kernel(
+        kernel_body,
+        grid=(1, 1, 1),
+        block=(128, 1, 1),
+        in_shape=(jax_shape,),
+        out_shape=jax_shape,
+        smem_scratch_shape=[jax_shape, mgpu.Barrier(1)],
+        thread_semantics=mgpu.LoweringSemantics.Warpgroup,
+    )
+    x = self.prng.uniform(-1, 1, shape).astype(dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = kernel(x)
+    self.assertArraysEqual(out, x)
+    ptx_text = ptx()
+    self.assertIn(f"createpolicy.fractional.L2::{ptx_policy}.b64", ptx_text)
+    self.assertIn(".L2::cache_hint", ptx_text)
+
+  def test_async_copy_smem_to_gmem_l2_cache_hint_raises(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    def kernel_body(
+        ctx: launch_context.LaunchContext,
+        in_gmem_ref: ir.Value,
+        result_gmem_ref: ir.Value,
+        smem: list[ir.Value],
+    ):
+      del in_gmem_ref
+      (smem_ref,) = smem
+      ctx.async_copy(
+          src_ref=smem_ref,
+          dst_ref=result_gmem_ref,
+          l2_cache_hint=mgpu.create_l2_cache_hint(
+              mgpu.L2EvictionPolicy.EVICT_FIRST
+          ),
+      )
+
+    jax_shape = jax.ShapeDtypeStruct(shape, dtype)
+    with self.assertRaisesRegex(
+        NotImplementedError, "Only GMEM -> SMEM copies support l2_cache_hint"
+    ):
+      mgpu.as_gpu_kernel(
+          kernel_body,
+          grid=(1, 1, 1),
+          block=(128, 1, 1),
+          in_shape=(jax_shape,),
+          out_shape=jax_shape,
+          smem_scratch_shape=[jax_shape],
+      )
+
   def test_pointwise_kernel_with_tma(self):
     def add(
         ctx: launch_context.LaunchContext,
