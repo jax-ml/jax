@@ -38,7 +38,10 @@ permissions:
 
 on:
   schedule:
-    - cron: "0 */3 * * *" # Run once every 3 hours
+    # Run 8 times daily, shifting the 12:00 UTC slot to 13:00 UTC (and later
+    # slots by +1h) to avoid overlapping the typical
+    # wheel_tests_nightly_release.yml 4xL4 burst on shared GPU runners.
+    - cron: "0 0,3,6,9,13,16,19,22 * * *"
   workflow_dispatch: # allows triggering the workflow run manually
     inputs:
       halt-for-connection:
