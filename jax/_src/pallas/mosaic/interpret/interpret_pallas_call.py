@@ -395,7 +395,7 @@ def _allocate_buffer(
   Returns:
     Integer id for the allocated buffer.
   """
-  device_id: int = int(device_id)  # pyrefly: ignore[redefinition]
+  device_id: int = int(device_id)
   memory_space_str = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   value = np.array(val)
   del memory_space, val
@@ -545,8 +545,8 @@ def _allocate_semaphores(
   Returns:
     Array of semaphore ids.
   """
-  device_id: int = int(device_id)  # pyrefly: ignore[redefinition]
-  shape: tuple[int, ...] = tuple(map(int, shape))  # pyrefly: ignore[redefinition]
+  device_id: int = int(device_id)
+  shape: tuple[int, ...] = tuple(map(int, shape))
   num_semaphores = math.prod(shape)
 
   shared_memory = _get_shared_memory()

@@ -1905,7 +1905,7 @@ def tcgen05_mma(
     a_sparse_metadata_transforms = jax.tree.map(
         int, a_sparse_metadata_transforms
     )
-  accumulate: bool = bool(accumulate)  # pyrefly: ignore[redefinition]
+  accumulate: bool = bool(accumulate)
 
   barrier_key = _maybe_key(barrier_allocation_key_as_array)
 
