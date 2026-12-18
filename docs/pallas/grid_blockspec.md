@@ -39,11 +39,20 @@ The pipeline body is executed as many times as `prod(grid)`.
 The default grid value `()` results in one invocation.
 Each of these invocations is referred to as a "program".
 To access which program (i.e. which element of the grid) the body is currently
-executing, we use {func}`jax.pallas.program_id`.
-For example, for invocation `(1, 2)`, `program_id(axis=0)` returns `1` and
-`program_id(axis=1)` returns `2`.
-You can also use {func}`jax.pallas.num_programs` to get the
-grid size for a given axis.
+executing, pass `_explicit_indices=True` to `emit_pipeline`. The body then
+receives a {class}`jax.pallas.tpu.PipelineStep` as its first argument, whose
+`index` field holds one index per grid dimension.
+For example, for invocation `(1, 2)`, `step.index[0]` is `1` and
+`step.index[1]` is `2`. (`step.local_index` is the linear iteration counter of
+the pipeline loop, per core when the grid is partitioned over cores.)
+
+```python
+def body(step: pltpu.PipelineStep, x_vmem_ref, o_vmem_ref):
+  i, j = step.index
+  ...
+
+pltpu.emit_pipeline(body, grid=(n, m), ..., _explicit_indices=True)(...)
+```
 
 <center>
 
@@ -117,6 +126,7 @@ below:
 >>> import jax.numpy as jnp
 >>> import numpy as np
 >>> from jax import pallas as pl
+>>> from jax.pallas import tpu as pltpu
 >>> def slices_for_invocation(x_shape: tuple[int, ...],
 ...                           x_spec: pl.BlockSpec,
 ...                           grid: tuple[int, ...],
@@ -166,7 +176,7 @@ On accelerator hardware, `grid`, `in_specs`, and `out_specs` are passed to
 ```python
 @pl.kernel(out_type=jax.ShapeDtypeStruct((32, 256), jnp.float32), mesh=mesh)
 def tiled_kernel(x_hbm_ref, o_hbm_ref):
-  def body(x_vmem_ref, o_vmem_ref):
+  def body(step: pltpu.PipelineStep, x_vmem_ref, o_vmem_ref):
     o_vmem_ref[...] = x_vmem_ref[...] + 1.0
 
   pltpu.emit_pipeline(
@@ -174,30 +184,39 @@ def tiled_kernel(x_hbm_ref, o_hbm_ref):
       grid=(4, 2),
       in_specs=[pl.BlockSpec((8, 128), lambda i, j: (i, j))],
       out_specs=pl.BlockSpec((8, 128), lambda i, j: (i, j)),
+      _explicit_indices=True,
   )(x_hbm_ref, o_hbm_ref)
 ```
 
 To visualize invocation indices on small toy shapes like `(2, 3)` directly on
-CPU without hardware tiling constraints, `show_program_ids` below uses Pallas's
-CPU `interpret=True` mode (`pl.pallas_call(..., interpret=True)`). Each output
-block is filled with a decimal number where the first digit represents the
-invocation index over the first axis, and the second the invocation index over
-the second axis:
+CPU without hardware tiling constraints, `show_program_ids` below runs a
+`pl.kernel` in `interpret=True` mode, which simulates a TPU on the host and so
+skips the tiling restrictions above. Each output block is filled with a decimal
+number where the first digit represents the invocation index over the first
+axis, and the second the invocation index over the second axis:
 
 ```python
+>>> # Pretend we are on a single-core TPU, so the example runs on CPU.
+>>> tpu_mesh = jax.sharding.AbstractMesh(
+...     (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'))
+
 >>> def show_program_ids(x_shape, block_shape, grid,
 ...                      index_map=lambda i, j: (i, j)):
-...   def program_ids_kernel(o_ref):  # Fill block with 10*program_id(0) + program_id(1)
+...   def body(step: pltpu.PipelineStep, o_ref):  # Fill block with 10*i + j
 ...     axes = 0
 ...     for axis in range(len(grid)):
-...       axes += pl.program_id(axis) * 10**(len(grid) - 1 - axis)
+...       axes += step.index[axis] * 10**(len(grid) - 1 - axis)
 ...     o_ref[...] = jnp.full(o_ref.shape, axes)
-...   res = pl.pallas_call(program_ids_kernel,
-...                        out_shape=jax.ShapeDtypeStruct(x_shape, dtype=np.int32),
-...                        grid=grid,
-...                        in_specs=[],
-...                        out_specs=pl.BlockSpec(block_shape, index_map),
-...                        interpret=True)()
+...   def program_ids_kernel(o_hbm_ref):
+...     pltpu.emit_pipeline(body,
+...                         grid=grid,
+...                         out_specs=pl.BlockSpec(block_shape, index_map),
+...                         _explicit_indices=True)(o_hbm_ref)
+...   with jax.sharding.use_abstract_mesh(tpu_mesh):
+...     res = pl.kernel(program_ids_kernel,
+...                     out_type=jax.ShapeDtypeStruct(x_shape, dtype=np.int32),
+...                     mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+...                     interpret=True)()
 ...   print(res)
 
 ```
@@ -240,7 +259,7 @@ In the example below, we have a 3D grid with the last grid dimension
 not used in the block selection (`index_map=lambda i, j, k: (i, j)`).
 Hence, we iterate over the same output block 10 times.
 The output shown below was generated on CPU using `interpret=True`
-mode, which at the moment executes the invocation sequentially.
+mode, which at the moment executes the invocations sequentially.
 On TPUs, programs are executed in a combination of parallel and sequential,
 and this function generates the output shown.
 See {ref}`pallas_tpu_noteworthy_properties`.
@@ -267,13 +286,20 @@ shape of `o_ref` is `(2,)` when the block shape was specified as
 `(None, 2)` (the leading dimension was squeezed).
 
 ```python
->>> def kernel(o_ref):
+>>> def squeeze_body(step: pltpu.PipelineStep, o_ref):
 ...   assert o_ref.shape == (2,)
-...   o_ref[...] = jnp.full((2,), 10 * pl.program_id(1) + pl.program_id(0))
->>> pl.pallas_call(kernel,
-...                jax.ShapeDtypeStruct((3, 4), dtype=np.int32),
-...                out_specs=pl.BlockSpec((None, 2), lambda i, j: (i, j)),
-...                grid=(3, 2), interpret=True)()
+...   i, j = step.index
+...   o_ref[...] = jnp.full((2,), 10 * j + i)
+>>> def squeeze_kernel(o_hbm_ref):
+...   pltpu.emit_pipeline(squeeze_body,
+...                       grid=(3, 2),
+...                       out_specs=pl.BlockSpec((None, 2), lambda i, j: (i, j)),
+...                       _explicit_indices=True)(o_hbm_ref)
+>>> with jax.sharding.use_abstract_mesh(tpu_mesh):
+...   pl.kernel(squeeze_kernel,
+...             out_type=jax.ShapeDtypeStruct((3, 4), dtype=np.int32),
+...             mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+...             interpret=True)()
 Array([[ 0,  0, 10, 10],
        [ 1,  1, 11, 11],
        [ 2,  2, 12, 12]], dtype=int32)
