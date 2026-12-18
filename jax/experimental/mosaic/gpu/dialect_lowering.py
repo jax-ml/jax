@@ -1201,48 +1201,46 @@ def _mgpu_async_load_op_lowering_rule(
   return []
 
 
-# TODO(slebedev): Remove ``hasattr`` once the minimum jaxlib version is >0.12.0.
-if hasattr(mgpu, "AsyncLoadIm2colOp"):
-  @_register_lowering(mgpu.AsyncLoadIm2colOp, support_warp_semantics=True)
-  def _mgpu_async_load_im2col_op_lowering_rule(
-      ctx: LoweringContext, load_op: mgpu.AsyncLoadIm2colOp
-  ) -> Sequence[ir.Value]:
-    barrier = utils.DialectBarrierRef.from_barrier_memref(load_op.barrier)
-    [transforms_attr] = inference_utils.in_transforms(load_op)
-    swizzle = swizzle_from_transforms_attr(transforms_attr)
-    unwrapped_dst = unwrap_transformed_memref(
-        load_op.destination, transforms_attr
-    )
+@_register_lowering(mgpu.AsyncLoadIm2colOp, support_warp_semantics=True)
+def _mgpu_async_load_im2col_op_lowering_rule(
+    ctx: LoweringContext, load_op: mgpu.AsyncLoadIm2colOp
+) -> Sequence[ir.Value]:
+  barrier = utils.DialectBarrierRef.from_barrier_memref(load_op.barrier)
+  [transforms_attr] = inference_utils.in_transforms(load_op)
+  swizzle = swizzle_from_transforms_attr(transforms_attr)
+  unwrapped_dst = unwrap_transformed_memref(
+      load_op.destination, transforms_attr
+  )
 
-    predicate = ctx.single_lane_predicate
-    if load_op.predicate is not None:
-      predicate = arith.andi(predicate, load_op.predicate)
+  predicate = ctx.single_lane_predicate
+  if load_op.predicate is not None:
+    predicate = arith.andi(predicate, load_op.predicate)
 
-    if ctx.auto_barriers and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP:
-      utils.warpgroup_barrier()  # Make sure the reads have completed.
+  if ctx.auto_barriers and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP:
+    utils.warpgroup_barrier()  # Make sure the reads have completed.
 
-    index = ir.IndexType.get()
-    ctx.launch_context.async_copy_im2col(
-        src_ref=load_op.source,
-        dst_ref=unwrapped_dst,
-        barrier=barrier.barrier_ref,
-        window_start_bounds=tuple(
-            zip(
-                load_op.window_lower_bounds,
-                load_op.window_upper_bounds,
-                strict=True,
-            )
-        ),
-        start_indices=[arith.index_cast(index, i) for i in load_op.indices],
-        filter_offsets=[
-            arith.index_cast(index, o) for o in load_op.filter_offsets
-        ],
-        window_strides=tuple(load_op.window_strides),
-        swizzle=swizzle,
-        arrive=False,
-        predicate=predicate,
-    )
-    return []
+  index = ir.IndexType.get()
+  ctx.launch_context.async_copy_im2col(
+      src_ref=load_op.source,
+      dst_ref=unwrapped_dst,
+      barrier=barrier.barrier_ref,
+      window_start_bounds=tuple(
+          zip(
+              load_op.window_lower_bounds,
+              load_op.window_upper_bounds,
+              strict=True,
+          )
+      ),
+      start_indices=[arith.index_cast(index, i) for i in load_op.indices],
+      filter_offsets=[
+          arith.index_cast(index, o) for o in load_op.filter_offsets
+      ],
+      window_strides=tuple(load_op.window_strides),
+      swizzle=swizzle,
+      arrive=False,
+      predicate=predicate,
+  )
+  return []
 
 
 @_register_lowering(mgpu.AsyncPrefetchOp, support_warp_semantics=True)
@@ -1538,6 +1536,23 @@ for _op, _binary_impl, _is_signed in [
   _lowerings[_op.OPERATION_NAME] = functools.partial(
       _binary_op_lowering_rule, impl=_binary_impl, is_signed=_is_signed
   )
+
+
+# TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+if (_mulf_op := getattr(mgpu, "MulFOp", None)) is not None:
+  @_register_lowering(_mulf_op)
+  def _mgpu_mulf_lowering_rule(
+      _: LoweringContext, op: Any
+  ) -> Sequence[ir.Value]:
+    in_layouts = inference_utils.in_layouts(op)
+    [layout] = inference_utils.out_layouts(op)
+    if any(in_layout != layout for in_layout in in_layouts):
+      raise ValueError("Layout mismatch")
+    lhs = _fragmented_array_from_ir(op.lhs, layout)
+    rhs = _fragmented_array_from_ir(op.rhs, layout)
+    out_el_ty = ir.VectorType(op.result.type).element_type
+    res = fa.mul(lhs, rhs, out_dtype=out_el_ty)
+    return [fragmented_array_to_ir(res, op.result.type)]
 
 
 def _divf_lowering_rule(
@@ -2611,14 +2626,12 @@ def _tcgen05_commit_arrive_op_lowering_rule(
   predicate = ctx.single_lane_predicate
   if (pred := op.predicate) is not None:
     predicate = arith.andi(predicate, pred)
-  # TODO(bchetioui): remove `getattr` once minimum jaxlib version is >= 0.12.1.
-  commit_a_read_only = bool(getattr(op, "commit_a_read_only", False))
   tcgen05.commit_arrive(
       barrier.barrier_ref,
       op.collective.value,
       ctx.launch_context,
       predicate=predicate,
-      commit_a_read_only=commit_a_read_only,
+      commit_a_read_only=op.commit_a_read_only.value,
   )
   return []
 

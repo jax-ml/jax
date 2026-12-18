@@ -59,7 +59,6 @@ jax_extend_internal_users = []
 experimental_transfer_users = []
 mosaic_gpu_internal_users = []
 mosaic_internal_users = []
-pallas_triton_internal_users = []
 pallas_sc_internal_users = []
 pallas_tpu_ops_users = []
 pallas_fuser_users = []
@@ -149,35 +148,27 @@ jax_extra_deps = []
 jax_gpu_support_deps = []
 jax2tf_deps = []
 
-def py_library(name, **kwargs):
+def _strip_google_py_kwargs(kwargs):
     kwargs.pop("strict_deps", None)
-    _py_library(name = name, **kwargs)
+    kwargs.pop("type_checking", None)
+    kwargs.pop("lazy_imports", None)
+    kwargs.pop("pyi_deps", None)
+    pyi_srcs = kwargs.pop("pyi_srcs", None)
+    if pyi_srcs:
+        kwargs["data"] = pyi_srcs + (kwargs.get("data") or [])
+    return kwargs
+
+def py_library(name, **kwargs):
+    _py_library(name = name, **_strip_google_py_kwargs(kwargs))
 
 def py_binary(name, **kwargs):
-    kwargs.pop("strict_deps", None)
-    _py_binary(name = name, **kwargs)
+    _py_binary(name = name, **_strip_google_py_kwargs(kwargs))
 
 def py_test(name, **kwargs):
-    kwargs.pop("strict_deps", None)
-    _py_test(name = name, **kwargs)
+    _py_test(name = name, **_strip_google_py_kwargs(kwargs))
 
-def pytype_library(name, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    _py_library(name = name, data = data, **new_kwargs)
-
-def pytype_strict_library(name, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    _py_library(name = name, data = data, **new_kwargs)
-
-def py_library_providing_imports_info(*, name, lib_rule = _py_library, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    lib_rule(name = name, data = data, **new_kwargs)
+def py_library_providing_imports_info(*, name, lib_rule = py_library, **kwargs):
+    lib_rule(name = name, **_strip_google_py_kwargs(kwargs))
 
 def nanobind_extension(
         name,
@@ -747,13 +738,7 @@ def jax_py_test(
     deps = kwargs.get("deps", [])
     test_deps = _cpu_test_deps() + _get_jax_test_deps(deps)
     kwargs["deps"] = test_deps
-    _py_test(name = name, env = env, **kwargs)
-
-def pytype_test(name, **kwargs):
-    deps = kwargs.get("deps", [])
-    test_deps = _cpu_test_deps() + _get_jax_test_deps(deps)
-    kwargs["deps"] = test_deps
-    _py_test(name = name, **kwargs)
+    py_test(name = name, env = env, **kwargs)
 
 def if_oss(oss_value, google_value = []):
     """Returns one of the arguments based on the non-configurable build env.

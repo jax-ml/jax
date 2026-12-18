@@ -27,6 +27,7 @@ from typing import Any, Protocol
 import jax
 from jax import api_util
 from jax import lax
+from jax import pallas as pl
 from jax._src import core
 from jax._src import flattree as ft
 from jax._src import state
@@ -35,7 +36,6 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 import jax.numpy as jnp
 
@@ -280,9 +280,9 @@ def emit_pipeline[T](
       ``carry`` -- the carry from the previous iteration. It must then return
       the next carry value.
     grid: The grid dimensions for the pipeline.
-    in_specs: A sequence of :class:`~jax.experimental.pallas.BlockSpec`\s
+    in_specs: A sequence of :class:`~jax.pallas.BlockSpec`\s
       for inputs.
-    out_specs: A sequence of :class:`~jax.experimental.pallas.BlockSpec`\s
+    out_specs: A sequence of :class:`~jax.pallas.BlockSpec`\s
       for outputs.
     max_concurrent_steps: Maximum concurrently active pipeline stages.
     init_carry: Optional initial carry. If provided, ``body`` handles

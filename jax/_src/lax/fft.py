@@ -74,13 +74,17 @@ def fft(x, fft_type: FftType | str, fft_lengths: Sequence[int]):
     raise TypeError(f"Unknown FFT type value '{fft_type}'")
 
   if typ == FftType.RFFT:
-    if np.iscomplexobj(x):
+    if dtypes.issubdtype(dtypes.dtype(x), np.complexfloating):
       raise ValueError("only real valued inputs supported for rfft")
     x = lax.convert_element_type(x, dtypes.to_inexact_dtype(dtypes.dtype(x)))
   else:
     x = lax.convert_element_type(x, dtypes.to_complex_dtype(dtypes.dtype(x)))
   if len(fft_lengths) == 0:
     # XLA FFT doesn't support 0-rank.
+    if typ == FftType.RFFT:
+      return lax.convert_element_type(x, dtypes.to_complex_dtype(x.dtype))
+    elif typ == FftType.IRFFT:
+      return lax.real(x)
     return x
   fft_lengths = tuple(fft_lengths)
   return fft_p.bind(x, fft_type=typ, fft_lengths=fft_lengths)
@@ -89,7 +93,7 @@ def _fft_impl(x, fft_type, fft_lengths):
   return dispatch.apply_primitive(fft_p, x, fft_type=fft_type, fft_lengths=fft_lengths)
 
 _complex_dtype = lambda dtype: (np.zeros((), dtype) + np.zeros((), np.complex64)).dtype
-_real_dtype = lambda dtype: np.finfo(dtype).dtype
+_real_dtype = lambda dtype: dtypes.finfo(dtype).dtype
 
 def fft_abstract_eval(x, fft_type, fft_lengths):
   if len(fft_lengths) > x.ndim:
@@ -105,7 +109,7 @@ def fft_abstract_eval(x, fft_type, fft_lengths):
              + (fft_lengths[-1] // 2 + 1,))
     dtype = _complex_dtype(x.dtype)
   elif fft_type == FftType.IRFFT:
-    if not np.issubdtype(x.dtype, np.complexfloating):
+    if x.dtype not in (np.complex64, np.complex128):
       raise ValueError("IRFFT input must be complex64 or complex128, got "
                        f"{x.dtype}")
     if x.shape[-len(fft_lengths):-1] != fft_lengths[:-1]:
@@ -115,7 +119,7 @@ def fft_abstract_eval(x, fft_type, fft_lengths):
     shape = x.shape[:-len(fft_lengths)] + fft_lengths
     dtype = _real_dtype(x.dtype)
   else:
-    if not np.issubdtype(x.dtype, np.complexfloating):
+    if x.dtype not in (np.complex64, np.complex128):
       raise ValueError("FFT input must be complex64 or complex128, got "
                        f"{x.dtype}")
     if x.shape[-len(fft_lengths):] != fft_lengths:

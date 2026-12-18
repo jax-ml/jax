@@ -26,13 +26,16 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import config
+from jax._src import deprecations
 from jax._src import test_util as jtu
+from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
+from jax._src.pallas.mosaic.interpret import race_detection_state
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 
@@ -752,6 +755,32 @@ class InterpretTest(jtu.JaxTestCase):
     lowered = jax.jit(matmul).lower(x, y).as_text(dialect='stablehlo')
     self.assertNotIn('dot_general', lowered)
 
+  @parameterized.parameters('jit', 'cond', 'fori_loop')
+  def test_skip_floating_point_ops_with_float_literal_in_nested_jaxpr(
+      self, nesting
+  ):
+    # The float literal 1.0 is passed into the nested jaxpr as a Python scalar,
+    # which has a dtype but no shape.
+    def fn(x):
+      return jnp.where(x == 0, 1.0, x)
+
+    def kernel(x_ref, o_ref):
+      x = x_ref[...]
+      if nesting == 'jit':
+        o_ref[...] = jax.jit(fn)(x)
+      elif nesting == 'cond':
+        o_ref[...] = jax.lax.cond(x[0, 0] > 1.0, fn, lambda x: x, x)
+      else:
+        o_ref[...] = jax.lax.fori_loop(0, 2, lambda i, x: fn(x), x)
+
+    x = jnp.zeros((8, 128), jnp.float32)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        interpret=pltpu.InterpretParams(skip_floating_point_ops=True),
+    )(x)
+    np.testing.assert_array_equal(y, jnp.full_like(y, jnp.inf))
+
   def test_trace_value(self):
     def kernel(s_ref, x_ref, o_ref):
       pltpu.trace_value('s', s_ref[0])
@@ -1046,9 +1075,7 @@ class InterpretTest(jtu.JaxTestCase):
       @pl.kernel(
           out_type=x,
           mesh=mesh,
-          interpret=pltpu.InterpretParams(
-              allow_hbm_allocation_in_run_scoped=False
-          ),
+          interpret=pltpu.InterpretParams(),
       )
       def kernel(x_ref, y_ref):
         def copy(hbm):
@@ -1070,39 +1097,23 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       first_core_to_copy=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_kernel(
-      self, first_core_to_copy, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_without_race(
+      self, first_core_to_copy, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
     second_core_to_copy = 1 if first_core_to_copy == 0 else 0
 
     @jax.jit
     def f(x):
-      # Thanks to the semaphore `sem` below, this test is race-free, and both
-      # cores access the shared HBM buffer entirely sequentially. If the
-      # runtime management of buffers were not done carefully, two issues
-      # could arise, each resulting in an attempt to access unallocated
-      # memory:
-      #  1. The first core to reach the `copy` function, inside the nested
-      #     `run_scoped`, might find that the shared HBM buffer has not been
-      #     allocated yet. This could happen if the other core were
-      #     repsonsible for allocating the HBM buffer when entering the nested
-      #     `run_scoped`; but that other core has not reached the nested
-      #     `run_scoped` yet, and hence has not allocated the HBM buffer yet.
-      #  2. The second core to reach the `copy` function might find that the
-      #     shared HBM buffer has been deallocated already. This could happen
-      #     if the other core (i.e. the first one to reach the `copy`
-      #     function) were responsible for deallocating the HBM buffer when
-      #     exiting the nested `run_scoped`. If that other core has already
-      #     run ahead to the end of the nested `run_scoped`, it will have
-      #     deallocated the HBM buffer.
+      # Thanks to the semaphore `sem` below, this test is race-free: both cores
+      # allocate a per-core VMEM buffer in the nested `run_scoped` and access
+      # the shared HBM output `y_ref` entirely sequentially.
       @pl.kernel(
           out_type=x,
           mesh=mesh,
           interpret=pltpu.InterpretParams(
-              detect_races=True, allow_hbm_allocation_in_run_scoped=True,
+              detect_races=True,
               dma_execution_mode=dma_execution_mode,
           ),
       )
@@ -1112,13 +1123,13 @@ class InterpretTest(jtu.JaxTestCase):
           def _():
             pl.semaphore_wait(sem, 1)
 
-          def copy(x_hbm_ref):
-            pltpu.sync_copy(x_ref, x_hbm_ref)
-            pltpu.sync_copy(x_hbm_ref, y_ref)
+          def copy(x_vmem_ref):
+            pltpu.sync_copy(x_ref, x_vmem_ref)
+            pltpu.sync_copy(x_vmem_ref, y_ref)
 
           pl.run_scoped(
               copy,
-              hbm_memory_space(x_ref.shape, x_ref.dtype),
+              pltpu.VMEM(x_ref.shape, x_ref.dtype),
           )
 
           @pl.when(jax.lax.axis_index('x') == first_core_to_copy)
@@ -1162,10 +1173,9 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       slow_core=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_kernel_with_race(
-      self, slow_core, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_with_race(
+      self, slow_core, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
 
@@ -1179,7 +1189,6 @@ class InterpretTest(jtu.JaxTestCase):
           mesh=mesh,
           interpret=pltpu.InterpretParams(
               detect_races=True,
-              allow_hbm_allocation_in_run_scoped=True,
               dma_execution_mode=dma_execution_mode,
               on_race='warn',
           ),
@@ -1187,28 +1196,23 @@ class InterpretTest(jtu.JaxTestCase):
       def kernel(x_ref, y_ref, z_ref, o_ref):
         """Copies `x_ref` to `z_ref` and computes `y_ref @ y_ref^t` into `o_ref`."""
         # The slow core performs an expensive matrix multiplication, and then
-        # copies from `x_ref` to `z_ref`, going through an HBM buffer that is
-        # shared between the two cores. The other core, aka. the fast core,
-        # proceeds directly to copying from `x_ref` to `z_ref`, going through
-        # the same shared HBM buffer. If the shared buffer were, incorrectly,
-        # deallocated by the fast core (once it is done copying from `x_ref`
-        # to `z_ref`) and then reallocated by the slow core (before it starts
-        # copying from `x_ref` to `z_ref`), we would not see any attempts of
-        # accessing unallocated memory. However, we would also not detect any
-        # races since the cores would operate on separate buffers.
-        def body(x_hbm_ref, vmem_ref_0, vmem_ref_1):
+        # copies from `x_ref` to the shared HBM output `z_ref` through a
+        # per-core VMEM buffer. The other core (the fast core) proceeds directly
+        # to copying from `x_ref` to `z_ref` without synchronizing, causing a
+        # write-write race on the shared HBM output `z_ref`.
+        def body(x_vmem_ref, vmem_ref_0, vmem_ref_1):
           @pl.when(jax.lax.axis_index('x') == slow_core)
           def _():
             pltpu.sync_copy(y_ref, vmem_ref_0)
             vmem_ref_1[...] = vmem_ref_0[...] @ jnp.transpose(vmem_ref_0[...])
             pltpu.sync_copy(vmem_ref_1, o_ref)
 
-          pltpu.sync_copy(x_ref, x_hbm_ref)
-          pltpu.sync_copy(x_hbm_ref, z_ref)
+          pltpu.sync_copy(x_ref, x_vmem_ref)
+          pltpu.sync_copy(x_vmem_ref, z_ref)
 
         pl.run_scoped(
             body,
-            hbm_memory_space(x.shape, x.dtype),
+            pltpu.VMEM(x.shape, x.dtype),
             pltpu.VMEM(y.shape, dtype=y.dtype),
             pltpu.VMEM((y.shape[0], y.shape[0]), dtype=y.dtype),
         )
@@ -1221,7 +1225,7 @@ class InterpretTest(jtu.JaxTestCase):
     )
     _, o = f(x, y)
     # We do not assert that the first result of `f` must be equal to `x`. This
-    # is because of the copying from `x` to the first result of `f` is racy, and
+    # is because the copying from `x` to the first result of `f` is racy, and
     # we should therefore not expect the first result of `f` to have a
     # well-defined value.
     np.testing.assert_array_equal(o, y @ jnp.transpose(y))
@@ -1674,7 +1678,6 @@ class InterpretTest(jtu.JaxTestCase):
         out_specs=pl.BlockSpec(memory_space=None),
         grid=(1,),
         interpret=pltpu.InterpretParams(
-            allow_hbm_allocation_in_run_scoped=True,
             uninitialized_memory='zero',
         ),
     )()
@@ -1752,6 +1755,40 @@ class InterpretTest(jtu.JaxTestCase):
 
   def test_clip_range_to_shape_negative_int(self):
     self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
+
+  @parameterized.named_parameters(
+      ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
+      ('overlapping', slice(0, 3), slice(2, 8), True),
+      ('contained', slice(3, 4), slice(2, 8), True),
+      ('zero_length_at_start_of_other', slice(2, 2), slice(2, 8), False),
+      ('zero_length_inside_other', slice(5, 5), slice(0, 8), False),
+      ('other_zero_length', slice(0, 8), slice(5, 5), False),
+      ('both_zero_length', slice(3, 3), slice(3, 3), False),
+      ('int_inside_slice', 4, slice(2, 8), True),
+      ('int_outside_slice', 1, slice(2, 8), False),
+      ('int_vs_zero_length', 2, slice(2, 2), False),
+      ('full_slice_both', slice(None), slice(None), True),
+      ('full_slice_vs_nonempty', slice(None), slice(2, 8), True),
+      ('full_slice_vs_zero_length', slice(None), slice(2, 2), False),
+      ('full_slice_vs_int', slice(None), 4, True),
+  )
+  def test_slices_overlap(self, s1, s2, expected):
+    self.assertEqual(race_detection_state._slices_overlap(s1, s2), expected)
+    self.assertEqual(race_detection_state._slices_overlap(s2, s1), expected)
+
+  def test_ranges_overlap_ignores_zero_length_dma_rows(self):
+    # Two DMAs into consecutive rows of one buffer, where the first copies zero
+    # rows (a source that sent 0 tokens): these must not be reported as racing.
+    empty_write = (2, slice(2, 2, 1), slice(0, 8, 1), slice(0, 384, 1))
+    next_write = (2, slice(2, 8, 1), slice(0, 8, 1), slice(0, 384, 1))
+    self.assertFalse(
+        race_detection_state._ranges_overlap(empty_write, next_write)
+    )
+    self.assertTrue(
+        race_detection_state._ranges_overlap(
+            (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
+        )
+    )
 
   @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),
@@ -1973,6 +2010,8 @@ class InterpretTest(jtu.JaxTestCase):
   def test_emit_pipeline_dynamic_and_megacore_num_programs(
       self, use_prim, mode
   ):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
     abstract_mesh = jax.sharding.AbstractMesh(
         (),
         (),
@@ -2132,6 +2171,160 @@ class InterpretTest(jtu.JaxTestCase):
               out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
               interpret=interpret,
           )(x)
+
+  @parameterized.named_parameters(
+      ('interpret_params', pltpu.InterpretParams()),
+      ('interpret_true', True),
+  )
+  def test_emit_pipeline_index_map_concrete_consts(self, interpret):
+    # BufferedRef.get_dma_slice calls tpu_info.infer_tiling, which requires a
+    # TPU AbstractDevice when running on a CPU test backend.
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+
+    def run_kernel(lut):
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          mesh=mesh,
+          interpret=interpret,
+      )
+      def kernel(x_hbm, o_hbm):
+        pltpu.emit_pipeline(
+            lambda _, a, b: b.__setitem__(..., a[...]),
+            grid=(2,),
+            in_specs=pl.BlockSpec((8, 128), lambda i: (lut[i], 0)),
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
+        )(x_hbm, o_hbm)
+
+      return kernel(x)
+
+    with (
+        config.use_emit_pipeline_primitive(True),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      lut = jnp.array([1, 0], dtype=jnp.int32)
+      if interpret is True:
+        out = run_kernel(jax.new_ref(lut))
+        np.testing.assert_array_equal(out[:8], x[8:])
+        np.testing.assert_array_equal(out[8:], x[:8])
+
+      with self.assertRaisesRegex(
+          ValueError, 'captures non-scalar array constants'
+      ):
+        run_kernel(lut)
+
+  def test_tagged_barrier_semaphore_validation_errors(self):
+    def _run(kernel, compiler_params=None):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          compiler_params=compiler_params,
+          interpret=pltpu.InterpretParams(),
+      )()
+
+    def multi_tag_kernel(o_ref):
+      bar_a = pltpu.get_barrier_semaphore('tag_a')
+      bar_b = pltpu.get_barrier_semaphore('tag_b')
+      pl.semaphore_signal(bar_a, 1)
+      pl.semaphore_wait(bar_a, 1)
+      pl.semaphore_signal(bar_b, 1)
+      pl.semaphore_wait(bar_b, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'multiple distinct'):
+      _run(multi_tag_kernel)
+
+    def tagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore('tag_a')
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'Conflicting collective_id'):
+      _run(tagged_kernel, compiler_params=pltpu.CompilerParams(collective_id=0))
+
+    with config.jax_pallas_auto_assign_collective_ids('override'):
+      out = _run(
+          tagged_kernel,
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+      )
+    np.testing.assert_array_equal(out, jnp.zeros((8, 128), jnp.float32))
+
+    def untagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'collective_id has to be specified'):
+      _run(untagged_kernel)
+
+  def test_force_tpu_interpret_mode_delayed_lookup(self):
+    def pallas_call_kernel(x_ref, o_ref):
+      o_ref[0] = x_ref[0] + 1.0
+
+    # Construct callables outside force_tpu_interpret_mode so we verify the
+    # context manager is consulted at trace/call time, not construction time.
+    pallas_call_fn = pl.pallas_call(
+        pallas_call_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    def decorated_kernel_fn(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    def partial_copy_kernel(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    direct_kernel_fn = pl.kernel(
+        partial_copy_kernel,
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    mpmd_fn = mpmd.mpmd_map(
+        [(mesh, partial_copy_kernel)],
+        out_types=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    x = jnp.ones((8, 128), jnp.float32)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='zero')
+    ):
+      y_pallas_zero = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_zero = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_zero = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_zero = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_zero[0], x[0] + 1.0)
+    np.testing.assert_allclose(y_pallas_zero[1:], 0.0)
+    for y_zero in (y_dec_zero, y_dir_zero, y_mpmd_zero):
+      np.testing.assert_allclose(y_zero[0], x[0])
+      np.testing.assert_allclose(y_zero[1:], 0.0)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='nan')
+    ):
+      y_pallas_nan = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_nan = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_nan = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_nan = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_nan[0], x[0] + 1.0)
+    self.assertTrue(np.all(np.isnan(y_pallas_nan[1:])))
+    for y_nan in (y_dec_nan, y_dir_nan, y_mpmd_nan):
+      np.testing.assert_allclose(y_nan[0], x[0])
+      self.assertTrue(np.all(np.isnan(y_nan[1:])))
 
 
 if __name__ == '__main__':

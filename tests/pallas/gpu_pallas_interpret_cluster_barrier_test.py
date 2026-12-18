@@ -15,13 +15,13 @@
 
 import functools
 import itertools
+import jax.pallas as pl
+from jax.pallas import mosaic_gpu as plgpu
 import math
 from absl.testing import absltest
 import jax
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams as InterpretParams
-import jax.experimental.pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 import numpy as np
 

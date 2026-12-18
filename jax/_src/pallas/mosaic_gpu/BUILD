@@ -17,7 +17,7 @@
 load(
     "//jaxlib:jax.bzl",
     "py_deps",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -27,7 +27,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mosaic_gpu",
     srcs = ["__init__.py"],
     deps = [
@@ -37,7 +37,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
     deps = [
@@ -55,7 +55,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lowering",
     srcs = ["lowering.py"],
     deps = [
@@ -83,11 +83,11 @@ pytype_strict_library(
         "//jax/_src/lib",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = ["core.py"],
     tags = [
@@ -116,7 +116,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "layout_rules",
     srcs = ["layout_rules.py"],
     deps = [
@@ -133,7 +133,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "primitives",
     srcs = ["primitives.py"],
     deps = [
@@ -160,7 +160,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
     deps = [
@@ -174,11 +174,11 @@ pytype_strict_library(
         "//jax/_src:util",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "helpers",
     srcs = ["helpers.py"],
     deps = [
@@ -196,7 +196,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "torch",
     srcs = ["torch.py"],
     deps = [
@@ -208,7 +208,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_call",
     srcs = ["pallas_call.py"],
     deps = [

@@ -32,7 +32,7 @@ def _is_empty_slice(slice_or_idx: slice | int):
   # NOTE: All slices here will have known size.
   start = int(slice_or_idx.start) if slice_or_idx.start is not None else 0
   stop = int(slice_or_idx.stop)
-  return start < stop
+  return start >= stop
 
 
 def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
@@ -42,9 +42,9 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
     slice_or_idx2 = slice(slice_or_idx2, slice_or_idx2 + 1)
 
   if slice_or_idx1 == slice(None):
-    return _is_empty_slice(slice_or_idx2)
+    return not _is_empty_slice(slice_or_idx2)
   if slice_or_idx2 == slice(None):
-    return _is_empty_slice(slice_or_idx1)
+    return not _is_empty_slice(slice_or_idx1)
 
   # TODO(jburnim): Handle non-zero steps.
   assert (slice_or_idx1.step == 1) or (slice_or_idx1.step is None)
@@ -55,8 +55,14 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
   assert slice_or_idx2.start is not None
   assert slice_or_idx2.stop is not None
 
+  # A zero-length slice (e.g. a DMA of 0 rows) touches no memory, so it cannot
+  # overlap anything.
+  if (slice_or_idx1.start >= slice_or_idx1.stop) or (
+      slice_or_idx2.start >= slice_or_idx2.stop
+  ):
+    return False
+
   # NOTE: We are only comparing slices with known stops (and sizes).
-  # Do we need to handle zero-length slices?
   return (slice_or_idx1.start <= slice_or_idx2.start < slice_or_idx1.stop) | (
       slice_or_idx2.start <= slice_or_idx1.start < slice_or_idx2.stop
   )

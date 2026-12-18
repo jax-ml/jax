@@ -34,6 +34,7 @@ from jax._src import api_util
 from jax._src import array
 from jax._src import config
 from jax._src import core
+from jax._src import deprecations
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
@@ -47,10 +48,11 @@ from jax._src import flattree as ft
 from jax._src import tree_util
 from jax._src import util
 from jax._src import tpu_info
+from jax._src import xla_bridge as xb
 from jax._src.abstract_arrays import array_types
 from jax._src.core import (Primitive, ShapedArray, abstract_token,
                            canonicalize_shape)
-from jax._src.custom_derivatives import custom_jvp
+from jax._src.custom_derivatives import custom_jvp, SymbolicZero
 from jax._src.errors import UnexpectedTracerError
 from jax._src.hashable_array import HashableArray
 from jax._src.interpreters import ad
@@ -60,7 +62,6 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters import remat
 from jax._src.lax import slicing
 from jax._src.lax import utils as lax_utils
-from jax._src.lax import _reduction_order
 from jax._src.layout import Layout
 from jax._src.mesh import get_abstract_mesh, get_concrete_mesh, use_abstract_mesh
 from jax._src.lax.utils import (
@@ -836,6 +837,7 @@ def real(x: ArrayLike) -> Array:
 
   Returns:
     Array of the same shape as ``x`` containing its real part. Will have dtype
+    bfloat16 if ``x.dtype == bcomplex32``, float16 if ``x.dtype == complex32``,
     float32 if ``x.dtype == complex64``, or float64 if ``x.dtype == complex128``.
 
   See also:
@@ -858,6 +860,7 @@ def imag(x: ArrayLike) -> Array:
 
   Returns:
     Array of the same shape as ``x`` containing its imaginary part. Will have dtype
+    bfloat16 if ``x.dtype == bcomplex32``, float16 if ``x.dtype == complex32``,
     float32 if ``x.dtype == complex64``, or float64 if ``x.dtype == complex128``.
 
   See also:
@@ -882,8 +885,9 @@ def complex(x: ArrayLike, y: ArrayLike) -> Array:
 
   Returns:
     The complex array with the real part given by ``x``, and the imaginary
-    part given by ``y``. For inputs of dtype float32 or float64, the result
-    will have dtype complex64 or complex128 respectively.
+    part given by ``y``. For inputs of dtype bfloat16, float16, float32, or
+    float64, the result will have dtype bcomplex32, complex32, complex64, or
+    complex128 respectively.
 
   See also:
     - :func:`jax.lax.real`: elementwise extract real part.
@@ -903,10 +907,13 @@ def conj(x: ArrayLike) -> Array:
   and  `stablehlo.complex`_.
 
   Args:
-    x: input array. Must have complex dtype.
+    x: input array. Must have complex or floating-point dtype (``bfloat16``,
+      ``float16``, ``float32``, ``float64``, ``bcomplex32``, ``complex32``,
+      ``complex64``, or ``complex128``).
 
   Returns:
-    Array of the same shape and dtype as ``x`` containing its complex conjugate.
+    Array of the same shape as ``x`` containing its complex conjugate. Real
+    inputs are promoted to their corresponding complex dtype.
 
   See also:
     - :func:`jax.lax.complex`: elementwise construct complex number.
@@ -2740,6 +2747,449 @@ CanonicalPrecision = (
 )
 
 
+@tree_util.register_pytree_node_class
+@dataclasses.dataclass(frozen=True)
+class StructuredSparsity:
+  """Structured ``n:m`` sparsity of one ``dot_general_ext`` operand.
+
+  An operand has ``n:m`` structured sparsity along ``dimension`` when every
+  group of ``m`` elements along that dimension holds at most ``n`` non zero
+  elements. Only ``1:m`` sparsity (``n = 1``) is supported for now.
+
+  The operand passed to :func:`~jax.lax.dot_general_ext` stores only the ``n``
+  kept values of each group. ``indices`` has the same shape as the stored
+  operand and holds the slot of each kept value within its group, in
+  ``[0, m)``. For example, with ``1:4`` sparsity along the last axis::
+
+           0    1    2    3        4    5    6    7    <- dense index
+        +----+----+----+----+   +----+----+----+----+
+        |  0 |  7 |  0 |  0 |   |  0 |  0 |  9 |  0 |    dense operand
+        +----+----+----+----+   +----+----+----+----+
+        |----- group 0 -----|   |----- group 1 -----|
+
+           0    1                                        <- stored index
+        +----+----+
+        |  7 |  9 |    stored operand
+        +----+----+
+        |  1 |  2 |    indices: slot of each value within its group
+        +----+----+
+
+  Strided groups:
+    With ``stride = 1``, a group is ``m`` adjacent elements. With
+    ``stride > 1``, the ``m`` elements of a group are ``stride`` apart, so
+    ``stride`` groups interleave in every ``m * stride`` elements. For
+    example, ``1:4`` sparsity with ``stride = 2``, where group A takes the
+    even positions and group B the odd ones::
+
+        dense index:   0   1   2   3   4   5   6   7
+        group, slot:  A0  B0  A1  B1  A2  B2  A3  B3
+        dense:       [ 7,  0,  0,  0,  0,  9,  0,  0 ]
+        stored:      [ 7,  9 ]
+        indices:     [ 0,  2 ]    (slot 0 of A, slot 2 of B)
+
+  Shapes:
+    The stored operand and ``indices`` have the dense shape, with
+    ``dense.shape[dimension] * n // m`` in place of ``dense.shape[dimension]``.
+    For example, a dense ``(M, 8)`` operand with ``1:4`` sparsity along axis 1
+    is passed as an ``(M, 2)`` operand with ``(M, 2)`` indices.
+
+  Constraints:
+    * ``n == 1`` and ``m > 1``.
+    * ``stride >= 1``.
+    * ``dimension`` is a contracting dimension of the operand.
+    * ``indices.shape == operand.shape``.
+    * ``operand.shape[dimension]`` is a multiple of ``stride``, so the dense
+      size is a whole number of regions of ``m * stride`` elements.
+
+  Attributes:
+    indices: integer array shaped like the stored operand, holding the slot of
+      each kept value within its group, in ``[0, m)``.
+    n: number of kept elements per group. Must be 1.
+    m: number of dense elements per group.
+    stride: distance along ``dimension`` between consecutive elements of a
+      group. 1 means adjacent elements.
+    dimension: the contracting dimension of the operand that is stored
+      compressed.
+  """
+
+  indices: ArrayLike
+  n: int
+  m: int
+  stride: int = 1
+  dimension: int = 0
+
+  def __post_init__(self) -> None:
+    if self.n != 1 or self.m <= 1 or self.stride < 1 or self.dimension < 0:
+      raise ValueError(
+          f'Invalid {self}: requires n == 1, m > 1 and stride >= 1.'
+      )
+
+  def tree_flatten(self):
+    return (self.indices,), (self.n, self.m, self.stride, self.dimension)
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls(*children, *aux_data)
+
+  def validate(
+      self, name: str, shape: Sequence[int], contracting: Sequence[int]
+  ) -> None:
+    if self.indices is None:
+      raise ValueError(f'{name}_sparsity given without {name}_indices.')
+    indices_shape = getattr(self.indices, 'shape', None)
+    if indices_shape is not None and tuple(indices_shape) != tuple(shape):
+      raise ValueError(
+          f'{name}_indices shape {indices_shape} must match {name} {shape}.'
+      )
+    if self.dimension not in contracting:
+      raise ValueError(
+          f'{name}_sparsity must compress a contracting dimension.'
+      )
+    if shape[self.dimension] % self.stride != 0:
+      raise ValueError(
+          f'{name} shape {shape} must be divisible by stride {self.stride}.'
+      )
+
+  def dense_aval(self, aval):
+    shape = list(aval.shape)
+    shape[self.dimension] = shape[self.dimension] * self.m // self.n
+    return aval.update(shape=tuple(shape))
+
+  def to_attr(self) -> str:
+    return (
+        f'<num_non_zero = {self.n}, block_size = {self.m}, '
+        f'dimension = {self.dimension}, stride = {self.stride}, '
+        f'idx = {self.indices}>'
+    )
+
+
+@tree_util.register_pytree_node_class
+@dataclasses.dataclass(frozen=True)
+class BlockScaling:
+  """Block scaling of one ``dot_general_ext`` operand.
+
+  Block scaling splits the contracting dimensions of an operand into blocks
+  and gives each block one scale factor and, optionally, one zero point.
+  Blocks span only contracting dimensions. Along every other dimension, each
+  index has its own scale factor. :func:`~jax.lax.dot_general_ext` computes
+  the ``dot_general`` of the dequantized operands.
+
+  For ``lhs`` of shape ``(M, K)`` contracting ``K`` in blocks of ``bk``
+  elements, ``lhs_scale`` has shape ``(M, K // bk)``, and element
+  ``lhs[m, k]`` is dequantized to::
+
+      (lhs[m, k] - lhs_zero_point[m, k // bk]) * lhs_scale[m, k // bk]
+
+  The shape of ``lhs_scale`` sets the block size: ``bk = K //
+  lhs_scale.shape[1]``. An operand without a zero point uses 0. ``rhs`` of
+  shape ``(K, N)`` is dequantized the same way with its own
+  ``BlockScaling``, using ``rhs_scale[k // ck, n]`` for blocks of ``ck``
+  elements. ``bk`` and ``ck`` may differ. Without zero points, the result
+  is::
+
+      result[m, n] = sum_k ( lhs_scale[m, k // bk] * lhs[m, k]
+                             * rhs_scale[k // ck, n] * rhs[k, n] )
+
+  Operands of other ranks follow the same rule: each contracting dimension
+  is divided by its block size, and every batch and non contracting
+  dimension indexes the scale factors directly.
+
+  Blocks:
+    By default each block is one run of adjacent elements, as above.
+
+    For example, MX formats scale every 32 elements along the contracting
+    axis. ``lhs`` of shape ``(M, K)`` then has ``scale_factor`` of shape
+    ``(M, K // 32)``, and ``rhs`` of shape ``(K, N)`` has ``scale_factor`` of
+    shape ``(K // 32, N)``.
+
+    The example below has ``K = 8`` and 2 scale factors along ``K`` for each
+    operand, so each block holds 4 elements. It shows one row of ``lhs`` times
+    one column of ``rhs``::
+
+        lhs_scale[m, :]                                 rhs_scale[:, n]
+        k // 4:   0    1                         k // 4
+               +----+----+                              +----+
+               | x0 | x1 |                            0 | y0 |
+               +----+----+                            1 | y1 |
+                                                        +----+
+
+        lhs[m, :]                                       rhs[:, n]
+        k:    0    1    2    3    4    5    6    7    k
+          +----+----+----+----+----+----+----+----+     +----+
+          | a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7 |   0 | b0 | -+
+          +----+----+----+----+----+----+----+----+   1 | b1 |  |  block 0
+          |----- block 0 -----|----- block 1 -----|   2 | b2 |  |
+                                                      3 | b3 | -+
+                                                      4 | b4 | -+
+                                                      5 | b5 |  |  block 1
+                                                      6 | b6 |  |
+                                                      7 | b7 | -+
+                                                        +----+
+
+        result[m, n] = x0 * y0 * (a0*b0 + a1*b1 + a2*b2 + a3*b3)
+                     + x1 * y1 * (a4*b4 + a5*b5 + a6*b6 + a7*b7)
+
+  Zero points:
+    For asymmetric quantization, ``zero_point`` has the same shape as
+    ``scale_factor``, and each element is offset by the zero point of its
+    block before it is scaled. In the example above, with zero points
+    ``[p0, p1]`` for the ``lhs`` row and ``[q0, q1]`` for the ``rhs``
+    column::
+
+        result[m, n] = x0 * y0 * ((a0-p0)*(b0-q0) + ... + (a3-p0)*(b3-q0))
+                     + x1 * y1 * ((a4-p1)*(b4-q1) + ... + (a7-p1)*(b7-q1))
+
+  Strided blocks:
+    By default each block is one run of adjacent elements. Setting
+    ``block_steps`` and ``block_stride`` splits each block into chunks
+    instead: a chunk holds ``step`` adjacent elements, and consecutive chunks
+    of a block start ``stride`` elements apart. The chunks of
+    ``stride // step`` blocks then interleave within a superblock of
+    ``(block_size // step) * stride`` elements, and the pattern repeats in
+    every superblock. The formulas above still hold, except that ``k // bk``
+    is replaced by the block of ``k`` shown in the ``block`` row below.
+
+    The example below has ``K = 16``, 4 scale factors along ``K`` (block size
+    4), ``block_steps=(2,)`` and ``block_stride=(4,)``. Each block is two
+    chunks of 2 elements that start 4 apart, so blocks 0 and 1 interleave in
+    the first superblock of 8 elements, and blocks 2 and 3 in the second.
+    ``rhs[:, n]`` uses the same configuration and is drawn as a row::
+
+        k:      0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        lhs   |a0 |a1 |a2 |a3 |a4 |a5 |a6 |a7 |a8 |a9 |a10|a11|a12|a13|a14|a15|
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        rhs   |b0 |b1 |b2 |b3 |b4 |b5 |b6 |b7 |b8 |b9 |b10|b11|b12|b13|b14|b15|
+              +---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+---+
+        block:  0   0   1   1   0   0   1   1   2   2   3   3   2   2   3   3
+              |--------- superblock 0 --------|--------- superblock 1 --------|
+
+        lhs_scale[m, :] = [x0, x1, x2, x3]
+        rhs_scale[:, n] = [y0, y1, y2, y3]
+
+        result[m, n] = x0 * y0 * (a0*b0 + a1*b1 + a4*b4 + a5*b5)
+                     + x1 * y1 * (a2*b2 + a3*b3 + a6*b6 + a7*b7)
+                     + x2 * y2 * (a8*b8 + a9*b9 + a12*b12 + a13*b13)
+                     + x3 * y3 * (a10*b10 + a11*b11 + a14*b14 + a15*b15)
+
+  Padded scales:
+    ``block_sizes`` sets the block size of each contracting dimension
+    explicitly, instead of deriving it from the shape of ``scale_factor``.
+    Use it when ``scale_factor`` is padded, so its size need not divide the
+    operand size. Scale factors past the last block are not used.
+
+  Sparse operands:
+    If an operand also has a :class:`~jax.lax.StructuredSparsity`, its blocks
+    are defined on the stored (compressed) operand, and elements dropped by
+    sparsity stay zero.
+
+  Constraints:
+    * ``scale_factor.ndim == operand.ndim``.
+    * Along every batch and non contracting dimension ``i``,
+      ``scale_factor.shape[i] == operand.shape[i]``.
+    * Without ``block_sizes``, along every contracting dimension ``d``,
+      ``operand.shape[d]`` is a multiple of ``scale_factor.shape[d]``.
+    * With ``block_sizes``, along every contracting dimension ``d``,
+      ``scale_factor.shape[d] * block_size >= operand.shape[d]``.
+    * ``zero_point.shape == scale_factor.shape``.
+    * ``block_stride``, ``block_steps`` and ``block_sizes`` each have one
+      positive entry per contracting dimension.
+    * ``block_stride`` and ``block_steps`` are given together.
+    * For strided blocks, ``step`` divides the block size, ``stride`` is a
+      multiple of ``step``, and the operand size is a multiple of the
+      superblock size ``(block_size // step) * stride``.
+
+  Attributes:
+    scale_factor: array of scale factors, one per block, with the same rank as
+      the operand. Its batch and non contracting dimensions match the operand's.
+    zero_point: optional array of zero points, shaped like ``scale_factor``.
+    block_stride: optional distance between the starts of consecutive chunks of
+      a block, one entry per contracting dimension.
+    block_steps: optional number of adjacent elements in a chunk, one entry per
+      contracting dimension. Given together with ``block_stride``.
+    block_sizes: optional block size, one entry per contracting dimension.
+      Defaults to ``operand.shape[d] // scale_factor.shape[d]``.
+  """
+
+  scale_factor: ArrayLike
+  zero_point: ArrayLike | None = None
+  block_stride: Sequence[int] | None = None
+  block_steps: Sequence[int] | None = None
+  block_sizes: Sequence[int] | None = None
+
+  def __post_init__(self) -> None:
+    if self.block_stride is not None:
+      object.__setattr__(self, 'block_stride', tuple(self.block_stride))
+    if self.block_steps is not None:
+      object.__setattr__(self, 'block_steps', tuple(self.block_steps))
+    if self.block_sizes is not None:
+      object.__setattr__(self, 'block_sizes', tuple(self.block_sizes))
+
+  def tree_flatten(self):
+    return (self.scale_factor, self.zero_point), (
+        self.block_stride,
+        self.block_steps,
+        self.block_sizes,
+    )
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    return cls(*children, *aux_data)
+
+  def validate(
+      self, name: str, shape: Sequence[int], contracting: Sequence[int]
+  ) -> None:
+    if self.scale_factor is None:
+      raise ValueError(f'{name}_scale_factor is required by block scaling.')
+    scale_shape = getattr(self.scale_factor, 'shape', ())
+    if len(scale_shape) != len(shape):
+      raise ValueError(f'{name}_scale_factor must have rank {len(shape)}.')
+    if self.zero_point is not None:
+      zero_shape = getattr(self.zero_point, 'shape', ())
+      if zero_shape != scale_shape:
+        raise ValueError(f'{name}_zero_point must be shaped {scale_shape}.')
+    explicit = (
+        dict(zip(contracting, self.block_sizes))
+        if self.block_sizes is not None
+        and len(self.block_sizes) == len(contracting)
+        else {}
+    )
+    # Blocks span only contracting dimensions.
+    for i, (d, s) in enumerate(zip(shape, scale_shape)):
+      if i not in contracting and s != d:
+        raise ValueError(
+            f'{name}_scale_factor shape {scale_shape} must match {name} shape'
+            f' {shape} along non contracting dimension {i}.'
+        )
+    # Explicit block sizes allow padded scales, so they skip this check.
+    if any(
+        i in contracting and i not in explicit and (d % s if s else d)
+        for i, (d, s) in enumerate(zip(shape, scale_shape))
+    ):
+      raise ValueError(
+          f'{name} size {shape} must be divisible by scale size {scale_shape}.'
+      )
+    for label, values in (
+        ('block_stride', self.block_stride),
+        ('block_steps', self.block_steps),
+        ('block_sizes', self.block_sizes),
+    ):
+      if values is None:
+        continue
+      if len(values) != len(contracting):
+        raise ValueError(
+            f'{name}_{label} length must match '
+            f'{len(contracting)} contracting dims.'
+        )
+      if any(value <= 0 for value in values):
+        raise ValueError(f'{name}_{label} {values} must be positive.')
+    # Explicit block sizes may pad the scales but must cover the operand.
+    for dim, block_size in explicit.items():
+      if scale_shape[dim] * block_size < shape[dim]:
+        raise ValueError(
+            f'{name}_scale_factor size {scale_shape[dim]} times block size'
+            f' {block_size} must cover {name} size {shape[dim]} along'
+            f' dimension {dim}.'
+        )
+    if (self.block_stride is None) != (self.block_steps is None):
+      raise ValueError(
+          f'{name}_block_stride and {name}_block_steps must be given together.'
+      )
+    if self.block_stride is None or self.block_steps is None:
+      return
+    # Each block is split into chunks of `step` adjacent elements, and chunks
+    # of `stride // step` blocks interleave within one superblock.
+    for dim, stride, step in zip(
+        contracting, self.block_stride, self.block_steps
+    ):
+      block_size = explicit.get(dim, shape[dim] // scale_shape[dim])
+      if block_size % step != 0:
+        raise ValueError(
+            f'{name}_block_steps {self.block_steps} must divide '
+            f'the block size {block_size} of dimension {dim}.'
+        )
+      if stride % step != 0:
+        raise ValueError(
+            f'{name}_block_stride {self.block_stride} must be a '
+            f'multiple of {name}_block_steps {self.block_steps}.'
+        )
+      superblock = (block_size // step) * stride
+      if shape[dim] % superblock != 0:
+        raise ValueError(
+            f'{name} dimension {dim} of size {shape[dim]} must be '
+            f'a multiple of the superblock size {superblock}.'
+        )
+
+  def to_attr(self) -> str:
+    parts = [f'scale_idx = {self.scale_factor}']
+    if self.zero_point is not None:
+      parts.append(f'zero_idx = {self.zero_point}')
+    if self.block_stride is not None:
+      parts.append(f'strides = [{", ".join(map(str, self.block_stride))}]')
+    if self.block_steps is not None:
+      parts.append(f'steps = [{", ".join(map(str, self.block_steps))}]')
+    if self.block_sizes is not None:
+      parts.append(f'block_sizes = [{", ".join(map(str, self.block_sizes))}]')
+    return f'<{", ".join(parts)}>'
+
+
+def _widen_block_sizes(scaling, shape, contracting):
+  """Widens `block_sizes` to one entry per dimension, implied off contracting."""
+  if scaling.block_sizes is None:
+    return None
+  explicit = dict(zip(contracting, scaling.block_sizes))
+  scale_shape = np.shape(scaling.scale_factor)
+  return tuple(
+      explicit.get(i, d // s)
+      for i, (d, s) in enumerate(zip(shape, scale_shape))
+  )
+
+
+def _dot_general_extensions(lhs, rhs, contracting, scalings, sparsities):
+  """Validates `dot`'s block scaling and sparsity options.
+
+  Returns the operand list followed by the scaling and sparsity configs, whose
+  array fields are replaced by indices into the operand list.
+  """
+  operands = [lhs, rhs]
+  scaling_configs, sparsity_configs = [], []
+  for name, operand, dims, scaling, sparsity in zip(
+      ('lhs', 'rhs'), (lhs, rhs), contracting, scalings, sparsities
+  ):
+    shape = np.shape(operand)
+    # Widens a per contracting dimension tuple to one entry per dimension.
+    widen = lambda vs: (
+        tuple(dict(zip(dims, vs)).get(i, 0) for i in range(len(shape)))
+        if vs
+        else None
+    )
+    if scaling is not None:
+      scaling.validate(name, shape, dims)
+      operands.append(scaling.scale_factor)
+      scale_idx, zero_idx = len(operands) - 1, None
+      if scaling.zero_point is not None:
+        operands.append(scaling.zero_point)
+        zero_idx = len(operands) - 1
+      scaling_configs.append((
+          name,
+          dataclasses.replace(
+              scaling,
+              scale_factor=scale_idx,
+              zero_point=zero_idx,
+              block_stride=widen(scaling.block_stride),
+              block_steps=widen(scaling.block_steps),
+              block_sizes=_widen_block_sizes(scaling, shape, dims),
+          ),
+      ))
+    if sparsity is not None:
+      sparsity.validate(name, shape, dims)
+      sparsity_configs.append(
+          (name, dataclasses.replace(sparsity, indices=len(operands)))
+      )
+      operands.append(sparsity.indices)
+  return operands, tuple(scaling_configs), tuple(sparsity_configs)
+
+
 DotDimensionNumbers = tuple[tuple[Sequence[int], Sequence[int]],
                             tuple[Sequence[int], Sequence[int]]]
 
@@ -2849,6 +3299,113 @@ def dot(lhs: ArrayLike, rhs: ArrayLike, *,
                             precision=canonicalize_precision(precision),
                             preferred_element_type=preferred_element_type,
                             out_sharding=out_sharding, **_reduction_order_kw(reduction_order))
+
+
+def dot_general_ext(
+    lhs: ArrayLike,
+    rhs: ArrayLike,
+    dimension_numbers: DotDimensionNumbers,
+    precision: PrecisionLike = None,
+    preferred_element_type: DTypeLike | None = None,
+    *,
+    out_sharding=None,
+    lhs_block_scaling: BlockScaling | None = None,
+    rhs_block_scaling: BlockScaling | None = None,
+    lhs_sparsity: StructuredSparsity | None = None,
+    rhs_sparsity: StructuredSparsity | None = None,
+) -> Array:
+  """:func:`jax.lax.dot_general` with block scaling and structured sparsity.
+
+  Computes the ``dot_general`` of ``lhs`` and ``rhs`` after each one is
+  dequantized with its :class:`~jax.lax.BlockScaling` and then densified with
+  its :class:`~jax.lax.StructuredSparsity`. It lowers to one
+  `stablehlo.dot_general`_ that takes the scale factors, zero points and
+  sparsity indices as extra operands. At least one of ``lhs_block_scaling``,
+  ``rhs_block_scaling``, ``lhs_sparsity`` and ``rhs_sparsity`` must be given;
+  use :func:`jax.lax.dot_general` otherwise.
+
+  Args:
+    lhs: an array, stored compressed if ``lhs_sparsity`` is given.
+    rhs: an array, stored compressed if ``rhs_sparsity`` is given.
+    dimension_numbers: as for :func:`jax.lax.dot_general`.
+    precision: as for :func:`jax.lax.dot_general`.
+    preferred_element_type: as for :func:`jax.lax.dot_general`.
+    out_sharding: as for :func:`jax.lax.dot_general`.
+    lhs_block_scaling: optional :class:`~jax.lax.BlockScaling` of ``lhs``.
+    rhs_block_scaling: optional :class:`~jax.lax.BlockScaling` of ``rhs``.
+    lhs_sparsity: optional :class:`~jax.lax.StructuredSparsity` of ``lhs``.
+    rhs_sparsity: optional :class:`~jax.lax.StructuredSparsity` of ``rhs``.
+
+  Returns:
+    An array shaped like the result of :func:`jax.lax.dot_general` on the
+    dense ``lhs`` and ``rhs``. Its dtype follows the rules of
+    :func:`jax.lax.dot_general` and depends only on ``lhs``, ``rhs`` and
+    ``preferred_element_type``, never on the scale factors or zero points.
+    Pass ``preferred_element_type`` to accumulate low precision operands in a
+    wider type.
+
+  Each scale factor, zero point and sparsity index array must be sharded like
+  its operand, and each shard must hold whole blocks or groups.
+  Differentiation and batching are not supported.
+
+  Examples:
+    An MX style matmul of ``float8_e4m3fn`` operands, with one
+    ``float8_e8m0fnu`` scale factor per 32 elements of ``K``:
+
+    >>> M, K, N = 128, 1024, 256
+    >>> lhs = jnp.ones((M, K), jnp.float8_e4m3fn)
+    >>> rhs = jnp.ones((K, N), jnp.float8_e4m3fn)
+    >>> lhs_scale = jnp.ones((M, K // 32), jnp.float8_e8m0fnu)
+    >>> rhs_scale = jnp.ones((K // 32, N), jnp.float8_e8m0fnu)
+    >>> def scaled_matmul(lhs, rhs, lhs_scale, rhs_scale):
+    ...   return jax.lax.dot_general_ext(
+    ...       lhs, rhs, (((1,), (0,)), ((), ())),
+    ...       preferred_element_type=jnp.float32,
+    ...       lhs_block_scaling=jax.lax.BlockScaling(lhs_scale),
+    ...       rhs_block_scaling=jax.lax.BlockScaling(rhs_scale))
+    >>> jax.eval_shape(scaled_matmul, lhs, rhs, lhs_scale, rhs_scale)
+    ShapeDtypeStruct(shape=(128, 256), dtype=float32)
+
+  .. _stablehlo.dot_general: https://openxla.org/stablehlo/spec#dot_general
+  """
+  out_sharding = canonicalize_sharding(out_sharding, 'dot_general_ext')
+  (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
+  cdims = (
+      api_util._ensure_index_tuple(lhs_contract),
+      api_util._ensure_index_tuple(rhs_contract),
+  )
+  bdims = (
+      api_util._ensure_index_tuple(lhs_batch),
+      api_util._ensure_index_tuple(rhs_batch),
+  )
+  preferred_element_type = (
+      None
+      if preferred_element_type is None
+      else dtypes.check_and_canonicalize_user_dtype(
+          preferred_element_type, 'dot_general_ext'
+      )
+  )
+  operands, block_scaling_config, sparsity_config = _dot_general_extensions(
+      lhs,
+      rhs,
+      cdims,
+      (lhs_block_scaling, rhs_block_scaling),
+      (lhs_sparsity, rhs_sparsity),
+  )
+  if not block_scaling_config and not sparsity_config:
+    raise ValueError(
+        'dot_general_ext requires block scaling or sparsity; use'
+        ' jax.lax.dot_general for a plain dot.'
+    )
+  return dot_general_ext_p.bind(
+      *core.auto_insert_reshard(*operands),
+      dimension_numbers=(cdims, bdims),
+      precision=canonicalize_precision(precision),
+      preferred_element_type=preferred_element_type,
+      out_sharding=out_sharding,
+      block_scaling_config=block_scaling_config,
+      sparsity_config=sparsity_config,
+  )
 
 
 def ragged_dot(
@@ -3633,14 +4190,34 @@ def reduce_prod(operand: ArrayLike, axes: Sequence[int]) -> Array:
   """
   return reduce_prod_p.bind(operand, axes=tuple(axes))
 
+def _gradient_convention_kw(gradient_convention: str) -> dict[str, Any]:
+  if gradient_convention not in ('distribute', 'first'):
+    raise ValueError(
+        f"Invalid {gradient_convention=}; expected 'distribute' or 'first'.")
+  # Omit default from primitive params to avoid breaking downstream lowering
+  # rules (e.g. Pallas) and jaxpr/HLO tests that do not accept extra kwargs.
+  return {} if gradient_convention == 'distribute' else {'gradient_convention': gradient_convention}
+
 def reduce_max(operand: ArrayLike, axes: Sequence[int], *,
-               out_sharding=None, reduction_order: Any = None) -> Array:
+               out_sharding=None, reduction_order: Any = None,
+               gradient_convention: str = 'distribute') -> Array:
   """Compute the maximum of elements over one or more array axes.
 
   Args:
     operand: array over which to compute maximum.
     axes: sequence of zero or more unique integers specifying the axes over
       which to reduce. Each entry must satisfy ``0 <= axis < operand.ndim``.
+    out_sharding: optional sharding for the output array.
+    reduction_order: optional reduction order specification.
+    gradient_convention: string specifying how gradients are computed when
+      multiple elements tie for the maximum value. Must be one of:
+
+      - ``'distribute'`` (default): distribute the gradient equally among all
+        tied maximum elements (each receiving ``1 / k`` of the incoming
+        gradient for ``k`` ties).
+      - ``'first'``: propagate the gradient only to the first maximum element
+        in row-major order of ``operand`` along ``axes`` (independent of the
+        order in which ``axes`` are listed; similar to :func:`jax.lax.argmax`).
 
   Returns:
     An array of the same dtype as ``operand``, with shape corresponding
@@ -3655,16 +4232,28 @@ def reduce_max(operand: ArrayLike, axes: Sequence[int], *,
   """
   out_sharding = canonicalize_sharding(out_sharding, 'reduce_max')
   return reduce_max_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding,
-                           **_reduction_order_kw(reduction_order))
+                           **_reduction_order_kw(reduction_order),
+                           **_gradient_convention_kw(gradient_convention))
 
 def reduce_min(operand: ArrayLike, axes: Sequence[int], *,
-               out_sharding=None) -> Array:
+               out_sharding=None,
+               gradient_convention: str = 'distribute') -> Array:
   """Compute the minimum of elements over one or more array axes.
 
   Args:
     operand: array over which to compute minimum.
     axes: sequence of zero or more unique integers specifying the axes over
       which to reduce. Each entry must satisfy ``0 <= axis < operand.ndim``.
+    out_sharding: optional sharding for the output array.
+    gradient_convention: string specifying how gradients are computed when
+      multiple elements tie for the minimum value. Must be one of:
+
+      - ``'distribute'`` (default): distribute the gradient equally among all
+        tied minimum elements (each receiving ``1 / k`` of the incoming
+        gradient for ``k`` ties).
+      - ``'first'``: propagate the gradient only to the first minimum element
+        in row-major order of ``operand`` along ``axes`` (independent of the
+        order in which ``axes`` are listed; similar to :func:`jax.lax.argmin`).
 
   Returns:
     An array of the same dtype as ``operand``, with shape corresponding
@@ -3678,7 +4267,8 @@ def reduce_min(operand: ArrayLike, axes: Sequence[int], *,
       :func:`jax.lax.reduce_and`, :func:`jax.lax.reduce_or`, :func:`jax.lax.reduce_xor`.
   """
   out_sharding = canonicalize_sharding(out_sharding, 'reduce_min')
-  return reduce_min_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding)
+  return reduce_min_p.bind(operand, axes=tuple(axes), out_sharding=out_sharding,
+                           **_gradient_convention_kw(gradient_convention))
 
 def reduce_or(operand: ArrayLike, axes: Sequence[int]) -> Array:
   """Compute the bitwise OR of elements over one or more array axes.
@@ -4616,7 +5206,10 @@ for t in itertools.chain(
 
 _fixed_dtype = \
     lambda dtype: lambda *args, **kwargs: np.dtype(dtype)
-_complex_basetype = lambda dtype, **kwargs: np.abs(np.zeros((), dtype)).dtype
+def _complex_basetype(dtype, **kwargs):
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return dtypes.finfo(dtype).dtype
+  return np.dtype(dtype)
 
 _strip_weak_type = lambda *args, **_: False
 
@@ -4660,7 +5253,7 @@ def unop_layout_rule(out_aval, aval, **kwargs):
   return aval.layout
 
 _unop_collective_rule = (
-    lambda in_avals, out_avals, **params: mlir.PartitioningRule())
+    lambda in_avals, out_avals, **params: core.PartitioningRule())
 
 def unop(result_dtype, accepted_dtypes, name, supports_narrow_ints=True,
          ur_rule=None):
@@ -4673,7 +5266,7 @@ def unop(result_dtype, accepted_dtypes, name, supports_narrow_ints=True,
       ur_rule=partial(unop_ur_rule, name) if ur_rule is None else ur_rule,
       layout_rule=unop_layout_rule)
   batching.defvectorized(prim)
-  mlir.shard_map_collective_rules[prim] = _unop_collective_rule
+  core.collective_rules[prim] = _unop_collective_rule
   return prim
 
 standard_unop = partial(unop, _identity)
@@ -4832,7 +5425,7 @@ def _naryop_collective_rule(in_avals, out_avals, **params):
 
   if all(not a.ndim or a.sharding.spec.partitions == out_partitions
          for a in in_avals):
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   for a in in_avals:
     if a.ndim and any(s not in (out_s, None) for s, out_s in
@@ -4867,7 +5460,7 @@ def _naryop_collective_rule(in_avals, out_avals, **params):
   def in_collective(*xs):
     return tuple(_slice_to_shard(x, a) for x, a in safe_zip(xs, in_avals))
 
-  return mlir.PartitioningRule(in_collective=in_collective)
+  return core.PartitioningRule(in_collective=in_collective)
 
 
 def naryop(result_dtype, accepted_dtypes, name, allow_extended_dtype=False,
@@ -4884,7 +5477,7 @@ def naryop(result_dtype, accepted_dtypes, name, allow_extended_dtype=False,
       ur_rule=partial(nary_ur_rule, name) if ur_rule is None else ur_rule,
       layout_rule=layout_rule)
   batching.defbroadcasting(prim)
-  mlir.shard_map_collective_rules[prim] = _naryop_collective_rule
+  core.collective_rules[prim] = _naryop_collective_rule
   return prim
 standard_naryop = partial(naryop, input_dtype)
 
@@ -4954,7 +5547,7 @@ def _unary_with_accuracy_pp_rule(eqn, context, settings):
 
 _float = {np.floating}
 _complex = {np.complexfloating}
-_complex_elem_types = {np.float32, np.float64}
+_complex_elem_types = {np.float16, dtypes.bfloat16, np.float32, np.float64}
 _int = {np.integer}
 _bool = {np.bool_}
 _signedint = {np.signedinteger}
@@ -5076,7 +5669,7 @@ def _log2_lower(ctx, x, accuracy):
   if ctx.is_forward_compat():
     x_aval, = ctx.avals_in
     log_x = hlo.log(x, result_accuracy=accuracy_attr(accuracy))
-    if np.issubdtype(x_aval.dtype, np.complexfloating):
+    if dtypes.issubdtype(x_aval.dtype, np.complexfloating):
       re = hlo.real(log_x)
       im = hlo.imag(log_x)
       real_dtype = _real_dtype(x_aval.dtype)
@@ -5444,8 +6037,18 @@ def _complex_transpose_rule(t, x, y):
     else:
       return [None, _unbroadcast(y.aval, imag(neg(t)))]
 
+_REAL_TO_COMPLEX_DTYPE: dict[type, np.dtype] = {
+    dtypes.bfloat16: dtypes._bcomplex32_dtype,
+    np.float16: dtypes._complex32_dtype,
+    np.float32: np.dtype(np.complex64),
+    np.float64: np.dtype(np.complex128),
+}
+
 def _complex_dtype(dtype, *args, **kwargs):
-  return (np.zeros((), dtype) + np.zeros((), np.complex64)).dtype
+  dtype = np.dtype(getattr(dtype, 'dtype', dtype))
+  if dtypes.issubdtype(dtype, np.complexfloating):
+    return dtype
+  return _REAL_TO_COMPLEX_DTYPE[dtype.type]
 complex_p = naryop(_complex_dtype, [_complex_elem_types, _complex_elem_types],
                   'complex')
 ad.deflinear2(complex_p, _complex_transpose_rule)
@@ -5594,7 +6197,7 @@ core.pp_eqn_rules[sqrt_p] = _unary_with_accuracy_pp_rule
 rsqrt_p = standard_unop(_float | _complex, 'rsqrt')
 ad.defjvp2(
     rsqrt_p,
-    lambda g, ans, x, **kwargs: mul(g, mul(_const(x, -0.5), div(ans, x))),
+    lambda g, ans, x, **kwargs: mul(g, div(mul(_const(x, -0.5), ans), x)),
 )
 mlir.register_lowering(rsqrt_p, partial(_nary_lower_hlo, hlo.rsqrt))
 core.pp_eqn_rules[rsqrt_p] = _unary_with_accuracy_pp_rule
@@ -5736,9 +6339,8 @@ def polynomial_lower(x, *coeffs, unroll=None):
 
 mlir.register_lowering(
     polynomial_p,
-    mlir.lower_fun(polynomial_lower, multiple_results=False),
-    shard_map_collective_rule=_naryop_collective_rule,
-)
+    mlir.lower_fun(polynomial_lower, multiple_results=False))
+core.collective_rules[polynomial_p] = _naryop_collective_rule
 
 def _pow_dtype_rule(x, y):
   if (dtypes.issubdtype(x.dtype, np.inexact) and
@@ -5851,8 +6453,8 @@ def _integer_pow_lowering(ctx, x, *, y):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    integer_pow_p, _integer_pow_lowering,
-    shard_map_collective_rule=_unop_collective_rule)
+    integer_pow_p, _integer_pow_lowering)
+core.collective_rules[integer_pow_p] = _unop_collective_rule
 
 _replace_zero = lambda x: select(eq(x, _const(x, 0)), _ones(x), x)
 
@@ -6563,7 +7165,7 @@ pe.const_fold_rules[convert_element_type_p] = _convert_elt_type_folding_rule
 pe.forwarding_rules[convert_element_type_p] = _convert_elt_type_fwd_rule
 core.pp_eqn_rules[convert_element_type_p] = _convert_elt_type_pp_rule
 
-def _real_dtype(dtype): return np.finfo(dtype).dtype
+def _real_dtype(dtype): return dtypes.finfo(dtype).dtype
 
 def _convert_element_type_lower(ctx, operand, *, new_dtype, weak_type,
                                 sharding):
@@ -6581,11 +7183,12 @@ def _convert_element_type_collective_rule(in_avals, out_avals, **params):
   (in_aval,), (out_aval,) = in_avals, out_avals
   if in_aval.sharding != out_aval.sharding:
     raise NotImplementedError
-  return mlir.PartitioningRule(per_shard_params={'sharding': None})
+  return core.PartitioningRule(per_shard_params={'sharding': None})
 
 mlir.register_lowering(
-    convert_element_type_p, _convert_element_type_lower,
-    shard_map_collective_rule=_convert_element_type_collective_rule)
+    convert_element_type_p, _convert_element_type_lower)
+core.collective_rules[convert_element_type_p] = (
+    _convert_element_type_collective_rule)
 lax_utils.register_unreduced_lojax(convert_element_type_p, 'sharding')
 
 
@@ -6684,8 +7287,9 @@ ad.primitive_transposes[to_edtype_p] = \
     lambda ct, x, edtype: [from_edtype_p.bind(ct, dtype=x.aval.dtype)]
 batching.defvectorized(to_edtype_p)
 mlir.register_lowering(
-    to_edtype_p, lambda _, x, **__: [x],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    to_edtype_p, lambda _, x, **__: [x])
+core.collective_rules[to_edtype_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def _from_edtype_abstract_eval(x, *, dtype):
@@ -6728,8 +7332,9 @@ ad.primitive_transposes[from_edtype_p] = \
     lambda ct, x, dtype: [to_edtype_p.bind(ct, edtype=x.dtype)]
 batching.defvectorized(from_edtype_p)
 mlir.register_lowering(
-    from_edtype_p, lambda _, x, **__: [x],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    from_edtype_p, lambda _, x, **__: [x])
+core.collective_rules[from_edtype_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def _bitcast_convert_type_shape_rule(operand, *, new_dtype):
@@ -6799,11 +7404,12 @@ def _bitcast_convert_type_collective_rule(in_avals, out_avals, *, new_dtype):
   if (dtypes.itemsize_bits(in_aval.dtype) < dtypes.itemsize_bits(new_dtype) and
       in_aval.sharding.spec.partitions[-1] is not None):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    bitcast_convert_type_p, _bitcast_convert_type_lower,
-    shard_map_collective_rule=_bitcast_convert_type_collective_rule)
+    bitcast_convert_type_p, _bitcast_convert_type_lower)
+core.collective_rules[bitcast_convert_type_p] = (
+    _bitcast_convert_type_collective_rule)
 
 
 def _validate_preferred_element_type(input_dtype, preferred_element_type):
@@ -6925,11 +7531,7 @@ def _dot_general_sharding_rule(lhs, rhs, *, dimension_numbers, precision,
                                for i in lhs_contracting)
   rhs_contracting_spec = tuple(rhs.sharding.spec.partitions[i]
                                for i in rhs_contracting)
-  contract_axes = flatten_spec_no_none(
-      lhs_contracting_spec + rhs_contracting_spec)
-  _check_ordered_reduction_sharding(
-      'dot_general', reduction_order, contract_axes, out_sharding=out_sharding
-  )
+  del reduction_order
   if out_sharding is not None:
     assert isinstance(out_sharding, NamedSharding)
     if forbidden_axes := config.no_collectives.value:
@@ -6938,9 +7540,10 @@ def _dot_general_sharding_rule(lhs, rhs, *, dimension_numbers, precision,
       rhs_out_parts = _dot_general_sharding_computation(
           lhs.sharding.spec, rhs.sharding.spec, dimension_numbers,
           use_rhs_batch=True)
-      contract_axes_set = set(contract_axes)
+      contract_axes = set(flatten_spec_no_none(
+          lhs_contracting_spec + rhs_contracting_spec))
       for r in forbidden_axes:
-        if r in contract_axes_set and r not in out_sharding.spec.unreduced:
+        if r in contract_axes and r not in out_sharding.spec.unreduced:
           raise core.ForbiddenCollectiveError(
               f"Collective across axis '{r}' is forbidden by `no_collectives`,"
               f" but `dot_general` contracts over axis '{r}' without marking"
@@ -7067,6 +7670,37 @@ def _bit_width(d):
   elif d == np.dtype('bool'): return 1
   else: assert False, d  # should be unreachable, open an issue!
 
+# TODO(jakevdp): Deduplicate with `_validate_preferred_element_type` once the
+# `jax-lax-dot-general-preferred-element-type` deprecation period is over.
+def _validate_dot_preferred_element_type(result_dtype, preferred_element_type):
+  if (dtypes.issubdtype(result_dtype, np.signedinteger) and
+      dtypes.issubdtype(preferred_element_type, np.unsignedinteger)):
+    deprecations.warn(
+        'jax-lax-dot-general-preferred-element-type',
+        "Signed input type is incompatible with unsigned "
+        f"`preferred_element_type`, got ({result_dtype}, "
+        f"{preferred_element_type}).",
+        stacklevel=2,
+        error_class=TypeError,
+    )
+    return
+  if ((dtypes.issubdtype(result_dtype, np.integer) and
+       not (dtypes.issubdtype(preferred_element_type, np.integer) or
+            dtypes.issubdtype(preferred_element_type, np.floating))) or
+      (dtypes.issubdtype(result_dtype, np.floating) and
+       not dtypes.issubdtype(preferred_element_type, np.floating)) or
+      (dtypes.issubdtype(result_dtype, np.complexfloating) and
+       not dtypes.issubdtype(preferred_element_type, np.complexfloating))):
+    deprecations.warn(
+        'jax-lax-dot-general-preferred-element-type',
+        "Input type is incompatible with `preferred_element_type`. The "
+        "compatible combinations of (input_type, preferred_element_type) are "
+        "(integral, integral), (integral, floating), (floating, floating), "
+        f"(complex, complex), got ({result_dtype}, {preferred_element_type}).",
+        stacklevel=2,
+        error_class=TypeError,
+    )
+
 def _maybe_upcast(result_dtype, preferred_element_type, check_bit_width):
   # replicates the logic in shape_inference.cc's MaybeUpcast
   if (preferred_element_type is None or
@@ -7078,6 +7712,7 @@ def _maybe_upcast(result_dtype, preferred_element_type, check_bit_width):
                     "original type, got preferred_element_type of "
                     f"{preferred_element_type} for result type of "
                     f"{result_dtype}.")
+  _validate_dot_preferred_element_type(result_dtype, preferred_element_type)
   return preferred_element_type
 
 def _dot_general_transpose_lhs(g, x, y, *, dimension_numbers, precision,
@@ -7136,11 +7771,11 @@ def _dot_batch_rule(
 ):
   lhs, rhs = unpack_args(batched_args)
   lbd, rbd = unpack_dims(batch_dims)
-  reduction_order_kw = {} if reduction_order is None else {'reduction_order': reduction_order}
   if lbd is None and rbd is None:
     out = invoke_prim(lhs, rhs, dimension_numbers, precision=precision,
                       preferred_element_type=preferred_element_type,
-                      out_sharding=out_sharding, **reduction_order_kw)
+                      out_sharding=out_sharding,
+                      **_reduction_order_kw(reduction_order))
     return out, None
   new_dimension_numbers, result_stack_dim = _dot_general_batch_dim_nums(
       (np.ndim(lhs), np.ndim(rhs)), (lbd, rbd),
@@ -7154,10 +7789,8 @@ def _dot_batch_rule(
   if out_sharding is not None:
     out_sharding = batching.get_sharding_for_vmap(
         axis_data, out_sharding, result_batch_dim)
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    shifted = _reduction_order.shift_order_for_vmap(
-        reduction_order, result_batch_dim, len(result_shape) - 1)
-    reduction_order_kw = {'reduction_order': shifted}
+  shifted = reduction_order_lib.shift_order_for_vmap(
+      reduction_order, result_batch_dim, len(result_shape) - 1)
 
   batched_out = invoke_prim(
       lhs,
@@ -7165,7 +7798,7 @@ def _dot_batch_rule(
       new_dimension_numbers,
       precision=precision,
       preferred_element_type=preferred_element_type,
-      out_sharding=out_sharding, **reduction_order_kw,
+      out_sharding=out_sharding, **_reduction_order_kw(shifted),
   )
   return batched_out, result_batch_dim
 
@@ -7331,37 +7964,16 @@ dot_general_p = standard_primitive(
 )
 
 
-def _wrap_reduction_order_abstract_eval(prim):
-  # Composite reduction orders raise their (sharding) type errors at trace
-  # time: abstract_eval traces the same `to_lojax` lowering that runs later.
-  base_ae = prim.abstract_eval
-  def abstract_eval(*avals, **params):
-    out = base_ae(*avals, **params)
-    if not reduction_order_lib.is_leaf_order(params.get('reduction_order')):
-      dbg = api_util.debug_info(prim.name, prim.to_lojax, avals, {})
-      pe.abstract_eval_fun(prim.to_lojax, *avals, debug_info=dbg, **params)
-    return out
-  prim.def_effectful_abstract_eval(abstract_eval)
-_wrap_reduction_order_abstract_eval(dot_general_p)
-
-
-def _dot_general_is_high(
-    *avals, out_sharding=None, reduction_order=None, **__):
-  return ((out_sharding is not None and bool(out_sharding.spec.unreduced))
-          or not reduction_order_lib.is_leaf_order(reduction_order))
+def _dot_general_is_high(*avals, out_sharding=None, **__):
+  return out_sharding is not None and bool(out_sharding.spec.unreduced)
 dot_general_p.is_high = _dot_general_is_high  # type: ignore[method-assign]
 
 
 def _dot_general_to_lojax(lhs, rhs, *, dimension_numbers, precision,
                           preferred_element_type, out_sharding,
                           reduction_order=None):
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    return _reduction_order.dot_general(
-        lhs, rhs, dimension_numbers, precision, preferred_element_type,
-        out_sharding, reduction_order)
   from jax._src import shard_map  # pyrefly: ignore[missing-import]
   assert out_sharding.spec.unreduced
-  assert reduction_order is None
   lhs_aval, rhs_aval = core.typeof(lhs), core.typeof(rhs)
   out_aval, _ = dot_general_p.abstract_eval(
       lhs_aval, rhs_aval, dimension_numbers=dimension_numbers,
@@ -7378,7 +7990,8 @@ def _dot_general_to_lojax(lhs, rhs, *, dimension_numbers, precision,
     out = dot(
         l, r, dimension_numbers=dimension_numbers, precision=precision,
         preferred_element_type=preferred_element_type,
-        out_sharding=P(*out_sharding.spec.partitions))
+        out_sharding=P(*out_sharding.spec.partitions),
+        reduction_order=reduction_order)
     return expand_dims(out, tuple(range(len(u_axes))))
 
   lo_out = shard_map.shard_map(
@@ -7422,19 +8035,8 @@ def _dot_general_batch_unpack_dims(batch_dims):
   return (lbd, rbd)
 
 
-def _tangent_ro_kw(kw: dict[str, Any]) -> dict[str, Any]:
-  if reduction_order_lib.is_leaf_order(kw.get('reduction_order')):
-    return kw
-  return {k: v for k, v in kw.items() if k != 'reduction_order'}
-
-
 ad.defbilinear(dot_general_p,
                _dot_general_transpose_lhs, _dot_general_transpose_rhs)
-ad.defjvp(
-    dot_general_p,
-    lambda g, x, y, **kw: dot_general_p.bind(g, y, **_tangent_ro_kw(kw)),
-    lambda g, x, y, **kw: dot_general_p.bind(x, g, **_tangent_ro_kw(kw)),
-)
 _dot_general_batch_rule = functools.partial(
     _dot_batch_rule, _dot_general_batch_unpack_args,
     _dot_general_batch_unpack_dims, dot_general)
@@ -7588,107 +8190,10 @@ def _handle_dot_precision(ctx, lhs, rhs, precision, platform):
   return lhs, rhs, accumulation_aval, algorithm_kwarg
 
 
-def _is_ordered(order: Any) -> bool:
-  return (order is not None
-          and order is not reduction_order_lib.ReductionOrder.unordered
-          and not isinstance(order, reduction_order_lib.Unordered))
-
-def _check_ordered_reduction_sharding(
-    name, reduction_order, sharded_axes, unreduced_axes=(), out_sharding=None
-):
-  if not reduction_order_lib.is_leaf_order(reduction_order):
-    return
-  if (
-      reduction_order is not None
-      and out_sharding is not None
-      and (u_overlap := set(sharded_axes) & set(out_sharding.spec.unreduced))
-  ):
-    raise core.ShardingTypeError(
-        f'{name} with explicit reduction_order={reduction_order!r} cannot leave'
-        f' reduced mesh axes {sorted(u_overlap)} unreduced in'
-        f' out_sharding={out_sharding}; use reduction_order="unreduced".'
-    )
-  if not _is_ordered(reduction_order):
-    return
-  if sharded_axes:
-    axes_tup = tuple(dict.fromkeys(sharded_axes))
-    raise core.ShardingTypeError(
-        f'{name} with ordered reduction_order={reduction_order!r} cannot reduce'
-        f' across Explicit-sharded mesh axes {axes_tup};'
-        " use reduction_order='unordered', ro.tiled(..., outer=ro.ring(...)),"
-        ' or jax.sharding.reshard first.'
-    )
-  if unreduced_axes:
-    raise core.ShardingTypeError(
-        f'{name} with ordered reduction_order={reduction_order!r} cannot'
-        f' operate on unreduced mesh axes {sorted(unreduced_axes)}; reduce via'
-        ' jax.sharding.reshard first.'
-    )
-
-def _lower_ordered(ctx, order, linear_fn, intr_kw, *args):
-  if order is reduction_order_lib.ReductionOrder.linear:
-    fn = linear_fn
-  else:
-    if (impl := reduction_order_lib._INTRINSIC_IMPLS.get(order.name)) is None:
-      raise NotImplementedError(f"No XLA lowering registered for {order!r}")
-    fn = partial(impl, **intr_kw)
-  out_s = ctx.avals_out[0].sharding
-  # `_linear_dot` / intrinsic decompositions lower `dot_general` via broadcast +
-  # `mul`, where shared Explicit axes on free dims or `out_sharding` resharding
-  # would error in Explicit mode.
-  if (axes := out_s.mesh.explicit_axes):
-    fn = pjit.auto_axes(fn, out_sharding=out_s, axes=axes)
-  return mlir.lower_fun(fn, multiple_results=False)(ctx, *args)
-
-_UINT_BY_BITS = {8: np.uint8, 16: np.uint16, 32: np.uint32, 64: np.uint64}
-
-def _bitexact_view(x, prep, step=lambda z: z):
-  dt = x.dtype
-  if dtypes.issubdtype(dt, np.complexfloating):
-    re_f = _bitexact_view(real(x), prep, step)
-    im_f = _bitexact_view(imag(x), prep, step)
-    return lambda *a: complex(re_f(*a), im_f(*a))
-  if dtypes.issubdtype(dt, np.floating) and (u_dt := _UINT_BY_BITS.get(dtypes.itemsize_bits(dt))) is not None:
-    ux = prep(bitcast_convert_type(x, u_dt))
-    return lambda *a: bitcast_convert_type(optimization_barrier(step(ux, *a)), dt)
-  px = prep(x)
-  return lambda *a: step(px, *a)
-
-def _linear_dot(out_dtype, lhs, rhs, *, dimension_numbers):
-  from jax._src.lax import control_flow
-  (lc, rc), (lb, rb) = dimension_numbers
-  lf = tuple(i for i in range(lhs.ndim) if i not in lc and i not in lb)
-  rf = tuple(i for i in range(rhs.ndim) if i not in rc and i not in rb)
-  b_sh, lf_sh, rf_sh = (tuple(lhs.shape[i] for i in lb),
-                        tuple(lhs.shape[i] for i in lf), tuple(rhs.shape[i] for i in rf))
-  out_sh = b_sh + lf_sh + rf_sh
-  if (k := math.prod(lhs.shape[i] for i in lc)) == 0:
-    return full(out_sh, 0, out_dtype)
-  la_sh = (k, *b_sh, *lf_sh, *((1,) * len(rf)))
-  ra_sh = (k, *b_sh, *((1,) * len(lf)), *rf_sh)
-  bcast = lambda z, sh: broadcast_in_dim(z, sh, tuple(range(len(sh))))
-  sl = partial(slicing.dynamic_index_in_dim, keepdims=False, allow_negative_indices=False)
-  lhs_c, rhs_c = convert_element_type(lhs, out_dtype), convert_element_type(rhs, out_dtype)
-  if math.prod(out_sh) * k * np.dtype(out_dtype).itemsize <= 8192:
-    full_sh = (k, *out_sh)
-    la = _bitexact_view(lhs_c, lambda z: bcast(reshape(transpose(z, (*lc, *lb, *lf)), la_sh), full_sh))()
-    ra = _bitexact_view(rhs_c, lambda z: bcast(reshape(transpose(z, (*rc, *rb, *rf)), ra_sh), full_sh))()
-    return _linear_reduce(add, _get_sum_identity, optimization_barrier(mul(la, ra)), axes=(0,))
-  la_at = _bitexact_view(lhs_c, lambda z: reshape(transpose(z, (*lc, *lb, *lf)), la_sh), lambda z, i: bcast(sl(z, i), out_sh))
-  ra_at = _bitexact_view(rhs_c, lambda z: reshape(transpose(z, (*rc, *rb, *rf)), ra_sh), lambda z, i: bcast(sl(z, i), out_sh))
-  prod = lambda i: optimization_barrier(mul(la_at(i), ra_at(i)))
-  return control_flow.fori_loop(1, k, lambda i, acc: add(acc, prod(i)), prod(0))
-
 def _dot_general_lower(ctx, lhs, rhs, *, dimension_numbers,
                        precision, preferred_element_type: np.dtype | None,
                        out_sharding, reduction_order=None, platform: str = "default"):
-  if _is_ordered(reduction_order):
-    dt = ctx.avals_out[0].dtype
-    return _lower_ordered(
-        ctx, reduction_order,
-        partial(_linear_dot, dt, dimension_numbers=dimension_numbers),
-        dict(dimension_numbers=dimension_numbers, preferred_element_type=dt),
-        lhs, rhs)
+  reduction_order_lib.check_xla_lowering('dot_general', reduction_order)
   del preferred_element_type  # Implied by the output aval
   lhs, rhs, accumulation_aval, algorithm_kwarg = _handle_dot_precision(
       ctx, lhs, rhs, precision, platform
@@ -7745,19 +8250,284 @@ def _dot_general_collective_rule(
     raise NotImplementedError from None
   if out_aval.sharding.spec.partitions != expected_out.spec.partitions:
     raise NotImplementedError
-  return mlir.PartitioningRule(per_shard_params={'out_sharding': None})
+  return core.PartitioningRule(per_shard_params={'out_sharding': None})
 
 
 mlir.register_lowering(
     dot_general_p,
-    _dot_general_lower,
-    shard_map_collective_rule=_dot_general_collective_rule,
-)
+    _dot_general_lower)
+core.collective_rules[dot_general_p] = _dot_general_collective_rule
 
 for platform in ["cpu", "tpu"]:
   mlir.register_lowering(dot_general_p,
                          partial(_dot_general_lower, platform=platform),
                          platform=platform)
+
+
+def _dot_general_ext_dense_avals(lhs, rhs, sparsity_config):
+  """Returns `lhs` and `rhs` with sparse operands at their dense shape."""
+  for side, sparsity in sparsity_config:
+    if side == 'lhs':
+      lhs = sparsity.dense_aval(lhs)
+    else:
+      rhs = sparsity.dense_aval(rhs)
+  return lhs, rhs
+
+
+def _dot_general_ext_shape_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  del extra, block_scaling_config
+  lhs, rhs = _dot_general_ext_dense_avals(lhs, rhs, sparsity_config)
+  return _dot_general_shape_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_dtype_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  # Same contract as `dot_general`: scale factors and zero points never change
+  # the result dtype.
+  del extra, block_scaling_config, sparsity_config
+  return _dot_general_dtype_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_weak_type_rule(lhs, rhs, *extra, **params):
+  return lhs.weak_type and rhs.weak_type
+
+
+def _check_extension_sharding(name, operand, extra, unit_of):
+  """Checks that `extra` is sharded consistently with its `operand`.
+
+  `unit_of(dim)` is the smallest number of `operand` elements along `dim` that
+  maps to whole elements of `extra`. Each shard must hold whole units, so that
+  each shard of `extra` describes exactly the elements of its shard of
+  `operand`.
+  """
+  mesh = operand.sharding.mesh
+  for dim, (op_axes, ex_axes) in enumerate(
+      zip(operand.sharding.spec.partitions, extra.sharding.spec.partitions)
+  ):
+    if extra.shape[dim] == 1 and operand.shape[dim] != 1:
+      # A size 1 dimension is broadcast over the whole operand dimension.
+      if ex_axes is not None:
+        raise core.ShardingTypeError(
+            f'dot_general_ext requires {name} to be replicated along its size 1'
+            f' dimension {dim}, got {extra.sharding.spec}.'
+        )
+      continue
+    if op_axes != ex_axes:
+      raise core.ShardingTypeError(
+          f'dot_general_ext requires {name} to be sharded like its operand'
+          f' along dimension {dim}, got {extra.sharding.spec} for an operand'
+          f' sharded as {operand.sharding.spec}.'
+      )
+    if op_axes is None:
+      continue
+    shards = math.prod(
+        mesh.shape[a]
+        for a in (op_axes if isinstance(op_axes, tuple) else (op_axes,))
+    )
+    unit = unit_of(dim)
+    if (operand.shape[dim] // shards) % unit:
+      raise core.ShardingTypeError(
+          f'dot_general_ext requires each shard of dimension {dim} to hold'
+          f' whole units of {unit} elements for {name}, but the dimension of'
+          f' size {operand.shape[dim]} is split into {shards} shards.'
+      )
+
+
+def _block_size(operand, scale, scaling, dim):
+  """The explicit block size of `dim`, else the one implied by the shapes."""
+  if scaling.block_sizes:
+    return scaling.block_sizes[dim]
+  # An empty dimension has no blocks; 1 avoids dividing by zero.
+  return operand.shape[dim] // scale.shape[dim] if scale.shape[dim] else 1
+
+
+def _block_scaling_unit(operand, scale, scaling, dim):
+  """One block, or one superblock of `block // step * stride` if strided."""
+  block = _block_size(operand, scale, scaling, dim)
+  stride = scaling.block_stride[dim] if scaling.block_stride else 0
+  if not stride:
+    return block
+  return block // scaling.block_steps[dim] * stride
+
+
+def _dot_general_ext_sharding_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  operands, sides = (lhs, rhs, *extra), {'lhs': lhs, 'rhs': rhs}
+  for side, scaling in block_scaling_config:
+    operand, scale = sides[side], operands[scaling.scale_factor]
+    # Each shard of the scale must describe exactly its shard of the operand,
+    # which fails if the scale covers more elements than the operand (padding).
+    for dim, axes in enumerate(operand.sharding.spec.partitions):
+      block = _block_size(operand, scale, scaling, dim)
+      if axes is not None and scale.shape[dim] * block != operand.shape[dim]:
+        raise core.ShardingTypeError(
+            f'dot_general_ext cannot shard dimension {dim} of {side}, whose'
+            f' {side} scale_factor of size {scale.shape[dim]} with block size'
+            f' {block} does not cover exactly the operand size'
+            f' {operand.shape[dim]}.'
+        )
+    unit_of = partial(_block_scaling_unit, operand, scale, scaling)
+    _check_extension_sharding(f'{side} scale_factor', operand, scale, unit_of)
+    if scaling.zero_point is not None:
+      _check_extension_sharding(
+          f'{side} zero_point', operand, operands[scaling.zero_point], unit_of
+      )
+  for side, sparsity in sparsity_config:
+    # `stride` groups interleave, so a shard of the compressed operand must
+    # hold `n * stride` elements along the sparse dimension.
+    group = sparsity.n * sparsity.stride
+    _check_extension_sharding(
+        f'{side} sparsity indices',
+        sides[side],
+        operands[sparsity.indices],
+        lambda dim, d=sparsity.dimension: group if dim == d else 1,
+    )
+  # The extra operands add no output dimensions, so the output sharding is
+  # that of a plain `dot_general` of `lhs` and `rhs`.
+  return _dot_general_sharding_rule(lhs, rhs, **params)
+
+
+def _dot_general_ext_ur_rule(
+    lhs, rhs, *extra, block_scaling_config, sparsity_config, **params
+):
+  if any(getu(a)[0] for a in extra):
+    raise core.ShardingTypeError(
+        'Scale factors, zero points and sparsity indices passed to'
+        ' dot_general_ext cannot be unreduced.'
+    )
+  # Unlike `dot_general_p`, `dot_general_ext_p` has no `is_high` / `to_lojax`
+  # rules, so it cannot lower an unreduced output.
+  out_sharding = params['out_sharding']
+  if out_sharding is not None and out_sharding.spec.unreduced:
+    raise core.ShardingTypeError(
+        'dot_general_ext does not support unreduced axes in out_sharding, got'
+        f' {out_sharding.spec}.'
+    )
+  return _dot_general_ur_rule(lhs, rhs, **params)
+
+
+dot_general_ext_p = standard_primitive(
+    _dot_general_ext_shape_rule,
+    _dot_general_ext_dtype_rule,
+    'dot_general_ext',
+    weak_type_rule=_dot_general_ext_weak_type_rule,
+    sharding_rule=_dot_general_ext_sharding_rule,
+    vma_rule=partial(core.standard_vma_rule, 'dot_general_ext'),
+    ur_rule=_dot_general_ext_ur_rule,
+)
+
+
+def _dot_general_ext_pp_rule(eqn, context, settings) -> pp.Doc:
+  # Hide whichever of the two configs is empty.
+  params = {
+      k: v
+      for k, v in eqn.params.items()
+      if v or k not in ('block_scaling_config', 'sparsity_config')
+  }
+  return _dot_general_pp_rule(eqn.replace(params=params), context, settings)
+
+
+core.pp_eqn_rules[dot_general_ext_p] = _dot_general_ext_pp_rule
+
+
+# `ext_operands`, `block_scaling_config` and `sparsity_config` on
+# `stablehlo.dot_general` require StableHLO >= 1.26.0.
+_STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION = '1.26.0'
+
+
+def _stablehlo_has_dot_general_ext(ctx: mlir.LoweringRuleContext) -> bool:
+  """Whether the consumer of this lowering understands the extensions.
+
+  Forward compatible and proxy lowerings are downgraded to an older default
+  StableHLO version, and a backend plugin may be older than this jaxlib, so
+  the local StableHLO version alone is not enough.
+  """
+  if ctx.is_forward_compat():
+    return False
+  backend = ctx.module_context.get_backend(optional=True)
+  if backend is not None:
+    plugin_version = xb.backend_stablehlo_version(backend)
+    if plugin_version is not None:
+      return (
+          hlo.get_smaller_version(
+              '.'.join(map(str, plugin_version)),
+              _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION,
+          )
+          == _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+      )
+  return (
+      hlo.get_smaller_version(
+          hlo.get_current_version(), _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+      )
+      == _STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION
+  )
+
+
+def _dot_general_ext_lower(
+    ctx,
+    lhs,
+    rhs,
+    *extra,
+    dimension_numbers,
+    precision,
+    preferred_element_type,
+    out_sharding,
+    block_scaling_config,
+    sparsity_config,
+    platform: str = 'default',
+):
+  del preferred_element_type, out_sharding  # Implied by the output aval
+  if not _stablehlo_has_dot_general_ext(ctx):
+    raise NotImplementedError(
+        'dot_general_ext requires StableHLO >='
+        f' {_STABLEHLO_DOT_GENERAL_EXT_MIN_VERSION} in jaxlib and the backend,'
+        ' and does not support forward compatible lowering.'
+    )
+  lhs, rhs, accumulation_aval, kwargs = _handle_dot_precision(
+      ctx, lhs, rhs, precision, platform
+  )
+  kwargs['ext_operands'] = list(extra)
+  for name, configs in (
+      ('block_scaling_config', block_scaling_config),
+      ('sparsity_config', sparsity_config),
+  ):
+    if configs:
+      entries = ', '.join(f'{side} = {c.to_attr()}' for side, c in configs)
+      kwargs[name] = ir.Attribute.parse(f'#stablehlo.{name}<{entries}>')
+  (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
+  dot_dnums = hlo.DotDimensionNumbers.get(
+      lhs_batching_dimensions=list(lhs_batch),
+      rhs_batching_dimensions=list(rhs_batch),
+      lhs_contracting_dimensions=list(lhs_contracting),
+      rhs_contracting_dimensions=list(rhs_contracting),
+  )
+  acc_type = mlir.aval_to_ir_type(ctx.module_context, accumulation_aval)
+  result = hlo.dot_general(
+      acc_type,
+      lhs,
+      rhs,
+      dot_dnums,
+      precision_config=precision_attr(precision),
+      **kwargs,
+  )
+  (aval_out,) = ctx.avals_out
+  result = mlir.lower_with_explicit_types(ctx, result, aval_out)
+  if accumulation_aval.dtype != aval_out.dtype:
+    result = mlir.convert_hlo(ctx, result, accumulation_aval, aval_out)
+  return [result]
+
+
+mlir.register_lowering(dot_general_ext_p, _dot_general_ext_lower)
+for platform in ['cpu', 'tpu']:
+  mlir.register_lowering(
+      dot_general_ext_p,
+      partial(_dot_general_ext_lower, platform=platform),
+      platform=platform,
+  )
 
 
 class RaggedDotMode(enum.Enum):
@@ -8080,14 +8850,12 @@ def _ragged_dot_general_sharding_rule(
       'All argument meshes must be the same or unspecified, but got'
       f' lhs mesh = {lhs.sharding.mesh}, rhs mesh = {rhs.sharding.mesh},'
       f' group_sizes mesh = {group_sizes.sharding.mesh}')
-  (lc, rc), _ = ragged_dot_dimension_numbers.dot_dimension_numbers
-  contract_axes = flatten_spec_no_none(
-      tuple(lhs.sharding.spec.partitions[i] for i in lc)
-      + tuple(rhs.sharding.spec.partitions[i] for i in rc))
-  # No out_sharding: ragged_dot_general has no unreduced rule, so unreduced
-  # out_shardings raise NotImplementedError instead.
-  _check_ordered_reduction_sharding(
-      'ragged_dot_general', reduction_order, contract_axes)
+  del reduction_order
+
+  if not mesh_set:
+    if out_sharding is not None:
+      return out_sharding
+    return core.get_cur_mesh_sharding()
 
   if out_sharding is None:
     raise NotImplementedError(
@@ -8103,25 +8871,11 @@ ragged_dot_general_p = standard_primitive(
     vma_rule=partial(core.standard_vma_rule, 'ragged_dot'),
     sharding_rule=_ragged_dot_general_sharding_rule,
 )
-_wrap_reduction_order_abstract_eval(ragged_dot_general_p)
 
-
-def _ragged_dot_general_is_high(*avals, reduction_order=None, **_):
-  return not reduction_order_lib.is_leaf_order(reduction_order)
-ragged_dot_general_p.is_high = (  # type: ignore[method-assign]
-    _ragged_dot_general_is_high)
-
-
-def _ragged_dot_general_to_lojax(lhs, rhs, group_sizes, **params):
-  return _reduction_order.ragged_dot_general(lhs, rhs, group_sizes, **params)
-ragged_dot_general_p.to_lojax = (  # type: ignore[method-assign]
-    _ragged_dot_general_to_lojax)
 ad.defjvp(
     ragged_dot_general_p,
-    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(
-        g, y, gs, **_tangent_ro_kw(kw)),
-    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(
-        x, g, gs, **_tangent_ro_kw(kw)), None)
+    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(g, y, gs, **kw),
+    lambda g, x, y, gs, **kw: ragged_dot_general_p.bind(x, g, gs, **kw), None)
 ad.primitive_transposes[ragged_dot_general_p] = _ragged_dot_general_transpose_rule
 batching.fancy_primitive_batchers[ragged_dot_general_p] = _ragged_dot_general_batch_rule
 
@@ -8246,9 +9000,7 @@ def _ragged_dot_general_lower(
 ):
   if group_offset is not None:
     raise NotImplementedError('Unimplemented group_offset support.')
-  if _is_ordered(reduction_order):
-    raise NotImplementedError(
-        f'ragged_dot has no XLA lowering for {reduction_order=}.')
+  reduction_order_lib.check_xla_lowering('ragged_dot', reduction_order)
 
   if (platform == 'default' or
       not config.jax_ragged_dot_use_ragged_dot_instruction.value):
@@ -8563,7 +9315,7 @@ def _broadcast_in_dim_collective_rule(
     slice_dims.append((i, out_dim))
 
   if not slice_dims:
-    return mlir.PartitioningRule(per_shard_params=per_shard_params)
+    return core.PartitioningRule(per_shard_params=per_shard_params)
   else:
     def _slice_to_shard(x_shard):
       starts = [np.int32(0)] * x_shard.ndim
@@ -8574,12 +9326,13 @@ def _broadcast_in_dim_collective_rule(
       return [slicing.dynamic_slice(
           x_shard, starts, sizes, allow_negative_indices=False)]
 
-    return mlir.PartitioningRule(
+    return core.PartitioningRule(
         in_collective=_slice_to_shard, per_shard_params=per_shard_params)
 
 mlir.register_lowering(
-    broadcast_in_dim_p, _broadcast_in_dim_lower,
-    shard_map_collective_rule=_broadcast_in_dim_collective_rule)
+    broadcast_in_dim_p, _broadcast_in_dim_lower)
+core.collective_rules[broadcast_in_dim_p] = (
+    _broadcast_in_dim_collective_rule)
 core.pp_eqn_rules[broadcast_in_dim_p] = _broadcast_in_dim_pp_rule
 lax_utils.register_unreduced_lojax(broadcast_in_dim_p, 'sharding')
 
@@ -8650,7 +9403,8 @@ tile_p.def_impl(partial(dispatch.apply_primitive, tile_p))
 ad.deflinear2(tile_p, _tile_transpose_rule)
 batching.primitive_batchers[tile_p] = _tile_batch_rule
 mlir.register_lowering(
-    tile_p, _tile_lower, shard_map_collective_rule=_unop_collective_rule)
+    tile_p, _tile_lower)
+core.collective_rules[tile_p] = _unop_collective_rule
 
 
 def _clamp_shape_rule(min, operand, max):
@@ -8733,8 +9487,8 @@ ad.defjvp(clamp_p,
           select(lt(max, operand), g, _zeros(operand)))
 batching.primitive_batchers[clamp_p] = _clamp_batch_rule
 mlir.register_lowering(
-    clamp_p, partial(_nary_lower_hlo, hlo.clamp),
-    shard_map_collective_rule=_naryop_collective_rule)
+    clamp_p, partial(_nary_lower_hlo, hlo.clamp))
+core.collective_rules[clamp_p] = _naryop_collective_rule
 
 def _concatenate_shape_rule(*operands, **kwargs):
   dimension = kwargs.pop('dimension')
@@ -8872,9 +9626,8 @@ def _concatenate_collective_rule(in_avals, out_avals, *, dimension):
 
 mlir.register_lowering(
     concatenate_p,
-    _concatenate_lower,
-    shard_map_collective_rule=_concatenate_collective_rule,
-)
+    _concatenate_lower)
+core.collective_rules[concatenate_p] = _concatenate_collective_rule
 
 # --- stack and unstack primitives ---
 
@@ -8994,7 +9747,8 @@ def _stack_collective_rule(in_avals, out_avals, *, axis):
   return _naryop_collective_rule(in_avals, [elem_aval])
 
 mlir.register_lowering(
-    stack_p, _stack_lower, shard_map_collective_rule=_stack_collective_rule)
+    stack_p, _stack_lower)
+core.collective_rules[stack_p] = _stack_collective_rule
 lax_utils.register_unreduced_lojax(stack_p)
 
 
@@ -9111,7 +9865,8 @@ unstack_p.def_abstract_eval(
 unstack_p.def_impl(partial(dispatch.apply_primitive, unstack_p))
 ad.deflinear2(unstack_p, _unstack_transpose_rule)
 mlir.register_lowering(
-    unstack_p, _unstack_lower, shard_map_collective_rule=_unop_collective_rule)
+    unstack_p, _unstack_lower)
+core.collective_rules[unstack_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(unstack_p)
 
 batching.primitive_batchers[stack_p] = _stack_batch_rule
@@ -9206,10 +9961,11 @@ def _split_collective_rule(in_avals, out_avals, *, sizes, axis):
   in_aval, = in_avals
   if in_aval.sharding.spec.partitions[axis] is not None:
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    split_p, _split_lower, shard_map_collective_rule=_split_collective_rule)
+    split_p, _split_lower)
+core.collective_rules[split_p] = _split_collective_rule
 lax_utils.register_unreduced_lojax(split_p)
 
 def _pad_dtype_rule(operand, padding_value, *, padding_config):
@@ -9328,10 +10084,11 @@ def _pad_collective_rule(in_avals, out_avals, *, padding_config):
   if any(s is not None and cfg != (0, 0, 0)
          for s, cfg in zip(in_aval.sharding.spec.partitions, padding_config)):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    pad_p, _pad_lower, shard_map_collective_rule=_pad_collective_rule)
+    pad_p, _pad_lower)
+core.collective_rules[pad_p] = _pad_collective_rule
 lax_utils.register_unreduced_lojax(pad_p)
 
 
@@ -9407,7 +10164,8 @@ def _squeeze_lower(ctx, operand, *, dimensions):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    squeeze_p, _squeeze_lower, shard_map_collective_rule=_unop_collective_rule)
+    squeeze_p, _squeeze_lower)
+core.collective_rules[squeeze_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(squeeze_p)
 
 
@@ -9866,7 +10624,7 @@ def _reshape_collective_rule(in_avals, out_avals, *, new_sizes, dimensions,
   mid_out, in_steps, out_steps = _min(
       candidates, key=lambda c: _reshard_cost(c[1] + c[2]))
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       in_collective=(None if not in_steps else
                      lambda x: (pjit._apply_reshard_steps(x, in_steps, mesh),)),
       out_collective=(None if not out_steps else
@@ -9898,8 +10656,8 @@ reshape_p = standard_primitive(
 ad.deflinear2(reshape_p, _reshape_transpose_rule)
 batching.fancy_primitive_batchers[reshape_p] = _reshape_batch_rule
 mlir.register_lowering(
-    reshape_p, _reshape_lower,
-    shard_map_collective_rule=_reshape_collective_rule)
+    reshape_p, _reshape_lower)
+core.collective_rules[reshape_p] = _reshape_collective_rule
 core.custom_typechecks[reshape_p] = _reshape_typecheck_rule
 pe.custom_staging_rules[reshape_p] = _reshape_staging_rule
 lax_utils.register_unreduced_lojax(reshape_p, 'sharding')
@@ -9948,14 +10706,14 @@ def _rev_collective_rule(in_avals, out_avals, *, dimensions):
 
   n = math.prod(mesh.shape[a] for a in rev_axes)
   if n == 1:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   perm = tuple((i, n - 1 - i) for i in range(n))
   def in_collective(x):
     return [parallel.ppermute(x, rev_axes, perm)]
-  return mlir.PartitioningRule(in_collective=in_collective)
-mlir.register_lowering(rev_p, _rev_lower,
-                       shard_map_collective_rule=_rev_collective_rule)
+  return core.PartitioningRule(in_collective=in_collective)
+mlir.register_lowering(rev_p, _rev_lower)
+core.collective_rules[rev_p] = _rev_collective_rule
 
 
 def _transpose_shape_rule(operand, *, permutation):
@@ -10007,8 +10765,8 @@ ad.deflinear2(transpose_p,
               lambda t, _, permutation: [transpose(t, np.argsort(permutation))])
 batching.primitive_batchers[transpose_p] = _transpose_batch_rule
 mlir.register_lowering(
-    transpose_p, _transpose_lower,
-    shard_map_collective_rule=_unop_collective_rule)
+    transpose_p, _transpose_lower)
+core.collective_rules[transpose_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(transpose_p)
 
 
@@ -10238,8 +10996,8 @@ ad.primitive_jvps[select_n_p] = _select_jvp
 ad.primitive_transposes[select_n_p] = _select_transpose_rule
 batching.fancy_primitive_batchers[select_n_p] = _select_batch_rule
 mlir.register_lowering(
-    select_n_p, _select_hlo_lowering,
-    shard_map_collective_rule=_naryop_collective_rule)
+    select_n_p, _select_hlo_lowering)
+core.collective_rules[select_n_p] = _naryop_collective_rule
 lax_utils.register_unreduced_lojax(select_n_p)
 
 
@@ -10275,8 +11033,8 @@ def _reduce_weak_type_rule(*avals, computation, jaxpr, dimensions):
   return [op.weak_type and init_val.weak_type
           for op, init_val in safe_zip(operand_avals, init_val_avals)]
 
-def _reduce_batch_rule(batched_args, batch_dims, *, computation, jaxpr,
-                       dimensions):
+def _reduce_batch_rule(axis_data, batched_args, batch_dims, *, computation,
+                       jaxpr, dimensions):
   # TODO(mattjj,frostig): use batch_jaxpr, delete computation (assumes poly??)
   num_operands = len(batched_args) // 2
   operands, init_values = split_list(batched_args, [num_operands])
@@ -10285,7 +11043,8 @@ def _reduce_batch_rule(batched_args, batch_dims, *, computation, jaxpr,
          for init_value_bdim in init_value_bdims):
     size = next(x.shape[ax] for x, ax in zip(batched_args, batch_dims)
                 if ax is not None)
-    operands = [batching.bdim_at_front(arg, bdim, size)
+    operands = [batching.bdim_at_front(arg, bdim, size,
+                                       mesh_axis=axis_data.explicit_mesh_axis)
                 for arg, bdim in zip(operands, operand_bdims)]
     new_dimensions = [d + 1 for d in dimensions]
     new_operand_bdims = [0] * num_operands
@@ -10348,7 +11107,7 @@ reduce_p.def_abstract_eval(
     partial(standard_multi_result_abstract_eval, reduce_p, _reduce_shape_rule,
             _reduce_dtype_rule, _reduce_weak_type_rule, _reduce_sharding_rule,
             _reduce_vma_rule, None, None))
-batching.primitive_batchers[reduce_p] = _reduce_batch_rule
+batching.fancy_primitive_batchers[reduce_p] = _reduce_batch_rule
 ad.primitive_jvps[reduce_p] = _reduce_jvp_rule
 
 def _reduce_to_lojax(*args, jaxpr, **params):
@@ -10410,20 +11169,15 @@ def _reduce_op_shape_rule(operand, *, axes, **_):
   axes = frozenset(axes)
   return tuple(d for i, d in enumerate(operand.shape) if i not in axes)
 
-def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, reduction_order=None):
+def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, **_):
   axes = frozenset(axes)
   natural_parts = tuple(s for i, s in enumerate(operand.sharding.spec.partitions)
                         if i not in axes)
-  reduced_axes_list = flatten_spec_no_none(
-      s for i, s in enumerate(operand.sharding.spec.partitions) if i in axes
-  )
-  _check_ordered_reduction_sharding(
-      'reduce', reduction_order, reduced_axes_list, out_sharding=out_sharding
-  )
   if out_sharding is not None:
     assert isinstance(out_sharding, NamedSharding)
     if (forbidden_axes := config.no_collectives.value):
-      reduced_axes = set(reduced_axes_list)
+      reduced_axes = set(flatten_spec_no_none(
+          s for i, s in enumerate(operand.sharding.spec.partitions) if i in axes))
       for r in forbidden_axes:
         if r in reduced_axes and r not in out_sharding.spec.unreduced:
           raise core.ForbiddenCollectiveError(
@@ -10436,10 +11190,8 @@ def _reduce_op_sharding_rule_with_out_sharding(operand, *, axes, out_sharding, r
     return out_sharding
   return operand.sharding.update(spec=P(*natural_parts))
 
-def _reduce_op_unreduced_rule(operand, axes, out_sharding, out_kind, name,
-                              reduction_order=None):
+def _reduce_op_unreduced_rule(operand, axes, out_sharding, out_kind, name):
   in_u, _ = getu(operand, out_kind)
-  _check_ordered_reduction_sharding(name, reduction_order, (), in_u)
   if out_sharding is not None and out_sharding.spec.unreduced:  # explicit mode
     if out_sharding.spec.unreduced_kind is not out_kind:
       raise core.ShardingTypeError(
@@ -10467,9 +11219,9 @@ def _reduce_op_reduced_rule(operand, out_sharding, name):
   return getr(operand)
 
 def _reduce_sum_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
+  del reduction_order
   out_unreduced, kind = _reduce_op_unreduced_rule(
-      operand, axes, out_sharding, UnreducedKind.sum, 'reduce_sum',
-      reduction_order)
+      operand, axes, out_sharding, UnreducedKind.sum, 'reduce_sum')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_sum')
   return out_unreduced, out_reduced, kind
 
@@ -10482,25 +11234,20 @@ def _reduce_sum_dtype_rule(operand, *, axes, **_):
                      "allowed when jax_allow_f16_reductions=False.")
   return dt
 
-def _reduce_sum_batcher(
-    axis_data, batched_args, batch_dims, *, axes, **params):
-  order = params.get('reduction_order')
+def _reduce_op_batcher(
+    prim, axis_data, batched_args, batch_dims, *, axes, **params):
   bdim, = batch_dims
-  if bdim is not None and not reduction_order_lib.is_leaf_order(order):
+  if bdim is not None and (order := params.get('reduction_order')) is not None:
     out_bdim = bdim - sum(a < bdim for a in axes)
     old_out_ndim = batched_args[0].ndim - 1 - len(axes)
-    shifted = _reduction_order.shift_order_for_vmap(
+    shifted = reduction_order_lib.shift_order_for_vmap(
         order, out_bdim, old_out_ndim, bool(axes and axes[0] < bdim))
     params = params | {'reduction_order': shifted}
   return batching.reducer_batcher(
-      reduce_sum_p, axis_data, batched_args, batch_dims, axes=axes, **params)
+      prim, axis_data, batched_args, batch_dims, axes=axes, **params)
 
 
 def _reduce_op_to_lojax(prim, hi_operand, *, axes, out_sharding, **params):
-  order = params.get('reduction_order')
-  if not reduction_order_lib.is_leaf_order(order):
-    return _reduction_order.reduce_op(
-        prim, hi_operand, axes, out_sharding, order)
   from jax._src import shard_map  # pyrefly: ignore[missing-import]
 
   in_aval = core.typeof(hi_operand)
@@ -10541,19 +11288,10 @@ reduce_sum_p = standard_primitive(
   vma_rule=partial(core.standard_vma_rule, 'reduce_sum'),
   ur_rule=_reduce_sum_ur_rule)
 
-_unreduced_is_high = lax_utils.unreduced_is_high('out_sharding')
-
-def _reduce_op_is_high(*avals, reduction_order=None, **params):
-  return (_unreduced_is_high(*avals, **params)
-          or not reduction_order_lib.is_leaf_order(reduction_order))
-
 ad.deflinear2(reduce_sum_p, _reduce_sum_transpose_rule)
-ad.defjvp(
-    reduce_sum_p,
-    lambda g, _, **kw: reduce_sum_p.bind(g, **_tangent_ro_kw(kw)),
-)
-batching.fancy_primitive_batchers[reduce_sum_p] = _reduce_sum_batcher
-reduce_sum_p.is_high = _reduce_op_is_high  # type: ignore
+batching.fancy_primitive_batchers[reduce_sum_p] = partial(
+    _reduce_op_batcher, reduce_sum_p)
+reduce_sum_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_sum_p.to_lojax = partial(_reduce_op_to_lojax, reduce_sum_p)  # type: ignore
 
 def _reduce_prod_jvp_rule(primals, tangents, *, axes):
@@ -10575,6 +11313,64 @@ reduce_prod_p = standard_primitive(
 ad.primitive_jvps[reduce_prod_p] = _reduce_prod_jvp_rule
 batching.defreducer(reduce_prod_p)
 
+def _dim_as_index(dim, dtype):
+  return np.array(dim, dtype) if core.is_constant_dim(dim) else convert_element_type(core.dimension_as_value(dim), dtype)
+
+
+def _gather_at_reduced_index(operand: Array, arg_idx: Array,
+                             axes_sorted: tuple[int, ...]) -> Array:
+  kept_axes = tuple(i for i in range(operand.ndim) if i not in axes_sorted)
+  coords, rem_idx = [], arg_idx
+  for a in reversed(axes_sorted[1:]):
+    size = _dim_as_index(operand.shape[a], arg_idx.dtype)
+    coords.append(rem(rem_idx, size))
+    rem_idx = div(rem_idx, size)
+  coords = [expand_dims(c, (-1,)) for c in reversed([*coords, rem_idx])]
+  start_indices = coords[0] if len(coords) == 1 else concatenate(coords, arg_idx.ndim)
+  dnums = slicing.GatherDimensionNumbers(
+      offset_dims=(),
+      collapsed_slice_dims=axes_sorted,
+      start_index_map=axes_sorted,
+      operand_batching_dims=kept_axes,
+      start_indices_batching_dims=tuple(range(len(kept_axes))),
+  )
+  slice_sizes = tuple(0 if core.definitely_equal(d, 0) else 1 for d in operand.shape)
+  idx_s = typeof(arg_idx).sharding
+  out_sharding = idx_s if idx_s.mesh.explicit_axes else None
+  return slicing.gather(
+      operand, start_indices, dnums, slice_sizes=slice_sizes,
+      unique_indices=True, mode=slicing.GatherScatterMode.PROMISE_IN_BOUNDS,
+      out_sharding=out_sharding)
+
+
+@partial(custom_jvp,
+         nondiff_argnames=('axes_sorted', 'value_comparator', 'get_identity'))
+def _reduce_val_and_idx(
+    operand: Array,
+    axes_sorted: tuple[int, ...],
+    value_comparator: Callable[[Any, Any], Any],
+    get_identity: Callable[[DTypeLike], Any],
+) -> tuple[Array, Array]:
+  reduced_size = math.prod(operand.shape[a] for a in axes_sorted)
+  index_dtype = dtypes.canonicalize_dtype(
+      lax_utils.int_dtype_for_dim(reduced_size, signed=False))
+  return _compute_minmax_val_and_idx(
+      value_comparator, get_identity, operand,
+      axes=axes_sorted, index_dtype=index_dtype)
+
+
+@partial(_reduce_val_and_idx.defjvp, symbolic_zeros=True)
+def _reduce_val_and_idx_jvp(
+    axes_sorted, value_comparator, get_identity, primals, tangents
+):
+  (operand,), (g,) = primals, tangents
+  ans, arg_idx = _reduce_val_and_idx(
+      operand, axes_sorted, value_comparator, get_identity)
+  t_out = _gather_at_reduced_index(g, arg_idx, axes_sorted)
+  return (ans, arg_idx), (
+      t_out, SymbolicZero(core.typeof(arg_idx).to_tangent_aval()))
+
+
 def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_order=None):
   # TODO(mattjj): an alternative is to use variadic reduce to compute the chosen
   # locations in a single pass (rather than comparing equality) and use a
@@ -10585,10 +11381,57 @@ def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_o
   counts = reduce_sum(location_indicators, axes)
   return div(reduce_sum(mul(g, location_indicators), axes), counts)
 
-def _reduce_max_ur_rule(operand, *, axes, out_sharding, reduction_order=None):
+
+def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
+  ad.defjvp2(prim, _reduce_chooser_jvp_rule)
+  distribute_jvp = ad.primitive_jvps[prim]
+
+  def jvp_rule(primals, tangents, *, axes, out_sharding,
+               reduction_order=None, gradient_convention='distribute'):
+    if gradient_convention == 'distribute':
+      return distribute_jvp(
+          primals, tangents, axes=axes, out_sharding=out_sharding,
+          **_reduction_order_kw(reduction_order))
+    (operand,), (g,) = primals, tangents
+    bind_kwargs = dict(
+        axes=axes, out_sharding=out_sharding,
+        **_reduction_order_kw(reduction_order),
+        **_gradient_convention_kw(gradient_convention),
+    )
+    operand_aval = core.typeof(operand)
+    out_aval, _ = prim.abstract_eval(operand_aval, **bind_kwargs)
+    if dtypes.issubdtype(operand_aval.dtype, np.complexfloating):
+      raise NotImplementedError(
+          f"{prim.name} with gradient_convention='first' does not support "
+          f"complex dtypes under autodiff; got {operand_aval.dtype}.")
+    if (out_aval.sharding.spec.unreduced or getu(operand_aval, kind=None)[0] or
+        getr(operand_aval)):
+      raise NotImplementedError(
+          f"{prim.name} with gradient_convention='first' does not support "
+          "unreduced or reduced sharding under autodiff.")
+    if reduction_order is not None:
+      raise NotImplementedError(
+          f"{prim.name} with gradient_convention='first' does not support "
+          "reduction_order under autodiff.")
+    if not axes or any(core.definitely_equal(operand.shape[a], 0) for a in axes):
+      ans = prim.bind(operand, **bind_kwargs)
+      if not axes:
+        return ans, pjit.reshard(g, out_sharding) if out_sharding is not None else g
+      return ans, ad_util.p2tz(ans)
+    axes_sorted = tuple(sorted(axes))
+    ans, arg_idx = _reduce_val_and_idx(
+        operand, axes_sorted, value_comparator, get_identity)
+    t_out = _gather_at_reduced_index(g, arg_idx, axes_sorted)
+    if out_sharding is not None:
+      ans = pjit.reshard(ans, out_sharding)
+      t_out = pjit.reshard(t_out, out_sharding)
+    return ans, t_out
+
+  ad.primitive_jvps[prim] = jvp_rule
+
+def _reduce_max_ur_rule(operand, *, axes, out_sharding, **_):
   out_unreduced, kind = _reduce_op_unreduced_rule(
-      operand, axes, out_sharding, UnreducedKind.max, 'reduce_max',
-      reduction_order)
+      operand, axes, out_sharding, UnreducedKind.max, 'reduce_max')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_max')
   return out_unreduced, out_reduced, kind
 
@@ -10597,15 +11440,14 @@ reduce_max_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_max'),
     ur_rule=_reduce_max_ur_rule)
-ad.defjvp2(reduce_max_p, _reduce_chooser_jvp_rule)
-batching.defreducer(reduce_max_p)
-reduce_max_p.is_high = _reduce_op_is_high  # type: ignore
+_def_reduce_chooser_jvp(reduce_max_p, gt, _get_max_identity)
+batching.fancy_primitive_batchers[reduce_max_p] = partial(
+    _reduce_op_batcher, reduce_max_p)
+reduce_max_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_max_p.to_lojax = partial(_reduce_op_to_lojax, reduce_max_p)  # type: ignore
-_wrap_reduction_order_abstract_eval(reduce_sum_p)
-_wrap_reduction_order_abstract_eval(reduce_max_p)
 
 
-def _reduce_min_ur_rule(operand, *, axes, out_sharding):
+def _reduce_min_ur_rule(operand, *, axes, out_sharding, **_):
   out_unreduced, kind = _reduce_op_unreduced_rule(
       operand, axes, out_sharding, UnreducedKind.min, 'reduce_min')
   out_reduced = _reduce_op_reduced_rule(operand, out_sharding, 'reduce_min')
@@ -10616,7 +11458,7 @@ reduce_min_p = standard_primitive(
     sharding_rule=_reduce_op_sharding_rule_with_out_sharding,
     vma_rule=partial(core.standard_vma_rule, 'reduce_min'),
     ur_rule=_reduce_min_ur_rule)
-ad.defjvp2(reduce_min_p, _reduce_chooser_jvp_rule)
+_def_reduce_chooser_jvp(reduce_min_p, lt, _get_min_identity)
 batching.defreducer(reduce_min_p)
 reduce_min_p.is_high = lax_utils.unreduced_is_high('out_sharding')  # type: ignore
 reduce_min_p.to_lojax = partial(_reduce_op_to_lojax, reduce_min_p)  # type: ignore
@@ -10665,19 +11507,33 @@ class _ArgMinMaxReducer:
     return (select(pick_op_val, op_val, acc_val),
             select(pick_op_index, op_index, acc_index))
 
+def _compute_minmax_val_and_idx(
+    value_comparator, get_identity, operand, *, axes, index_dtype):
+  operand_aval = core.typeof(operand)
+  indices = broadcasted_iota(index_dtype, operand.shape, axes[0],
+                             out_sharding=operand_aval.sharding)
+  for a in axes[1:]:
+    indices = add(
+        mul(indices, _dim_as_index(operand.shape[a], index_dtype)),
+        broadcasted_iota(index_dtype, operand.shape, a,
+                         out_sharding=operand_aval.sharding),
+    )
+  indices = core.pvary(indices, tuple(operand_aval.mat.varying))
+  init_val = _convert_element_type(
+      get_identity(operand.dtype), operand.dtype,
+      weak_type=operand_aval.weak_type)
+  return tuple(reduce(
+      [operand, indices],
+      [init_val, np.array(0, index_dtype)],
+      _ArgMinMaxReducer(value_comparator),
+      axes,
+  ))
+
 def _compute_argminmax(value_comparator, get_identity,
                        operand, *, index_dtype, axes):
-  # value_comparator is either lax.lt (for argmin) or lax.gt
-  # get_identity(operand.dtype) is inf for argmin or -inf for argmax
-  axis, = axes
-  indices = broadcasted_iota(
-      index_dtype, np.shape(operand), axis,
-      out_sharding=operand.aval.sharding)
-  res = reduce([operand, indices],
-               [get_identity(operand.dtype), np.array(0, index_dtype)],
-               _ArgMinMaxReducer(value_comparator),
-               axes)
-  return res[1]
+  return _compute_minmax_val_and_idx(
+      value_comparator, get_identity, operand,
+      axes=axes, index_dtype=index_dtype)[1]
 
 argmin_p = standard_primitive(_argminmax_shape_rule, _argminmax_dtype_rule,
                               'argmin', weak_type_rule=_strip_weak_type,
@@ -10704,7 +11560,7 @@ def _argminmax_collective_rule(
   part = in_aval.sharding.spec.partitions[axis]
 
   if part is None:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   shard_size = in_aval.sharding.shard_shape(in_aval.shape)[axis]
   local_val = None
@@ -10728,7 +11584,7 @@ def _argminmax_collective_rule(
     )
     return out_idx
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       in_collective=in_collective, out_collective=out_collective
   )
 
@@ -10738,11 +11594,10 @@ mlir.register_lowering(
         partial(_compute_argminmax, lt, _get_min_identity),
         multiple_results=False,
     ),
-    inline=False,
-    shard_map_collective_rule=partial(
+    inline=False)
+core.collective_rules[argmin_p] = partial(
         _argminmax_collective_rule, lt, _get_min_identity, reduce_min
-    ),
-)
+    )
 
 mlir.register_lowering(
     argmax_p,
@@ -10750,11 +11605,10 @@ mlir.register_lowering(
         partial(_compute_argminmax, gt, _get_max_identity),
         multiple_results=False,
     ),
-    inline=False,
-    shard_map_collective_rule=partial(
+    inline=False)
+core.collective_rules[argmax_p] = partial(
         _argminmax_collective_rule, gt, _get_max_identity, reduce_max
-    ),
-)
+    )
 
 def _reduce_logical_shape_rule(operand, *, axes):
   if operand.dtype != np.bool_ and not np.issubdtype(operand.dtype, np.integer):
@@ -10792,23 +11646,8 @@ reduce_xor_p = standard_primitive(
 batching.defreducer(reduce_xor_p)
 
 
-def _linear_reduce(op, unit_factory, x, *, axes):
-  if not axes:
-    return x
-  from jax._src.lax import control_flow
-  kept = tuple(i for i in range(x.ndim) if i not in axes)
-  kept_shape = tuple(x.shape[i] for i in kept)
-  if (k := math.prod(x.shape[a] for a in axes)) == 0:
-    return full(kept_shape, unit_factory(x.dtype), x.dtype)
-  sl = partial(slicing.dynamic_index_in_dim, keepdims=False, allow_negative_indices=False)
-  at = _bitexact_view(x, lambda z: reshape(transpose(z, (*axes, *kept)), (k, *kept_shape)), sl)
-  return control_flow.fori_loop(1, k, lambda i, acc: op(acc, at(i)), at(0))
-
 def _unary_reduce_lower(reducer, unit_factory, ctx, x, *, axes, **kwargs):
-  if _is_ordered(reduction_order := kwargs.get('reduction_order')):
-    s = reducer is hlo.AddOp
-    return _lower_ordered(ctx, reduction_order, partial(_linear_reduce, add if s else max, unit_factory, axes=axes),
-                          dict(axes=axes, op='sum' if s else 'max'), x)
+  reduction_order_lib.check_xla_lowering('reduce', kwargs.get('reduction_order'))
   (aval_in,), (aval_out,) = ctx.avals_in, ctx.avals_out
   if all(core.definitely_equal(aval_in.shape[a], 1) for a in axes):
     out = mlir.reshape(ctx, x, aval_out) if axes else x
@@ -10829,41 +11668,58 @@ def _reduce_collective_rule(
     per_shard_params=None):
   (in_aval,), (out_aval,) = in_avals, out_avals
   in_parts = in_aval.sharding.spec.partitions
-  out_parts = out_aval.sharding.spec.partitions
-  kept_parts = tuple(s for i, s in enumerate(in_parts) if i not in axes)
-  reduced_axes = flatten_spec_no_none(in_parts[i] for i in axes)
-
   to_tuple = lambda s: () if s is None else s if isinstance(s, tuple) else (s,)
+  kept_parts = [to_tuple(s) for i, s in enumerate(in_parts) if i not in axes]
+  out_parts = [to_tuple(s) for s in out_aval.sharding.spec.partitions]
+  reduced_axes = set(flatten_spec_no_none(in_parts[i] for i in axes))
+  mesh = get_abstract_mesh()
 
+  # 1. Reduce-scatter reduced axes onto output dims that keep all existing
+  #    axes (so current_axes + scatter_axes is a subset of out_axes and always
+  #    divides the dim). Reject dims that both drop a kept axis and add a
+  #    reduced axis instead of silently emitting a full-size all_gather
+  #    (e.g. f32[8@y]{U:x} -> f32[8@x]).
   scatters = []
-  scattered_axes = set()
-  for dim, (kept_s, out_s) in enumerate(safe_zip(kept_parts, out_parts)):
-    if out_s == kept_s:
-      continue
-    # A reduce-scatter adds reduced axes to the end of `kept_s`, e.g.
-    # `[2@x, 8@y] -> [8@(y, x)]`. Anything else (like `[8@(x, y)]`, `[8@x]`,
-    # or `[8@(y, z)]`) requires an additional reshard we don't handle here yet.
-    # TODO(rdyro): Support general `out_sharding` reshards on kept dims.
-    kept_t, out_t = to_tuple(kept_s), to_tuple(out_s)
-    scatter_axes = out_t[len(kept_t):]
-    if (scatter_fn is None or out_t[:len(kept_t)] != kept_t or
-        not set(scatter_axes).issubset(set(reduced_axes))):
-      raise NotImplementedError
-    scatters.append((dim, scatter_axes))
-    scattered_axes.update(scatter_axes)
+  if scatter_fn is not None and reduced_axes:
+    scattered_parts = []
+    for dim, (current_axes, out_axes) in enumerate(
+        safe_zip(kept_parts, out_parts)):
+      scatter_axes = tuple(axis for axis in out_axes if axis in reduced_axes)
+      if not scatter_axes:
+        scattered_parts.append(current_axes)
+        continue
+      if not set(current_axes).issubset(out_axes):
+        raise NotImplementedError
+      scatters.append((dim, scatter_axes))
+      scattered_parts.append(current_axes + scatter_axes)
+      reduced_axes = reduced_axes - set(scatter_axes)
+  else:
+    scattered_parts = kept_parts
 
-  all_reduce_axes = core.order_wrt_mesh(
-      get_abstract_mesh(), set(reduced_axes) - scattered_axes)
-  if not all_reduce_axes and not scatters:
-    return mlir.PartitioningRule(per_shard_params=per_shard_params)
+  all_reduce_axes = core.order_wrt_mesh(mesh, reduced_axes)
+  # 2. Plan any leftover kept-dim reshard after scattering. For example, for
+  #    f32[8@z]{U:x} -> f32[8@(x, z)], step 1 appends 'x' to give
+  #    scattered_parts = [('z', 'x')], so _plan_reshard emits the ppermute to
+  #    out_parts = [('x', 'z')].
+  reshard_steps = pjit._plan_reshard(scattered_parts, out_parts, mesh)
+  if not (scatters or all_reduce_axes or reshard_steps):
+    return core.PartitioningRule(per_shard_params=per_shard_params)
 
   def out_collective(y):
     for dim, scatter_axes in scatters:
       y = scatter_fn(y, scatter_axes, scatter_dimension=dim, tiled=True)
+    # 3. Run a leading ReshardSlice before all_reduce to shrink its payload.
+    #    When scatter_fn is set, step 1 removed (or rejected) every reduced
+    #    axis in out_parts, so all_reduce_axes is disjoint from out_parts.
+    steps = reshard_steps
+    if (all_reduce_axes and scatter_fn is not None and steps and
+        isinstance(steps[0], pjit.ReshardSlice)):
+      y = pjit._apply_reshard_steps(y, steps[:1], mesh)
+      steps = steps[1:]
     if all_reduce_axes:
       y = all_reduce_fn(y, all_reduce_axes)
-    return y
-  return mlir.PartitioningRule(
+    return pjit._apply_reshard_steps(y, steps, mesh)
+  return core.PartitioningRule(
       out_collective=out_collective, per_shard_params=per_shard_params)
 
 def _reduce_sum_collective_rule(in_avals, out_avals, *, axes, out_sharding, reduction_order=None):
@@ -10876,7 +11732,7 @@ def _reduce_prod_collective_rule(in_avals, out_avals, *, axes):
   in_aval, = in_avals
   if flatten_spec_no_none(in_aval.sharding.spec.partitions[i] for i in axes):
     raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 def _reduce_or_collective_rule(in_avals, out_avals, *, axes):
   from jax._src.lax import parallel
@@ -10901,42 +11757,42 @@ def _reduce_xor_collective_rule(in_avals, out_avals, *, axes):
   return _reduce_collective_rule(
       parallel._pxor, None, in_avals, out_avals, axes)
 
-def _reduce_min_collective_rule(in_avals, out_avals, *, axes, out_sharding):
+def _reduce_min_collective_rule(in_avals, out_avals, *, axes, out_sharding, **_):
   from jax._src.lax import parallel
   return _reduce_collective_rule(
       parallel.pmin, parallel.pmin_scatter, in_avals, out_avals, axes,
       per_shard_params={'out_sharding': None})
 
-def _reduce_max_collective_rule(in_avals, out_avals, *, axes, out_sharding, reduction_order=None):
+def _reduce_max_collective_rule(in_avals, out_avals, *, axes, out_sharding, **_):
   from jax._src.lax import parallel
   return _reduce_collective_rule(
       parallel.pmax, parallel.pmax_scatter, in_avals, out_avals, axes,
       per_shard_params={'out_sharding': None})
 
 mlir.register_lowering(
-    reduce_sum_p, partial(_unary_reduce_lower, hlo.AddOp, _get_sum_identity),
-    shard_map_collective_rule=_reduce_sum_collective_rule)
+    reduce_sum_p, partial(_unary_reduce_lower, hlo.AddOp, _get_sum_identity))
+core.collective_rules[reduce_sum_p] = _reduce_sum_collective_rule
 mlir.register_lowering(
-    reduce_prod_p, partial(_unary_reduce_lower, hlo.MulOp, _get_prod_identity),
-    shard_map_collective_rule=_reduce_prod_collective_rule)
+    reduce_prod_p, partial(_unary_reduce_lower, hlo.MulOp, _get_prod_identity))
+core.collective_rules[reduce_prod_p] = _reduce_prod_collective_rule
 mlir.register_lowering(
     reduce_or_p,
-    partial(_unary_reduce_lower, hlo.OrOp, _get_bitwise_or_identity),
-    shard_map_collective_rule=_reduce_or_collective_rule)
+    partial(_unary_reduce_lower, hlo.OrOp, _get_bitwise_or_identity))
+core.collective_rules[reduce_or_p] = _reduce_or_collective_rule
 mlir.register_lowering(
     reduce_and_p,
-    partial(_unary_reduce_lower, hlo.AndOp, _get_bitwise_and_identity),
-    shard_map_collective_rule=_reduce_and_collective_rule)
+    partial(_unary_reduce_lower, hlo.AndOp, _get_bitwise_and_identity))
+core.collective_rules[reduce_and_p] = _reduce_and_collective_rule
 mlir.register_lowering(
     reduce_xor_p,
-    partial(_unary_reduce_lower, hlo.XorOp, _get_bitwise_or_identity),
-    shard_map_collective_rule=_reduce_xor_collective_rule)
+    partial(_unary_reduce_lower, hlo.XorOp, _get_bitwise_or_identity))
+core.collective_rules[reduce_xor_p] = _reduce_xor_collective_rule
 mlir.register_lowering(
-    reduce_min_p, partial(_unary_reduce_lower, mlir.min_hlo, _get_min_identity),
-    shard_map_collective_rule=_reduce_min_collective_rule)
+    reduce_min_p, partial(_unary_reduce_lower, mlir.min_hlo, _get_min_identity))
+core.collective_rules[reduce_min_p] = _reduce_min_collective_rule
 mlir.register_lowering(
-    reduce_max_p, partial(_unary_reduce_lower, mlir.max_hlo, _get_max_identity),
-    shard_map_collective_rule=_reduce_max_collective_rule)
+    reduce_max_p, partial(_unary_reduce_lower, mlir.max_hlo, _get_max_identity))
+core.collective_rules[reduce_max_p] = _reduce_max_collective_rule
 
 
 def _reduce_precision_shape_rule(operand, *, exponent_bits, mantissa_bits):
@@ -10981,8 +11837,8 @@ def _reduce_precision_lower(ctx, operand, *, exponent_bits, mantissa_bits):
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
-    reduce_precision_p, _reduce_precision_lower,
-    shard_map_collective_rule=_unop_collective_rule)
+    reduce_precision_p, _reduce_precision_lower)
+core.collective_rules[reduce_precision_p] = _unop_collective_rule
 lax_utils.register_unreduced_lojax(reduce_precision_p)
 
 
@@ -11185,7 +12041,8 @@ def _sort_collective_rule(in_avals, out_avals, *, dimension, **params):
   return _naryop_collective_rule(in_avals, out_avals)
 
 mlir.register_lowering(
-    sort_p, _sort_lower, shard_map_collective_rule=_sort_collective_rule)
+    sort_p, _sort_lower)
+core.collective_rules[sort_p] = _sort_collective_rule
 
 
 def _top_k_shape_rule(operand, *, k, axis, is_stable):
@@ -11326,7 +12183,7 @@ def _top_k_collective_rule(in_avals, out_avals, *, k, axis, is_stable):
   in_aval, = in_avals
   part = in_aval.sharding.spec.partitions[axis]
   if part is None or k == 0:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   shard_size = in_aval.sharding.shard_shape(in_aval.shape)[axis]
   batch_dims = tuple(i for i in range(in_aval.ndim) if i != axis)
@@ -11351,13 +12208,14 @@ def _top_k_collective_rule(in_avals, out_avals, *, k, axis, is_stable):
     )
     return [top_vals, top_idxs]
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective,
       per_shard_params={'k': _min(k, shard_size)},
   )
 
 mlir.register_lowering(
-    top_k_p, _top_k_lower, shard_map_collective_rule=_top_k_collective_rule)
+    top_k_p, _top_k_lower)
+core.collective_rules[top_k_p] = _top_k_collective_rule
 
 ad.primitive_jvps[top_k_p] = _top_k_jvp
 batching.primitive_batchers[top_k_p] = _top_k_batch_rule
@@ -11393,8 +12251,8 @@ def _create_token_lowering(ctx, *operands):
   aval_out, = ctx.avals_out
   return [hlo.create_token()]
 mlir.register_lowering(
-    create_token_p, _create_token_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+    create_token_p, _create_token_lowering)
+core.collective_rules[create_token_p] = lambda *_, **__: None
 
 
 def after_all(*operands):
@@ -11603,8 +12461,9 @@ def _copy_lowering(ctx, x):
   out_aval, = ctx.avals_out
   return [mlir.lower_with_sharding_in_types(ctx, x, out_aval)]
 mlir.register_lowering(
-    copy_p, _copy_lowering,
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+    copy_p, _copy_lowering)
+core.collective_rules[copy_p] = (
+    lambda *_, **__: core.PartitioningRule())
 ad.deflinear(copy_p, lambda t: [copy_p.bind(t)])
 batching.defvectorized(copy_p)
 copy_p.is_high = lambda x: x.is_high  # type: ignore
@@ -11742,13 +12601,14 @@ def _iota_collective_rule(in_avals, out_avals, *, dimension, **_):
       idx = parallel.axis_index(part).astype(dtypes.default_int_dtype())
       offset = idx * shard_shape[dimension]
       return x_shard + offset.astype(out_aval.dtype)
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective,
       per_shard_params={'shape': shard_shape, 'sharding': None},
   )
 
 mlir.register_lowering(
-    iota_p, _iota_lower, shard_map_collective_rule=_iota_collective_rule)
+    iota_p, _iota_lower)
+core.collective_rules[iota_p] = _iota_collective_rule
 
 ### util
 
@@ -12128,7 +12988,7 @@ def _empty_lower(ctx, *, shape, dtype, out_sharding):
 def _empty_collective_rule(in_avals, out_avals, **params):
   del in_avals, params
   (out_aval,) = out_avals
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       per_shard_params={
           'shape': out_aval.sharding.shard_shape(out_aval.shape),
           'out_sharding': None,
@@ -12137,8 +12997,8 @@ def _empty_collective_rule(in_avals, out_avals, **params):
 
 
 mlir.register_lowering(
-    empty_p, _empty_lower, shard_map_collective_rule=_empty_collective_rule
-)
+    empty_p, _empty_lower)
+core.collective_rules[empty_p] = _empty_collective_rule
 
 # TODO(yashkatariya): Delete `empty2` and replace scan's usage with `empty` once
 # AllocateBuffer issues are fixed
@@ -12164,8 +13024,8 @@ def _empty2_lower(ctx, *, dtype, memory_space):
   out = mlir.ir_constant(np.zeros(phys_aval.shape, phys_aval.dtype))
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 mlir.register_lowering(
-    empty2_p, _empty2_lower, shard_map_collective_rule=_unop_collective_rule
-)
+    empty2_p, _empty2_lower)
+core.collective_rules[empty2_p] = _unop_collective_rule
 
 
 tie_p = core.Primitive('tie')
@@ -12255,16 +13115,18 @@ def _optimization_barrier_collective_rule(in_avals, out_avals):
     if not isinstance(a, (core.ShapedArray, core.AbstractToken)):
       raise NotImplementedError(
           f'Partitioning rule for `optimization_barrier` does not support {a}.')
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
     optimization_barrier_p,
-    _optimization_barrier_lowering_rule,
-    shard_map_collective_rule=_optimization_barrier_collective_rule,
-)
+    _optimization_barrier_lowering_rule)
+core.collective_rules[optimization_barrier_p] = (
+    _optimization_barrier_collective_rule)
 
 def _optimization_barrier_batcher(batched_args, batch_dims, **params):
-  return optimization_barrier_p.bind(*batched_args, **params), batch_dims
+  out_dims = [d for x, d in zip(batched_args, batch_dims)
+              if not isinstance(core.typeof(x), AbstractRef)]
+  return optimization_barrier_p.bind(*batched_args, **params), out_dims
 batching.primitive_batchers[optimization_barrier_p] = _optimization_barrier_batcher
 
 def _opt_barrier_jvp(primals, tangents):
@@ -12283,14 +13145,18 @@ ad.primitive_jvps[optimization_barrier_p] = _opt_barrier_jvp
 def _opt_barrier_fancy_transpose(cts, *accums):
   nzs = [not isinstance(ct, ad.Zero) for ct in cts]
   nz_cts = [ct for ct, nz in zip(cts, nzs) if nz]
-  ct_refs = [x.ref for x in accums if isinstance(x, ad.RefAccum)]
+  ct_refs = [x.ref for x in accums
+             if isinstance(x, ad.RefAccum) and x.ref is not None]
   if not nz_cts and not ct_refs:
     return
   out = iter(optimization_barrier_p.bind(*nz_cts, *ct_refs))
   cts_out = (next(out) if nz else ct for ct, nz in zip(cts, nzs))
   for x in accums:
-    if not isinstance(x, ad.RefAccum):
-      x.accum(next(cts_out))
+    if not isinstance(x, ad.RefAccum) and not isinstance(
+        x.aval if isinstance(x, ad.GradAccum) else core.typeof(x), AbstractRef):
+      ct = next(cts_out)
+      if isinstance(x, ad.GradAccum):
+        x.accum(ct)
   assert next(cts_out, None) is None
 ad.fancy_transposes[optimization_barrier_p] = _opt_barrier_fancy_transpose
 

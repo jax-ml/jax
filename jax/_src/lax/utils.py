@@ -78,6 +78,8 @@ def _check_no_collectives(prim, out_s_list, avals):
     return
 
   in_mesh = _get_abstract_mesh_from_avals(avals)
+  if isinstance(in_mesh, AllAutoArgs):
+    return
   out_mesh = out_s_list[0].mesh
 
   in_specs = [a.sharding.spec for a in avals]
@@ -198,8 +200,13 @@ def standard_primitive(shape_rule, dtype_rule, name,
 
 def _get_array_abstraction_level(a): return a.array_abstraction_level
 
-def _get_abstract_mesh_from_avals(in_avals) -> mesh_lib.AbstractMesh:
+class AllAutoArgs:
+  pass
+all_auto_args = AllAutoArgs()
+
+def _get_abstract_mesh_from_avals(in_avals) -> mesh_lib.AbstractMesh | AllAutoArgs:
   m = None
+  all_auto = False
   for a in in_avals:
     if a is core.abstract_token:
       continue
@@ -207,11 +214,14 @@ def _get_abstract_mesh_from_avals(in_avals) -> mesh_lib.AbstractMesh:
       continue
     if m is not None and m != a.sharding.mesh:
       if m.are_all_axes_auto and a.sharding.mesh.are_all_axes_auto:
-        return mesh_lib.empty_abstract_mesh
+        all_auto = True
+        continue
       raise ValueError(
           f'Mesh for all inputs should be equal. Got one mesh: {m} and'
           f' another mesh: {a.sharding.mesh}')
     m = a.sharding.mesh
+  if all_auto:
+    return all_auto_args
   return mesh_lib.empty_abstract_mesh if m is None else m
 
 def call_ur_rule(prim, ur_rule, out_s, num_out, *avals, **kwargs):
@@ -235,10 +245,12 @@ def call_ur_rule(prim, ur_rule, out_s, num_out, *avals, **kwargs):
 def call_sharding_rule(prim, sh_rule, ur_rule, num_out, *avals, **kwargs):
   cur_mesh = mesh_lib.get_abstract_mesh()
   aval_mesh = _get_abstract_mesh_from_avals(avals)
+  all_auto = isinstance(aval_mesh, AllAutoArgs)
   if ((cur_mesh.empty or cur_mesh._are_all_axes_auto_or_manual) and
-      (aval_mesh.empty or aval_mesh._are_all_axes_auto_or_manual)):
-    aval_mesh = cur_mesh if aval_mesh.empty else aval_mesh
-    out_s = NamedSharding(aval_mesh, P())
+      (all_auto or aval_mesh._are_all_axes_auto_or_manual or
+       (aval_mesh.empty and cur_mesh._are_all_axes_auto_or_manual))):
+    out_mesh = cur_mesh if (all_auto or aval_mesh.empty) else aval_mesh
+    out_s = NamedSharding(out_mesh, P())
     return out_s if num_out is None else [out_s] * num_out
   if sh_rule is None:
     raise core.ShardingTypeError(

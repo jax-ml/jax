@@ -33,6 +33,7 @@ traceback_util.register_exclusion(__file__)
 
 
 Traceback = xla_client.Traceback
+TracebackScope = xla_client.TracebackScope
 
 class Frame(NamedTuple):
   file_name: str
@@ -201,17 +202,38 @@ def summarize(source_info: SourceInfo, num_frames=1) -> str:
 
 class _SourceInfoContext(threading.local):
   context: SourceInfo
+  outer: Traceback | None
 
   def __init__(self):
     self.context = new_source_info()
+    self.outer = None
 
 _source_info_context = _SourceInfoContext()
 
 def current() -> SourceInfo:
   source_info = _source_info_context.context
   if not source_info.traceback:
-    source_info = source_info.replace(traceback=xla_client.Traceback.get_traceback())
+    tb = xla_client.Traceback.get_traceback()
+    if (outer := _source_info_context.outer) is not None:
+      tb = outer if tb is None else tb + outer
+    source_info = source_info.replace(traceback=tb)
   return source_info
+
+@contextlib.contextmanager
+def extend_traceback() -> Generator[None]:
+  """Prepend live frames (pair with TracebackScope) onto context.traceback."""
+  ctx = _source_info_context
+  prev, prev_outer = ctx.context, ctx.outer
+  if prev.traceback is not None:
+    ctx.context, ctx.outer = SourceInfo(None, prev.name_stack), prev.traceback
+  try: yield
+  finally: ctx.context, ctx.outer = prev, prev_outer
+
+@contextlib.contextmanager
+def reset_outer_traceback() -> Generator[None]:
+  prev, _source_info_context.outer = _source_info_context.outer, None
+  try: yield
+  finally: _source_info_context.outer = prev
 
 class JaxStackTraceBeforeTransformation(Exception): pass
 

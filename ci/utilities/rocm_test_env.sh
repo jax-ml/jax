@@ -51,6 +51,36 @@ else
 fi
 
 export num_processes=$((gpu_count * workers_per_gpu))
+
+# Cap the workers by host memory: a pytest worker can peak at ~7 GiB of host
+# RAM, and too many of them exhaust RAM and swap on hosts with little memory per
+# GPU. Inside a container /proc/meminfo reports the whole host, so use the
+# container's cgroup memory limit when it sets one. The default budget keeps
+# 16 workers both on a 125 GiB host and in a 120 GiB pod.
+# JAXCI_ROCM_MEM_PER_WORKER_MIB overrides the budget; 0 disables the cap.
+mem_per_worker_mib=${JAXCI_ROCM_MEM_PER_WORKER_MIB:-7680}
+if [[ ! "$mem_per_worker_mib" =~ ^(0|[1-9][0-9]{0,6})$ ]]; then
+  echo "JAXCI_ROCM_MEM_PER_WORKER_MIB=$mem_per_worker_mib must be a whole number of MiB from 0 to 9999999" >&2
+  unset mem_per_worker_mib
+  return 1
+fi
+mem_kib=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+[[ "$mem_kib" =~ ^[1-9][0-9]{0,15}$ ]] || mem_kib=""
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+  limit=$(cat "$f" 2>/dev/null || true)
+  # Skips "max" and the 19-digit value cgroup v1 reports when there is no limit.
+  if [[ "$limit" =~ ^[1-9][0-9]{0,17}$ ]] &&
+      { [[ -z "$mem_kib" ]] || (( limit / 1024 < mem_kib )); }; then
+    mem_kib=$((limit / 1024))
+  fi
+done
+if [[ -n "$mem_kib" ]] && (( mem_per_worker_mib > 0 )); then
+  max_by_mem=$((mem_kib / 1024 / mem_per_worker_mib))
+  (( max_by_mem >= 1 )) || max_by_mem=1
+  (( num_processes <= max_by_mem )) || num_processes=$max_by_mem
+  echo "Memory: $((mem_kib / 1048576)) GiB, memory cap: $max_by_mem"
+fi
+unset mem_per_worker_mib mem_kib f limit max_by_mem
 echo "Partition mode: $partition_mode, processes: $num_processes"
 
 export JAX_ENABLE_ROCM_XDIST="$gpu_count"
@@ -60,7 +90,12 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # different partitions report different bandwidth and jax.distributed.initialize
 # fails the topology fingerprint check. Remove once amd-smi is fixed.
 export XLA_PJRT_GPU_VALIDATE_TOPOLOGY=0
-export XLA_FLAGS="--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_nccl_comm_splitting=false --xla_gpu_enable_command_buffer= --xla_gpu_blas_max_algorithms=8"
+# First-time RCCL clique init on gfx950 DPX VF runners can spike past 60s when
+# comm splitting is disabled, so skewed sub-clique init can trip
+# GpuExecutable's default 10s+30s rendezvous abort (SIGABRT). Raise the
+# terminate timeout to 120s (130s total with the 10s warning), staying well
+# below faulthandler_timeout=300 so real deadlocks still fail promptly.
+export XLA_FLAGS="--xla_gpu_force_compilation_parallelism=1 --xla_gpu_enable_nccl_comm_splitting=false --xla_gpu_enable_command_buffer= --xla_gpu_blas_max_algorithms=8 --xla_gpu_executable_terminate_timeout=120"
 
 # Deselected by both subsets, listed here so the two runs cannot drift apart.
 # Expanded unquoted by the callers, which is why no entry may contain a space.

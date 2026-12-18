@@ -342,7 +342,9 @@ def _parse_command_line():
     parser.add_argument(
         '--portserver_static_pool',
         type=str,
-        default='15000-24999',
+        # Stay below gVisor's default ephemeral port range (16000-65535) as
+        # well as Linux's (32768-60999).
+        default='10000-15999',
         help='Comma separated N-P Range(s) of ports to manage (inclusive).')
     parser.add_argument(
         '--portserver_address',

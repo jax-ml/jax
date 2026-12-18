@@ -18,9 +18,9 @@ See discussion in https://docs.jax.dev/en/latest/pallas/tpu/matmul.html.
 """
 
 import jax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 
 
 def matmul_kernel(x_tile_ref, y_tile_ref, o_tile_ref, acc_ref):

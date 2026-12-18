@@ -484,7 +484,7 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
   @jtu.sample_product(
       SCALAR_FUNCS,
       shape=nonscalar_shapes,
-      idx_shape=[(), (2,)],
+      idx_shape=[(), (2,), None],  # None denotes an empty-tuple index.
       dtype=jtu.dtypes.floating,
   )
   def test_frompyfunc_at(self, func, nin, nout, identity, shape, idx_shape, dtype):
@@ -498,7 +498,10 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
 
     rng = jtu.rand_default(self.rng())
     idx_rng = jtu.rand_int(self.rng(), low=-shape[0], high=shape[0])
-    args_maker = lambda: [rng(shape, dtype), idx_rng(idx_shape, 'int32'), rng(idx_shape[1:], dtype)]
+    val_shape = () if idx_shape is None else idx_shape[1:]
+    def args_maker():
+      idx = () if idx_shape is None else idx_rng(idx_shape, 'int32')
+      return [rng(shape, dtype), idx, rng(val_shape, dtype)]
 
     self._CheckAgainstNumpy(jnp_fun, np_fun, args_maker)
     self._CompileAndCheck(jnp_fun, args_maker)
@@ -506,7 +509,7 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
   @jtu.sample_product(
       UNARY_UFUNCS_WITH_DTYPES,
       shape=nonscalar_shapes,
-      idx_shape=[(), (2,)],
+      idx_shape=[(), (2,), None],  # None denotes an empty-tuple index.
   )
   def test_unary_ufunc_at(self, name, shape, idx_shape, dtype):
     jnp_fun = getattr(jnp, name)
@@ -514,7 +517,9 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
 
     rng = jtu.rand_default(self.rng())
     idx_rng = jtu.rand_int(self.rng(), low=-shape[0], high=shape[0])
-    args_maker = lambda: [rng(shape, dtype), idx_rng(idx_shape, 'int32')]
+    def args_maker():
+      idx = () if idx_shape is None else idx_rng(idx_shape, 'int32')
+      return [rng(shape, dtype), idx]
 
     jnp_fun_at = partial(jnp_fun.at, inplace=False)
     def np_fun_at(x, idx):
@@ -530,7 +535,7 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
   @jtu.sample_product(
       BINARY_UFUNCS_WITH_DTYPES,
       shape=nonscalar_shapes,
-      idx_shape=[(), (2,)],
+      idx_shape=[(), (2,), None],  # None denotes an empty-tuple index.
   )
   def test_binary_ufunc_at(self, name, shape, idx_shape, dtype):
     jnp_fun = getattr(jnp, name)
@@ -538,7 +543,10 @@ class LaxNumpyUfuncTests(jtu.JaxTestCase):
 
     rng = jtu.rand_default(self.rng())
     idx_rng = jtu.rand_int(self.rng(), low=-shape[0], high=shape[0])
-    args_maker = lambda: [rng(shape, dtype), idx_rng(idx_shape, 'int32'), rng(idx_shape[1:], dtype)]
+    val_shape = () if idx_shape is None else idx_shape[1:]
+    def args_maker():
+      idx = () if idx_shape is None else idx_rng(idx_shape, 'int32')
+      return [rng(shape, dtype), idx, rng(val_shape, dtype)]
 
     jnp_fun_at = partial(jnp_fun.at, inplace=False)
     def np_fun_at(x, idx, y):

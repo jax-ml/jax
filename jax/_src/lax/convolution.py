@@ -793,7 +793,7 @@ def _complex_mul(mul, x, y):
   return lax.complex(lax.sub(k1, k3), lax.add(k1, k2))
 
 
-_real_dtype = lambda dtype: np.finfo(dtype).dtype
+_real_dtype = lambda dtype: dtypes.finfo(dtype).dtype
 
 def _conv_general_dilated_lower(
     ctx, lhs, rhs, *, window_strides, padding,
@@ -804,10 +804,10 @@ def _conv_general_dilated_lower(
   aval_out, = ctx.avals_out
   assert isinstance(dimension_numbers, ConvDimensionNumbers)
   dtype = lhs_aval.dtype
-  if expand_complex_convolutions and np.issubdtype(dtype, np.complexfloating):
+  if expand_complex_convolutions and dtypes.issubdtype(dtype, np.complexfloating):
     if preferred_element_type is not None:
       # Convert complex dtype to types used for real and imaginary parts
-      assert np.issubdtype(preferred_element_type, np.complexfloating)
+      assert dtypes.issubdtype(preferred_element_type, np.complexfloating)
       preferred_element_type = _real_dtype(preferred_element_type)
     complex_conv = mlir.lower_fun(
       partial(

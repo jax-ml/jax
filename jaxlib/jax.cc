@@ -58,6 +58,7 @@ limitations under the License.
 #include "jaxlib/py_program.h"
 #include "jaxlib/py_values.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
+#include "xla/layout.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/cpu/cpu_client.h"
 #include "xla/pjrt/distributed/client.h"
@@ -99,11 +100,11 @@ limitations under the License.
 #endif  // !_WIN32 && !PLATFORM_GOOGLE
 
 #include "jaxlib/call_location.h"
-#include "jaxlib/execution_options.h"
 #include "jaxlib/config.h"
 #include "jaxlib/custom_call_sharding.h"
 #include "jaxlib/dlpack.h"
 #include "jaxlib/donation_recovery.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/jax_jit.h"
 #include "jaxlib/mlir.h"
@@ -117,6 +118,7 @@ limitations under the License.
 #include "jaxlib/py_device_list.h"
 #include "jaxlib/py_executable.h"
 #include "jaxlib/py_memory_space.h"
+#include "jaxlib/py_relocatable.h"
 #include "jaxlib/python_ref_manager.h"
 #include "jaxlib/pytree.h"
 #include "jaxlib/sharding.h"
@@ -695,6 +697,7 @@ NB_MODULE(_jax, m) {
   PyToken::Register(m);
   PyShardedToken::Register(m);
   PyExecutable::Register(m);
+  PyRelocatable::Register(m);
 
   m.attr("dlpack_version") = kDlPackVersion;
   m.def("buffer_to_dlpack_managed_tensor",
@@ -1168,17 +1171,20 @@ NB_MODULE(_jax, m) {
          std::vector<const PyDevice*> dst_devices, bool committed,
          bool force_copy,
          xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-         std::optional<bool> enable_x64) -> nb::object {
+         std::optional<bool> enable_x64,
+         std::optional<xla::Layout> layout) -> nb::object {
         return xla::ValueOrThrow(PyArray::BatchedDevicePut(
             aval, sharding, std::move(xs), std::move(dst_devices), committed,
             force_copy, host_buffer_semantics,
-            enable_x64.has_value() ? *enable_x64 : GetEnableX64()));
+            enable_x64.has_value() ? *enable_x64 : GetEnableX64(),
+            std::move(layout)));
       },
       nb::arg("aval"), nb::arg("sharding"), nb::arg("xs"), nb::arg("devices"),
       nb::arg("committed") = true, nb::arg("force_copy") = false,
       nb::arg("host_buffer_semantics") =
           xla::PjRtClient::HostBufferSemantics::kImmutableZeroCopy,
-      nb::arg("enable_x64").none() = std::nullopt);
+      nb::arg("enable_x64").none() = std::nullopt,
+      nb::arg("layout").none() = std::nullopt);
   m.def(
       "reorder_shards",
       [](PyArray x, nb::object dst_sharding,

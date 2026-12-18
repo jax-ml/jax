@@ -27,7 +27,6 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import literals
-from jax._src import reduction_order as reduction_order_lib
 from jax._src.numpy.util import (
     _broadcast_to, ensure_arraylike,
     promote_dtypes_inexact, promote_dtypes_numeric, _where)
@@ -345,7 +344,7 @@ def sum(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
       a, axis=_ensure_optional_axes("jnp.sum", axis), dtype=dtype, out=out,
       keepdims=keepdims, initial=initial, where=where,
       promote_integers=promote_integers, out_sharding=out_sharding,
-      reduction_order=reduction_order_lib.normalize_order(reduction_order))
+      reduction_order=reduction_order)
 
 
 @api.jit(static_argnames=('axis', 'dtype', 'keepdims', 'promote_integers'), inline=api.Inline.JAX_EARLY)
@@ -527,7 +526,7 @@ def max(a: ArrayLike, axis: Axis = None, out: None = None,
       a, axis=_ensure_optional_axes("jnp.max", axis), out=out,
       keepdims=keepdims, initial=initial, where=where,
       out_sharding=out_sharding,
-      reduction_order=reduction_order_lib.normalize_order(reduction_order))
+      reduction_order=reduction_order)
 
 @api.jit(static_argnames=('axis', 'keepdims', 'dtype'), inline=api.Inline.JAX_EARLY)
 def _reduce_min(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
@@ -2750,6 +2749,11 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
   keepdim: list[int] | None = None
   if dtypes.issubdtype(a.dtype, np.complexfloating):
     raise ValueError("quantile does not support complex input, as the operation is poorly defined.")
+  if not dtypes.issubdtype(q.dtype, np.floating):
+    raise TypeError(
+        f"quantile requires q to be a floating-point value in the range [0, 1], "
+        f"got q with dtype {q.dtype}. If q is a percentile, use jnp.percentile "
+        "instead, or convert q to a floating-point array first.")
   if out_sharding is not None:
     red_axes = canonicalize_axis_tuple(axis, a.ndim)
     a = _unshard_axes(a, red_axes)

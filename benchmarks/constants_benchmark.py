@@ -84,7 +84,7 @@ def _bench_dispatch(state, num_bytes: int, embed: bool):
   f, _, x = _make_fn(num_bytes, embed)
   threshold = num_bytes if embed else 0
   with config.embedded_constants_max_bytes(threshold):
-    f(x).block_until_ready()
+    out = f(x).block_until_ready()
     while state:
       out = f(x)
     out.block_until_ready()

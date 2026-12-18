@@ -319,6 +319,21 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertArraysEqual(row, M_coo.row.astype(index_dtype))
     self.assertArraysEqual(col, M_coo.col.astype(index_dtype))
 
+  @parameterized.named_parameters(
+      {"testcase_name": "_csr", "fromdense": sparse.csr_fromdense},
+      {"testcase_name": "_coo", "fromdense": sparse.coo_fromdense},
+  )
+  @jtu.run_on_devices("gpu")
+  def test_fromdense_nse_too_small(self, fromdense):
+    M = jnp.ones((4, 4), dtype=np.float32)
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        r"number of nonzeros \(16\) exceeds nse \(2\)",
+    ):
+      jit(partial(fromdense, nse=2, index_dtype=np.int32))(
+          M
+      ).block_until_ready()
+
   @jtu.sample_product(
       shape=[(5, 8), (8, 5), (5, 5), (8, 8)],
       dtype=all_dtypes,

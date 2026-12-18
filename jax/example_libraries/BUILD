@@ -12,14 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//jaxlib:jax.bzl", "py_deps", "pytype_strict_library")
+load(
+    "//jaxlib:jax.bzl",
+    "py_deps",
+    "py_library",
+)
 
 package(
     default_applicable_licenses = [],
     default_visibility = ["//jax:internal"],
 )
 
-pytype_strict_library(
+py_library(
     name = "example_libraries",
     srcs = [
         "__init__.py",
@@ -27,7 +31,7 @@ pytype_strict_library(
     visibility = ["//jax:internal"],
 )
 
-pytype_strict_library(
+py_library(
     name = "stax",
     srcs = [
         "stax.py",
@@ -36,7 +40,7 @@ pytype_strict_library(
     deps = ["//jax"],
 )
 
-pytype_strict_library(
+py_library(
     name = "optimizers",
     srcs = [
         "optimizers.py",

@@ -16,7 +16,7 @@ load(
     "//jaxlib:jax.bzl",
     "jax_visibility",
     "py_deps",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -26,7 +26,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fuser",
     srcs = [
         "__init__.py",
@@ -42,7 +42,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "block_spec",
     srcs = [
         "block_spec.py",
@@ -52,19 +52,24 @@ pytype_strict_library(
     ] + jax_visibility("pallas/fuser/block_spec"),
     deps = [
         ":fuser_utils",
-        "//jax",
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:api_util",
+        "//jax/_src:checkify",
         "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:custom_derivatives",
+        "//jax/_src:flattree",
         "//jax/_src:hijax",
         "//jax/_src:lax",
+        "//jax/_src:mesh",
+        "//jax/_src:numpy",
         "//jax/_src:partial_eval",
         "//jax/_src:random",
+        "//jax/_src:sharding",
         "//jax/_src:source_info_util",
         "//jax/_src:traceback_util",
+        "//jax/_src:tree",
         "//jax/_src:tree_util",
         "//jax/_src:typing",
         "//jax/_src:util",
@@ -72,7 +77,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_fusion",
     srcs = [
         "custom_fusion_lib.py",
@@ -93,7 +98,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusible",
     srcs = [
         "fusible.py",
@@ -115,7 +120,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusion",
     srcs = [
         "fusion.py",
@@ -126,7 +131,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxpr_fusion",
     srcs = [
         "jaxpr_fusion.py",
@@ -156,7 +161,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fusible_dtype",
     srcs = [
         "fusible_dtype.py",
@@ -166,7 +171,6 @@ pytype_strict_library(
     ] + jax_visibility("pallas/fuser/fusible_dtype"),
     deps = [
         ":block_spec",
-        "//jax",
         "//jax/_src:api_util",
         "//jax/_src:config",
         "//jax/_src:core",
@@ -176,15 +180,17 @@ pytype_strict_library(
         "//jax/_src:hijax",
         "//jax/_src:lax",
         "//jax/_src:partial_eval",
+        "//jax/_src:partition_spec",
         "//jax/_src:shard_map",
         "//jax/_src:source_info_util",
         "//jax/_src:tree_util",
+        "//jax/_src:typing",
         "//jax/_src:util",
         "//jax/_src/pallas",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "custom_evaluate",
     srcs = ["custom_evaluate.py"],
     deps = [
@@ -195,7 +201,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fuser_utils",
     srcs = ["fuser_utils.py"],
     deps = [

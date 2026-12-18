@@ -24,6 +24,7 @@ import numpy as np
 from jax._src import config
 from jax._src import core
 from jax._src.core import typeof
+from jax._src import flattree as ft
 from jax._src import source_info_util
 from jax._src import linear_util as lu
 from jax._src.partition_spec import PartitionSpec as P
@@ -31,7 +32,7 @@ from jax._src import mesh as mesh_lib
 from jax._src.ad_util import Zero, SymbolicZero, add_jaxvals, add_jaxvals_p
 from jax._src.core import Trace, Tracer, TraceTag
 from jax._src.interpreters import partial_eval as pe
-from jax._src.tree_util import (tree_unflatten, tree_flatten, PyTreeDef)
+from jax._src.tree_util import tree_unflatten, tree_flatten
 from jax._src.typing import Array
 from jax._src.util import (unzip2, safe_map, safe_zip, split_list,
                            canonicalize_axis, moveaxis, memoize,
@@ -115,15 +116,6 @@ def unregister_vmappable(data_type: type) -> None:
 
 def is_vmappable(x: Any) -> bool:
   return type(x) in vmappables
-
-@lu.transformation_with_aux2
-def flatten_fun_for_vmap(f: Callable,
-                         store: lu.Store, in_tree: PyTreeDef, *args_flat):
-  py_args, py_kwargs = tree_unflatten(in_tree, args_flat)
-  ans = f(*py_args, **py_kwargs)
-  ans, out_tree = tree_flatten(ans, is_leaf=is_vmappable)
-  store.store(out_tree)
-  return ans
 
 
 ### Tracer
@@ -312,23 +304,20 @@ class BatchTrace(Trace):
                                     dict(subfuns=(fun, fwd, bwd), out_trees=out_trees, symbolic_zeros=symbolic_zeros))
     fst, out_dims = lu.merge_linear_aux(out_dims1, out_dims2)
     if not fst:
-      _, res_tree, input_fwds = out_trees()
-      num_res = res_tree.num_leaves - sum(f is not None for f in input_fwds)
-      _, out_dims = split_list(out_dims, [num_res])
+      _, out_dims = split_list(out_dims, [len(out_dims) - len(out_vals)])
     src = source_info_util.current()
     return [BatchTracer(self, v, d, src) for v, d in zip(out_vals, out_dims)]
 
 ### API for batching callables with vmappable inputs and outputs
 
-def batch(fun: lu.WrappedFun, axis_data,
+def batch(fun: Callable, axis_data,
           in_dims, out_dim_dests, sum_match=False,
-          transform_stack: bool = True) -> lu.WrappedFun:
+          transform_stack: bool = True) -> Callable:
   # we split up _batch_inner and _batch_outer for the leak checker
-  f = _batch_inner(fun, axis_data, out_dim_dests, sum_match)
-  return _batch_outer(f, axis_data, in_dims, transform_stack)
+  f = partial(_batch_inner, fun, axis_data, out_dim_dests, sum_match)
+  return partial(_batch_outer, f, in_dims, transform_stack)
 
-@lu.transformation2
-def _batch_outer(f, axis_data, in_dims, transform_stack, *in_vals):
+def _batch_outer(f, in_dims, transform_stack, *in_vals):
   tag = TraceTag()
   ctx = (source_info_util.transform_name_stack('vmap') if transform_stack
          else contextlib.nullcontext())
@@ -337,7 +326,6 @@ def _batch_outer(f, axis_data, in_dims, transform_stack, *in_vals):
   with core.ensure_no_leaks(trace): del trace
   return outs, out_dim_srcs
 
-@lu.transformation2
 def _batch_inner(f: Callable, axis_data, out_dim_dests, sum_match, tag, in_dims, *in_vals):
   in_dims = in_dims() if callable(in_dims) else in_dims
   with core.take_current_trace() as parent_trace:
@@ -402,10 +390,10 @@ def _batch_jaxpr2(
     axis_data,
     in_axes: tuple[int | NotMapped, ...],
   ) -> tuple[core.Jaxpr, tuple[int | NotMapped, ...]]:
-  f = lu.wrap_init(core.jaxpr_as_fun(closed_jaxpr),
-                   debug_info=closed_jaxpr.debug_info)
-  f, out_axes = _batch_jaxpr_inner(f, axis_data)
-  f = _batch_jaxpr_outer(f, axis_data, in_axes)
+  f = core.jaxpr_as_fun(closed_jaxpr)
+  def inner(tag, in_dims, *in_vals):
+    out_vals, out_axes = _batch_jaxpr_inner(f, axis_data, tag, in_dims, *in_vals)
+    return ft.flatten_list(out_vals).with_aux(out_axes)
   avals_in2 = []
   for aval, b in unsafe_zip(closed_jaxpr.in_avals, in_axes):
     if b is None:
@@ -419,8 +407,13 @@ def _batch_jaxpr2(
               varying=aval.mat.varying  | frozenset(axis_data.spmd_name))  # pyrefly: ignore[missing-attribute]
           aval = aval.update(manual_axis_type=mat)
       avals_in2.append(aval)
-  jaxpr_out, _, consts = pe.trace_to_jaxpr_dynamic(f, avals_in2)
-  return jaxpr_out.with_consts(consts), out_axes()
+  jaxpr_out, out_avals = pe.trace_to_jaxpr_nocache(
+      partial(_batch_jaxpr_outer, inner, in_axes),
+      ft.flatten_args(*avals_in2), closed_jaxpr.debug_info,
+      fun_returns_flat_tree=True)
+  jaxpr_out = jaxpr_out.replace(debug_info=closed_jaxpr.debug_info)
+  _, out_axes = out_avals.unpack_aux()
+  return jaxpr_out, out_axes
 
 def batch_jaxpr(closed_jaxpr, axis_data, in_batched, instantiate):
   inst = tuple(instantiate) if isinstance(instantiate, list) else instantiate
@@ -443,20 +436,25 @@ def batch_jaxpr_axes(closed_jaxpr, axis_data, in_axes, out_axes_dest):
 def _batch_jaxpr_axes(closed_jaxpr: core.Jaxpr,
                       axis_data: AxisData,
                       in_axes: Sequence[int], out_axes_dest: Sequence[int]):
-  f = lu.wrap_init(core.jaxpr_as_fun(closed_jaxpr),
-                   debug_info=closed_jaxpr.debug_info)
-  f, out_axes = _batch_jaxpr_inner(f, axis_data)
-  f, out_batched = _match_axes_jaxpr(f, axis_data, out_axes_dest, out_axes)
-  f = _batch_jaxpr_outer(f, axis_data, in_axes)
+  f = core.jaxpr_as_fun(closed_jaxpr)
+  def inner(tag, in_dims, *in_vals):
+    out_vals, out_axes = _batch_jaxpr_inner(f, axis_data, tag, in_dims, *in_vals)
+    out_vals, out_batched = _match_axes_jaxpr(
+        axis_data, out_axes_dest, out_axes, out_vals)
+    return ft.flatten_list(out_vals).with_aux(out_batched)
   avals_in = [core.unmapped_aval(axis_data.size, b, aval,
                                  axis_data.explicit_mesh_axis)
               if b is not None
               else aval for aval, b in unsafe_zip(closed_jaxpr.in_avals, in_axes)]
-  jaxpr_out, _, consts = pe.trace_to_jaxpr_dynamic(f, avals_in)
-  return jaxpr_out.with_consts(consts), out_batched()
+  jaxpr_out, out_avals = pe.trace_to_jaxpr_nocache(
+      partial(_batch_jaxpr_outer, inner, in_axes),
+      ft.flatten_args(*avals_in), closed_jaxpr.debug_info,
+      fun_returns_flat_tree=True)
+  jaxpr_out = jaxpr_out.replace(debug_info=closed_jaxpr.debug_info)
+  _, out_batched = out_avals.unpack_aux()
+  return jaxpr_out, out_batched
 
-@lu.transformation_with_aux2
-def _batch_jaxpr_inner(f, store, axis_data, tag, in_axes, *in_vals):
+def _batch_jaxpr_inner(f, axis_data, tag, in_axes, *in_vals):
   with core.take_current_trace() as parent_trace:
     trace = BatchTrace(parent_trace, tag, axis_data)
     in_tracers = [BatchTracer(trace, val, dim) if dim is not None else val
@@ -469,14 +467,9 @@ def _batch_jaxpr_inner(f, store, axis_data, tag, in_axes, *in_vals):
           core.add_explicit_mesh_axis_names(axis_data.explicit_mesh_axis)):
       outs = f(*in_tracers)
     out_vals, out_axes = unzip2(map(trace.to_batch_info, outs))
-  store.store(out_axes)
-  return out_vals
+  return out_vals, out_axes
 
-@lu.transformation_with_aux2
-def _match_axes_jaxpr(f, store, axis_data, out_axes_dest, out_axes, trace, in_axes,
-                      *in_vals):
-  out_vals = f(trace, in_axes, *in_vals)
-  out_axes = out_axes()
+def _match_axes_jaxpr(axis_data, out_axes_dest, out_axes, out_vals):
   out_axes_dest = [(None if src is None else 0)
                    if dst is zero_if_mapped else dst
                    for src, dst in unsafe_zip(out_axes, out_axes_dest)]
@@ -485,11 +478,9 @@ def _match_axes_jaxpr(f, store, axis_data, out_axes_dest, out_axes, trace, in_ax
     out_axes_dest = [out_axis_dest] * len(out_axes)
   out_vals = map(partial(matchaxis, axis_data), out_axes, out_axes_dest, out_vals)
   out_batched = [dst is not None for dst in out_axes_dest]
-  store.store(out_batched)
-  return out_vals
+  return out_vals, out_batched
 
-@lu.transformation2
-def _batch_jaxpr_outer(f, axis_data, in_dims, *in_vals):
+def _batch_jaxpr_outer(f, in_dims, *in_vals):
   in_dims = in_dims() if callable(in_dims) else in_dims
   in_dims = [canonicalize_axis(ax, np.ndim(x)) if isinstance(ax, int)
              else ax for x, ax in unsafe_zip(in_vals, in_dims)]  # pyrefly#2385

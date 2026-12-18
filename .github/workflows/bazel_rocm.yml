@@ -116,11 +116,7 @@ on:
         required: false
         default: ""
         type: string
-# Do not set workflow-level `permissions: {}` here: callers that download
-# prebuilt ROCm wheels from S3 (`wheel_tests_continuous.yml` and
-# `wheel_tests_nightly_release.yml`) pass `id-token: write` for AWS OIDC, while
-# callers that do not touch S3 (`bazel_rocm_presubmit.yml` and
-# `run-bazel-test-rocm-pypi`) pass `permissions: {}` or `contents: read`.
+permissions: {}
 jobs:
   run-tests:
     defaults:
@@ -167,12 +163,6 @@ jobs:
             fi
           fi
           rocminfo
-      - name: Configure AWS Credentials
-        if: inputs.build_jaxlib == 'false' && inputs.jaxlib-version == 'head'
-        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
-        with:
-          role-to-assume: arn:aws:iam::661452401056:role/jax-ci-amd-s3-oidc
-          aws-region: us-east-1
       # Get the JAX/Jaxlib/Plugin/PJRT wheels from their respective
       # sources when not building.
       - name: Download JAX/Jaxlib/Plugin/PJRT wheels
@@ -200,13 +190,66 @@ jobs:
         run: |
           IMAGE="ghcr.io/rocm/jax-base-ubu24.${ROCM_TAG}"
           REPO="rocm/jax-base-ubu24.${ROCM_TAG}"
-          TOKEN=$(curl -sf "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO}:pull" | \
+          CURL_RETRY_FLAGS=(--retry 5 --retry-all-errors --connect-timeout 15 --max-time 60)
+          ACCEPT_HEADERS="application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json"
+          TOKEN_JSON=$(curl -fsS "${CURL_RETRY_FLAGS[@]}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO}:pull")
+          TOKEN=$(printf '%s' "${TOKEN_JSON}" | \
             python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
           echo "::add-mask::${TOKEN}"
-          DIGEST=$(curl -sfI "https://ghcr.io/v2/${REPO}/manifests/latest" \
+          HEADERS_FILE=$(mktemp)
+          MANIFEST_FILE=$(mktemp)
+          trap 'rm -f "${HEADERS_FILE}" "${MANIFEST_FILE}"' EXIT
+          curl -fsS "${CURL_RETRY_FLAGS[@]}" \
+            -D "${HEADERS_FILE}" \
+            -o "${MANIFEST_FILE}" \
+            "https://ghcr.io/v2/${REPO}/manifests/latest" \
             -H "Authorization: Bearer ${TOKEN}" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" | \
-            grep -i docker-content-digest | awk '{print $2}' | tr -d '\r\n')
+            -H "Accept: ${ACCEPT_HEADERS}"
+          if ! DIGEST=$(python3 - "${HEADERS_FILE}" "${MANIFEST_FILE}" <<'EOF'
+          import json
+          import platform
+          import sys
+
+          headers_path, manifest_path = sys.argv[1], sys.argv[2]
+          header_digest = ""
+          with open(headers_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+              name, sep, value = line.partition(":")
+              if sep and name.strip().lower() == "docker-content-digest":
+                header_digest = value.strip()
+
+          with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+
+          manifests = manifest.get("manifests")
+          if isinstance(manifests, list):
+            arch = {
+                "x86_64": "amd64",
+                "aarch64": "arm64",
+                "arm64": "arm64",
+            }.get(platform.machine(), "amd64")
+            for entry in manifests:
+              ann = entry.get("annotations") or {}
+              if ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                continue
+              plat = entry.get("platform") or {}
+              if plat.get("os") == "linux" and plat.get("architecture") == arch:
+                if entry.get("digest"):
+                  print(entry["digest"])
+                  sys.exit(0)
+
+          if header_digest:
+            print(header_digest)
+            sys.exit(0)
+
+          sys.exit(1)
+          EOF
+          ) || [[ -z "${DIGEST}" ]]; then
+            echo "::error::Failed to resolve manifest digest for ${IMAGE}:latest" >&2
+            cat "${HEADERS_FILE}" >&2
+            exit 1
+          fi
           echo "RBE image: ${IMAGE}@${DIGEST}"
           echo "rbe_image=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
       - name: "Bazel ROCm tests with build_jax=${{ inputs.build_jax }}, build_jaxlib=${{ inputs.build_jaxlib }}"
@@ -226,6 +269,6 @@ jobs:
             --//jax:build_jaxlib="${BUILD_JAXLIB}" \
             --//jax:build_jax="${BUILD_JAX}" \
             --repo_env=HERMETIC_PYTHON_VERSION="${PYTHON}" \
-            --action_env=JAX_ENABLE_X64="${ENABLE_X64}" \
+            --test_env=JAX_ENABLE_X64="${ENABLE_X64}" \
             --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${RBE_IMAGE}" \
             "${JAXCI_ROCM_LOCK_FLAG:-}"

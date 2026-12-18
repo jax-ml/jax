@@ -1245,6 +1245,14 @@ class CheckifyTransformTests(jtu.JaxTestCase):
     self.assertIsNone(err.get())
     self.assertAllClose(res, 4.0)
 
+  def test_composite_not_implemented(self):
+    def f(x):
+      return jax.lax.composite(lambda y: y + 1.0, name="test.add_one")(x)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Checkify rule for 'composite' not implemented"):
+      checkify.checkify(f)(jnp.array(1.0))
+
 
 @jtu.with_config(jax_check_tracer_leaks=True)
 class AssertPrimitiveTests(jtu.JaxTestCase):

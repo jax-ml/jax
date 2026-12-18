@@ -16,9 +16,13 @@ from collections.abc import Callable
 import dataclasses
 import enum
 from typing import Any, Literal
+import warnings
 
 from jax._src import callback
+from jax._src.typing import DeprecatedArg
 import numpy as np
+
+_DEPRECATED_ARG = DeprecatedArg()
 
 
 class LoggingMode(enum.Flag):
@@ -133,7 +137,7 @@ class InterpretParams(SharedInterpretParams):
 
   To run a kernel under TPU interpret mode, pass an instance of
   ``InterpretParams`` as an argument for the ``interpret`` parameter of
-  :func:`jax.experimental.pallas.pallas_call` or
+  :func:`jax.pallas.pallas_call` or
   :func:`jax.experimental.pallas.core_map`.
 
   NOTE: If an exception is raised while interpreting a kernel, you must call
@@ -158,12 +162,7 @@ class InterpretParams(SharedInterpretParams):
       along grid dimensions with 'parallel' semantics and - the mapping of grid
       points to local (i.e. per-device) cores.
       Default: None.
-    allow_hbm_allocation_in_run_scoped: If `True`, allows the allocation of HBM
-      buffers (which are then shared across the cores in a device) in
-      `run_scoped`. While this behavior can be enabled in the interpreter,
-      allocating HBM buffers with `run_scoped` is not supported when executing
-      Pallas kernels on a real TPU.
-      Default: `False`.
+    allow_hbm_allocation_in_run_scoped: Deprecated and ignored.
     buffer_bounds: If "padded", reads and writes of a buffer are only considered
       out-of-bounds when they go beyond the 'padded shape' of a buffer. The
       amount of padding is determined by the TPU device kind that is being
@@ -177,6 +176,14 @@ class InterpretParams(SharedInterpretParams):
       and writes are considered out-of-bounds when outside of the buffer's
       logical shape.
       Default: "logical".
+    exact_dma_clock_slots: If set (and `detect_races` is True), every DMA gets
+      its own entry in the race detector's vector clocks, so that the race
+      detector does not miss races because of DMAs sharing an entry. The vector
+      clocks then have `number of devices * num_cores_per_device +
+      exact_dma_clock_slots` entries. Starting more DMAs than
+      `exact_dma_clock_slots` raises a `RuntimeError`. Cannot be set together
+      with `vector_clock_size`, and is ignored when `detect_races` is False.
+      Default: None.
   """
   # TODO(nrink): Add an attribute for specifying the TPU device kind.
 
@@ -185,8 +192,46 @@ class InterpretParams(SharedInterpretParams):
   grid_point_recorder: (
       Callable[[Any, tuple[np.int32, ...], np.int32], Any] | None
   ) = None
-  allow_hbm_allocation_in_run_scoped: bool = False
+  allow_hbm_allocation_in_run_scoped: bool | DeprecatedArg = _DEPRECATED_ARG
   buffer_bounds: Literal["logical", "padded"] = "logical"
+  exact_dma_clock_slots: int | None = None
+
+  def __post_init__(self):
+    super().__post_init__()
+    if not isinstance(self.allow_hbm_allocation_in_run_scoped, DeprecatedArg):
+      # Deprecation added 2026 Dec 14
+      warnings.warn(
+          "InterpretParams.allow_hbm_allocation_in_run_scoped is deprecated"
+          " and ignored; it will be removed in a future release.",
+          category=DeprecationWarning,
+          stacklevel=3,
+      )
+      object.__setattr__(
+          self, "allow_hbm_allocation_in_run_scoped", _DEPRECATED_ARG
+      )
+    if self.exact_dma_clock_slots is not None:
+      if isinstance(self.exact_dma_clock_slots, bool):
+        raise TypeError(
+            "exact_dma_clock_slots must be an int or None, not a bool; got"
+            f" {self.exact_dma_clock_slots}."
+        )
+      if self.exact_dma_clock_slots < 1:
+        raise ValueError(
+            "exact_dma_clock_slots must be at least 1, but got"
+            f" {self.exact_dma_clock_slots}."
+        )
+      if self.vector_clock_size is not None:
+        raise ValueError(
+            "exact_dma_clock_slots and vector_clock_size cannot both be set,"
+            " since exact_dma_clock_slots determines the vector clock size."
+        )
+
+  def get_vector_clock_size(self, num_devices) -> int:
+    if self.exact_dma_clock_slots is not None:
+      return (
+          num_devices * self.num_cores_or_threads + self.exact_dma_clock_slots
+      )
+    return super().get_vector_clock_size(num_devices)
 
   @property
   def num_cores_per_device(self) -> int:

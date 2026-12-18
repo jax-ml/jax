@@ -20,6 +20,7 @@ from typing import overload, Literal
 from jax._src import api
 from jax._src import config
 from jax._src import custom_derivatives
+from jax._src import dtypes
 from jax._src.lax import lax
 from jax._src import numpy as jnp
 from jax._src.numpy import reductions
@@ -135,13 +136,13 @@ def _logsumexp_impl(
     exp_a = lax.mul(exp_a, b_arr)
   sumexp = exp_a.sum(axis=dims, keepdims=keepdims, where=where)
   sign = lax.sign(sumexp)
-  if return_sign or not np.issubdtype(a_arr.dtype, np.complexfloating):
+  if return_sign or not dtypes.issubdtype(a_arr.dtype, np.complexfloating):
     sumexp = abs(sumexp)
   out = lax.add(lax.log(sumexp), amax.astype(sumexp.dtype))
 
   if return_sign:
     return (out, sign)
-  if b is not None and not np.issubdtype(out.dtype, np.complexfloating):
+  if b is not None and not dtypes.issubdtype(out.dtype, np.complexfloating):
     with config.debug_nans(False):
       out = jnp.where(sign < 0, jnp.array(np.nan, dtype=out.dtype), out)
   return out
@@ -151,7 +152,7 @@ def _logsumexp_impl(
 def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
   a, b, where = primals
   a_dot, b_dot, _ = tangents
-  if b is None and not np.issubdtype(jnp.asarray(a).dtype, np.complexfloating):
+  if b is None and not dtypes.issubdtype(jnp.asarray(a).dtype, np.complexfloating):
     primal_out = _logsumexp_impl(a, axis, b, keepdims, return_sign, where)
     s = softmax(a, axis=axis, where=where)
     tangent_out = reductions.sum(s * a_dot, axis=axis, keepdims=keepdims)

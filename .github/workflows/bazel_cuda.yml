@@ -146,7 +146,14 @@ jobs:
           halt-dispatch-input: ${{ inputs.halt-for-connection }}
       - name: "Bazel CUDA tests with build_jax=${{ inputs.build_jax }}, build_jaxlib=${{ inputs.build_jaxlib }}"
         timeout-minutes: 90
-        run: ${{ ((inputs.run_tests_with_rbe == 'true') && './ci/run_bazel_test_cuda_rbe.sh') || './ci/run_bazel_test_cuda_non_rbe.sh' }}
+        env:
+          RUN_TESTS_WITH_RBE: ${{ inputs.run_tests_with_rbe }}
+        run: |
+          if [[ "${RUN_TESTS_WITH_RBE}" == "true" ]]; then
+            ./ci/run_bazel_test_cuda_rbe.sh
+          else
+            ./ci/run_bazel_test_cuda_non_rbe.sh
+          fi
       - name: Upload test artifacts
         if: always() && !cancelled()
         continue-on-error: true

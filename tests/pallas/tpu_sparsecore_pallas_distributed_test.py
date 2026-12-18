@@ -19,12 +19,12 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import numpy as np
 
 
@@ -375,6 +375,107 @@ class DistributedMpmdTest(parameterized.TestCase):
     )
     y, y_ = jax.block_until_ready(f(x))
     np.testing.assert_array_equal(y, y_)
+
+
+_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC = '0.0.55'
+
+
+@jtu.thread_unsafe_test_class()
+class MixedTcScRemoteDMATest(parameterized.TestCase):
+  _SPEC = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 2:
+      self.skipTest('Only >=2 devices are supported.')
+    if not jtu.is_device_tpu() or pltpu.get_tpu_info().sparse_core is None:
+      self.skipTest('SparseCore not supported on this device')
+    if pltpu.get_tpu_info().is_megacore:
+      self.skipTest('Mixed TC+SC MPMD is not supported in Megacore mode.')
+    if not jtu.is_libtpu_at_least(_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC):
+      self.skipTest(
+          'Mixed TC+SC MPMD requires libtpu >='
+          f' {_MIN_LIBTPU_VERSION_FOR_MIXED_TC_SC}'
+      )
+    self.tc_mesh = pltpu.TensorCoreMesh(axis_name='tc', num_cores=1)
+    self.scs_mesh = plsc.ScalarSubcoreMesh(axis_name='sc', num_cores=1)
+
+  def _make_sharded(self, body):
+    mesh = jax.sharding.Mesh(jax.devices(), axis_names='x')
+    x = jnp.arange(
+        jax.device_count() * math.prod(self._SPEC.shape), dtype=jnp.int32
+    ).reshape((-1, self._SPEC.shape[-1]))
+    return jax.jit(jax.shard_map(
+        body, mesh=mesh, in_specs=jax.P('x'), out_specs=jax.P('x'),
+        check_vma=False,
+    )), x
+
+  def test_scs_barrier_and_tc_remote_copy(self):
+    def scs_fn(x_ref, tc_sem, send_sem, recv_sem, out_ref):
+      del x_ref, send_sem, recv_sem, out_ref
+      barrier_sem = pltpu.get_barrier_semaphore()
+      prev_device = (lax.axis_index('x') - 1) % lax.axis_size('x')
+      pl.semaphore_signal(barrier_sem, device_id={'x': prev_device})
+      pl.semaphore_wait(barrier_sem, 1)
+      pl.semaphore_signal(tc_sem, 1, device_id={'tc': jnp.int32(0)})
+
+    def tc_fn(x_ref, tc_sem, send_sem, recv_sem, out_ref):
+      pl.semaphore_wait(tc_sem, 1)
+      next_device = (lax.axis_index('x') + 1) % lax.axis_size('x')
+      pltpu.async_remote_copy(
+          x_ref, out_ref, send_sem, recv_sem, device_id={'x': next_device}
+      ).wait()
+
+    def body(x):
+      tc_dma_sem = pltpu.SemaphoreType.DMA(()) @ self.tc_mesh
+      return pl.kernel(
+          [tc_fn, scs_fn],
+          mesh=[self.tc_mesh, self.scs_mesh],
+          out_type=self._SPEC,
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+      )(
+          x,
+          pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ self.tc_mesh),
+          pl.empty_ref_like(tc_dma_sem),
+          pl.empty_ref_like(tc_dma_sem),
+      )
+
+    fn, x = self._make_sharded(body)
+    for values in (x, x + 100):
+      np.testing.assert_array_equal(fn(values), jnp.roll(values, 8, axis=0))
+
+  def test_cross_chip_sc_to_tc_vmem_remote_copy(self):
+    def next_device_id():
+      next_device = (lax.axis_index('x') + 1) % lax.axis_size('x')
+      return {'x': next_device, 'tc': jnp.int32(0)}
+
+    def scs_fn(x_ref, shared_ref, send_sem, recv_sem, out_ref):
+      del out_ref
+      pltpu.async_remote_copy(
+          x_ref, shared_ref, send_sem, recv_sem, device_id=next_device_id()
+      ).wait_send()
+
+    def tc_fn(x_ref, shared_ref, send_sem, recv_sem, out_ref):
+      pltpu.make_async_remote_copy(
+          x_ref, shared_ref, send_sem, recv_sem, device_id=next_device_id()
+      ).wait_recv()
+      shared_ref[...] += 1
+      pltpu.sync_copy(shared_ref, out_ref)
+
+    def body(x):
+      return pl.kernel(
+          [tc_fn, scs_fn],
+          mesh=[self.tc_mesh, self.scs_mesh],
+          out_type=self._SPEC,
+      )(
+          x,
+          jax.empty_ref(self._SPEC, pltpu.VMEM @ self.tc_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ self.scs_mesh),
+          pl.empty_ref_like(pltpu.SemaphoreType.DMA(()) @ self.tc_mesh),
+      )
+
+    fn, x = self._make_sharded(body)
+    np.testing.assert_array_equal(fn(x), jnp.roll(x, 8, axis=0) + 1)
 
 
 if __name__ == '__main__':

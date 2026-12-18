@@ -27,11 +27,11 @@ from jax._src.state.primitives import (
     unpin,
     with_memory_space_constraint_p,
 )
+from jax import pallas as pl
 from jax._src.state.types import AbstractRef
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import numpy as np
 
 

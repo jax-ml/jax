@@ -1670,7 +1670,7 @@ def expm_frechet(A: ArrayLike, E: ArrayLike, *, method: str | None = None,
   del method  # unused
   A_arr = jnp.asarray(A)
   E_arr = jnp.asarray(E)
-  if A_arr.ndim < 2 or A_arr.shape[-2] != A_arr.shape[1]:
+  if A_arr.ndim < 2 or A_arr.shape[-2] != A_arr.shape[-1]:
     raise ValueError(f'expected A to be a (batched) square matrix, got A.shape={A_arr.shape}')
   if E_arr.ndim < 2 or E_arr.shape[-2] != E_arr.shape[-1]:
     raise ValueError(f'expected E to be a (batched) square matrix, got E.shape={E_arr.shape}')

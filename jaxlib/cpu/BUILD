@@ -58,6 +58,7 @@ cc_library(
     name = "lapack_kernels_using_lapack",
     srcs = ["lapack_kernels_using_lapack.cc"],
     # compatible with libtpu
+    copts = ["-DJAX_LAPACK_ILP64"],
     deps = [
         ":lapack_kernels",
         "@lapack",

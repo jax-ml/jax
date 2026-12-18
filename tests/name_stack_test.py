@@ -19,7 +19,7 @@ from jax import api_util
 from jax import lax
 import jax.numpy as jnp
 from jax._src import core
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
 
@@ -88,9 +88,10 @@ class NameStackTest(jtu.JaxTestCase):
       @jax.named_scope('bar')
       def _f(x):
         return [x + 1]
-      sub = lu.wrap_init(
-        _f, debug_info=api_util.debug_info("test", _f, (0,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      dbg = api_util.debug_info("test", _f, (0,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          _f, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.eval_jaxpr_p.bind(*consts, x, call_jaxpr=jaxpr)[0]
 
     jaxpr = jax.make_jaxpr(f)(2)

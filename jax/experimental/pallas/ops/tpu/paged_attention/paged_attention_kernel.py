@@ -20,10 +20,10 @@ from typing import Literal
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
 from jax.experimental.pallas.ops.tpu.paged_attention import quantization_utils
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 

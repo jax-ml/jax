@@ -19,6 +19,7 @@ Subpackages
    jax.dlpack
    jax.distributed
    jax.dtypes
+   jax.executor
    jax.ffi
    jax.flatten_util
    jax.image

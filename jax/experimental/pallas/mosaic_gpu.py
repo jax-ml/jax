@@ -22,8 +22,10 @@ These APIs are highly unstable and can change weekly. Use at your own risk.
 
 from jax.pallas.mosaic_gpu import *  # noqa: F403
 
+import jax.pallas.mosaic_gpu as _mosaic_gpu
 
 _deprecations = {
+    **_mosaic_gpu._deprecations,
     # Finalized in JAX v0.12.1
     # TODO(allanrenucci): remove for JAX v0.13.0.
     "transpose_ref": (
@@ -35,10 +37,13 @@ _deprecations = {
         None,
     ),
 }
+del _mosaic_gpu
 
 import typing
 
-if not typing.TYPE_CHECKING:
+if typing.TYPE_CHECKING:
+  from jax.pallas.mosaic_gpu import RefUnion as RefUnion
+else:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
 
   __getattr__ = _deprecation_getattr(__name__, _deprecations)

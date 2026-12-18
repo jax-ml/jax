@@ -26,6 +26,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax import random
 from jax._src import checkify
 from jax._src import config
@@ -34,8 +35,8 @@ from jax._src import dtypes
 from jax._src import hijax
 from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
+from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
 import jax.numpy as jnp
 import numpy as np
@@ -43,8 +44,8 @@ import numpy as np
 os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.5"
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
-  from jax.experimental.pallas import mosaic_gpu as plmgpu
+  from jax.pallas import mosaic_gpu as plmgpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
   plmgpu = None
@@ -746,8 +747,34 @@ class PallasCallTest(ptu.PallasTPUTest):
       ("bfloat16", jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
   )
   def test_dot_precision(self, dtype, precision):
-    if not jtu.test_device_matches(["gpu"]):
-      self.skipTest("`DotAlgorithmPreset` only supported on GPU.")
+    if not jtu.test_device_matches(["gpu", "tpu"]):
+      self.skipTest("`DotAlgorithmPreset` only supported on GPU and TPU.")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and dtype == "bfloat16"
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest("bf16 matmul operands require TPU v4 or newer.")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and isinstance(precision, jax.lax.DotAlgorithmPreset)
+        and precision
+        not in (
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+            jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+        )
+    ):
+      self.skipTest(f"{precision} is not supported on TPU.")
+    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    if (
+        jtu.test_device_matches(["tpu"])
+        and precision == jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9
+        and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"))
+    ):
+      self.skipTest(
+          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
+      )
 
     @functools.partial(
         self.pallas_call,
@@ -3149,6 +3176,17 @@ class PallasDeviceIdTest(jtu.JaxTestCase):
 
     with self.assertRaises(ValueError):
       pallas_primitives.canonicalize_device_id({"x": 0, ("x",): 1})
+
+  def test_abstract_ref_union_update_preserves_leaf_kinds(self):
+    from jax._src import core
+    from jax._src.pallas import core as pallas_core
+
+    sa = core.ShapedArray((4,), jnp.float32)
+    a = jax.ref.AbstractRef(sa, kind=core.RefKind(grad=False))
+    b = jax.ref.AbstractRef(sa)
+    union = pallas_core.AbstractRefUnion(((a,), (b,)))
+    self.assertEqual(union.update(), union)
+    self.assertEqual(union.update_weak_type(False), union)
 
 
 if __name__ == "__main__":

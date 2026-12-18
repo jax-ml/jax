@@ -588,7 +588,7 @@ UNIQUE_SIZE_HINT = (
 @api.jit(static_argnames=['axis', 'equal_nan'])
 def _unique_sorted_mask(ar: Array, axis: int, equal_nan: bool) -> tuple[Array, Array, Array]:
   aux = moveaxis(ar, axis, 0)
-  if np.issubdtype(aux.dtype, np.complexfloating):
+  if dtypes.issubdtype(aux.dtype, np.complexfloating):
     # Work around issue in sorting of complex numbers with Nan only in the
     # imaginary component. This can be removed if sorting in this situation
     # is fixed to match numpy.

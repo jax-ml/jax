@@ -19,12 +19,12 @@ os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.5"
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax import random
 from jax._src import config
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
 

@@ -106,8 +106,8 @@ common_bazel_test_args=(
   "--test_env=XLA_PYTHON_CLIENT_ALLOCATOR=platform"
   "--test_env=TF_CPP_MIN_LOG_LEVEL=0"
   "--test_env=JAX_SKIP_SLOW_TESTS=true"
-  "--action_env=JAX_ENABLE_X64=$JAXCI_ENABLE_X64"
-  "--action_env=NCCL_DEBUG=WARN"
+  "--test_env=JAX_ENABLE_X64=$JAXCI_ENABLE_X64"
+  "--test_env=NCCL_DEBUG=WARN"
   --color=yes
   --config=cuda_libraries_from_stubs
   --config=hermetic_cuda_umd

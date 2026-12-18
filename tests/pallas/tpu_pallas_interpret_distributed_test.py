@@ -19,16 +19,18 @@ contains only tests that use shard_map.
 """
 
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import shard_map
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as interpret_lib
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 jax.config.parse_flags_with_absl()
@@ -706,7 +708,7 @@ class InterpretDistributedTest(jtu.JaxTestCase):
     mesh = jtu.create_mesh((num_devices,), ('x',))
     sharding = jax.sharding.NamedSharding(mesh, partition)
 
-    jax.set_mesh(mesh)
+    self.enter_context(jax.set_mesh(mesh))
 
     def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
       """Performs a barrier with neighbors on the global barrier semaphore.
@@ -1307,6 +1309,243 @@ class InterpretDistributedTest(jtu.JaxTestCase):
       res = sharded_run(in_arr)
       expected = jnp.arange(num_devices, dtype=jnp.int32) * 2
       np.testing.assert_array_equal(res, expected)
+
+  def test_semaphore_wait_uninitialized_clock_no_assertion_error(self):
+    """Verifies that waiting on semaphore with count >= value when clock is None doesn't raise AssertionError."""
+    num_devices = jax.device_count()
+    if num_devices < 2:
+      self.skipTest("requires at least 2 devices")
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def body_fn(x_ref, out_ref, sem_wait, sem_sig):
+      out_ref[...] = x_ref[...]
+      my_id = lax.axis_index("x")
+      peer = lax.rem(my_id + 1, jnp.int32(num_devices))
+      pl.semaphore_signal(sem_sig, 1, device_id=(peer,))
+      pl.semaphore_wait(sem_wait, 0)
+      pl.semaphore_wait(sem_sig, 1)
+
+    pallas_fn = pl.pallas_call(
+        body_fn,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.REGULAR],
+        interpret=pltpu.InterpretParams(
+            detect_races=True,
+        ),
+    )
+    src = jnp.zeros((8, 128 * num_devices), dtype=jnp.float32)
+    sharded_fn = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    res = sharded_fn(src)
+    res.block_until_ready()
+
+  def test_tagged_barrier_semaphore(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+    src = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices)
+    )
+
+    def tagged_kernel(x_ref, o_ref):
+      my_id = lax.axis_index("x")
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      bar = pltpu.get_barrier_semaphore("barrier_tag")
+      pl.semaphore_signal(bar, 1, device_id=(right,))
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = x_ref[...]
+
+    pallas_fn = pl.pallas_call(
+        tagged_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    sharded = jax.jit(
+        shard_map.shard_map(
+            pallas_fn,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    np.testing.assert_array_equal(sharded(src), src)
+
+  def test_exact_dma_clock_slots_counted_across_devices(self):
+    num_devices = jax.device_count()
+    mesh = jtu.create_mesh((num_devices,), ("x",))
+
+    def kernel(x_ref, o_ref, send_sem, recv_sem):
+      my_id = lax.axis_index("x")
+      right = lax.rem(my_id + 1, jnp.int32(num_devices))
+      pltpu.async_remote_copy(
+          src_ref=x_ref,
+          dst_ref=o_ref,
+          send_sem=send_sem,
+          recv_sem=recv_sem,
+          device_id=(right,),
+      ).wait()
+
+    x = jnp.arange(8 * 128 * num_devices, dtype=jnp.float32).reshape(
+        (8, 128 * num_devices))
+
+    def run(exact_dma_clock_slots):
+      return jax.jit(
+          shard_map.shard_map(
+              pl.pallas_call(
+                  kernel,
+                  out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+                  in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+                  out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                  scratch_shapes=[pltpu.SemaphoreType.DMA] * 2,
+                  interpret=pltpu.InterpretParams(
+                      detect_races=True,
+                      exact_dma_clock_slots=exact_dma_clock_slots)),
+              mesh=mesh,
+              in_specs=P(None, "x"),
+              out_specs=P(None, "x"),
+              check_vma=False)
+      )(x)
+
+    np.testing.assert_array_equal(run(num_devices), np.roll(x, 128, axis=1))
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        f"exact_dma_clock_slots={num_devices - 1} exhausted",
+    ):
+      jax.block_until_ready(run(num_devices - 1))
+    pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.named_parameters(
+      ("local_dma", "local_dma", False),
+      ("remote_dma", "remote_dma", True),
+      ("remote_dma_in_when", "remote_dma_in_when", True),
+      ("remote_dma_in_loop", "remote_dma_in_loop", True),
+      ("remote_signal", "remote_signal", True),
+      (
+          "collective_id",
+          "self_remote_dma",
+          False,
+          pltpu.CompilerParams(
+              collective_id=0, allow_collective_id_without_custom_barrier=True
+          ),
+      ),
+      ("tagged_barrier_semaphore", "tagged_remote_signal", False),
+      (
+          "skip_device_barrier",
+          "self_remote_dma",
+          False,
+          pltpu.CompilerParams(skip_device_barrier=True),
+      ),
+      ("core_signal", "core_signal", False),
+      ("core_axis_device_id_signal", "core_axis_device_id_signal", True),
+  )
+  def test_entry_barrier_only_for_communicating_kernels(
+      self, kind, expect_barrier, compiler_params=None
+  ):
+    pltpu.reset_tpu_interpret_mode_state()
+    peer = lambda: 1 - lax.axis_index("x")
+
+    def kernel(x_ref, o_ref, s1, s2):
+      if kind == "local_dma":
+        pltpu.async_copy(x_ref, o_ref, s1).wait()
+      elif kind in ("remote_dma", "self_remote_dma"):
+        target = peer() if kind == "remote_dma" else lax.axis_index("x")
+        pltpu.async_remote_copy(
+            x_ref, o_ref, s1, s2, device_id=(target,)
+        ).wait()
+      elif kind == "remote_dma_in_when":
+        @pl.when(lax.axis_index("x") == 0)
+        def _():
+          pltpu.async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait_send()
+        @pl.when(lax.axis_index("x") == 1)
+        def _():
+          pltpu.make_async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait_recv()
+      elif kind == "remote_dma_in_loop":
+        @pl.loop(0, 1)
+        def _(_):
+          pltpu.async_remote_copy(
+              x_ref, o_ref, s1, s2, device_id=(peer(),)
+          ).wait()
+      elif kind == "remote_signal":
+        pl.semaphore_signal(s1, 1, device_id={"x": peer()})
+        pl.semaphore_wait(s1, 1)
+      elif kind == "tagged_remote_signal":
+        bar = pltpu.get_barrier_semaphore(tag="test_entry_barrier")
+        pl.semaphore_signal(bar, 1, device_id={"x": peer()}, core_index=0)
+        pl.semaphore_wait(bar, 1)
+      elif kind == "core_signal":
+        pl.semaphore_signal(s1, 1, core_index=1 - lax.axis_index("core"))
+        pl.semaphore_wait(s1, 1)
+      elif kind == "core_axis_device_id_signal":
+        pl.semaphore_signal(
+            s1, 1, device_id={"core": 1 - lax.axis_index("core")}
+        )
+        pl.semaphore_wait(s1, 1)
+      else:
+        raise ValueError(f"Unknown kernel kind: {kind}")
+
+    sem_type = (
+        pltpu.SemaphoreType.DMA if "dma" in kind else pltpu.SemaphoreType.REGULAR
+    )
+    interpret = pltpu.InterpretParams(detect_races=True)
+    out = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    if kind.startswith("core_"):
+      call = pl.kernel(
+          kernel,
+          mesh=pltpu.TensorCoreMesh(axis_name="core", num_cores=2),
+          out_type=out,
+          scratch_types=[sem_type(())] * 2,
+          compiler_params=compiler_params,
+          interpret=interpret,
+      )
+    else:
+      vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+      call = pl.pallas_call(
+          kernel,
+          in_specs=[vmem],
+          out_specs=vmem,
+          out_shape=out,
+          scratch_shapes=[sem_type] * 2,
+          compiler_params=compiler_params,
+          interpret=interpret,
+      )
+
+    barrier = interpret_lib._barrier
+    calls = []
+
+    def counting_barrier(token, device_id):
+      calls.append(int(device_id))
+      return barrier(token, device_id)
+
+    mesh = jax.sharding.Mesh(jax.devices()[:2], ("x",))
+    fn = jax.jit(
+        shard_map.shard_map(
+            call,
+            mesh=mesh,
+            in_specs=P(None, "x"),
+            out_specs=P(None, "x"),
+            check_vma=False,
+        )
+    )
+    x = jnp.arange(8 * 256, dtype=jnp.float32).reshape((8, 256))
+    with mock.patch.object(interpret_lib, "_barrier", counting_barrier):
+      jax.block_until_ready(fn(x))
+    self.assertCountEqual(calls, [0, 1] if expect_barrier else [])
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

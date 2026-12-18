@@ -41,6 +41,7 @@ limitations under the License.
 #include "jaxlib/py_user_context.h"
 #include "jaxlib/traceback.h"
 #include "xla/future.h"
+#include "xla/layout.h"
 #include "xla/pjrt/exceptions.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_layout.h"
@@ -318,7 +319,7 @@ class PyArray : public nanobind::object {
       absl::Span<const PyDevice* const> dst_devices, bool committed,
       bool force_copy,
       xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-      bool jax_enable_x64);
+      bool jax_enable_x64, std::optional<xla::Layout> layout);
 
   static absl::StatusOr<PyArray> ReorderShards(
       PyArray x, nanobind::object dst_sharding,

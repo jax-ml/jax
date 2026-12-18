@@ -83,8 +83,8 @@ bazel_args=(
   --local_test_jobs="${local_test_jobs}"
   --test_env=TF_CPP_MIN_LOG_LEVEL=0
   --test_env=JAX_SKIP_SLOW_TESTS=true
-  --action_env=JAX_ENABLE_X64=1
-  --action_env=NCCL_DEBUG=WARN
+  --test_env=JAX_ENABLE_X64=1
+  --test_env=NCCL_DEBUG=WARN
   --flaky_test_attempts=1
   --color=yes
 )

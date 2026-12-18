@@ -456,6 +456,7 @@ cc_test(
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
+        "@xla//xla/pjrt/se:stream_executor_executable",
         "@xla//xla/service:gpu_plugin",
         "@xla//xla/stream_executor/cuda:all_runtime",
         "@xla//xla/stream_executor/cuda:compilation_provider",

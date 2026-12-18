@@ -14,17 +14,14 @@
 
 # Public API of Pallas, a JAX kernel language.
 
-load(
-    "//jaxlib:jax.bzl",
-    "pytype_strict_library",
-)
+load("//jaxlib:jax.bzl", "py_library")
 
 package(
     default_applicable_licenses = [],
     default_visibility = ["//jax:internal"],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas",
     srcs = ["__init__.py"],
     visibility = ["//visibility:public"],
@@ -36,7 +33,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "fuser",
     srcs = ["fuser.py"],
     visibility = ["//jax/experimental:pallas_fuser_users"],
@@ -51,13 +48,15 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mosaic_gpu",
     srcs = ["mosaic_gpu.py"],
     visibility = ["//jax/experimental:mosaic_gpu_users"],
     deps = [
+        "//jax/_src:deprecations",
         "//jax/_src:lax",
         "//jax/_src:state_types",
+        "//jax/_src/pallas",
         "//jax/_src/pallas/mosaic_gpu:core",
         "//jax/_src/pallas/mosaic_gpu:helpers",
         "//jax/_src/pallas/mosaic_gpu:layout_rules",  # build_cleaner: keep
@@ -71,7 +70,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu",
     srcs = ["tpu.py"],
     visibility = ["//visibility:public"],
@@ -91,10 +90,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_sc",
     srcs = ["tpu_sc.py"],
-    visibility = ["//jax/experimental:pallas_sc_users"],
+    visibility = ["//visibility:public"],
     deps = [
         "//jax/_src/pallas/mosaic:sc_core",
         "//jax/_src/pallas/mosaic:sc_primitives",

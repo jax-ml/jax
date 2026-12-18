@@ -21,7 +21,6 @@ import functools
 import itertools as it
 from typing import Any
 
-import jax
 from jax._src import api_util
 from jax._src import config
 from jax._src import core
@@ -29,11 +28,14 @@ from jax._src import custom_derivatives
 from jax._src import dtypes
 from jax._src import flattree as ft
 from jax._src import hijax
+from jax._src import lax
 from jax._src import linear_util as lu
+from jax._src import partition_spec
 from jax._src import shard_map
 from jax._src import source_info_util
 from jax._src import state
 from jax._src import tree_util
+from jax._src import typing as jax_typing
 from jax._src import util
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.control_flow import conditionals
@@ -62,20 +64,8 @@ def pack_dtype_abstract_eval(*xs, dtype):
   raise ValueError(f"Attempted to pack non-fusion dtype: {dtype}")
 
 
-def pack(*xs, dtype):
-  """Packs physical component arrays into one array with fusion dtype `dtype`.
-
-  `pack` has no eager implementation or lowering; it must be used inside a
-  function that is physicalized, e.g. by `fuse` with `resolve_fusion_dtypes`.
-
-  Args:
-    *xs: Physical component arrays to pack.
-    dtype: Target `FusionDType` instance.
-
-  Returns:
-    An array with dtype `dtype`, whose abstract value is given by
-    `dtype.abstract_pack(*xs)`.
-  """
+def pack(*xs: jax_typing.Array, dtype: "FusionDType") -> jax_typing.Array:
+  """Packs physical arrays into a single array with fusion dtype ``dtype``."""
   return pack_dtype_p.bind(*xs, dtype=dtype)
 
 
@@ -90,19 +80,8 @@ def unpack_dtype_abstract_eval(x):
   raise ValueError(f"Attempted to unpack non-fusion dtype: {x.dtype}")
 
 
-def unpack(x):
-  """Unpacks an array with a `FusionDType` into its constituent physical arrays.
-
-  Like `pack`, `unpack` has no eager implementation or lowering and must be
-  used inside a function that is physicalized.
-
-  Args:
-    x: An array whose dtype is a `FusionDType`.
-
-  Returns:
-    A tuple of physical component arrays unpacked from `x`, with abstract
-    values given by `x.dtype.abstract_unpack(x)`.
-  """
+def unpack(x: jax_typing.Array) -> tuple[jax_typing.Array, ...]:
+  """Unpacks an array with a fusion dtype into its physical arrays."""
   return tuple(unpack_dtype_p.bind(x))
 
 
@@ -413,7 +392,7 @@ def _cond_physicalize_rule(ctx: Context, *args, branches, **kwargs):
   physicalized_branches = tuple(
       physicalize_closed_jaxpr(branch) for branch in branches
   )
-  flat_args = jax.tree.leaves(args)
+  flat_args = tree_util.tree_leaves(args)
   return conditionals.cond_p.bind(
       *flat_args, branches=physicalized_branches, **kwargs
   )
@@ -516,7 +495,7 @@ def _shard_map_rule(
               f" unpacked leaves to match logical shape {a.shape}, got"
               f" {leaf.shape}."
           )
-        expanded.append(jax.sharding.PartitionSpec() if is_replicated else s)
+        expanded.append(partition_spec.PartitionSpec() if is_replicated else s)
     return tuple(expanded)
 
   inner_mesh = shard_map._as_manual_mesh(mesh, newly_manual_axes)
@@ -563,10 +542,10 @@ def _scan_rule(ctx: Context, *args, jaxpr, **params):
   _assert_no_fusion_types(ctx.avals_in)
   _assert_no_fusion_types(ctx.avals_out)
   jaxpr = physicalize_closed_jaxpr(jaxpr)
-  return jax.lax.scan_p.bind(*args, jaxpr=jaxpr, **params)
+  return lax.scan_p.bind(*args, jaxpr=jaxpr, **params)
 
 
-_physicalize_rules[jax.lax.scan_p] = _scan_rule
+_physicalize_rules[lax.scan_p] = _scan_rule
 
 
 def _while_rule(
@@ -607,7 +586,7 @@ def _while_rule(
       f"Length mismatch: {len(flat_args) + len(cond_consts)} !="
       f" {len(new_cond_jaxpr.invars)=}"
   )
-  return jax.lax.while_p.bind(
+  return lax.while_p.bind(
       *(cond_consts + body_consts + flat_args),
       body_jaxpr=new_body_jaxpr,
       cond_jaxpr=new_cond_jaxpr,
@@ -617,7 +596,7 @@ def _while_rule(
   )
 
 
-_physicalize_rules[jax.lax.while_p] = _while_rule
+_physicalize_rules[lax.while_p] = _while_rule
 
 
 def _pack_rule(_, *args, dtype):

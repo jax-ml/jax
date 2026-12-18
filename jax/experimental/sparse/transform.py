@@ -67,7 +67,6 @@ from jax._src import sharding_impls
 from jax.experimental.sparse.bcoo import bcoo_multiply_dense, bcoo_multiply_sparse, BCOO
 from jax.experimental.sparse.bcsr import BCSR
 import jax.numpy as jnp
-from jax._src.api_util import flatten_fun_nokwargs
 from jax._src.lib import pytree
 from jax._src.interpreters import partial_eval as pe
 from jax.tree_util import tree_flatten, tree_map, tree_unflatten
@@ -355,8 +354,7 @@ class SparseTrace(core.Trace):
     with core.set_current_trace(self):
       return fun.call_wrapped(*tracers)
 
-@lu.transformation_with_aux2
-def sparsify_subtrace(f, store, tag, spenv, spvalues, *bufs):
+def sparsify_subtrace(f, tag, spenv, spvalues):
   with core.take_current_trace() as parent:
     trace = SparseTrace(parent, tag, spenv)
     with core.set_current_trace(trace):
@@ -364,30 +362,30 @@ def sparsify_subtrace(f, store, tag, spenv, spvalues, *bufs):
       outs = f(*in_tracers)
       out_traces = [trace.to_sparse_tracer(out) for out in outs]
       buffers = spenv._buffers
-  store.store([out._spvalue for out in out_traces])
-  return buffers
+  return buffers, [out._spvalue for out in out_traces]
 
-def sparsify_fun(wrapped_fun, args: list[ArrayOrSparse]):
+def sparsify_fun(flat_fun, args: list[ArrayOrSparse]):
   tag = core.TraceTag()
   spenv = SparsifyEnv()
   spvalues = arrays_to_spvalues(spenv, args)
-  in_bufs = spenv._buffers
-  fun, out_spvalues = sparsify_subtrace(wrapped_fun, tag, spenv, spvalues)
-  out_bufs = fun.call_wrapped(*in_bufs)
+  out_bufs, out_spvalues = sparsify_subtrace(flat_fun, tag, spenv, spvalues)
   spenv = SparsifyEnv(out_bufs)
-  return spvalues_to_arrays(spenv, out_spvalues())
+  return spvalues_to_arrays(spenv, out_spvalues)
 
 def _sparsify_with_tracer(fun: Callable):
   """Implementation of sparsify() using tracers."""
   @functools.wraps(fun)
   def _wrapped(*args):
     args_flat, in_tree = tree_flatten(args, is_leaf=_is_sparse_obj)
-    wrapped_fun, out_tree = flatten_fun_nokwargs(
-        lu.wrap_init(fun,
-                     debug_info=api_util.debug_info("sparsify", fun, args, {})),
-        in_tree)
-    out = sparsify_fun(wrapped_fun, args_flat)
-    return tree_unflatten(out_tree(), out)
+    out_tree_cell = []
+    def flat_fun(*flat_args):
+      ans = fun(*tree_unflatten(in_tree, flat_args))
+      ans_flat, out_tree = tree_flatten(ans)
+      out_tree_cell.append(out_tree)
+      return ans_flat
+    out = sparsify_fun(flat_fun, args_flat)
+    out_tree, = out_tree_cell
+    return tree_unflatten(out_tree, out)
   return _wrapped
 
 # ------------------------------------------------------------------------------

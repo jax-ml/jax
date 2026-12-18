@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from jax._src import config
 from jax._src import test_util as jtu
+from jax._src.lib import xla_version
 from jax._src.cudnn.fused_attention_stablehlo import (
     dot_product_attention,
     paged_attention,
@@ -403,6 +404,36 @@ class DotProductAttentionTest(jtu.JaxTestCase):
       kv_seqlen=kv_seqlen, page_table_k=page_table_k, page_table_v=page_table_v)
     out_ref = sdpa_infer_ref(q, k, v)
     self.assertArraysAllClose(out_ref, out_ref, rtol=1e-2, atol=1e-2)
+
+  @jtu.sample_product(dtype=[jnp.float16, jnp.bfloat16])
+  @jtu.run_on_devices("cuda")
+  def test_sdpa_value_and_grad_donate_argnums(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42820
+    if xla_version < 99:
+      self.skipTest("Requires xla_version >= 99")
+    try:
+      check_cudnn_version()
+    except RuntimeError as e:
+      self.skipTest(str(e))
+
+    def loss(q, k, v):
+      out = jax.nn.dot_product_attention(q, k, v, implementation="cudnn")
+      return jnp.sum(out ** 2)
+
+    fn_donated = jax.jit(
+        jax.value_and_grad(loss, argnums=(0, 1, 2)),
+        donate_argnums=(0, 1, 2),
+    )
+    fn_ref = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+
+    keys = jax.random.split(jax.random.key(0), 3)
+    q = jax.random.normal(keys[0], (2, 64, 4, 32), dtype=dtype)
+    k = jax.random.normal(keys[1], (2, 64, 4, 32), dtype=dtype)
+    v = jax.random.normal(keys[2], (2, 64, 4, 32), dtype=dtype)
+
+    expected = fn_ref(q, k, v)
+    actual = fn_donated(q.copy(), k.copy(), v.copy())
+    self.assertAllClose(actual, expected)
 
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")

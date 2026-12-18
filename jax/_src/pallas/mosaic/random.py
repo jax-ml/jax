@@ -14,11 +14,11 @@
 
 from collections.abc import Callable
 import functools
-import jax
-from jax import numpy as jnp
-from jax import random as jax_api_random
+from jax._src import api
 from jax._src import blocked_sampler
 from jax._src import dtypes
+from jax._src import numpy as jnp
+from jax._src import random as jax_api_random
 from jax._src.random import prng as jax_prng
 from jax._src.random import threefry2x32
 from jax._src import typing
@@ -30,18 +30,18 @@ from jax._src.pallas.mosaic.primitives import prng_seed
 
 Shape = jax_prng.Shape
 SampleFnType = blocked_sampler.SampleFn
-KeylessSampleFnType = Callable[..., jax.Array]
+KeylessSampleFnType = Callable[..., typing.Array]
 
 set_seed = prng_seed
 unwrap_pallas_seed = tpu_primitives.unwrap_pallas_seed
 wrap_pallas_seed = tpu_primitives.wrap_pallas_seed
 
 
-def to_pallas_key(key: jax.Array) -> jax.Array:
+def to_pallas_key(key: typing.Array) -> typing.Array:
   """Helper function for converting non-Pallas PRNG keys into Pallas keys."""
   # Handle new-style typed PRNG keys.
   generate_key = functools.partial(
-      jax.random.bits, shape=tpu_key_impl.key_shape, dtype=jnp.uint32
+      jax_api_random.bits, shape=tpu_key_impl.key_shape, dtype=jnp.uint32
   )
   vmapped_key = False
   if jnp.issubdtype(key.dtype, dtypes.prng_key):  # New-style typed PRNG key.
@@ -52,7 +52,7 @@ def to_pallas_key(key: jax.Array) -> jax.Array:
       vmapped_key = True
 
   if vmapped_key:
-    pallas_key_data = jax.vmap(generate_key)(key)
+    pallas_key_data = api.vmap(generate_key)(key)
   else:
     pallas_key_data = generate_key(key)
   return jax_api_random.wrap_key_data(pallas_key_data, impl="pallas_tpu")
@@ -62,7 +62,7 @@ def is_pallas_impl(impl: jax_prng.PRNGImpl) -> bool:
   return impl == tpu_key_impl or impl == tpu_internal_stateful_impl
 
 
-def _seed_func(seed: jax.Array):
+def _seed_func(seed: typing.Array):
   seed_data = jnp.zeros(tpu_key_impl.key_shape, dtype=jnp.int32)
   return (seed_data + seed).astype(jnp.uint32)  # Broadcast the seed.
 
@@ -104,7 +104,7 @@ jax_prng.register_prng(tpu_key_impl)
 # random functions expect a key as an argument, and
 # the keys are only generated as part of unused arguments.
 
-def _pl_stateful_seed_func(seed: int | jax.Array):
+def _pl_stateful_seed_func(seed: int | typing.Array):
   del seed
   # Unused. Return the correct shape and dtype.
   return jnp.zeros((), dtype=jnp.int32)
@@ -164,12 +164,12 @@ stateful_normal = _make_stateful_sampler(jax_api_random.normal)
 
 
 def sample_block(sampler_fn: SampleFnType,
-                 global_key: jax.Array,
+                 global_key: typing.Array,
                  block_size: Shape,
                  tile_size: Shape,
                  total_size: Shape,
                  block_index: tuple[typing.ArrayLike, ...] | None = None,
-                 **kwargs) -> jax.Array:
+                 **kwargs) -> typing.Array:
   """Samples a block of random values with invariance guarantees.
 
   ``sample_block`` allows the sampling of identical blocks of random values

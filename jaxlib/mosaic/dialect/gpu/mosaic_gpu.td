@@ -820,6 +820,28 @@ def MosaicGPU_VectorConcatOp : Op<MosaicGPU_Dialect, "vector_concat",
   }];
 }
 
+def MosaicGPU_MulFOp : Op<MosaicGPU_Dialect, "mulf", [Pure]> {
+  let summary = "Elementwise floating-point multiplication with explicit result type.";
+  let description = [{
+    Multiplies `lhs` and `rhs` elementwise, producing a vector result with a
+    potentially different floating-point element type (e.g., for PTX 9.4 packed
+    low-precision `mul` instructions such as FP4 x FP8 -> FP8).
+
+    `lhs`, `rhs`, and `result` must all be non-zero-rank vectors with the same
+    shape.
+  }];
+
+  let arguments = (ins
+    FixedVectorOfNonZeroRankOf<[AnyFloat]>:$lhs,
+    FixedVectorOfNonZeroRankOf<[AnyFloat]>:$rhs
+  );
+  let results = (outs FixedVectorOfNonZeroRankOf<[AnyFloat]>:$result);
+  let assemblyFormat = [{
+    $lhs `,` $rhs attr-dict `:` type($lhs) `,` type($rhs) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def MosaicGPU_SliceSMEMOp : Op<MosaicGPU_Dialect, "slice_smem", [Pure]> {
   let summary = "Constructs a SMEM ref starting at the specified offset";
   let description = [{

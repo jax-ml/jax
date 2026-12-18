@@ -21,9 +21,8 @@ load(
     "jax_extra_deps",
     "jax_internal_packages",
     "py_deps",
+    "py_library",
     "py_library_providing_imports_info",
-    "pytype_library",
-    "pytype_strict_library",
 )
 
 package(
@@ -153,13 +152,13 @@ py_library_providing_imports_info(
         # TODO(dsuo): Consider moving these files out of experimental if they're in the public API.
     ) + ["//jax/experimental:jax_public"],
     lazy_imports = True,
-    lib_rule = pytype_library,
-    pytype_srcs = glob(
+    pyi_srcs = glob(
         [
             "nn/*.pyi",
             "numpy/*.pyi",
         ],
     ),
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":version",
@@ -251,7 +250,7 @@ py_library_providing_imports_info(
     ] + py_deps("numpy") + py_deps("opt_einsum") + py_deps("flatbuffers") + jax_extra_deps,
 )
 
-pytype_strict_library(
+py_library(
     name = "version",
     srcs = ["version.py"],
 )

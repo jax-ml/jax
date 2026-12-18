@@ -4293,6 +4293,171 @@ class CustomVJPTest(jtu.JaxTestCase):
       g = jax.jit(lambda x: f(x, y))
       self.assertAllClose(jax.grad(g)(3.0), 2.0, check_dtypes=False)
 
+  def test_constant_array_residual_in_bwd(self):
+    @jax.custom_vjp
+    def f(x):
+      return x
+
+    def f_fwd(x):
+      mask = jnp.array(np.array([[1, 2], [3, 4]], dtype=np.int32),
+                       dtype=jnp.int32)
+      return x, mask
+
+    def f_bwd(mask, g):
+      self.assertIsInstance(mask, jax.Array)
+      def body(i, acc):
+        return acc + g * mask[i, 0].astype(g.dtype)
+      return (jax.lax.fori_loop(0, 2, body, jnp.zeros_like(g)),)
+
+    f.defvjp(f_fwd, f_bwd)
+
+    self.assertAllClose(jax.grad(jax.jit(f))(3.0), 4.0, check_dtypes=False)
+    self.assertAllClose(jax.jit(jax.grad(jax.jit(f)))(3.0), 4.0,
+                        check_dtypes=False)
+
+  @staticmethod
+  def _make_perturbed_residual_layer():
+    @tree_util.register_static
+    class Flag(int):
+      pass
+
+    @jax.custom_vjp
+    def layer(x, w):
+      return x * w
+
+    def fwd(x, w):
+      res = (
+          (x.value if w.perturbed else None),
+          (w.value if x.perturbed else None),
+          Flag(w.perturbed),
+      )
+      return x.value * w.value, res
+
+    def bwd(res, g):
+      x, w, w_perturbed = res
+      dx = None if w is None else g * w
+      dw = g * x if w_perturbed else jnp.zeros_like(g)
+      return dx, dw
+
+    layer.defvjp(fwd, bwd, symbolic_zeros=True)
+    return layer
+
+  @parameterized.named_parameters(
+      ('jit', 'jit', False),
+      ('remat2', 'checkpoint', False),
+      ('remat3', 'checkpoint', True),
+      ('partial_eval', 'pe', False),
+  )
+  def test_symbolic_zeros_staged_perturbed_residual_tree(
+      self, mode, use_remat3):
+    # Regression test for https://github.com/jax-ml/jax/issues/43434
+    layer = self._make_perturbed_residual_layer()
+    with config.remat3(use_remat3):
+      if mode == 'jit':
+        f = jax.jit(layer)
+      elif mode == 'checkpoint':
+        f = jax.checkpoint(layer)
+      else:
+        closed = jax.make_jaxpr(layer)(3.0, 2.0)
+        _, jaxpr_unk, _, _ = pe.partial_eval_jaxpr_nounits(
+            closed, (True, True), instantiate=False)
+        f = lambda x, w: core.jaxpr_as_fun(jaxpr_unk)(x, w)[0]
+
+      # Distinct patterns (True, True) -> (True, False) and memo hit A -> B -> A.
+      loss_aba = lambda x, w: f(f(f(x, w), 5.0), w) + f(7.0, w)
+      expected_aba = jax.grad(
+          lambda x, w: layer(layer(layer(x, w), 5.0), w) + layer(7.0, w),
+          argnums=(0, 1))(3.0, 2.0)
+      self.assertAllClose(jax.grad(loss_aba, argnums=(0, 1))(3.0, 2.0),
+                          expected_aba, check_dtypes=False)
+      self.assertAllClose(jax.jit(jax.grad(loss_aba, argnums=(0, 1)))(3.0, 2.0),
+                          expected_aba, check_dtypes=False)
+
+  def test_symbolic_zeros_staged_interleaved_pullbacks(self):
+    layer = self._make_perturbed_residual_layer()
+    f = jax.jit(layer)
+
+    _, pb_tt = jax.vjp(f, 3.0, 2.0)
+    self.assertAllClose(jax.grad(lambda x: f(x, 5.0))(3.0), 5.0,
+                        check_dtypes=False)
+    self.assertAllClose(pb_tt(1.0), (2.0, 3.0), check_dtypes=False)
+
+  def test_symbolic_zeros_staged_vmap(self):
+    layer = self._make_perturbed_residual_layer()
+    xs = jnp.array([3.0, 4.0], dtype=jnp.float32)
+    w, five = jnp.float32(2.0), jnp.float32(5.0)
+    c = jnp.array([1.0, 2.0], dtype=jnp.float32)
+
+    def loss_with(vf):
+      return lambda xs, w: vf(vf(vf(xs, w), five), w).sum() + vf(c, w).sum()
+
+    expected = jax.grad(
+        loss_with(jax.vmap(layer, in_axes=(0, None))), argnums=(0, 1))(xs, w)
+    staged = core.jaxpr_as_fun(jax.make_jaxpr(layer)(xs[0], w))
+    for vf in [
+        jax.jit(jax.vmap(layer, in_axes=(0, None))),
+        lambda xs, w: jax.vmap(lambda x: staged(x, w)[0])(xs),
+    ]:
+      self.assertAllClose(jax.grad(loss_with(vf), argnums=(0, 1))(xs, w),
+                          expected, check_dtypes=False)
+
+  def test_symbolic_zeros_staged_dce_and_accums(self):
+    @tree_util.register_static
+    class Flag(int):
+      pass
+
+    @jax.custom_vjp
+    def pair_layer(x, w):
+      return x * w, jnp.sin(x) + jnp.cos(w)
+
+    def pair_fwd(x, w):
+      res = (x.value, w.value, Flag(1)) if w.perturbed else (w.value, Flag(0))
+      return pair_layer(x.value, w.value), res
+
+    def pair_bwd(res, g):
+      g0, _ = g
+      if res[-1]:
+        x, w, _ = res
+        return g0 * w, g0 * x
+      w, _ = res
+      return g0 * w, None
+
+    pair_layer.defvjp(pair_fwd, pair_bwd, symbolic_zeros=True)
+    jaxpr = jax.make_jaxpr(pair_layer)(3.0, 2.0)
+    dce_jaxpr, _ = pe.dce_jaxpr(jaxpr.jaxpr, [True, False])
+    f_dce = lambda x, w: core.eval_jaxpr(dce_jaxpr, jaxpr.consts, x, w)[0]
+    self.assertAllClose(
+        jax.grad(lambda x, w: f_dce(f_dce(f_dce(x, w), 5.0), w),
+                 argnums=(0, 1))(3.0, 2.0),
+        (20.0, 60.0), check_dtypes=False)
+
+    @jax.custom_vjp
+    def layer_acc(x, w):
+      return x * w
+
+    def acc_fwd(x, w):
+      res = (x.value, w.value, Flag(1)) if w.perturbed else (w.value, Flag(0))
+      return x.value * w.value, res
+
+    def acc_bwd(res, g, x_acc, w_acc):
+      if res[-1]:
+        x, w, _ = res
+        x_acc.accum(g * w)
+        w_acc.accum(g * x)
+      else:
+        w, _ = res
+        x_acc.accum(g * w)
+
+    layer_acc.defvjp_with_accums(acc_fwd, acc_bwd, symbolic_zeros=True)
+    f_jit = jax.jit(layer_acc)
+    _, pb = jax.vjp(lambda x, w: f_jit(f_jit(x, w), 5.0),
+                    jnp.float32(3.0), jnp.float32(2.0))
+    x_ref = jax.new_ref(jnp.float32(1.0))
+    w_ref = jax.new_ref(jnp.float32(2.0))
+    pb.with_refs(x_ref, w_ref)(jnp.float32(1.0))
+    self.assertAllClose(x_ref[...], 11.0, check_dtypes=False)
+    self.assertAllClose(w_ref[...], 17.0, check_dtypes=False)
+
 @jtu.with_config(jax_custom_vjp3=True)
 class CustomVJP3Test(CustomVJPTest):
 

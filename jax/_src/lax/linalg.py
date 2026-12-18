@@ -2633,7 +2633,10 @@ def _svd_gpu_sub_lowering(ctx, operand, *, full_matrices, compute_uv,
     kwargs = {"transposed": False}
   elif impl in (_GpuSvdImpl.QR_GESVD, _GpuSvdImpl.GESVD):
     target_name = f"{target_name_prefix}solver_gesvd_ffi"
-    transposed = m < n
+    try:
+      transposed = m < n
+    except core.InconclusiveDimensionOperation:
+      transposed = m <= n
     kwargs = {"transposed": transposed}
     if transposed:
       column_major = False
@@ -2660,7 +2663,7 @@ def _svd_gpu_sub_lowering(ctx, operand, *, full_matrices, compute_uv,
     vt = hlo.transpose(
         vt,
         mlir.dense_int_array(tuple(range(nb)) + (nb + 1, nb)))
-    if np.issubdtype(operand_aval.dtype, np.complexfloating):
+    if dtypes.issubdtype(operand_aval.dtype, np.complexfloating):
       vt = hlo.complex(hlo.real(vt), hlo.negate(hlo.imag(vt)))
     if not full_matrices and not econ:
       nd = len(operand_aval.shape)

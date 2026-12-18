@@ -143,7 +143,7 @@ def iscomplexobj(x: Any) -> bool:
     True
   """
   # Fast path for common types.
-  if isinstance(x, (complex, np.complexfloating)):
+  if isinstance(x, (complex, np.complexfloating, *dtypes._custom_complex_scalar_types)):
     return True
   if x is None or isinstance(x, (bool, int, float, str, np.generic)):
     return False

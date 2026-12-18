@@ -55,6 +55,7 @@ def builder_linear_arith(state):
 @benchmark.register
 def builder_min_max(state):
   a, b = export.symbolic_shape("a, b")
+  assert not isinstance(a, int)
   while state:
     for _ in range(100):
       a.scope._clear_caches()
@@ -72,6 +73,7 @@ def load_constraints(state):
 def inequalities_slice(state):
 
   a, b = export.symbolic_shape("a, b")
+  assert not isinstance(a, int)
   while state:
     for _ in range(30):
       a.scope._clear_caches()

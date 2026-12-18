@@ -15,7 +15,7 @@
 # Mosaic Python bindings
 
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_filegroup")
-load("//jaxlib:jax.bzl", "py_library", "pytype_strict_library")
+load("//jaxlib:jax.bzl", "py_library")
 
 package(
     default_applicable_licenses = [],
@@ -28,10 +28,13 @@ py_library(
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_enums.py",
         "//jaxlib/mosaic/dialect/gpu:_mosaic_gpu_gen_ops.py",
     ],
-    strict_deps = False,
+    # mlir-tblgen generated dialect bindings fail type checking.
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jaxlib/mlir",
+        "//jaxlib/mlir:core",
+        "//jaxlib/mlir:ir",
         "//jaxlib/mlir/_mlir_libs:_mosaic_gpu_ext",
     ],
 )
@@ -83,15 +86,18 @@ py_library(
         "_tpu_ops_gen.py",
         "tpu.py",
     ],
-    strict_deps = False,
+    # mlir-tblgen generated dialect bindings fail type checking.
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//jaxlib/mlir",
+        "//jaxlib/mlir:arithmetic_dialect",
+        "//jaxlib/mlir:core",
         "//jaxlib/mlir/_mlir_libs:_tpu_ext_lib",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "layout_defs",
     srcs = [
         "layout_defs.py",

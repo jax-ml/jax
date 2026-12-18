@@ -800,6 +800,8 @@ def _pallas_call_dce_rule(
   return [True] * len(eqn.invars), eqn
 
 def _has_side_effects(compiler_params) -> bool:
+  if (getattr(compiler_params, 'profile_space', 0) or 0) > 0:
+    return True
   side_effects = getattr(compiler_params, 'has_side_effects', False)
   if isinstance(side_effects, bool):
     return side_effects
@@ -927,24 +929,17 @@ def _pallas_call_lowering(
   def gpu_lowering(
       ctx: mlir.LoweringRuleContext,
       *in_nodes: ir.Value | Sequence[ir.Value],
-      compiler_params: pallas_core.CompilerParams | None,
       **params,
   ):
-    """Shared GPU lowering implementation for CUDA and ROCm."""
-    try:
-      from jax._src.pallas.triton import pallas_call_registration  # pyrefly: ignore[missing-import]
-    except ImportError:
-      raise _unsupported_lowering_error("gpu") from None
-    else:
-      del pallas_call_registration
-
-    if compiler_params is None:
-      from jax._src.pallas.triton import core as triton_core  # pyrefly: ignore[missing-import]
-      compiler_params = triton_core.CompilerParams()
-
-    rule = pallas_core.get_lowering_rule(type(compiler_params), "gpu")
-    assert rule is not None
-    return rule(ctx, *in_nodes, compiler_params=compiler_params, **params)
+    compiler_params = params.get("compiler_params")
+    if compiler_params is not None:
+      rule = pallas_core.get_lowering_rule(type(compiler_params), "gpu")
+      if rule is not None:
+        return rule(ctx, *in_nodes, **params)
+    raise ValueError(
+        "Only interpret mode is supported on GPU backend. Use"
+        " jax.pallas.mosaic_gpu.kernel instead."
+    )
 
   return mlir.lower_per_platform(
       ctx,
@@ -1114,7 +1109,7 @@ def _pallas_call_state_discharge_rule(
   return updated_vals_in, rest
 
 
-@partial(api_boundary, repro_api_name="jax.experimental.pallas.pallas_call")
+@partial(api_boundary, repro_api_name="jax.pallas.pallas_call")
 def pallas_call(
     kernel: Callable[..., None],
     out_shape: Any,
@@ -1134,7 +1129,7 @@ def pallas_call(
 ) -> Callable[..., Any]:
   """Entry point for creating a Pallas kernel.
 
-  In contrast to :func:`jax.experimental.pallas.kernel`, this entry point
+  In contrast to :func:`jax.pallas.kernel`, this entry point
   assumes that the kernel will be executed over a ``grid``.
 
   See the `Pallas documentation <https://pallas.jax.dev>`_.
@@ -1150,12 +1145,12 @@ def pallas_call(
       must not be also given.
     grid: the iteration space, as a tuple of integers. The kernel is executed as
       many times as ``prod(grid)``. See details at :ref:`pallas_grid`.
-    in_specs: a PyTree of :class:`jax.experimental.pallas.BlockSpec` with a
+    in_specs: a PyTree of :class:`jax.pallas.BlockSpec` with a
       structure matching that of the positional arguments. The default value for
       ``in_specs`` specifies the whole array for all inputs, e.g., as
       ``pl.BlockSpec(x.shape, lambda *indices: (0,) * x.ndim)``. See details at
       :ref:`pallas_blockspec`.
-    out_specs: a PyTree of :class:`jax.experimental.pallas.BlockSpec` with a
+    out_specs: a PyTree of :class:`jax.pallas.BlockSpec` with a
       structure matching that of the outputs. The default value for
       ``out_specs`` specifies the whole array, e.g., as ``pl.BlockSpec(x.shape,
       lambda *indices: (0,) * x.ndim)``. See details at :ref:`pallas_blockspec`.
@@ -1176,10 +1171,8 @@ def pallas_call(
       {kernel_name} at {file}:{line}`. If missing, then we use `{kernel_name} at
       {file}:{line}`.
     compiler_params: Optional compiler parameters. The value should be a
-      backend-specific dataclass
-      (:class:`jax.experimental.pallas.tpu.CompilerParams`,
-      :class:`jax.experimental.pallas.triton.CompilerParams`,
-      :class:`jax.experimental.pallas.mosaic_gpu.CompilerParams`).
+      backend-specific dataclass (for example,
+      :class:`jax.pallas.tpu.CompilerParams`).
     metadata: Optional dictionary of information about the kernel that will be
       serialized as JSON in the HLO. Can be used for debugging and analysis.
 
@@ -1238,8 +1231,6 @@ def _pallas_call(
     cost_estimate: CostEstimate | None = None,
     metadata: dict[str, str] | None = None,
 ):
-  interpret = (
-      config.pallas_tpu_interpret_mode_context_manager.value or interpret)
 
   if mesh is not None:
     if tuple(mesh.shape.values()) != grid_spec.grid:
@@ -1259,6 +1250,9 @@ def _pallas_call(
 
   @api.jit(inline=api.Inline.JAX_EARLY)
   def wrapped(*args):
+    effective_interpret = (
+        config.pallas_tpu_interpret_mode_context_manager.value or interpret
+    )
     flat_args_with_paths, in_tree = tree_util.tree_flatten_with_path(args)
     in_paths, flat_args = unzip2(flat_args_with_paths)
     flat_in_avals = tuple(jax_core.typeof(a) for a in flat_args)
@@ -1335,7 +1329,7 @@ def _pallas_call(
           out_avals=flat_out_avals,
           jaxpr=jaxpr,
           debug=debug,
-          interpret=interpret,
+          interpret=effective_interpret,
           grid_mapping=grid_mapping,
           mesh=mesh,
           input_output_aliases=tuple(input_output_aliases.items()),

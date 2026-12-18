@@ -463,7 +463,7 @@ def _approx_top_k_collective_rule(
   in_aval, = in_avals
   part = in_aval.sharding.spec.partitions[reduction_dimension]
   if part is None:
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   in_size = in_aval.shape[reduction_dimension]
   if not core.is_constant_shape((in_size, k)):
@@ -505,7 +505,7 @@ def _approx_top_k_collective_rule(
   else:
     # recall_target=1.0 disables PartialReduce, which may emit < k' rows.
     per_shard_params = {'k': min(k, shard_size), 'recall_target': 1.0}
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       out_collective=out_collective,
       per_shard_params=per_shard_params,
   )
@@ -520,8 +520,8 @@ approx_top_k_p.def_abstract_eval(
             _approx_top_k_weak_type_rule, _approx_top_k_sharding_rule,
             _approx_top_k_vma_rule, _approx_top_k_ur_rule, None))
 mlir.register_lowering(approx_top_k_p,
-                      partial(_approx_top_k_lowering, fallback=True),
-                      shard_map_collective_rule=_approx_top_k_collective_rule)
+                      partial(_approx_top_k_lowering, fallback=True))
+core.collective_rules[approx_top_k_p] = _approx_top_k_collective_rule
 mlir.register_lowering(approx_top_k_p, _approx_top_k_lowering,
                         platform='tpu')
 batching.primitive_batchers[approx_top_k_p] = _approx_top_k_batch_rule

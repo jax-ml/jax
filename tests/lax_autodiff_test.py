@@ -1827,6 +1827,217 @@ class LaxAutodiffTest(jtu.JaxTestCase):
       _, gy0 = jax.grad(lax.div, argnums=(0, 1))(jnp.float64(0.0), tiny)
       self.assertEqual(gy0, jnp.float64(0.0))
 
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], dtype=grad_float_dtypes)
+  def testReduceMinMaxGradientConventionTies1D(self, op, dtype):
+    x = jnp.array([1.0, 3.0, 3.0, 2.0], dtype=dtype)
+    if op is lax.reduce_min:
+      x = -x
+    t = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=dtype)
+
+    # Default ('distribute'): splits gradient equally among ties.
+    g_dist = jax.grad(lambda a: op(a, (0,)))(x)
+    self.assertAllClose(g_dist, jnp.array([0.0, 0.5, 0.5, 0.0], dtype=dtype))
+    val_dist, jvp_dist = jax.jvp(lambda a: op(a, (0,)), (x,), (t,))
+    self.assertAllClose(jvp_dist, jnp.array(25.0, dtype=dtype))
+    self.assertAllClose(
+        jax.grad(lambda a: op(a, (0,), gradient_convention='distribute'))(x), g_dist)
+
+    # 'first': gradient goes only to the first extremum.
+    f_first = lambda a: op(a, (0,), gradient_convention='first')
+    self.assertAllClose(jax.grad(f_first)(x), jnp.array([0.0, 1.0, 0.0, 0.0], dtype=dtype))
+    val_first, jvp_first = jax.jvp(f_first, (x,), (t,))
+    self.assertAllClose((val_first, jvp_first), (val_dist, jnp.array(20.0, dtype=dtype)))
+
+  @jtu.sample_product(
+      op=[lax.reduce_max, lax.reduce_min],
+      axes=[(), (0,), (1,), (2,), (0, 1), (1, 0), (0, 2), (1, 2), (0, 1, 2)],
+      dtype=grad_float_dtypes,
+  )
+  def testReduceMinMaxGradientConventionMultiAxis(self, op, axes, dtype):
+    shape = (2, 3, 4)
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    f = lambda a: op(a, axes, gradient_convention='first')
+    tol = {np.float32: 1e-2, np.float64: 1e-4}
+    check_grads(f, (x,), order=2, modes=['fwd', 'rev'], atol=tol, rtol=tol,
+                eps=1e-2 if dtype == np.float32 else None)
+
+    # All-equal values: 'first' selects index 0 along every reduced axis.
+    x_eq = jnp.full(shape, 2.0, dtype=dtype)
+    idx = tuple(0 if i in axes else slice(None) for i in range(len(shape)))
+    expected_grad = np.zeros(shape, dtype=dtype)
+    expected_grad[idx] = 1.0
+    self.assertAllClose(jax.grad(lambda a: jnp.sum(f(a)))(x_eq), expected_grad)
+    self.assertAllClose(jax.jvp(f, (x_eq,), (x,))[1], x[idx])
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(1,), (0, 2)])
+  def testReduceMinMaxGradientConventionHigherOrder(self, op, axes):
+    x = jnp.array(
+        [[[1.0, 2.0, 2.0], [3.0, 3.0, 1.0]],
+         [[3.0, 1.0, 3.0], [2.0, 2.0, 2.0]]], dtype=np.float32)
+    f = lambda a: jnp.sum(op(a ** 2, axes, gradient_convention='first'))
+    expected = 2.0 * jax.grad(
+        lambda a: jnp.sum(op(a, axes, gradient_convention='first')))(x ** 2)
+    self.assertAllClose(jax.jvp(jax.grad(f), (x,), (jnp.ones_like(x),))[1], expected)
+    self.assertAllClose(jax.grad(lambda a: jnp.sum(jax.grad(f)(a)))(x), expected)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionEdgeCases(self, op):
+    f0 = lambda a: op(a, (0,), gradient_convention='first')
+
+    # vmap + jit + grad.
+    x = jnp.array([[1.0, 3.0, 3.0], [2.0, 2.0, 2.0]], dtype=np.float32)
+    if op is lax.reduce_min:
+      x = -x
+    expected = jnp.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    self.assertAllClose(jax.jit(jax.vmap(jax.grad(f0)))(x), expected)
+    self.assertAllClose(jax.jit(jax.grad(lambda a: jnp.sum(jax.vmap(f0)(a))))(x), expected)
+
+    # NaN: propagates NaN and routes gradient to the NaN element.
+    x_nan = jnp.array([1.0, jnp.nan, 3.0], dtype=np.float32)
+    val, g = jax.value_and_grad(f0)(x_nan)
+    self.assertTrue(np.isnan(val))
+    self.assertAllClose(g, jnp.array([0.0, 1.0, 0.0], dtype=np.float32))
+    self.assertAllClose(
+        jax.jvp(f0, (x_nan,), (jnp.array([10., 20., 30.], np.float32),))[1],
+        jnp.array(20.0, np.float32))
+
+    # Zero-sized reduced axis and zero-sized kept axis.
+    f1 = lambda a: op(a, (1,), gradient_convention='first')
+    for in_shape, out_shape in [((3, 0, 5), (3, 5)), ((0, 5), (0,))]:
+      xz = jnp.zeros(in_shape, dtype=np.float32)
+      val_z, jvp_z = jax.jvp(f1, (xz,), (jnp.ones_like(xz),))
+      self.assertEqual(val_z.shape, out_shape)
+      self.assertAllClose(jvp_z, jnp.zeros(out_shape, dtype=np.float32))
+      self.assertEqual(jax.grad(lambda a: jnp.sum(f1(a)))(xz).shape, in_shape)
+
+    # Weakly-typed inputs preserve weak_type on primal output.
+    xw = lax.broadcast(1.0, (4,))
+    self.assertTrue(xw.aval.weak_type)
+    val_w, jvp_w = jax.jvp(f0, (xw,), (jnp.ones_like(xw),))
+    self.assertTrue(val_w.aval.weak_type)
+    self.assertAllClose(jvp_w, 1.0)
+
+    # Complex inputs are not supported under autodiff with 'first'.
+    xc = jnp.array([1+2j, 3+1j], dtype=np.complex64)
+    with self.assertRaisesRegex(NotImplementedError, 'complex dtypes'):
+      jax.grad(lambda a: jnp.real(f0(a)))(xc)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(0, 1), (1, 0)])
+  def testReduceMinMaxGradientConventionMultiAxisRowMajorTies(self, op, axes):
+    # Ties at (0, 2) and (1, 0): row-major first is (0, 2) regardless of axes order.
+    x = jnp.array([[1.0, 2.0, 5.0], [5.0, 3.0, 5.0]], dtype=np.float32)
+    if op is lax.reduce_min:
+      x = -x
+    f = lambda a: op(a, axes, gradient_convention='first')
+    self.assertAllClose(jax.jit(f)(x), x[0, 2])
+    self.assertAllClose(
+        jax.grad(f)(x), jnp.array([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], np.float32))
+    t = jnp.arange(6, dtype=np.float32).reshape(2, 3)
+    self.assertAllClose(jax.jvp(f, (x,), (t,))[1], t[0, 2])
+
+  @jtu.sample_product(
+      op=[lax.reduce_max, lax.reduce_min],
+      dtype=float_dtypes,
+  )
+  def testReduceMinMaxGradientConventionInfAndLowPrecision(self, op, dtype):
+    val = -np.inf if op is lax.reduce_max else np.inf
+    x = jnp.array([val, val, val], dtype=dtype)
+    out, g = jax.value_and_grad(lambda a: op(a, (0,), gradient_convention='first'))(x)
+    self.assertEqual(out, np.asarray(val, dtype=dtype))
+    self.assertAllClose(g, jnp.array([1.0, 0.0, 0.0], dtype=dtype))
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(0, 1), (0, 2)])
+  def testReduceMinMaxGradientConventionSymbolicExport(self, op, axes):
+    b, c = jax.export.symbolic_shape('b, c')
+    f = jax.grad(lambda a: jnp.sum(op(a, axes, gradient_convention='first')))
+    exp = jax.export.export(jax.jit(f))(jax.ShapeDtypeStruct((b, c, 4), np.float32))
+    x = jnp.array(
+        [[[1.0, 3.0, 3.0, 2.0], [2.0, 2.0, 2.0, 2.0]],
+         [[3.0, 1.0, 2.0, 3.0], [2.0, 1.0, 2.0, 2.0]]], dtype=np.float32)
+    self.assertAllClose(exp.call(x), f(x))
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionExplicitSharding(self, op):
+    if jax.device_count() < 2:
+      self.skipTest('Requires at least 2 devices')
+    mesh = jtu.create_mesh(
+        (2,), ('x',), axis_types=(jax.sharding.AxisType.Explicit,))
+    P = jax.sharding.PartitionSpec
+    with jax.set_mesh(mesh):
+      x_base = jnp.array([[1.0, 3.0, 3.0, 2.0], [3.0, 2.0, 3.0, 2.0]], dtype=np.float32)
+      if op is lax.reduce_min:
+        x_base = -x_base
+      expected = jnp.array([[0.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+      # Sharded reduced axis (with default and explicit out_sharding) and sharded kept axis.
+      for in_s, out_s in [(P('x', None), None), (P('x', None), P('x')), (P(None, 'x'), None)]:
+        x = jax.device_put(x_base, in_s)
+        f = lambda a, out_s=out_s: jnp.sum(
+            op(a, (0,), out_sharding=out_s, gradient_convention='first'))
+        self.assertAllClose(jax.jit(jax.grad(f))(x), expected)
+      x = jax.device_put(x_base, P('x', None))
+      f_empty = lambda a: jnp.sum(
+          op(a, (), out_sharding=P(None, 'x'), gradient_convention='first'))
+      self.assertAllClose(jax.jit(jax.grad(f_empty))(x), jnp.ones_like(x))
+      # 2nd-order AD under explicit sharding.
+      sign = 1.0 if op is lax.reduce_max else -1.0
+      f2 = lambda a: jnp.sum(op(sign * a ** 2, (0,), gradient_convention='first'))
+      hvp = jax.jit(lambda a: jax.jvp(jax.grad(f2), (a,), (jnp.ones_like(a),))[1])(x)
+      self.assertAllClose(hvp, 2.0 * sign * expected)
+      # vmap(grad(...)) under explicit sharding preserves batch-dim sharding.
+      f_row = lambda a: op(a, (0,), gradient_convention='first')
+      expected_row = jnp.array([[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], np.float32)
+      self.assertAllClose(jax.jit(jax.vmap(jax.grad(f_row)))(x), expected_row)
+      # Unreduced and reduced sharding raise NotImplementedError under autodiff.
+      with self.assertRaisesRegex(NotImplementedError, 'unreduced or reduced'):
+        jax.jit(jax.grad(lambda a: jnp.sum(
+            op(a, (0,), out_sharding=P(unreduced={'x'}), gradient_convention='first'))))(x)
+      x_red = jax.device_put(x_base, P(reduced={'x'}))
+      with self.assertRaisesRegex(NotImplementedError, 'unreduced or reduced'):
+        jax.jit(jax.grad(lambda a: jnp.sum(
+            op(a, (0,), gradient_convention='first'))))(x_red)
+
+    # shard_map with check_vma=True (1D and multi-axis).
+    manual_mesh = jtu.create_mesh((2,), ('x',))
+    for axes in ((0,), (0, 1)):
+      x_sm = jax.device_put(
+          x_base, jax.sharding.NamedSharding(manual_mesh, P('x', None)))
+      sm_fn = jax.shard_map(
+          lambda a, axes=axes: jax.grad(
+              lambda b: jnp.sum(op(b, axes, gradient_convention='first')))(a),
+          mesh=manual_mesh, in_specs=P('x', None), out_specs=P('x', None),
+          check_vma=True)
+      self.assertEqual(jax.jit(sm_fn)(x_sm).shape, x_base.shape)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionJaxprAndValidation(self, op):
+    x = jnp.array([1.0, 3.0, 3.0, 2.0], dtype=np.float32)
+    for kw in ({}, {'gradient_convention': 'distribute'}):
+      self.assertNotIn('gradient_convention',
+                       jax.make_jaxpr(lambda a: op(a, (0,), **kw))(x).eqns[0].params)
+    self.assertEqual(
+        jax.make_jaxpr(lambda a: op(a, (0,), gradient_convention='first'))(x)
+        .eqns[0].params['gradient_convention'], 'first')
+
+    prim_names = {
+        e.primitive.name
+        for e in jax.make_jaxpr(
+            jax.grad(lambda a: op(a, (0,), gradient_convention='first')))(x).eqns}
+    self.assertIn('scatter-add', prim_names)
+    self.assertNotIn('eq', prim_names)
+
+    error_cases = [
+        (lambda a: op(a, (0,), gradient_convention='invalid'), ValueError, 'Invalid gradient_convention'),
+        (jax.grad(lambda a: op(a, (0, 0), gradient_convention='first')), ValueError, 'duplicate value'),
+        (jax.grad(lambda a: op(a, (-1,), gradient_convention='first')), ValueError, 'out-of-bounds'),
+    ]
+    if op is lax.reduce_max:
+      error_cases.append((
+          jax.grad(lambda a: op(a, (0,), reduction_order='linear', gradient_convention='first')),
+          NotImplementedError, 'reduction_order'))
+    for fn, exc, msg in error_cases:
+      with self.assertRaisesRegex(exc, msg):
+        fn(x)
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

@@ -25,10 +25,10 @@ import jax
 from jax import ad_checkpoint
 from jax import lax
 
+from jax import pallas as pl
 import jax.custom_batching
 import jax.custom_derivatives
 from jax.experimental import checkify
-from jax.experimental import pallas as pl
 from jax._src.shard_map import shard_map
 import jax.numpy as jnp
 import jax.scipy as jsp

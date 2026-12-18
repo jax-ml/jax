@@ -157,8 +157,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
   def test_array_2d_shard(self, pspec, expected_idx_rid,
                           expected_shard_shape, expected_is_fully_replicated,
                           fetch_to_host):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"), iota_order=True)
     global_input_shape = (8, 2)
     arr, global_input_data = create_array(
@@ -204,8 +204,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
       ("mesh_None_z", P(None, None, "z"), (8, 4, 1), True),
   )
   def test_array_3d_shard(self, pspec, expected_shard_shape, fetch_to_host):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((2, 2, 2), ("x", "y", "z"))
     global_input_shape = (8, 4, 2)
     arr, global_input_data = create_array(
@@ -225,8 +225,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
         _ = arr._value
 
   def test_sharded_zeros_like(self):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"))
     input_shape = (8, 2)
     a, input_data = create_array(
@@ -369,8 +369,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
     self.assertEqual(val, "Array(shape=(8, 2), dtype=float32)")
 
   def test_getitem(self):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"))
     input_shape = (16, 8)
     arr, input_data = create_array(

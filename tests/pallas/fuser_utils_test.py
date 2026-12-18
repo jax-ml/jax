@@ -14,10 +14,10 @@
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax import shard_map
 from jax._src import config
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
 from jax._src.pallas.fuser import fuser_utils
 import jax.numpy as jnp
 from jax.sharding import Mesh
