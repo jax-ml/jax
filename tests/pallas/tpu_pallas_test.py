@@ -6888,6 +6888,46 @@ class MosaicLoweringCacheTest(jtu.JaxTestCase):
           ).lower(lowering_platforms=('tpu',))
 
 
+class ExplicitMXULoweringTest(jtu.JaxTestCase):
+
+  def test_run_scoped_in_loop_restores_accumulator_offsets(self):
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind='TPU7x', num_cores=1, platform='tpu'
+    )
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
+    ):
+      info = tpu_info.get_tpu_info()
+      half_rows = (info.num_accumulators // 2) * info.num_sublanes
+      x = jax.ShapeDtypeStruct((half_rows, info.mxu_column_size), jnp.float32)
+
+      def kernel(x_ref, y_ref):
+        def outer_scope(outer_acc):
+          pltpu.matmul_acc_lhs(outer_acc, x_ref[...])
+
+          def loop_body(_, __):
+            def inner_scope(inner_acc):
+              pltpu.matmul_acc_lhs(inner_acc, x_ref[...])
+              y_ref[...] = pltpu.matmul_pop(inner_acc)
+
+            pl.run_scoped(inner_scope, pltpu.ACC(0)(x.shape, x.dtype))
+
+          lax.fori_loop(0, 2, loop_body, None)
+
+          def sibling_scope(sibling_acc):
+            pltpu.matmul_acc_lhs(sibling_acc, x_ref[...])
+            y_ref[...] = y_ref[...] + pltpu.matmul_pop(sibling_acc)
+
+          pl.run_scoped(sibling_scope, pltpu.ACC(0)(x.shape, x.dtype))
+          y_ref[...] = y_ref[...] + pltpu.matmul_pop(outer_acc)
+
+        pl.run_scoped(outer_scope, pltpu.ACC(0)(x.shape, x.dtype))
+
+      jax.jit(pl.pallas_call(kernel, out_shape=x)).trace(x).lower(
+          lowering_platforms=('tpu',)
+      )
+
+
 class ExplicitMXUTest(jtu.JaxTestCase):
 
   def setUp(self):
