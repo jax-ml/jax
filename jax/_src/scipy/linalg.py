@@ -560,13 +560,23 @@ def eigh(a: ArrayLike, b: ArrayLike | None = None, lower: bool = True,
   del overwrite_a, overwrite_b, turbo, check_finite  # unused
   return _eigh(a, b, lower, eigvals_only, eigvals, type)
 
-@jit(static_argnames=('output',))
-def _schur(a: Array, output: str) -> tuple[Array, Array]:
+@jit(static_argnames=('output', 'sort'))
+def _schur(a: Array, output: str, sort: str | None) -> tuple[Array, ...]:
   if output == "complex":
     a = a.astype(dtypes.to_complex_dtype(a.dtype))
-  return lax_linalg.schur(a)
+  return lax_linalg.schur(a, sort_eig_vals=sort is not None,
+                          select_callable=sort)
 
-def schur(a: ArrayLike, output: str = 'real') -> tuple[Array, Array]:
+@overload
+def schur(a: ArrayLike, output: str = 'real', *,
+          sort: None = None) -> tuple[Array, Array]: ...
+
+@overload
+def schur(a: ArrayLike, output: str = 'real', *,
+          sort: str) -> tuple[Array, Array, Array]: ...
+
+def schur(a: ArrayLike, output: str = 'real', *, sort: str | None = None
+          ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
   """Compute the Schur decomposition
 
   Only implemented on CPU.
@@ -589,14 +599,22 @@ def schur(a: ArrayLike, output: str = 'real') -> tuple[Array, Array]:
     a: input array of shape ``(..., N, N)``
     output: Specify whether to compute the ``"real"`` (default) or ``"complex"``
       Schur decomposition.
+    sort: If specified, reorder the decomposition so that the selected
+      eigenvalues come first on the diagonal of ``T``. One of ``'lhp'`` (real
+      part < 0), ``'rhp'`` (real part >= 0), ``'iuc'`` (absolute value <= 1) or
+      ``'ouc'`` (absolute value > 1). Unlike :func:`scipy.linalg.schur`, a
+      callable is not supported.
 
   Returns:
-    A tuple of arrays ``(T, Z)``
+    A tuple of arrays ``(T, Z)``, or ``(T, Z, sdim)`` if ``sort`` is specified.
 
     - ``T`` is a shape ``(..., N, N)`` array containing the upper-triangular
       Schur form of the input.
     - ``Z`` is a shape ``(..., N, N)`` array containing the unitary Schur
       transformation matrix.
+    - ``sdim`` is a shape ``(...)`` array containing the number of selected
+      eigenvalues. For the real Schur form, a complex conjugate pair counts as
+      two.
 
   See also:
     - :func:`jax.scipy.linalg.rsf2csf`: convert real Schur form to complex Schur form.
@@ -627,11 +645,24 @@ def schur(a: ArrayLike, output: str = 'real') -> tuple[Array, Array]:
 
     >>> jnp.allclose(Z @ T @ Z.T, a)
     Array(True, dtype=bool)
+
+    The eigenvalue with negative real part can be moved to the top left:
+
+    >>> T, Z, sdim = jax.scipy.linalg.schur(a, sort='lhp')
+    >>> sdim
+    Array(1, dtype=int32)
   """
   if output not in ('real', 'complex'):
     raise ValueError(
       f"Expected 'output' to be either 'real' or 'complex', got {output=}.")
-  return _schur(ensure_arraylike("scipy.schur", a), output)
+  if callable(sort):
+    raise NotImplementedError(
+      "jax.scipy.linalg.schur does not support a callable 'sort'.")
+  if sort not in (None, 'lhp', 'rhp', 'iuc', 'ouc'):
+    raise ValueError(
+      "Expected 'sort' to be one of None, 'lhp', 'rhp', 'iuc' or 'ouc', "
+      f"got {sort=}.")
+  return _schur(ensure_arraylike("scipy.schur", a), output, sort)
 
 
 def inv(a: ArrayLike, overwrite_a: bool = False, check_finite: bool = True) -> Array:

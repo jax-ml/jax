@@ -1718,6 +1718,51 @@ template struct EigenvalueDecompositionComplex<ffi::DataType::C128, int64_t>;
 
 //== Schur Decomposition ==//
 
+// The `sort` argument of gees: 'S' if a select function is used, 'N' otherwise.
+static char GeesSortArg(schur::Sort sort) {
+  return static_cast<char>(sort == schur::Sort::kNoSortEigenvalues
+                               ? schur::Sort::kNoSortEigenvalues
+                               : schur::Sort::kSortEigenvalues);
+}
+
+// Returns the predefined select function for `sort`, or nullptr if there is
+// none. The conditions are the same as in scipy.linalg.schur.
+template <typename T, typename IntType>
+auto GetSchurSelectFn(schur::Sort sort) -> IntType (*)(const T*, const T*) {
+  switch (sort) {
+    case schur::Sort::kSortLeftHalfPlane:
+      return [](const T* wr, const T*) -> IntType { return *wr < 0; };
+    case schur::Sort::kSortRightHalfPlane:
+      return [](const T* wr, const T*) -> IntType { return *wr >= 0; };
+    case schur::Sort::kSortInsideUnitCircle:
+      return [](const T* wr, const T* wi) -> IntType {
+        return std::hypot(*wr, *wi) <= 1;
+      };
+    case schur::Sort::kSortOutsideUnitCircle:
+      return [](const T* wr, const T* wi) -> IntType {
+        return std::hypot(*wr, *wi) > 1;
+      };
+    default:
+      return nullptr;
+  }
+}
+
+template <typename T, typename IntType>
+auto GetComplexSchurSelectFn(schur::Sort sort) -> IntType (*)(const T*) {
+  switch (sort) {
+    case schur::Sort::kSortLeftHalfPlane:
+      return [](const T* w) -> IntType { return std::real(*w) < 0; };
+    case schur::Sort::kSortRightHalfPlane:
+      return [](const T* w) -> IntType { return std::real(*w) >= 0; };
+    case schur::Sort::kSortInsideUnitCircle:
+      return [](const T* w) -> IntType { return std::abs(*w) <= 1; };
+    case schur::Sort::kSortOutsideUnitCircle:
+      return [](const T* w) -> IntType { return std::abs(*w) > 1; };
+    default:
+      return nullptr;
+  }
+}
+
 template <ffi::DataType dtype, typename IntType>
 ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
     ffi::ThreadPool thread_pool, ffi::Buffer<dtype> x,
@@ -1725,22 +1770,19 @@ ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
     ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> schur_vectors,
     ffi::ResultBuffer<dtype> eigvals_real,
     ffi::ResultBuffer<dtype> eigvals_imag,
-    // TODO(paruzelp): Sort is not implemented because select function is not
-    // supplied. For that reason, this parameter will always be zero!
     ffi::ResultBuffer<LapackIntDtype> selected_eigvals,
     ffi::ResultBuffer<LapackIntDtype> info) {
   FFI_ASSIGN_OR_RETURN((auto [batch_count, x_rows, x_cols]),
                        SplitBatch2D(x.dimensions()));
-  if (sort != schur::Sort::kNoSortEigenvalues) {
-    return ffi::Error(
-        ffi::ErrorCode::kUnimplemented,
-        "Ordering eigenvalues on the diagonal is not implemented");
+  auto* select = GetSchurSelectFn<ffi::NativeType<dtype>, IntType>(sort);
+  if (sort != schur::Sort::kNoSortEigenvalues && select == nullptr) {
+    return ffi::Error(ffi::ErrorCode::kUnimplemented,
+                      "Ordering eigenvalues on the diagonal is only "
+                      "implemented for the predefined select functions");
   }
 
   CopyIfDiffBuffer(x, x_out);
 
-  // TODO(paruzelp): `select` should be passed as an execution context
-  bool (*select)(ffi::NativeType<dtype>, ffi::NativeType<dtype>) = nullptr;
   ffi::NativeType<dtype>* x_out_data = x_out->typed_data();
   ffi::NativeType<dtype>* eigvals_real_data = eigvals_real->typed_data();
   ffi::NativeType<dtype>* eigvals_imag_data = eigvals_imag->typed_data();
@@ -1749,7 +1791,7 @@ ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
   auto* info_data = info->typed_data();
 
   auto mode_v = static_cast<char>(mode);
-  auto sort_v = static_cast<char>(sort);
+  auto sort_v = GeesSortArg(sort);
   FFI_ASSIGN_OR_RETURN(auto x_cols_v, MaybeCastNoOverflow<IntType>(x_cols));
 
   int64_t work_size =
@@ -1780,7 +1822,8 @@ ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
         auto* local_info_data = info_data + i;
 
         auto work_data = AllocateScratchMemory<dtype>(work_size);
-        std::unique_ptr<bool[]> bwork = nullptr;
+        std::unique_ptr<IntType[]> bwork =
+            select != nullptr ? std::make_unique<IntType[]>(x_cols) : nullptr;
 
         for (int64_t j = 0; j < count; ++j) {
           IntType selected_v;
@@ -1820,8 +1863,6 @@ ffi::Error SchurDecompositionKernel(
     ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> schur_vectors,
     ffi::ResultBuffer<dtype> eigvals_real,
     ffi::ResultBuffer<dtype> eigvals_imag,
-    // TODO(paruzelp): Sort is not implemented because select function is not
-    // supplied. For that reason, this parameter will always be zero!
     ffi::ResultBuffer<LapackIntDtype> selected_eigvals,
     ffi::ResultBuffer<LapackIntDtype> info) {
   if (SchurDecomposition<dtype, int64_t>::fn != nullptr) {
@@ -1844,16 +1885,15 @@ ffi::Error SchurDecompositionComplex<dtype, IntType>::Kernel(
     ffi::ResultBuffer<LapackIntDtype> info) {
   FFI_ASSIGN_OR_RETURN((auto [batch_count, x_rows, x_cols]),
                        SplitBatch2D(x.dimensions()));
-  if (sort != schur::Sort::kNoSortEigenvalues) {
-    return ffi::Error(
-        ffi::ErrorCode::kUnimplemented,
-        "Ordering eigenvalues on the diagonal is not implemented");
+  auto* select = GetComplexSchurSelectFn<ffi::NativeType<dtype>, IntType>(sort);
+  if (sort != schur::Sort::kNoSortEigenvalues && select == nullptr) {
+    return ffi::Error(ffi::ErrorCode::kUnimplemented,
+                      "Ordering eigenvalues on the diagonal is only "
+                      "implemented for the predefined select functions");
   }
 
   CopyIfDiffBuffer(x, x_out);
 
-  // TODO(paruzelp): `select` should be passed as an execution context
-  bool (*select)(ffi::NativeType<dtype>) = nullptr;
   ffi::NativeType<dtype>* x_out_data = x_out->typed_data();
   ffi::NativeType<dtype>* eigvals_data = eigvals->typed_data();
   ffi::NativeType<dtype>* schur_vectors_data = schur_vectors->typed_data();
@@ -1861,7 +1901,7 @@ ffi::Error SchurDecompositionComplex<dtype, IntType>::Kernel(
   auto* info_data = info->typed_data();
 
   auto mode_v = static_cast<char>(mode);
-  auto sort_v = static_cast<char>(sort);
+  auto sort_v = GeesSortArg(sort);
   FFI_ASSIGN_OR_RETURN(auto x_cols_v, MaybeCastNoOverflow<IntType>(x_cols));
 
   // Prepare LAPACK workspaces.
@@ -1893,7 +1933,8 @@ ffi::Error SchurDecompositionComplex<dtype, IntType>::Kernel(
 
         auto work_data = AllocateScratchMemory<dtype>(work_size);
         auto rwork_data = AllocateScratchMemory<ffi::ToReal(dtype)>(x_cols);
-        std::unique_ptr<bool[]> bwork = nullptr;
+        std::unique_ptr<IntType[]> bwork =
+            select != nullptr ? std::make_unique<IntType[]>(x_cols) : nullptr;
 
         for (int64_t j = 0; j < count; ++j) {
           IntType selected_v;
@@ -1946,7 +1987,7 @@ int64_t SchurDecomposition<dtype, IntType>::GetWorkspaceSize(
   IntType info = 0;
 
   auto mode_v = static_cast<char>(mode);
-  auto sort_v = static_cast<char>(sort);
+  auto sort_v = GeesSortArg(sort);
   CallLapackFn(fn, &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols,
                nullptr, nullptr, nullptr, nullptr, &x_cols, &optimal_size,
                &workspace_query, nullptr, &info);
@@ -1961,7 +2002,7 @@ int64_t SchurDecompositionComplex<dtype, IntType>::GetWorkspaceSize(
   IntType info = 0;
 
   auto mode_v = static_cast<char>(mode);
-  auto sort_v = static_cast<char>(sort);
+  auto sort_v = GeesSortArg(sort);
   CallLapackFn(fn, &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols,
                nullptr, nullptr, nullptr, &x_cols, &optimal_size,
                &workspace_query, nullptr, nullptr, &info);
