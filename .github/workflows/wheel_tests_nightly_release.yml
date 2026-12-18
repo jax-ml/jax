@@ -237,10 +237,13 @@ jobs:
                 cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda12_wheels != 'true' && '12.9' || 'none' }}
             - cuda:
                 cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda13_wheels != 'true' && '13' || 'none' }}
-            # H100 runs only CUDA 12.9 and min and max Python versions.
+            # H100 runs only CUDA 13 and min and max Python versions.
             - runner: "linux-x86-a3-8g-h100-8gpu"
               cuda:
                 cuda-version: "12.1"
+            - runner: "linux-x86-a3-8g-h100-8gpu"
+              cuda:
+                cuda-version: "12.9"
             - runner: "linux-x86-a3-8g-h100-8gpu"
               python: "3.13"
             - runner: "linux-x86-a3-8g-h100-8gpu"
@@ -249,10 +252,13 @@ jobs:
               python: "3.14t"
             - runner: "linux-x86-a3-8g-h100-8gpu"
               python: "3.15t"
-            # B200 runs only CUDA 12.9 and min and max Python versions.
+            # B200 runs only CUDA 13 and min and max Python versions.
             - runner: "linux-x86-a4-224-b200-1gpu"
               cuda:
                 cuda-version: "12.1"
+            - runner: "linux-x86-a4-224-b200-1gpu"
+              cuda:
+                cuda-version: "12.9"
             - runner: "linux-x86-a4-224-b200-1gpu"
               python: "3.13"
             - runner: "linux-x86-a4-224-b200-1gpu"
