@@ -586,6 +586,98 @@ class GetBackendTest(jtu.JaxTestCase):
       with self.assertRaisesRegex(RuntimeError, "Unknown backend platform_B"):
         backend = xb.get_backend("platform_B")
 
+  def test_jax_platforms_gpu_alias_with_cuda_only(self):
+    self._register_factory("cuda", 20, assert_used_at_most_once=True)
+    with (
+        config.jax_platforms("gpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=True
+        ),
+    ):
+      backend = xb.get_backend()
+      self.assertEqual(backend.platform, "cuda")
+      self.assertIn("cuda", xb._backends)
+      self.assertNotIn("rocm", xb._backends)
+      self.assertNotIn("oneapi", xb._backends)
+      self.assertIn("rocm", xb._backend_errors)
+
+  def test_jax_platforms_gpu_alias_with_rocm_only(self):
+    self._register_factory("rocm", 20, assert_used_at_most_once=True)
+    with (
+        config.jax_platforms("gpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=False
+        ),
+    ):
+      backend = xb.get_backend()
+      self.assertEqual(backend.platform, "rocm")
+      self.assertIn("rocm", xb._backends)
+      self.assertNotIn("cuda", xb._backends)
+
+  def test_jax_platforms_gpu_alias_fails_when_no_gpu_available(self):
+    with (
+        config.jax_platforms("gpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=False
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "Unable to initialize backend 'gpu'.*JAX_PLATFORMS=''",
+      ):
+        xb.get_backend()
+
+  def test_jax_platforms_gpu_alias_before_cpu(self):
+    self._register_factory("cuda", 20, assert_used_at_most_once=True)
+    with (
+        config.jax_platforms("gpu,cpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=True
+        ),
+    ):
+      self.assertEqual(xb.get_backend().platform, "cuda")
+      self.assertIn("cpu", xb._backends)
+      self.assertIn("cuda", xb._backends)
+
+  def test_jax_platforms_cpu_before_gpu_alias(self):
+    self._register_factory("cuda", 20, assert_used_at_most_once=True)
+    with (
+        config.jax_platforms("cpu,gpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=True
+        ),
+    ):
+      self.assertEqual(xb.get_backend().platform, "cpu")
+      self.assertIn("cpu", xb._backends)
+      self.assertIn("cuda", xb._backends)
+
+  def test_jax_platforms_gpu_alias_with_cpu_fails_when_no_gpu(self):
+    with (
+        config.jax_platforms("gpu,cpu"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=False
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "Unable to initialize backend 'gpu'",
+      ):
+        xb.get_backend()
+
+  def test_jax_platforms_explicit_rocm_still_fails_loudly(self):
+    self._register_factory("cuda", 20)
+    with (
+        config.jax_platforms("rocm"),
+        mock.patch.object(
+            xb.hardware_utils, "has_visible_nvidia_gpu", return_value=True
+        ),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          "Unable to initialize backend 'rocm'.*JAX_PLATFORMS=''",
+      ):
+        xb.get_backend()
+
   def test_experimental_warning(self):
     self._register_factory("platform_A", 20, experimental=True)
 
