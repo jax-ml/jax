@@ -3416,20 +3416,75 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     np.testing.assert_array_equal(kernel(), jnp.full([256], 5, jnp.int32))
 
-  def test_fori_loop_dynamic_bounds(self):
+  @parameterized.parameters(
+      (2, 4),
+      (4, 4),
+      (5, 2),
+      (-5, -2),
+      (-2, 3),
+      (2**31 - 4, 2**31 - 1),
+  )
+  def test_fori_loop_dynamic_bounds(self, lb, ub):
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct([256], jnp.int32),
-        grid=(1,)
+        grid=(1,),
     )
     def kernel(o_ref):
       zero = pl.program_id(0)
-      # Equivalent to 2 + 3.
-      o_ref[...] = jax.lax.broadcast(
-          jax.lax.fori_loop(2 + zero, 4 + zero, lambda i, x: x + i, 0), o_ref.shape
+      res = jax.lax.fori_loop(
+          jnp.int32(lb) + zero,
+          jnp.int32(ub) + zero,
+          lambda i, x: x ^ i,
+          jnp.int32(42),
       )
+      o_ref[...] = jax.lax.broadcast(res, o_ref.shape)
 
-    np.testing.assert_array_equal(kernel(), jnp.full([256], 5, dtype=jnp.int32))
+    expected = np.int32(42)
+    for i in range(lb, ub):
+      expected = np.bitwise_xor(expected, np.int32(i))
+    np.testing.assert_array_equal(
+        kernel(), jnp.full([256], expected, dtype=jnp.int32)
+    )
+
+  @parameterized.parameters(
+      (jnp.iinfo(jnp.int32).max - 4, False, 4, 1),
+      (jnp.iinfo(jnp.int32).max - 4, False, 5, 2),
+      (jnp.iinfo(jnp.int32).max - 3, False, 4, 1),
+      (jnp.iinfo(jnp.int32).max - 1, False, 5, 2),
+      (jnp.iinfo(jnp.int32).max - 1, True, 5, 2),
+  )
+  def test_scan_wrapping_counter(
+      self, start_offset, dynamic_start, length, unroll
+  ):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct([256], jnp.int32),
+        grid=(1,),
+    )
+    def kernel(o_ref):
+      start = jnp.int32(start_offset)
+      if dynamic_start:
+        start = start + pl.program_id(0)
+
+      def body(carry, _):
+        i, acc = carry
+        return (i + jnp.int32(1), acc ^ i), None
+
+      (_, res), _ = lax.scan(
+          body, (start, jnp.int32(42)), length=length, unroll=unroll
+      )
+      o_ref[...] = jax.lax.broadcast(res, o_ref.shape)
+
+    expected = np.int32(42)
+    with np.errstate(over="ignore"):
+      i_val = np.int32(start_offset)
+      for _ in range(length):
+        expected = np.bitwise_xor(expected, i_val)
+        i_val = np.int32(i_val + np.int32(1))
+    np.testing.assert_array_equal(
+        kernel(), jnp.full([256], expected, dtype=jnp.int32)
+    )
 
   @parameterized.product(force_while=[False, True])
   def test_fori_loop_tuple(self, force_while):

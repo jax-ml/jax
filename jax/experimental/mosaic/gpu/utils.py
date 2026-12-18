@@ -542,7 +542,13 @@ class ForResult:
     return self.results[0]
 
 
-def fori(bound, carrys):
+def fori(
+    bound: ir.Value,
+    carrys,
+    *,
+    lower_bound: ir.Value | None = None,
+    step: ir.Value | None = None,
+):
   unwrap = False
   if not isinstance(carrys, (list, tuple)):
     carrys = [carrys]
@@ -550,9 +556,15 @@ def fori(bound, carrys):
   flat_carrys, carry_treedef = jax.tree.flatten(carrys)
 
   def wrapper(f):
-    c0 = arith.constant(bound.type, 0)
-    c1 = arith.constant(bound.type, 1)
-    for_op = scf.ForOp(c0, bound, c1, flat_carrys)
+    if lower_bound is None:
+      lb = arith.constant(bound.type, 0)
+    else:
+      lb = lower_bound
+    if step is None:
+      s = arith.constant(bound.type, 1)
+    else:
+      s = step
+    for_op = scf.ForOp(lb, bound, s, flat_carrys)
     with ir.InsertionPoint(for_op.body):
       i = for_op.induction_variable
       inner_carrys = jax.tree.unflatten(carry_treedef, for_op.inner_iter_args)

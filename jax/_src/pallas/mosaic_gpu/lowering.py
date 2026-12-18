@@ -3921,15 +3921,16 @@ def _run_state_lowering_rule(
 def _lower_jaxpr_to_for_loop(
     ctx: LoweringRuleContext,
     jaxpr: jax_core.Jaxpr,
-    start: ir.Value,
-    length: int | ir.Value,
+    lower_bound: ir.Value | None,
     consts,
     *args,
-    has_loop_index: bool,
+    upper_bound: ir.Value | None = None,
+    length: int | None = None,
     unroll: int = 1,
 ):
   _consts_avals, arg_avals = util.split_list(ctx.avals_in, [len(consts)])
-  arg_avals = arg_avals[has_loop_index:]
+  if lower_bound is not None:
+    arg_avals = arg_avals[1:]
   out_avals = []
   if arg_avals:
     out_avals = ctx.avals_out[-len(arg_avals):]
@@ -3949,13 +3950,18 @@ def _lower_jaxpr_to_for_loop(
         for a, v, av in zip(is_acc, vals, avals)
     ]
 
-  def const(v: int) -> ir.Value:
-    return _ir_constant(v, start.type)
+  if lower_bound is not None:
+    idx_type = lower_bound.type
+  else:
+    idx_type = ir.IntegerType.get_signless(32)
 
-  def unroll_body(base_idx: ir.Value, body_args, num_steps: int):
+  def const(v: int) -> ir.Value:
+    return _ir_constant(v, idx_type)
+
+  def unroll_body(base_idx: ir.Value | None, body_args, num_steps: int):
     outs = body_args
     for step in range(num_steps):
-      if has_loop_index:
+      if base_idx is not None:
         idx = arith_dialect.addi(base_idx, const(step)) if step else base_idx
         jaxpr_args = [*consts, idx, *outs]
       else:
@@ -3965,39 +3971,72 @@ def _lower_jaxpr_to_for_loop(
       )
     return as_values(outs, out_avals)
 
-  if isinstance(length, ir.Value):
+  carry = as_values(args, arg_avals)
+  if upper_bound is not None:
+    if length is not None:
+      raise ValueError("Cannot specify both `upper_bound` and `length`.")
+    if lower_bound is None:
+      raise ValueError("`lower_bound` must be specified with `upper_bound`.")
     if unroll != 1:
       raise NotImplementedError(
-          "``length`` must be an integer when ``unroll`` is specified, got"
-          f" {length}"
+          "`unroll` is not supported with dynamic `upper_bound`."
       )
-    trip_count = length
-    main_steps = remainder = 0
-  elif unroll == 0 or length // unroll <= 1:
-    trip_count = None
-    main_steps = 0
-    remainder = length
-  else:
-    num_trips, remainder = divmod(length, unroll)
-    trip_count = const(num_trips)
-    main_steps = num_trips * unroll
+    return mgpu.fori(
+        upper_bound,
+        carry,
+        lower_bound=lower_bound,
+    )(lambda i, body_args: unroll_body(i, body_args, 1)).results
 
-  carry = as_values(args, arg_avals)
-  if trip_count is not None:
+  if length is None:
+    raise ValueError("One of `upper_bound` or `length` must be specified.")
+
+  if unroll == 0 or length // unroll <= 1:
+    if length:
+      carry = unroll_body(lower_bound, carry, length)
+    return carry
+
+  num_trips, remainder = divmod(length, unroll)
+  main_steps = num_trips * unroll
+
+  const_lb: int | None = None
+  if (
+      isinstance(lower_bound, ir.OpResult)
+      and isinstance(idx_type, ir.IntegerType)
+  ):
+    lb_op = lower_bound.owner.opview
+    if isinstance(lb_op, arith_dialect.ConstantOp):
+      lb_val = lb_op.literal_value
+      assert isinstance(lb_val, int)
+      max_int = (1 << (idx_type.width - 1)) - 1
+      if lb_val + main_steps <= max_int:
+        const_lb = lb_val
+
+  if const_lb is not None:
+    loop_ub = const(const_lb + main_steps)
+    carry = mgpu.fori(
+        loop_ub,
+        carry,
+        lower_bound=lower_bound,
+        step=const(unroll),
+    )(lambda i, body_args: unroll_body(i, body_args, unroll)).results
+    epilogue_start = loop_ub
+  else:
     def main_loop(i, body_args):
-      base_idx = start
-      if has_loop_index:
+      base_idx = lower_bound
+      if base_idx is not None:
         if unroll > 1:
           i = arith_dialect.muli(i, const(unroll))
-        base_idx = arith_dialect.addi(start, i)
+        base_idx = arith_dialect.addi(base_idx, i)
       return unroll_body(base_idx, body_args, unroll)
 
-    carry = mgpu.fori(trip_count, carry)(main_loop).results
+    carry = mgpu.fori(const(num_trips), carry)(main_loop).results
+    if remainder and lower_bound is not None:
+      epilogue_start = arith_dialect.addi(lower_bound, const(main_steps))
+    else:
+      epilogue_start = None
 
   if remainder:
-    if has_loop_index and main_steps:
-      start = arith_dialect.addi(start, const(main_steps))
-    carry = unroll_body(start, carry, remainder)
+    carry = unroll_body(epilogue_start, carry, remainder)
   return carry
 
 
@@ -4034,24 +4073,25 @@ def _scan_lowering_rule(
   if has_loop_index:
     start, *args = args
     index_aval, *_ = arg_avals
-    start: ir.Value = _ensure_ir_value(start, index_aval.dtype)
+    lower_bound: ir.Value | None = _ensure_ir_value(start, index_aval.dtype)
   else:
-    start = _i32_constant(0)
+    lower_bound = None
 
   for_out = _lower_jaxpr_to_for_loop(
       ctx,
       body_jaxpr,
-      start,
-      length,
+      lower_bound,
       consts,
       *args,
-      has_loop_index=has_loop_index,
+      length=length,
       unroll=unroll,
   )
-  if has_loop_index:
+  if lower_bound is not None:
     # Need to return the final loop index value if the outer scan expects
     # it as an output.
-    loop_index = arith_dialect.addi(start, _ir_constant(length, start.type))
+    loop_index = arith_dialect.addi(
+        lower_bound, _ir_constant(length, lower_bound.type)
+    )
     return [loop_index, *for_out]
   return for_out
 
@@ -4086,10 +4126,9 @@ def _lower_while_via_fori(
       ctx,
       fori_jaxpr,
       lb,
-      arith_dialect.subi(ub, lb),
       consts,
       *args,
-      has_loop_index=True,
+      upper_bound=ub,
   )
   return ub, ub, *for_out
 
