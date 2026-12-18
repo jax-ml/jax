@@ -1660,6 +1660,49 @@ class JitTest(jtu.BufferDonationTestCase):
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
 
+  @unittest.skipIf(
+      xla_version < 99,
+      "Requires xla_version >= 99",
+  )
+  def test_jit_large_fusion_intrinsic_lowering(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43054:
+    # XLA:CPU LowerXlaIntrinsicLibPass previously ran greedy region
+    # simplification on fusions with many control-flow blocks, causing
+    # compilation hangs on large modules with math intrinsics.
+    n = 64
+    perm = [(i * 7) % n for i in range(n)]
+
+    @jit
+    def f(x):
+      y = jnp.exp(x)
+      parts = [y[p : p + 1] for p in perm]
+      z = jnp.concatenate(parts, axis=0)
+      return lax.while_loop(
+          lambda state: state[0] < 3,
+          lambda state: (
+              state[0] + 1,
+              lax.cond(
+                  state[0] % 2 == 0,
+                  lambda v: jnp.log1p(jnp.exp(v)),
+                  lambda v: jnp.exp(jnp.log1p(v)),
+                  state[1],
+              ),
+          ),
+          (jnp.int32(0), z),
+      )[1]
+
+    x = jnp.linspace(-0.5, 0.5, n)
+    out = f(x)
+
+    expected = np.exp(np.asarray(x))[perm]
+    for step in range(3):
+      if step % 2 == 0:
+        expected = np.log1p(np.exp(expected))
+      else:
+        expected = np.exp(np.log1p(expected))
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    self.assertAllClose(out, expected, rtol=tol, atol=tol)
+
 
   @unittest.skipIf(
       jaxlib_extension_version < 533,
