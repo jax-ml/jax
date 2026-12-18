@@ -1982,10 +1982,6 @@ pallas_tpu_pipeline_explicit_indices = bool_state(
     include_in_trace_context=True,
 )
 
-# Temporary allowlist of file path suffixes whose pltpu.emit_pipeline* calls
-# still default to _explicit_indices=False.
-pallas_tpu_emit_pipeline_legacy_files: tuple[str, ...] = ()
-
 
 # This flag is for internal use.
 # TODO(tianjianlu): Removes once we always enable cusparse lowering.
