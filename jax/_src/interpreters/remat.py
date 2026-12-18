@@ -57,6 +57,7 @@ def remat_transform(policy, f, *args, custom_vjp_rules):
     src = source_info_util.current()
     out_tracer_ft = out_tracer_ft.map(partial(jaxpr_trace.to_jaxpr_tracer, source_info=src))
     jaxpr, res = jaxpr_trace.to_jaxpr(list(out_tracer_ft), dbg, src)
+    jaxpr_trace.invalidate()
     in_tree, out_tree = args_ft.tree, out_ft.tree
     del trace, in_tracers, out_tracer_ft
   rem = Partial(partial(_f_rem, jaxpr, in_tree, out_tree),
@@ -155,6 +156,7 @@ def remat_subtrace(f: Callable, tag: core.TraceTag, policy,
   out_rem = map(partial(rem_trace.to_jaxpr_tracer, source_info=source_info), out_rem)
   jaxpr, consts = rem_trace.to_jaxpr(out_rem, debug_info.with_unknown_names(),
                                      source_info)
+  rem_trace.invalidate()
   which_env = [(isinstance(c, pe.DynamicJaxprTracer) and
                 getattr(c._trace, 'tag', None) is tag) for c in consts]
   jaxpr = pe.move_envvars(jaxpr, tuple(which_env))
