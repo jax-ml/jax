@@ -250,6 +250,19 @@ def _resolve_tiling(
         "use_tc_tiling_on_sc= is not supported for TC kernels"
     )
 
+  if kernel_type is None:
+    # Mixed TC+SC kernel: do not override tiling. Setting COMPACT would force
+    # T(8,128) on all HBM inputs including those only accessed by TensorCore,
+    # causing XLA to insert unnecessary retiling copies before every call.
+    # Omitting the tiling field lets XLA use the standard TC-compatible layout
+    # for TC inputs while the SC side is unaffected.
+    # See https://github.com/jax-ml/jax/issues/43625.
+    if mosaic_params.use_tc_tiling_on_sc is not None:
+      raise ValueError(
+          "use_tc_tiling_on_sc= is not supported for mixed TC+SC kernels"
+      )
+    return None
+
   return (
       tpu_custom_call.Tiling.COMPACT
       if mosaic_params.use_tc_tiling_on_sc
