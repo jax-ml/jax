@@ -4283,5 +4283,80 @@ class LoweringCacheTest(jtu.JaxTestCase):
       )
 
 
+class UnusedSemaphoreArgTest(jtu.JaxTestCase):
+  """Regression tests for https://github.com/jax-ml/jax/issues/43544.
+
+  An unused semaphore argument must still reach the custom call in the correct
+  semaphore memory space.  Previously it was treated as a plain HBM scalar,
+  causing "bytes not a multiple of 32" on SCS and "non-persistent argument
+  must be in core-local memory" on mixed TC+SCS kernels.
+  """
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.is_device_tpu_at_least(7):
+      self.skipTest("Test requires TPU v7x or later")
+
+  def test_scs_kernel_unused_scs_semaphore(self):
+    """SCS kernel with an unused SCS semaphore should not raise."""
+    sc_mesh = plsc.ScalarSubcoreMesh(axis_name="sc", num_cores=1)
+
+    def copy(x_ref, sem_ref, o_ref):
+      del sem_ref
+      pltpu.sync_copy(x_ref, o_ref)
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    @jax.jit
+    def f(x):
+      sem = pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ sc_mesh)
+      return pl.kernel(copy, mesh=sc_mesh, out_type=x)(x, sem)
+
+    result = f(x)
+    np.testing.assert_array_equal(result, x)
+
+  def test_mixed_tc_scs_kernel_unused_tc_semaphore(self):
+    """Mixed TC+SCS kernel with an unused TC semaphore should not raise."""
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
+    sc_mesh = plsc.ScalarSubcoreMesh(axis_name="sc", num_cores=1)
+
+    def copy(x_ref, sem_ref, o_ref):
+      del sem_ref
+      pltpu.sync_copy(x_ref, o_ref)
+
+    def idle(x_ref, sem_ref, o_ref):
+      del x_ref, sem_ref, o_ref
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    @jax.jit
+    def f(x):
+      sem = pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ tc_mesh)
+      return pl.kernel(
+          [copy, idle], mesh=[tc_mesh, sc_mesh], out_type=x
+      )(x, sem)
+
+    result = f(x)
+    np.testing.assert_array_equal(result, x)
+
+  def test_tc_kernel_unused_tc_semaphore(self):
+    """TC-only kernel with an unused TC semaphore should still work."""
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
+
+    def copy(x_ref, sem_ref, o_ref):
+      del sem_ref
+      pltpu.sync_copy(x_ref, o_ref)
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+
+    @jax.jit
+    def f(x):
+      sem = pl.empty_ref_like(pltpu.SemaphoreType.REGULAR(()) @ tc_mesh)
+      return pl.kernel(copy, mesh=tc_mesh, out_type=x)(x, sem)
+
+    result = f(x)
+    np.testing.assert_array_equal(result, x)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
