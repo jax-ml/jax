@@ -137,8 +137,7 @@ class SinhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.sinh,
-        np.sinh,
-        mpmath.sinh,
+        util.mpmath_reference(mpmath.sinh, np.sinh),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -181,8 +180,7 @@ class CoshTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.cosh,
-        np.cosh,
-        mpmath.cosh,
+        util.mpmath_reference(mpmath.cosh, np.cosh),
         dtype,
         bounds=bounds,
         ignore_inputs=ignore_inputs,
@@ -208,8 +206,7 @@ class TanhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.tanh,
-        np.tanh,
-        mpmath.tanh,
+        util.mpmath_reference(mpmath.tanh, np.tanh),
         dtype,
         bounds=bounds,
         input_ftz=input_ftz,
@@ -252,8 +249,10 @@ class TanhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         tanh_grad,
-        lambda x: np.square(np.reciprocal(np.cosh(x))),
-        lambda x: 1 / mpmath.cosh(x) ** 2,
+        util.mpmath_reference(
+            lambda x: 1 / mpmath.cosh(x) ** 2,
+            lambda x: np.square(np.reciprocal(np.cosh(x))),
+        ),
         dtype,
         bounds=bounds,
         interesting_points=_tanh_interesting_points(dtype),
@@ -277,8 +276,10 @@ class TanhGradTest(jtu.JaxTestCase):
       util.check_unary_precision(
           self,
           tanh_grad_highest,
-          lambda x: np.square(np.reciprocal(np.cosh(x))),
-          lambda x: 1 / mpmath.cosh(x) ** 2,
+          util.mpmath_reference(
+              lambda x: 1 / mpmath.cosh(x) ** 2,
+              lambda x: np.square(np.reciprocal(np.cosh(x))),
+          ),
           dtype,
           bounds=bounds,
           interesting_points=_tanh_interesting_points(dtype),
@@ -371,8 +372,7 @@ class AcoshTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.acosh,
-        np.arccosh,
-        mpmath.acosh,
+        util.mpmath_reference(mpmath.acosh, np.arccosh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -395,11 +395,13 @@ class AcoshGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         acosh_grad,
-        lambda x: np.reciprocal(np.sqrt(x - 1.0) * np.sqrt(x + 1.0)),
-        lambda x: (
-            mpmath.nan
-            if x < 1
-            else (mpmath.inf if x == 1 else 1 / mpmath.sqrt(x * x - 1))
+        util.mpmath_reference(
+            lambda x: (
+                mpmath.nan
+                if x < 1
+                else (mpmath.inf if x == 1 else 1 / mpmath.sqrt(x * x - 1))
+            ),
+            lambda x: np.reciprocal(np.sqrt(x - 1.0) * np.sqrt(x + 1.0)),
         ),
         dtype,
         bounds=bounds,
@@ -441,8 +443,7 @@ class AsinhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.asinh,
-        np.arcsinh,
-        mpmath.asinh,
+        util.mpmath_reference(mpmath.asinh, np.arcsinh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -465,8 +466,10 @@ class AsinhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         asinh_grad,
-        lambda x: np.reciprocal(np.sqrt(np.square(x) + 1.0)),
-        lambda x: 1 / mpmath.sqrt(x * x + 1),
+        util.mpmath_reference(
+            lambda x: 1 / mpmath.sqrt(x * x + 1),
+            lambda x: np.reciprocal(np.sqrt(np.square(x) + 1.0)),
+        ),
         dtype,
         bounds=bounds,
     )
@@ -507,8 +510,7 @@ class AtanhTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         jnp.atanh,
-        np.arctanh,
-        mpmath.atanh,
+        util.mpmath_reference(mpmath.atanh, np.arctanh),
         dtype,
         bounds=bounds,
         interesting_points=interesting_points,
@@ -528,8 +530,10 @@ class AtanhGradTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         atanh_grad,
-        lambda x: np.reciprocal((1.0 - x) * (1.0 + x)),
-        lambda x: mpmath.inf if abs(x) == 1 else 1 / (1 - x * x),
+        util.mpmath_reference(
+            lambda x: mpmath.inf if abs(x) == 1 else 1 / (1 - x * x),
+            lambda x: np.reciprocal((1.0 - x) * (1.0 + x)),
+        ),
         dtype,
         bounds=bounds,
         domain=lambda dt: (

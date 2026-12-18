@@ -231,6 +231,61 @@ class DialectTest(MosaicGpuTest):
     self.assertIsInstance(partitioned, mgpu.dialect.CopyPartitionedAttr)
     self.assertEqual(partitioned.axis, 1)
 
+  @parameterized.parameters(
+      (1, ir.F16Type.get, 16, "h"),
+      (1, ir.BF16Type.get, 16, "h"),
+      (1, lambda: ir.IntegerType.get_signless(16), 16, "h"),
+      (2, lambda: ir.IntegerType.get_signless(8), 16, "h"),
+      (2, ir.F16Type.get, 32, "r"),
+      (2, ir.BF16Type.get, 32, "r"),
+      (2, lambda: ir.IntegerType.get_signless(16), 32, "r"),
+      (4, lambda: ir.IntegerType.get_signless(8), 32, "r"),
+      (1, ir.F32Type.get, 32, "r"),
+      (1, lambda: ir.IntegerType.get_signless(32), 32, "r"),
+  )
+  def test_inline_ptx_vector_operands_and_results(
+      self, length, get_elem_ty, ptx_bits, expected_constraint
+  ):
+    with self.kernel():
+      vec_ty = ir.VectorType.get((length,), get_elem_ty())
+      arg = undefs(vec_ty)
+      res = mgpu_utils.inline_ptx(
+          f"mov.b{ptx_bits} $0, $1;", arg, result_types=vec_ty
+      )
+      self.assertEqual(res.type, vec_ty)
+    self.assertTrue(self.module.operation.verify())
+    [asm_op] = self.find_ops(llvm.InlineAsmOp)
+    self.assertEqual(
+        asm_op.constraints.value,
+        f"={expected_constraint},{expected_constraint}",
+    )
+
+  @parameterized.parameters(
+      lambda: ir.VectorType.get((2,), ir.F32Type.get()),
+      lambda: ir.VectorType.get((2,), ir.IntegerType.get_signless(32)),
+      lambda: ir.VectorType.get((4,), ir.F16Type.get()),
+      lambda: ir.VectorType.get((1,), ir.F64Type.get()),
+      lambda: ir.VectorType.get((1,), ir.IntegerType.get_signless(8)),
+      lambda: ir.VectorType.get((3,), ir.IntegerType.get_signless(16)),
+      lambda: ir.VectorType.get((4,), ir.IntegerType.get_signless(4)),
+      lambda: ir.VectorType.get((8,), ir.IntegerType.get_signless(4)),
+      lambda: ir.VectorType.get((2,), ir.IntegerType.get_signed(16)),
+      lambda: ir.VectorType.get((2,), ir.IntegerType.get_unsigned(16)),
+      lambda: ir.VectorType.get((2,), ir.Float8E4M3FNType.get()),
+      lambda: ir.VectorType.get((4,), ir.Float8E4M3FNType.get()),
+      lambda: ir.VectorType.get((8,), ir.Float4E2M1FNType.get()),
+      lambda: ir.VectorType.get((1, 2), ir.F16Type.get()),
+      lambda: ir.VectorType.get((2,), ir.F16Type.get(), scalable=[True]),
+  )
+  def test_inline_ptx_unsupported_vector_types(self, get_vec_ty):
+    with self.kernel():
+      vec_ty = get_vec_ty()
+      arg = undefs(vec_ty)
+      with self.assertRaises(NotImplementedError):
+        mgpu_utils.inline_ptx("nop;", arg)
+      with self.assertRaises(NotImplementedError):
+        mgpu_utils.inline_ptx("nop;", result_types=vec_ty)
+
   def test_initialize_barrier_op_arrival_count_must_be_strictly_positive(self):
     with ir.InsertionPoint(self.module.body):
       mgpu.dialect.initialize_barrier(
@@ -271,9 +326,7 @@ class DialectTest(MosaicGpuTest):
       )
       mgpu.dialect.tcgen05_commit_arrive(barrier)
       mgpu.dialect.tcgen05_commit_arrive(barrier, predicate=pred)
-      # TODO(bchetioui): remove `hasattr` check once minimum jaxlib version is >= 0.12.1.
-      if hasattr(mgpu.dialect.TcGen05CommitArriveOp, "commit_a_read_only"):
-        mgpu.dialect.tcgen05_commit_arrive(barrier, commit_a_read_only=True)
+      mgpu.dialect.tcgen05_commit_arrive(barrier, commit_a_read_only=True)
     self.assertTrue(self.module.operation.verify())
 
   def test_async_load_op_source_and_dest_must_have_same_element_type(self):
@@ -1702,6 +1755,35 @@ ir.MLIRError,
           ir.MLIRError, "Operand shape does not match result shape"
       ):
         mgpu.dialect.vector_concat([x, y], 0)
+
+  def test_mulf_mixed_dtypes(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([128], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E5M2Type.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    self.assertTrue(self.module.operation.verify())
+
+  def test_mulf_shape_mismatch(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "mulf"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    with ir.InsertionPoint(self.module.body):
+      x, y = undefs(
+          ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
+          ir.VectorType.get([64], ir.Float8E4M3FNType.get()),
+      )
+      out_ty = ir.VectorType.get([128], ir.Float8E4M3FNType.get())
+      mgpu.dialect.mulf(out_ty, x, y)
+    with self.assertRaisesRegex(
+        ir.MLIRError, "lhs, rhs, and result must have the same shape"
+    ):
+      self.module.operation.verify()
 
   def test_custom_primitive_op_args_must_match_args_of_terminator(self):
     with ir.InsertionPoint(self.module.body):
@@ -3356,6 +3438,7 @@ class DialectLoweringTest(MosaicGpuTest):
           (16, ir.Float8E4M3FNType.get),
           (32, ir.Float8E8M0FNUType.get),
       ),
+      a_in_tmem=(False, True),
   )
   def test_tcgen05_mma_instr_k_decomposition(
       self,
@@ -3364,6 +3447,7 @@ class DialectLoweringTest(MosaicGpuTest):
       k_and_num_instrs,
       collective,
       scale_block_and_type,
+      a_in_tmem,
   ):
     if a_scale_128_lane and arch_minor < 7:
       self.skipTest("128-lane A scales are only supported on sm_107f.")
@@ -3389,6 +3473,12 @@ class DialectLoweringTest(MosaicGpuTest):
         return ref
 
       tmem_addr = arith.constant(i32, 0)
+      if a_in_tmem:
+        a = tcgen05.TMEMRef(
+            tmem_addr, (m, k), f4, tcgen05.tmem_default_layout(packing=8)
+        )
+      else:
+        a = tiled_ref((m, k))
       tcgen05.mma(
           tcgen05.TMEMRef(
               tmem_addr,
@@ -3396,7 +3486,7 @@ class DialectLoweringTest(MosaicGpuTest):
               ir.F32Type.get(),
               tcgen05.tmem_default_layout(packing=1),
           ),
-          tiled_ref((m, k)),
+          a,
           mgpu_utils.memref_transpose(tiled_ref((n, k)), (1, 0, 3, 2)),
           a_swizzle=128,
           b_swizzle=128,
@@ -3440,8 +3530,12 @@ class DialectLoweringTest(MosaicGpuTest):
       swizzle=(64, 128),
       k=(128, 256, 384),
       collective=(False, True),
+      scaled=(False, True),
+      a_in_tmem=(False, True),
   )
-  def test_tcgen05_mma_f8_instr_k_decomposition(self, swizzle, k, collective):
+  def test_tcgen05_mma_f8_instr_k_decomposition(
+      self, swizzle, k, collective, scaled, a_in_tmem
+  ):
     m = n = 128
     n_collective = n * (2 if collective else 1)
     i32 = ir.IntegerType.get_signless(32)
@@ -3460,28 +3554,165 @@ class DialectLoweringTest(MosaicGpuTest):
         ref = undefs(ir.MemRefType.get(tiled_shape, f8, memory_space=smem))
         return ref
 
+      def scale_ref(rows):
+        return tcgen05.TMEMRef(
+            undefs(i32),
+            (rows, k // 32),
+            ir.Float8E8M0FNUType.get(),
+            tcgen05.scales_layout(),
+        )
+
+      if a_in_tmem:
+        a = tcgen05.TMEMRef(
+            undefs(i32), (m, k), f8, tcgen05.tmem_default_layout(packing=4)
+        )
+      else:
+        a = tiled_ref((m, k))
       tcgen05.mma(
           tcgen05.TMEMRef(
-              arith.constant(i32, 0),
+              undefs(i32),
               (m, n_collective),
               ir.F32Type.get(),
               tcgen05.tmem_default_layout(packing=1),
           ),
-          tiled_ref((m, k)),
+          a,
           mgpu_utils.memref_transpose(tiled_ref((n, k)), (1, 0, 3, 2)),
           a_swizzle=swizzle,
           b_swizzle=swizzle,
+          a_scale=scale_ref(m) if scaled else None,
+          b_scale=scale_ref(n_collective) if scaled else None,
           collective=collective,
       )
     self.assertTrue(self.module.operation.verify())
 
-    # Bit 29 of the instruction descriptor selects K=64 (instead of K=32).
     instr_ks = []
     for op in self.find_ops(llvm.InlineAsmOp):
       if "tcgen05.mma" in op.asm_string.value:
         idesc = op.operands[3].owner.literal_value & 0xFFFFFFFF
-        instr_ks.append(64 if (idesc >> 29) & 1 else 32)
+        if scaled:
+          # Bits 3 (upper) and 31 (lower) of the instruction descriptor encode K.
+          k_encoding = ((idesc >> 3) & 1) << 1 | (idesc >> 31) & 1
+        else:
+          # Bit 29 of the instruction descriptor encodes K.
+          k_encoding = (idesc >> 29) & 1
+        instr_ks.append({0: 32, 1: 64}[k_encoding])
     self.assertEqual(instr_ks, [64] * (k // 64))
+
+  def test_tcgen05_mma_smem_descriptor_version(self):
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 0)
+    )
+    m = n = 128
+    k = 64
+    with self.kernel():
+      f16 = ir.F16Type.get()
+      smem = mgpu_utils.smem()
+      tiled_ty = ir.MemRefType.get((m // 8, 1, 8, k), f16, memory_space=smem)
+      a, b = undefs(tiled_ty, tiled_ty)
+      tcgen05.mma(
+          tcgen05.TMEMRef(
+              undefs(i32),
+              (m, n),
+              ir.F32Type.get(),
+              tcgen05.tmem_default_layout(packing=1),
+          ),
+          a,
+          mgpu_utils.memref_transpose(b, (1, 0, 3, 2)),
+          a_swizzle=128,
+          b_swizzle=128,
+      )
+    self.assertTrue(self.module.operation.verify())
+
+    # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001.
+    mma_ops = [
+        op
+        for op in self.find_ops(llvm.InlineAsmOp)
+        if "tcgen05.mma" in op.asm_string.value
+    ]
+    self.assertNotEmpty(mma_ops)
+    for op in mma_ops:
+      desc_high_words = re.findall(
+          r"mov\.b64 ([ab])_desc, \{\1_desc_low, (\d+)\};",
+          op.asm_string.value,
+      )
+      self.assertCountEqual([name for name, _ in desc_high_words], ("a", "b"))
+      for _, high_word in desc_high_words:
+        self.assertEqual((int(high_word) >> (46 - 32)) & 0b111, 0b001)
+
+  @parameterized.named_parameters(
+      (
+          "scales",
+          (1, 1, 32, 16),
+          (128, 4),
+          ir.Float8E8M0FNUType.get,
+          tcgen05.scales_layout,
+          tcgen05.async_copy_scales_smem_to_tmem,
+          {},
+      ),
+      (
+          "b_scales_m64_collective",
+          (1, 1, 64, 16),
+          (256, 4),
+          ir.Float8E8M0FNUType.get,
+          tcgen05.b_scales_m64_collective_layout,
+          tcgen05.async_copy_scales_smem_to_tmem,
+          {"collective": True},
+      ),
+      (
+          "sparse_metadata",
+          (1, 1, 128, 64),
+          (128, 64),
+          lambda: ir.IntegerType.get_signless(2),
+          tcgen05.sparse_meta_layout,
+          tcgen05.async_copy_sparse_metadata_smem_to_tmem,
+          {},
+      ),
+      (
+          "operand",
+          (16, 1, 8, 64),
+          (128, 64),
+          ir.F16Type.get,
+          lambda: tcgen05.tmem_default_layout(packing=2),
+          tcgen05.async_copy_smem_to_tmem,
+          {"swizzle": 128},
+      ),
+  )
+  def test_tcgen05_cp_smem_descriptor_version(
+      self, smem_shape, tmem_shape, dtype_fn, layout_fn, copy_fn, kwargs
+  ):
+    i32 = ir.IntegerType.get_signless(32)
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 0)
+    )
+    with self.kernel():
+      dtype = dtype_fn()
+      smem_ref = undefs(
+          ir.MemRefType.get(smem_shape, dtype, memory_space=mgpu_utils.smem())
+      )
+      tmem_ref = tcgen05.TMEMRef(undefs(i32), tmem_shape, dtype, layout_fn())
+      copy_fn(smem_ref, tmem_ref, **kwargs)
+    self.assertTrue(self.module.operation.verify())
+
+    # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001.
+    cp_ops = [
+        op
+        for op in self.find_ops(llvm.InlineAsmOp)
+        if "tcgen05.cp" in op.asm_string.value
+    ]
+    self.assertNotEmpty(cp_ops)
+    for op in cp_ops:
+      desc_op = op.operands[1].owner
+      self.assertIsInstance(desc_op, llvm.OrOp)
+      desc_const = desc_op.rhs.owner
+      self.assertIsInstance(desc_const, arith.ConstantOp)
+      self.assertEqual((desc_const.literal_value >> 46) & 0b111, 0b001)
 
 
 if hp is not None:

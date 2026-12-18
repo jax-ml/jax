@@ -288,6 +288,37 @@ class LinalgShardingTest(jtu.JaxTestCase):
         l @ np.swapaxes(l, -1, -2), spd_np, atol=1e-4, rtol=1e-4)
     self.assertNotIn("all-", chol_jit.lower(spd).compile().as_text())
 
+  @jtu.with_explicit_mesh((2, 2), ("x", "y"))
+  def test_explicit_sharding_cholesky_update(self, mesh):
+    rng = np.random.default_rng(0)
+    a_np = rng.standard_normal((4, 4), dtype=np.float32)
+    spd_np = a_np @ a_np.T + 4.0 * np.eye(4, dtype=np.float32)
+    r_np = np.linalg.cholesky(spd_np).T
+    w_np = rng.standard_normal((4,), dtype=np.float32)
+
+    r_rep = jax.device_put(r_np, jax.NamedSharding(mesh, P(None, None)))
+    w_rep = jax.device_put(w_np, jax.NamedSharding(mesh, P(None)))
+    out = jax.jit(lax.linalg.cholesky_update)(r_rep, w_rep)
+    self.assertEqual(out.sharding, jax.NamedSharding(mesh, P(None, None)))
+    self.assertAllClose(
+        out.T @ out, spd_np + np.outer(w_np, w_np), atol=1e-4, rtol=1e-4)
+
+    out_empty_s = jax.jit(
+        lambda: lax.linalg.cholesky_update(r_np, w_np)
+    ).trace().out_info.sharding
+    self.assertEqual(
+        out_empty_s, jax.NamedSharding(mesh.abstract_mesh, P(None, None)))
+
+    r_sharded = jax.device_put(r_np, jax.NamedSharding(mesh, P("x", None)))
+    with self.assertRaisesRegex(
+        core.ShardingTypeError, "unsharded on non-batch dimensions"):
+      jax.jit(lax.linalg.cholesky_update)(r_sharded, w_rep)
+
+    w_sharded = jax.device_put(w_np, jax.NamedSharding(mesh, P("x")))
+    with self.assertRaisesRegex(
+        core.ShardingTypeError, "unsharded on non-batch dimensions"):
+      jax.jit(lax.linalg.cholesky_update)(r_rep, w_sharded)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

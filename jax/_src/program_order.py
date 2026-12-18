@@ -30,6 +30,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.lax import eval_jaxpr as eval_jaxpr_rules
 from jax._src.lax.lax import create_token, optimization_barrier
@@ -129,9 +130,8 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
   if strict_in:
     args = optimization_barrier(args)
   foreach(write, jaxpr.invars, args)
-  last_used = core.last_used(jaxpr)
   prev_eqn = None
-  for cur_eqn in jaxpr.eqns:
+  for cur_eqn, dead in zip(jaxpr.eqns, core.dead_vars(jaxpr)):
     bind_params = cur_eqn.primitive.get_bind_params(cur_eqn.params)
     name_stack = source_info_util.current_name_stack() + cur_eqn.source_info.name_stack
     traceback = cur_eqn.source_info.traceback
@@ -174,7 +174,7 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
         ans = cur_eqn.primitive.bind(*cur_inps, **bind_params)
     eqn_write(cur_eqn, ans)
     prev_eqn = cur_eqn
-    core.clean_up_dead_vars(cur_eqn, env, last_used)
+    for v in dead: del env[v]
   outvals = map(read, jaxpr.outvars)
   if strict_out:
     outvals = optimization_barrier(outvals)
@@ -186,11 +186,17 @@ def eval_jaxpr_program_order(strict_in, strict_out, jaxpr, consts, *args):
 program_order_p.def_impl(core.eval_jaxpr_p.impl)
 program_order_p.def_effectful_abstract_eval(core.eval_jaxpr_p.abstract_eval)
 
+def _program_order_partition_rule(
+    in_avals, out_avals, *args, call_jaxpr, **params):
+  del in_avals, out_avals
+  return program_order_p.bind(
+      *args, call_jaxpr=pxla.partition_jaxpr(call_jaxpr), **params)
+
 mlir.register_lowering(
     program_order_p,
     partial(mlir.core_call_lowering, name="program_order", inline_jax_late=True),
-    cacheable=False,
-    shard_map_collective_rule=lambda *_, **__: None)
+    cacheable=False)
+core.decompose_partition_rules[program_order_p] = _program_order_partition_rule
 
 batching.fancy_primitive_batchers[program_order_p] = partial(
     eval_jaxpr_rules.eval_jaxpr_batch, program_order_p)

@@ -17,12 +17,10 @@
 See discussion in https://docs.jax.dev/en/latest/pallas/tpu/matmul.html.
 """
 
-import functools
-
 import jax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 
 
 def matmul_kernel(x_tile_ref, y_tile_ref, o_tile_ref, acc_ref):
@@ -40,9 +38,7 @@ def matmul_kernel(x_tile_ref, y_tile_ref, o_tile_ref, acc_ref):
   o_tile_ref[...] = acc_ref[...].astype(o_tile_ref.dtype)
 
 
-@functools.partial(
-    jax.jit, static_argnames=["block_shape", "block_k", "debug", "out_dtype"]
-)
+@jax.jit(static_argnames=["block_shape", "block_k", "debug", "out_dtype"])
 def matmul(
     x: jax.Array,
     y: jax.Array,

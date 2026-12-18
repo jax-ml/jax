@@ -35,7 +35,6 @@
 name: CI - Wheel Tests (Continuous)
 permissions:
   contents: read
-  actions: read
 
 on:
   schedule:
@@ -502,7 +501,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -545,7 +543,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -578,9 +575,7 @@ jobs:
       }}
     uses: ./.github/workflows/bazel_rocm.yml
     permissions:
-      id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -620,7 +615,6 @@ jobs:
     uses: ./.github/workflows/bazel_rocm.yml
     permissions:
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:

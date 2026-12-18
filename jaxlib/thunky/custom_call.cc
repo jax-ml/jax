@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "jaxlib/thunky/proto_to_thunks.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registration.h"
 #include "xla/backends/gpu/runtime/thunk.h"
@@ -108,6 +109,8 @@ XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "thunky.inline_module",
                          "CUDA", kThunkyInlineModuleFfiStub);
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "thunky.inline_module",
                          "ROCM", kThunkyInlineModuleFfiStub);
+XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "thunky.inline_module",
+                         "ONEAPI", kThunkyInlineModuleFfiStub);
 
 }  // namespace
 }  // namespace xla::gpu

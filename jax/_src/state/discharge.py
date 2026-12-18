@@ -25,7 +25,6 @@ from jax._src import ad_util
 from jax._src import api_util
 from jax._src import core
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
 from jax._src import pjit
 from jax._src import sharding_impls
 from jax._src import source_info_util
@@ -382,7 +381,16 @@ def _maybe_convert_to_dynamic_slice(
     if isinstance(i, indexing.Slice) and i.stride > 1:
       return None
 
-  _convert_i32 = lambda x: lax.convert_element_type(x, np.dtype("int32"))
+  # Keep in-range static ints as np.int32 so lax.dynamic_slice's static fast
+  # path does not stage convert_element_type ops.
+  def _convert_i32(x):
+    if (
+        isinstance(x, (int, np.integer))
+        and not isinstance(x, (bool, np.bool_))
+        and np.iinfo(np.int32).min <= int(x) <= np.iinfo(np.int32).max
+    ):
+      return np.int32(x)
+    return lax.convert_element_type(x, np.dtype("int32"))
   starts = tuple(
       _convert_i32(i.start) if isinstance(i, indexing.Slice)
       else _convert_i32(i) for i in indexer.indices
@@ -692,7 +700,11 @@ def _optimization_barrier_discharge_rule(
 def _addupdate_discharge(x, val, idx, tree):
   from jax._src.numpy import lax_numpy  # pyrefly: ignore[missing-import]
 
-  transforms = list(tree_util.tree_unflatten(tree, idx))
+  # Drop trivial indexers (e.g. [:]) before the multi-indexer check below.
+  transforms = [
+      t for t in tree_util.tree_unflatten(tree, idx)
+      if not (isinstance(t, indexing.NDIndexer) and _is_trivial_indexer(t))
+  ]
   if any(isinstance(t, BitcastTransform) for t in transforms):
     raise NotImplementedError(
         "`addupdate` (`+=`) is not supported on bitcast views. Use explicit"
@@ -735,9 +747,7 @@ def _addupdate_discharge(x, val, idx, tree):
     val = lax_numpy.broadcast_to(val, trailing_reshapes[-1].shape)
     val = lax.reshape(val, indexer.get_indexer_shape())
 
-  if _is_trivial_indexer(indexer):
-    x_updated = x_reshaped + val
-  elif maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
+  if maybe_slice := _maybe_convert_to_dynamic_slice(indexer):
     starts, sizes, squeeze_dims = maybe_slice
     x_old = lax_slicing.dynamic_slice(x_reshaped, starts, sizes)
     val = lax.expand_dims(val, squeeze_dims)
@@ -767,13 +777,11 @@ def _addupdate_discharge(x, val, idx, tree):
 def _cached_closed_jaxpr_discharge(closed_jaxpr: core.Jaxpr, *, strip_memory_space: bool):
   num_outs = len(closed_jaxpr.outvars)
   discharged_closed_jaxpr = discharge_state(closed_jaxpr, strip_memory_space=strip_memory_space)
-  fun = lu.wrap_init(core.jaxpr_as_fun(discharged_closed_jaxpr),
-                     debug_info=discharged_closed_jaxpr.debug_info)
-  return discharged_closed_jaxpr, num_outs, fun
+  return discharged_closed_jaxpr, num_outs
 
 def _eval_jaxpr_discharge_rule(
     prim, ctx: DischargeContext, *args, call_jaxpr: core.Jaxpr, **params):
-  discharged_jaxpr, num_outs, _ = _cached_closed_jaxpr_discharge(
+  discharged_jaxpr, num_outs = _cached_closed_jaxpr_discharge(
       call_jaxpr, strip_memory_space=ctx.strip_memory_space)
   out_and_ref_vals = prim.bind(*args, call_jaxpr=discharged_jaxpr, **params)
   out_vals, ref_vals = split_list(out_and_ref_vals, [num_outs])
@@ -833,6 +841,17 @@ def _run_state_impl(*args: Any, jaxpr: core.Jaxpr,
   return core.eval_jaxpr(discharged_jaxpr, consts, *args)
 run_state_p.def_impl(_run_state_impl)
 mlir.register_lowering(run_state_p, mlir.lower_fun(_run_state_impl))
+
+def _run_state_partition_rule(in_avals, out_avals, *args, jaxpr, which_linear,
+                              is_initialized):
+  del in_avals, out_avals
+  if not all(is_initialized):
+    raise NotImplementedError(
+        "Uninitialized Refs are not supported in partitioning.")
+  from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+  discharged = discharge_state(jaxpr)
+  return pxla.partition_eval_jaxpr(discharged, discharged.consts, *args)
+core.decompose_partition_rules[run_state_p] = _run_state_partition_rule
 
 def _run_state_abstract_eval(*avals: core.AbstractValue, jaxpr: core.Jaxpr,
                              which_linear: tuple[bool, ...],

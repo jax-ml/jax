@@ -1151,10 +1151,10 @@ class EinsumTest(jtu.JaxTestCase):
     self.assertAllClose(expected, actual, atol=1e-3, rtol=1e-3)
 
     # Preferred type is int32
-    x_f32 = x.astype(np.float32)
-    y_f32 = y.astype(np.float32)
-    expected_int = jnp.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
-    actual_int = hijax.einsum("ij,jk->ik", x_f32, y_f32, preferred_element_type=np.int32)
+    x_i8 = self.rng().randint(-5, 5, size=(2, 3)).astype(np.int8)
+    y_i8 = self.rng().randint(-5, 5, size=(3, 4)).astype(np.int8)
+    expected_int = jnp.einsum("ij,jk->ik", x_i8, y_i8, preferred_element_type=np.int32)
+    actual_int = hijax.einsum("ij,jk->ik", x_i8, y_i8, preferred_element_type=np.int32)
     self.assertEqual(actual_int.dtype, np.int32)
     self.assertAllClose(expected_int, actual_int, atol=1e-5, rtol=1e-5)
 

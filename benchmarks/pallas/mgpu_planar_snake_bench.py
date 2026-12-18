@@ -22,8 +22,8 @@ import jax
 from jax import numpy as jnp
 from jax._src import test_util as jtu  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import backend
+from jax.pallas import mosaic_gpu as plgpu
 
 
 def planar_snake_kernel(grid_m: int, grid_n: int, tile_width: int) -> jax.Array:

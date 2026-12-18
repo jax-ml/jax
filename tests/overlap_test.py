@@ -618,7 +618,7 @@ class OverlapTest(jtu.JaxTestCase):
     w = jax.device_put(w_host, P(None, None))
     u = jax.device_put(u_host, P('x', None, None))
 
-    @partial(jax.jit, compiler_options=self.get_compiler_opts())
+    @jax.jit(compiler_options=self.get_compiler_opts())
     @program_order(enforce=True)
     def run_rs(x, w, u):
       z = jax.lax.reduce_sum(

@@ -17,14 +17,14 @@ from __future__ import annotations
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax import random
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu import all_gather
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 import hypothesis as hp

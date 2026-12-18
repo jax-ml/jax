@@ -29,10 +29,8 @@ environment variable `JAX_CAPTURED_CONSTANTS_WARN_BYTES` to any non-negative
 value to log the closed-over constants of at least that size during lowering
 of a function.
 
-We describe below the **future** internal implementation details for
-constants. As of October 2026, this is not yet the default implementation;
-it is enabled by the environment variable
-`JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=True`.
+We describe below the internal implementation details for
+constants.
 See further [below](#previous-implementation-and-migration-hints)
 for the details of the previous implementation, including its drawbacks.
 
@@ -43,8 +41,6 @@ or `jax.Array`), it is captured into `Jaxpr.consts` and paired with a
 corresponding `core.Var` in `Jaxpr.constvars`.
 The function `core.is_literalable` only turns 0D scalar constants
 into `core.Literal`.
-There are no changes to how tracing works due to
-`JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=True`.
 
 ## Lowering
 
@@ -73,10 +69,27 @@ any sub-`Jaxpr`s in equation parameters (e.g. `cond` branches,
 The `core.jaxpr_const_args` function is memoized for each `Jaxpr` on
 which it is called.
 
-The lowered HLO entry function will take one additional argument
-for each unique constant appearing in the `Jaxpr` (or sub-`Jaxpr`s) to
-which it corresponds.
-These arguments, referred to as `const_args`,
+The closed-over constants are handled according to their size and the values of
+two configuration flags: `jax_embedded_constants_max_bytes` and
+`jax_allowed_constants_max_bytes`:
+1. If `jax_allowed_constants_max_bytes >= 0` and a constant's size in bytes
+   exceeds this limit, lowering immediately raises an error identifying the
+   first source location where the constant is used.
+2. Otherwise, if the size in bytes of a constant is at most
+   `jax_embedded_constants_max_bytes` (or if
+   `jax_embedded_constants_max_bytes < 0`, e.g. `-1`, which embeds all
+   closed-over constants regardless of size), the constant is embedded in the
+   lowered HLO code (if the constant is a `jax.Array`, it is first brought to
+   the host). This helps avoid the overhead of passing many small constants as
+   arguments. Our experiments indicate that the optimal threshold is around
+   1024 bytes: very small constants are best embedded to allow for constant
+   folding, while larger ones are best hoisted.
+3. Otherwise, the constant is hoisted as an executable argument.
+   The lowered HLO entry function will take one additional argument
+   for each unique constant appearing in the `Jaxpr` (or sub-`Jaxpr`s) to
+   which it corresponds. We refer to these as `const_args`.
+
+The `const_args`,
 come after the dimension variable arguments, after the
 token arguments, and just before the actual array arguments.
 During lowering we maintain a mapping `const_lowering: dict[int, mlir.IrValues]`
@@ -87,15 +100,6 @@ When lowering `Jaxpr.constvars` (or sub-`Jaxpr.constvars` via `mlir.ir_consts`),
 `_ir_constant` looks up `id(c)` in `const_lowering`:
 when a constant is encountered, we reuse the entry block argument
 from `const_lowering` instead of emitting a `stablehlo.constant`.
-
-An exception is made for small constants, with size at most
-`config.embedded_constants_max_bytes`.
-These are not hoisted as additional arguments and are instead embedded in the
-generated HLO and the executable. This helps avoid the overhead of passing
-many small constants as arguments.
-Our experiments indicate that the optimal threshold is around 1024 bytes:
-very small constants are best embedded to allow for constant folding,
-while larger ones are best hoisted.
 
 When we lower an HLO inner function (i.e., not the `main` function),
 we call again `core.jaxpr_const_args`
@@ -115,7 +119,7 @@ code:
   * when the constant is a scalar; we want these constants to be
   available to XLA for constant folding.
   * when the constant is small, with size at most
-  `config.embedded_constants_max_bytes`, as described above.
+  `jax_embedded_constants_max_bytes`, as described above.
   * when the constant did not appear in the traced program, and is
   hence not in the `Jaxpr`. This can happen for constants that
   arise during lowering, e.g., the lowering of some PRNG functions
@@ -188,14 +192,14 @@ of `jax_enable_x64` for lowering and execution.
 
 ## Previous implementation and migration hints
 
-This describes the current way we handle closed-over constants, as
-of October 2026 (as long as `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False`).
-
-Previously, JAX did not hoist closed-over constants as separate arguments.
-Instead, they were inlined directly in the HLO code as `stablehlo.constant`
+Before November 2026, all constants were inlined directly in the HLO code
+as `stablehlo.constant`
 operations. The disadvantages are listed [above](#lowering).
+This behavior can be recovered by setting
+`jax.config.embedded_constants_max_bytes = -1`.
 
-Turning on `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=True` can have visible effects
+Using a positive value for `jax_embedded_constants_max_bytes` (default now is
+1024) can have visible effects
 on the behavior of your code. If your code uses JAX internal functions for
 the lowering and execution paths, you will have to update your code as
 described above in [lowering](#lowering) and
@@ -219,10 +223,17 @@ set `mlir.LoweringParameters.hoist_constants_as_args=True` when you invoke
 the lowering.
 
 If your code depends on the compiler constant-folding some closed-over
-constants, you can adjust the `jax.config.embedded_constants_max_bytes`
-flag to a larger
-value.
+constants, you can adjust the `jax_embedded_constants_max_bytes`
+flag to a larger value via `jax.config.update("jax_embedded_constants_max_bytes", ...)`,
+or set it to `-1` to embed all constants.
 
-As a last resort, you can disable this feature by setting
-`JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False`, but we plan to remove this option
-in the very near future.
+To enforce that code does not close over large constants (or any constants at
+all), you can set `jax_allowed_constants_max_bytes` to an integer
+byte limit via `jax.config.update("jax_allowed_constants_max_bytes", ...)` or
+the `JAX_ALLOWED_CONSTANTS_MAX_BYTES` environment variable (e.g. `0` to forbid
+all non-scalar constants, or a specific byte budget). Constants exceeding this
+limit will raise a `ValueError` indicating their size, the limit, and the source
+location where they were first used.
+
+As a last resort, you can recover the previous behavior of embedding all
+constants by setting `jax.config.embedded_constants_max_bytes = -1`.

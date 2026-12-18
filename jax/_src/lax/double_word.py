@@ -239,13 +239,16 @@ def two_prod_big(a, b):
 
 @jit
 def f2_square(a0, a1):
-  """Squares `(a0 + a1)^2` as a `(hi, lo)` pair with a single half-width split."""
-  p = a0 * a0
+  """Computes `(a0 + a1)^2` as a `(hi, lo)` pair with one half-width split."""
+  # Build `a0^2` from the exact product `ah * ah` rather than from
+  # `p = a0 * a0` and the residual `ah * ah - p`. On CPU under jit, LLVM
+  # contracted uses of `p` into FMAs, skipping the intermediate rounding
+  # of `p` and wiping out the low word.
   ah, al = split_half(a0)
   ah_al = ah * al
-  e = ((ah * ah - p) + (ah_al + ah_al)) + al * al
+  q0, q1 = fast_two_sum(ah * ah, ah_al + ah_al)
   a0_a1 = a0 * a1
-  return fast_two_sum(p, e + (a0_a1 + a0_a1))
+  return fast_two_sum(q0, (q1 + al * al) + (a0_a1 + a0_a1))
 
 
 @jit
@@ -270,9 +273,33 @@ def f2_sum(a0, a1, b0, b1):
 
 @jit
 def f2_mul(a0, a1, b0, b1):
-  """Multiplies two `(hi, lo)` pairs `(a0 + a1) * (b0 + b1)` without FMA."""
+  """Multiplies two `(hi, lo)` pairs `(a0 + a1) * (b0 + b1)` without FMA.
+
+  Note: on CPU, broadcasting `a0 * b0` can lose the low word to FMA contraction
+  (leaving single-word accuracy).
+  """
   p, e = two_prod(a0, b0)
   return fast_two_sum(p, e + (a0 * b1 + a1 * b0))
+
+
+@jit
+def f2_mul_big(a0, a1, b0, b1):
+  """Same as `f2_mul`, safe up to `FLT_MAX` / `DBL_MAX` via `two_prod_big`."""
+  p, e = two_prod_big(a0, b0)
+  return fast_two_sum(p, e + (a0 * b1 + a1 * b0))
+
+
+def mul_ln2(k):
+  """Returns `k * ln(2)` as a `(hi, lo)` pair for integer-valued float `k`.
+
+  ln(2) is stored in three pieces (`LN2_SPLIT_{F32,F64}`); the first two are
+  short enough that `k * ln2_hi` and `k * ln2_mid` are exact for
+  `|k| <= 256` (float32) or `|k| <= 2048` (float64).
+  """
+  ln2_split = LN2_SPLIT_F32 if k.dtype == np.float32 else LN2_SPLIT_F64
+  ln2_hi, ln2_mid, ln2_lo = ln2_split
+  s, e = fast_two_sum(k * lax._const(k, ln2_hi), k * lax._const(k, ln2_mid))
+  return s, e + k * lax._const(k, ln2_lo)
 
 
 def f2_mul_exact_high(a0, a1, b0, b1):
@@ -351,14 +378,12 @@ def log_f2(z0, z1=None, iz=None, k_adj=None):
     int_dtype = np.int32
     mant_bits = 23
     sqrt2_bits = _SQRT2_OVER_2_BITS_F32
-    ln2_hi, ln2_mid, ln2_lo = LN2_SPLIT_F32
     neg_lnr = _NEG_LNR4_F32
     log_poly = _LOG_POLY_F32
   else:
     int_dtype = np.int64
     mant_bits = 52
     sqrt2_bits = _SQRT2_OVER_2_BITS_F64
-    ln2_hi, ln2_mid, ln2_lo = LN2_SPLIT_F64
     neg_lnr = _NEG_LNR4_F64
     log_poly = _LOG_POLY_F64
 
@@ -409,10 +434,7 @@ def log_f2(z0, z1=None, iz=None, k_adj=None):
   )
   fh, fl = two_sum(mh * r - one, ml * r)
 
-  kln_h = k * lax._const(k, ln2_hi)
-  kln_m = k * lax._const(k, ln2_mid)
-  kln_s, kln_e = fast_two_sum(kln_h, kln_m)
-  kln_e = kln_e + k * lax._const(k, ln2_lo)
+  kln_s, kln_e = mul_ln2(k)
   kln_s, kln_e = f2_add(kln_s, kln_e, lr_h, lr_l)
 
   d0, d1 = fast_two_sum(two, fh)

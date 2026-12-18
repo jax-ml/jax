@@ -24,8 +24,9 @@ from jax._src.util import (safe_map, safe_zip, unzip2, weakref_lru_cache,
                            partition_list)
 from jax._src.interpreters import partial_eval as pe
 from jax._src import flattree as ft
+from jax._src.state.types import AbstractRef
 from jax._src.tree_util import (
-    Partial, tree_unflatten, tree_leaves_checked)
+    Partial, tree_map, tree_unflatten, tree_leaves_checked)
 from jax._src import source_info_util
 from jax._src.core import typeof
 
@@ -103,6 +104,9 @@ class RematTrace(core.Trace):
     if prim in rules:
       with core.set_current_trace(self.parent_trace):
         out_primal, res, rem = rules[prim](self, *in_vals, **params)
+      if refs := {id(v): t for v, t in zip(in_vals, in_vals2)
+                  if isinstance(typeof(v), AbstractRef)}:
+        res = tree_map(lambda r: refs.get(id(r), r), res)
       with core.set_current_trace(self.jaxpr_trace):
         out_primal2 = rem(res, *in_vals2)
     else:  # default: full remat
@@ -206,6 +210,14 @@ def _remat_jaxpr(jaxpr, policy, custom_vjp_rules, allow_fwds):
   rem_jaxpr = pe.convert_constvars_jaxpr(rem_jaxpr_)
   rem_trace.invalidate()
 
+  # Keep outer constants (e.g. closed over by a custom_vjp fwd or defremat rule)
+  # on rem_jaxpr instead of routing them through fwd_jaxpr as residuals.
+  is_res = tuple(isinstance(c, pe.DynamicJaxprTracer) and c._trace is fwd_trace
+                 for c in rem_consts)
+  if not all(is_res):
+    env, rem_consts = partition_list(is_res, rem_consts)
+    rem_jaxpr = pe.move_envvars(rem_jaxpr, is_res).with_consts(env)
+
   # Residuals that are just primal outputs needn't be returned again by the
   # fwd jaxpr; the caller passes its own copies of the primal outputs for
   # them, using fwds as the wiring.
@@ -213,13 +225,25 @@ def _remat_jaxpr(jaxpr, policy, custom_vjp_rules, allow_fwds):
   fwds = [id_map.get(id(c)) for c in rem_consts]
   rem_consts = [c for c, f in zip(rem_consts, fwds) if f is None]
 
-  rem_consts = map(partial(fwd_trace.to_jaxpr_tracer, source_info=src), rem_consts)
   out_primals = [fwd_trace.to_jaxpr_tracer(x, source_info=src) for x in out_primals]
   fwd_jaxpr_, fwd_consts = fwd_trace.to_jaxpr(
       [*out_primals, *rem_consts], dbg.with_unknown_names(), src)
   fwd_trace.invalidate()
 
   # Drop primal computation that feeds neither an output nor a residual.
-  fwd_jaxpr, _ = pe.dce_jaxpr(fwd_jaxpr_.with_consts(fwd_consts), True,
-                             instantiate=True)
+  fwd_jaxpr, _, _ = pe.dce_jaxpr_consts(
+      fwd_jaxpr_.with_consts(fwd_consts), [True] * len(fwd_jaxpr_.outvars),
+      [False] * len(fwd_consts) + [True] * len(jaxpr.invars))
+  _check_remat_consts(jaxpr, fwd_jaxpr, rem_jaxpr)
   return fwd_jaxpr, rem_jaxpr, fwds
+
+
+def _check_remat_consts(jaxpr, fwd_jaxpr, rem_jaxpr):
+  orig = {id(c) for c in jaxpr.consts}
+  for c in (*fwd_jaxpr.consts, *rem_jaxpr.consts):
+    if id(c) not in orig and (
+        isinstance(c, core.Tracer) or isinstance(typeof(c), AbstractRef)):
+      kind = 'Ref' if isinstance(typeof(c), AbstractRef) else 'traced value'
+      raise NotImplementedError(
+          f"custom derivative rule inside `jax.remat` closed over a {kind} of "
+          f"type {typeof(c).str_short()}; pass it as an explicit argument")

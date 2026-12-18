@@ -85,8 +85,7 @@ class BesselI0eTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.bessel_i0e,
-        scipy.special.i0e,
-        _mpmath_i0e,
+        util.mpmath_reference(_mpmath_i0e, scipy.special.i0e),
         dtype,
         bounds=bounds,
         interesting_points=_BESSEL_INTERESTING_POINTS,
@@ -108,8 +107,7 @@ class BesselI1eTest(jtu.JaxTestCase):
     util.check_unary_precision(
         self,
         lax.bessel_i1e,
-        _i1e_reference,
-        _mpmath_i1e,
+        util.mpmath_reference(_mpmath_i1e, _i1e_reference),
         dtype,
         bounds=bounds,
         interesting_points=_BESSEL_INTERESTING_POINTS,
@@ -236,8 +234,7 @@ def _check_iv_accuracy(test_case, v: int, dtype):
   util.check_unary_precision(
       test_case,
       jax_fn,
-      _make_scipy_iv(v),
-      _make_mpmath_iv(v),
+      util.mpmath_reference(_make_mpmath_iv(v), _make_scipy_iv(v)),
       dtype,
       bounds=_IV_BOUNDS[v],
       interesting_points=_iv_interesting_points(v),
@@ -371,8 +368,7 @@ def _check_kn_accuracy(test_case, n: int, dtype):
   util.check_unary_precision(
       test_case,
       jax_fn,
-      _make_scipy_kn(n),
-      _make_mpmath_kn(n),
+      util.mpmath_reference(_make_mpmath_kn(n), _make_scipy_kn(n)),
       dtype,
       bounds=_KN_BOUNDS[n],
       interesting_points=_kn_interesting_points(n),

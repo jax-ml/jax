@@ -61,7 +61,6 @@ setup(
     packages=['jaxlib'],
     python_requires='>=3.12',
     install_requires=[
-        'scipy>=1.14',
         'numpy>=2.0',
         'ml_dtypes>=0.7.0',
     ],
@@ -105,10 +104,6 @@ setup(
             'mlir/_mlir_libs/**/*.pyi',
             'rocm/*',
             'oneapi/*',
-            'triton/*.py',
-            'triton/*.pyi',
-            'triton/*.pyd',
-            'triton/*.so',
             'thunky/*.py',
             'thunky/dialect/*.py',
             'thunky/python/*.py',

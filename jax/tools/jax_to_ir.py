@@ -78,12 +78,12 @@ import jax
 import jax.numpy as jnp
 
 try:
-  from jax.experimental import jax2tf
+  from jax.experimental import jax2tf  # pyrefly: ignore[missing-module-attribute]
 except ImportError:
   jax2tf = None
 
 try:
-  import tensorflow as tf
+  import tensorflow as tf  # pyrefly: ignore[missing-source-for-stubs]
 except ImportError:
   tf = None
 

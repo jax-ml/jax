@@ -19,6 +19,7 @@ load(
     "jax_multiplatform_test",
     "jax_py_test",
     "py_deps",
+    "py_library",
 )
 
 licenses(["notice"])
@@ -46,7 +47,8 @@ jax_multiplatform_test(
     enable_backends = [],
     enable_configs = ["tpu_grm"],
     deps = [
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps("absl/testing"),
 )
 
@@ -71,10 +73,10 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src/pallas:pallas_test_util",
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -88,8 +90,9 @@ jax_py_test(
     ],
     args = ["--jax_test_dut=cpu"],
     deps = [
+        "//jax",
         "//jax/_src:test_util",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -108,7 +111,7 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:hypothesis_test_util",
         "//jax/_src/pallas",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -140,9 +143,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:hypothesis_test_util",
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing:flagsaver",
         "absl/testing",
@@ -157,7 +160,8 @@ jax_py_test(
     deps = [
         "//jax/_src:hypothesis_test_util",
         "//jax/_src:test_util",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -179,8 +183,8 @@ jax_multiplatform_test(
     tags = ["requires-net:external"],
     deps = [
         "//jax/_src:hypothesis_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -216,9 +220,9 @@ jax_multiplatform_test(
         "//jax/_src:hypothesis_test_util",
         "//jax/_src/pallas:pallas_test_util",
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",  # build_cleaner: keep
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",  # build_cleaner: keep
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing:flagsaver",
         "absl/testing",
@@ -243,8 +247,8 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src:hypothesis_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -261,9 +265,9 @@ jax_multiplatform_test(
     shard_count = 4,
     deps = [
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -292,8 +296,9 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_mosaic_gpu",  # build_cleaner: keep
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",  # build_cleaner: keep
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -321,8 +326,8 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",  # build_cleaner: keep
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",  # build_cleaner: keep
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -342,9 +347,9 @@ jax_multiplatform_test(
         "//jax/_src:internal_export_back_compat_test_data",
         "//jax/_src:internal_export_back_compat_test_util",
         "//jax/_src/pallas/mosaic_gpu:pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",  # build_cleaner: keep
         "//jax/experimental:pallas_tpu_ops",  # build_cleaner: keep
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",  # build_cleaner: keep
     ] + py_deps("absl/testing"),
 )
 
@@ -358,8 +363,8 @@ jax_multiplatform_test(
     tags = [],
     deps = [
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",  # build_cleaner: keep
+        "//jax/pallas",
+        "//jax/pallas:tpu",  # build_cleaner: keep
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -374,8 +379,8 @@ jax_multiplatform_test(
     enable_backends = ["tpu"],
     deps = [
         "//jax/_src/pallas/mosaic:random",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -447,10 +452,10 @@ jax_multiplatform_test(
     ],
     shard_count = {
         "cpu": if_oss(
-            8,
+            16,
             google_value = select({
-                "//tools/cpp:msan_build": 24,  # Too slow under msan.
-                "//conditions:default": 8,
+                "//tools/cpp:msan_build": 48,  # Too slow under msan.
+                "//conditions:default": 16,
             }),
         ),
         "tpu": 8,
@@ -463,9 +468,10 @@ jax_multiplatform_test(
         "//jax/_src/pallas:pallas_test_util",
         "//jax/experimental:layout",
         "//jax/experimental:mesh_utils",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -488,9 +494,10 @@ jax_multiplatform_test(
     shard_count = 8,
     deps = [
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -521,8 +528,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:test_multiprocess",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "portpicker",
         "absl/testing",
@@ -551,8 +559,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:test_multiprocess",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -574,9 +583,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:hypothesis_test_util",
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -596,9 +605,11 @@ jax_multiplatform_test(
     tags = ["multiaccelerator"],
     deps = [
         "//jax/experimental:mesh_utils",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -632,9 +643,10 @@ jax_multiplatform_test(
         "//jax/_src:hypothesis_test_util",
         "//jax/experimental:hijax",
         "//jax/experimental:mesh_utils",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -652,7 +664,8 @@ jax_multiplatform_test(
         "tpu_v5p_x4",
     ],
     deps = [
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -667,7 +680,8 @@ jax_multiplatform_test(
         "tpu_v5p",
     ],
     deps = [
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -679,8 +693,8 @@ jax_multiplatform_test(
     srcs = ["tpu_side_effects_test.py"],
     enable_backends = ["tpu"],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -697,8 +711,10 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas_tpu",
         "//jax/extend",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -716,9 +732,9 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/mosaic:random",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -737,8 +753,8 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -753,8 +769,8 @@ jax_multiplatform_test(
     enable_backends = ["cpu"],
     deps = [
         "//jax/experimental",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -774,8 +790,8 @@ jax_multiplatform_test(
         "notsan",  # Times out.
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -865,9 +881,9 @@ jax_multiplatform_test(
     shard_count = 10,
     deps = [
         "//jax/_src/pallas:pallas_test_util",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
         "//jax/extend",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -905,8 +921,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -928,9 +944,9 @@ jax_multiplatform_test(
         "mosaic_gpu_test",
     ],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -948,9 +964,9 @@ jax_multiplatform_test(
         "mosaic_gpu_test",
     ],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -969,9 +985,9 @@ jax_multiplatform_test(
     shard_count = 8,
     tags = ["mosaic_gpu_test"],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -989,8 +1005,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1008,8 +1024,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1026,8 +1042,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1050,8 +1066,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1072,8 +1088,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("absl/testing") + py_deps("numpy"),
 )
 
@@ -1092,8 +1108,8 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("absl/testing") + py_deps("numpy"),
 )
 
@@ -1113,9 +1129,9 @@ jax_multiplatform_test(
         "noasan",  # Times out.
     ],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1137,9 +1153,9 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src:test_multiprocess",
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("absl/testing") + py_deps("numpy"),
 )
 
@@ -1157,9 +1173,9 @@ jax_multiplatform_test(
         "noassert",  # Times out.
     ],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("absl/testing") + py_deps("numpy") + py_deps("torch"),
 )
 
@@ -1176,9 +1192,9 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ],
 )
 
@@ -1200,9 +1216,9 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src:test_multiprocess",
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ],
 )
 
@@ -1226,8 +1242,8 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:test_multiprocess",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
         "//jax/extend",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "portpicker",
         "absl/testing",
@@ -1253,7 +1269,8 @@ jax_multiplatform_test(
         "//jax/_src:source_info_util",
         "//jax/_src/pallas/fuser",
         "//jax/experimental:checkify",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1281,9 +1298,9 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_fuser",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1306,7 +1323,7 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/fuser",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1328,8 +1345,8 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_fuser",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1350,9 +1367,10 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas_fuser",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1373,9 +1391,10 @@ jax_multiplatform_test(
         "notsan",
     ],
     deps = [
-        "//jax/experimental:pallas_fuser",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1416,9 +1435,9 @@ jax_multiplatform_test(
         "//jax/_src:mesh",
         "//jax/_src/pallas",
         "//jax/_src/pallas/mosaic:tpu_info",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "absl/testing",
         "hypothesis",
@@ -1445,10 +1464,39 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src/pallas",
         "//jax/_src/pallas/mosaic:primitives",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_fuser",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+py_library(
+    name = "tpu_pallas_mpmd_test_lib",
+    testonly = True,
+    srcs = ["tpu_pallas_mpmd_test.py"],
+    visibility = if_oss(
+        [],
+        google_value = ["//tests/pallas/google:__pkg__"],
+    ),
+    deps = [
+        "//jax",
+        "//jax/_src:config",
+        "//jax/_src:core",
+        "//jax/_src:hijax",
+        "//jax/_src:lax",
+        "//jax/_src:test_util",
+        "//jax/_src:tpu_custom_call",
+        "//jax/_src:xla_metadata",
+        "//jax/_src/lib",
+        "//jax/_src/pallas/fuser:fusible_dtype",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1476,9 +1524,9 @@ jax_multiplatform_test(
     ],
     tags = ["sparsecore_test"],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -1507,9 +1555,9 @@ jax_multiplatform_test(
     ],
     tags = ["sparsecore_test"],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -1538,9 +1586,9 @@ jax_multiplatform_test(
     ],
     tags = ["sparsecore_test"],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -1572,8 +1620,9 @@ jax_multiplatform_test(
     tags = ["sparsecore_test"],
     deps = [
         "//jax/experimental:mesh_utils",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -1588,7 +1637,7 @@ jax_multiplatform_test(
         "tpu_7x",
     ],
     deps = [
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas:tpu",
     ] + py_deps("absl/testing"),
 )
 
@@ -1600,10 +1649,10 @@ jax_multiplatform_test(
     shard_count = 12,
     deps = [
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1617,10 +1666,10 @@ jax_multiplatform_test(
     shard_count = 4,
     deps = [
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
-        "//jax/experimental:pallas",
         "//jax/experimental:pallas_experimental_gpu_ops",
-        "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1640,9 +1689,9 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1661,8 +1710,8 @@ jax_multiplatform_test(
     ],
     deps = [
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1676,8 +1725,8 @@ jax_multiplatform_test(
     shard_count = 6,
     deps = [
         "//jax/_src/pallas/mosaic_gpu/interpret:interpret_pallas_call",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -1697,9 +1746,9 @@ jax_multiplatform_test(
     enable_backends = ["tpu"],
     enable_configs = ["tpu_7x"],
     deps = [
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
-        "//jax/experimental:pallas_tpu_sc",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps([
         "absl/testing",
     ]),

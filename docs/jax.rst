@@ -19,6 +19,7 @@ Subpackages
    jax.dlpack
    jax.distributed
    jax.dtypes
+   jax.executor
    jax.ffi
    jax.flatten_util
    jax.image
@@ -74,6 +75,7 @@ Just-in-time compilation (:code:`jit`)
     ensure_compile_time_eval
     make_jaxpr
     eval_shape
+    execution_options
     ShapeDtypeStruct
     device_put
     device_get

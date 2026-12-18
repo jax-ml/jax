@@ -15,11 +15,11 @@
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
+from jax.pallas import tpu_sc as plsc
 
 
 config.parse_flags_with_absl()

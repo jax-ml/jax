@@ -947,6 +947,17 @@ llvm::LogicalResult BroadcastInDimOp::verify() {
   return llvm::success();
 }
 
+llvm::LogicalResult MulFOp::verify() {
+  mlir::VectorType lhs_type = getLhs().getType();
+  mlir::VectorType rhs_type = getRhs().getType();
+  mlir::VectorType result_type = getResult().getType();
+  if (lhs_type.getShape() != rhs_type.getShape() ||
+      lhs_type.getShape() != result_type.getShape()) {
+    return emitOpError("lhs, rhs, and result must have the same shape.");
+  }
+  return llvm::success();
+}
+
 llvm::LogicalResult VectorConcatOp::inferReturnTypes(
     mlir::MLIRContext*, std::optional<mlir::Location> location,
     mlir::ValueRange operands, mlir::DictionaryAttr attributes,
@@ -1593,21 +1604,6 @@ llvm::LogicalResult AllocaScopeReturnOp::verify() {
     }
   }
   return llvm::success();
-}
-
-void MosaicGPUDialect::initialize() {
-  addTypes<
-#define GET_TYPEDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_types.cc.inc"
-      >();
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_attrdefs.cc.inc"
-      >();
-  addOperations<
-#define GET_OP_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_ops.cc.inc"
-      >();
 }
 
 }  // namespace mosaic_gpu

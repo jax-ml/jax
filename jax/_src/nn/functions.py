@@ -716,7 +716,11 @@ def _one_hot(x: Array, num_classes: int, *,
           f" out_sharding.spec={out_x_spec}")
     rhs_spec[out_axis] = out_sharding.spec[out_axis]
     rhs_sharding = out_sharding.update(spec=P(*rhs_spec))
-  rhs = lax.broadcasted_iota(x.dtype, rhs_shape, out_axis, out_sharding=rhs_sharding)
+  iota_dtype = (np.int32 if dtypes.isdtype(x.dtype, "integral")
+                and x.dtype.itemsize < 4
+                and num_classes - 1 > dtypes.iinfo(x.dtype).max else x.dtype)
+  lhs = lhs.astype(iota_dtype)
+  rhs = lax.broadcasted_iota(iota_dtype, rhs_shape, out_axis, out_sharding=rhs_sharding)
   return (lhs == rhs).astype(dtype)
 
 # TODO(slebedev): Change the type of `x` to `ArrayLike`.

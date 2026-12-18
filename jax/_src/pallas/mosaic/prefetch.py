@@ -30,7 +30,7 @@ from jax._src.pallas.mosaic import tpu_info
 
 def _allocate_bref(
     bref: pipeline.BufferedRef,
-    mesh: pallas_core.Mesh,
+    mesh: pallas_core.Mesh | None,
     input_val,
     no_pipelining=False,
 ) -> pipeline.BufferedRef:
@@ -46,13 +46,16 @@ def _allocate_bref(
         and bref.tiling is not tpu_info.Tiling.SPARSE_CORE
         else (bref.buffer_count, *block_shape)
     )
-  core_type = getattr(mesh, "core_type", tpu_core.CoreType.TC)
   mem_space = bref.spec.memory_space or tpu_core.MemorySpace.VMEM
-  mem_space = tpu_core.memory_space_to_tpu_memory_space(mem_space, core_type)
-  target_mem_space = pallas_core.CoreMemorySpace(mem_space, mesh)
+  sem_space = tpu_core.MemorySpace.SEMAPHORE
+  if mesh is not None:
+    core_type = getattr(mesh, "core_type", tpu_core.CoreType.TC)
+    mem_space = tpu_core.memory_space_to_tpu_memory_space(mem_space, core_type)
+    mem_space = pallas_core.CoreMemorySpace(mem_space, mesh)
+    sem_space = pallas_core.CoreMemorySpace(sem_space, mesh)
   window_out = jax.empty_ref(
       jax.ShapeDtypeStruct(buf_shape, input_val.dtype),
-      memory_space=target_mem_space,
+      memory_space=mem_space,
   )
   if (no_pipelining
       or (bref.is_trivial_windowing and bref.prefetched_count == 0)):
@@ -60,9 +63,7 @@ def _allocate_bref(
   else:
     sem_out = jax.empty_ref(
         jax.ShapeDtypeStruct((bref.buffer_count,), tpu_core.DMASemaphore()),
-        memory_space=pallas_core.CoreMemorySpace(
-            tpu_core.MemorySpace.SEMAPHORE, mesh
-        ),
+        memory_space=sem_space,
     )
   return dataclasses.replace(
       bref,
@@ -79,7 +80,7 @@ def emit_pipeline_with_async_prefetch(
     grid: tuple[int | jax.Array, ...],
     in_specs=(),
     out_specs=(),
-    mesh: pallas_core.Mesh,
+    mesh: pallas_core.Mesh | None = None,
     tiling: tpu_info.Tiling | None = None,
     core_axis: tuple[int, ...] | int | None = None,
     core_axis_name: tuple[str, ...] | str | None = None,
@@ -115,12 +116,17 @@ def emit_pipeline_with_async_prefetch(
         in_specs_norm, inputs
     )
     # TODO(rdyro): Support TransformedRefs.
-    inputs_flat = [
-        x
-        if isinstance(x, (jax.Ref, state.AbstractRef, state.TransformedRef))
-        else jax.new_ref(x)
-        for x in jax.tree.leaves(filt_inputs)
-    ]
+    inputs_flat = []
+    for x in jax.tree.leaves(filt_inputs):
+      if isinstance(x, (jax.Ref, state.AbstractRef, state.TransformedRef)):
+        inputs_flat.append(x)
+      elif mesh is None:
+        raise ValueError(
+            "Expected Ref inputs when mesh is None, got"
+            f" {type(x).__name__}."
+        )
+      else:
+        inputs_flat.append(jax.new_ref(x))
     in_specs_flat = jax.tree.leaves(filt_in_specs)
     raw_allocs = pipeline._make_pipeline_allocations(
         *inputs_flat, in_specs=in_specs_flat, tiling=tiling, grid=grid
@@ -177,7 +183,11 @@ def emit_pipeline_with_async_prefetch(
                   b, in_ref, step=step, init_limit=orig_b.prefetched_count
               )
 
-    helpers.kernel(_prefetch_kernel, mesh=mesh)(*inputs_flat)
+    if mesh is None:
+      # Already inside a kernel: issue the prefetch DMAs directly.
+      _prefetch_kernel(*inputs_flat)
+    else:
+      helpers.kernel(_prefetch_kernel, mesh=mesh)(*inputs_flat)
     return allocations
 
   return pipeline_fn, async_prefetch

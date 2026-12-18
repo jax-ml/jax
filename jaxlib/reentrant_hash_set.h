@@ -232,7 +232,10 @@ class ReentrantHashSet {
     Initialize(capacity);
   }
 
-  ~ReentrantHashSet() { clear(); }
+  ~ReentrantHashSet() {
+    clear();
+    DCHECK(empty());
+  }
 
   ReentrantHashSet(const ReentrantHashSet&) = delete;
   ReentrantHashSet& operator=(const ReentrantHashSet&) = delete;
@@ -240,20 +243,27 @@ class ReentrantHashSet {
   size_t size() const { return size_; }
   bool empty() const { return size_ == 0; }
 
-  // Caution: unlike most methods of this class, clear() is not safe if the
-  // destructor of Key calls back into the set's methods.
+  // Clears all elements. Safe if ~Key() makes reentrant calls into the set.
   void clear() {
     if (capacity_ == 0) return;
-    for (size_t i = 0; i < capacity_; ++i) {
-      if (IsFull(ctrl_[i])) {
-        slots_[i].~Key();
+    if (size_ == 0) {
+      if (num_deleted_ > 0) {
+        num_deleted_ = 0;
+        std::memset(ctrl_.get(), kEmpty, capacity_ + Group::kWidth);
+        ctrl_[capacity_ + Group::kWidth] = kSentinel;
+        ++version_;
+      }
+      return;
+    }
+    auto old_ctrl = std::move(ctrl_);
+    auto old_slots = std::move(slots_);
+    size_t old_capacity = capacity_;
+    Initialize(0);
+    for (size_t i = 0; i < old_capacity; ++i) {
+      if (IsFull(old_ctrl[i])) {
+        old_slots[i].~Key();
       }
     }
-    size_ = 0;
-    num_deleted_ = 0;
-    std::memset(ctrl_.get(), kEmpty, capacity_ + Group::kWidth);
-    ctrl_[capacity_] = kSentinel;
-    ++version_;
   }
 
   class const_iterator;

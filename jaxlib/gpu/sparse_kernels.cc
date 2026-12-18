@@ -284,6 +284,16 @@ static ffi::Error CsrFromDenseFfiV2(
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_analysis(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
+  int64_t actual_rows = 0, actual_cols = 0, actual_nnz = 0;
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      gpusparseSpMatGetSize(mat_b, &actual_rows, &actual_cols, &actual_nnz));
+  if (actual_nnz > nnz) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroyDnMat(mat_a));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroySpMat(mat_b));
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "csr_fromdense: number of nonzeros (%d) exceeds nse (%d)", actual_nnz,
+        nnz));
+  }
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_convert(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
@@ -551,6 +561,16 @@ static ffi::Error CooFromDenseFfiV2(gpuStream_t stream,
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_analysis(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
+  int64_t actual_rows = 0, actual_cols = 0, actual_nnz = 0;
+  JAX_FFI_RETURN_IF_GPU_ERROR(
+      gpusparseSpMatGetSize(mat_b, &actual_rows, &actual_cols, &actual_nnz));
+  if (actual_nnz > nnz) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroyDnMat(mat_a));
+    JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDestroySpMat(mat_b));
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "coo_fromdense: number of nonzeros (%d) exceeds nse (%d)", actual_nnz,
+        nnz));
+  }
   JAX_FFI_RETURN_IF_GPU_ERROR(gpusparseDenseToSparse_convert(
       handle.get(), mat_a, mat_b, GPUSPARSE_DENSETOSPARSE_ALG_DEFAULT,
       maybe_workspace.value()));
@@ -747,12 +767,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(kCooMatmat, CooMatmatFfiV2,
                                   .Ret<ffi::AnyBuffer>()  // C
                                   .Attr<bool>("transpose"));
 
-template <typename T, typename BufferSizeF, typename KernelF>
-ffi::Error Gtsv2Impl(BufferSizeF getBufferSize, KernelF kernel, int64_t batch,
-                     int64_t rows, int64_t cols, gpuStream_t stream,
-                     ffi::ScratchAllocator& scratch, ffi::AnyBuffer dl,
-                     ffi::AnyBuffer d, ffi::AnyBuffer du, ffi::AnyBuffer b,
-                     ffi::Result<ffi::AnyBuffer> out) {
+template <typename T, auto getBufferSize, auto kernel>
+ffi::Error Gtsv2Impl(int64_t batch, int64_t rows, int64_t cols,
+                     gpuStream_t stream, ffi::ScratchAllocator& scratch,
+                     ffi::AnyBuffer dl, ffi::AnyBuffer d, ffi::AnyBuffer du,
+                     ffi::AnyBuffer b, ffi::Result<ffi::AnyBuffer> out) {
   FFI_ASSIGN_OR_RETURN(auto m, MaybeCastNoOverflow<int>(rows));
   FFI_ASSIGN_OR_RETURN(auto n, MaybeCastNoOverflow<int>(cols));
 
@@ -788,9 +807,8 @@ ffi::Error Gtsv2Impl(BufferSizeF getBufferSize, KernelF kernel, int64_t batch,
   return ffi::Error::Success();
 }
 
-template <typename T, typename BufferSizeF, typename KernelF>
-ffi::Error Gtsv2BatchedImpl(BufferSizeF getBufferSize, KernelF kernel,
-                            int64_t batch, int64_t rows, gpuStream_t stream,
+template <typename T, auto getBufferSize, auto kernel>
+ffi::Error Gtsv2BatchedImpl(int64_t batch, int64_t rows, gpuStream_t stream,
                             ffi::ScratchAllocator& scratch, ffi::AnyBuffer dl,
                             ffi::AnyBuffer d, ffi::AnyBuffer du,
                             ffi::AnyBuffer b, ffi::Result<ffi::AnyBuffer> out) {
@@ -844,25 +862,25 @@ ffi::Error Gtsv2(gpuStream_t stream, ffi::ScratchAllocator scratch,
   if (batch > 1 && cols == 1) {
     switch (dataType) {
       case ffi::F32:
-        return Gtsv2BatchedImpl<float>(
-            gpusparseSgtsv2StridedBatch_bufferSizeExt,
-            gpusparseSgtsv2StridedBatch, batch, rows, stream, scratch, dl, d,
-            du, b, out);
+        return Gtsv2BatchedImpl<float,
+                                gpusparseSgtsv2StridedBatch_bufferSizeExt,
+                                gpusparseSgtsv2StridedBatch>(
+            batch, rows, stream, scratch, dl, d, du, b, out);
       case ffi::F64:
-        return Gtsv2BatchedImpl<double>(
-            gpusparseDgtsv2StridedBatch_bufferSizeExt,
-            gpusparseDgtsv2StridedBatch, batch, rows, stream, scratch, dl, d,
-            du, b, out);
+        return Gtsv2BatchedImpl<double,
+                                gpusparseDgtsv2StridedBatch_bufferSizeExt,
+                                gpusparseDgtsv2StridedBatch>(
+            batch, rows, stream, scratch, dl, d, du, b, out);
       case ffi::C64:
-        return Gtsv2BatchedImpl<gpuComplex>(
-            gpusparseCgtsv2StridedBatch_bufferSizeExt,
-            gpusparseCgtsv2StridedBatch, batch, rows, stream, scratch, dl, d,
-            du, b, out);
+        return Gtsv2BatchedImpl<gpuComplex,
+                                gpusparseCgtsv2StridedBatch_bufferSizeExt,
+                                gpusparseCgtsv2StridedBatch>(
+            batch, rows, stream, scratch, dl, d, du, b, out);
       case ffi::C128:
-        return Gtsv2BatchedImpl<gpuDoubleComplex>(
-            gpusparseZgtsv2StridedBatch_bufferSizeExt,
-            gpusparseZgtsv2StridedBatch, batch, rows, stream, scratch, dl, d,
-            du, b, out);
+        return Gtsv2BatchedImpl<gpuDoubleComplex,
+                                gpusparseZgtsv2StridedBatch_bufferSizeExt,
+                                gpusparseZgtsv2StridedBatch>(
+            batch, rows, stream, scratch, dl, d, du, b, out);
       default:
         break;
     }
@@ -870,21 +888,20 @@ ffi::Error Gtsv2(gpuStream_t stream, ffi::ScratchAllocator scratch,
   } else {
     switch (dataType) {
       case ffi::F32:
-        return Gtsv2Impl<float>(gpusparseSgtsv2_bufferSizeExt, gpusparseSgtsv2,
-                                batch, rows, cols, stream, scratch, dl, d, du,
-                                b, out);
+        return Gtsv2Impl<float, gpusparseSgtsv2_bufferSizeExt, gpusparseSgtsv2>(
+            batch, rows, cols, stream, scratch, dl, d, du, b, out);
       case ffi::F64:
-        return Gtsv2Impl<double>(gpusparseDgtsv2_bufferSizeExt, gpusparseDgtsv2,
-                                 batch, rows, cols, stream, scratch, dl, d, du,
-                                 b, out);
+        return Gtsv2Impl<double, gpusparseDgtsv2_bufferSizeExt,
+                         gpusparseDgtsv2>(batch, rows, cols, stream, scratch,
+                                          dl, d, du, b, out);
       case ffi::C64:
-        return Gtsv2Impl<gpuComplex>(gpusparseCgtsv2_bufferSizeExt,
-                                     gpusparseCgtsv2, batch, rows, cols, stream,
-                                     scratch, dl, d, du, b, out);
+        return Gtsv2Impl<gpuComplex, gpusparseCgtsv2_bufferSizeExt,
+                         gpusparseCgtsv2>(batch, rows, cols, stream, scratch,
+                                          dl, d, du, b, out);
       case ffi::C128:
-        return Gtsv2Impl<gpuDoubleComplex>(gpusparseZgtsv2_bufferSizeExt,
-                                           gpusparseZgtsv2, batch, rows, cols,
-                                           stream, scratch, dl, d, du, b, out);
+        return Gtsv2Impl<gpuDoubleComplex, gpusparseZgtsv2_bufferSizeExt,
+                         gpusparseZgtsv2>(batch, rows, cols, stream, scratch,
+                                          dl, d, du, b, out);
       default:
         break;
     }

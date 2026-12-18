@@ -121,7 +121,7 @@ def nd_loop(grid, *, collective_axes, tiling=None, init_carry=None):
   expected.
 
   See also:
-    - :func:`jax.experimental.pallas.loop`: A loop over a single dimension.
+    - :func:`jax.pallas.loop`: A loop over a single dimension.
   """
 
   axis_index = lax.axis_index(collective_axes)

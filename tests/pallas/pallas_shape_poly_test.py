@@ -29,11 +29,11 @@ from jax._src import test_util as jtu
 from jax._src.pallas import core
 
 try:
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 except ImportError:
   pltpu = None
+from jax import pallas as pl
 import jax.numpy as jnp
-from jax.experimental import pallas as pl
 from jax import export
 import numpy as np
 
@@ -495,6 +495,30 @@ class ShapePolyTest(jtu.JaxTestCase, parameterized.TestCase):
       x = y = jnp.ones((4, 192, 192))  # Not multiple of 128
       res = exp.call(x, y)
       self.assertAllClose(res, x + y)
+
+  def test_export_top_k_and_approx_max_k(self):
+    def top_k_kernel(x_ref, val_ref, idx_ref):
+      val_ref[...], idx_ref[...] = jax.lax.top_k(
+          x_ref[...], k=4, axis=-1, is_stable=False
+      )
+
+    def approx_max_k_kernel(x_ref, val_ref, idx_ref):
+      val_ref[...], idx_ref[...] = jax.lax.approx_max_k(
+          x_ref[...], k=4, reduction_dimension=-1
+      )
+
+    x_spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    out_specs = (
+        jax.ShapeDtypeStruct((8, 4), jnp.float32),
+        jax.ShapeDtypeStruct((8, 4), jnp.int32),
+    )
+    for kernel in (top_k_kernel, approx_max_k_kernel):
+      fn = jax.jit(
+          lambda x, k=kernel: pl.pallas_call(k, out_shape=out_specs)(x)
+      )
+      exp = jax.export.export(fn, platforms=["tpu"])(x_spec)
+      self.assertEqual(exp.out_avals[0].shape, (8, 4))
+      self.assertEqual(exp.out_avals[1].shape, (8, 4))
 
 
 if __name__ == "__main__":

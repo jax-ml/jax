@@ -47,7 +47,8 @@ Common Configuration Options
 
 Here are some of the most frequently used configuration options:
 
-- ``jax_enable_x64`` -- Enable 64-bit floating-point precision
+- ``jax_enable_x64`` -- Enable 64-bit floating-point precision. On TPU,
+  ``float64`` is not IEEE binary64; see :ref:`tpu-float64`.
 - ``jax_disable_jit`` -- Disable JIT compilation for debugging
 - ``jax_debug_nans`` -- Check for and raise errors on NaNs
 - ``jax_platforms`` -- Control which backends (CPU/GPU/TPU) JAX will initialize

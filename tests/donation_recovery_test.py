@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import dataclasses
-import functools
 from typing import Any
 import unittest
 
@@ -136,9 +135,7 @@ class DonationRecoveryTest(jtu.JaxTestCase):
       rec.future()
 
   def test_pytree_and_static_args_preservation(self):
-    @functools.partial(
-        jax.jit, static_argnums=(1,), donate_argnames=('d', 'kw_tree')
-    )
+    @jax.jit(static_argnums=(1,), donate_argnames=('d', 'kw_tree'))
     def f(d, static_scale, nd_tuple, *, kw_tree, kw_nd):
       return (
           d['nested']['val'] * static_scale + nd_tuple[0],

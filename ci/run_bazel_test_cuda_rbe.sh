@@ -78,7 +78,7 @@ bazel test --invocation_id="$INVOCATION_ID" \
       --test_env=JAX_EXCLUDE_TEST_TARGETS=PmapTest.testSizeOverflow \
       --test_tag_filters=-multiaccelerator \
       --test_env=JAX_SKIP_SLOW_TESTS=true \
-      --action_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
+      --test_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
       --color=yes \
       $cuda_libs_flag \
       --config=hermetic_cuda_umd \

@@ -1129,6 +1129,24 @@ jax2tf_default_native_serialization = bool_state(
     )
 )
 
+# TODO(b/593224548): Canonicalize unconditionally and remove this flag by
+# 2027-03-31.
+jax2tf_call_tf_canonicalize_symbol_names = bool_state(
+    name='jax2tf_call_tf_canonicalize_symbol_names',
+    default=bool_env('JAX2TF_CALL_TF_CANONICALIZE_SYMBOL_NAMES', False),
+    help=(
+        'If True, call_tf renames the functions of the lowered TF function '
+        'deterministically (e.g. `layer_1_while_cond_1686285_const_0__.3` -> '
+        '`layer_while_cond_const____0__`). TF names generated '
+        'functions with a process-global counter, so without renaming the '
+        'same jitted function can lower to different symbol names, and '
+        'different compilation cache keys, in different processes. Off by '
+        'default to keep the lowered names unchanged for existing users.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
 jax_serialization_version = int_state(
     name='jax_serialization_version',
     default=int_env('JAX_SERIALIZATION_VERSION', 0),  # We use 0 to detect default.
@@ -1255,10 +1273,9 @@ check_static_indices = bool_state(
 
 captured_constants_warn_bytes = int_state(
     name='jax_captured_constants_warn_bytes',
-    default=2 * 10 ** 9,
+    default=-1,
     help=('The number of bytes of parameters that may be captured as constants '
-          'before a warning is issued. Defaults to approximately 2GB. '
-          'Set to -1 to disable issuing a warning.'
+          'before a warning is issued. Set to -1 to disable issuing a warning.'
     )
 )
 
@@ -1459,14 +1476,16 @@ use_direct_linearize = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
-use_simplified_jaxpr_constants = bool_state(
-    name='jax_use_simplified_jaxpr_constants',
-    default=True,
-    help=('Enable a simplification of the handling of closed-over constants '
-          'in Jaxpr. The value `True` enables the new behavior. '
-          'This flag will exist only briefly, while we transition '
-          'users. See https://docs.jax.dev/en/latest/internals/constants.html.'
-          'DO NOT RELY ON THIS FLAG.'),
+allowed_constants_max_bytes = int_state(
+    name='jax_allowed_constants_max_bytes',
+    default=-1,
+    help=('Maximum size in bytes of a constant that is allowed to be '
+          'closed over. Closed-over constants larger than this result in an '
+          'error citing their first use site. Closed-over constants at most '
+          'this size are handled according to jax_embedded_constants_max_bytes.'
+          ' A special value of -1 indicates no limit, allowing constants of '
+          'any size. '
+          'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -1476,6 +1495,8 @@ embedded_constants_max_bytes = int_state(
     help=('Maximum size in bytes of a constant that is allowed to be '
           'embedded in the lowered HLO. Constants larger than this '
           'are hoisted as additional arguments to the executable. '
+          'A special value of -1 indicates no limit, embedding all '
+          'closed-over constants. '
           'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
@@ -1757,7 +1778,9 @@ numpy_dtype_promotion = enum_class_state(
     help=('Specify the rules used for implicit type promotion in operations '
           'between arrays. Options are "standard" or "strict"; in strict-mode, '
           'binary operations between arrays of differing strongly-specified '
-          'dtypes will result in an error.'),
+          'dtypes will result in an error, except for promotions between '
+          'floating-point and complex dtypes of matching element precision '
+          '(float32 with complex64, or float64 with complex128).'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -2545,6 +2568,15 @@ jax_partitioning = bool_state(
     name='jax_partitioning',
     default=False,
     help='Lower explicit-mesh collectives via shard_map instead of Shardy.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
+
+jax_to_pallas = bool_state(
+    name='jax_to_pallas',
+    default=False,
+    help='Lower per-shard TPU primitives to Pallas via jaxpr passes.',
     include_in_jit_key=True,
     include_in_trace_context=True,
     include_in_jaxpr_eqn_ctx=True,

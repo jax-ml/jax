@@ -16,17 +16,17 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import functools
 import jax
+from jax import pallas as pl
 from jax import random as jax_random
 from jax._src import core as jax_core
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
 from jax._src.pallas.mosaic import random as plrandom
-from jax.experimental import pallas as pl
 from jax._src import shard_map
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.random import philox  # noqa: F401
 from jax.experimental.pallas.ops.tpu.random import threefry  # noqa: F401
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 P = jax.sharding.PartitionSpec

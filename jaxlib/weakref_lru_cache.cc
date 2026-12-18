@@ -464,14 +464,16 @@ void WeakrefLRUCacheBase::EvictWeakKey(const WeakKey& search_key) {
   auto it = entries_.find(search_key);
   if (it != entries_.end()) {
     auto& [wr_key, cache_ptr] = *it;
-    std::vector<std::shared_ptr<CacheEntry>> deferred_deletes;
+    // Defer destroying strong keys as well as entries so no cross-thread
+    // Py_DECREF can invalidate `it` before `entries_.erase(it)`.
+    std::vector<std::pair<StrongKey, std::shared_ptr<CacheEntry>>>
+        deferred_deletes;
     deferred_deletes.reserve(cache_ptr->size());
-    for (auto& [strong_key, entry_ptr] : *cache_ptr) {
-      if (entry_ptr->IsLinked()) {
-        entry_ptr->Unlink();
+    for (auto& kv : *cache_ptr) {
+      if (kv.second->IsLinked()) {
+        kv.second->Unlink();
       }
-
-      deferred_deletes.push_back(std::move(entry_ptr));
+      deferred_deletes.push_back(std::move(kv));
     }
     cache_ptr->clear();
     // Create temp-var to avoid re-entrant erase.
@@ -491,7 +493,12 @@ void WeakrefLRUCacheBase::EvictWeakref(PyObject* dying_weakref_ptr) {
   absl::flat_hash_set<CacheEntry*> entries_to_evict = std::move(rev_it->second);
   reverse_index_.erase(rev_it);
 
-  std::vector<std::shared_ptr<CacheEntry>> deferred_deletes;
+  // Defer destroying evicted keys and entries until the loop finishes so no
+  // cross-thread Py_DECREF can release the lock or invoke queued BRC
+  // destructors mid-eviction.
+  std::vector<std::pair<WeakKey, WeakrefCacheValue>> deferred_outer;
+  std::vector<std::pair<StrongKey, std::shared_ptr<CacheEntry>>>
+      deferred_deletes;
   deferred_deletes.reserve(entries_to_evict.size());
 
   for (CacheEntry* entry : entries_to_evict) {
@@ -509,12 +516,11 @@ void WeakrefLRUCacheBase::EvictWeakref(PyObject* dying_weakref_ptr) {
           entry->key.cached_hash()};
       auto inner_it = cache_ptr->find(ptr_strong_key);
       if (inner_it != cache_ptr->end()) {
-        auto& [strong_key, entry_ptr] = *inner_it;
-        deferred_deletes.push_back(std::move(entry_ptr));
+        deferred_deletes.push_back(std::move(*inner_it));
         cache_ptr->erase(inner_it);
       }
       if (cache_ptr->empty()) {
-        auto tmp = std::move(*cache_it);
+        deferred_outer.push_back(std::move(*cache_it));
         entries_.erase(cache_it);
       }
     }

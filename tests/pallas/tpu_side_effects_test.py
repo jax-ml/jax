@@ -15,10 +15,10 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 jax.config.parse_flags_with_absl()
@@ -71,23 +71,37 @@ class SideEffectsTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(ValueError, "Invalid side effect type"):
       f(jnp.ones((8, 8), dtype=jnp.float32))
 
-  def test_side_effecting_dce(self):
-    def kernel(x_ref, o_ref):
-      pltpu.sync_copy(x_ref, o_ref)
-
+  @parameterized.parameters([False, True])
+  def test_side_effecting_dce(self, use_pl_kernel):
     def get_compiled_hlo(side_effect_type):
+      params = pltpu.CompilerParams(has_side_effects=side_effect_type)
+
       @jax.jit
       def f(x):
-        pl.pallas_call(
-            kernel,
-            out_shape=jax.ShapeDtypeStruct.like(x),
-            compiler_params=pltpu.CompilerParams(
-                has_side_effects=side_effect_type
-            ),
-        )(x)
+        out_shape = jax.ShapeDtypeStruct.like(x)
+        if use_pl_kernel:
+          def kernel(x_ref, o_ref, s_ref):
+            pltpu.sync_copy(x_ref, s_ref)
+            pltpu.sync_copy(s_ref, o_ref)
+
+          mesh = pltpu.TensorCoreMesh(axis_name="core", num_cores=1)
+          pl.kernel(
+              kernel,
+              out_type=out_shape,
+              scratch_types=[pltpu.VMEM(x.shape, x.dtype)],
+              mesh=mesh,
+              compiler_params=params,
+          )(x)
+        else:
+          def kernel(x_ref, o_ref):
+            pltpu.sync_copy(x_ref, o_ref)
+
+          pl.pallas_call(
+              kernel, out_shape=out_shape, compiler_params=params
+          )(x)
         return x
 
-      lowered = f.lower(jnp.ones((8, 8), dtype=jnp.float32))
+      lowered = f.lower(jnp.ones((8, 128), dtype=jnp.float32))
       shlo = lowered.as_text()
       hlo = lowered.compile().as_text()
       return shlo, hlo

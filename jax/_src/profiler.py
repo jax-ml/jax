@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import wraps
 import gzip
@@ -460,7 +460,7 @@ def trace(
     create_perfetto_link: bool = False,
     create_perfetto_trace: bool = False,
     profiler_options: ProfileOptions | None = None,
-) -> Iterator[ProfileSession]:
+) -> Generator[ProfileSession, None, None]:
   """Context manager to take a profiler trace.
 
   The trace will capture CPU, GPU, and/or TPU activity, including Python
@@ -659,7 +659,14 @@ class PGLEProfiler:
 
   @classmethod
   @contextmanager
-  def trace(cls, runner: PGLEProfiler | None):
+  def trace(cls, runner: PGLEProfiler | None,
+            barrier: Callable[[], Any] | None = None):
+    """Profiles the enclosed run for PGLE, if `runner` still needs profiles.
+
+    If the run is profiled, `barrier` is called once the profiler has started
+    and before the run is enqueued, e.g. to enqueue work that synchronizes the
+    devices.
+    """
     if (runner is None or runner.is_running()
         or not runner.is_enabled() or runner.is_fdo_consumed()):
       yield
@@ -670,11 +677,15 @@ class PGLEProfiler:
       runner.current_session = _profiler.ProfilerSession(options)
 
       try:
+        if barrier is not None:
+          barrier()
         yield
       finally:
         xspace = runner.current_session.stop()
+        # Insist that XLA prefixes the cost of each instruction with the
+        # fingerprint of its module to avoid pollution by `barrier`.
         runner.fdo_profiles.append(
-            _profiler.get_fdo_profile(xspace)
+            _profiler.get_fdo_profile(xspace, require_fingerprints=True)
         )
         runner.current_session = None
 

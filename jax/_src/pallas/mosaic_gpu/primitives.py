@@ -244,7 +244,7 @@ def _copy_smem_to_gmem_abstract_eval(src, dst, *args, **params):
         f"shape {dst_shape}"
     )
 
-  return (), {state.ReadEffect(0), state.WriteEffect(1)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0), state.WriteEffect(1)}
 
 
 def _copy_smem_to_gmem_pp_eqn(
@@ -570,14 +570,14 @@ def copy_smem_to_gmem(
       ``None``, the copy is always performed.
     commit_group: If ``True``, this and any previously uncommitted copies are
       committed to a group and can be awaited jointly via
-      :func:`jax.experimental.pallas.mosaic_gpu.wait_smem_to_gmem`.
+      :func:`jax.pallas.mosaic_gpu.wait_smem_to_gmem`.
     reduction_op: If set, perform the specified reduction operation when storing
       to GMEM. For example, using ``"add"`` is conceptually equivalent to
       doing ``src += dst``.
 
   See also:
-    :func:`jax.experimental.pallas.mosaic_gpu.wait_smem_to_gmem`
-    :func:`jax.experimental.pallas.mosaic_gpu.commit_smem`
+    :func:`jax.pallas.mosaic_gpu.wait_smem_to_gmem`
+    :func:`jax.pallas.mosaic_gpu.commit_smem`
   """
   src, src_transforms = state_primitives.get_ref_and_transforms(
       src, None, "copy_smem_to_gmem"
@@ -905,7 +905,7 @@ def _copy_gmem_to_smem_abstract_eval(src, dst, *args, has_barrier, **params):
         f" {partitioned_desc}"
     )
 
-  return (), {state.ReadEffect(0), state.WriteEffect(1)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0), state.WriteEffect(1)}
 
 
 def _copy_gmem_to_smem_pp_eqn(
@@ -1309,8 +1309,7 @@ def _copy_gmem_to_smem_lowering(
     window_lower_bounds, window_upper_bounds = zip(
         *im2col_params["window_start_bounds"], strict=True
     )
-    # TODO(slebedev): Remove the ignore once the minimum jaxlib is >0.12.0.
-    mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
+    mgpu.dialect.async_load_im2col(
         src,
         dst,
         barrier_ref,
@@ -1382,14 +1381,14 @@ def copy_gmem_to_smem(
 
   Args:
     src: The source Ref. Must be in GMEM. Can be an im2col view created by
-      :func:`jax.experimental.pallas.mosaic_gpu.im2col_ref`.
+      :func:`jax.pallas.mosaic_gpu.im2col_ref`.
     dst: The destination Ref. Must be in SMEM.
     barrier: The barrier to use for tracking completion of the copy. Required on
       Hopper and newer GPUs, which use the TMA implementation, and must be
       omitted on pre-Hopper GPUs, which use the ``cp.async`` implementation.
       When omitted, completion of the copy has to be awaited with
-      :func:`jax.experimental.pallas.mosaic_gpu.wait_gmem_to_smem` instead of
-      :func:`jax.experimental.pallas.mosaic_gpu.barrier_wait`.
+      :func:`jax.pallas.mosaic_gpu.wait_gmem_to_smem` instead of
+      :func:`jax.pallas.mosaic_gpu.barrier_wait`.
     collective_axes: The collective axes to use for the copy. Only a single
       collective axis is supported when ``leader_tracked`` is specified (but
       the axis can be composite). Only supported with the TMA implementation
@@ -1409,9 +1408,9 @@ def copy_gmem_to_smem(
       the barrier arrival is performed.
 
   See also:
-    :func:`jax.experimental.pallas.mosaic_gpu.barrier_arrive`
-    :func:`jax.experimental.pallas.mosaic_gpu.barrier_wait`
-    :func:`jax.experimental.pallas.mosaic_gpu.wait_gmem_to_smem`
+    :func:`jax.pallas.mosaic_gpu.barrier_arrive`
+    :func:`jax.pallas.mosaic_gpu.barrier_wait`
+    :func:`jax.pallas.mosaic_gpu.wait_gmem_to_smem`
   """
   src, src_transforms = state_primitives.get_ref_and_transforms(
       src, None, "copy_gmem_to_smem"
@@ -1497,7 +1496,7 @@ def wait_gmem_to_smem(n: int) -> None:
 
   .. note:: This waiting mechanism is only supported on pre-Hopper GPUs, which
             use the ``cp.async`` implementation of
-            :func:`jax.experimental.pallas.mosaic_gpu.copy_gmem_to_smem`.
+            :func:`jax.pallas.mosaic_gpu.copy_gmem_to_smem`.
 
   Args:
     n: The maximum number of copies allowed to remain in flight.
@@ -1512,7 +1511,7 @@ async_prefetch_p.multiple_results = True
 def _async_prefetch_abstract_eval(ref, *args, **params):
   del args, params  # Unused.
   _check_ref(ref, "ref", gpu_core.GMEM)
-  return (), {state.ReadEffect(0)}
+  return (), {gpu_core._memory_effect, state.ReadEffect(0)}
 
 
 def _async_prefetch_pp_eqn(
@@ -2119,13 +2118,13 @@ def wgmma(acc: gpu_core.WGMMAAbstractAccumulatorRef, a, b) -> None:
 
   Args:
     acc: The accumulator reference. Needs to be allocated via
-      :func:`jax.experimental.pallas.run_scoped` called with a
-      :func:`jax.experimental.pallas.mosaic_gpu.WGMMAAccumulatorRef`.
+      :func:`jax.pallas.run_scoped` called with a
+      :func:`jax.pallas.mosaic_gpu.WGMMAAccumulatorRef`.
     a: The left hand side operand reference.
     b: The right hand side operand reference.
 
   See also:
-    :func:`jax.experimental.pallas.mosaic_gpu.wgmma_wait`
+    :func:`jax.pallas.mosaic_gpu.wgmma_wait`
   """
   m, n = acc.shape
   m2, k = a.shape
@@ -2675,7 +2674,7 @@ def tcgen05_mma(acc: _Ref,
     barrier: Optional barrier Ref for synchronizing with the tensor core.
       Must have orders_tensor_core set to True. If not specified, the MMA
       completion should be explicitly observed by calling
-      :func:`jax.experimental.pallas.mosaic_gpu.tcgen05_commit_arrive`
+      :func:`jax.pallas.mosaic_gpu.tcgen05_commit_arrive`
     a_scale: An optional scale for the ``a`` operand. Must be a TMEM Ref if present.
     b_scale: An optional scale for the ``b`` operand. Must be a TMEM Ref if present.
     a_sparse_metadata: An optional sparse metadata for the ``a`` operand.
@@ -2773,7 +2772,21 @@ def _tcgen05_mma_abstract_eval(acc, a, b, accumulate,
                                arrive,
                                scaled,
                                sparse):
-  del accumulate, acc_transforms_tree, a_transforms_tree, b_transforms_tree, barrier_transforms_tree
+  del accumulate, b_transforms_tree, barrier_transforms_tree
+
+  transforms_offset = int(arrive) + (2 if scaled else 0) + int(sparse)
+  acc_transforms_leaves, a_transforms_leaves, _ = util.split_list(
+      barrier_scales_and_transforms_leaves[transforms_offset:],
+      [acc_transforms_tree.num_leaves, a_transforms_tree.num_leaves],
+  )
+  acc = state.transform_type(
+      acc_transforms_tree.unflatten(acc_transforms_leaves), acc
+  )
+  a = state.transform_type(
+      a_transforms_tree.unflatten(a_transforms_leaves), a
+  )
+  assert isinstance(acc, state_types.AbstractRef)
+  assert isinstance(a, state_types.AbstractRef)
 
   if acc.memory_space != gpu_core.TMEM:
     raise ValueError("Accumulator must be a TMEM Ref.")
@@ -3236,8 +3249,8 @@ def tcgen05_commit_arrive(
       than full operation completion (requires ``sm_107f``).
 
   See also:
-    - :func:`jax.experimental.pallas.mosaic_gpu.tcgen05_mma`
-    - :func:`jax.experimental.pallas.mosaic_gpu.async_copy_smem_to_tmem`
+    - :func:`jax.pallas.mosaic_gpu.tcgen05_mma`
+    - :func:`jax.pallas.mosaic_gpu.async_copy_smem_to_tmem`
   """
   barrier, barrier_transforms_leaves, barrier_transforms_tree = (
       _extract_ref_and_transforms(barrier)
@@ -3311,16 +3324,11 @@ def _tcgen05_commit_arrive_lowering(
   if ctx.module_ctx.lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
     assert isinstance(barrier_ref, mgpu.DialectBarrierRef)
     memref = barrier_ref.as_barrier_memref()
-    # TODO(bchetioui): remove `hasattr` check once minimum jaxlib version is >= 0.12.1.
-    if commit_a_read_only and not hasattr(
-        mgpu.dialect.TcGen05CommitArriveOp, "commit_a_read_only"
-    ):
-      raise NotImplementedError("commit_a_read_only requires jaxlib >= 0.12.1.")
-    extra_kwargs: dict[str, Any] = (
-        {"commit_a_read_only": True} if commit_a_read_only else {}
-    )
     mgpu.dialect.tcgen05_commit_arrive(
-        memref, collective=collective, predicate=predicate, **extra_kwargs
+        memref,
+        collective=collective,
+        predicate=predicate,
+        commit_a_read_only=commit_a_read_only,
     )
   else:
     assert isinstance(barrier_ref, mgpu.BarrierRef)
@@ -3586,11 +3594,11 @@ def inline_mgpu(*, arg_types=(), return_type=None):
 
   Args:
     arg_types: A sequence of pytrees where the leaves are
-      :class:`~jax.experimental.pallas.mosaic_gpu.RefType`\s or
-      :class:`~jax.experimental.pallas.mosaic_gpu.Layout`\s for reference or
+      :class:`~jax.pallas.mosaic_gpu.RefType`\s or
+      :class:`~jax.pallas.mosaic_gpu.Layout`\s for reference or
       array arguments respectively.
     return_type: A pytree where the leaves are
-      :class:`~jax.experimental.pallas.mosaic_gpu.ShapeDtypeStruct`\s
+      :class:`~jax.pallas.mosaic_gpu.ShapeDtypeStruct`\s
       representing the arrays returned by the decorated function.
   """
   flat_arg_types, treedef_ty = jax.tree.flatten(tuple(arg_types))
@@ -4958,7 +4966,10 @@ def _semaphore_signal_parallel_abstract_eval(*avals, args_tree):
         "Must signal int32 values, but got"
         f" {[aval.dtype for aval in value_avals]}"
     )
-  effs = set()
+  effs: set[jax_core.Effect] = {
+      pallas_primitives.sem_effect,
+      *(state.WriteEffect(i) for i in range(len(sem_avals))),
+  }
   for device_id in device_id_avals:
     if device_id is not None:
       device_id_flat_avals = tree_util.tree_leaves(device_id)
@@ -4993,6 +5004,17 @@ def _semaphore_signal_lowering_rule(
       raise NotImplementedError(f"Unhandled transforms for semaphore_signal_parallel: {sem_transforms}")
     transformed_sems.append(sem)
   del sems, transforms  # Use transformed_sems instead.
+  with lowering._wrap_in_custom_primitive_if_wg(ctx, []):
+    # TODO(apaszke): Narrow the scope from .sys to .gpu when the semaphore is local.
+    # We only signal the semaphore from a single lane, which does not guarantee
+    # anything about the state of the other three warps in the warpgroup (they
+    # might still be e.g. reading memory that someone will overwrite once they
+    # receive a signal).
+    if ctx.module_ctx.auto_barriers:
+      mgpu.utils.warpgroup_barrier()
+    mgpu_utils.fence_release_sys(
+        predicate=ctx.module_ctx.single_wg_lane_predicate
+    )
   for sem, value, device_id, device_id_aval in zip(
       transformed_sems, values, device_ids, device_id_avals, strict=True
   ):
@@ -5005,17 +5027,9 @@ def _semaphore_signal_lowering_rule(
     val = lowering._ir_constant(value, i32)
     with lowering._wrap_in_custom_primitive_if_wg(ctx, [sem, val]) as [sem, val]:
       sem_ptr = mgpu.utils.memref_ptr(sem)
-      # TODO(apaszke): Narrow the scope from .sys to .gpu when the semaphore is local.
-      # We only signal the semaphore from a single lane, which does not guarantee
-      # anything about the state of the other three warps in the warpgroup (they
-      # might still be e.g. reading memory that someone will overwrite once they
-      # receive a signal).
-      if ctx.module_ctx.auto_barriers:
-        mgpu.utils.warpgroup_barrier()
       mgpu_utils.SemaphoreRef(sem_ptr).signal(
           val, predicate=ctx.module_ctx.single_wg_lane_predicate, relaxed=True,
       )
-      mgpu_utils.fence_release_sys()
   return ()
 
 try_cluster_cancel_p = jax_core.Primitive('try_cluster_cancel')
@@ -5130,7 +5144,7 @@ def try_cluster_cancel(
       avoid inadvertently cancelling multiple clusters.
 
   See also:
-    :func:`jax.experimental.pallas.mosaic_gpu.query_cluster_cancel`
+    :func:`jax.pallas.mosaic_gpu.query_cluster_cancel`
   """
   if not isinstance(collective_axes, tuple):
     collective_axes = (collective_axes,)
@@ -5232,7 +5246,7 @@ def query_cluster_cancel(
       - A boolean indicating if the cancellation was successful.
 
   See also:
-    :func:`jax.experimental.pallas.mosaic_gpu.try_cluster_cancel`
+    :func:`jax.pallas.mosaic_gpu.try_cluster_cancel`
   """
   result_ref, result_transforms_leaves, result_transforms_tree = (
       _extract_ref_and_transforms(result_ref)
@@ -5806,7 +5820,11 @@ def _semaphore_signal_multicast_abstract_eval(
   pallas_primitives.check_sem_avals(
       sem_aval, transform_avals, "semaphore_signal_multicast"
   )
-  return (), {pallas_core.comms_effect}
+  return (), {
+      pallas_primitives.sem_effect,
+      pallas_core.comms_effect,
+      state.WriteEffect(0),
+  }
 
 
 @lowering.register_lowering_rule(
@@ -5921,7 +5939,9 @@ def _semaphore_signal_lowering_rule(
     args_tree,
     device_id_type,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   i32 = ir.IntegerType.get_signless(32)
   sem, transforms, value, device_id, core_index = tree_util.tree_unflatten(
       args_tree, args
@@ -6034,7 +6054,9 @@ def _semaphore_wait_lowering_rule(
     args_tree,
     decrement: bool,
     memory_scope: Literal["sys", "gpu"] = "sys",
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   sem, transforms, value = tree_util.tree_unflatten(args_tree, args)
   sem_aval, transform_avals, *_ = tree_util.tree_unflatten(
       args_tree, ctx.avals_in
@@ -6154,6 +6176,8 @@ prod = functools.partial(_reduce, reduce_prod_p)
 
 
 get_barrier_semaphore_p = jax_core.Primitive("get_barrier_semaphore")
+get_barrier_semaphore_p.ref_primitive = True
+get_barrier_semaphore_p.ref_allocating = True
 
 
 @get_barrier_semaphore_p.def_abstract_eval

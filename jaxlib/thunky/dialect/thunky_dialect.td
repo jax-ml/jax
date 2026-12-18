@@ -26,6 +26,8 @@ def ThunkyDialect : Dialect {
   }];
   let cppNamespace = "::mlir::thunky";
   let useDefaultTypePrinterParser = 1;
+  let useDefaultOperationRegistration = 1;
+  let hasInitializer = 1;
 }
 
 class Thunky_Type<string name, string typeMnemonic, list<Trait> traits = []>

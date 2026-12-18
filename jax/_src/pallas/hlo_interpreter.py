@@ -30,7 +30,7 @@ from functools import partial, reduce
 import itertools
 from typing import Any
 
-import jax
+from jax._src import api
 from jax._src import core as jax_core
 from jax._src import flattree as ft
 from jax._src import frozen_dict
@@ -205,7 +205,6 @@ def eval_jaxpr_recursive(
   env: dict[jax_core.Var, Any] = {}
   foreach(write, jaxpr.constvars, consts)
   foreach(write, jaxpr.invars, args)
-  lu = jax_core.last_used(jaxpr)
   for eqn in jaxpr.eqns:
     in_vals = map(read, eqn.invars)
     name_stack = source_info_util.current_name_stack()
@@ -225,7 +224,6 @@ def eval_jaxpr_recursive(
       foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    jax_core.clean_up_dead_vars(eqn, env, lu)
   return map(read, jaxpr.outvars)
 
 # Higher-order primitive rules.
@@ -334,7 +332,7 @@ def pallas_call_hlo_interpret(
       args, [grid_mapping.num_dynamic_grid_bounds]
   )
   args = tuple(
-      jax.device_put(x, jax_core.MemorySpace.Device)
+      api.device_put(x, jax_core.MemorySpace.Device)
       if isinstance(x, jax_core.Tracer)
       and getattr(x.aval, "memory_space", None) is not None
       else x

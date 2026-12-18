@@ -17,3 +17,9 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+  - package-ecosystem: npm
+    directory: /.github/workflows/scripts/gemini-cli
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

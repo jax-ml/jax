@@ -211,6 +211,8 @@ def _betaln_pos(
     absorb_log_v: Array | bool = False,
 ) -> Array:
   """Computes betaln(u, v) for strictly positive finite u, v > 0."""
+  absorb_log_uv_m1 = jnp.asarray(absorb_log_uv_m1, dtype=bool)
+  absorb_log_v = jnp.asarray(absorb_log_v, dtype=bool)
   valid = (u > 0) & (v > 0) & jnp.isfinite(u) & jnp.isfinite(v)
   u = jnp.where(valid, u, 1.0)
   v = jnp.where(valid, v, 1.0)

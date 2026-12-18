@@ -1480,8 +1480,7 @@ class IOCallbackTest(jtu.JaxTestCase):
     def cb(x):
       return x + 1.0
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=jax.NamedSharding(mesh, jax.P("x")),
         out_shardings=jax.NamedSharding(mesh, jax.P()),
     )

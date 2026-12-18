@@ -36,7 +36,6 @@ import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import constraints as cs
 from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import inference_utils
-from jax.experimental.mosaic.gpu import launch_context as lc
 from jax.experimental.mosaic.gpu import layout_inference
 from jax.experimental.mosaic.gpu import layouts
 from jax.experimental.mosaic.gpu import tcgen05
@@ -193,6 +192,26 @@ class LayoutInferenceTest(parameterized.TestCase):
     layout = mgpu.WGStridedFragLayout.from_shaped_type(ty)
     self.assertEqual(layout, mgpu.WGStridedFragLayout(shape, expected_vec_size))
     self.assertNotIn("in_layouts", op.attributes)
+    self.checkOutLayouts(op, [layout])
+
+  def test_infer_mulf_layout(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "MulFOp"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    shape = (128, 8)
+    lhs_ty = ir.VectorType.get(shape, ir.Float4E2M1FNType.get())
+    rhs_ty = ir.VectorType.get(shape, ir.Float8E4M3FNType.get())
+    out_ty = ir.VectorType.get(shape, ir.Float8E5M2Type.get())
+    layout = mgpu.WGStridedFragLayout(shape, vec_size=8)
+
+    with ir.InsertionPoint(self.module.body):
+      lhs, rhs = undefs(lhs_ty, rhs_ty)
+      lhs = layout_cast(lhs, layout)
+      op = mgpu.dialect.MulFOp(out_ty, lhs, rhs)
+
+    mgpu.infer_layout(self.module)
+
+    self.checkInLayouts(op, [layout, layout])
     self.checkOutLayouts(op, [layout])
 
   @parameterized.parameters(
@@ -446,6 +465,58 @@ class LayoutInferenceTest(parameterized.TestCase):
     ):
       mgpu.infer_layout(self.module)
 
+  def test_check_unsatisfiable_divisibility_allows_untiled_candidate(self):
+    shape = (32, 64)
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier, idx = undefs(
+          ir.MemRefType.get(shape, elt_ty),
+          ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem()),
+          mgpu.dialect.BarrierType.get(),
+          i32,
+      )
+      zero = arith.constant(i32, 0)
+      op = mgpu.dialect.AsyncLoadOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[idx, zero],
+          slice_lengths=shape,
+          collective=ir.ArrayAttr.get([]),
+      )
+
+    smem_site = layout_inference.ValueSite(
+        op, layout_inference.VariableType.OPERAND, 1
+    )
+    var = cs.Variable(smem_site)
+    ctx = layout_inference.DerivationContext(arch=mgpu.utils.HOPPER)
+    ctx.update({var: [smem_site]})
+
+    tiled = cs.SMEMTransforms((8, 64), 128)
+    untiled = cs.SMEMTransforms((), None)
+
+    with self.subTest("one_of_contains_untiled"):
+      system = cs.ConstraintSystem(
+          constraints=[
+              cs.Divides(var, (1, 64)),
+              cs.OneOf(var, (tiled, untiled)),
+          ]
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
+
+    with self.subTest("assigned_untiled"):
+      system = cs.ConstraintSystem(
+          assignments={var: untiled},
+          constraints=[cs.Divides(var, (1, 64))],
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
+
   def test_unsatisfiable_dynamic_index_with_subview_and_wgmma_suggests_multiple_of(
       self,
   ):
@@ -491,6 +562,38 @@ class LayoutInferenceTest(parameterized.TestCase):
         ValueError,
         "Failed to infer a possible set of layouts. You need to prove the"
         " divisibility of index 1 using pl.multiple_of.",
+    ):
+      mgpu.infer_layout(self.module)
+
+  @parameterized.parameters([False, True])
+  def test_expand_shape_raises_if_tiling_rank_exceeds_tileable_rank(
+      self, annotate
+  ):
+    shape, expanded_shape = (64, 64), (2, 32, 64)
+    elt_ty, smem = ir.BF16Type.get(), mgpu.utils.smem()
+
+    with ir.InsertionPoint(self.module.body):
+      ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
+      expanded_ty = ir.MemRefType.get(expanded_shape, elt_ty, memory_space=smem)
+      acc, lhs, rhs = undefs(ir.VectorType.get(shape, elt_ty), ref_ty, ref_ty)
+      if annotate:
+        transforms = transforms_attr(tiling=(8, 32), swizzle=64)
+        rhs = mgpu.dialect.with_transforms(rhs, transforms)
+      else:
+        mgpu.dialect.WGMMAOp(acc, lhs, rhs)
+      # Only the last dimension is tileable after the expansion.
+      memref.ExpandShapeOp(
+          result=expanded_ty,
+          src=rhs,
+          reassociation=[[0, 1], [2]],
+          output_shape=[],
+          static_output_shape=expanded_shape,
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Failed to infer a possible set of layouts: all candidate tilings"
+        r" .* have higher rank than the maximum tileable rank \(1\)\.",
     ):
       mgpu.infer_layout(self.module)
 
@@ -1736,7 +1839,7 @@ class LayoutInferenceTest(parameterized.TestCase):
         cs.ConstraintSystem(constraints=[is_transferable]),
         arch=mgpu.utils.HOPPER,
     ))
-    self.assertEqual(tiling, cs.SMEMTransforms(None, None))
+    self.assertEqual(tiling, cs.SMEMTransforms((), None))
 
   def test_conjure_smem_tiling_for_arbitrary_tiled_layout_transfer(self):
     shape = (128, 128)
@@ -1765,9 +1868,9 @@ class LayoutInferenceTest(parameterized.TestCase):
         arch=mgpu.utils.HOPPER,
     ))
     # Empty tiling is always a possible assignment.
-    self.assertIn((var, cs.SMEMTransforms(None, None)), assignments)
+    self.assertIn((var, cs.SMEMTransforms((), None)), assignments)
     # Check that there is at least one non-empty tiling.
-    self.assertTrue(any(tiling.tiling is not None for _, tiling in assignments))
+    self.assertTrue(any(tiling.tiling for _, tiling in assignments))
 
   @parameterized.parameters([False, True])
   def test_conjure_smem_assignment_from_is_transferable(self, transposed):
@@ -1797,14 +1900,14 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     # Yield only empty tiling with no constraints.
     with self.subTest("no_constraints_yield_empty_tiling"):
-      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms((), None))])
 
     # Yield empty if not a tiled layout.
     with self.subTest("not_tiled_layout_yield_empty_tiling"):
       layout = cs.RegisterLayout(fa.WGSplatFragLayout(shape))
       constraints = [transfer_constraint(layout)]
       conjured = conjure(constraints)
-      self.assertEqual(conjured, [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjured, [(var, cs.SMEMTransforms((), None))])
 
     wgmma_layout = cs.RegisterLayout(fa.WGMMA_LAYOUT)
 
@@ -1820,12 +1923,12 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
     # Yield also valid tilings and max swizzle with Divides constraints.
@@ -1843,12 +1946,12 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
   def test_conjure_tries_high_priority_assignments_first(self):

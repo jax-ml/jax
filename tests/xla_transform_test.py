@@ -353,7 +353,7 @@ class XlaTransformE2ETest(jtu.JaxTestCase):
     )
     self._registered_transforms.append((name, stage))
 
-    @functools.partial(jax.jit, donate_argnums=(0,))
+    @jax.jit(donate_argnums=(0,))
     def f(x):
       return x * 2
 

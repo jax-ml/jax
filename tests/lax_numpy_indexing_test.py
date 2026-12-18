@@ -1516,20 +1516,25 @@ class IndexingTest(jtu.JaxTestCase):
       _check_warns(jnp.float16, jnp.float32, msg)
       _check_warns(jnp.float32, jnp.complex64, msg)
 
-    # in strict promotion mode, strong types do not promote.
+    # in strict promotion mode, strong types do not promote (except float to
+    # complex of matching element precision).
+    warn_msg = "scatter inputs have incompatible types"
     msg = "Input dtypes .* have no available implicit dtype promotion path"
     with jax.numpy_dtype_promotion('strict'):
+      _check(jnp.complex64, jnp.float32)
+      _check_warns(jnp.float32, jnp.complex64, warn_msg)
+
       _check_raises(jnp.int32, jnp.int16, msg)
       _check_raises(jnp.float32, jnp.float16, msg)
       _check_raises(jnp.float32, jnp.int32, msg)
       _check_raises(jnp.complex64, jnp.int32, msg)
-      _check_raises(jnp.complex64, jnp.float32, msg)
+      _check_raises(jnp.complex64, jnp.float16, msg)
 
       _check_raises(jnp.int16, jnp.int32, msg)
       _check_raises(jnp.int32, jnp.float32, msg)
       _check_raises(jnp.int32, jnp.complex64, msg)
       _check_raises(jnp.float16, jnp.float32, msg)
-      _check_raises(jnp.float32, jnp.complex64, msg)
+      _check_raises(jnp.float16, jnp.complex64, msg)
 
   def testWrongNumberOfIndices(self):
     with self.assertRaisesRegex(

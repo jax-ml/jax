@@ -1581,6 +1581,16 @@ class MutableArrayTest(jtu.JaxTestCase):
     self.assertArraysEqual(y, 6., check_dtypes=False)
     self.assertArraysEqual(y_dot, 2., check_dtypes=False)
 
+  def test_free_ref_jvp_grad_false(self):
+    @jax.jit
+    def f(x, dx):
+      r = jax.new_ref(x, grad=False)
+      dr = jax.new_ref(dx)
+      jax.jvp(jax.free_ref, (r,), (dr,))
+      return dr[...]
+
+    self.assertArraysEqual(f(1., 2.), 2., check_dtypes=False)
+
   def test_free_ref_grad(self):
     @jax.jit
     def f(x):
@@ -2206,6 +2216,23 @@ class MutableArrayErrorsTest(jtu.JaxTestCase):
         r" bfloat16\.",
     ):
       jax.jit(f)(jnp.zeros((2, 4), jnp.int32))
+
+  def test_new_ref_rejects_kind_with_grad_or_reread(self):
+    x = jnp.float32(0.)
+    for fn in (jax.new_ref, jax.ref.new_ref, core.new_ref):
+      self.assertEqual(jax.typeof(fn(x)).kind, core.RefKind(True, False))
+      self.assertEqual(jax.typeof(fn(x, kind='no_grad_no_remat')).kind,
+                       core.RefKind(False, False))
+      for kw in (
+          dict(grad=True),
+          dict(grad=False),
+          dict(reread=False),
+          dict(reread=True),
+          dict(grad=True, reread=False),
+      ):
+        for kind in ('no_grad_no_remat', core.RefKind()):
+          with self.assertRaisesRegex(ValueError, "Cannot pass `kind`"):
+            fn(x, **kw, kind=kind)
 
 
 if __name__ == '__main__':

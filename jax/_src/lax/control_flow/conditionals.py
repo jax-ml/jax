@@ -43,6 +43,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.lax import lax
 from jax._src.traceback_util import api_boundary
@@ -719,6 +720,7 @@ def _cond_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   branches_staged_: list[core.Jaxpr] = []
   branch_res_avals: list[list[core.AbstractValue]] = []
   num_known_outs = len(unks_out) - sum(unks_out)
+  inst_out: list[bool] = [True] * len(eqn.outvars)
   for jaxpr in branches:
     jaxpr_known, jaxpr_staged, _, inst_out, num_res = \
         pe.partial_eval_jaxpr_custom(
@@ -1247,8 +1249,13 @@ def _cond_lowering(ctx, index, *args, branches, **params):
   ctx.set_tokens_out(mlir.TokenSet(dict(zip(ordered_effects, tokens))))
   return outputs
 
-mlir.register_lowering(
-    cond_p, _cond_lowering, shard_map_collective_rule=lambda *_, **__: None)
+def _cond_partition_rule(in_avals, out_avals, *args, branches, **params):
+  del in_avals, out_avals
+  return cond_p.bind(
+      *args, branches=tuple(map(pxla.partition_jaxpr, branches)), **params)
+
+mlir.register_lowering(cond_p, _cond_lowering)
+core.decompose_partition_rules[cond_p] = _cond_partition_rule
 
 @register_discharge_rule(cond_p)
 def _cond_state_discharge_rule(ctx, index, *args,
@@ -1415,3 +1422,5 @@ def _platform_index_lowering(ctx: mlir.LoweringRuleContext,
     platform_rules, default_rule, effects.no_effects)
 
 mlir.register_lowering(platform_index_p, _platform_index_lowering)
+core.collective_rules[platform_index_p] = (
+    lambda *_, **__: core.PartitioningRule())

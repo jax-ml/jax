@@ -1001,6 +1001,22 @@ class NNFunctionsTest(jtu.JaxTestCase):
                           [1., 0., 0.]])
     self.assertAllClose(actual, expected, check_dtypes=False)
 
+  @parameterized.named_parameters(
+      ("uint8_classification", jnp.uint8, 1, 1000),
+      ("int8_ignored_label", jnp.int8, -1, 256),
+      ("uint8_in_range", jnp.uint8, 1, 200))
+  def testOneHotNarrowIntegerLabels(self, dtype, label, num_classes):
+    y = jnp.array([label], dtype=dtype)
+    z = jnp.zeros((1, num_classes))
+    def loss(logits, targets):
+      return -jnp.sum(nn.one_hot(targets, num_classes) *
+                      jax.nn.log_softmax(logits))
+    y32 = y.astype(jnp.int32)
+    with jax.numpy_dtype_promotion("strict"):
+      self.assertAllClose(jax.jit(nn.one_hot, static_argnums=1)(y, num_classes),
+                          nn.one_hot(y32, num_classes))
+      self.assertAllClose(jax.grad(loss)(z, y), jax.grad(loss)(z, y32))
+
   def testOneHotOutOfBound(self):
     actual = nn.one_hot(jnp.array([-1, 3]), 3)
     expected = jnp.array([[0., 0., 0.],

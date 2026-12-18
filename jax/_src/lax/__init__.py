@@ -23,10 +23,12 @@ del os, traceback_util
 from jax._src.lax import linalg as linalg
 
 from jax._src.lax.lax import (
+  BlockScaling as BlockScaling,
   DotAlgorithmPreset as DotAlgorithmPreset,
   Precision as Precision,
   RandomAlgorithm as RandomAlgorithm,
   RoundingMethod as RoundingMethod,
+  StructuredSparsity as StructuredSparsity,
   abs as abs,
   abs_p as abs_p,
   acos_p as acos_p,
@@ -77,6 +79,7 @@ from jax._src.lax.lax import (
   div_p as div_p,
   dot as dot,
   dot_general as dot_general,
+  dot_general_ext as dot_general_ext,
   dot_general_p as dot_general_p,
   dtype as dtype,
   empty as empty,

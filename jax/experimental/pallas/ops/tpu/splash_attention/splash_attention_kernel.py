@@ -26,12 +26,12 @@ from typing import Any, Literal, NamedTuple, overload
 import jax
 from jax import ad_checkpoint
 from jax import lax
+from jax import pallas as pl
 from jax import tree_util
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as mask_lib
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask_info as mask_info_lib
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 partial = functools.partial
@@ -265,8 +265,7 @@ def _attention_reference_custom_fwd(
   return o, (mask, q, k, v, segment_ids, sinks, o, logsumexp)
 
 
-@partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "mask_value",
         "save_residuals",
@@ -372,8 +371,7 @@ def make_attention_reference(
     backward_impl: str = "vanilla",
     **params: Any,
 ) -> Callable:
-  @partial(
-      jax.jit,
+  @jax.jit(
       static_argnames=[
           "mask_value",
           "save_residuals",
@@ -2376,8 +2374,7 @@ def _splash_attention_bwd(
 _splash_attention_custom.defvjp(_splash_attention_fwd, _splash_attention_bwd)
 
 
-@partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "is_mqa",
         "block_sizes",

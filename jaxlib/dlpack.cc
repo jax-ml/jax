@@ -178,7 +178,9 @@ absl::StatusOr<DLDevice> DLDeviceForBuffer(const xla::PjRtBuffer& buffer) {
     ABSL_ASSIGN_OR_RETURN(context.device_type,
                           DLDeviceTypeForDevice(*buffer.device()));
   }
-  context.device_id = buffer.device()->local_hardware_id().value();
+  context.device_id = context.device_type == kDLCPU
+                          ? 0
+                          : buffer.device()->local_hardware_id().value();
   return context;
 }
 

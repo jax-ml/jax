@@ -260,14 +260,16 @@ def logaddexp(x1: ArrayLike, x2: ArrayLike, /) -> Array:
   assert x1_arr.dtype == x2_arr.dtype
 
   amax = lax.max(x1_arr, x2_arr)
+  delta = lax.sub(x1_arr, x2_arr)
   if dtypes.isdtype(x1_arr.dtype, "real floating"):
-    delta = lax.sub(x1_arr, x2_arr)
     return lax.select(lax._isnan(delta),
                       lax.add(x1_arr, x2_arr),  # NaNs or infinities of the same sign.
                       lax.add(amax, lax.log1p(lax.exp(lax.neg(lax.abs(delta))))))
   elif dtypes.isdtype(x1_arr.dtype, "complex floating"):
-    delta = lax.sub(lax.add(x1, x2), lax.mul(amax, lax._const(amax, 2)))
-    out = lax.add(amax, lax.log1p(lax.exp(delta)))
+    delta = lax.select(lax.eq(x1_arr, amax), lax.neg(delta), delta)
+    out = lax.select(lax._isnan(lax.real(delta)),
+                     lax.add(x1_arr, x2_arr),  # NaNs or infinities of the same sign.
+                     lax.add(amax, lax.log1p(lax.exp(delta))))
     return lax.complex(lax.real(out), _wrap_between(lax.imag(out), np.pi))
   else:
     raise ValueError(f"logaddexp requires floating-point or complex inputs; got {x1_arr.dtype}")
@@ -293,15 +295,17 @@ def logaddexp2(x1: ArrayLike, x2: ArrayLike, /) -> Array:
   assert x1_arr.dtype == x2_arr.dtype
 
   amax = lax.max(x1_arr, x2_arr)
+  delta = lax.sub(x1_arr, x2_arr)
   invln2 = lax._const(amax, 1/np.log(2))
   if dtypes.isdtype(x1_arr.dtype, "real floating"):
-    delta = lax.sub(x1_arr, x2_arr)
     return lax.select(lax._isnan(delta),
                       lax.add(x1_arr, x2_arr),  # NaNs or infinities of the same sign.
                       lax.add(amax, lax.mul(invln2, lax.log1p(lax.exp2(lax.neg(lax.abs(delta)))))))
   elif dtypes.isdtype(x1_arr.dtype, "complex floating"):
-    delta = lax.sub(lax.add(x1_arr, x2_arr), lax.mul(amax, lax._const(amax, 2)))
-    out = lax.add(amax, lax.mul(invln2, lax.log1p(lax.exp2(delta))))
+    delta = lax.select(lax.eq(x1_arr, amax), lax.neg(delta), delta)
+    out = lax.select(lax._isnan(lax.real(delta)),
+                     lax.add(x1_arr, x2_arr),  # NaNs or infinities of the same sign.
+                     lax.add(amax, lax.mul(invln2, lax.log1p(lax.exp2(delta)))))
     return lax.complex(lax.real(out), _wrap_between(lax.imag(out), np.pi / np.log(2)))
   else:
     raise ValueError(f"logaddexp2 requires floating-point or complex inputs; got {x1_arr.dtype}")

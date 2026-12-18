@@ -727,9 +727,14 @@ def _logspace(start: ArrayLike, stop: ArrayLike, num: int = 50,
   else:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "logspace")
   computation_dtype = dtypes.to_inexact_dtype(dtype)
-  start, stop = util.ensure_arraylike("logspace", start, stop)
+  start, stop, base = util.ensure_arraylike("logspace", start, stop, base)
   start = start.astype(computation_dtype)
   stop = stop.astype(computation_dtype)
+  if base.ndim > 0:
+    start, stop, base = util.promote_shapes("logspace", start, stop, base)
+    # promote_shapes leaves scalars as they are, but linspace needs the full rank.
+    start, stop = (lax.broadcast_to_rank(x, base.ndim) for x in (start, stop))
+    base = lax.expand_dims(base, (axis,))
   lin = linspace(start, stop, num,
                  endpoint=endpoint, retstep=False, dtype=None, axis=axis)
   sharding = util.canonicalize_device_to_sharding(device)

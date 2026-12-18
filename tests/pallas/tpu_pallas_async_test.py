@@ -15,15 +15,15 @@
 """Test TPU-specific uses of Pallas async APIs."""
 
 import functools
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import test_util as jtu
 from jax._src.state import discharge as state_discharge
-from jax.experimental import pallas as pl
 from jax._src import shard_map
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 

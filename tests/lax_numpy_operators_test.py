@@ -780,7 +780,6 @@ class JaxNumpyOperatorTests(jtu.JaxTestCase):
                            err_msg=f"isneginf check failed for {dtype}")
 
   @jtu.sample_product(complex_dtype=complex_dtypes)
-  @jax.numpy_dtype_promotion("standard")
   def testMixedRealComplexInfAndSignedZero(self, complex_dtype):
     real_dtype = dtypes.to_floating_dtype(complex_dtype)
     c, inf = complex, np.inf
@@ -788,10 +787,13 @@ class JaxNumpyOperatorTests(jtu.JaxTestCase):
                   dtype=complex_dtype)
     r = jnp.array([0.5, 0.5, -2.0, 1.0], dtype=real_dtype)
 
-    def check(actual, expected):
+    def check(actual, expected, check_signbit=True):
       expected = np.array(expected, dtype=complex_dtype)
       self.assertArraysEqual(actual, expected)
-      self.assertArraysEqual(np.signbit(actual.imag), np.signbit(expected.imag))
+      if check_signbit:
+        self.assertArraysEqual(
+            np.signbit(actual.imag), np.signbit(expected.imag)
+        )
 
     check(r * z, [c(inf, 0.5), c(0.5, inf), c(-4.0, -0.0), c(2.0, -0.0)])
     check(z * r, [c(inf, 0.5), c(0.5, inf), c(-4.0, -0.0), c(2.0, -0.0)])
@@ -800,6 +802,17 @@ class JaxNumpyOperatorTests(jtu.JaxTestCase):
     check(r - z, [c(-inf, -1.0), c(-0.5, -inf), c(-4.0, -0.0), c(-1.0, 0.0)])
     check(z - r, [c(inf, 1.0), c(0.5, inf), c(4.0, 0.0), c(1.0, -0.0)])
     check(z / r, [c(inf, 2.0), c(2.0, inf), c(-1.0, -0.0), c(2.0, -0.0)])
+    r2, z2 = r[jnp.array([0, 2])], z[jnp.array([0, 3])]
+    expected_outer = [[c(inf, 0.5), c(1.0, -0.0)], [c(-inf, -2.0), c(-4.0, 0.0)]]
+    check(jnp.outer(r2, z2), expected_outer)
+    # TPU v3 and earlier do not preserve negative zero when broadcasting across
+    # the minor dimension.
+    check(
+        jnp.outer(z2, r2),
+        np.transpose(expected_outer),
+        check_signbit=not jtu.is_device_tpu() or jtu.is_device_tpu_at_least(4),
+    )
+    check(jnp.kron(r2, z2), np.ravel(expected_outer))
 
   @jtu.sample_product(
       op=["gcd", "lcm"],

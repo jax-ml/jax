@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import ctypes
-import functools
 import mmap
 import unittest
 import warnings
@@ -429,9 +428,7 @@ class DLPackTest(jtu.JaxTestCase):
         device, memory_kind="device"
     )
 
-    @functools.partial(
-        jax.jit, in_shardings=host_sharding, out_shardings=device_sharding
-    )
+    @jax.jit(in_shardings=host_sharding, out_shardings=device_sharding)
     def add_one(x):
       return jax.device_put(x, device_sharding) + 1
 

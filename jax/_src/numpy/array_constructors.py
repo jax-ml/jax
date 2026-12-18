@@ -21,6 +21,7 @@ import numpy as np
 from jax._src import api
 from jax._src import config
 from jax._src import core
+from jax._src.array import ArrayImpl
 from jax._src import dtypes
 from jax._src import literals
 from jax._src import tree_util
@@ -75,7 +76,7 @@ def _supports_buffer_protocol(obj):
     return True
 
 
-def _make_string_array(
+def _make_string_or_bytes_array(
     object: np.ndarray,
     dtype: DTypeLike | None = None,
     ndmin: int = 0,
@@ -83,12 +84,10 @@ def _make_string_array(
 ) -> Array:
   if not isinstance(object, np.ndarray):
     raise TypeError(
-        "Currently, string arrays can only be made from NumPy"
+        "Currently, string/bytes arrays can only be made from NumPy"
         f" arrays. Got:  {type(object)}."
     )
-  if dtype is not None and (
-      (object.dtype == dtypes.string_dtype) != (dtype == dtypes.string_dtype)
-  ):
+  if dtype is not None and object.dtype != dtype:
     raise TypeError(
         f"Cannot make an array with dtype {dtype} from an object with dtype"
         f" {object.dtype}."
@@ -96,10 +95,10 @@ def _make_string_array(
   if ndmin > object.ndim:
     raise TypeError(
         f"ndmin {ndmin} cannot be greater than object's ndims"
-        f" {object.ndim} for string arrays."
+        f" {object.ndim} for string/bytes arrays."
     )
 
-  # Just do a device_put since XLA does not support string as a data type.
+  # Just do a device_put since XLA does not support string/bytes as a data type.
   return api.device_put(x=object, device=device)
 
 
@@ -187,7 +186,12 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
   # Fast path: if we're not actually doing any conversion, in many cases we
   # can call lax.stage to lift the value into the trace.
   if dtype is None and device is None and out_sharding is None and ndmin == 0:
-    if isinstance(object, core.Tracer) and not core.is_concrete(object):
+    # Fast path for eager array inputs and non-concrete ShapedArray tracers
+    if isinstance(object, ArrayImpl) or (
+        isinstance(object, core.Tracer)
+        and not core.is_concrete(object)
+        and isinstance(object.aval, core.ShapedArray)
+    ):
       return lax._array_copy(object) if copy else object
     if isinstance(object, (int, float, complex, np.number)):
       return lax.stage(object)
@@ -219,12 +223,12 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
     # Keep the output uncommitted.
     return api.device_put(object)
 
-  # String arrays need separate handling because XLA does not support string
-  # as a data type.
-  if dtype == dtypes.string_dtype or (
-      hasattr(object, "dtype") and object.dtype == dtypes.string_dtype
+  # String and bytes arrays need separate handling because XLA does not
+  # support them as primitive data types.
+  if dtypes.is_string_or_bytes_dtype(dtype) or (
+      hasattr(object, "dtype") and dtypes.is_string_or_bytes_dtype(object.dtype)
   ):
-    return _make_string_array(
+    return _make_string_or_bytes_array(
         object=object, dtype=dtype, ndmin=ndmin, device=device
     )
 

@@ -280,6 +280,8 @@ cc_library(
 cc_test(
     name = "runtime_test",
     srcs = ["runtime_test.cc"],
+    # TODO(b/592730475): Re-enable MSan once the bug is fixed.
+    tags = ["nomsan"],
     deps = [
         ":launch_config",
         ":runtime",  # buildcleaner: keep
@@ -328,7 +330,6 @@ cc_library(
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -455,6 +456,7 @@ cc_test(
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
+        "@xla//xla/pjrt/se:stream_executor_executable",
         "@xla//xla/service:gpu_plugin",
         "@xla//xla/stream_executor/cuda:all_runtime",
         "@xla//xla/stream_executor/cuda:compilation_provider",

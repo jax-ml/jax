@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -30,6 +31,7 @@ limitations under the License.
 #include "nanobind/nanobind.h"
 #include "jaxlib/config.h"
 #include "jaxlib/nb_class_ptr.h"
+#include "xla/layout.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/device.h"
@@ -101,7 +103,8 @@ absl::StatusOr<DevicePutResult> DevicePutWithSharding(
     absl::Span<const nanobind::handle> src_shards,
     xla::ifrt::DeviceListRef dst_devices, xla::ifrt::Client* ifrt_client,
     const xla::nb_dtype& dtype, absl::Span<const int64_t> shape,
-    nanobind::handle sharding, const DevicePutOptions& options);
+    nanobind::handle sharding, std::optional<xla::Layout> layout,
+    const DevicePutOptions& options);
 
 // Describes the abstract shape and dtype of an argument.
 struct PyArgSignature {

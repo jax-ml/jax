@@ -168,10 +168,12 @@ jax.scipy.special
    bernoulli
    beta
    betainc
+   betaincinv
    betaln
    boxcox
    boxcox1p
    comb
+   cosm1
    dawsn
    digamma
    entr
@@ -517,10 +519,12 @@ jax.scipy.stats.truncnorm
   :toctree: _autosummary
 
    cdf
+   isf
    logcdf
    logpdf
    logsf
    pdf
+   ppf
    sf
 
 jax.scipy.stats.uniform

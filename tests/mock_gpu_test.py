@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import partial
 import math
 
 from absl.testing import absltest
@@ -43,8 +42,7 @@ class MockGPUTest(jtu.JaxTestCase):
   @jtu.skip_under_pytest("Test must run in an isolated process")
   def testMockWithSharding(self):
     mesh = jax.sharding.Mesh(jax.devices(), ('x',))
-    @partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=NamedSharding(mesh, P('x',)),
         out_shardings=NamedSharding(mesh, P('x',)),
     )

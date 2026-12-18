@@ -1,0 +1,79 @@
+# Archives workflow run metadata and per-job logs to GCS for monitored main
+# branch workflows so CI tooling can inspect full logs (both failing and
+# passing baseline runs) without relying on GitHub Actions log retention.
+name: Upload Workflow Logs
+
+on:
+  workflow_run:  # zizmor: ignore[dangerous-triggers] only checks out trusted workflow_sha scripts for main runs
+    workflows:
+      - "CI - Wheel Tests (Continuous)"
+      - "CI - Wheel Tests (Nightly/Release)"
+      - "CI - Free-threading and Thread Sanitizer (nightly)"
+      - "CI - Bazel H100 and B200 CUDA tests"
+      - "JAX Array API"
+    branches:
+      - main
+    types:
+      - completed
+
+permissions: {}
+
+jobs:
+  upload:
+    if: >-
+      github.repository_owner == 'jax-ml'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.full_name == 'jax-ml/jax'
+      && github.event.workflow_run.event != 'pull_request'
+      && github.event.workflow_run.event != 'pull_request_target'
+    name: "Upload Workflow Logs"
+    # Smallest available GCP self-hosted runner (needs GCP creds for GCS cp).
+    runs-on: linux-x86-n4-16
+    timeout-minutes: 15
+    container: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest  # zizmor: ignore[unpinned-images]
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout upload script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/workflows/scripts
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Fetch and upload run metadata and per-job logs to GCS
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_RUN_NAME: ${{ github.event.workflow_run.name }}
+          WORKFLOW_RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          output_dir="$(mktemp -d)"
+          trap 'rm -rf "${output_dir}"' EXIT
+
+          OUTPUT_DIR="${output_dir}" \
+            python3 .github/workflows/scripts/upload_workflow_logs.py
+
+          SAFE_NAME="${WORKFLOW_RUN_NAME//\//-}"
+          gcs_upload_uri="gs://general-ml-ci-transient/jax-github-actions/jax/${SAFE_NAME}/${WORKFLOW_RUN_NUMBER}/${WORKFLOW_RUN_ATTEMPT}"
+
+          gcloud config unset auth/disable_credentials || true
+
+          gcloud storage cp \
+            "${output_dir}/workflow_run.json" \
+            "${output_dir}/jobs.json" \
+            "${gcs_upload_uri}/"
+
+          shopt -s nullglob
+          log_files=("${output_dir}/logs/"*.txt.gz)
+          if (( ${#log_files[@]} > 0 )); then
+            gcloud storage cp "${log_files[@]}" "${gcs_upload_uri}/logs/"
+          fi

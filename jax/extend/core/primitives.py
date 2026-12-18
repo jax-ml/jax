@@ -212,6 +212,7 @@ from jax._src.lax.parallel import (
   pmax_p as pmax_p,
   pmin_p as pmin_p,
   ppermute_p as ppermute_p,
+  psum_invariant_p as psum_invariant_p,
   psum_p as psum_p,
   ragged_all_to_all_p as ragged_all_to_all_p,
 )

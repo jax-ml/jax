@@ -118,7 +118,7 @@ def _use_cholesky(u, m, n, params):
   return e * u + a_minus_e * z
 
 
-def _qdwh(x, m, n, max_iterations, eps):
+def _qdwh(x, m, n, is_hermitian, max_iterations, eps):
   """QR-based dynamically weighted Halley iteration for polar decomposition."""
 
   # Estimates `alpha` and `beta = alpha * l`, where `alpha` is an estimate of
@@ -170,55 +170,60 @@ def _qdwh(x, m, n, max_iterations, eps):
 
   def iteration(k, state, update_fn, coefs, test_convergence):
     u, _ = state
-
-    if coefs is None:
-      # As l → 1, the coefficients a, b, c → 3, 1, 3, which is Halley's method.
-      params = get_chol_params(3, 1, 3)
-    else:
-      params = lax.dynamic_index_in_dim(coefs, k, keepdims=False)
+    params = lax.dynamic_index_in_dim(coefs, k, keepdims=False)
 
     u_prev = u
     u = update_fn(u, m, n, params)
+    if is_hermitian:
+      u = (u + u.T.conj()) / 2
 
-    is_not_converged = True
     if test_convergence:
       is_not_converged = jnp_linalg.norm(u - u_prev) > tol_norm
+    else:
+      is_not_converged = lax.full_like(u, True, dtype=bool, shape=())
     return u, is_not_converged
 
   def iterate(u, coefs, **kwargs):
+    not_converged = lax.full_like(u, True, dtype=bool, shape=())
     if not coefs:
-      return u, True
+      return u, not_converged
     coefs = jnp.array(coefs).astype(x.dtype)
     body = functools.partial(iteration, coefs=coefs, **kwargs)
-    return lax.fori_loop(0, len(coefs), body, (u, True))
+    return lax.fori_loop(0, len(coefs), body, (u, not_converged))
 
-  u, _ = iterate(
+  u, is_not_converged = iterate(
       u, coefs=qr_coefs, update_fn=_use_qr, test_convergence=False
   )
-  u, is_not_converged = iterate(
-      u, coefs=chol_coefs, update_fn=_use_cholesky, test_convergence=True
+
+  # Run the precomputed Cholesky steps and, if u has not yet converged,
+  # continue with Halley's method (as l → 1, a, b, c → 3, 1, 3) in one loop so
+  # XLA only compiles a single Cholesky body.
+  num_qr = len(qr_coefs)
+  num_chol = len(chol_coefs)
+  all_chol_coefs = jnp.array(
+      chol_coefs + [get_chol_params(3, 1, 3)], dtype=x.dtype
   )
 
-  # If l has converged but u still has not, continue with Halley's method
-  # (coef = None) until convergence.
   def cond_fun(state):
     k, _, is_not_converged = state
-    return jnp.logical_and(is_not_converged, k < max_iterations)
+    return jnp.logical_or(
+        k < num_qr + num_chol,
+        jnp.logical_and(is_not_converged, k < max_iterations),
+    )
 
   def body_fun(state):
     k, u, is_not_converged = state
     u, is_not_converged = iteration(
-        k,
+        jnp.minimum(k - num_qr, num_chol),
         (u, is_not_converged),
-        coefs=None,
+        coefs=all_chol_coefs,
         update_fn=_use_cholesky,
         test_convergence=True,
     )
     return k + 1, u, is_not_converged
 
-  k = len(qr_coefs) + len(chol_coefs)
   num_iters, u, is_not_converged = lax.while_loop(
-      cond_fun, body_fun, (k, u, is_not_converged)
+      cond_fun, body_fun, (num_qr, u, is_not_converged)
   )
 
   # Applies Newton-Schulz refinement for better accuracy.
@@ -234,9 +239,7 @@ def _qdwh(x, m, n, max_iterations, eps):
 
 
 # TODO: Add pivoting.
-@functools.partial(
-    api.jit, static_argnames=('is_hermitian', 'max_iterations', 'eps')
-)
+@api.jit(static_argnames=('is_hermitian', 'max_iterations', 'eps'))
 def qdwh(
     x,
     *,
@@ -250,8 +253,9 @@ def qdwh(
   Args:
     x: A full-rank matrix, with shape `M x N`. The matrix may be padded up to
       that size from a smaller true shape (``dynamic_shape``).
-    is_hermitian: True if `x` is Hermitian. Default to `False`. This parameter
-      is currently unused, but exists for backward compatibility.
+    is_hermitian: True if `x` is Hermitian. Default to `False`. When `True`,
+      each iterate is re-symmetrized to prevent rounding noise from breaking
+      Hermiticity on singular or nearly singular inputs.
     eps: The final result will satisfy ``|x_k - x_k-1| < |x_k| *
       (4*eps)**(1/3)`` where `x_k` is the iterate.
     max_iterations: Iterations will terminate after this many steps even if the
@@ -286,6 +290,8 @@ def qdwh(
     m, n = M, N
 
   with config.default_matmul_precision('float32'):
-    u, h, num_iters, is_converged = _qdwh(x, m, n, max_iterations, eps)
+    u, h, num_iters, is_converged = _qdwh(
+        x, m, n, is_hermitian, max_iterations, eps
+    )
 
   return u, h, num_iters, is_converged

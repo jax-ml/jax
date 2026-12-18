@@ -15,7 +15,7 @@
 load(
     "//jaxlib:jax.bzl",
     "if_building_jaxlib",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -23,7 +23,7 @@ package(
     default_visibility = ["//jax:jax_extend_users"],
 )
 
-pytype_strict_library(
+py_library(
     name = "mlir",
     srcs = ["__init__.py"],
     deps = [
@@ -34,13 +34,13 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "ir",
     srcs = ["ir.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:ir"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "pass_manager",
     srcs = ["passmanager.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:pass_manager"]),

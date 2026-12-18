@@ -21,12 +21,12 @@ from typing import Literal
 
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax.experimental import multihost_utils
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import profiler
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 
 
 def reduce_scatter(

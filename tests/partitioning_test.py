@@ -27,8 +27,10 @@ from jax._src import test_util as jtu
 from jax._src.lax import parallel
 from jax._src.layout import Layout
 from jax._src.ad_checkpoint import remat, checkpoint_name
+from jax._src.interpreters import pxla
 from jax._src.pjit import with_layout_constraint
 from jax._src.random import prng
+from jax._src.shard_map import shard_map_p
 import jax.numpy as jnp
 from jax.sharding import AxisType
 from jax.sharding import NamedSharding, PartitionSpec as P
@@ -92,8 +94,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
           ((2, 2, 8), P('x', 'y', None), (0, 1), P(('y', 'x')), True, False),
           ((2, 8), P('x', 'y'), (0,), P(('y', 'x')), True, False),
           ((2, 2, 8), P('x', 'y', None), (0, 1), P('x'), True, True),
-          ((4, 8), P('x', 'y'), (0,), P(None), False, False),
-          ((4, 8), P('x', 'y'), (0,), P(('x', 'y')), False, False),
+          ((4, 8), P('x', 'y'), (0,), P(None), False, True),
+          ((4, 8), P('x', 'y'), (0,), P(('x', 'y')), True, False),
+          ((4, 8), P('x', None), (0,), P(('x', 'y')), True, False),
           ((2, 2, 4, 4), P('x', 'y', None, None), (0, 1), P('x', 'y'),
            True, False),
           (
@@ -119,12 +122,6 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       y = lax_op(x, axes=axes, out_sharding=out_s)
       self.assertEqual(jax.typeof(y).sharding.spec, out_spec)
       return y
-
-    uses_shmap = is_rs or bool(out_spec.reduced)
-    if not uses_shmap:
-      with self.assertRaises(NotImplementedError):
-        f.lower(arr)
-      return
 
     with mesh.jax_partitioning(False):
       self.assertNotIn('sdy.manual_computation', f.lower(arr).as_text())
@@ -183,9 +180,44 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
           ('dynamic_slice', 'reduce_scatter'),
           ('all_gather', 'all_reduce'),
       ),
+      (
+          P(None, 'z'),
+          P(None, 'z', unreduced={'x'}),
+          P(('x', 'y'), 'z'),
+          ('dynamic_slice', 'reduce_scatter'),
+          ('all_gather', 'all_reduce', 'collective_permute'),
+      ),
+      (
+          P(None, None),
+          P(None, None, unreduced={'x', 'z'}),
+          P(('x', 'y'), None),
+          ('dynamic_slice', 'reduce_scatter', 'all_reduce'),
+          ('all_gather', 'collective_permute'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(('x', 'z'), None),
+          ('reduce_scatter', 'collective_permute'),
+          ('all_gather', 'all_reduce'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(None, 'z'),
+          ('all_reduce', 'all_to_all'),
+          ('all_gather', 'reduce_scatter'),
+      ),
+      (
+          P('z', None),
+          P('z', None, unreduced={'x'}),
+          P(None, None),
+          ('all_reduce', 'all_gather'),
+          ('reduce_scatter',),
+      ),
   )
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
-  def test_reshard_unreduced_with_free_slice(
+  def test_reshard_unreduced(
       self, arg_spec, unreduced_spec, out_spec, present_ops, absent_ops, mesh):
     np_x = np.arange(16, dtype=np.float32).reshape(4, 4)
     np_w = (np.arange(16, dtype=np.float32).reshape(4, 4) + 1.0) / 16.0
@@ -216,6 +248,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertIn(op_name, lowered_text)
     for op_name in absent_ops:
       self.assertNotIn(op_name, lowered_text)
+    if 'dynamic_slice' in present_ops and 'all_reduce' in present_ops:
+      self.assertLess(
+          lowered_text.index('dynamic_slice'), lowered_text.index('all_reduce'))
 
     with mesh.jax_partitioning(False):
       expected = reshard_out(u)
@@ -253,14 +288,34 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(out, expected)
 
     x_z = jax.device_put(np_x, P('z', None))
-    for bad_out in (P(None, None), P(None, 'z'), P(('x', 'z'), None)):
-      @jax.jit
-      def f_bad(a, dst=bad_out):
-        u = jax.reshard(a, P('z', None, unreduced={'x'}))
-        return jax.reshard(u, dst)
+    @jax.jit
+    def f_bad(a):
+      u = jax.reshard(a, P('z', None, unreduced={'x'}))
+      return jax.reshard(u, P('x', None))
 
-      with self.assertRaises(NotImplementedError):
-        f_bad.lower(x_z)
+    with self.assertRaises(NotImplementedError):
+      f_bad.lower(x_z)
+
+  @jtu.with_explicit_mesh((4, 2), ('x', 'y'))
+  def test_reduce_scatter_asymmetric_permute(self, mesh):
+    np_a = np.arange(32, dtype=np.float32).reshape(4, 8)
+    a = jax.device_put(np_a, P('x', 'y'))
+
+    @jax.jit
+    def f(v):
+      return lax.reduce_sum(v, (0,), out_sharding=P(('x', 'y')))
+
+    with mesh.jax_partitioning(False):
+      expected = f(a)
+
+    hlo = f.lower(a).as_text()
+    self.assertIn('reduce_scatter', hlo)
+    self.assertIn('collective_permute', hlo)
+    self.assertNotIn('all_reduce', hlo)
+
+    out = f(a)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(('x', 'y'))))
+    self.assertArraysEqual(out, expected)
 
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_unreduced_reshard_squeezes_without_reduce(self, mesh):
@@ -600,11 +655,17 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
 
   @parameterized.parameters(
       # Axes move together in one all_to_all.
-      (P(('x', 'y'), None), P(None, ('x', 'y')), (1, 0, 0)),
-      (P(('x', 'y', 'z'), None), P('x', ('y', 'z')), (1, 0, 0)),
+      (P(('x', 'y'), None), P(None, ('x', 'y')), (1, 0, 0, 0)),
+      (P(('x', 'y', 'z'), None), P('x', ('y', 'z')), (1, 0, 0, 0)),
       # Axes are gathered together in one all_gather.
-      (P(('x', 'y'), None), P(None, None), (0, 1, 0)),
-      (P(('x', 'y', 'z'), None), P('x', None), (0, 1, 0)),
+      (P(('x', 'y'), None), P(None, None), (0, 1, 0, 0)),
+      (P(('x', 'y', 'z'), None), P('x', None), (0, 1, 0, 0)),
+      # Out-of-order and buried-prefix compound-axis moves use ppermute, not AG.
+      (P(('x', 'y'), 'z'), P('x', ('y', 'z')), (1, 0, 0, 1)),
+      (P('x', 'z'), P(None, ('x', 'y', 'z')), (1, 0, 1, 1)),
+      (P(('y', 'x'), 'z'), P(('x', 'y'), None), (0, 1, 0, 1)),
+      (P(('x', 'y'), None), P('y', None), (0, 1, 0, 1)),
+      (P(('x', 'y'), 'z'), P('x', 'y'), (1, 1, 0, 0)),
   )
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
   def test_reshard_collective_counts(self, in_spec, out_spec, counts, mesh):
@@ -616,10 +677,11 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       return jax.reshard(a, out_spec)
 
     hlo = f.lower(x).as_text()
-    num_a2a, num_ag, num_slice = counts
+    num_a2a, num_ag, num_slice, num_perm = counts
     self.assertEqual(hlo.count('stablehlo.all_to_all'), num_a2a)
     self.assertEqual(hlo.count('stablehlo.all_gather'), num_ag)
     self.assertEqual(hlo.count('stablehlo.dynamic_slice'), num_slice)
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), num_perm)
 
     out = f(x)
     self.assertEqual(out.sharding, NamedSharding(mesh, out_spec))
@@ -688,6 +750,101 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       expected = f(x)
 
     self.assertArraysEqual(out, expected)
+
+  @parameterized.parameters(
+      # f32[8,8@(d,s),8@m] <-> f32[8@d,8,8@(s,m)]
+      (P(None, ('d', 's'), 'm'), P('d', None, ('s', 'm')), (2, 1), (2, 1)),
+      # f32[8,8@(s,d),8@m] <-> f32[8@d,8,8@(s,m)]
+      (P(None, ('s', 'd'), 'm'), P('d', None, ('s', 'm')), (2, 1), (2, 1)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@d,8@s,8@m]
+      (P(None, ('d', 's'), 'm'), P('d', 's', 'm'), (1, 1), (1, 1)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@s,8@d,8@m]
+      (P(None, ('d', 's'), 'm'), P('s', 'd', 'm'), (1, 0), (1, 0)),
+      # f32[8,8@(d,s),8@m] <-> f32[8@(d,s,m),8,8]
+      (P(None, ('d', 's'), 'm'), P(('d', 's', 'm'), None, None),
+       (2, 0), (2, 0)),
+      # f32[8,8@(d,m),8@s] <-> f32[8@(d,s,m),8,8]
+      (P(None, ('d', 'm'), 's'), P(('d', 's', 'm'), None, None),
+       (2, 1), (3, 1)),
+  )
+  @jtu.with_explicit_mesh((2, 2, 2), ('d', 's', 'm'))
+  def test_reshard_compound_axes_no_all_gather(
+      self, in_spec, out_spec, fwd_counts, bwd_counts, mesh):
+    np_x = np.arange(512, dtype=np.float32).reshape(8, 8, 8)
+    x = jax.device_put(np_x, in_spec)
+
+    @jax.jit
+    def fwd(t):
+      return jax.reshard(t, out_spec)
+
+    y, vjp_fn = jax.vjp(fwd, x)
+    bwd = jax.jit(vjp_fn)
+
+    fwd_hlo = fwd.lower(x).as_text()
+    self.assertEqual((fwd_hlo.count('stablehlo.all_to_all'),
+                      fwd_hlo.count('stablehlo.collective_permute')),
+                     fwd_counts)
+    self.assertNotIn('stablehlo.all_gather', fwd_hlo)
+    self.assertNotIn('stablehlo.all_reduce', fwd_hlo)
+
+    bwd_hlo = bwd.lower(y).as_text()
+    self.assertEqual((bwd_hlo.count('stablehlo.all_to_all'),
+                      bwd_hlo.count('stablehlo.collective_permute')),
+                     bwd_counts)
+    self.assertNotIn('stablehlo.all_gather', bwd_hlo)
+    self.assertNotIn('stablehlo.all_reduce', bwd_hlo)
+
+    x_back, = bwd(y)
+    self.assertEqual(y.sharding, NamedSharding(mesh, out_spec))
+    self.assertEqual(x_back.sharding, NamedSharding(mesh, in_spec))
+    self.assertArraysEqual(y, np_x)
+    self.assertArraysEqual(x_back, np_x)
+
+  @jtu.with_explicit_mesh((2, 4), ('d', 's'))
+  def test_reshard_compound_axes_non_uniform_mesh(self, mesh):
+    # f32[2,8@(d,s)] <-> f32[2@d,8@s] stays divisible on a non-uniform mesh.
+    np_x = np.arange(16, dtype=np.float32).reshape(2, 8)
+    x = jax.device_put(np_x, P(None, ('d', 's')))
+
+    def fwd(t):
+      return jax.reshard(t, P('d', 's'))
+
+    @jax.jit
+    def roundtrip(a):
+      y, vjp_fn = jax.vjp(fwd, a)
+      return y, vjp_fn(y)[0]
+
+    hlo = roundtrip.lower(x).as_text()
+    self.assertEqual(hlo.count('stablehlo.all_to_all'), 2)
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), 2)
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertNotIn('stablehlo.all_reduce', hlo)
+
+    y, x_back = roundtrip(x)
+    self.assertEqual(y.sharding, NamedSharding(mesh, P('d', 's')))
+    self.assertEqual(x_back.sharding, NamedSharding(mesh, P(None, ('d', 's'))))
+    self.assertArraysEqual(y, np_x)
+    self.assertArraysEqual(x_back, np_x)
+
+  def test_reshard_multi_dim_within_permute(self):
+    # f32[8@(a,b),16@(c,d),4] -> f32[8@(b,a),16@(d,c),4] -> f32[8@b,16@d,4@(a,c)]
+    mesh = jax.sharding.AbstractMesh(
+        (2, 4, 2, 4), ('a', 'b', 'c', 'd'), axis_types=(AxisType.Explicit,) * 4)
+    x = jax.ShapeDtypeStruct(
+        (8, 16, 4), np.float32,
+        sharding=NamedSharding(mesh, P(('a', 'b'), ('c', 'd'), None)))
+
+    @jax.jit
+    def f(t):
+      return jax.reshard(t, P('b', 'd', ('a', 'c')))
+
+    with jax.sharding.use_abstract_mesh(mesh):
+      hlo = f.trace(x).lower(lowering_platforms=('cpu',)).as_text()
+    self.assertEqual(hlo.count('stablehlo.collective_permute'), 1)
+    self.assertEqual(hlo.count('stablehlo.all_to_all'), 2)
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertLess(hlo.index('stablehlo.collective_permute'),
+                    hlo.index('stablehlo.all_to_all'))
 
   @parameterized.parameters(
       ((8, 12), P(('x', 'y'), None), (0, 3), (8, 11), (1, 2)),
@@ -936,9 +1093,8 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
   @jtu.with_explicit_mesh((2, 2, 2), ('x', 'y', 'z'))
   def test_reshard_slice_collective_slice(self, mesh):
     # f32[4@(x,y), 4, 4] -> f32[4@(x,y), 4, 4@z]  slice 'z'
-    #                    -> f32[4@x, 4, 4@z]      all_gather 'y'
-    #                    -> f32[4, 4@x, 4@z]      all_to_all 'x' to dim 1
-    #                    -> f32[4@y, 4@x, 4@z]    slice 'y'
+    #                    -> f32[4@(y,x), 4, 4@z]  ppermute dim 0
+    #                    -> f32[4@y, 4@x, 4@z]    all_to_all 'x' to dim 1
     np_x = np.arange(64, dtype=np.float32).reshape(4, 4, 4)
     x = jax.device_put(np_x, P(('x', 'y'), None, None))
     out_spec = P('y', 'x', 'z')
@@ -948,12 +1104,12 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       return jax.reshard(a, out_spec)
 
     hlo = f.lower(x).as_text()
-    self.assertEqual(hlo.count('stablehlo.dynamic_slice'), 2)
-    first_slice = hlo.index('stablehlo.dynamic_slice')
-    ag = hlo.index('stablehlo.all_gather')
+    self.assertNotIn('stablehlo.all_gather', hlo)
+    self.assertEqual(hlo.count('stablehlo.dynamic_slice'), 1)
+    slc = hlo.index('stablehlo.dynamic_slice')
+    perm = hlo.index('stablehlo.collective_permute')
     a2a = hlo.index('stablehlo.all_to_all')
-    second_slice = hlo.rindex('stablehlo.dynamic_slice')
-    self.assertTrue(first_slice < ag < a2a < second_slice)
+    self.assertTrue(slc < perm < a2a)
 
     out = f(x)
     self.assertEqual(out.sharding, NamedSharding(mesh, out_spec))
@@ -1037,11 +1193,11 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       # Axis drop (all_gather) and axis add (dynamic_slice)
       ((4, 4), P('x', 'y'), (16,), P('x'), P('x'), {'all_gather': 1}),
       ((16,), P('x'), (4, 4), P('x', 'y'), P('x', 'y'), {'dynamic_slice': 1}),
-      # Prefer all_to_all over all_gather when step counts tie
+      # Prefer non-all_gather collectives when step counts tie
       ((2, 2, 4), P('x', None, None), (4, 4), P(('y', 'x'), None),
-       P(('y', 'x'), None), {'all_to_all': 1, 'dynamic_slice': 1}),
+       P(('y', 'x'), None), {'dynamic_slice': 1, 'collective_permute': 1}),
       ((2, 2, 4), P('x', 'y', None), (4, 4), P('y', None), P('y', None),
-       {'all_gather': 1, 'all_to_all': 1}),
+       {'collective_permute': 1, 'all_gather': 1}),
       # Axis swap (collective_permute)
       ((2, 2, 4), P('x', None, 'y'), (4, 4), P('y', 'x'), P('y', 'x'),
        {'collective_permute': 1}),
@@ -1729,6 +1885,27 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     lowered_iota = iota_fn.lower().as_text()
     self.assertIn('sdy.manual_computation', lowered_iota)
     self.assertNotIn('4x6xui64', lowered_iota)
+    self.assertNotIn('0xui', lowered_iota)
+    self.assertNotIn('shift_right_logical', lowered_iota)
+
+    def replicated_iota():
+      return prng.iota_2x32_shape((4, 6))
+
+    @jax.jit
+    def short_spec_iota():
+      return prng.iota_2x32_shape((4, 6), out_sharding=P('x'))
+
+    replicated = jax.jit(replicated_iota)
+    manual = jax.jit(jax.shard_map(replicated_iota, out_specs=P()))
+    with mesh.jax_partitioning(False):
+      expected = replicated()
+    self.assertNotIn('4x6xui64', replicated.lower().as_text())
+    self.assertNotIn('4x6xui64', manual.lower().as_text())
+    self.assertArraysEqual(replicated(), expected)
+    short_out = short_spec_iota()
+    self.assertEqual(short_out[1].sharding, NamedSharding(mesh, P('x', None)))
+    self.assertArraysEqual(short_out, expected)
+    self.assertArraysEqual(manual(), expected)
 
     @jax.jit
     def f(k):
@@ -1782,18 +1959,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       def large_iota():
         return prng.iota_2x32_shape(s, out_sharding=P('x', None, None))
 
-      @jax.jit
-      def per_shard_iota():
-        return prng._per_shard_iota_2x32(
-            (1, 2, 3), s, [jnp.int32(1), None, None])
-
-      self.assertNotIn('mulhi', large_iota.lower().as_text())
-      hi, lo = per_shard_iota()
-      g1 = np.arange(2, dtype=np.uint64)[None, :, None]
-      g2 = np.arange(3, dtype=np.uint64)[None, None, :]
-      idx = np.uint64(s[1] * s[2]) + g1 * np.uint64(s[2]) + g2
-      self.assertArraysEqual(hi, np.uint32(idx >> 32))
-      self.assertArraysEqual(lo, np.uint32(idx & 0xFFFFFFFF))
+      lowered_large = large_iota.lower().as_text()
+      self.assertNotIn('ui64', lowered_large)
+      self.assertNotIn('mulhi', lowered_large)
 
       a = np.array([0, 1, 0xFFFF, 0x10000, 0x9E3779B9, 0xFFFFFFFF], np.uint32)
       cs = (0, 1, 0xFFFF, 0x10001, 0xD2511F53, 0xFFFFFFFF)
@@ -1917,9 +2085,9 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
 
     self.assertIn('sdy.manual_computation', f.lower().as_text())
 
-    # lax.empty returns uninitialized memory, so compare aval and sharding.
+    # lax.empty returns uninitialized memory, so compare typeof and sharding.
     out = f()
-    self.assertEqual(out.aval, expected.aval)
+    self.assertEqual(jax.typeof(out), jax.typeof(expected))
     self.assertEqual(out.sharding, expected.sharding)
     expected_spec = P() if spec is None else spec
     self.assertEqual(out.sharding, NamedSharding(mesh, expected_spec))
@@ -2292,6 +2460,102 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       jax.jit(
           lambda a, s_idx: a.at[s_idx].get(out_sharding=P('x', None, 'y'))
       ).lower(x, sharded_idx)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_nan(self, mesh):
+    x = jax.device_put(np.arange(8., dtype=np.float32).reshape(4, 2), P('x', 'y'))
+    idx = jax.device_put(np.array([[1], [2], [-1], [5]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(
+          x, idx, axis=0, wrap_negative_indices=False, out_sharding=P(None, 'y'))
+
+    out = f(x, idx)
+    expected = np.array(
+        [[2., 3.], [4., 5.], [np.nan, np.nan], [np.nan, np.nan]], dtype=np.float32)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None, 'y')))
+    self.assertArraysEqual(out, expected)
+    self.assertEqual(f.lower(x, idx).as_text().count('stablehlo.all_reduce'), 1)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_grad(self, mesh):
+    x = jax.device_put(np.arange(8., dtype=np.float32).reshape(2, 4),
+                       P('x', 'y'))
+    idx = jax.device_put(np.array([[1, 5], [2, -1]], dtype=np.int32), P('x'))
+
+    @jax.jit
+    def f(x, idx):
+      y = jnp.take_along_axis(x, idx, axis=-1, wrap_negative_indices=False,
+                              out_sharding=P('x', None))
+      return jnp.sum(y ** 2)
+
+    g = jax.grad(f)(x, idx)
+    expected = np.array([[0., 2., 0., 0.], [0., 0., 12., 0.]], dtype=np.float32)
+    self.assertEqual(g.sharding, NamedSharding(mesh, P('x', 'y')))
+    self.assertArraysEqual(g, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_fill_bool(self, mesh):
+    np_inp = np.array(
+        [[False, True], [False, False], [True, False], [False, False]])
+    x = jax.device_put(np_inp, P('x'))
+    idx = jax.device_put(np.array([[1], [2], [4]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(x, idx, axis=0, out_sharding=P(None, None))
+
+    out = f(x, idx)
+    expected = np.array([[False, False], [True, False], [True, True]])
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None, None)))
+    self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_fill_multidim(self, mesh):
+    x = jax.device_put(np.arange(12, dtype=np.int32).reshape(4, 3), P('x'))
+    rows = jax.device_put(np.array([1, 2, 5, 0], dtype=np.int32), P())
+    cols = jax.device_put(np.array([2, 0, 1, 4], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, rows, cols):
+      return x.at[rows, cols].get(
+          mode='fill', fill_value=-1, out_sharding=P(None))
+
+    out = f(x, rows, cols)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None)))
+    self.assertArraysEqual(out, np.array([5, 6, -1, -1], dtype=np.int32))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_gather_fill_reduced(self, mesh):
+    x = jax.device_put(
+        np.arange(8., dtype=np.float32).reshape(4, 2),
+        P('x', None, reduced={'y'}))
+    idx = jax.device_put(np.array([[1], [2], [5]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(
+          x, idx, axis=0, out_sharding=P(None, None, reduced={'y'}))
+
+    out = f(x, idx)
+    expected = np.array([[2., 3.], [4., 5.], [np.nan, np.nan]],
+                        dtype=np.float32)
+    self.assertEqual(
+        out.sharding, NamedSharding(mesh, P(None, None, reduced={'y'})))
+    self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_gather_float8_e8m0fnu_raises(self, mesh):
+    x = jax.device_put(np.ones((4, 2), dtype=jnp.float8_e8m0fnu), P('x'))
+    idx = jax.device_put(np.array([[1], [2]], dtype=np.int32), P())
+
+    @jax.jit
+    def f(x, idx):
+      return jnp.take_along_axis(x, idx, axis=0, out_sharding=P(None, None))
+
+    with self.assertRaises(NotImplementedError):
+      f.lower(x, idx)
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_scatter(self, mesh):
@@ -2988,7 +3252,10 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
       expected = f_jit(arg)
 
-    self.assertIn('sdy.manual_computation', f_jit.lower(arg).as_text())
+    if arg_kind == 'float_arr':
+      self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
+    else:
+      self.assertIn('sdy.manual_computation', f_jit.lower(arg).as_text())
     out = f_jit(arg)
     out_leaves, out_treedef = jax.tree.flatten(out)
     exp_leaves, exp_treedef = jax.tree.flatten(expected)
@@ -3070,6 +3337,499 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     out_seq = call_seq_vmap(x_seq)
     self.assertEqual(out_seq.sharding, exp_seq.sharding)
     self.assertArraysEqual(out_seq, exp_seq)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_platform_dependent(self, mesh):
+    x = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4), P('x', 'y')
+    )
+
+    @jax.jit
+    def f(a):
+      return lax.platform_dependent(
+          a, tpu=lambda y: y + 1.0, default=lambda y: y + 2.0
+      )
+
+    with mesh.jax_partitioning(False):
+      self.assertNotIn('sdy.manual_computation', f.lower(x).as_text())
+      expected = f(x)
+
+    lowered_text = f.lower(x).as_text()
+    self.assertIn('sdy.manual_computation', lowered_text)
+    out = f(x)
+    self.assertEqual(out.sharding, expected.sharding)
+    self.assertAllClose(out, expected)
+
+    tpu_mlir = f.trace(x).lower(lowering_platforms=('tpu',)).as_text()
+    self.assertIn('sdy.manual_computation', tpu_mlir)
+    self.assertIn('stablehlo.add', tpu_mlir)
+
+    exported = jax.export.export(f, platforms=('cpu', 'tpu'))(x)
+    self.assertIn('sdy.manual_computation', exported.mlir_module())
+    self.assertIn('stablehlo.case', exported.mlir_module())
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_jaxpr(self, mesh):
+    x = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4), P('x', 'y')
+    )
+    c = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+
+    def true_fn(a):
+      return jnp.sum(a + c, axis=1)
+
+    def false_fn(a):
+      return jnp.sum(a, axis=1)
+
+    def f(pred, a):
+      return lax.cond(pred, true_fn, false_fn, a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(True, x))
+    self.assertLen(partitioned.eqns, 2)
+    self.assertIs(partitioned.eqns[0].primitive, shard_map_p)
+    self.assertIs(partitioned.eqns[1].primitive, lax.cond_p)
+    false_branch, true_branch = partitioned.eqns[1].params['branches']
+    self.assertIs(false_branch.eqns[0].primitive, shard_map_p)
+    self.assertIs(true_branch.eqns[0].primitive, shard_map_p)
+    out = core.eval_jaxpr(partitioned, partitioned.consts, True, x)[0]
+    self.assertArraysEqual(
+        out, np.array([10.0, 26.0, 42.0, 58.0], dtype=np.float32)
+    )
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_remat_random_gamma(self, mesh):
+    key = jax.random.key(0)
+    a = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+
+    @jax.jit
+    @remat
+    def f(k, alpha):
+      return jax.random.gamma(k, alpha)
+
+    with mesh.jax_partitioning(False):
+      expected = f(key, a)
+    out = f(key, a)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('x', 'y')))
+    self.assertAllClose(out, expected)
+
+  @jtu.with_explicit_mesh((2, 2), ('m', 'e'))
+  def test_partial_shard_map_vma_and_reduced(self, mesh):
+    x = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4), P('m', 'e')
+    )
+
+    def identity(a):
+      return a
+
+    def branch(pred, a):
+      y = lax.cond(pred, identity, jnp.sin, a)
+      r = lax.pcast(lax.psum(y, 'm'), 'm', to='reduced')
+      return jax.reshard(r, P(None, None))
+
+    @jax.jit
+    def f(pred, a):
+      return jax.shard_map(
+          functools.partial(branch, pred),
+          mesh=mesh,
+          in_specs=P('m', None),
+          out_specs=P(None, None, reduced={'m'}),
+          axis_names={'m'},
+      )(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(True, x))
+    self.assertNotIn('pvary', str(partitioned))
+    with mesh.jax_partitioning(False):
+      expected = f(True, x)
+    out = f(True, x)
+    self.assertEqual(out.sharding, expected.sharding)
+    self.assertArraysEqual(out, expected)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_drops_noop_primitives(self, mesh):
+    x = jax.device_put(np.arange(2, dtype=np.float32), P(None))
+
+    def body(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'inner'))
+      v = lax.pcast(a, 'x', to='varying')
+      r = lax.pcast(a, 'x', to='reduced')
+      rv = lax.pcast(r, 'x', to='varying')
+      return v, r, rv
+
+    def f(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'outer'))
+      return jax.shard_map(
+          body,
+          in_specs=P(None),
+          out_specs=(P('x'), P(None, reduced={'x'}), P('x')),
+      )(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    self.assertLen(partitioned.eqns, 1)
+    self.assertEmpty(partitioned.eqns[0].params['jaxpr'].eqns)
+    v, r, rv = jax.jit(f)(x)
+    self.assertArraysEqual(v, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
+    self.assertArraysEqual(r, np.array([0.0, 1.0], dtype=np.float32))
+    self.assertArraysEqual(rv, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_jaxpr_drops_noop_primitives_partial_manual(self, mesh):
+    x = jax.device_put(
+        np.arange(4, dtype=np.float32).reshape(2, 2), P(None, 'y')
+    )
+
+    def body(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'inner'))
+      v = lax.pcast(a, 'x', to='varying')
+      r = lax.pcast(a, 'x', to='reduced')
+      rv = lax.pcast(r, 'x', to='varying')
+      return v, r, rv
+
+    def f(a):
+      a = lax.stop_gradient(checkpoint_name(a, 'outer'))
+      return jax.shard_map(
+          body,
+          in_specs=P(None, None),
+          out_specs=(
+              P('x', None),
+              P(None, None, reduced={'x'}),
+              P('x', None),
+          ),
+          axis_names={'x'},
+      )(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    self.assertLen(partitioned.eqns, 1)
+    self.assertEmpty(partitioned.eqns[0].params['jaxpr'].eqns)
+    v, r, rv = jax.jit(f)(x)
+    expected_v = np.array(
+        [[0.0, 1.0], [2.0, 3.0], [0.0, 1.0], [2.0, 3.0]], dtype=np.float32
+    )
+    self.assertArraysEqual(v, expected_v)
+    self.assertArraysEqual(r, x)
+    self.assertArraysEqual(rv, expected_v)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_result_info_and_xla_metadata_isolation(self, mesh):
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
+
+    @jax.jit
+    def inner(a):
+      with config.UserContext(config.xla_metadata_context_manager, None):
+        return a + 1.0
+
+    @jax.jit
+    def f(a):
+      with jax._src.xla_metadata.set_xla_metadata(_test_outer='yes'):
+        y = inner(a)
+      return {'out': y}
+
+    mlir_text = f.lower(x).as_text()
+    self.assertIn('jax.result_info = "result[\'out\']"', mlir_text)
+    self.assertEqual(mlir_text.count('_test_outer'), 1)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_all_manual_shard_map_runs_partition_fun(self, mesh):
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
+
+    def step(carry, elem):
+      s = carry + lax.psum(elem, 'x')
+      return s, s
+
+    def per_shard(local_x):
+      _, ys = lax.scan(step, np.float32(0.0), local_x)
+      return ys
+
+    def f(a):
+      return jax.shard_map(per_shard, out_specs=P('x'))(a)
+
+    partitioned = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    body_str = str(partitioned.eqns[0].params['jaxpr'])
+    self.assertIn('while[', body_str)
+    self.assertNotIn('scan[', body_str)
+    self.assertNotIn('shard_map', body_str)
+    self.assertArraysEqual(
+        jax.jit(f)(x), np.array([2.0, 6.0, 2.0, 6.0], dtype=np.float32)
+    )
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_fun_discharges_internal_refs(self, mesh):
+    ref_add_p = core.Primitive('test_partition_fun_ref_add')
+
+    def ref_add_impl(a):
+      ref = jax.new_ref(a)
+      ref[...] = ref[...] + 1.0
+      return jax.ref.freeze(ref)
+
+    def ref_add_abstract_eval(a):
+      return a
+
+    ref_add_p.def_abstract_eval(ref_add_abstract_eval)
+    core.decompose_partition_rules[ref_add_p] = pxla.partition_fun(
+        ref_add_impl, multiple_results=False
+    )
+
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
+    out = jax.jit(ref_add_p.bind)(x)
+    self.assertArraysEqual(
+        out, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    )
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false(self, mesh):
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return jnp.sum(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    hlo = f.lower(x).as_text()
+    self.assertEqual(hlo.count('sdy.manual_computation'), 1)
+    self.assertNotIn('all_reduce', hlo)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false_auto_axes(self, mesh):
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return jax.sharding.auto_axes(jnp.sum, out_sharding=P())(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    self.assertEqual(f.lower(x).as_text().count('sdy.manual_computation'), 1)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_local_jax_partitioning_false_nested_jit(self, mesh):
+    @jax.jit
+    def inner(b):
+      return jnp.sum(b)
+
+    @jax.jit
+    def f(a):
+      b = a + 1.0
+      with mesh.jax_partitioning(False):
+        return inner(b)
+
+    x = jax.device_put(np.ones((4, 4), dtype=np.float32), P('x', 'y'))
+    self.assertEqual(f.lower(x).as_text().count('sdy.manual_computation'), 1)
+    self.assertArraysEqual(f(x), np.float32(32.0))
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_local_jax_partitioning_false_with_jax_to_pallas_errors(self, mesh):
+    def f(a):
+      with mesh.jax_partitioning(False):
+        return a + 1.0
+
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
+    with jax.jax_to_pallas(True):
+      with self.assertRaisesRegex(
+          ValueError,
+          'Cannot lower `add` in `partition_eval_jaxpr` with'
+          ' `jax_to_pallas=True` when `jax_partitioning` is not enabled',
+      ):
+        jax.jit(f).lower(x)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_while_cond_ordered_effects(self, mesh):
+    seen = []
+
+    def record(v):
+      seen.append(int(v))
+
+    def emit(v):
+      jax._src.callback.io_callback(record, None, v, ordered=True)
+
+    def cond(x):
+      s = jnp.sum(x)
+      jax.shard_map(emit, out_specs=None)(s)
+      return s < 10.0
+
+    def body(x):
+      return x + 1.0
+
+    def f(x):
+      return lax.while_loop(cond, body, x)
+
+    x = jax.device_put(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32), P('x'))
+    out = jax.jit(f)(x)
+    self.assertArraysEqual(
+        out, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    )
+    self.assertEqual(seen, [6, 6, 10, 10])
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_all_manual_shard_map_skips_fop_collective_rule(self, mesh):
+    def per_shard(a):
+      return jnp.bitwise_or.reduce(a, keepdims=True)
+
+    def f(a):
+      return jax.shard_map(per_shard, out_specs=P('x'))(a)
+
+    x = jax.device_put(np.array([1, 2, 4, 8], dtype=np.int32), P('x'))
+    self.assertArraysEqual(jax.jit(f)(x), np.array([3, 12], dtype=np.int32))
+
+  def test_empty_outer_mesh_recurses_into_inner_explicit_jit(self):
+    mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
+    x = jax.device_put(
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+        NamedSharding(mesh, P('x')),
+    )
+
+    @jax.jit
+    def inner(a):
+      with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        return jnp.sum(a)
+
+    @jax.jit
+    def outer(a):
+      return inner(a)
+
+    with config.jax_partitioning(True):
+      self.assertIn('sdy.manual_computation', outer.lower(x).as_text())
+      self.assertArraysEqual(outer(x), np.float32(10.0))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_cache_reuse(self, mesh):
+    @jax.jit
+    def layer(a):
+      return lax.sin(a)
+
+    def f(a):
+      with jax.named_scope('first'):
+        a = lax.sin(a)
+      with jax.named_scope('second'):
+        a = remat(layer)(layer(a))
+      return lax.add(lax.add(a, np.float32(1.0)), np.float32(2.0))
+
+    x = jax.device_put(np.arange(4, dtype=np.float32).reshape(2, 2), P('x', 'y'))
+    with (jtu.count_jit_tracing_cache_miss() as count,
+          jtu.collect_lowered_jaxprs() as lowered):
+      ir_text = jax.jit(f).lower(x).as_text(debug_info=True)
+    # 1 each for f, layer, remat, sin shard_map, add shard_map, plus 3 for
+    # partition_jaxpr tracing f, layer, and remat via trace_to_jaxpr_nocache
+    # (which fires test_event("trace_to_jaxpr"), unlike trace_to_jaxpr_dynamic).
+    self.assertEqual(count(), 8)
+    self.assertIn('first', ir_text)
+    self.assertIn('second', ir_text)
+
+    (pj, _), = lowered
+    core.check_jaxpr(pj)
+    sin_e, jit_e, remat_e, add1_e, add2_e = pj.eqns
+    sin_body = sin_e.params['jaxpr']
+    self.assertEmpty(sin_body.eqns[0].source_info.traceback.frames)
+    self.assertIs(jit_e.params['jaxpr'].eqns[0].params['jaxpr'], sin_body)
+    self.assertIs(remat_e.params['jaxpr'].eqns[0].params['jaxpr'],
+                  jit_e.params['jaxpr'])
+    self.assertIs(add1_e.params['jaxpr'], add2_e.params['jaxpr'])
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_partition_cache_context_separation(self, mesh):
+    def inner(a):
+      return jnp.sin(jnp.sin(a))
+
+    def f(a):
+      a = jnp.sin(a)
+      with jax._src.xla_metadata.set_xla_metadata(tag='m1'):
+        a = inner(a)
+      return jax.shard_map(inner, out_specs=P('x', None), axis_names={'x'})(a)
+
+    x = jax.device_put(np.arange(4, dtype=np.float32).reshape(2, 2), P('x', 'y'))
+    top_e, m0, m1, shmap_e = pxla.partition_jaxpr(jax.make_jaxpr(f)(x)).eqns
+    s0, s1 = shmap_e.params['jaxpr'].eqns
+    self.assertIsNot(m0.params['jaxpr'], top_e.params['jaxpr'])
+    self.assertIs(m1.params['jaxpr'], m0.params['jaxpr'])
+    self.assertEqual(m0.params['jaxpr'].eqns[0].ctx.xla_metadata, {'tag': 'm1'})
+    self.assertIs(s0.params['jaxpr'], s1.params['jaxpr'])
+    self.assertIsNot(s0.params['jaxpr'], top_e.params['jaxpr'])
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_batched_while_sharded_predicate_not_implemented(self, mesh):
+    def cond(c):
+      return c < 3
+
+    def body(c):
+      return c + 1
+
+    def step(c):
+      return lax.while_loop(cond, body, c)
+
+    x = jax.device_put(np.array([0, 1, 2, 4], dtype=np.int32), P('x'))
+    with self.assertRaisesRegex(
+        NotImplementedError, r'sharded non-scalar predicate.*bool\[4@x\]'
+    ):
+      jax.jit(jax.vmap(step)).lower(x)
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_batched_while_unsharded_predicate(self, mesh):
+    def cond(c):
+      return c < 3
+
+    def body(c):
+      return c + 1
+
+    def step(c):
+      return lax.while_loop(cond, body, c)
+
+    x = jax.device_put(np.array([0, 1, 2, 4], dtype=np.int32), P(None))
+    out = jax.jit(jax.vmap(step))(x)
+    self.assertArraysEqual(out, np.array([3, 3, 3, 4], dtype=np.int32))
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_discharges_run_state(self, mesh):
+    def stateful(x_ref):
+      x_ref[...] = x_ref[...] + np.float32(1.0)
+
+    def f(x):
+      return jax._src.state.discharge.run_state(stateful)(x)
+
+    x = jax.device_put(np.array([1.0, 2.0], dtype=np.float32), P('x'))
+    shmap_f = jax.shard_map(f, out_specs=P('x'))
+    part = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    shmap_part = pxla.partition_jaxpr(jax.make_jaxpr(shmap_f)(x))
+    self.assertNotIn('run_state', str(part))
+    self.assertNotIn('run_state', str(shmap_part))
+    self.assertArraysEqual(jax.jit(f)(x), np.array([2.0, 3.0], np.float32))
+    self.assertArraysEqual(jax.jit(shmap_f)(x), np.array([2.0, 3.0], np.float32))
+
+  @jtu.with_explicit_mesh((2,), ('x',))
+  def test_partition_jaxpr_drops_all_manual_reshard(self, mesh):
+    def per_shard(x):
+      return jax.reshard(x, P())
+
+    fn = jax.shard_map(per_shard, out_specs=P('x'))
+    x = jax.device_put(np.array([False, True, False, True]), P('x'))
+    jaxpr = jax.make_jaxpr(fn)(x)
+    self.assertIn('reshard', str(jaxpr))
+    self.assertNotIn('reshard', str(pxla.partition_jaxpr(jaxpr)))
+    self.assertArraysEqual(jax.jit(fn)(x), x)
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_partition_jaxpr_decomposes_all_manual_random(self, mesh):
+    def per_shard(a):
+      k = jax.random.fold_in(jax.random.key(0), lax.axis_index('x'))
+      k1, k2, k3 = jax.random.split(k, 3)
+      bits = jax.random.bits(k1, (2,), dtype=jnp.uint32)
+      g = jax.random.gamma(k2, a)
+      p = jax.random.poisson(k3, a)
+      return bits, g, p
+
+    fn = jax.shard_map(per_shard, out_specs=(P('x'), P('x'), P('x')))
+    x = jax.device_put(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), P('x'))
+    part_str = str(pxla.partition_jaxpr(jax.make_jaxpr(fn)(x)))
+    self.assertNotIn('random_seed', part_str)
+    self.assertNotIn('random_fold_in', part_str)
+    self.assertNotIn('random_split', part_str)
+    self.assertNotIn('random_bits', part_str)
+    self.assertNotIn('random_gamma', part_str)
+    self.assertNotIn('random_poisson', part_str)
+    with mesh.jax_partitioning(False):
+      exp_bits, exp_g, exp_p = jax.jit(fn)(x)
+    out_bits, out_g, out_p = jax.jit(fn)(x)
+    self.assertArraysEqual(out_bits, exp_bits)
+    self.assertArraysEqual(out_g, exp_g)
+    self.assertArraysEqual(out_p, exp_p)
 
 
 if __name__ == '__main__':

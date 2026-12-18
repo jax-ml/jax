@@ -60,15 +60,15 @@ from functools import partial
 import numpy as np
 
 from jax import lax
-from jax import api_util
 import jax.numpy as jnp
 from jax.tree_util import (register_pytree_node, tree_structure,
                            treedef_is_leaf, tree_flatten, tree_unflatten,)
 
 from jax._src import ad_util
+from jax._src import api
 from jax._src import core
 from jax._src import dispatch
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import pjit
 from jax._src import sharding_impls
 from jax._src.interpreters import partial_eval as pe
@@ -148,31 +148,29 @@ def jet(fun, primals, series, factorial_scaled=True, **_):
       if not treedef_is_leaf(treedef):
         raise ValueError(f"term {j} for argument {i} is not an array")
 
-  @lu.transformation_with_aux2
-  def flatten_fun_output(f, store, *args):
-    ans = f(*args)
+  out_tree_cell = []
+  def f(*args):
+    ans = fun(*args)
     ans, tree = tree_flatten(ans)
-    store.store(tree)
+    out_tree_cell.append(tree)
     return ans
 
-  f, out_tree = flatten_fun_output(
-      lu.wrap_init(fun,
-                   debug_info=api_util.debug_info("jet", fun, primals, {})))
   if factorial_scaled:
     series = [[(term / fact(order + 1)) for order, term in enumerate(terms)]
       for terms in series]
-  out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+  out_primals, out_terms = jet_fun(
+      partial(jet_subtrace, f), order, primals, series)
+  out_tree, = out_tree_cell
   if factorial_scaled:
     out_terms = [[term * fact(order + 1) for order, term in enumerate(terms)]
       for terms in out_terms]
-  return tree_unflatten(out_tree(), out_primals), tree_unflatten(out_tree(), out_terms)
+  return tree_unflatten(out_tree, out_primals), tree_unflatten(out_tree, out_terms)
 
 jet2 = partial(jet, factorial_scaled=False)
 
 def fact(n):
   return lax.exp(lax.lgamma(n+1.))
 
-@lu.transformation2
 def jet_fun(f, order, primals, series):
   tag = core.TraceTag()
   out_primals, out_terms = f(tag, order, primals, series)
@@ -180,7 +178,6 @@ def jet_fun(f, order, primals, series):
                for p, s in zip(out_primals, out_terms)]
   return out_primals, out_terms
 
-@lu.transformation2
 def jet_subtrace(f, tag, order, primals, series):
   with core.take_current_trace() as parent_trace:
     trace = JetTrace(tag, parent_trace, order)
@@ -191,13 +188,11 @@ def jet_subtrace(f, tag, order, primals, series):
     out_primals, out_terms = unzip2(map(trace.to_primal_terms_pair, ans))
     return out_primals, out_terms
 
-@lu.transformation_with_aux2
-def traceable(f, store, in_tree_def, *primals_and_series):
+def traceable(f, in_tree_def, *primals_and_series):
   primals_in, series_in = tree_unflatten(in_tree_def, primals_and_series)
   primals_out, series_out = f(primals_in, series_in)
   out_flat, out_tree_def = tree_flatten((primals_out, series_out))
-  store.store(out_tree_def)
-  return out_flat
+  return ft.flatten_list(out_flat).with_aux(out_tree_def)
 
 
 class JetTracer(core.Tracer['JetTrace']):
@@ -765,6 +760,9 @@ def _gen_reduce_choose_taylor_rule(chooser_fun):
   def chooser_taylor_rule(primals_in, series_in, **params):
     operand, = primals_in
     gs, = series_in
+    if params.get("gradient_convention") == "first":
+      primal_out, f_jvp = api.linearize(partial(chooser_fun, **params), operand)
+      return primal_out, [f_jvp(g) for g in gs]
     primal_out = chooser_fun(operand, **params)
     axes = params.pop("axes", None)
     primal_dtype = gs[0].dtype
@@ -854,12 +852,14 @@ jet_rules[lax.scatter_add_p] = _scatter_add_rule
 def _jet_jaxpr(
     jaxpr: core.Jaxpr, order: int, primals_and_series_avals, in_tree_def
 ) -> tuple[core.Jaxpr, Any]:
-  f = lu.wrap_init(core.jaxpr_as_fun(jaxpr),
-                   debug_info=jaxpr.debug_info.with_unknown_names())
-  f_jet, out_tree_def = traceable(jet_fun(jet_subtrace(f), order), in_tree_def)
-  jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
-      f_jet, primals_and_series_avals)
-  return jaxpr_jet.with_consts(consts), out_tree_def
+  f = core.jaxpr_as_fun(jaxpr)
+  f_jet = partial(
+      traceable, partial(jet_fun, partial(jet_subtrace, f), order), in_tree_def)
+  jaxpr_jet, out_avals = pe.trace_to_jaxpr_nocache(
+      f_jet, ft.flatten_args(*primals_and_series_avals),
+      jaxpr.debug_info.with_unknown_names(), fun_returns_flat_tree=True)
+  _, out_tree_def = out_avals.unpack_aux()
+  return jaxpr_jet, out_tree_def
 
 
 def _pjit_jet_rule(primals_in, series_in, **params):
@@ -885,6 +885,6 @@ def _pjit_jet_rule(primals_in, series_in, **params):
       'donated_invars': params['donated_invars'] + (False,) * num_series_in,
   }
   result = pjit.jit_p.bind(*primals_and_series, **new_params)
-  return tree_unflatten(out_tree_def(), result)
+  return tree_unflatten(out_tree_def, result)
 
 jet_rules[pjit.jit_p] = _pjit_jet_rule

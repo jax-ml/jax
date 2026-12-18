@@ -255,12 +255,14 @@ def _shard_map[F: Callable](
     raise TypeError("shard_map requires a callable for its first argument, "
                     f"but got {f} of type {type(f)}.")
 
+  init_mesh, init_axis_names = mesh, axis_names
+  del mesh, axis_names
+
   @util.wraps(f)
   @traceback_util.api_boundary
   def wrapped(*args):
-    nonlocal mesh, axis_names
     mesh, axis_names = _shmap_checks(
-        mesh, axis_names, in_specs, out_specs, _smap)
+        init_mesh, init_axis_names, in_specs, out_specs, _smap)
     dbg = api_util.debug_info("shard_map", f, args, {})
     args_flat = ft.flatten(args)
     api_util.check_no_transformed_refs_args(lambda: dbg, args_flat)
@@ -1137,10 +1139,16 @@ def _get_token_sharding(
   return ns._to_sdy_sharding(0)
 
 
-def _get_spmdaxis_ctx_mesh(mesh):
+def _concretize_mesh(mesh):
   if isinstance(mesh, AbstractMesh):
     concrete_mesh = get_concrete_mesh()
-    return concrete_mesh if not concrete_mesh.empty else mesh
+    if concrete_mesh.empty:
+      return mesh
+    if concrete_mesh.abstract_mesh == mesh:
+      return concrete_mesh
+    assert concrete_mesh.size == mesh.size
+    return pxla._abstract_to_concrete_mesh(
+        mesh, concrete_mesh._internal_device_list)
   return mesh
 
 
@@ -1149,7 +1157,7 @@ def _shard_map_lowering(
     out_specs, check_vma, newly_manual_axes):
   in_avals_ = [v.aval for v in jaxpr.invars]
   new_axis_context = sharding_impls.SPMDAxisContext(
-      _get_spmdaxis_ctx_mesh(mesh), newly_manual_axes | set(mesh.manual_axes))
+      _concretize_mesh(mesh), newly_manual_axes | set(mesh.manual_axes))
   sub_ctx = ctx.module_context.replace(axis_context=new_axis_context)
 
   effects = list(mlir.effects_lib.ordered_effects.filter_in(jaxpr.effects))
@@ -1248,9 +1256,25 @@ def _shard_map_lowering(
   outs = manual_computation_op.results[num_tokens:]
   return [mlir.lower_with_sharding_in_types(ctx, o, a)
           for o, a in zip(outs, ctx.avals_out)]
-mlir.register_lowering(
-    shard_map_p, _shard_map_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(shard_map_p, _shard_map_lowering)
+
+
+def _shard_map_partition_rule(in_avals, out_avals, *args, jaxpr, mesh, in_specs,
+                              out_specs, check_vma, newly_manual_axes):
+  del in_avals, out_avals
+  with _extend_axis_env(mesh, newly_manual_axes):
+    new_jaxpr, consts = pe.separate_consts(pxla.partition_jaxpr(jaxpr))
+  new_in_specs = (*(_repspec(typeof(c)) for c in consts), *in_specs)
+  params = dict(mesh=mesh, in_specs=new_in_specs, out_specs=out_specs,
+                jaxpr=new_jaxpr, check_vma=False,
+                newly_manual_axes=newly_manual_axes)
+  new_out_avals, effs = _shard_map_abstract_eval(**params)
+  trace, src = core.trace_ctx.trace, source_info_util.current()
+  in_tracers = [trace.to_jaxpr_tracer(x, source_info=src)
+                for x in (*consts, *args)]
+  return trace.emit_eqn(in_tracers, new_out_avals, shard_map_p, params,
+                        effs, src)
+core.decompose_partition_rules[shard_map_p] = _shard_map_partition_rule
 
 def _make_scoped_manual_sharding(ctx, mesh, spec):
   axis_ctx = ctx.module_context.axis_context
@@ -1299,8 +1323,7 @@ def _shard_map_impl(trace, prim, fun, args, *, mesh, in_specs,
   del prim
   _check_no_eager_ref_args(args)
   if isinstance(mesh, AbstractMesh):
-    concrete_mesh = get_concrete_mesh()
-    mesh = concrete_mesh if not concrete_mesh.empty else mesh
+    mesh = _concretize_mesh(mesh)
     mesh = get_mesh_from_args(args, mesh)
   cur_mesh = get_abstract_mesh()
   args_ = map(partial(_unmatch_spec, mesh, check_vma, cur_mesh, newly_manual_axes),

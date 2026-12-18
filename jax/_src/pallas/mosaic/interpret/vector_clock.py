@@ -52,7 +52,6 @@ class NpVectorClock(VectorClockProto):
     return self.lt(other) or other.lt(self)
 
   def inc(self, position: int) -> None:
-    if position >= len(self.clock):
+    if position < 0 or position >= len(self.clock):
       raise ValueError(f'position {position} is out of range for clock {self.clock}')
-    assert position < len(self.clock)
     self.clock[position] += 1

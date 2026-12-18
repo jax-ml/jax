@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import builtins
 from collections import Counter, defaultdict, deque, namedtuple
 from collections.abc import (Callable, Collection, Hashable, Iterable, Iterator,
                              Sequence, MutableSet, MutableMapping)
@@ -48,14 +49,13 @@ from jax._src.errors import (
     ConcretizationTypeError, TracerArrayConversionError, TracerBoolConversionError,
     TracerIntegerConversionError, UnexpectedTracerError)
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
-from jax._src.tree_util import tree_map
+from jax._src.tree_util import KeyPath, keystr, tracing_registry, tree_map
 from jax._src import source_info_util
 from jax._src.util import (safe_zip, safe_map, curry, tuple_insert,
                            tuple_delete, cache, HashableWrapper,
                            weakref_lru_cache, partition_list, StrictABCMeta,
                            foreach, weakref_cache_key_types, set_module,
-                           weak_value_interner, immutable)
+                           weak_value_interner, immutable, pprint_bytes)
 import jax._src.pretty_printer as pp
 from jax._src.named_sharding import NamedSharding, get_replicated_axes
 from jax._src import named_sharding as ns
@@ -92,9 +92,135 @@ EffectTypeSet = effects.EffectTypeSet
 no_effects: Effects = effects.no_effects
 
 
-DebugInfo = lu.DebugInfo
-InitialResultPaths = lu.InitialResultPaths
-initial_result_paths = lu.initial_result_paths
+class InitialResultPaths:
+  pass
+initial_result_paths = InitialResultPaths()
+
+class DebugInfo(NamedTuple):
+  """Debugging info about a func, its arguments, and results."""
+  traced_for: str             # e.g. 'jit', 'scan', etc
+
+  # e.g. `f'{fun.__name__} at {filename}:{lineno}'` or `'{fun.__name__}'` if
+  # we have no source location information. The first word is always the
+  # function name, which may be '<unknown>'.
+  func_src_info: str
+
+  # The paths of the flattened non-static argnames, for example
+  # `('x', 'dict_arg["a"]', ...)`. Uses the empty string for the args that do
+  # not correspond to user-named arguments, e.g., tangent args in `jax.jvp`, or
+  # for arguments that we are not yet tracking properly. The value `None`
+  # denotes unknown argument names.
+  #
+  # At the moment, `arg_names` accuracy is best-effort. Use `safe_arg_names` to
+  # detect and handle an unexpected number of elements in `arg_names`.
+  arg_names: tuple[str, ...] | None
+
+  # The paths to the flattened results, e.g., `('result[0]', 'result[1]')` for a
+  # function that returns a tuple of arrays, or `('result',)` for a function
+  # that returns a single array. The value `None` denotes unknown paths.
+  #
+  # When we first create a `DebugInfo`, we may use the value
+  # `initial_result_paths`, which we replace with a thunk before we start
+  # tracing or populate via `set_result_paths`. After tracing, we call
+  # `self.resolve_result_paths()` to execute the thunk and replace the result
+  # paths with a tuple.
+  #
+  # Use `safe_result_paths` to detect and handle an unexpected number of
+  # elements in `result_paths`.
+  result_paths: tuple[str, ...] | InitialResultPaths | Callable[[], tuple[str, ...]] | None
+
+  def resolve_result_paths(self) -> DebugInfo:
+    """Return a debug info with resolved result paths."""
+    assert self.result_paths is not initial_result_paths
+    if callable(self.result_paths):
+      paths = tuple(self.result_paths())
+      return self._replace(result_paths=paths)
+    return self
+
+  @property
+  def func_name(self) -> str:
+    return self.func_src_info.split(" ")[0]
+
+  def replace_func_name(self, name: str) -> DebugInfo:
+    func_src_comps = self.func_src_info.split(" ")
+    func_src_comps[0] = name
+    return self._replace(func_src_info=" ".join(func_src_comps))
+
+  def set_result_paths(self, ans):
+    result_paths = tuple(f"result{_clean_keystr_arg_names(path)}"
+                         for path, _ in tracing_registry.flatten_with_path(ans)[0])
+    return self._replace(result_paths=result_paths)
+
+  @property
+  def func_filename(self) -> str | None:
+    m = _re_func_src_info.match(self.func_src_info)
+    if not m: return None
+    return m.group(3)
+
+  @property
+  def func_lineno(self) -> int | None:
+    m = _re_func_src_info.match(self.func_src_info)
+    if not m or m.group(4) is None: return None
+    return int(m.group(4))
+
+  def safe_arg_names(self, expected_count: int) -> tuple[str, ...]:
+    """Get the arg_names with a safety check."""
+    self.assert_arg_names(expected_count)
+    if self.arg_names is not None:
+      return self.arg_names
+    return ("",) * expected_count
+
+  def assert_arg_names(self, expected_count: int):
+    assert self.arg_names is None or len(self.arg_names) == expected_count, (
+        expected_count, self)
+
+  def filter_arg_names(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
+    """Keep only the arg_names for which `keep` is True."""
+    if self.arg_names is None:
+      return None
+    return tuple(v for v, b in zip(self.safe_arg_names(len(keep)), keep) if b)
+
+  def safe_result_paths(self, expected_count: int) -> tuple[str, ...]:
+    """Get the result paths with a safety check. Empty paths mean unknown."""
+    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
+    self.assert_result_paths(expected_count)
+    if self.result_paths is not None:
+      return self.result_paths
+
+    return ("",) * expected_count
+
+  def assert_result_paths(self, expected_count: int):
+    if self.result_paths is None:
+      return
+    assert isinstance(self.result_paths, tuple), self
+    assert len(self.result_paths) == expected_count, (expected_count, self)
+
+  def filter_result_paths(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
+    """Keep only the result_paths for which `keep` is True."""
+    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
+    if self.result_paths is None: return None
+    return tuple(v for v, b in zip(self.result_paths, keep) if b)
+
+  def with_unknown_names(self) -> DebugInfo:
+    return self._replace(arg_names=None, result_paths=None)
+
+
+_re_func_src_info = re.compile(r"([^ ]+)( at (.+):(\d+))?$")
+
+def _missing_debug_info(for_what: str) -> DebugInfo:
+  warnings.warn(
+      f"{for_what} is missing a DebugInfo object. "
+      "This behavior is deprecated, use api_util.debug_info() to "
+      "construct a proper DebugInfo object and propagate it to this function. "
+      "See https://github.com/jax-ml/jax/issues/26480 for more details.",
+      DeprecationWarning, stacklevel=2)
+  return DebugInfo("missing_debug_info", "<missing_debug_info>", None, None)
+
+# We replace <flat index 0> with 0
+_re_clean_keystr_arg_names = re.compile(r"<flat index ([^>]+)>")
+def _clean_keystr_arg_names(k: KeyPath) -> str:
+  res = keystr(k)
+  return _re_clean_keystr_arg_names.sub(r"\1", res)
 
 class Jaxpr:
   __slots__ = [
@@ -218,7 +344,7 @@ class Jaxpr:
     self._eqns = list(eqns)
     self._effects = effects
     # TODO(https://github.com/jax-ml/jax/issues/26480)
-    debug_info = debug_info or lu._missing_debug_info("core.Jaxpr")
+    debug_info = debug_info or _missing_debug_info("core.Jaxpr")
     debug_info = debug_info.resolve_result_paths()
     if constvars and not self._consts:
       # Constvars without attached values are plain leading invars.
@@ -574,23 +700,50 @@ def is_literalable(x: Any) -> bool:
       return not np.ndim(x)
   return False
 
-def is_hoistable(val: Any) -> bool:
-  return (not isinstance(val, Tracer) and
-          np.ndim(val) > 0 and
-          getattr(val, "nbytes", 4) > config.embedded_constants_max_bytes.value)
+def _find_first_use_loc(jaxpr: Jaxpr, var: Var) -> str | None:
+  for eqn in jaxpr.eqns:
+    if var in eqn.invars:
+      loc = source_info_util.summarize(eqn.source_info)
+      if loc:
+        return loc
+      break
+  if jaxpr.debug_info and jaxpr.debug_info.func_src_info:
+    return jaxpr.debug_info.func_src_info
+  return None
 
-@partial(weakref_lru_cache, trace_context_in_key=False)
+def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
+  if isinstance(val, Tracer) or np.ndim(val) == 0:
+    return False
+  nbytes = getattr(val, "nbytes", 4)
+  max_allowed = config.allowed_constants_max_bytes.value
+  if max_allowed >= 0 and nbytes > max_allowed:
+    loc = _find_first_use_loc(jaxpr, var)
+    loc_msg = f" First used at:\n  {loc}" if loc is not None else ""
+    raise ValueError(
+        f"Constant of size {nbytes} bytes ({pprint_bytes(nbytes)}) exceeds "
+        f"jax_allowed_constants_max_bytes limit of {max_allowed} bytes ({pprint_bytes(max_allowed)})."
+        f"{loc_msg}"
+    )
+  max_embedded = config.embedded_constants_max_bytes.value
+  if max_embedded < 0:
+    return False
+  return nbytes > max_embedded
+
+@partial(weakref_lru_cache,
+         trace_context_in_key=(
+             lambda: (config.embedded_constants_max_bytes.value,
+                      config.allowed_constants_max_bytes.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
-  # The non-scalar constants in jaxpr.consts, in the entire Jaxpr,
-  # uniquified by id. These will be hoisted as const arguments to the functions
-  # in which they appear.
+  # The non-scalar constants in jaxpr.consts, to be hoisted as const arguments
+  # in the entire Jaxpr, uniquified by id.
   # See https://docs.jax.dev/en/latest/internals/constants.html
-  if not config.use_simplified_jaxpr_constants.value:
+  if (config.embedded_constants_max_bytes.value < 0 and
+      config.allowed_constants_max_bytes.value < 0):
     return []
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
 
   for c, var in zip(jaxpr.consts, jaxpr.constvars):
-    if is_hoistable(c):
+    if is_hoistable(c, var, jaxpr):
       consts_by_id[id(c)] = (c, var.aval)
 
   for eqn in jaxpr.eqns:
@@ -756,8 +909,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
 
   env: dict[Var, Any] = {}
   foreach(write, jaxpr.all_invars, [*consts, *args])
-  lu = last_used(jaxpr)
-  for eqn in jaxpr.eqns:
+  for eqn, dead in zip(jaxpr.eqns, dead_vars(jaxpr)):
     bind_params = eqn.primitive.get_bind_params(eqn.params)
     name_stack = source_info_util.current_name_stack() + eqn.source_info.name_stack
     traceback = eqn.source_info.traceback if propagate_source_info else None
@@ -768,7 +920,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
       foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    clean_up_dead_vars(eqn, env, lu)
+    for v in dead: del env[v]
   return map(read, jaxpr.outvars)
 
 def check_avals_context_mesh(avals, prim_name):
@@ -1870,7 +2022,7 @@ def valid_jaxtype(x) -> bool:
   except TypeError:
     return False
   else:
-    if hasattr(aval, "dtype") and aval.dtype == dtypes.string_dtype:
+    if hasattr(aval, "dtype") and dtypes.is_string_or_bytes_dtype(aval.dtype):
       return False
     else:
       return True
@@ -2519,7 +2671,7 @@ class ShapedArray(AbstractValue):
         self.shape, dtype, self.weak_type, sharding, ct_mat, self.memory_space,
         self.layout)
 
-  def _len(self, ignored_tracer):
+  def _len(self, ignored_tracer, /):
     try:
       return self.shape[0]
     except IndexError as err:
@@ -2829,7 +2981,7 @@ class bint(dtypes.ExtendedDType):
   bound: int
 
   @property
-  def type(self) -> type:
+  def type(self) -> builtins.type:
     return dtypes.extended
 
   @property
@@ -2912,8 +3064,28 @@ class InternalMutableArrayEffect(effects.Effect):
 array_ref_effect = internal_mutable_array_effect = InternalMutableArrayEffect()
 effects.control_flow_allowed_effects.add_type(InternalMutableArrayEffect)
 effects.remat_allowed_effects.add_type(InternalMutableArrayEffect)
-def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
-            pin: bool = False):
+@dataclass(frozen=True)
+class RefKind:
+  grad: bool = True
+  reread: bool = False
+
+  def __repr__(self) -> str:
+    args = ([*([] if self.grad else ['grad=False']),
+             *(['reread=True'] if self.reread else [])])
+    return f"RefKind({', '.join(args)})"
+
+def _normalize_ref_kind(kind: Any) -> RefKind:
+  if kind is None:
+    return RefKind()
+  if isinstance(kind, RefKind):
+    return kind
+  if kind == 'no_grad_no_remat':
+    return RefKind(grad=False)
+  raise ValueError(f"Unsupported Ref kind: {kind!r}")
+
+def new_ref(init_val: Any, *, memory_space: Any = None,
+            grad: bool | None = None, reread: bool | None = None,
+            pin: bool = False, kind: Any = None):
   """Create a mutable array reference with initial value ``init_val``.
 
   For more discussion, see the `Ref guide`_.
@@ -2922,16 +3094,28 @@ def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
     init_val: A :class:`jax.Array` representing the initial state
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
-    kind: An optional string indicating the mutation semantics under
-      rematerialization.
+    grad: If False, the Ref carries no derivatives (operations on it stop
+      gradients and no tangent Ref is allocated). Defaults to True.
+    reread: If True, promises nothing writes the Ref during or between a
+      rematted computation's forward and backward passes, allowing ``jax.remat``
+      to re-read the live Ref instead of saving an entry snapshot. Defaults to
+      False.
     pin: Whether to lower the ref to a pinned buffer in HLO.
+    kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
+      ``grad=False``. Cannot be passed together with ``grad`` or ``reread``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
 
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
-  return ref_p.bind(init_val, memory_space=memory_space, kind=kind, pin=pin)
+  if kind is not None:
+    if grad is not None or reread is not None:
+      raise ValueError("Cannot pass `kind` together with `grad` or `reread`.")
+    ref_kind = _normalize_ref_kind(kind)
+  else:
+    ref_kind = RefKind(True if grad is None else bool(grad), bool(reread))
+  return ref_p.bind(init_val, memory_space=memory_space, kind=ref_kind, pin=pin)
 ref_p = Primitive('new_ref')
 ref_p.is_effectful = lambda params: True
 ref_p.ref_primitive = True
@@ -2941,8 +3125,10 @@ ref_p.is_high = lambda aval, *, memory_space, kind, pin: aval.is_high
 def _ref_to_lojax(init_val, *, memory_space, kind, pin):
   from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   val_ty = typeof(init_val)
-  hival_of_refs = val_ty.raise_val(*map(new_ref, val_ty.lower_val(init_val)))
-  return Ref(AbstractRef(val_ty), hival_of_refs)
+  mk = partial(ref_p.bind, memory_space=memory_space, kind=kind, pin=pin)
+  hival_of_refs = val_ty.raise_val(*map(mk, val_ty.lower_val(init_val)))
+  return Ref(AbstractRef(val_ty, memory_space=memory_space, kind=kind),
+             hival_of_refs)
 ref_p.to_lojax = _ref_to_lojax
 
 @ref_p.def_effectful_abstract_eval
@@ -3426,6 +3612,21 @@ def dim_constant(ct: int):
 
 def dim_value_aval() -> AbstractValue:
   return ShapedArray((), dim_value_dtype(), weak_type=True, sharding=None)
+
+# ------------------- Partitioning -------------------
+
+@dataclass(frozen=True, slots=True)
+class PartitioningRule:
+  in_collective: Callable | None = None
+  out_collective: Callable | None = None
+  per_shard_params: dict[str, Any] | None = None
+  # If False, the operands after in_collective are already the local results.
+  bind_prim: bool = True
+
+collective_rules: dict[Primitive, Callable[..., PartitioningRule | None]] = {}
+decompose_partition_rules: dict[Primitive, Callable[..., Any]] = {}
+noop_partition_primitives: set[Primitive] = set()
+
 
 # ------------------- Call -------------------
 
@@ -4431,23 +4632,12 @@ def pp_effect(effect: Effect, context: JaxprPpContext) -> pp.Doc:
 
 # ------------------- Jaxpr util -------------------
 
-def last_used(jaxpr: Jaxpr) -> dict[Var, JaxprEqn | None]:
-  """Returns a mapping from every var in jaxpr to what equation uses it last."""
-  last_used: dict[Var, JaxprEqn | None] = {
-      v: None for v in jaxpr.outvars if not isinstance(v, Literal)}
-  for eqn in reversed(jaxpr.eqns):
-    for v in eqn.invars:
-      if not isinstance(v, Literal) and v not in last_used:
-        last_used[v] = eqn
-  return last_used
-
-def clean_up_dead_vars(eqn: JaxprEqn, env: dict[Var, Any],
-                       last_used: dict[Var, JaxprEqn | None]):
-  """Remove all eqn.invars from env if eqn is the last time they were used."""
-  for v in {v for v in eqn.invars if not isinstance(v, Literal)}:
-    if last_used[v] is eqn:
-      # Delete ref to variable when it is no longer needed by next equations.
-      del env[v]
+def dead_vars(jaxpr: Jaxpr) -> list[list[Var]]:
+  """For each eqn in jaxpr, the invars for which that eqn is the last use."""
+  seen = {v for v in jaxpr.outvars if isinstance(v, Var)}
+  return [[v for v in eqn.invars
+           if isinstance(v, Var) and v not in seen and not seen.add(v)]
+          for eqn in reversed(jaxpr.eqns)][::-1]
 
 # Used in shard_map and reshard for converting avals
 shard_aval_handlers = {}

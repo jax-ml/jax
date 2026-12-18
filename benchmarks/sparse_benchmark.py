@@ -39,17 +39,17 @@ def _sparse_fromdense(
   mat = jnp.zeros(shape).at[indices].set(data)
 
   f = sparse.BCSR.fromdense if bcsr else sparse.BCOO.fromdense
-  if compile or jit:
-    # Note: nse must be specified for JIT.
-    f = jax.jit(partial(f, nse=nse))
-
   if compile:
+    # Note: nse must be specified for JIT.
+    f_jit = jax.jit(partial(f, nse=nse))
     while state:
       state.pause_timing()
       jax.clear_caches()
       state.resume_timing()
-      f.lower(mat).compile()
+      f_jit.lower(mat).compile()
   else:
+    if jit:
+      f = jax.jit(partial(f, nse=nse))
     f(mat).block_until_ready()
     while state:
       f(mat).block_until_ready()
@@ -74,16 +74,16 @@ def _sparse_todense(
     mat = sparse.BCSR.from_bcoo(mat)
 
   f = lambda mat: mat.todense()
-  if jit or compile:
-    f = jax.jit(f)
-
   if compile:
+    f_jit = jax.jit(f)
     while state:
       state.pause_timing()
       jax.clear_caches()
       state.resume_timing()
-      f.lower(mat).compile()
+      f_jit.lower(mat).compile()
   else:
+    if jit:
+      f = jax.jit(f)
     f(mat).block_until_ready()
     while state:
       f(mat).block_until_ready()
@@ -112,16 +112,16 @@ def _sparse_matvec(
   vec = jax.random.uniform(key, shape=(shape[1],), dtype=jnp.float32)
 
   f = lambda mat, vec: mat @ vec
-  if jit or compile:
-    f = jax.jit(f)
-
   if compile:
+    f_jit = jax.jit(f)
     while state:
       state.pause_timing()
       jax.clear_caches()
       state.resume_timing()
-      f.lower(mat, vec).compile()
+      f_jit.lower(mat, vec).compile()
   else:
+    if jit:
+      f = jax.jit(f)
     f(mat, vec).block_until_ready()
     while state:
       f(mat, vec).block_until_ready()

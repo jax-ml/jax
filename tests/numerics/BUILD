@@ -186,7 +186,7 @@ jax_multiplatform_test(
         "cpu": ["cpu:4"],
     },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 6,
+    shard_count = 8,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -210,6 +210,29 @@ jax_multiplatform_test(
         "absl/testing",
         "mpmath",
         "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "truncnorm_test",
+    srcs = ["truncnorm_test.py"],
+    backend_tags = {
+        "cpu": [
+            "cpu:4",
+            "noasan",  # Times out.
+            "notsan",  # Times out.
+        ],
+        "gpu": ["noasan"],  # Times out.
+    },
+    disable_configs = DISABLED_CONFIGS,
+    shard_count = 19,
+    deps = [
+        ":numerics_test_util",
+    ] + py_deps([
+        "absl/testing",
+        "mpmath",
+        "numpy",
+        "scipy",
     ]),
 )
 

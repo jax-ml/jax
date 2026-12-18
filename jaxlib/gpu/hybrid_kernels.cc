@@ -42,6 +42,13 @@ limitations under the License.
 #include "jaxlib/gpu/vendor.h"
 #include "xla/ffi/api/ffi.h"
 
+// Forwarded from MAGMA at global scope to match magma_types.h.
+struct magma_queue;
+typedef enum {
+  MagmaNoVec = 301,
+  MagmaVec = 302,
+} magma_vec_t;
+
 namespace jax {
 namespace JAX_GPU_NAMESPACE {
 
@@ -74,12 +81,6 @@ class HostBuffer {
   std::unique_ptr<T[]> data_;
   std::size_t size_;
 };
-
-// Forwarded from MAGMA for use as an input parameter.
-typedef enum {
-  MagmaNoVec = 301,
-  MagmaVec = 302,
-} magma_vec_t;
 
 // Compile time lookup of MAGMA function names depending on the data type.
 template <ffi::DataType DataType>
@@ -142,7 +143,7 @@ MagmaLookup::~MagmaLookup() {
   if (initialized_) {
     void* magma_finalize = dlsym(handle_, "magma_finalize");
     if (magma_finalize != nullptr) {
-      reinterpret_cast<void (*)()>(magma_finalize)();
+      reinterpret_cast<int32_t (*)()>(magma_finalize)();
     }
   }
   if (handle_ != nullptr) {
@@ -192,7 +193,7 @@ absl::Status MagmaLookup::Initialize() {
       failed_ = true;
       return maybe_magma_init.status();
     }
-    reinterpret_cast<void (*)()>(maybe_magma_init.value())();
+    reinterpret_cast<int32_t (*)()>(maybe_magma_init.value())();
     initialized_ = true;
   }
   return absl::OkStatus();
@@ -291,28 +292,30 @@ class PivotingQrFactorizationHost {
       IntType info_v;
       if constexpr (std::is_same_v<IntType, int32_t>) {
         if constexpr (is_complex_dtype) {
-          PivotingQrFactorization<DataType, IntType>::fn(
-              &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
-              tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
-              &info_v);
+          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
+                       x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
+                       tau_host.get() + i * min_dim, work.get(), &lwork,
+                       rwork.get(), &info_v);
         } else {
-          PivotingQrFactorization<DataType, IntType>::fn(
-              &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
-              tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
+          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
+                       x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
+                       tau_host.get() + i * min_dim, work.get(), &lwork,
+                       &info_v);
         }
       } else {
         for (int64_t j = 0; j < n; ++j) {
           jpvt_tmp[j] = static_cast<IntType>(jpvt_host.get()[i * n + j]);
         }
         if constexpr (is_complex_dtype) {
-          PivotingQrFactorization<DataType, IntType>::fn(
-              &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
-              tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
-              &info_v);
+          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
+                       x_host.get() + i * m * n, &m, jpvt_tmp.get(),
+                       tau_host.get() + i * min_dim, work.get(), &lwork,
+                       rwork.get(), &info_v);
         } else {
-          PivotingQrFactorization<DataType, IntType>::fn(
-              &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
-              tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
+          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
+                       x_host.get() + i * m * n, &m, jpvt_tmp.get(),
+                       tau_host.get() + i * min_dim, work.get(), &lwork,
+                       &info_v);
         }
         for (int64_t j = 0; j < n; ++j) {
           jpvt_host.get()[i * n + j] = static_cast<int32_t>(jpvt_tmp[j]);
@@ -420,10 +423,10 @@ class PivotingQrFactorizationMagma {
 
     auto maybe_expert_ptr = FindMagmaSymbol(MagmaGeqp3<DataType>::expert_name);
     if (!maybe_expert_ptr.ok()) return maybe_expert_ptr.status();
-    using ExpertFn = int32_t(int32_t m, int32_t n, ValueType* dA, int32_t ldda,
-                             int32_t* jpvt, ValueType* tau, void* host_work,
-                             int32_t* lwork_host, void* device_work,
-                             int32_t* lwork_device, int32_t* info, void* queue);
+    using ExpertFn = int32_t(
+        int32_t m, int32_t n, ValueType* dA, int32_t ldda, int32_t* jpvt,
+        ValueType* tau, void* host_work, int32_t* lwork_host, void* device_work,
+        int32_t* lwork_device, int32_t* info, magma_queue* queue);
     auto* expert_fn = reinterpret_cast<ExpertFn*>(*maybe_expert_ptr);
 
     int32_t lwork_host = -1;
@@ -558,9 +561,9 @@ class EigRealHost {
 
   void compute(Real* x, Real* wr, Real* wi, Real* vl, Real* vr, Real* work,
                IntType lwork, IntType* info) {
-    EigenvalueDecomposition<DataType, IntType>::fn(&jobvl_, &jobvr_, &n_, x,
-                                                   &n_, wr, wi, vl, &n_, vr,
-                                                   &n_, work, &lwork, info);
+    CallLapackFn(EigenvalueDecomposition<DataType, IntType>::fn, &jobvl_,
+                 &jobvr_, &n_, x, &n_, wr, wi, vl, &n_, vr, &n_, work, &lwork,
+                 info);
   }
 
  private:
@@ -797,9 +800,9 @@ class EigCompHost {
 
   void compute(Complex* x, Complex* w, Complex* vl, Complex* vr, Complex* work,
                IntType lwork, Real* rwork, IntType* info) {
-    EigenvalueDecompositionComplex<DataType, IntType>::fn(
-        &jobvl_, &jobvr_, &n_, x, &n_, w, vl, &n_, vr, &n_, work, &lwork, rwork,
-        info);
+    CallLapackFn(EigenvalueDecompositionComplex<DataType, IntType>::fn, &jobvl_,
+                 &jobvr_, &n_, x, &n_, w, vl, &n_, vr, &n_, work, &lwork, rwork,
+                 info);
   }
 
  private:

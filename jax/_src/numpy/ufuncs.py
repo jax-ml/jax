@@ -2911,8 +2911,8 @@ def log10(x: ArrayLike, /) -> Array:
     [-2. -1.  0.  1.  2.  3.]
   """
   x, = promote_args_inexact("log10", x)
-  one_over_log10 = np.array(0.4342944819032518,  # exact value of 1 / log(10)
-                            dtype=dtypes.finfo(x.dtype).dtype)
+  one_over_log10 = lax._const(dtypes.finfo(x.dtype).dtype,
+                              0.4342944819032518)  # exact value of 1 / log(10)
   if dtypes.issubdtype(x.dtype, np.complexfloating):
     r = lax.log(x)
     re = lax.real(r)
@@ -3588,7 +3588,11 @@ def conjugate(x: ArrayLike, /) -> Array:
     Array([2.+1.j, 3.-5.j, 7.-0.j], dtype=complex64)
   """
   x = ensure_arraylike("conjugate", x)
-  return lax.conj(x) if np.iscomplexobj(x) else lax.asarray(x)
+  return (
+      lax.conj(x)
+      if dtypes.issubdtype(dtypes.dtype(x), np.complexfloating)
+      else lax.asarray(x)
+  )
 
 
 @export
@@ -3626,7 +3630,11 @@ def imag(val: ArrayLike, /) -> Array:
     Array([ 3., -1.,  0.], dtype=float32)
   """
   val = ensure_arraylike("imag", val)
-  return lax.imag(val) if np.iscomplexobj(val) else lax.full_like(val, 0)
+  return (
+      lax.imag(val)
+      if dtypes.issubdtype(dtypes.dtype(val), np.complexfloating)
+      else lax.full_like(val, 0)
+  )
 
 
 @export
@@ -3658,7 +3666,11 @@ def real(val: ArrayLike, /) -> Array:
     Array([ 3.,  4., -0.], dtype=float32)
   """
   val = ensure_arraylike("real", val)
-  return lax.real(val) if np.iscomplexobj(val) else lax.asarray(val)
+  return (
+      lax.real(val)
+      if dtypes.issubdtype(dtypes.dtype(val), np.complexfloating)
+      else lax.asarray(val)
+  )
 
 
 @export

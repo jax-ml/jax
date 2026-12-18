@@ -22,7 +22,6 @@ import opt_einsum
 from jax._src import api
 from jax._src import core
 from jax._src import dtypes
-from jax._src import reduction_order as reduction_order_lib
 from jax._src.export import shape_poly
 from jax._src.lax import lax
 from jax._src.numpy import util
@@ -321,7 +320,6 @@ def einsum(
         "`out_sharding` argument of `einsum` only supports NamedSharding"
         " instances.")
 
-  reduction_order = reduction_order_lib.normalize_order(reduction_order)
   jit_einsum = api.jit(_einsum, static_argnums=(1, 2, 3, 4, 5, 6), inline=api.Inline.JAX_EARLY)
   if spec is not None:
     jit_einsum = api.named_call(jit_einsum, name=spec)
@@ -462,7 +460,7 @@ def _einsum(
     if reduction_order is not None:
       return lax.reduce_sum(x, axes, out_sharding=out_s, reduction_order=reduction_order)
     return lax.reduce(
-        x, np.array(0, x.dtype), lax.add if x.dtype != bool else lax.bitwise_or,
+        x, lax._const(x, 0), lax.add if x.dtype != bool else lax.bitwise_or,
         axes, out_s)
 
   def sum_uniques(operand, names, uniques, out_s=None):
@@ -493,8 +491,12 @@ def _einsum(
     sqez_axes, keep_axes = partition_list(keep, list(range(operand.ndim)))
     return lax.squeeze(operand, sqez_axes), "".join(names[i] for i in keep_axes)
 
-  if reduction_order is not None and len(contractions) != 1:
-    raise ValueError("einsum with reduction_order= requires a single reduction or contraction")
+  def _check_single_ro(bad: Any) -> None:
+    if reduction_order is not None and bad:
+      raise ValueError(
+          "einsum with reduction_order= requires a single reduction or contraction")
+
+  _check_single_ro(len(contractions) != 1)
   for operand_indices, contracted_names_set, einstr in contractions:
     contracted_names = sorted(contracted_names_set)
     input_str, result_names = einstr.split('->')
@@ -508,8 +510,7 @@ def _einsum(
       counts = collections.Counter(names)
       # sum out unique contracted indices with a single reduce-sum
       uniques = [name for name in contracted_names if counts[name] == 1]
-      if reduction_order is not None and (not uniques or any(c > 1 for c in counts.values())):
-        raise ValueError("einsum with reduction_order= requires a single reduction or contraction")
+      _check_single_ro(not uniques or any(c > 1 for c in counts.values()))
       operand, names = sum_uniques(operand, names, uniques, out_sharding)
       # for every repeated index, do a contraction against an identity matrix
       operand, names = sum_repeats(operand, names, counts, result_names,
@@ -535,9 +536,8 @@ def _einsum(
                      if lhs_counts[name] == 1 and rhs_counts[name] == 0]
       rhs_uniques = [name for name in contracted_names
                      if rhs_counts[name] == 1 and lhs_counts[name] == 0]
-      if reduction_order is not None and (lhs_uniques or rhs_uniques or any(
-          c > 1 for c in (*lhs_counts.values(), *rhs_counts.values()))):
-        raise ValueError("einsum with reduction_order= requires a single reduction or contraction")
+      _check_single_ro(lhs_uniques or rhs_uniques or any(
+          c > 1 for c in (*lhs_counts.values(), *rhs_counts.values())))
       lhs, lhs_names = sum_uniques(lhs, lhs_names, lhs_uniques)
       rhs, rhs_names = sum_uniques(rhs, rhs_names, rhs_uniques)
 
@@ -549,8 +549,7 @@ def _einsum(
 
       lhs_or_rhs_names = set(lhs_names) | set(rhs_names)
       contracted_names = [x for x in contracted_names if x in lhs_or_rhs_names]
-      if reduction_order is not None and not contracted_names:
-        raise ValueError("einsum with reduction_order= requires a single reduction or contraction")
+      _check_single_ro(not contracted_names)
       lhs_and_rhs_names = set(lhs_names) & set(rhs_names)
       batch_names = [x for x in result_names if x in lhs_and_rhs_names]
 
@@ -559,10 +558,11 @@ def _einsum(
 
       # NOTE(mattjj): this can fail non-deterministically in python3, maybe
       # due to opt_einsum
-      assert all(
+      if not all(
         name in lhs_names and name in rhs_names and
         lhs.shape[lhs_names.index(name)] == rhs.shape[rhs_names.index(name)]
-        for name in contracted_names), (
+        for name in contracted_names):
+        raise ValueError(
           "Incompatible reduction dimensions: "
           f"lhs.shape={lhs.shape} lhs_names={lhs_names} "
           f"rhs.shape={rhs.shape} rhs_names={rhs_names}")

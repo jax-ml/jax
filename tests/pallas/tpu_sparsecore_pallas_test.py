@@ -26,16 +26,16 @@ import hypothesis as hp
 import hypothesis.strategies as hps
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic import sc_core
 from jax._src.pallas.mosaic import tpu_info
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import numpy as np
 
 
@@ -316,6 +316,112 @@ class DebugPrintTest(PallasSCTest):
     self.assertIn("Single float, data: f32[1]", get_output())
     self.assertIn(str(debug_float), get_output())
     self.assertIn("No values", get_output())
+
+  @parameterized.product(dtype=[jnp.int32, jnp.float32])
+  def test_vector_subcore_multi_vreg_and_unaligned(self, dtype):
+    if jtu.is_device_tpu(8, "i"):
+      self.skipTest("TODO(b/535267274): Fix logger.")
+    nl = self.num_lanes
+    x_1d = jnp.arange(4 * nl, dtype=dtype)
+    x_2d = jnp.arange(3 * (2 * nl + 3), dtype=dtype).reshape(3, 2 * nl + 3)
+
+    @self.vector_subcore_kernel(out_shape=x_1d)
+    def kernel(x_1d_ref, x_2d_ref, o_ref):
+      v_1d = x_1d_ref[...] + 10
+      pl.debug_print("Multi-vreg 1D", v_1d)
+      pl.debug_print("Sliced unaligned 1D", v_1d[3 : 2 * nl - 1])
+      pl.debug_print("Multi-vreg mask", v_1d < 15)
+      v_2d = x_2d_ref[...] + 100
+      pl.debug_print("Multi-vreg unaligned 2D", v_2d)
+      pl.debug_print("Sliced unaligned 2D", v_2d[1:, 2 : nl + 5])
+      o_ref[...] = v_1d
+
+    compiled_kernel = jax.jit(kernel)
+    with jtu.capture_stderr() as get_output:
+      jax.block_until_ready(compiled_kernel(x_1d, x_2d))
+    output = get_output()
+    dtype_str = "s32" if dtype == jnp.int32 else "f32"
+    self.assertIn(f"Multi-vreg 1D, data: {dtype_str}[{4 * nl}]", output)
+    self.assertIn(", ".join(map(str, range(10, 10 + 4 * nl))), output)
+    slice_len = 2 * nl - 4
+    self.assertIn(
+        f"Sliced unaligned 1D, data: {dtype_str}[{slice_len}]", output
+    )
+    self.assertIn(
+        "{" + ", ".join(map(str, range(13, 13 + slice_len))) + "}", output
+    )
+    self.assertIn(f"Multi-vreg mask, data: s32[{4 * nl}]", output)
+    expected_mask = [1] * 5 + [0] * (4 * nl - 5)
+    self.assertIn(", ".join(map(str, expected_mask)), output)
+    self.assertIn(
+        f"Multi-vreg unaligned 2D, data: {dtype_str}[3,{2 * nl + 3}]", output
+    )
+    for row in range(3):
+      start = 100 + row * (2 * nl + 3)
+      self.assertIn(
+          "{ " + ", ".join(map(str, range(start, start + 2 * nl + 3))) + " }",
+          output,
+      )
+    self.assertIn(
+        f"Sliced unaligned 2D, data: {dtype_str}[2,{nl + 3}]", output
+    )
+    for row in range(1, 3):
+      start = 100 + row * (2 * nl + 3) + 2
+      self.assertIn(
+          "{ " + ", ".join(map(str, range(start, start + nl + 3))) + " }",
+          output,
+      )
+
+  @parameterized.product(dtype=[jnp.int16, jnp.bfloat16, jnp.int8])
+  def test_vector_subcore_narrow_dtypes(self, dtype):
+    if jtu.is_device_tpu(8, "i"):
+      self.skipTest("TODO(b/535267274): Fix logger.")
+    nl = self.num_lanes
+    packing = 4 // jnp.dtype(dtype).itemsize
+    vreg_elems = nl * packing
+    np_1d = np.arange(2 * vreg_elems, dtype=np.int32) % 97
+    np_2d = (
+        np.arange(3 * 2 * vreg_elems, dtype=np.int32).reshape(3, 2 * vreg_elems)
+        % 97
+    )
+    x_1d = jnp.asarray(np_1d, dtype=dtype)
+    x_2d = jnp.asarray(np_2d, dtype=dtype)
+
+    @self.vector_subcore_kernel(out_shape=x_1d)
+    def kernel(x_1d_ref, x_2d_ref, o_ref):
+      v_1d = x_1d_ref[...]
+      pl.debug_print("Narrow 1D", v_1d)
+      pl.debug_print("Narrow 1D slice", v_1d[5 : vreg_elems + 7])
+      v_2d = x_2d_ref[...]
+      pl.debug_print("Narrow 2D", v_2d)
+      pl.debug_print("Narrow 2D slice", v_2d[1:, 6 : vreg_elems + 7])
+      o_ref[...] = v_1d
+
+    compiled_kernel = jax.jit(kernel)
+    with jtu.capture_stderr() as get_output:
+      jax.block_until_ready(compiled_kernel(x_1d, x_2d))
+    output = get_output()
+    dtype_str = {
+        jnp.int16: "s16",
+        jnp.bfloat16: "bf16",
+        jnp.int8: "s8",
+    }[dtype]
+    self.assertIn(f"Narrow 1D, data: {dtype_str}[{2 * vreg_elems}]", output)
+    self.assertIn("{" + ", ".join(map(str, np_1d)) + "}", output)
+    self.assertIn(
+        f"Narrow 1D slice, data: {dtype_str}[{vreg_elems + 2}]", output
+    )
+    self.assertIn(
+        "{" + ", ".join(map(str, np_1d[5 : vreg_elems + 7])) + "}", output
+    )
+    self.assertIn(f"Narrow 2D, data: {dtype_str}[3,{2 * vreg_elems}]", output)
+    for row in np_2d:
+      self.assertIn("{ " + ", ".join(map(str, row)) + " }", output)
+    self.assertIn(
+        f"Narrow 2D slice, data: {dtype_str}[2,{vreg_elems + 1}]", output
+    )
+    for row in np_2d[1:, 6 : vreg_elems + 7]:
+      self.assertIn("{ " + ", ".join(map(str, row)) + " }", output)
 
   def test_scalar_subcore(self):
     nl = self.num_lanes
@@ -1071,15 +1177,25 @@ class VectorSubcoreTest(PallasSCTest):
     with self.assertRaisesRegex(NotImplementedError, "must be in VMEM, got HBM"):
       kernel(x, indices)
 
-  def test_load_gather_1d(self):
+  @parameterized.parameters(False, True)
+  def test_load_gather_1d(self, use_core_memory_space):
     x = jnp.arange(self.num_lanes)
     indices = jax.random.permutation(
         jax.random.key(42), jnp.arange(self.num_lanes)
     )
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+    )
+    scratch = pltpu.VMEM.like(x)
+    if use_core_memory_space:
+      scratch = scratch @ mesh
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, indices_ref, o_ref):
-      o_ref[...] = plsc.load_gather(x_ref, [indices_ref[...]])
+    @self.vector_subcore_kernel(
+        out_shape=x, mesh=mesh, scratch_shapes=[scratch]
+    )
+    def kernel(x_ref, indices_ref, o_ref, scratch_ref):
+      scratch_ref[...] = x_ref[...]
+      o_ref[...] = plsc.load_gather(scratch_ref, [indices_ref[...]])
 
     np.testing.assert_array_equal(kernel(x, indices), x[indices])
 
@@ -1653,15 +1769,23 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       kernel_indivisible(x)
 
-  def test_iota(self):
-    key = jax.random.key(42)
-    x = jax.random.randint(key, [self.num_lanes], 0, 100)
+  @parameterized.product(
+      (
+          dict(shape=(64,), dimension=0),
+          dict(shape=(4, 64), dimension=0),
+          dict(shape=(4, 64), dimension=1),
+          dict(shape=(2, 3, 16), dimension=1),
+      ),
+      dtype=(jnp.int32, jnp.uint32),
+  )
+  def test_iota(self, shape, dimension, dtype):
+    @self.vector_subcore_kernel(out_shape=jax.ShapeDtypeStruct(shape, dtype))
+    def kernel(o_ref):
+      o_ref[...] = lax.broadcasted_iota(dtype, shape, dimension)
 
-    @self.vector_subcore_kernel(out_shape=x)
-    def kernel(x_ref, o_ref):
-      o_ref[...] = jnp.arange(self.num_lanes) + x_ref[...]
-
-    np.testing.assert_array_equal(kernel(x), x + np.arange(self.num_lanes))
+    np.testing.assert_array_equal(
+        kernel(), lax.broadcasted_iota(dtype, shape, dimension)
+    )
 
   def test_write_to_transformed_ref(self):
     x = jnp.arange(2 * self.num_lanes)
@@ -1766,8 +1890,14 @@ class VectorSubcoreTest(PallasSCTest):
     ):
       _ = kernel()
 
-  @parameterized.parameters("mixed", "all_zero", "all_one")
-  def test_ffs(self, case):
+  @parameterized.product(
+      case=["mixed", "all_zero", "all_one"],
+      needs_layout_passes=[False, True],
+  )
+  def test_ffs(self, case, needs_layout_passes):
+    if needs_layout_passes:
+      if not jtu.is_libtpu_at_least("0.0.55"):
+        self.skipTest("Requires libtpu >= 0.0.55")
     nl = self.num_lanes
     if case == "mixed":
       data = [0, 0, 1] + [0] * (nl - 3)
@@ -1784,7 +1914,9 @@ class VectorSubcoreTest(PallasSCTest):
 
     @self.vector_subcore_kernel(
         out_shape=x,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
     )
     def kernel(x_ref, o_ref):
       mask = x_ref[...] == 1
@@ -1792,6 +1924,48 @@ class VectorSubcoreTest(PallasSCTest):
       o_ref[...] = plsc.all_reduce_ffs(mask)
 
     np.testing.assert_array_equal(kernel(x), np.broadcast_to(expected, x.shape))
+
+  @parameterized.parameters(
+      (2, 0, 1),
+      (3, 0, 1),
+      (0, 5, 1),
+      (2, 3, 1),
+      (3, 3, 1),
+      (2, 0, 2),
+      (2, 2, 2),
+  )
+  def test_ffs_multi_vreg(self, num_vregs, remainder, reduce):
+    if not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("Requires libtpu >= 0.0.55")
+    size = num_vregs * self.num_lanes + remainder
+    out_size = size // reduce
+    in_block_size = math.ceil(size / self.num_lanes) * self.num_lanes
+    out_block_size = math.ceil(out_size / self.num_lanes) * self.num_lanes
+    rows = size + 1
+    r = np.arange(rows, dtype=np.int32)[:, None]
+    # Row i has its first set bit at i. The last row has no set bits within
+    # [:size] and expects size. Padding columns past size are set and must be
+    # ignored. E.g. for num_lanes=8, size=5 (in_block_size=8, rows=6):
+    #   [[1 1 1 1 1 | 1 1 1]   -> 0
+    #    [0 1 1 1 1 | 1 1 1]   -> 1
+    #    [0 0 1 1 1 | 1 1 1]   -> 2
+    #    [0 0 0 1 1 | 1 1 1]   -> 3
+    #    [0 0 0 0 1 | 1 1 1]   -> 4
+    #    [0 0 0 0 0 | 1 1 1]]  -> 5
+    data = (np.arange(in_block_size) >= r).astype(np.int32)
+    expected = np.broadcast_to(r, (rows, out_size))
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct((rows, out_block_size), jnp.int32),
+        grid=(rows,),
+        in_specs=[pl.BlockSpec((None, in_block_size), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((None, out_block_size), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[:out_size] = plsc.all_reduce_ffs(x_ref[:size] > 0, reduce=reduce)
+
+    np.testing.assert_array_equal(kernel(data)[:, :out_size], expected)
 
   def test_fetch_and_add(self):
     self.skip_if_tc_tiling("Needs a rewrite to support TC tiling")
@@ -2947,6 +3121,34 @@ class VectorSubcoreTest(PallasSCTest):
     )
 
   @parameterized.product(
+      (
+          dict(shape=(64,), slice_sizes=(16,), starts=(3,)),
+          dict(shape=(64,), slice_sizes=(16,), starts=(np.uint32(0xFFFFFFFF),)),
+          dict(shape=(4, 64), slice_sizes=(2, 64), starts=(1, 0)),
+          dict(shape=(4, 64), slice_sizes=(4, 16), starts=(0, 3)),
+          dict(shape=(4, 64), slice_sizes=(4, 1), starts=(0, 63)),
+          dict(shape=(4, 8, 64), slice_sizes=(2, 3, 16), starts=(1, -100, 100)),
+      ),
+      dtype=(jnp.int32, jnp.float32),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype):
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype)
+    )
+    def kernel(starts_ref, x_ref, out_ref):
+      s = starts_ref[...]
+      idx = tuple(pl.ds(s[i], size) for i, size in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    padded_starts = jnp.pad(starts, (0, self.num_lanes - len(starts)))
+    np.testing.assert_array_equal(
+        kernel(padded_starts, x), lax.dynamic_slice(x, starts, slice_sizes)
+    )
+
+  @parameterized.product(
       keys_dtype=[np.uint32, np.int32, np.float32],
       values_dtype=[np.int32, np.float32],
       use_mask=[False, True],
@@ -3414,7 +3616,7 @@ class ScalarSubcoreTest(PallasSCTest):
         memory_kind="pinned_host",
     )
 
-    @functools.partial(jax.jit, out_shardings=host_sharding)
+    @jax.jit(out_shardings=host_sharding)
     def foo(x):
       sc_mesh = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=1)
 
@@ -3528,8 +3730,15 @@ class PipelineTest(PallasSCTest):
     y = gather_emit(data, indices)
     np.testing.assert_array_equal(y, jnp.take(data, indices, axis=0))
 
-  @parameterized.product(kind=["ref", "array"])
-  def test_gather_via_indirect(self, kind):
+  @parameterized.parameters(
+      *(
+          dict(kind=k, buffer_count=b, num_steps=4)
+          for k, b in itertools.product(["ref", "array"], [2, 3])
+      ),
+      # Fewer grid steps than buffers.
+      dict(kind="ref", buffer_count=3, num_steps=1),
+  )
+  def test_gather_via_indirect(self, kind, buffer_count, num_steps):
     self.skip_if_tc_tiling()
     if plsc.get_sparse_core_info().num_cores < 2:
       self.skipTest("Test requires at least 2 SparseCores, but got "
@@ -3539,7 +3748,6 @@ class PipelineTest(PallasSCTest):
         core_axis_name="core", subcore_axis_name="subcore", num_cores=2
     )
     num_rows = 32
-    num_steps = 4
     x = jnp.arange(num_rows * self.num_lanes).reshape(num_rows, self.num_lanes)
     keys = jax.random.split(jax.random.key(42), num_steps)
     indices = jax.vmap(
@@ -3570,6 +3778,7 @@ class PipelineTest(PallasSCTest):
                       indices_ref.at[i] if kind == "ref" else indices_ref[i],
                       0,
                   ),
+                  pipeline_mode=pl.Buffered(buffer_count),
               ),
           ),
           out_specs=pl.BlockSpec(
@@ -3592,7 +3801,8 @@ class PipelineTest(PallasSCTest):
         kernel(x, indices), jnp.take(x, indices, axis=0)
     )
 
-  def test_explicit_sc_tiling_1d(self):
+  @parameterized.product(async_prefetch=[False, True])
+  def test_explicit_sc_tiling_1d(self, async_prefetch):
     self.skip_if_tc_tiling("The test uses SC tiling.")
 
     num_steps = 4
@@ -3606,19 +3816,29 @@ class PipelineTest(PallasSCTest):
     def kernel(x_hbm_ref, o_hbm_ref):
       spec = pl.BlockSpec((self.num_lanes,), lambda i: (i,))
 
-      @functools.partial(
-          pltpu.emit_pipeline,
+      def body(step, x_ref, o_ref):
+        del step  # Unused.
+        o_ref[...] = x_ref[...] + 1
+
+      kwargs = dict(
           grid=(num_steps,),
-          in_specs=spec,
           out_specs=spec,
           tiling=pltpu.Tiling.SPARSE_CORE,
           _explicit_indices=True,
       )
-      def pipeline(step, x_ref, o_ref):
-        del step  # Unused.
-        o_ref[...] = x_ref[...] + 1
-
-      pipeline(x_hbm_ref, o_hbm_ref)
+      if async_prefetch:
+        in_spec = pl.BlockSpec(
+            (self.num_lanes,),
+            lambda i: (i,),
+            pipeline_mode=pl.Buffered(buffer_count=2, prefetched_count=1),
+        )
+        pipeline, prefetch = pltpu.emit_pipeline_with_async_prefetch(
+            body, in_specs=[in_spec], **kwargs
+        )
+        allocations = prefetch(x_hbm_ref)
+        pipeline(x_hbm_ref, o_hbm_ref, allocations=allocations)
+      else:
+        pltpu.emit_pipeline(body, in_specs=spec, **kwargs)(x_hbm_ref, o_hbm_ref)
 
     np.testing.assert_array_equal(kernel(x), x + 1)
 
@@ -4042,13 +4262,17 @@ class LoweringCacheTest(jtu.JaxTestCase):
         kernel,
         mesh=scv_mesh,
         scratch_types=scratch,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=False, has_side_effects=True
+        ),
     )
     k_true = pl.kernel(
         kernel,
         mesh=scv_mesh,
         scratch_types=scratch,
-        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=True, has_side_effects=True
+        ),
     )
     with self.assertRaisesRegex(
         NotImplementedError,

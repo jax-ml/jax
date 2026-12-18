@@ -15,13 +15,13 @@
 import dataclasses
 import functools
 import itertools
+import jax.pallas as pl
+import jax.pallas.mosaic_gpu as plgpu
 import math
 import jax
 from jax import lax
 from jax._src import test_util as jtu  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-import jax.experimental.pallas as pl
-import jax.experimental.pallas.mosaic_gpu as plgpu
 from jax.experimental.pallas.ops.gpu import blackwell_matmul_mgpu
 from jax.experimental.pallas.ops.gpu import ragged_dot_mgpu
 import jax.numpy as jnp

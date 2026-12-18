@@ -81,9 +81,9 @@ def force_gpu_interpret_mode(params: InterpretGPUParams = InterpretGPUParams()):
 
   Args:
     params: an instance of :class:`InterpretGPUParams`.  Any call to
-      :func:`jax.experimental.pallas.mosaic_gpu.kernel`,
+      :func:`jax.pallas.mosaic_gpu.kernel`,
       :func:`jax.experimental.pallas.core_map`, or
-      :func:`jax.experimental.pallas.pallas_call` that is traced under this
+      :func:`jax.pallas.pallas_call` that is traced under this
       context manager will be run with ``interpret=params``.  When ``params``
       is not ``None``, this will cause those calls to run with GPU
       interpret mode.

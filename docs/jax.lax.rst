@@ -86,6 +86,7 @@ Operators
     div
     dot
     dot_general
+    dot_general_ext
     dynamic_index_in_dim
     dynamic_slice
     dynamic_slice_in_dim
@@ -303,6 +304,7 @@ Argument classes
 .. autoclass:: AccuracyMode
    :members:
    :undoc-members:
+.. autoclass:: BlockScaling
 .. autoclass:: ConvDimensionNumbers
 .. autoclass:: ConvGeneralDilatedDimensionNumbers
 .. autoclass:: DotAlgorithm
@@ -325,4 +327,5 @@ Argument classes
   :members:
   :member-order: bysource
 .. autoclass:: ScatterDimensionNumbers
+.. autoclass:: StructuredSparsity
 .. autoclass:: Tolerance

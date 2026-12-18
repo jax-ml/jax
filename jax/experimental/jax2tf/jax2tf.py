@@ -53,7 +53,7 @@ try:
   from tensorflow.python.compiler.xla.experimental import xla_sharding
 except ModuleNotFoundError:
   # This can be removed when TF 2.10 support is no longer needed.
-  from tensorflow.compiler.xla.experimental.xla_sharding import xla_sharding
+  from tensorflow.compiler.xla.experimental.xla_sharding import xla_sharding  # pyrefly: ignore[missing-import]
 from tensorflow.python.eager import context as tf_context
 
 NameStack = source_info_util.NameStack

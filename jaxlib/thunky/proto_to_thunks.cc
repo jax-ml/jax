@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "jaxlib/thunky/thunk_proto_util.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_proto_deserialization.h"
@@ -196,12 +197,17 @@ absl::StatusOr<ThunkSequence> LowerGpuExecutableProtoToThunkSequence(
     AssignThunkInfoRecursively(tp, make_thunk_info);
   }
 
-  return DeserializeThunkSequenceProto(
-      seq_proto, buffer_allocations,
-      /*hlo_module=*/nullptr,
-      gpu_compute_capability.IsRocm() ? "ROCM" : "CUDA",
-      gpu_compute_capability,
-      /*gpu_topology=*/std::nullopt);
+  const char* platform_name = "CUDA";
+  if (gpu_compute_capability.IsRocm()) {
+    platform_name = "ROCM";
+  } else if (gpu_compute_capability.IsOneAPI()) {
+    platform_name = "ONEAPI";
+  }
+
+  return DeserializeThunkSequenceProto(seq_proto, buffer_allocations,
+                                       /*hlo_module=*/nullptr, platform_name,
+                                       gpu_compute_capability,
+                                       /*gpu_topology=*/std::nullopt);
 }
 
 }  // namespace xla::gpu

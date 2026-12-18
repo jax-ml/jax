@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import gc
+import threading
 
 from absl.testing import absltest
 import jax
 from jax._src.lib import _jax
+from jax._src.lib import jaxlib_extension_version
 from jax._src import test_util as jtu
 from jax._src.lib import xla_client as xc
 
@@ -83,6 +85,75 @@ class DeviceTest(jtu.JaxTestCase):
     self.assertEqual(dl.process_indices, set())
     self.assertTrue(dl.is_fully_addressable)
     self.assertEqual(dl.addressable_device_list, dl)
+
+  @absltest.skipIf(
+      jaxlib_extension_version < 537,
+      'Requires jaxlib_extension_version >= 537',
+  )
+  def test_duck_typed_device_list_concurrent_process_indices(self):
+    entered = threading.Event()
+    proceed = threading.Event()
+    block = True
+
+    class FakeDevice:
+
+      def __init__(self, pid):
+        self.pid = pid
+
+      @property
+      def process_index(self):
+        nonlocal block
+        if self.pid == 1 and block:
+          block = False
+          entered.set()
+          proceed.wait()
+        return self.pid
+
+    dl = xc.DeviceList((FakeDevice(0), FakeDevice(1)))
+    t = threading.Thread(target=lambda: dl.process_indices)
+    t.start()
+    self.assertTrue(entered.wait(timeout=5.0))
+    try:
+      self.assertEqual(dl.process_indices, {0, 1})
+      self.assertFalse(dl.is_fully_addressable)
+    finally:
+      proceed.set()
+      t.join()
+
+  @jtu.ignore_warning(
+      category=RuntimeWarning,
+      message='nanobind: attempted to access an uninitialized instance',
+  )
+  def test_device_list_from_tuple(self):
+    devs = tuple(jax.devices())
+    dl = xc.DeviceList(devs)
+    self.assertEqual(tuple(dl), devs)
+
+    class TupleSubclass(tuple):
+      pass
+
+    dl_sub = xc.DeviceList(TupleSubclass(devs))
+    self.assertEqual(tuple(dl_sub), devs)
+
+    # Non-PyDevice elements (including None and duck-typed objects) fall back.
+    dl_none = xc.DeviceList((None,))
+    self.assertEqual(tuple(dl_none), (None,))
+
+    duck = object()
+    dl_mixed = xc.DeviceList((devs[0], duck))
+    self.assertEqual(tuple(dl_mixed), (devs[0], duck))
+
+    if jaxlib_extension_version >= 538:
+      uninit_dev = _jax.Device.__new__(_jax.Device)
+      dl_uninit = xc.DeviceList((uninit_dev,))
+      self.assertEqual(tuple(dl_uninit), (uninit_dev,))
+
+      class SubDevice(_jax.Device):
+        pass
+
+      uninit_sub = SubDevice.__new__(SubDevice)
+      dl_uninit_sub = xc.DeviceList((uninit_sub,))
+      self.assertEqual(tuple(dl_uninit_sub), (uninit_sub,))
 
 
 if __name__ == '__main__':

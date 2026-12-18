@@ -18,11 +18,11 @@ import functools
 from absl.testing import absltest
 
 import jax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 import numpy as np
 
 try:

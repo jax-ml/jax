@@ -21,11 +21,11 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import test_util as jtu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import fuser
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import fuser
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 jax.config.parse_flags_with_absl()
@@ -670,7 +670,7 @@ class FusibleMatmulTest(jtu.JaxTestCase):
 
     _fusible_matmul = functools.partial(fusible_matmul, impl=impl)
 
-    @functools.partial(jax.jit, **static_kwargs)
+    @jax.jit(**static_kwargs)
     def run_matmul(x, y, op):
       out_ref = jax.new_ref(jax.lax.empty((x.shape[0], y.shape[1]), x.dtype))
 

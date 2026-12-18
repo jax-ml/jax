@@ -297,18 +297,18 @@ _R = TypeVar("_R", covariant=True)
 @overload
 def weakref_lru_cache[**P, R](
     f: Callable[P, R], /, *, maxsize: int | None = 2048,
-    trace_context_in_key: bool = True, explain: Callable | None = None
+    trace_context_in_key: bool | Callable[[], Any] = True, explain: Callable | None = None
 ) -> WeakrefCachedFunc[P, R]: ...
 
 @overload
 def weakref_lru_cache(
     f: None = None, /, *, maxsize: int | None = 2048,
-    trace_context_in_key: bool = True, explain: Callable | None = None
+    trace_context_in_key: bool | Callable[[], Any] = True, explain: Callable | None = None
 ) -> Callable[[Callable[_P, _R]], WeakrefCachedFunc[_P, _R]]: ...
 
 def weakref_lru_cache[**P, R](
     f: Callable[P, R] | None = None, *, maxsize: int | None = 2048,
-    trace_context_in_key: bool = True, explain: Callable | None = None
+    trace_context_in_key: bool | Callable[[], Any] = True, explain: Callable | None = None
 ):
   """
   Least recently used cache decorator with weakref support.
@@ -324,8 +324,10 @@ def weakref_lru_cache[**P, R](
   return _weakref_lru_cache(f, **kwargs)
 
 def _weakref_lru_cache(f, maxsize, trace_context_in_key, explain):
+  context_fn = (trace_context_in_key if callable(trace_context_in_key) else
+                config.trace_context if trace_context_in_key else _ignore)
   cached_f = lib_weakref_lru_cache.weakref_lru_cache(
-      config.trace_context if trace_context_in_key else _ignore, f, maxsize,
+      context_fn, f, maxsize,
       explain = lambda: explain if config.explain_cache_misses.value else None)
   register_cache(cached_f, str(f))
   return cached_f

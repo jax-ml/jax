@@ -15,7 +15,6 @@
 load(
     "//jaxlib:jax.bzl",
     "py_library_providing_imports_info",
-    "pytype_library",
 )
 load("//jaxlib/oneapi:oneapi_rpath.bzl", "oneapi_cc_binary")
 
@@ -45,6 +44,7 @@ oneapi_cc_binary(
     linkshared = True,
     deps = [
         ":gpu_version_script.lds",
+        "//jaxlib/thunky:thunky_support",
         "@xla//xla/pjrt/c:pjrt_c_api_gpu",
         "@xla//xla/service:gpu_plugin",
         "@xla//xla/stream_executor:sycl_platform",
@@ -57,5 +57,6 @@ py_library_providing_imports_info(
         "__init__.py",
     ],
     data = [":pjrt_c_api_gpu_plugin.so"],
-    lib_rule = pytype_library,
+    strict_deps = False,
+    type_checking = True,
 )

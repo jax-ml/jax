@@ -29,6 +29,7 @@ from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import logging
+import re
 from typing import cast, Any
 
 import jax
@@ -37,6 +38,7 @@ from jax import dtypes
 from jax import numpy as jnp
 from jax import tree_util
 from jax._src import ad_util
+from jax._src import config
 from jax._src import core
 from jax._src import effects
 from jax._src import literals
@@ -44,6 +46,7 @@ from jax._src import util
 from jax._src.interpreters import mlir
 from jax._src.lib import _jax
 from jax._src.lib.mlir import ir
+from jax._src.lib.mlir import passmanager as pm
 from jax._src.lib.mlir.dialects import func as func_dialect
 from jax._src.lib.mlir.dialects import hlo
 from jax.experimental import roofline
@@ -64,6 +67,15 @@ TfVal = jax2tf_internal.TfVal
 # and CPU at the moment, and only for Array). For CPU we don't need
 # DLPack, if we are careful.
 _DLPACK_PLATFORMS = ("gpu",)
+
+# Any `_<digits>`, `.<digits>` or `-<digits>` run. This covers TF's
+# process-global `ops.uid()` counters and load-time counters wherever they
+# appear, including after XLA's `NameUniquer` rewrites a leading `__` to `a_`.
+_DIGIT_RUN_RE = re.compile(r"[_.-]\d+")
+# XLA/Shardy matches functions containing these substrings by name (even when
+# TF/XLA round-tripping prepends scopes), so they keep their names.
+_PRESERVED_FUNC_SUBSTRINGS = ("xla.sdy.", "shmap_body")
+_MAIN_FUNC_NAME = "main"
 
 class UnspecifiedOutputShapeDtype:
   pass
@@ -511,6 +523,49 @@ def _mlir_type_to_numpy_dtype(type: ir.Type) -> np.dtype:
     raise TypeError(f"Unsupported MLIR type for NumPy conversion: {type}")
 
 
+def _canonicalize_symbol_names(module: ir.Module) -> None:
+  """Renames the private functions of `module` without TF's counters.
+
+  TF names generated functions with a process-global counter (e.g.
+  `while_cond_1686285`, from `ops.uid()`), so the same TF function lowers to
+  different symbol names in different processes, which changes the JAX
+  persistent compilation cache key. Each renamed function drops all digit runs
+  from its name (scope digits such as auto-numbered Keras layer scopes can
+  also come from process-global counters) and gets its position among the
+  renamed functions as a suffix (e.g. `layer_1_while_cond_1686285_const_0__.3`
+  -> `layer_while_cond_const____0__`), so the names depend only on the module
+  and keep a readable stem.
+
+  Args:
+    module: The module to rename in place. It must contain a `main` function.
+  """
+  pm.PassManager.parse("builtin.module(symbol-dce)").run(module.operation)
+  funcs = [
+      op
+      for op in module.body.operations
+      if isinstance(op, func_dialect.FuncOp)
+      and op.sym_name.value != _MAIN_FUNC_NAME
+      and not any(s in op.sym_name.value for s in _PRESERVED_FUNC_SUBSTRINGS)
+  ]
+  used_names = {
+      ir.StringAttr(op.attributes["sym_name"]).value
+      for op in module.body.operations
+      if "sym_name" in op.attributes
+  }
+  index = 0
+  for func_op in funcs:
+    old_name = func_op.sym_name.value
+    stem = _DIGIT_RUN_RE.sub("", old_name)
+    while (new_name := f"{stem}__{index}__") in used_names:
+      index += 1
+    index += 1
+    used_names.add(new_name)
+    ir.SymbolTable.set_symbol_name(func_op, new_name)
+    ir.SymbolTable.replace_all_symbol_uses(
+        old_name, new_name, module.operation
+    )
+
+
 def _call_tf_lowering(
     ctx: mlir.LoweringRuleContext,
     *args_op,
@@ -600,6 +655,8 @@ def _call_tf_lowering(
 
   stablehlo = _jax.mlir.hlo_to_stablehlo(func_tf_hlo)
   submodule = ir.Module.parse(stablehlo)
+  if config.jax2tf_call_tf_canonicalize_symbol_names.value:
+    _canonicalize_symbol_names(submodule)
   symtab = ir.SymbolTable(submodule.operation)
   main = cast(func_dialect.FuncOp, symtab["main"])
   callee_result_types = main.type.results

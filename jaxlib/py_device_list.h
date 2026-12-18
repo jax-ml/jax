@@ -18,10 +18,10 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <variant>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "nanobind/nanobind.h"
 #include "jaxlib/nb_class_ptr.h"
@@ -104,7 +104,7 @@ class PyDeviceList {
   bool IsFullyAddressable();
 
   // Requires the self lock or GIL.
-  const std::set<int>& ProcessIndices();
+  const absl::flat_hash_set<int>& ProcessIndices();
 
   // Requires the self lock or GIL.
   const std::string& DeviceKind();
@@ -129,7 +129,7 @@ class PyDeviceList {
   // Populated on demand. Guarded by the object's self lock.
   std::optional<nanobind::object> addressable_device_list_;
   // Populated on demand. Guarded by the object's self lock.
-  std::optional<std::set<int>> process_indices_;
+  std::optional<absl::flat_hash_set<int>> process_indices_;
   // Populated on demand. Guarded by the object's self lock.
   std::optional<std::string> device_kind_;
 

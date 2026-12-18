@@ -283,7 +283,7 @@ class JaxprTrace(Trace):
     closed_jaxpr = convert_constvars_jaxpr(jaxpr)
 
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
-    @_memoize
+    @partial(_memoize_with_stores, stores=fwd.stores)
     def fwd_jaxpr_thunk(*zeros):
       fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
       fwd_jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals)
@@ -399,6 +399,27 @@ def trace_to_jaxpr_nounits(
       del trace, fun
       return jaxpr, out_pvals, consts
 
+@profiler.annotate_function
+def trace_to_jaxpr_nounits_2(
+    fun: Callable,
+    pvals: Sequence[PartialVal],
+    instantiate: bool | Sequence[bool] = False,
+    *,
+    debug_info: core.DebugInfo,
+) -> tuple[Jaxpr, ft.FlatTree, list[core.Value]]:
+  assert all(isinstance(pv, PartialVal) for pv in pvals), pvals
+  current_name_stack = source_info_util.current_name_stack()
+  with core.take_current_trace() as parent_trace:
+    trace = JaxprTrace(parent_trace, current_name_stack, TraceTag())
+    with core.ensure_no_leaks(trace):
+      with core.set_current_trace(trace):
+        out_tracers, jaxpr, consts, env = _trace_to_subjaxpr_nounits_no_lu_2(
+            fun, trace, instantiate, pvals, debug_info)
+      assert not env
+      out_pvals = out_tracers.map(lambda t: t.pval)
+      del trace, out_tracers
+    return jaxpr, out_pvals, consts
+
 # TODO(mattjj): superfluous wrapper...?
 @lu.transformation2
 def trace_to_subjaxpr_nounits(
@@ -485,7 +506,6 @@ def _trace_to_subjaxpr_nounits(f: Callable, trace: JaxprTrace,
 # The below variant implements an optimization where residuals which are also
 # inputs are indicated in auxiliary data rather than passed as outputs.
 # TODO(mattjj): update all callers to use this version, delete other version.
-@lu.transformation2
 def trace_to_subjaxpr_nounits_fwd(
     f: Callable,
     tag: TraceTag,
@@ -764,7 +784,7 @@ def partial_eval_jaxpr_nounits_fwd(
 def _partial_eval_jaxpr_nounits(
     jaxpr: Jaxpr, in_unknowns: Sequence[bool],
     instantiate: bool | Sequence[bool], fwd: bool | Sequence[bool]):
-  f = lu.wrap_init(core.jaxpr_as_fun(jaxpr), debug_info=jaxpr.debug_info)
+  f = core.jaxpr_as_fun(jaxpr)
 
   cell = []
   def fun(*known_vals_in):
@@ -774,7 +794,7 @@ def _partial_eval_jaxpr_nounits(
                 else PartialVal.known(next(known_vals_in_)) for uk in in_unknowns]
     assert next(known_vals_in_, None) is next(unknown_avals, None) is None
     jaxpr_unknown_, (fwds, out_pvals, residuals, ()) = trace_to_subjaxpr_nounits_fwd(
-        f, TraceTag(), jaxpr.debug_info, instantiate).call_wrapped(in_pvals)
+        f, TraceTag(), jaxpr.debug_info, instantiate, in_pvals)
     jaxpr_unknown = convert_constvars_jaxpr(jaxpr_unknown_)
     out_unknowns = [not pval.is_known() for pval in out_pvals]
     if type(fwd) is bool and not fwd:
@@ -798,7 +818,7 @@ def _partial_eval_jaxpr_nounits(
 
   known_avals = [a for a, uk in zip(jaxpr.in_avals, in_unknowns) if not uk]
   closed_jaxpr_known, _ = trace_to_jaxpr(
-      fun, ft.flatten_args(*known_avals), f.debug_info.with_unknown_names())
+      fun, ft.flatten_args(*known_avals), jaxpr.debug_info.with_unknown_names())
   (out_unknowns, jaxpr_unknown, res_avals, fwds), = cell
 
   if config.enable_checks.value:
@@ -809,9 +829,10 @@ def _partial_eval_jaxpr_nounits(
   return closed_jaxpr_known, closed_jaxpr_unknown, out_unknowns, res_avals, fwds
 
 def _include_consts_in_fwds(consts, fwds, residuals):
-  if all(f is None for f in fwds):
+  if not consts or not fwds:
     return fwds, residuals
-  dummys = [object() for _ in range(max(f for f in fwds if f is not None) + 1)]
+  num_dummys = max((f for f in fwds if f is not None), default=-1) + 1
+  dummys = [object() for _ in range(num_dummys)]
   residuals_ = iter(residuals)
   residuals = [next(residuals_) if f is None else dummys[f] for f in fwds]
   assert next(residuals_, None) is None
@@ -1606,16 +1627,32 @@ class JaxprStackFrame:
     #   transitively free constant Vars.
     # * we now have equations with dangling Var references.
     # If we snapshot the Vars first we won't have this problem.
-    constvars, constvals = unzip2(self.constvar_to_val.copy().items())
+    constvar_to_val = self.constvar_to_val.copy()
     eqns = self.get_eqns()
     outvars = [t.val for t in out_tracers]
+    if self.auto_dce:
+      # Weakrefs only drop dead eqns once Python frees them, which for
+      # reference cycles depends on when the gc runs, so finish the job here.
+      live = {v for v in outvars if type(v) is Var}
+      live_eqns = []
+      for eqn in eqns[::-1]:
+        if eqn.effects or not live.isdisjoint(eqn.outvars):
+          live_eqns.append(eqn)
+          live.update(v for v in eqn.invars if type(v) is Var)
+      eqns = live_eqns[::-1]
+    # Which consts are alive, and their creation order, also depend on the gc,
+    # so keep only used consts in order of first use.
+    used = it.chain((v for e in eqns for v in e.invars), outvars)
+    consts = {v: constvar_to_val[v] for v in used
+              if type(v) is Var and v in constvar_to_val}
+    constvars, constvals = list(consts), list(consts.values())
     effs = make_jaxpr_effects(constvars, self.invars, outvars, eqns)
 
     all_vars = it.chain(constvars, self.invars, outvars)
     is_high = self.is_high or any(v.aval.is_high for v in all_vars)
 
     jaxpr = Jaxpr(constvars, self.invars, outvars, eqns, effs, debug_info, is_high)
-    return jaxpr, list(constvals)
+    return jaxpr, constvals
 
   def newvar(self, aval):
     return self.gensym(aval)
@@ -1655,18 +1692,6 @@ forwarding_rules: dict[Primitive, ForwardingRule] = {}
 @multi_weakref_lru_cache
 def _cached_abstract_eval(primitive: core.Primitive, *avals, **params):
   return primitive.abstract_eval(*avals, **params)
-
-
-def _verify_params_are_hashable(
-    primitive: core.Primitive, params: dict[str, Any]) -> None:
-  for k, v in params.items():
-    try:
-      hash(v)
-    except TypeError as e:
-      raise TypeError(
-        "As of JAX v0.7, parameters to jaxpr equations must have __hash__ and "
-        f"__eq__ methods. In a call to primitive {primitive}, the value of "
-        f"parameter {k} was not hashable: {v}") from e
 
 # We use TracingEqn instead JaxprEqn during tracing to allow automatic
 # on-the-fly DCE based on Python refcounting. DynamicJaxprTracers point to
@@ -1837,12 +1862,7 @@ class DynamicJaxprTrace(core.Trace):
                            "call_hi_primitive")):
       out_avals, effs = primitive.abstract_eval(*avals, **params)
     else:
-      try:
-        out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
-      except Exception:
-        # TODO(phawkins): remove this 3 months after the release of JAX v0.7.
-        _verify_params_are_hashable(primitive, params)
-        raise
+      out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
 
     if isinstance(out_avals, (tuple, list)) != primitive.multiple_results:
       raise ValueError(f"{primitive}.abstract_eval() method should return "
@@ -1939,9 +1959,8 @@ class DynamicJaxprTrace(core.Trace):
     closed_fun_jaxpr = convert_constvars_jaxpr(fun_jaxpr)
 
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
-    @_memoize
+    @partial(_memoize_with_stores, stores=fwd.stores)
     def fwd_jaxpr_from_zeros(*zeros):
-      for store in fwd.stores: store and store.reset()
       fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
       jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
       for c in consts:
@@ -1987,6 +2006,20 @@ def _memoize(fn):
       with core.set_current_trace(None):
         out = cells[args] = fn(*args)
     return out
+  return memoized
+
+def _memoize_with_stores(fn, *, stores=()):
+  cells = {}
+  def memoized(*args):
+    if args not in cells:
+      with core.set_current_trace(None), lu.store_scope(fresh=stores) as vals:
+        ans = fn(*args)
+      items = tuple((s, v) for s, v in vals.items()
+                    if v is not lu._EMPTY_STORE_VALUE)
+      cells.setdefault(args, (ans, items))
+    ans, items = cells[args]
+    lu.set_stores(items)
+    return ans
   return memoized
 
 def _custom_vjp_closure_error(name, tracer):
@@ -2167,7 +2200,7 @@ def trace_to_jaxpr_nocache(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     if requires_low:
       if debug_info.arg_names is not None:
@@ -2244,7 +2277,7 @@ def trace_to_jaxpr_dynamic(
   # context from the callsite. Otherwise metadata from one caller would bleed
   # into metadata from a different caller if we, e.g., inline.
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     source_info = source_info_util.current()
     in_tracers = map(partial(trace.new_arg, source_info=source_info), in_avals)
     in_tracers = [t for t, keep in zip(in_tracers, keep_inputs) if keep]
@@ -2404,7 +2437,7 @@ def lower_jaxpr(hi_jaxpr: Jaxpr, lo_avals) -> tuple[Jaxpr, ft.FlatTree]:
     return tracer
 
   with (core.ensure_no_leaks(trace), source_info_util.reset_name_stack(),
-        TracebackScope()):
+        source_info_util.reset_outer_traceback(), TracebackScope()):
     src = source_info_util.current()
     invals = outs = maybe_invals = new_invars = xs = t = None
 

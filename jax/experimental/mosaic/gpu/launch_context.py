@@ -80,11 +80,24 @@ ORIGINAL_KERNEL_ARG_ATTR = "mosaic_gpu.original_kernel_arg"
 DEVICE_ID_ATTR = "mosaic_gpu.device_id_load"
 # Attribute used to mark that a kernel requires multicast support
 USES_MULTIMEM_ATTR = "mosaic_gpu.multimem_used"
-# Module attribute used to identify which kernel arguments are used with
-# multimem or used accross several processes.
-# Parameter is used as a bitset where the i-th bit is set if the i-th argument
-# must be allocated in symmetric memory space.
-SYMMETRIC_MEMORY_ARGS_ATTR = "mosaic_gpu.symmetric_memory_args"
+# Module attribute storing per-parameter remote memory access mode
+# (ParameterMemoryMode: LOCAL=1, PEER=2, SYMMETRIC=3, matching
+# MosaicGpuKernelProto.ParameterMemoryMode) for each kernel buffer argument.
+PARAMETER_MEMORY_MODES_ATTR = "mosaic_gpu.parameter_memory_modes"
+
+
+class ParameterMemoryMode(enum.IntEnum):
+  """How a kernel buffer parameter is accessed across devices.
+
+  Values must correspond to MosaicGpuKernelProto.ParameterMemoryMode in
+  mosaic_gpu.proto.
+  """
+  # Accessed only on the local GPU.
+  LOCAL = 1
+  # Single-process cross-GPU write without multimem.
+  PEER = 2
+  # Cross-process or multimem write.
+  SYMMETRIC = 3
 
 
 def uses_collective_metadata(module):
@@ -869,7 +882,6 @@ class LaunchContext:
       )
     if not self.use_barrier_semaphore:
       raise ValueError("Barrier semaphores are not enabled for this kernel.")
-    self._mark_parameters_if_multiprocess()
     self.module.operation.attributes[COLLECTIVE_ATTR] = ir.UnitAttr.get()
     host_block = self.buffers.owner
     assert isinstance(host_block, ir.Block)
@@ -2688,14 +2700,28 @@ class LaunchContext:
     ref_int = llvm.ptrtoint(ir.IntegerType.get_signless(64), ref)
     return arith.subi(ref_int, parameter_address)
 
-  def _mark_parameters_if_multiprocess(self):
-    # All multi-process parameters should be allocated in collective memory.
-    if self.multihost_kernel:
-      symmetric_memory_parameters = np.ones(self.num_params, dtype=np.bool)
-
-      self.module.operation.attributes[SYMMETRIC_MEMORY_ARGS_ATTR] = (
-          ir.DenseIntElementsAttr.get(symmetric_memory_parameters)
+  def _mark_parameter_memory_mode(
+      self, parameter_id: int, mode: ParameterMemoryMode
+  ):
+    """Promotes a parameter's mode monotonically: LOCAL -> PEER -> SYMMETRIC."""
+    assert parameter_id < self.num_params
+    module_attributes = self.module.operation.attributes
+    if PARAMETER_MEMORY_MODES_ATTR in module_attributes:
+      modes = list(
+          ir.DenseI8ArrayAttr(module_attributes[PARAMETER_MEMORY_MODES_ATTR])
       )
+    else:
+      modes = [ParameterMemoryMode.LOCAL] * self.num_params
+    current = ParameterMemoryMode(modes[parameter_id])
+    if ParameterMemoryMode.SYMMETRIC in (current, mode):
+      modes[parameter_id] = ParameterMemoryMode.SYMMETRIC
+    elif ParameterMemoryMode.PEER in (current, mode):
+      modes[parameter_id] = ParameterMemoryMode.PEER
+    else:
+      modes[parameter_id] = ParameterMemoryMode.LOCAL
+    module_attributes[PARAMETER_MEMORY_MODES_ATTR] = ir.DenseI8ArrayAttr.get(
+        modes
+    )
 
   def to_remote(
       self,
@@ -2745,7 +2771,17 @@ class LaunchContext:
         raise ValueError(f"peer index must be an i32, got {peer.type}")
       return llvm.call(ref.type, [ref, peer], [], [], callee="nvshmem_ptr")
     else:
-      self._mark_parameters_if_multiprocess()
+      assert _kernel_arg_idx is not None
+      # The barrier semaphore has `_kernel_arg_idx == self.num_params`; it is
+      # not a kernel buffer and its peer addresses are always exchanged by the
+      # runtime.
+      if _kernel_arg_idx < self.num_params:
+        self._mark_parameter_memory_mode(
+            _kernel_arg_idx,
+            ParameterMemoryMode.SYMMETRIC
+            if self.multihost_kernel
+            else ParameterMemoryMode.PEER,
+        )
 
       # Collective metadata contains pointers of kernel arguments for each peer
       # device. The pointer has the following format:
@@ -2762,7 +2798,6 @@ class LaunchContext:
       # operation.
       self.module.operation.attributes[COLLECTIVE_ATTR] = ir.UnitAttr.get()
 
-      assert _kernel_arg_idx is not None
       # TODO(apaszke): Just use the pointer directly. After all it is an arg.
       current_device = self.device_id(on_host)
       parameter_on_current_device = self._get_parameter_address_on_peer(
@@ -2817,22 +2852,9 @@ class LaunchContext:
     parameter_id = self._find_kernel_argument_index(ref)
     if parameter_id >= self.num_params:
       raise ValueError("Multicast is not supported on barrier semaphores.")
-    # In multiprocess mode, all parameters should be allocated within collective
-    # memory.
-    module_attributes = self.module.operation.attributes
-    self._mark_parameters_if_multiprocess()
-    if not self.multihost_kernel:
-      if SYMMETRIC_MEMORY_ARGS_ATTR in module_attributes:
-        symmetric_memory_parameters = np.array(
-            module_attributes[SYMMETRIC_MEMORY_ARGS_ATTR]
-        )
-      else:
-        symmetric_memory_parameters = np.zeros(self.num_params, dtype=np.bool)
-      symmetric_memory_parameters[parameter_id] = True
-
-      module_attributes[SYMMETRIC_MEMORY_ARGS_ATTR] = (
-          ir.DenseIntElementsAttr.get(symmetric_memory_parameters)
-      )
+    self._mark_parameter_memory_mode(
+        parameter_id, ParameterMemoryMode.SYMMETRIC
+    )
 
     current_device = self.device_id(on_host)
     parameter_on_current_device = self._get_parameter_address_on_peer(
@@ -2866,8 +2888,6 @@ class LaunchContext:
       self._ensure_nvshmem_decls()
       return cast(ir.Value, llvm.call(i32, [], [], [], callee="nvshmem_my_pe"))
     else:
-      self._mark_parameters_if_multiprocess()
-
       # Rank id is stored as the first element of the collective metadata.
       self.module.operation.attributes[COLLECTIVE_ATTR] = ir.UnitAttr.get()
       rank_offset_constant = arith.constant(ir.IndexType.get(), 0)

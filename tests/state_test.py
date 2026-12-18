@@ -32,10 +32,11 @@ from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import hypothesis_test_util as htu
-from jax._src import linear_util as lu
 from jax._src import test_util as jtu
 from jax._src import flattree as ft
 from jax._src.interpreters import partial_eval as pe
+from jax._src.state import discharge
+from jax._src.state import indexing
 from jax._src.state import types as state_types
 from jax._src.state.discharge import (
     discharged_aval,
@@ -66,12 +67,6 @@ def trace_to_jaxpr(f: Callable, *args: Any):
       api_util.debug_info("state_test", f, (0,) * len(args), {}),
   )
 
-
-def wrap_init(f: Callable, nr_args: int):
-  # wrapper for lu.wrap_init with debugging info
-  return lu.wrap_init(
-      f,
-      debug_info=api_util.debug_info("state_test", f, (0,) * nr_args, {}))
 
 _cond = lambda fn: lambda *args: jax.lax.cond(jnp.array(True), fn, fn, *args)
 
@@ -513,10 +508,17 @@ class StatePrimitivesTest(jtu.JaxTestCase):
     in_avals = [shaped_array_ref((), jnp.dtype('float32')),
                 shaped_array_ref((), jnp.dtype('float32'))]
     jaxpr, _ = trace_to_jaxpr(g, *in_avals)
-    self.assertEqual(jaxpr.eqns[0].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[1].primitive, addupdate_p)
-    self.assertEqual(jaxpr.eqns[2].primitive, get_p)
-    self.assertEqual(jaxpr.eqns[3].primitive, get_p)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, get_p, get_p])
+
+    def g_nz(r, rdot, x, xdot):
+      return jax.jvp(lambda a, v: (ref_addupdate(a, (), v), a[()])[1],
+                     (r, x), (rdot, xdot))
+
+    x_aval = core.ShapedArray((), jnp.dtype('float32'))
+    jaxpr, _ = trace_to_jaxpr(g_nz, *in_avals, x_aval, x_aval)
+    self.assertEqual([e.primitive for e in jaxpr.eqns],
+                     [addupdate_p, addupdate_p, get_p, get_p])
 
   @jtu.sample_product(
     [dict(ref_shape=ref_shape, ref_bdim=ref_bdim, idx_shape=idx_shape,
@@ -856,8 +858,10 @@ class StateDischargeTest(jtu.JaxTestCase):
       def g(x):
         y_ref[...] = x + 1.0
         return []
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          wrap_init(g, 1), [core.typeof(x)])
+      dbg = api_util.debug_info("state_test", g, (0,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.call_p.bind(*consts, x, call_jaxpr=jaxpr)
 
     y_ref_aval = shaped_array_ref((), jnp.float32)
@@ -885,7 +889,7 @@ class IndexParam(NamedTuple):
 
 @hps.composite
 def index_params(draw):
-  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7), label='ref_shape')
+  ref_shape = draw(hnp.array_shapes(max_dims=4, max_side=7))
   indexed_dims = draw(hps.lists(hps.booleans(),
                                 min_size=len(ref_shape),
                                 max_size=len(ref_shape)))
@@ -933,7 +937,7 @@ def maybe_tuple_insert(t: tuple[Any, ...], idx: int | None,
 
 @hps.composite
 def vmappable_index_params(draw, *, op_type: str):
-  axis_size = draw(hps.integers(min_value=1, max_value=7), label='axis_size')
+  axis_size = draw(hps.integers(min_value=1, max_value=7))
   index_param: IndexParam = draw(index_params())
   non_slice_idx_bdims = tuple(
       draw(hps.one_of(
@@ -989,7 +993,8 @@ class GetVmapParams(NamedTuple):
     )
 
 _float_elements = hps.floats(min_value=-100.0, max_value=100.0,
-                             allow_nan=False, allow_infinity=False)
+                             allow_nan=False, allow_infinity=False,
+                             width=32)
 
 @hps.composite
 def get_vmap_params(draw):
@@ -1583,8 +1588,10 @@ class StateControlFlowTest(jtu.JaxTestCase):
     def f(x):
       y_ref = jax.new_ref(jnp.zeros_like(x))
       g_ = partial(g, y_ref)
-      sub = lu.wrap_init(g_, debug_info=api_util.debug_info("f", g, (x,), {}))
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(sub, [core.typeof(x)])
+      dbg = api_util.debug_info("f", g, (x,), {})
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          g_, ft.flatten_args(core.typeof(x)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return prim.bind(*consts, x, call_jaxpr=jaxpr)[0]
     out = f(4.)
     np.testing.assert_array_equal(out, jnp.exp(4.))
@@ -1791,6 +1798,23 @@ class StateControlFlowTest(jtu.JaxTestCase):
     expected_false = jnp.zeros(7).at[1:6].add(5.0)
     self.assertAllClose(f(True), expected_true)
     self.assertAllClose(f(False), expected_false)
+
+  def test_transformed_ref_in_while_loop_carry(self):
+    @jax.jit
+    def f(n, idx):
+      x_ref = jax.new_ref(jnp.zeros((4,), dtype=jnp.int32))
+      x_view = x_ref.at[indexing.Slice(idx, 2)]
+      def body(i, carry):
+        v, acc = carry
+        v[...] = v[...] + 1
+        return v, acc + i
+      with config.mutable_array_checks(False):
+        _, total = lax.fori_loop(0, n, body, (x_view, jnp.int32(0)))
+      return x_ref[...], total
+
+    out, total = f(jnp.int32(3), jnp.int32(1))
+    self.assertArraysEqual(out, jnp.array([0, 3, 3, 0], dtype=jnp.int32))
+    self.assertArraysEqual(total, jnp.int32(3))
 
   @parameterized.named_parameters(
       ("remat", jax.remat), ("cond", _cond), ("jit", jax.jit),
@@ -2322,14 +2346,19 @@ class PinnedBuffersTest(jtu.JaxTestCase):
     ref_aval = AbstractRef(
         core.ShapedArray((4,), jnp.int32),
         memory_space=core.MemorySpace.Host,
-        kind="custom_kind",
+        kind=core.RefKind(grad=False, reread=True),
     )
     sharded = core.shard_aval(
         mesh, frozenset({"x"}), False, jax.sharding.PartitionSpec(), ref_aval
     )
     self.assertIsInstance(sharded, AbstractRef)
     self.assertEqual(sharded.memory_space, core.MemorySpace.Host)
-    self.assertEqual(sharded.kind, "custom_kind")
+    self.assertEqual(sharded.kind, core.RefKind(grad=False, reread=True))
+    self.assertEqual(
+        str(sharded), "Ref<MemorySpace.Host,grad=False,reread=True>{int32[4]}"
+    )
+    self.assertEqual(sharded.to_tangent_aval().kind, core.RefKind())
+    self.assertEqual(sharded.to_ct_aval().kind, core.RefKind())
 
     with jax.set_mesh(mesh):
 
@@ -2600,6 +2629,21 @@ class RefTransformTest(jtu.JaxTestCase):
     ty = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=P('x'))
     out = jax.jit(lambda: jax.freeze(jax.empty_ref(ty)))()
     self.assertEqual(out.sharding.spec, P('x'))
+
+  def test_discharge_dynamic_slice_static_start_bounds(self):
+    # Static int32-range starts stay NumPy int32 literals during discharge,
+    # while out-of-range int64/bool starts fall back without OverflowError.
+    for start in (2**31, np.int64(2**31), True):
+      idx = indexing.NDIndexer((indexing.Slice(start, 2),), (4,), ())
+      converted = discharge._maybe_convert_to_dynamic_slice(idx)
+      self.assertIsNotNone(converted)
+      (start_out,), sizes, _ = converted
+      self.assertEqual(sizes, (2,))
+      self.assertIsInstance(start_out, jax.Array)
+    idx_ok = indexing.NDIndexer((indexing.Slice(1, 2),), (4,), ())
+    (start_ok,), _, _ = discharge._maybe_convert_to_dynamic_slice(idx_ok)
+    self.assertIsInstance(start_ok, np.int32)
+    self.assertEqual(int(start_ok), 1)
 
 
 if __name__ == '__main__':

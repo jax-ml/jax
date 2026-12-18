@@ -20,17 +20,18 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
+from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
 import numpy as np
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
 
@@ -342,6 +343,50 @@ class OpsTest(ptu.PallasTPUTest):
     expected = jnp.ones(x.shape, dtype=jnp.float32)
     expected = expected.at[...].set(jnp.where(get_mask(x), 0.0, -1.0))
     np.testing.assert_array_equal(result, expected)
+
+  @parameterized.parameters(
+      (jnp.int16, (16, 128)),
+      (jnp.uint16, (16, 128)),
+      (jnp.int8, (32, 128)),
+  )
+  def test_shared_and_chain_packed_int_compare(self, cmp_dtype, shape):
+    # Regression test for https://github.com/jax-ml/jax/issues/43072.
+    if not jtu.is_device_tpu_at_least(version=4):
+      self.skipTest("Requires TPUv4+")
+    if not jtu.is_libtpu_at_least("0.0.54"):
+      self.skipTest("Requires libtpu >= 0.0.54")
+
+    is_unsigned = jnp.issubdtype(cmp_dtype, jnp.unsignedinteger)
+    thresh_a = 4 if is_unsigned else 0
+    thresh_b = 10 if is_unsigned else 3
+
+    def kernel(a_ref, b_ref, c_ref, d_ref, e_ref, o_ref):
+      a, b, c, d, e = (
+          a_ref[...],
+          b_ref[...],
+          c_ref[...],
+          d_ref[...],
+          e_ref[...],
+      )
+      first = a > thresh_a
+      mask = first & (b < thresh_b) & (c != 1)
+      o_ref[...] = (
+          jnp.where(mask, d, 0) + jnp.where(mask, e, 0) + jnp.where(first, e, 0)
+      )
+
+    rng = np.random.default_rng(0)
+    low, high = (0, 16) if is_unsigned else (-8, 8)
+    abc = [rng.integers(low, high, shape).astype(cmp_dtype) for _ in range(3)]
+    de = [rng.integers(-8, 8, shape).astype(jnp.int16) for _ in range(2)]
+    got = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(shape, jnp.int16)
+    )(*abc, *de)
+    a, b, c = abc
+    d, e = de
+    first = a > thresh_a
+    mask = first & (b < thresh_b) & (c != 1)
+    want = np.where(mask, d, 0) + np.where(mask, e, 0) + np.where(first, e, 0)
+    self.assertArraysEqual(got, want)
 
   @parameterized.product(dtype=[jnp.float32, jnp.bfloat16, jnp.int16, jnp.int8])
   def test_cast_vector_to_mask(self, dtype):
@@ -1244,6 +1289,203 @@ class OpsTest(ptu.PallasTPUTest):
     ):
       self.pallas_call(kernel, out_shape=out_shape)(lhs, rhs)
 
+  @parameterized.parameters(
+      lax.Precision.DEFAULT,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+      lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+      "BF16_BF16_F32_X3",
+      "BF16_BF16_F32_X9",
+  )
+  def test_dot_algorithm_preset_f32(self, precision):
+    is_x9 = precision in (
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
+        "BF16_BF16_F32_X9",
+    )
+    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    if is_x9 and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55")):
+      self.skipTest(
+          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
+      )
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(k0, (128, 128), dtype=jnp.float32)
+    rhs = jax.random.normal(k1, (128, 128), dtype=jnp.float32)
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = jnp.dot(
+          lhs_ref[...],
+          rhs_ref[...],
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+
+    out = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    )(lhs, rhs)
+    if is_x9:
+      expected = np.matmul(
+          np.asarray(lhs, dtype=np.float64), np.asarray(rhs, dtype=np.float64)
+      ).astype(np.float32)
+      np.testing.assert_allclose(out, expected, atol=5e-5, rtol=1e-5)
+    else:
+      expected = jnp.dot(
+          lhs, rhs, precision=precision, preferred_element_type=jnp.float32
+      )
+      np.testing.assert_allclose(out, expected, atol=5e-4, rtol=1e-4)
+
+    # Confirm 1-pass vs 3-pass vs 6/9-pass precision tiers against X6 reference.
+    ref_x6 = jnp.dot(
+        lhs,
+        rhs,
+        precision=lax.DotAlgorithmPreset.BF16_BF16_F32_X6,
+        preferred_element_type=jnp.float32,
+    )
+    max_err = float(jnp.max(jnp.abs(out - ref_x6)))
+    if precision == lax.DotAlgorithmPreset.BF16_BF16_F32_X6 or is_x9:
+      self.assertLess(max_err, 5e-5)
+    elif precision in (
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+        "BF16_BF16_F32_X3",
+    ):
+      self.assertLess(max_err, 5e-3)
+      self.assertGreater(max_err, 5e-5)
+    else:
+      self.assertGreater(max_err, 5e-3)
+
+  @parameterized.parameters(False, True)
+  def test_dot_algorithm_preset_bf16x9_cancellation(self, transpose_rhs):
+    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    if xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest(
+          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
+      )
+    # Construct inputs where hi/mid terms cancel across K, leaving only mid*lo
+    # (which BF16_BF16_F32_X6 drops to 0.0 while BF16_BF16_F32_X9 preserves).
+    m, l = np.float32(2.0**-9), np.float32(2.0**-18)
+    a_blk = np.array([1.0 + m, -(1.0 + m), -1.0, 1.0], dtype=np.float32)
+    b_blk = np.array(
+        [1.0 + m + l, 1.0 + m, 1.0 + m + l, 1.0 + m], dtype=np.float32
+    )
+    lhs = jnp.broadcast_to(jnp.tile(a_blk, 32)[None, :], (128, 128))
+    rhs = jnp.broadcast_to(jnp.tile(b_blk, 32)[:, None], (128, 128))
+    rhs_in = rhs.T if transpose_rhs else rhs
+    dims = (((1,), (1 if transpose_rhs else 0,)), ((), ()))
+
+    def make_kernel(precision):
+      def kernel(lhs_ref, rhs_ref, o_ref):
+        o_ref[...] = lax.dot_general(
+            lhs_ref[...],
+            rhs_ref[...],
+            dims,
+            precision=precision,
+            preferred_element_type=jnp.float32,
+        )
+      return kernel
+
+    out_shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    out_x6 = self.pallas_call(
+        make_kernel(lax.DotAlgorithmPreset.BF16_BF16_F32_X6),
+        out_shape=out_shape,
+    )(lhs, rhs_in)
+    out_x9 = self.pallas_call(
+        make_kernel(lax.DotAlgorithmPreset.BF16_BF16_F32_X9),
+        out_shape=out_shape,
+    )(lhs, rhs_in)
+    expected = np.matmul(
+        np.asarray(lhs, dtype=np.float64), np.asarray(rhs, dtype=np.float64)
+    ).astype(np.float32)
+    np.testing.assert_allclose(out_x6, 0.0, atol=1e-9)
+    np.testing.assert_allclose(out_x9, expected, atol=1e-10, rtol=1e-6)
+
+  @parameterized.parameters(
+      # bf16 @ bf16: multi-pass clamps to 1-pass; bf16/None out accumulates f32.
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X6, None),
+      # Mixed f32/bf16 & f32 @ f32: upcast bf16; bf16 out truncates f32.
+      (jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.float32),
+      (jnp.bfloat16, jnp.float32, lax.Precision.HIGHEST, jnp.float32),
+      (jnp.float32, jnp.float32,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X9, jnp.bfloat16),
+      # Matvec VPU fast path (bf16 @ bf16 and mixed f32/bf16, bcast & non-bcast).
+      (jnp.bfloat16, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X3, jnp.bfloat16,
+       (128, 128), (1, 128), True),
+      (jnp.bfloat16, jnp.bfloat16, lax.Precision.HIGH, jnp.float32,
+       (1, 128), (1, 128), True),
+      (jnp.float32, jnp.bfloat16,
+       lax.DotAlgorithmPreset.BF16_BF16_F32_X9, jnp.float32,
+       (128, 128), (1, 128), True),
+  )
+  def test_dot_algorithm_preset_dtypes(
+      self,
+      lhs_dtype,
+      rhs_dtype,
+      precision,
+      preferred_element_type,
+      lhs_shape=(128, 128),
+      rhs_shape=(128, 128),
+      transpose_rhs=False,
+  ):
+    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    if precision == lax.DotAlgorithmPreset.BF16_BF16_F32_X9 and (
+        xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55")
+    ):
+      self.skipTest(
+          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
+      )
+    is_matvec = transpose_rhs and rhs_shape[0] == 1
+    if (
+        not is_matvec
+        and lhs_dtype == jnp.bfloat16
+        and rhs_dtype == jnp.bfloat16
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest("bf16 matmul operands require TPU v4 or newer.")
+    k0, k1 = jax.random.split(jax.random.key(2))
+    lhs = jax.random.normal(k0, lhs_shape, dtype=lhs_dtype)
+    rhs = jax.random.normal(k1, rhs_shape, dtype=rhs_dtype)
+    out_dtype = preferred_element_type or jnp.promote_types(
+        lhs_dtype, rhs_dtype
+    )
+    dims = (((1,), (1 if transpose_rhs else 0,)), ((), ()))
+    out_shape = (lhs_shape[0], rhs_shape[0 if transpose_rhs else 1])
+
+    def kernel(lhs_ref, rhs_ref, o_ref):
+      o_ref[...] = lax.dot_general(
+          lhs_ref[...],
+          rhs_ref[...],
+          dims,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+      )
+
+    out = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(out_shape, out_dtype)
+    )(lhs, rhs)
+    lhs_f64 = np.asarray(lhs, dtype=np.float64)
+    rhs_f64 = np.asarray(rhs, dtype=np.float64)
+    expected = jnp.asarray(
+        np.matmul(lhs_f64, rhs_f64.T if transpose_rhs else rhs_f64),
+        dtype=out_dtype,
+    )
+    self.assertEqual(out.dtype, out_dtype)
+    if out_dtype == jnp.bfloat16:
+      atol, rtol = 1e-3, 1e-2
+    elif precision in (
+        lax.Precision.HIGH,
+        lax.DotAlgorithmPreset.BF16_BF16_F32_X3,
+    ):
+      atol, rtol = 5e-3, 1e-3
+    else:
+      atol, rtol = 5e-4, 1e-4
+    np.testing.assert_allclose(
+        out.astype(jnp.float32),
+        expected.astype(jnp.float32),
+        atol=atol,
+        rtol=rtol,
+    )
+
   @parameterized.product(
       dtype=[jnp.int32, jnp.int16, jnp.int8],
       shapes_axis_and_out=[
@@ -1681,6 +1923,33 @@ class OpsTest(ptu.PallasTPUTest):
 
     result = self.pallas_call(kernel, out_shape=x)(x)
     np.testing.assert_array_equal(result, x)
+
+  @parameterized.parameters(
+      (jnp.float32, "VMEM"),
+      (jnp.bfloat16, "VMEM"),
+      (jnp.float32, "SMEM"),
+  )
+  def test_neg(self, dtype, memory_space):
+    memory_space = getattr(pltpu, memory_space)
+    x = np.array(
+        [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan], dtype=dtype
+    )
+    if memory_space == pltpu.VMEM:
+      x = np.tile(x, (8, 16))
+
+    def kernel(x_ref, o_ref):
+      if memory_space == pltpu.VMEM:
+        o_ref[...] = -x_ref[...]
+      else:
+        for i in range(x.size):
+          o_ref[i] = -x_ref[i]
+
+    spec = pl.BlockSpec(memory_space=memory_space)
+    out = self.pallas_call(
+        kernel, out_shape=x, in_specs=[spec], out_specs=spec
+    )(x)
+    uint = np.dtype(f"uint{8 * x.dtype.itemsize}")
+    self.assertArraysEqual(np.asarray(out).view(uint), (-x).view(uint))
 
 
 class ConvTest(ptu.PallasTPUTest):
@@ -2321,6 +2590,23 @@ class ConvTest(ptu.PallasTPUTest):
     )(x, y)
     np.testing.assert_array_equal(lo_got, x * y)
     np.testing.assert_array_equal(hi_got, jax.lax.mulhi(x, y))
+
+  def test_mul_out_dtype(self):
+    x = jnp.arange(8 * 128, dtype=jnp.bfloat16).reshape(8, 128)
+    y = jnp.full((8, 128), 3.5, dtype=jnp.bfloat16)
+
+    def kernel(x_ref, y_ref, out_ref, lit_out_ref):
+      out_ref[...] = jax.lax.mul(
+          x_ref[...], y_ref[...], out_dtype=jnp.float32
+      )
+      lit_out_ref[...] = jax.lax.mul(x_ref[...], 3.5, out_dtype=jnp.float32)
+
+    out_spec = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    got, got_lit = self.pallas_call(
+        kernel, out_shape=(out_spec, out_spec)
+    )(x, y)
+    self.assertArraysEqual(got, jax.lax.mul(x, y, out_dtype=jnp.float32))
+    self.assertArraysEqual(got_lit, jax.lax.mul(x, 3.5, out_dtype=jnp.float32))
 
 
 if __name__ == "__main__":

@@ -38,7 +38,6 @@ import numpy as np
 from contextlib import contextmanager
 
 from jax._src import api_util
-from jax._src import linear_util as lu
 from jax._src import flattree as ft
 from jax._src.tree_util import (
     tree_map, tree_flatten, tree_unflatten, tree_structure, tree_transpose,
@@ -734,6 +733,8 @@ def jacfwd(fun: Callable, argnums: int | Sequence[int] = 0,
    [ 0.      16.      -2.     ]
    [ 1.6209   0.       0.84147]]
   """
+  from jax._src import hijax  # pyrefly: ignore[missing-module-attribute]
+
   check_callable(fun)
   argnums = _ensure_index(argnums)
 
@@ -747,18 +748,16 @@ def jacfwd(fun: Callable, argnums: int | Sequence[int] = 0,
     f_partial, dyn_args = argnums_partial2(fun, argnums, args, kwargs)
     tree_map(partial(_check_input_dtype_jacfwd, holomorphic), dyn_args)
     pushfwd: Callable = partial(_jvp, f_partial, dyn_args, has_aux=has_aux)
-    if has_aux:
-      y, jac, aux = vmap(pushfwd, out_axes=(None, -1, None))(_std_basis(dyn_args))
-    else:
-      y, jac = vmap(pushfwd, out_axes=(None, -1))(_std_basis(dyn_args))
-      aux = None
+    out_axes = (None, -1, None) if has_aux else (None, -1)
+    empty = not sum(map(np.size, tree_leaves(dyn_args)))
+    basis = tree_map(lambda x: x[None], dyn_args) if empty else _std_basis(dyn_args)
+    outs, axes = vmap(pushfwd, out_axes=hijax._infer_shared(out_axes))(basis)
+    y, jac, *aux = hijax._take_first_example(out_axes, axes, outs)
+    if empty: jac = tree_map(lambda t: t[..., :0], jac)
     tree_map(partial(_check_output_dtype_jacfwd, holomorphic), y)
     example_args = dyn_args[0] if isinstance(argnums, int) else dyn_args
     jac_tree = tree_map(partial(_jacfwd_unravel, example_args), y, jac)
-    if not has_aux:
-      return jac_tree
-    else:
-      return jac_tree, aux
+    return (jac_tree, *aux) if has_aux else jac_tree
 
   return jacfun
 
@@ -1177,6 +1176,8 @@ def _vmap[F: Callable](
   axis_name = core.no_axis_name if axis_name is None else axis_name
   if spmd_axis_name is not None and not isinstance(spmd_axis_name, tuple):
     spmd_axis_name = (spmd_axis_name,)
+  init_spmd_axis_name = spmd_axis_name
+  del spmd_axis_name
 
   if isinstance(in_axes, list):
     # To be a tree prefix of the positional args tuple, in_axes can never be a
@@ -1203,7 +1204,6 @@ def _vmap[F: Callable](
   @wraps(fun, docstr=docstr)
   @api_boundary
   def vmap_f(*args, **kwargs):
-    nonlocal spmd_axis_name
     if isinstance(in_axes, tuple) and len(in_axes) != len(args):
       msg = ("vmap in_axes must be an int, None, or a tuple of entries "
              "corresponding to the positional arguments passed to the "
@@ -1222,8 +1222,13 @@ def _vmap[F: Callable](
     args_flat, in_tree  = tree_flatten((args, kwargs), is_leaf=batching.is_vmappable)
     dbg = debug_info("vmap", fun, args, kwargs)
     api_util.check_no_transformed_refs_args(lambda: dbg, args_flat)
-    f = lu.wrap_init(fun, debug_info=dbg)
-    flat_fun, out_tree = batching.flatten_fun_for_vmap(f, in_tree)
+    out_tree_cell: list[PyTreeDef] = []
+    def flat_fun(*flat_args):
+      py_args, py_kwargs = tree_unflatten(in_tree, flat_args)
+      ans = fun(*py_args, **py_kwargs)
+      ans, out_tree = tree_flatten(ans, is_leaf=batching.is_vmappable)
+      out_tree_cell.append(out_tree)
+      return ans
     def _flatten_axes(name, tree, axes, **kw):
       try: return tuptree_flat(axes, tree, hijax._is_axis_spec)
       except ValueError: return flatten_axes(name, tree, axes, **kw)
@@ -1238,6 +1243,7 @@ def _vmap[F: Callable](
         fun, in_tree, args_flat, in_axes_flat, "vmap", axis_size=axis_size)
     explicit_mesh_axis = _mapped_axis_spec(args_flat, in_axes_flat)
     _check_ema_unmapped_args(explicit_mesh_axis, args_flat, in_axes_flat)
+    spmd_axis_name = init_spmd_axis_name
     if spmd_axis_name is not None and explicit_mesh_axis is not None:
       if config.remove_size_one_mesh_axis_from_type.value:
         mesh = get_abstract_mesh()
@@ -1253,24 +1259,30 @@ def _vmap[F: Callable](
     try:
       axis_data = batching.AxisData(axis_name, axis_size_, spmd_axis_name,
                                     explicit_mesh_axis)
+      def out_dim_dests():
+        out_tree, = out_tree_cell
+        return _flatten_axes("vmap out_axes", out_tree, out_axes)
       out_flat, inferred_out_axes = batching.batch(
-          flat_fun, axis_data, in_axes_flat,
-          lambda: _flatten_axes("vmap out_axes", out_tree(), out_axes),
+          flat_fun, axis_data, in_axes_flat, out_dim_dests,
           sum_match=sum_match, transform_stack=transform_stack
-      ).call_wrapped(*args_flat)
+      )(*args_flat)
     except batching.SpecMatchError as e:
-      out_axes_flat = _flatten_axes("vmap out_axes", out_tree(), out_axes)
-      out_axes_full = tree_unflatten(out_tree(), out_axes_flat)
+      if not out_tree_cell:
+        raise
+      out_tree, = out_tree_cell
+      out_axes_flat = _flatten_axes("vmap out_axes", out_tree, out_axes)
+      out_axes_full = tree_unflatten(out_tree, out_axes_flat)
       pairs, _ = tree_flatten_with_path(out_axes_full, is_leaf=lambda x: x is None)
 
       path, _ = pairs[e.leaf_idx]
       raise ValueError(f'at vmap out_axes{keystr(path)}, got axis spec {e.dst} '
                        f'but output was batched on axis {e.src}') from None
+    out_tree, = out_tree_cell
     if any(d is batching.infer for d in tree_leaves(out_axes)):
-      return (tree_unflatten(out_tree(), out_flat),
-              mirror_tree_map(lambda x: x, out_tree(), inferred_out_axes))
+      return (tree_unflatten(out_tree, out_flat),
+              mirror_tree_map(lambda x: x, out_tree, inferred_out_axes))
     else:
-      return tree_unflatten(out_tree(), out_flat)
+      return tree_unflatten(out_tree, out_flat)
 
   return cast(F, vmap_f)
 
@@ -2144,16 +2156,20 @@ def linear_transpose(fun: Callable, *primals, reduce_axes=()) -> Callable:
 
 def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
   primals_flat, in_tree = tree_flatten(primals)
-  flat_fun, out_info = _flatten_fun_nonzero_outs(
-      lu.wrap_init(fun,
-                   debug_info=debug_info("linear_transpose", fun, primals, {})),
-      in_tree)
+  dbg = debug_info("linear_transpose", fun, primals, {})
+  def flat_fun(*args_flat):
+    ans = fun(*tree_unflatten(in_tree, args_flat))
+    ans_flat, out_tree = tree_flatten(ans, is_leaf=_is_zero)
+    out_zeros = [_is_zero(x) for x in ans_flat]
+    nz_flat = [x for x, z in zip(ans_flat, out_zeros) if not z]
+    return ft.flatten_list(nz_flat).with_aux((out_tree, out_zeros))
   in_avals = [shaped_abstractify(x) for x in primals_flat]
   in_dtypes = [a.dtype for a in in_avals if not a.is_high]
 
   in_pvals = map(pe.PartialVal.unknown, in_avals)
-  jaxpr, out_pvals, const = pe.trace_to_jaxpr_nounits(flat_fun, in_pvals,
-                                                      instantiate=True)
+  jaxpr, out_pvals_ft, const = pe.trace_to_jaxpr_nounits_2(
+      flat_fun, in_pvals, instantiate=True, debug_info=dbg)
+  out_pvals, (out_tree, out_zeros) = out_pvals_ft.unpack_aux()
   jaxpr, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars), True)
   out_avals, _ = unzip2(out_pvals)
   out_dtypes = [a.dtype for a in out_avals if not a.is_high]
@@ -2164,7 +2180,6 @@ def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
     raise TypeError("linear_transpose only supports [float, complex, or float0] -> "
                     "[float, complex, or float0], and integer -> integer functions, "
                     f"but got {in_dtypes} -> {out_dtypes}.")
-  out_tree, out_zeros = out_info()
 
   @api_boundary
   def transposed_fun(const, out_cotangent):
@@ -2192,15 +2207,6 @@ def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
   return Partial(transposed_fun, const)
 
 _is_zero = lambda x: isinstance(x, ad.Zero)
-
-@lu.transformation_with_aux2
-def _flatten_fun_nonzero_outs(f: Callable, store: lu.Store,
-                              in_tree: PyTreeDef, *args_flat):
-  ans = f(*tree_unflatten(in_tree, args_flat))
-  ans_flat, out_tree = tree_flatten(ans, is_leaf=_is_zero)
-  out_zeros = [_is_zero(x) for x in ans_flat]
-  store.store((out_tree, out_zeros))
-  return [x for x, z in zip(ans_flat, out_zeros) if not z]
 
 
 @overload
@@ -2363,7 +2369,9 @@ def _check_sharding(aval, s):
         "`jax.device_put` only accepts `None`, `jax.sharding.Sharding`,"
         " `jax.Device`, `Format`, `jax.memory.Space` or a pytree of these"
         f" values. Received invalid value: {s}")
-  if isinstance(aval, core.ShapedArray) and aval.dtype == dtypes.string_dtype:
+  if isinstance(aval, core.ShapedArray) and dtypes.is_string_or_bytes_dtype(
+      aval.dtype
+  ):
     _check_string_compatible_sharding(s)
 
   if isinstance(s, Sharding):

@@ -39,6 +39,7 @@ Breaking changes will be announced via the
 from jax.extend import (
     backend as backend,
     core as core,
+    dtypes as dtypes,
     linear_util as linear_util,
     lowering as lowering,
     mlir as mlir,

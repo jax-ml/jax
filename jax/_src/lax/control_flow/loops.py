@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import dataclasses
 import enum
 from functools import partial
 import inspect
 import itertools as it
+import math
 import operator
 from typing import Any
 import weakref
@@ -34,12 +36,13 @@ from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
 from jax._src import hijax
-from jax._src import linear_util as lu
 from jax._src import sharding_impls
 from jax._src import source_info_util
 from jax._src import state
 from jax._src import util
 from jax._src import xla_bridge as xb
+from jax._src import xla_metadata
+from jax._src import xla_metadata_lib
 from jax._src.api_util import (
   _check_no_aliased_closed_over_refs, check_no_aliased_ref_args,
   check_no_transformed_refs_args)
@@ -56,6 +59,7 @@ from jax._src.lax import utils as lax_utils
 from jax._src.lax import windowed_reductions
 from jax._src.lax.control_flow.common import (
     _avals_short, _make_closed_jaxpr, _prune_zeros, _typecheck_param)
+from jax._src.lax.control_flow import conditionals
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
 from jax._src.lax.other import logaddexp
 from jax._src.lib.mlir import ir
@@ -68,7 +72,7 @@ from jax._src.tree_util import equality_errors
 from jax._src.tree_util import (
     keystr, tree_flatten, tree_map, tree_unflatten, tree_leaves,
     treedef_is_leaf, PyTreeDef)
-from jax._src.typing import Array
+from jax._src.typing import Array, ArrayLike
 from jax._src.util import (
     merge_lists, partition_list, safe_map, safe_zip, split_list,
     split_list_checked, subs_list, unzip2, weakref_lru_cache)
@@ -789,10 +793,8 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   num_consts, num_carry = len(const_nz), len(init_nz)
   num_ys = len(jaxpr.out_avals) - num_carry
   carry_nz = init_nz
-  c_ok, k_ok, xs_ok = ft_in.update(
-      [not isinstance(x, np.ndarray) for x in primals_in]).unpack()
-  allow_fwds = [True] * len(jaxpr.consts) + list(
-      ft.pack((c_ok, k_ok.map(lambda _: False), xs_ok)))
+  allow_fwds = ([True] * (len(jaxpr.consts) + num_consts) +
+                [False] * num_carry + [True] * len(xs_nz))
   for _ in range(1 + num_carry):
     nzs = const_nz + carry_nz + xs_nz
     primal_jaxpr, out_tree, nzs_out, in_fwd_res, tangent_jaxpr = \
@@ -812,42 +814,24 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   # Input-to-output forwarding for structured residuals: an sres output that
   # is just a forwarded xs element has stacked value equal to the whole xs
   # argument, so don't return it from the scan; restore it from primals_in
-  # after the bind below. (Const-forwards would be unstacked, so they need
-  # loop-invariant hoisting treatment instead, and carries change every
-  # iteration.)
+  # after the bind below. (Const-forwards would be unstacked, so they would
+  # need to be placed in the intensive residual slots instead, and carries
+  # change every iteration.)
   fwds = pe._jaxpr_forwarding(primal_jaxpr)
-  in_fwd_sres = [f if f is not None and f >= num_consts + num_carry and
-                 not isinstance(primals_in[f], np.ndarray) else None
+  in_fwd_sres = [f if f is not None and f >= num_consts + num_carry else None
                  for f in fwds[num_primals_out + len(ures_out_avals):]]
   primal_jaxpr = pe.prune_closed_jaxpr_outputs(
       primal_jaxpr, [True] * (num_primals_out + len(ures_out_avals))
       + [f is None for f in in_fwd_sres])
   num_kept_sres = sum(f is None for f in in_fwd_sres)
 
-  # At this point all non-forwarded unstructured residuals produced by
-  # primal_jaxpr are at the end. We want to hoist out loop-invariant ones:
-  # Before:
-  #  [*const_primals_in , *carry_ext_primals_in] -> [*primals_out, *non_fwd_res]
-  # After:
-  #  [*const_primals_in_, *carry_ext_primals_in] -> [*primals_out, *ext_res]
-  # where, modulo hoisted res not being broadcasted by the scan,
-  #  non_fwd_res = merge_lists(which_hoisted, ext_res, hoisted_res)
-  const_primals_in, carry_ext_primals_in = split_list(primals_in, [num_consts])
-  primal_jaxpr, const_primals_in_, which_hoisted, hoisted_res = \
-      _scan_known_hoisting(primal_jaxpr, const_primals_in, len(ures_out_avals), num_kept_sres)
-  num_ures_out = len(ures_out_avals) - sum(which_hoisted)
-  del ures_out_avals
-
   # To make tangent_jaxpr match the scan calling convention, move to the back
-  # binders that don't correspond to hoisted or const-forwarded residuals.
+  # binders that don't correspond to const-forwarded residuals.
   #   Before: [*res, *tangents_in] -> [*tangents_out]
   #   After: [*int_res, *tangents_in, *ext_res] -> [*tangents_out]
   num_tangents_in = len(tangent_jaxpr.in_avals) - num_res_in
-  which_hoisted_ = iter(which_hoisted)
-  res_to_move = [not next(which_hoisted_) if f is None else
-                 f >= len(jaxpr.consts) + num_consts + num_carry
+  res_to_move = [f is None or f >= len(jaxpr.consts) + num_consts + num_carry
                  for f in in_fwd_res]
-  assert next(which_hoisted_, None) is None
   tangent_jaxpr = pe.move_binders_to_back(
       tangent_jaxpr, res_to_move + [False] * num_tangents_in + [True] * len(sres_out_avals))
 
@@ -864,19 +848,18 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   if not primal_jaxpr.out_avals and not primal_jaxpr.effects:
     out = []
   else:
-    _, carry_g, xs_g = ft_in.unpack()
+    _, carry_g, _ = ft_in.unpack()
     out = scan_p.bind(
-        *const_primals_in_, *carry_ext_primals_in, jaxpr=primal_jaxpr,
-        reverse=reverse, length=length, unroll=unroll,
-        ft_in=ft.pack((ft.nones(len(const_primals_in_)), carry_g, xs_g)),
+        *primals_in, jaxpr=primal_jaxpr,
+        reverse=reverse, length=length, unroll=unroll, ft_in=ft_in,
         ft_out=ft.pack((carry_g, (ft_out.unpack()[1], ft.nones(num_kept_res)))))
   out = subs_list(res_fwd, out, out)
   primals_out, ext_res = split_list(out, [num_primals_out])
-  ext_ures, kept_sres = split_list_checked(ext_res, [num_ures_out, num_kept_sres])
+  ext_ures, kept_sres = split_list_checked(
+      ext_res, [len(ures_out_avals), num_kept_sres])
 
-  # Complete res using hoisted_res and input forwards.
-  ures = subs_list(in_fwd_res, [*jaxpr.consts, *primals_in],
-                   merge_lists(which_hoisted, ext_ures, hoisted_res))
+  # Complete res using input forwards.
+  ures = subs_list(in_fwd_res, [*jaxpr.consts, *primals_in], ext_ures)
   sres_flat = subs_list(in_fwd_sres, primals_in, kept_sres)
 
   def tangent_fun(ures, sres, *tangents):
@@ -899,27 +882,6 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   sres = sres_out_avals.update(sres_flat).unflatten()
   return primals_out, nzs_out, ures, sres, tangent_fun
 
-def _scan_known_hoisting(jaxpr_known, known_consts, num_ures, num_sres):
-  # To disable:
-  # return jaxpr_known, known_consts, [False] * num_res, []
-
-  consts = [pe.PartialVal.unknown(a) if isinstance(a := typeof(c), AbstractRef)
-            else pe.PartialVal.known(c) for c in known_consts]
-  others = _map(pe.PartialVal.unknown, jaxpr_known.in_avals[len(consts):])
-  num_known_outs = len(jaxpr_known.out_avals) - num_ures - num_sres
-  inst = [True] * num_known_outs + [False] * num_ures + [True] * num_sres
-  with source_info_util.reset_name_stack():
-    jaxpr_known_, pvals_out, new_known_consts = pe.trace_to_jaxpr_nounits(
-        lu.wrap_init(core.jaxpr_as_fun(jaxpr_known),
-                     debug_info=jaxpr_known.debug_info),
-        consts + others, instantiate=inst)
-  jaxpr_known = pe.convert_constvars_jaxpr(jaxpr_known_)
-  _, ures_pvals, _ = split_list(pvals_out, [num_known_outs, num_ures])
-  which_hoisted = [pval.is_known() for pval in ures_pvals]
-  hoisted_res = [pval.get_known() for pval in ures_pvals if pval.is_known()]
-  mut_consts = [c for c in known_consts if isinstance(typeof(c), AbstractRef)]
-  return jaxpr_known, [*new_known_consts, *mut_consts], which_hoisted, hoisted_res
-
 
 def _scan_partial_eval(trace, *tracers, reverse: bool,
                        length: int, ft_in: ft.FlatTree, ft_out: ft.FlatTree,
@@ -933,10 +895,8 @@ def _scan_partial_eval(trace, *tracers, reverse: bool,
   # promotes at least one carry to unknown. We need at most len(carry)
   # iterations to decide carry_uk, plus one to prepare the jaxpr.
   carry_uk = init_uk
-  # Don't allow forwarding from the carry or numpy.ndarrays.
-  c_ok, k_ok, xs_ok = ft_in.update(
-      [not isinstance(t.pval.get_known(), np.ndarray) for t in tracers]).unpack()
-  fwd = list(ft.pack((c_ok, k_ok.map(lambda _: False), xs_ok)))
+  # Don't allow forwarding from the carry.
+  fwd = [True] * num_consts + [False] * num_carry + [True] * len(xs_uk)
   for _ in range(1 + len(carry_uk)):
     unknowns = const_uk + carry_uk + xs_uk
     jaxpr_known, jaxpr_unknown, out_uk, res_avals, in_fwd_res = \
@@ -960,27 +920,14 @@ def _scan_partial_eval(trace, *tracers, reverse: bool,
              for t, uk in zip(tracers, unknowns)]
   known_ins   = [t.pval.get_known() for t in tracers if     t.pval.is_known()]
 
-  # At this point all non-forwarded residuals are treated as extensive outputs
-  # of jaxpr_known. Hoist out those that only depend on consts.
-  #   Before: jaxpr_known: [*known_ins] -> [*known_outs, *non_fwd_res]
-  #   After: jaxpr_known: [*known_consts_, *known_ins] -> [*known_outs, *ext_res]
-  # where, modulo hoisted res not being broadcast, we have
-  #   non_fwd_res = merge_lists(which_hoisted, ext_res, hoisted_res)
-  known_consts, known_ins = split_list(known_ins, [num_consts_known])
-  jaxpr_known, known_consts_, which_hoisted, hoisted_res = \
-      _scan_known_hoisting(jaxpr_known, known_consts, num_res_out, 0)
-  del num_res_out  # changed
-
   # To make jaxpr_unknown match the scan calling convention, move to the back
-  # binders that don't correspond to hoisted or const-forwarded residuals.
-  #   Before: jaxpr_unknown: [*res, *unknown_ins] -> [*unkown_outs]
-  #   After: jaxpr_unkonwn: [*int_res, *unknown_ins, *ext_res] -> [*unknown_outs]
+  # binders that don't correspond to const-forwarded residuals.
+  #   Before: jaxpr_unknown: [*res, *unknown_ins] -> [*unknown_outs]
+  #   After: jaxpr_unknown: [*int_res, *unknown_ins, *ext_res] -> [*unknown_outs]
   num_unk_in = len(jaxpr_unknown.in_avals) - num_res_in
-  which_hoisted_ = iter(which_hoisted)
-  res_to_move = [not next(which_hoisted_) if f is None else
+  res_to_move = [f is None or
                  f >= len(jaxpr.consts) + num_consts_known + num_carry_known
                  for f in in_fwd_res]
-  assert next(which_hoisted_, None) is None
   jaxpr_unknown = pe.move_binders_to_back(
       jaxpr_unknown, res_to_move + [False] * num_unk_in)
 
@@ -988,24 +935,19 @@ def _scan_partial_eval(trace, *tracers, reverse: bool,
   if not jaxpr_known.out_avals and not jaxpr_known.effects:
     known_outs_ext_res = []
   else:
-    assert len(known_consts_) + len(known_ins) == len(jaxpr_known.in_avals)
-    _, known_carry_g, known_xs_g = \
-        ft_in.filter_with_mask(_map(operator.not_, unknowns)).unpack()
-    _, known_ys_g = ft_out.filter_with_mask(_map(operator.not_, out_uk)).unpack()
+    assert len(known_ins) == len(jaxpr_known.in_avals)
+    ft_in_known = ft_in.filter_with_mask(_map(operator.not_, unknowns))
+    known_carry_g, known_ys_g = \
+        ft_out.filter_with_mask(_map(operator.not_, out_uk)).unpack()
     known_outs_ext_res = scan_p.bind(
-        *known_consts_, *known_ins, jaxpr=jaxpr_known, reverse=reverse,
+        *known_ins, jaxpr=jaxpr_known, reverse=reverse,
         length=length, unroll=unroll,
-        ft_in=ft.pack((ft.nones(len(known_consts_)), known_carry_g, known_xs_g)),
-        ft_out=ft.pack((known_carry_g,
-                        (known_ys_g, ft.nones(which_hoisted.count(False))))))
+        ft_in=ft_in_known,
+        ft_out=ft.pack((known_carry_g, (known_ys_g, ft.nones(num_res_out)))))
   known_outs, ext_res = split_list(known_outs_ext_res, [num_knowns_out])
 
-  # Complete non_fwd_res and then res, then split to match binders.
-  non_fwd_res = merge_lists(which_hoisted, ext_res, hoisted_res)
-  non_fwd_res_ = iter(non_fwd_res)
-  res = [next(non_fwd_res_) if f is None
-         else [*jaxpr.consts, *known_consts, *known_ins][f] for f in in_fwd_res]
-  assert next(non_fwd_res_, None) is None
+  # Complete res using input forwards, then split to match binders.
+  res = subs_list(in_fwd_res, [*jaxpr.consts, *known_ins], ext_res)
   int_res, ext_res = partition_list(res_to_move, res)
 
   # Create input tracers for jaxpr_unknown bind.
@@ -1375,76 +1317,30 @@ def _scan_partial_eval_custom(saveable, unks_in, inst_in, eqn: core.JaxprEqn):
               if type(x) is core.Var and not inst]
   inst_in = [True] * len(inst_in)
 
-  # As an optimization, hoist loop-invariant residuals out of the loop rather
-  # than using extensive outputs for them. See _scan_partial_eval for comments.
-  num_const_known = len(const_uk) - sum(const_uk)
-  num_carry_known = len(carry_uk) - sum(carry_uk)
-  num_xs_known    = len(   xs_uk) - sum(   xs_uk)
-  const_donthoist = [isinstance(a, state.AbstractRef)
-                     for a in jaxpr_known.in_avals[:num_const_known]]
-  jaxpr_known_hoist, jaxpr_known_loop, loop_dep, consts_known_lp_avals = \
-      pe.partial_eval_jaxpr_nounits(
-          jaxpr_known,
-          const_donthoist + [True] * (num_carry_known + num_xs_known),
-          [True] * (len(unks_out) - sum(unks_out)) + [False] * num_res)
-  # jaxpr_known_hoist produces intensive residuals followed by the constants for
-  # jaxpr_known_loop. We adjust jaxpr_staged to accept intensive res as consts.
-  _, loop_dep_res = split_list(loop_dep, [len(loop_dep) - num_res])
-  jaxpr_staged = pe.move_binders_to_front(
-      jaxpr_staged, [False] * sum(inst_in) + _map(operator.not_, loop_dep_res))
-  num_intensive_res = len(loop_dep_res) - sum(loop_dep_res)
-  del loop_dep, num_carry_known, num_xs_known, const_uk
-
-  # Create residual variables.
-  intensive_avals, ext_avals_mapped = partition_list(loop_dep_res, res_avals)
-  ext_avals = [core.unmapped_leading_aval(eqn.params['length'], a)
-               for a in ext_avals_mapped]
+  # Create variables for extensive residuals output by the known eqn.
   newvar = core.gensym()
-  intensive_res = _map(newvar, intensive_avals)
+  ext_avals = [core.unmapped_leading_aval(eqn.params['length'], a)
+               for a in res_avals]
   extensive_res = _map(newvar, ext_avals)
 
-  # Create known eqn, which is a call_p combining evaluation of
-  # jaxpr_known_hoist and a scan of jaxpr_known_loop.
+  # Create known eqn.
   ins_known, _ = partition_list(unks_in, eqn.invars)
   out_binders_known, _ = partition_list(unks_out, eqn.outvars)
-  # jaxpr_known_loop takes as input constants output as res by jaxpr_known_hoist
-  # (corresponding to consts_known_lp_avals) followed by known carry and xs.
-  params_known = dict(eqn.params, jaxpr=jaxpr_known_loop)
-
-  def known(*ins_known):
-    consts_known_maybehoist, ins_known_lp = split_list(ins_known, [num_const_known])
-    consts_known_hoist, consts_known_donthoist = \
-        partition_list(const_donthoist, consts_known_maybehoist)
-    out_hoist = core.jaxpr_as_fun(jaxpr_known_hoist)(*consts_known_hoist)
-    intensive_res, consts_known_lp = split_list(out_hoist, [num_intensive_res])
-    _, known_carry_g, known_xs_g = \
-        ft_in.filter_with_mask(_map(operator.not_, unks_in)).unpack()
-    _, known_ys_g = ft_out.filter_with_mask(_map(operator.not_, unks_out)).unpack()
-    nconsts = len(consts_known_lp) + len(consts_known_donthoist)
-    out_loop = scan_p.bind(
-        *consts_known_lp, *consts_known_donthoist, *ins_known_lp,
-        **dict(params_known,
-               ft_in=ft.pack((ft.nones(nconsts), known_carry_g, known_xs_g)),
-               ft_out=ft.pack((known_carry_g,
-                               (known_ys_g, ft.nones(sum(loop_dep_res)))))))
-    return [*intensive_res, *out_loop]
-
-  call_jaxpr, _ = pe.trace_to_jaxpr(
-      known,
-      ft.flatten_args(*(v.aval for v in ins_known)),
-      debug_info=jaxpr_known_hoist.debug_info)
-
+  ft_in_known = ft_in.filter_with_mask(_map(operator.not_, unks_in))
+  known_carry_g, known_ys_g = ft_out.filter_with_mask(_map(operator.not_, unks_out)).unpack()
+  ft_out_known = ft.pack((known_carry_g, (known_ys_g, ft.nones(num_res))))
+  params_known = dict(eqn.params, jaxpr=jaxpr_known,
+                      ft_in=ft_in_known, ft_out=ft_out_known)
   eqn_known = pe.new_jaxpr_eqn(
-      ins_known, [*intensive_res, *out_binders_known, *extensive_res],
-      core.eval_jaxpr_p, dict(call_jaxpr=call_jaxpr),
-      core.eqn_effects(call_jaxpr, ins_known), eqn.source_info, eqn.ctx)
+      ins_known, [*out_binders_known, *extensive_res],
+      scan_p, params_known,
+      core.eqn_effects(jaxpr_known, ins_known), eqn.source_info, eqn.ctx)
 
   # Create the staged eqn.
   _, out_binders_staged = partition_list(inst_out, eqn.outvars)
-  staged_invars = [*intensive_res, *eqn.invars, *extensive_res]
+  staged_invars = [*eqn.invars, *extensive_res]
   consts_g, carry_g, xs_g = ft_in.unpack()
-  ft_in_s = ft.pack(((ft.nones(len(intensive_res)), consts_g), carry_g,
-                     (xs_g, ft.nones(len(extensive_res)))))
+  ft_in_s = ft.pack((consts_g, carry_g, (xs_g, ft.nones(len(extensive_res)))))
   params_staged = dict(eqn.params, jaxpr=jaxpr_staged, ft_in=ft_in_s)
   eqn_staged = pe.new_jaxpr_eqn(
       staged_invars, out_binders_staged,
@@ -1452,7 +1348,7 @@ def _scan_partial_eval_custom(saveable, unks_in, inst_in, eqn: core.JaxprEqn):
       core.eqn_effects(jaxpr_staged, staged_invars),
       eqn.source_info, eqn.ctx)
 
-  new_vars = [*new_inst, *intensive_res, *extensive_res]
+  new_vars = [*new_inst, *extensive_res]
   for e in [eqn_known, eqn_staged]:
     for eff in e.effects:
       if isinstance(eff, effects.JaxprInputEffect):
@@ -1602,9 +1498,13 @@ ad.primitive_jvps[scan_p] = _scan_jvp
 ad.fancy_transposes[scan_p] = _scan_transpose_fancy
 ad.primitive_linearizations[scan_p] = _scan_linearize
 pe.custom_partial_eval_rules[scan_p] = _scan_partial_eval
+def _scan_partition_rule(in_avals, out_avals, *args, jaxpr, **params):
+  return pxla.partition_fun(_scan_impl, multiple_results=True)(
+      in_avals, out_avals, *args, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+
 mlir.register_lowering(
-    scan_p, mlir.lower_fun(_scan_impl, multiple_results=True),
-    shard_map_collective_rule=lambda *_, **__: None)
+    scan_p, mlir.lower_fun(_scan_impl, multiple_results=True))
+core.decompose_partition_rules[scan_p] = _scan_partition_rule
 batching.fancy_primitive_batchers[scan_p] = _scan_batching_rule
 core.custom_typechecks[scan_p] = partial(_scan_typecheck, False)
 pe.partial_eval_jaxpr_custom_rules[scan_p] = _scan_partial_eval_custom
@@ -2284,34 +2184,42 @@ def _while_dce_rule(used_outputs: list[bool], live_ins: list[bool],
 #   token, x = body(token, x)
 #   token, pred = cond(token, x)
 # ```
+def _while_with_cond_effects(*args, cond_jaxpr, body_jaxpr, cond_nconsts,
+                             body_nconsts):
+  pred_aval = cond_jaxpr.out_avals[0]
+  batched = bool(pred_aval.shape)
+  def cond(args):
+    # Pred can be batched
+    pred = core.eval_jaxpr(cond_jaxpr, cond_jaxpr.consts, *args)[0]
+    if batched:
+      pred = lax.reduce_or(pred, tuple(range(len(pred_aval.shape))))
+    return pred
+  def body(args):
+    return core.eval_jaxpr(body_jaxpr, body_jaxpr.consts, *args)
+  def new_cond(pred_args):
+    pred, *_ = pred_args
+    return pred
+  def new_body(pred_args):
+    _, cond_consts, body_consts, carry = pred_args
+    carry = body((*body_consts, *carry))
+    pred = cond((*cond_consts, *carry))
+    return pred, cond_consts, body_consts, carry
+  cond_consts, body_consts, carry = split_list(
+      args, [cond_nconsts, body_nconsts])
+  pred = cond((*cond_consts, *carry))
+  *_, out = while_loop(
+      new_cond, new_body, (pred, cond_consts, body_consts, carry))
+  return out
+
+
 def _while_lowering(ctx, *args, cond_jaxpr, body_jaxpr, cond_nconsts,
                     body_nconsts):
   pred_aval = cond_jaxpr.out_avals[0]
   batched = bool(pred_aval.shape)
-  cond_ordered_effects = effects.ordered_effects.filter_in(cond_jaxpr.effects)
-  if cond_ordered_effects:
-    def cond(args):
-      # Pred can be batched
-      pred = core.eval_jaxpr(cond_jaxpr, cond_jaxpr.consts, *args)[0]
-      if batched:
-        pred = lax.reduce_or(pred, tuple(range(len(pred_aval.shape))))
-      return pred
-    def body(args):
-      return core.eval_jaxpr(body_jaxpr, body_jaxpr.consts, *args)
-    def new_cond(pred_args):
-      pred, *_ = pred_args
-      return pred
-    def new_body(pred_args):
-      _, cond_consts, body_consts, carry = pred_args
-      carry = body((*body_consts, *carry))
-      pred = cond((*cond_consts, *carry))
-      return pred, cond_consts, body_consts, carry
-    def fun(*args):
-      cond_consts, body_consts, carry = split_list(args, [cond_nconsts, body_nconsts])
-      pred = cond((*cond_consts, *carry))
-      *_, out = while_loop(new_cond, new_body, (pred, cond_consts, body_consts, carry))
-      return out
-    return mlir.lower_fun(fun)(ctx, *args)
+  if effects.ordered_effects.filter_in(cond_jaxpr.effects):
+    return mlir.lower_fun(_while_with_cond_effects)(
+        ctx, *args, cond_jaxpr=cond_jaxpr, body_jaxpr=body_jaxpr,
+        cond_nconsts=cond_nconsts, body_nconsts=body_nconsts)
 
   loop_carry_types = _map(partial(mlir._aval_to_ir_types, ctx.module_context), ctx.avals_in)
   body_effects = effects.ordered_effects.filter_in(body_jaxpr.effects)
@@ -2476,11 +2384,14 @@ def _while_discharge_rule(ctx, *args,
     raise NotImplementedError("Cond jaxpr has consts. If you see this error, "
                               "please open an issue at "
                               "https://github.com/jax-ml/jax/issues")
-  discharged_cond_jaxpr = state_discharge.discharge_state(
-      cond_jaxpr,
-      should_discharge=[*cond_consts_discharge, *carry_discharge],
-      strip_memory_space=ctx.strip_memory_space,
-  )
+  # Clear ambient xla_metadata on while_p while discharging/re-tracing its
+  # subjaxprs so loop-level attributes do not bleed into cond/body ops.
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    discharged_cond_jaxpr = state_discharge.discharge_state(
+        cond_jaxpr,
+        should_discharge=[*cond_consts_discharge, *carry_discharge],
+        strip_memory_space=ctx.strip_memory_space,
+    )
   if discharged_cond_jaxpr.consts:
     raise NotImplementedError
   # body_jaxpr has the signature (*body_consts, *carry) -> carry.
@@ -2489,11 +2400,12 @@ def _while_discharge_rule(ctx, *args,
   # carries. However this doesn't fit the expected signature for the body_jaxpr.
   # Therefore we need to rewrite the jaxpr to shuffle around the `Ref`s so that
   # they are part of the carry.
-  discharged_body_jaxpr = state_discharge.discharge_state(
-      body_jaxpr,
-      should_discharge=[*body_consts_discharge, *carry_discharge],
-      strip_memory_space=ctx.strip_memory_space,
-  )
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    discharged_body_jaxpr = state_discharge.discharge_state(
+        body_jaxpr,
+        should_discharge=[*body_consts_discharge, *carry_discharge],
+        strip_memory_space=ctx.strip_memory_space,
+    )
   if discharged_body_jaxpr.consts:
     raise NotImplementedError
 
@@ -2511,21 +2423,22 @@ def _while_discharge_rule(ctx, *args,
     carry, body_refs_out = split_list(body_carry_refs, [num_carry])
     return [*body_refs_out, *cond_refs, *carry]
 
-  new_body_jaxpr, _ = pe.trace_to_jaxpr(
-      new_body,
-      ft.flatten_args(
-          *remaining_body_const_avals,
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in body_ref_avals + cond_ref_avals
-          ],
-          *carry_avals,
-      ),
-      debug_info=discharged_body_jaxpr.debug_info)
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    new_body_jaxpr, _ = pe.trace_to_jaxpr(
+        new_body,
+        ft.flatten_args(
+            *remaining_body_const_avals,
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in body_ref_avals + cond_ref_avals
+            ],
+            *carry_avals,
+        ),
+        debug_info=discharged_body_jaxpr.debug_info)
   if new_body_jaxpr.consts: raise NotImplementedError
 
   # Since some `Ref`s that were previously consts are now carries, we need to
@@ -2547,30 +2460,31 @@ def _while_discharge_rule(ctx, *args,
     assert len(refs_out) == len(cond_refs)
     return predicate
 
-  new_cond_jaxpr, _ = pe.trace_to_jaxpr(
-      new_cond,
-      ft.flatten_args(
-          *remaining_cond_const_avals,
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in body_ref_avals
-          ],
-          *[
-              state_discharge.discharged_aval(
-                  a,
-                  discharge=True,
-                  strip_memory_space=ctx.strip_memory_space,
-              )
-              for a in cond_ref_avals
-          ],
-          *carry_avals,
-      ),
-      debug_info=cond_jaxpr.debug_info.with_unknown_names(),
-  )
+  with config.UserContext(config.xla_metadata_context_manager, None):
+    new_cond_jaxpr, _ = pe.trace_to_jaxpr(
+        new_cond,
+        ft.flatten_args(
+            *remaining_cond_const_avals,
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in body_ref_avals
+            ],
+            *[
+                state_discharge.discharged_aval(
+                    a,
+                    discharge=True,
+                    strip_memory_space=ctx.strip_memory_space,
+                )
+                for a in cond_ref_avals
+            ],
+            *carry_avals,
+        ),
+        debug_info=cond_jaxpr.debug_info.with_unknown_names(),
+    )
   if new_cond_jaxpr.consts: raise NotImplementedError
 
   out = while_p.bind(*remaining_cond_consts, *remaining_body_consts,
@@ -2604,8 +2518,24 @@ ad.primitive_transposes[while_p] = _while_transpose_error
 batching.fancy_primitive_batchers[while_p] = _while_loop_batching_rule
 pe.partial_eval_jaxpr_custom_rules[while_p] = _while_partial_eval_custom
 core.custom_typechecks[while_p] = _while_typecheck
-mlir.register_lowering(
-    while_p, _while_lowering, shard_map_collective_rule=lambda *_, **__: None)
+
+def _while_partition_rule(in_avals, out_avals, *args, cond_jaxpr, body_jaxpr,
+                          **params):
+  pred_aval, = cond_jaxpr.out_avals
+  if any(pred_aval.sharding.spec):
+    raise NotImplementedError(
+        'Partitioning `while_loop` with a sharded non-scalar predicate is not'
+        f' implemented; got {pred_aval.str_short(True)}.')
+  if effects.ordered_effects.filter_in(cond_jaxpr.effects):
+    return pxla.partition_fun(_while_with_cond_effects)(
+        in_avals, out_avals, *args, cond_jaxpr=cond_jaxpr,
+        body_jaxpr=body_jaxpr, **params)
+  return while_p.bind(
+      *args, cond_jaxpr=pxla.partition_jaxpr(cond_jaxpr),
+      body_jaxpr=pxla.partition_jaxpr(body_jaxpr), **params)
+
+mlir.register_lowering(while_p, _while_lowering)
+core.decompose_partition_rules[while_p] = _while_partition_rule
 state_discharge.register_discharge_rule(while_p)(_while_discharge_rule)
 pe.dce_rules[while_p] = _while_dce_rule
 
@@ -2921,7 +2851,7 @@ def map(f, xs, *, batch_size: int | None = None):
     else:
       scan_ys = None
 
-    flatten = lambda x: x.reshape(-1, *x.shape[2:])
+    flatten = lambda x: x.reshape(x.shape[0] * x.shape[1], *x.shape[2:])
     if scan_ys is None:
       ys = api.vmap(f)(remainder_xs)
     elif remainder_xs is not None:
@@ -3149,7 +3079,7 @@ def _is_supported_cumred(inp, axis, reverse):
       and inp.shape[axis] > 0
       and inp.sharding.spec[axis] is None
       and inp.dtype != np.bool_
-      and not np.issubdtype(inp.dtype, np.complexfloating)
+      and not dtypes.issubdtype(inp.dtype, np.complexfloating)
   )
 
 def _cumred_gpu_lowering(
@@ -3246,13 +3176,15 @@ def _cumulative_reduction_primitive(name, reduce_fn, reduce_window_fn):
   batching.primitive_batchers[reducer_p] = partial(_cumred_batch_rule,
                                                    reducer_p)
 
+  core.collective_rules[reducer_p] = (
+      lambda *_, **__: core.PartitioningRule())
+
   def register_lowering(fn, platform=None):
     mlir.register_lowering(
         reducer_p,
         mlir.lower_fun(fn, multiple_results=False),
         platform=platform,
-        inline=False,
-        shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule())
+        inline=False)
 
   # In XLA, there's a rewriter for an O(N^2) reduce-window implementation.
   register_lowering(
@@ -3304,3 +3236,124 @@ mlir.register_lowering(
     ),
     platform='gpu',
 )
+
+
+### nd_loop, block_slice, and block_update
+
+@dataclasses.dataclass(frozen=True)
+class TpuPipelineParams:
+  """TPU software-pipelining parameters for `lax.nd_loop`."""
+
+  pipelined: bool = True
+  buffering_level: int = 2
+  async_pipeliner: bool = True
+  pipeline_loop_carried_dus: bool = False
+  immediate_revisiting: bool | None = None
+  post_fusion_pipelined: bool = False
+  scoped_vmem_limit_kib: int | None = None
+
+
+def _tpu_attrs(params):
+  if params is None:
+    return {}, {}
+  loop_attrs, body_attrs = {}, {}
+  if params.pipelined:
+    loop_attrs["xla_disable_while_loop_copies"] = "true"
+    loop_attrs["xla_while_loop_async_pipelining_levels"] = str(
+        params.buffering_level if params.async_pipeliner else 0)
+    if params.pipeline_loop_carried_dus:
+      loop_attrs["xla_pipeline_loop_carried_dus"] = "true"
+    if params.immediate_revisiting is not None:
+      loop_attrs["xla_while_loop_async_immediate_revisiting"] = (
+          str(params.immediate_revisiting).lower())
+    if params.post_fusion_pipelined:
+      loop_attrs["xla_post_fusion_pipelined_loop"] = "true"
+  if params.scoped_vmem_limit_kib is not None:
+    body_attrs["scoped_vmem_limit_kib"] = str(params.scoped_vmem_limit_kib)
+  return loop_attrs, body_attrs
+
+
+def _canonicalize_grid(grid):
+  sizes = tuple(_map(operator.index, grid if isinstance(grid, Sequence) else (grid,)))
+  if min(sizes, default=0) < 0 or math.prod(sizes) > np.iinfo(np.int32).max:
+    raise ValueError(f"Invalid grid: {grid!r}")
+  return sizes
+
+
+def _unravel(flat, grid):
+  coords = []
+  for n in reversed(grid[1:]):
+    n = np.int32(max(n, 1))
+    coords.append(lax.rem(flat, n))
+    flat = lax.div(flat, n)
+  return (*(flat,)[:len(grid)], *reversed(coords))
+
+
+def _coerce_index(index):
+  strong = [dtypes.dtype(i) for i in index if not dtypes.is_weakly_typed(i)]
+  return [strong[0].type(i) if strong and type(i) is int else i for i in index]
+
+
+def block_slice(src: Array | np.ndarray, block_shape: Sequence[int],
+                index: Sequence[ArrayLike], *, revisits_tile: bool = True) -> Array:
+  """Reads a tile of `src`, tagging `revisits_tile=False`."""
+  out = slicing.dynamic_slice(src, _coerce_index(index), block_shape)
+  if not revisits_tile:
+    out = xla_metadata.set_xla_metadata(
+        out, xla_while_loop_async_immediate_revisiting="false")
+  return out
+
+
+def block_update(dst: Array | np.ndarray, tile: ArrayLike,
+                 index: Sequence[ArrayLike], *, disjoint: bool = True) -> Array:
+  """Writes `tile` into `dst`, tagging `disjoint=True`."""
+  out = slicing.dynamic_update_slice(dst, tile, _coerce_index(index))
+  if disjoint:
+    out = xla_metadata.set_xla_metadata(
+        out, xla_disjoint_read_write_regions="true")
+  return out
+
+
+@api_boundary
+def nd_loop(
+    grid: int | Sequence[int],
+    body_fun: Callable[..., Any] | None = None,
+    init: Any = None,
+    *,
+    compiler_params: TpuPipelineParams | None = None) -> Any:
+  """Runs `body_fun` over a static 0-based `grid` in row-major order.
+
+  Works as a call or a decorator (when `body_fun` is omitted). When `init` is
+  `None`, `body_fun(*coords)` returns `None` (for `Ref`-based bodies); otherwise
+  `body_fun(*coords, carry)` threads and returns `carry`.
+  """
+  if body_fun is None:
+    return partial(nd_loop, grid, init=init, compiler_params=compiler_params)
+  grid_ = _canonicalize_grid(grid)
+  loop_attrs, body_attrs = _tpu_attrs(compiler_params)
+  trip_count = math.prod(grid_)
+  outer_meta = xla_metadata_lib.current_xla_metadata() or {}
+
+  def _run(use_tpu_attrs: bool) -> Any:
+    @xla_metadata.clear_xla_metadata()
+    @xla_metadata.set_xla_metadata(**outer_meta)
+    def cond(state):
+      return state[0] < np.int32(trip_count)
+
+    @xla_metadata.clear_xla_metadata()
+    @xla_metadata.set_xla_metadata(**{**outer_meta, **(body_attrs if use_tpu_attrs else {})})
+    def step(state):
+      flat, carry = state
+      coords = _unravel(flat, grid_)
+      next_carry = body_fun(*coords) if init is None else body_fun(*coords, carry)
+      return flat + np.int32(1), next_carry
+
+    merged_loop = {**outer_meta, **(loop_attrs if use_tpu_attrs else {})}
+    with xla_metadata.clear_xla_metadata(), xla_metadata.set_xla_metadata(**merged_loop):
+      _, out = while_loop(cond, step, (np.int32(0), init))
+    return out
+
+  if not loop_attrs and not body_attrs:
+    return _run(False)
+  return conditionals.platform_dependent(
+      tpu=lambda: _run(True), default=lambda: _run(False))

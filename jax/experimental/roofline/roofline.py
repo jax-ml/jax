@@ -182,12 +182,11 @@ def _roofline_interpreter(
     map(make_roofline_shape, jaxpr.constvars),
   )
   foreach(write, jaxpr.invars, map(make_roofline_shape, jaxpr.invars))
-  last_used = core.last_used(jaxpr)
 
   current_hbm_bytes = sum_bytes(list(env.values()))
   peak_hbm_bytes = current_hbm_bytes
 
-  for eqn in jaxpr.eqns:
+  for eqn, dead in util.safe_zip(jaxpr.eqns, core.dead_vars(jaxpr)):
     source_info = eqn.source_info.replace(
       name_stack=name_stack + eqn.source_info.name_stack
     )
@@ -241,12 +240,7 @@ def _roofline_interpreter(
       foreach(write, eqn.outvars, outvar_shapes)
 
       # Remove bytes for the no-longer-needed input variables.
-      removed_shapes = [
-          env[v] for v in eqn.invars
-          if not isinstance(v, core.Literal) and last_used[v] is eqn
-      ]
-      current_hbm_bytes -= sum_bytes(removed_shapes)
-      core.clean_up_dead_vars(eqn, env, last_used)
+      current_hbm_bytes -= sum(env.pop(v).bytes for v in dead)
 
       peak_hbm_bytes = max(peak_hbm_bytes, current_hbm_bytes)
 

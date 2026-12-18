@@ -38,8 +38,8 @@ limitations under the License.
 #include "xla/ffi/api/kernel_api.h"
 #include "xla/ffi/api/kernel_c_api.h"
 #include "xla/ffi/api/record_api.h"
-#include "xla/ffi/api/record_c_api.h"
 #include "xla/ffi/ffi.h"
+#include "xla/ffi/kernel_registry_ffi.h"
 #include "xla/ffi/record_ffi.h"
 #include "xla/ffi/type_registry.h"
 #include "xla/stream_executor/device_description.h"
@@ -88,7 +88,6 @@ limitations under the License.
 
 #ifdef JAX_GPU_HIP
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"
 #endif  // JAX_GPU_HIP
 
 #define GPU_RETURN_IF_ERROR(expr) JAX_RETURN_IF_ERROR(JAX_AS_STATUS(expr))
@@ -321,22 +320,17 @@ absl::StatusOr<KernelCall*> GetOrCreateKernelCall(
 
   static absl::Mutex kernel_calls_mutex;
   static auto& kernel_calls =
-      *new absl::flat_hash_map<std::string,
-                               absl::StatusOr<std::unique_ptr<KernelCall>>>
+      *new absl::flat_hash_map<std::string, std::unique_ptr<KernelCall>>
           ABSL_GUARDED_BY(kernel_calls_mutex);
 
   absl::MutexLock writer_lock(kernel_calls_mutex);
-  auto [it, success] = kernel_calls.try_emplace(std::string(opaque),
-                                                absl::InternalError("Pending"));
-  if (success) {
-    it->second = [&]() -> absl::StatusOr<std::unique_ptr<KernelCall>> {
-      JAX_ASSIGN_OR_RETURN(KernelCall call, create_fn());
-      return std::make_unique<KernelCall>(std::move(call));
-    }();
+  if (auto it = kernel_calls.find(opaque); it != kernel_calls.end()) {
+    return it->second.get();
   }
-
-  JAX_RETURN_IF_ERROR(it->second.status());
-  return it->second->get();
+  JAX_ASSIGN_OR_RETURN(KernelCall call, create_fn());
+  auto [it, inserted] = kernel_calls.emplace(
+      std::string(opaque), std::make_unique<KernelCall>(std::move(call)));
+  return it->second.get();
 }
 
 // Creates a `KernelCall` from the given opaque data, and caches it for
@@ -593,10 +587,6 @@ absl::StatusOr<gpuFunction_t> Kernel::GetFunction(gpuStream_t stream) {
   }
   JAX_ASSIGN_OR_RETURN(gpuContext_t context, GetStreamContext(stream));
   return module_image_->GetFunctionForContext(context);
-}
-
-absl::Status Kernel::Initialize(gpuStream_t stream) {
-  return GetFunction(stream).status();
 }
 
 absl::Status Kernel::Launch(gpuStream_t stream, uint32_t grid[3],
@@ -1007,11 +997,10 @@ absl::StatusOr<std::vector<::xla::ffi::KernelArg>> PackKernelArgs(
 
 }  // namespace
 
-absl::Status KernelCall::Initialize(gpuStream_t stream) {
-  return kernel_.Initialize(stream);
-}
-
-absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
+absl::Status KernelCall::LaunchImpl(
+    gpuStream_t stream, void** buffers,
+    absl::FunctionRef<absl::Status(std::vector<::xla::ffi::KernelArg>&)>
+        launch) {
   // params holds pointers into this container; deque guarantees stability.
   std::deque<GpuTensorMap> tma_maps;
   JAX_ASSIGN_OR_RETURN(std::vector<::xla::ffi::KernelArg> kernel_args,
@@ -1054,22 +1043,39 @@ absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
   kernel_args.push_back(
       ::xla::ffi::DevicePointer{reinterpret_cast<void*>(global_scratch)});
   kernel_args.push_back(::xla::ffi::DevicePointer{nullptr});  // Profiling.
-
-  // params holds pointers into kernel_args, which is not resized below.
-  std::vector<void*> params;
-  params.reserve(kernel_args.size());
-  for (auto& arg : kernel_args) {
-    if (auto* dev_ptr = std::get_if<::xla::ffi::DevicePointer>(&arg)) {
-      params.push_back(&dev_ptr->ptr);
-    } else {
-      params.push_back(
-          const_cast<void*>(std::get<::xla::ffi::HostValue>(arg).ptr));
-    }
-  }
-  return kernel_.Launch(stream, grid_, params.data());
+  return launch(kernel_args);
 }
 
-absl::Status KernelCall::Record(gpuStream_t stream, void** buffers,
+absl::Status KernelCall::Launch(gpuStream_t stream, void** buffers) {
+  return LaunchImpl(
+      stream, buffers, [&](std::vector<::xla::ffi::KernelArg>& kernel_args) {
+        // params holds pointers into kernel_args, which is not resized below.
+        std::vector<void*> params;
+        params.reserve(kernel_args.size());
+        for (auto& arg : kernel_args) {
+          if (auto* dev_ptr = std::get_if<::xla::ffi::DevicePointer>(&arg)) {
+            params.push_back(&dev_ptr->ptr);
+          } else {
+            params.push_back(
+                const_cast<void*>(std::get<::xla::ffi::HostValue>(arg).ptr));
+          }
+        }
+        return kernel_.Launch(stream, grid_, params.data());
+      });
+}
+
+absl::Status KernelCall::Launch(
+    gpuStream_t stream, void** buffers,
+    ::xla::ffi::ExecuteKernelRegistry& kernel_registry,
+    const XLA_FFI_Kernel* kernel) {
+  return LaunchImpl(
+      stream, buffers, [&](std::vector<::xla::ffi::KernelArg>& kernel_args) {
+        return kernel_registry.Launch(kernel, GetLaunchDims(kernel_, grid_),
+                                      kernel_.shared_mem_bytes(), kernel_args);
+      });
+}
+
+absl::Status KernelCall::Record(void** buffers, const XLA_FFI_Kernel* kernel,
                                 ::xla::ffi::RecordContext& record_ctx) {
   if (kernel_.global_scratch_size().value_or(0) > 0) {
     return record_ctx.RequestStreamCapture();
@@ -1092,16 +1098,11 @@ absl::Status KernelCall::Record(gpuStream_t stream, void** buffers,
   kernel_args.push_back(::xla::ffi::DevicePointer{nullptr});
 
   switch (record_ctx.action()) {
-    case ::xla::ffi::RecordAction::kCreate: {
-      JAX_ASSIGN_OR_RETURN(gpuFunction_t fn, kernel_.GetFunction(stream));
-      XLA_FFI_LaunchDims dims = GetLaunchDims(kernel_, grid_);
+    case ::xla::ffi::RecordAction::kCreate:
       return record_ctx
-          .CreateLaunch(
-              kernel_.kernel_name().c_str(), reinterpret_cast<const void*>(fn),
-              /*kernel_size=*/0, ::xla::ffi::SourceFormat::kFunctionPtr, dims,
-              kernel_.shared_mem_bytes(), /*uses_pdl=*/false, kernel_args)
+          .CreateLaunch(kernel, GetLaunchDims(kernel_, grid_),
+                        kernel_.shared_mem_bytes(), kernel_args)
           .status();
-    }
     case ::xla::ffi::RecordAction::kUpdate:
       if (record_ctx.commands().size() != 1) {
         return absl::InternalError(
@@ -1327,68 +1328,161 @@ static absl::StatusOr<std::vector<void*>> CombineBuffers(
   return buffers;
 }
 
-// Retrieves the cached KernelCall from the instantiate result, or creates and
-// caches it (running autotuning if needed) on first call.
-static absl::StatusOr<KernelCall*> ResolveKernelCall(
-    gpuStream_t stream, TritonKernelInstantiateResult* instantiate_result,
-    void** buffers, ::xla::ffi::Dictionary attrs) {
+namespace {
+
+// Returns the handle that Initialize registered for the autotuning candidate
+// with `image`.
+absl::StatusOr<const XLA_FFI_Kernel*> FindCandidateKernel(
+    const TritonKernelInstantiateResult& instantiate_result,
+    const ModuleImage* image) {
+  for (const TritonKernelInstantiateResult::Candidate& candidate :
+       instantiate_result.candidates) {
+    if (candidate.image != image) {
+      continue;
+    }
+    if (const XLA_FFI_Kernel* kernel =
+            candidate.kernel.load(std::memory_order_acquire);
+        kernel != nullptr) {
+      return kernel;
+    }
+  }
+  return absl::FailedPreconditionError(
+      "Triton autotune candidate not registered during FFI Initialize stage.");
+}
+
+// Returns the handle registered for `kernel_call`, the resolved kernel call of
+// `instantiate_result`.
+absl::StatusOr<const XLA_FFI_Kernel*> ResolveRegisteredKernel(
+    const TritonKernelInstantiateResult* instantiate_result,
+    const KernelCall* kernel_call) {
+  if (instantiate_result->candidates.size() == 1) {
+    if (const XLA_FFI_Kernel* kernel =
+            instantiate_result->candidates[0].kernel.load(
+                std::memory_order_acquire);
+        kernel != nullptr) {
+      return kernel;
+    }
+  } else if (absl::StatusOr<const XLA_FFI_Kernel*> kernel = FindCandidateKernel(
+                 *instantiate_result, kernel_call->kernel().module_image());
+             kernel.ok()) {
+    return *kernel;
+  }
+  return absl::FailedPreconditionError(
+      "Triton kernel was not registered during FFI Initialize stage (is "
+      "the Initialize handler registered?).");
+}
+
+// Pins `kernel_call` on `instantiate_result` if none is set yet, and returns
+// whichever KernelCall won so Execute and Record stay on the same candidate.
+KernelCall* PinKernelCall(TritonKernelInstantiateResult* instantiate_result,
+                          KernelCall* kernel_call) {
+  KernelCall* expected = nullptr;
+  if (instantiate_result->cached_kernel_call.compare_exchange_strong(
+          expected, kernel_call, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return kernel_call;
+  }
+  return expected;
+}
+
+// Creates the KernelCall using GetOrCreateKernelCall so that results are
+// cached, and stores it on the instantiate result.
+absl::StatusOr<KernelCall*> CacheKernelCall(
+    TritonKernelInstantiateResult* instantiate_result,
+    ::xla::ffi::Dictionary attrs,
+    absl::FunctionRef<absl::StatusOr<KernelCall>()> create_kernel_call) {
+  // We only use opaque as a key for the kernel call cache.
+  JAX_ASSIGN_OR_RETURN(std::string_view opaque,
+                       attrs.get<std::string_view>("opaque"));
+  JAX_ASSIGN_OR_RETURN(KernelCall * kernel_call,
+                       GetOrCreateKernelCall(opaque, create_kernel_call));
+  return PinKernelCall(instantiate_result, kernel_call);
+}
+
+// Registers `candidate`'s CUBIN with XLA's kernel registry for the current
+// device and caches the handle on `candidate.kernel`.
+absl::Status RegisterCandidate(
+    ::xla::ffi::InitializeKernelRegistry& kernel_registry,
+    TritonKernelInstantiateResult::Candidate& candidate) {
+  const XLA_FFI_Kernel* existing =
+      candidate.kernel.load(std::memory_order_acquire);
+  const std::vector<uint8_t>& binary = candidate.image->module_image();
+  JAX_ASSIGN_OR_RETURN(
+      ::xla::ffi::RegisterResult registered,
+      kernel_registry.Register(candidate.image->kernel_name(), binary.data(),
+                               binary.size(), ::xla::ffi::SourceFormat::kCubin,
+                               /*uses_pdl=*/false,
+                               ::xla::ffi::RequiredFeatures::None(), existing));
+  if (registered.kernel != existing) {
+    candidate.kernel.store(registered.kernel, std::memory_order_release);
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<KernelCall*> ResolveKernelCall(
+    TritonKernelInstantiateResult* instantiate_result,
+    absl::FunctionRef<absl::StatusOr<KernelCall*>()> resolve_autotuned) {
   if (instantiate_result == nullptr) {
     return absl::InvalidArgumentError("Instantiate result is null.");
   }
-
-  KernelCall* kernel_call =
-      instantiate_result->cached_kernel_call.load(std::memory_order_acquire);
-
-  if (kernel_call == nullptr) [[unlikely]] {
-    // Creates the KernelCall using GetOrCreateKernelCall so that results are
-    // cached.
-    auto create_kernel_call = [&]() -> absl::StatusOr<KernelCall> {
-      switch (instantiate_result->proto.call_case()) {
-        case jax_triton::TritonCustomCallStateProto::kKernelCall: {
-          return KernelCall::FromProto(instantiate_result->proto.kernel_call());
-        }
-        case jax_triton::TritonCustomCallStateProto::
-            kAutotuningKernelCandidates: {
-          JAX_ASSIGN_OR_RETURN(
-              AutotunedKernelCall autotuned_call,
-              AutotunedKernelCall::FromProto(
-                  instantiate_result->proto.autotuning_kernel_candidates()));
-          // The returned KernelCall is fully compiled down to machine code, and
-          // thus ready to be executed.
-          return AutotunedKernelCall::Autotune(
-              std::move(autotuned_call), stream, buffers,
-              [&](KernelCall& call) { return call.Launch(stream, buffers); });
-        }
-        default:
-          return absl::InvalidArgumentError("Unknown kernel call type.");
-      }
-    };
-    // We only use opaque as a key for the kernel call cache.
-    JAX_ASSIGN_OR_RETURN(std::string_view opaque,
-                         attrs.get<std::string_view>("opaque"));
-    JAX_ASSIGN_OR_RETURN(kernel_call,
-                         GetOrCreateKernelCall(opaque, create_kernel_call));
-
-    instantiate_result->cached_kernel_call.store(kernel_call,
-                                                 std::memory_order_release);
+  if (KernelCall* kernel_call = instantiate_result->cached_kernel_call.load(
+          std::memory_order_acquire);
+      kernel_call != nullptr) {
+    return kernel_call;
   }
-  return kernel_call;
+  if (instantiate_result->candidates.size() == 1) {
+    return absl::FailedPreconditionError(
+        "Triton kernel was not registered during FFI Initialize stage (is "
+        "the Initialize handler registered?).");
+  }
+  return resolve_autotuned();
 }
 
+// Pins the first autotuning candidate registered during Initialize on
+// `instantiate_result`. Used by Record when a call is recorded before it ever
+// ran (for example, in a conditional branch not taken during warmup) and cannot
+// time the candidates.
+absl::StatusOr<KernelCall*> PinFirstRegisteredCandidate(
+    TritonKernelInstantiateResult& instantiate_result) {
+  for (size_t i = 0; i < instantiate_result.candidates.size(); ++i) {
+    if (instantiate_result.candidates[i].kernel.load(
+            std::memory_order_acquire) == nullptr) {
+      continue;
+    }
+    JAX_ASSIGN_OR_RETURN(
+        KernelCall call,
+        KernelCall::FromProto(*instantiate_result.candidates[i].call));
+    auto fallback = std::make_unique<KernelCall>(std::move(call));
+    KernelCall* raw = fallback.get();
+    KernelCall* pinned = PinKernelCall(&instantiate_result, raw);
+    if (pinned == raw) {
+      LOG(WARNING) << "Triton kernel recorded into a command buffer before it "
+                      "ran, so it is not autotuned. Using "
+                   << instantiate_result.proto.autotuning_kernel_candidates()
+                          .configs(static_cast<int>(i))
+                          .description();
+      instantiate_result.owned_fallback_call = std::move(fallback);
+    }
+    return pinned;
+  }
+  return absl::FailedPreconditionError(
+      "No Triton autotune candidate was registered during Initialize.");
+}
+
+}  // namespace
+
 // Sets the command buffer warmup preference in the XLA prepare stage: warmup is
-// required only when the custom call has autotuning candidates that have not
-// yet been resolved and cached.
+// required only when there are multiple candidates to autotune and none has
+// been resolved and cached yet.
 absl::Status TritonKernelCallFfiPrepare(
     TritonKernelInstantiateResult* instantiate_result,
     ::xla::gpu::CommandBufferRequests* cmd_buffer_requests) {
   if (instantiate_result == nullptr) {
     return absl::InvalidArgumentError("Instantiate result is null.");
   }
-  bool requires_warmup =
-      instantiate_result->proto.call_case() ==
-          jax_triton::TritonCustomCallStateProto::kAutotuningKernelCandidates &&
-      instantiate_result->cached_kernel_call.load(std::memory_order_acquire) ==
-          nullptr;
+  bool requires_warmup = instantiate_result->candidates.size() > 1 &&
+                         instantiate_result->cached_kernel_call.load(
+                             std::memory_order_acquire) == nullptr;
   cmd_buffer_requests->SetRequiresWarmup(requires_warmup);
   return absl::OkStatus();
 }
@@ -1399,48 +1493,50 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ctx<::xla::ffi::State<TritonKernelInstantiateResult>>()
         .Ctx<::xla::ffi::CommandBufferRequests>());
 
-// Pre-loads the GPU module into the context during the XLA initialize stage
-// (before command buffer capture begins). For non-autotuned kernels, also
-// populates cached_kernel_call on the instantiate result.
+// Registers the GPU module(s) with XLA's kernel registry during the XLA
+// initialize stage (before command buffer capture begins). For single-candidate
+// kernels, also populates cached_kernel_call on the instantiate result.
 absl::Status TritonKernelCallFfiInitialize(
     gpuStream_t stream, TritonKernelInstantiateResult* instantiate_result,
+    ::xla::ffi::InitializeKernelRegistry kernel_registry,
     ::xla::ffi::Dictionary attrs) {
   if (instantiate_result == nullptr) {
     return absl::InvalidArgumentError("Instantiate result is null.");
   }
-  if (KernelCall* kernel_call = instantiate_result->cached_kernel_call.load(
-          std::memory_order_acquire);
-      kernel_call != nullptr) {
-    return kernel_call->Initialize(stream);
+  KernelCall* kernel_call =
+      instantiate_result->cached_kernel_call.load(std::memory_order_acquire);
+  if (kernel_call == nullptr && instantiate_result->candidates.size() == 1) {
+    JAX_ASSIGN_OR_RETURN(
+        kernel_call, CacheKernelCall(instantiate_result, attrs, [&] {
+          return KernelCall::FromProto(*instantiate_result->candidates[0].call);
+        }));
+  }
+  if (kernel_call != nullptr) {
+    const ModuleImage* image = kernel_call->kernel().module_image();
+    for (TritonKernelInstantiateResult::Candidate& candidate :
+         instantiate_result->candidates) {
+      if (candidate.image == image) {
+        return RegisterCandidate(kernel_registry, candidate);
+      }
+    }
+    return absl::FailedPreconditionError(
+        "Cached Triton kernel does not match any candidate.");
   }
 
-  switch (instantiate_result->proto.call_case()) {
-    case jax_triton::TritonCustomCallStateProto::kKernelCall: {
-      JAX_ASSIGN_OR_RETURN(
-          KernelCall * kernel_call,
-          ResolveKernelCall(stream, instantiate_result, /*buffers=*/nullptr,
-                            attrs));
-      return kernel_call->Initialize(stream);
+  // Register all launchable candidates so module loading never happens during
+  // stream capture. Autotuning itself will run lazily on the first execute call
+  // and launch the candidates registered here.
+  JAX_ASSIGN_OR_RETURN(gpuDevice_t device, GetStreamDevice(stream));
+  // Same check as Kernel::CanLaunchOnDevice.
+  const uint32_t max_shared_mem = MaxSharedMemoryPerBlock(device).value_or(0);
+  for (TritonKernelInstantiateResult::Candidate& candidate :
+       instantiate_result->candidates) {
+    if (candidate.image->shared_mem_bytes() > max_shared_mem) {
+      continue;
     }
-    case jax_triton::TritonCustomCallStateProto::kAutotuningKernelCandidates: {
-      // Pre-load the GPU module for all candidate kernels so that module
-      // loading does not happen during stream capture. Autotuning itself will
-      // run lazily on the first execute call.
-      JAX_ASSIGN_OR_RETURN(gpuDevice_t device, GetStreamDevice(stream));
-      for (const auto& config :
-           instantiate_result->proto.autotuning_kernel_candidates().configs()) {
-        JAX_ASSIGN_OR_RETURN(Kernel kernel,
-                             Kernel::FromProto(config.kernel_call().kernel()));
-        if (!kernel.CanLaunchOnDevice(device)) {
-          continue;
-        }
-        JAX_RETURN_IF_ERROR(kernel.Initialize(stream));
-      }
-      return absl::OkStatus();
-    }
-    default:
-      return absl::InvalidArgumentError("Unknown kernel call type.");
+    JAX_RETURN_IF_ERROR(RegisterCandidate(kernel_registry, candidate));
   }
+  return absl::OkStatus();
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -1448,19 +1544,43 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ::xla::ffi::Ffi::BindInitialize()
         .Ctx<::xla::ffi::PlatformStream<gpuStream_t>>()
         .Ctx<::xla::ffi::State<TritonKernelInstantiateResult>>()
+        .Ctx<::xla::ffi::KernelRegistry>()
         .Attrs());
 
 // Launches the kernel call, lazily autotuning/resolving it on the first
 // execution.
 absl::Status TritonKernelCallFfi(
     gpuStream_t stream, TritonKernelInstantiateResult* instantiate_result,
+    ::xla::ffi::ExecuteKernelRegistry kernel_registry,
     ::xla::ffi::RemainingArgs args, ::xla::ffi::RemainingRets rets,
     ::xla::ffi::Dictionary attrs) {
   JAX_ASSIGN_OR_RETURN(std::vector<void*> buffers, CombineBuffers(args, rets));
   JAX_ASSIGN_OR_RETURN(
-      KernelCall * kernel_call,
-      ResolveKernelCall(stream, instantiate_result, buffers.data(), attrs));
-  return kernel_call->Launch(stream, buffers.data());
+      KernelCall * kernel_call, ResolveKernelCall(instantiate_result, [&] {
+        return CacheKernelCall(
+            instantiate_result, attrs, [&]() -> absl::StatusOr<KernelCall> {
+              JAX_ASSIGN_OR_RETURN(AutotunedKernelCall autotuned_call,
+                                   AutotunedKernelCall::FromProto(
+                                       instantiate_result->proto
+                                           .autotuning_kernel_candidates()));
+              // The returned KernelCall is fully compiled down to machine code,
+              // and thus ready to be executed.
+              return AutotunedKernelCall::Autotune(
+                  std::move(autotuned_call), stream, buffers.data(),
+                  [&](KernelCall& call) -> absl::Status {
+                    JAX_ASSIGN_OR_RETURN(
+                        const XLA_FFI_Kernel* kernel,
+                        FindCandidateKernel(*instantiate_result,
+                                            call.kernel().module_image()));
+                    return call.Launch(stream, buffers.data(), kernel_registry,
+                                       kernel);
+                  });
+            });
+      }));
+  JAX_ASSIGN_OR_RETURN(
+      const XLA_FFI_Kernel* kernel,
+      ResolveRegisteredKernel(instantiate_result, kernel_call));
+  return kernel_call->Launch(stream, buffers.data(), kernel_registry, kernel);
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -1468,31 +1588,34 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     ::xla::ffi::Ffi::Bind()
         .Ctx<::xla::ffi::PlatformStream<gpuStream_t>>()
         .Ctx<::xla::ffi::State<TritonKernelInstantiateResult>>()
+        .Ctx<::xla::ffi::KernelRegistry>()
         .RemainingArgs()
         .RemainingRets()
         .Attrs(),
     {::xla::ffi::Traits::kCmdBufferCompatible});
 
 absl::Status TritonKernelCallFfiRecord(
-    gpuStream_t stream, TritonKernelInstantiateResult* instantiate_result,
+    TritonKernelInstantiateResult* instantiate_result,
     ::xla::ffi::RecordContext record_ctx, ::xla::ffi::RemainingArgs args,
-    ::xla::ffi::RemainingRets rets, ::xla::ffi::Dictionary attrs) {
+    ::xla::ffi::RemainingRets rets) {
   JAX_ASSIGN_OR_RETURN(std::vector<void*> buffers, CombineBuffers(args, rets));
   JAX_ASSIGN_OR_RETURN(
-      KernelCall * kernel_call,
-      ResolveKernelCall(stream, instantiate_result, buffers.data(), attrs));
-  return kernel_call->Record(stream, buffers.data(), record_ctx);
+      KernelCall * kernel_call, ResolveKernelCall(instantiate_result, [&] {
+        return PinFirstRegisteredCandidate(*instantiate_result);
+      }));
+  JAX_ASSIGN_OR_RETURN(
+      const XLA_FFI_Kernel* kernel,
+      ResolveRegisteredKernel(instantiate_result, kernel_call));
+  return kernel_call->Record(buffers.data(), kernel, record_ctx);
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     kTritonKernelCallFfiRecord, TritonKernelCallFfiRecord,
     ::xla::ffi::Ffi::BindRecord()
-        .Ctx<::xla::ffi::PlatformStream<gpuStream_t>>()
         .Ctx<::xla::ffi::State<TritonKernelInstantiateResult>>()
         .Ctx<::xla::ffi::Extension<::xla::ffi::RecordExtension>>()
         .RemainingArgs()
-        .RemainingRets()
-        .Attrs());
+        .RemainingRets());
 
 }  // namespace jax::JAX_GPU_NAMESPACE
 
@@ -1519,6 +1642,45 @@ struct TypeRegistry::SerDes<
 }  // namespace xla::ffi
 
 namespace jax::JAX_GPU_NAMESPACE {
+
+TritonKernelInstantiateResult::~TritonKernelInstantiateResult() = default;
+
+absl::Status TritonKernelInstantiateResult::InitCandidates() {
+  auto init_candidate = [](const jax_triton::TritonKernelCall& call_proto,
+                           Candidate& candidate) -> absl::Status {
+    const jax_triton::TritonKernel& kernel_proto = call_proto.kernel();
+    if (!kernel_proto.has_module_image()) {
+      return absl::InvalidArgumentError(
+          "Triton kernel has no compiled module image.");
+    }
+    JAX_ASSIGN_OR_RETURN(
+        candidate.image,
+        ModuleImage::FromProto(kernel_proto.module_image(), kernel_proto.ptx(),
+                               kernel_proto.compute_capability()));
+    candidate.call = &call_proto;
+    return absl::OkStatus();
+  };
+  switch (proto.call_case()) {
+    case jax_triton::TritonCustomCallStateProto::kKernelCall:
+      candidates = std::vector<Candidate>(1);
+      return init_candidate(proto.kernel_call(), candidates[0]);
+    case jax_triton::TritonCustomCallStateProto::kAutotuningKernelCandidates: {
+      const auto& configs = proto.autotuning_kernel_candidates().configs();
+      if (configs.empty()) {
+        return absl::InvalidArgumentError(
+            "Autotuned Triton kernel call has no configs.");
+      }
+      candidates = std::vector<Candidate>(configs.size());
+      for (int i = 0; i < configs.size(); ++i) {
+        JAX_RETURN_IF_ERROR(
+            init_candidate(configs[i].kernel_call(), candidates[i]));
+      }
+      return absl::OkStatus();
+    }
+    default:
+      return absl::InvalidArgumentError("Unknown kernel call type.");
+  }
+}
 
 // Compiles the kernel down to machine code (e.g. CUBIN) and stores it in the
 // TritonKernelInstantiateResult. In case of AutotunedKernels it compiles all
@@ -1560,6 +1722,7 @@ TritonKernelCallFfiInstantiate(const stream_executor::GpuComputeCapability* cc,
       return absl::InvalidArgumentError("Unknown kernel call type.");
   }
 
+  JAX_RETURN_IF_ERROR(instantiate_result->InitCandidates());
   return instantiate_result;
 }
 

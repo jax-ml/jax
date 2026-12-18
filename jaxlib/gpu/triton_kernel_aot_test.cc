@@ -88,7 +88,7 @@ TEST_F(TritonKernelAotTest, TritonKernelCallFfiAotFromHloFile) {
 
   xla::CompileOptions compile_options;
   ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<xla::PjRtExecutable> executable,
+      xla::PjRtExecutableRef executable,
       client->Compile(xla::XlaComputation(module->ToProto()), compile_options));
 
   ASSERT_OK_AND_ASSIGN(std::string serialized_aot_result,

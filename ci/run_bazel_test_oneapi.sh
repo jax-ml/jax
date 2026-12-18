@@ -133,7 +133,7 @@ bazel test --config=$TEST_CONFIG \
        --test_tag_filters=-multiaccelerator,-multiaccelerator-only \
        --test_env=TF_CPP_MIN_LOG_LEVEL=0 \
        --test_env=JAX_SKIP_SLOW_TESTS=true \
-       --action_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
+       --test_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
        --color=yes \
        //tests:gpu_tests //tests:backend_independent_tests
        # TODO(Intel-tf): uncomment this when pallas GPU tests are working
@@ -157,7 +157,7 @@ bazel test --config=$TEST_CONFIG \
       --test_tag_filters=multiaccelerator,multiaccelerator-only \
       --test_env=TF_CPP_MIN_LOG_LEVEL=0 \
       --test_env=JAX_SKIP_SLOW_TESTS=true \
-      --action_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
+      --test_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
       --color=yes \
       //tests:gpu_tests //tests/multiprocess:gpu_tests
       # TODO(Intel-tf): uncomment this when pallas GPU tests are working
