@@ -3029,6 +3029,88 @@ class ArrayPjitTest(jtu.JaxTestCase):
         out2.sharding._to_xla_hlo_sharding(out2.ndim))
     self.assertListEqual(ns2, [2, 2, 1, 1])
 
+  def _device_put_params(self, f, *args):
+    jaxpr = jax.make_jaxpr(f)(*args)
+    eqns = [e for e in jaxpr.eqns if e.primitive.name == 'device_put']
+    self.assertLen(eqns, 1)
+    return eqns[0].params
+
+  def test_device_put_vmap_spmd_axis_name(self):
+    mesh = jtu.create_mesh((2, 2), ('x', 'y'))
+    s = NamedSharding(mesh, P('y'), memory_kind='device')
+    x = jax.ShapeDtypeStruct(
+        (2, 4), jnp.float32,
+        sharding=NamedSharding(mesh, P('x', 'y'), memory_kind='pinned_host'))
+
+    params = self._device_put_params(
+        jax.vmap(lambda a: jax.device_put(a, s), spmd_axis_name='x'), x)
+    self.assertEqual(
+        params['devices'],
+        (NamedSharding(mesh, P('x', 'y'), memory_kind='device'),))
+
+    x_t = jax.ShapeDtypeStruct(
+        (4, 2), jnp.float32,
+        sharding=NamedSharding(mesh, P('y', 'x'), memory_kind='pinned_host'))
+    params = self._device_put_params(
+        jax.vmap(lambda a: jax.device_put(a, s), in_axes=1, out_axes=1,
+                 spmd_axis_name='x'), x_t)
+    self.assertEqual(
+        params['devices'],
+        (NamedSharding(mesh, P('y', 'x'), memory_kind='device'),))
+
+    params = self._device_put_params(
+        jax.vmap(lambda a: jax.device_put(a, s)), x)
+    self.assertEqual(
+        params['devices'],
+        (NamedSharding(mesh, P(None, 'y'), memory_kind='device'),))
+
+    fmt = Format(DLL(major_to_minor=(0,)), s)
+    params = self._device_put_params(
+        jax.vmap(lambda a: jax.device_put(a, fmt), spmd_axis_name='x'), x)
+    self.assertEqual(
+        params['devices'],
+        (Format(DLL(major_to_minor=(0, 1)),
+                NamedSharding(mesh, P('x', 'y'), memory_kind='device')),))
+
+    with self.assertRaisesRegex(
+        ValueError, r"vmap spmd_axis_name \('x',\) cannot appear"):
+      jax.make_jaxpr(jax.vmap(
+          lambda a: jax.device_put(a, NamedSharding(mesh, P('x'))),
+          spmd_axis_name='x'))(x)
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_device_put_vmap_explicit_mesh_axis(self, mesh):
+    s = NamedSharding(mesh, P('x', 'y'))
+    x = jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=s)
+    f = jax.vmap(lambda a: jax.device_put(a, NamedSharding(mesh, P('y'))),
+                 spmd_axis_name='x')
+    params = self._device_put_params(f, x)
+    self.assertEqual(params['devices'], (s,))
+    self.assertEqual(
+        params['srcs'],
+        (NamedSharding(mesh.abstract_mesh, P('x', 'y'), memory_kind='device'),))
+    out = jax.eval_shape(jax.jit(f, in_shardings=s), x)
+    self.assertEqual(out.sharding.spec, P('x', 'y'))
+
+    unreduced_s = NamedSharding(mesh, P(unreduced={'y'}))
+    params = self._device_put_params(
+        jax.vmap(lambda a: jax.device_put(a, unreduced_s), spmd_axis_name='x'),
+        x)
+    self.assertEqual(
+        params['devices'], (NamedSharding(mesh, P('x', unreduced={'y'})),))
+
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_device_put_vmap_explicit_mesh_axis_conflict(self, mesh):
+    x = jax.ShapeDtypeStruct((2, 4), jnp.float32,
+                             sharding=NamedSharding(mesh, P('x', 'y')))
+    for spec in (P('x'), P(unreduced={'x'})):
+      with self.assertRaisesRegex(
+          ValueError,
+          r"vmapped away explicit mesh axis \('x',\) cannot appear"):
+        jax.make_jaxpr(jax.vmap(
+            lambda a, spec=spec: jax.device_put(a, NamedSharding(mesh, spec)),
+            spmd_axis_name='x'))(x)
+
   def test_device_put_sharding_nondivisible_sharding_error(self):
     mesh = jtu.create_mesh((2,), ('x',))
     s = NamedSharding(mesh, P('x'))
