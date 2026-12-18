@@ -200,7 +200,8 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
     ):
       kernel()
 
-  def test_emit_pipeline_input_hbm_memory_space(self):
+  @parameterized.parameters(False, True)
+  def test_emit_pipeline_input_hbm_memory_space(self, no_pipelining):
     def pipeline_body(step, x_ref, y_ref, z_ref, o_ref, scratch_ref):
       del step  # Unused.
       pltpu.sync_copy(y_ref, o_ref)
@@ -224,6 +225,7 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
                            memory_space=pltpu.HBM),
           ],
           out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+          no_pipelining=no_pipelining,
           _explicit_indices=True,
       )(x_hbm_ref, y_hbm_ref, z_hbm_ref, o_hbm_ref)
 

@@ -1845,6 +1845,8 @@ def sync_copy(src: jax_core.Ref | BufferedRef, dst: jax_core.Ref | BufferedRef, 
     bref = dst
     hbm_ref = src
     copy_in = True
+  if not (bref.is_buffered or bref.has_allocated_buffer):
+    return
   window_ref = bref.current_ref
   if not bref.is_trivial_windowing:
     hbm_slice = bref.get_dma_slice(_ref_to_value_aval(hbm_ref), indices)
