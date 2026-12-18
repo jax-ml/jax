@@ -1094,6 +1094,121 @@ class InterpretTest(jtu.JaxTestCase):
     ):
       f(jnp.arange(8))
 
+  @parameterized.parameters(
+      pltpu.SemaphoreType.BARRIER,
+      pltpu.SemaphoreType.BARRIER((2,)),
+  )
+  def test_allocating_barrier_semaphore_raises(self, sem_type):
+    @jax.jit
+    def f_scratch(x):
+      def kernel(x_ref, o_ref, _):
+        o_ref[...] = x_ref[...]
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          scratch_shapes=[sem_type],
+          interpret=pltpu.InterpretParams(),
+      )(x)
+
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot allocate a barrier semaphore in `scratch_shapes`'
+    ):
+      f_scratch(jnp.arange(8))
+
+    @jax.jit
+    def f_scoped(x):
+      def kernel(x_ref, o_ref):
+        def body(_):
+          o_ref[...] = x_ref[...]
+
+        pl.run_scoped(body, sem_type)
+
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          interpret=pltpu.InterpretParams(),
+      )(x)
+
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot allocate a barrier semaphore in `run_scoped`'
+    ):
+      f_scoped(jnp.arange(8))
+
+  def test_barrier_semaphore_separate_namespace_from_allocated_semaphore(self):
+    def kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(bar, 1)
+
+      def body(reg_sem):
+        pl.semaphore_signal(reg_sem, 1)
+        pl.semaphore_wait(reg_sem, 1)
+
+      # `reg_sem` gets ID 2000, matching `collective_id=2000`. Verify both can
+      # be used independently without colliding.
+      pl.run_scoped(body, pltpu.SemaphoreType.REGULAR)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.ones_like(o_ref)
+
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        compiler_params=pltpu.CompilerParams(collective_id=2000),
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )()
+    np.testing.assert_array_equal(out, jnp.ones((8, 128), jnp.float32))
+
+  def test_barrier_semaphore_in_dma_raises(self):
+    self.addCleanup(pltpu.reset_tpu_interpret_mode_state)
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape((8, 128))
+
+    def run(kernel, *, scratch_shapes=()):
+      return jax.jit(
+          pl.pallas_call(
+              kernel,
+              out_shape=jax.ShapeDtypeStruct.like(x),
+              in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+              out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+              scratch_shapes=scratch_shapes,
+              compiler_params=pltpu.CompilerParams(collective_id=0),
+              interpret=pltpu.InterpretParams(),
+          )
+      )(x)
+
+    def start_dst_kernel(x_ref, o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pltpu.make_async_copy(x_ref, o_ref, bar).start()
+
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot use a barrier semaphore in `dma_start`'
+    ):
+      run(start_dst_kernel)
+
+    def start_src_kernel(x_ref, o_ref, dma_sem):
+      bar = pltpu.get_barrier_semaphore()
+      pltpu.make_async_copy(x_ref, o_ref, dma_sem, src_sem=bar).start()
+
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot use a barrier semaphore in `dma_start`'
+    ):
+      run(start_src_kernel, scratch_shapes=[pltpu.SemaphoreType.DMA])
+
+    def wait_src_kernel(x_ref, o_ref, dma_sem):
+      bar = pltpu.get_barrier_semaphore()
+      pltpu.make_async_copy(x_ref, o_ref, dma_sem, src_sem=bar).wait_write()
+
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot use a barrier semaphore in `dma_wait`'
+    ):
+      run(wait_src_kernel, scratch_shapes=[pltpu.SemaphoreType.DMA])
+
+    def wait_dst_kernel(x_ref, o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pltpu.make_async_copy(x_ref, o_ref, bar).wait()
+
+    with self.assertRaisesRegex(ValueError, r'dma_wait requires a DMA semaphore'):
+      run(wait_dst_kernel)
+
   @parameterized.product(
       first_core_to_copy=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
@@ -1756,6 +1871,18 @@ class InterpretTest(jtu.JaxTestCase):
   def test_clip_range_to_shape_negative_int(self):
     self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
 
+  def test_clip_range_to_shape_empty_slice(self):
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape(
+            (slice(0, 0, 1), slice(0, 128, 1)), (0, 128)
+        ),
+        (slice(0, 0, 1), slice(0, 128, 1)),
+    )
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape((slice(8, 8, 1),), (8,)),
+        (slice(0, 0, 1),),
+    )
+
   @parameterized.named_parameters(
       ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
       ('overlapping', slice(0, 3), slice(2, 8), True),
@@ -1789,6 +1916,138 @@ class InterpretTest(jtu.JaxTestCase):
             (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
         )
     )
+
+  @parameterized.parameters('eager', 'on_wait')
+  def test_zero_byte_dma_does_not_leak_task_on_reused_semaphore(
+      self, dma_execution_mode
+  ):
+    # Reproduces a bug where an un-cleared 0-byte DMA task on `sem` referencing
+    # a deallocated `run_scoped` buffer gets popped (LIFO) when `real_copy`
+    # later waits on `sem`. Also covers boundary empty slices (start == dim)
+    # and starting a 0-byte DMA without waiting.
+    def kernel(x_ref, o_ref, sem):
+      real_copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      real_copy.start()
+
+      def scoped_fn(tmp_ref):
+        zero_copy = pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            sem,
+        )
+        zero_copy.start()
+        zero_copy.wait()
+        pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            sem,
+        ).start()
+
+      pl.run_scoped(scoped_fn, pltpu.VMEM((8, 128), jnp.float32))
+      real_copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.DMA],
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode=dma_execution_mode, detect_races=True
+        ),
+    )(x)
+    np.testing.assert_array_equal(y, x)
+
+  @parameterized.parameters('logical', 'padded')
+  def test_zero_element_base_buffer_dma(self, buffer_bounds):
+    def kernel(x_ref, o_ref, sem):
+      pltpu.sync_copy(x_ref, o_ref)
+      copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    @jax.jit
+    def f(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((0, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(
+              detect_races=True, buffer_bounds=buffer_bounds
+          ),
+      )(x)
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    if buffer_bounds == 'padded':
+      abstract_mesh = jax.sharding.AbstractMesh(
+          (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+      )
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        compiled = f.lower(x).compile()
+      y = compiled(x)
+    else:
+      y = f(x)
+    self.assertEqual(y.shape, (0, 128))
+
+  def test_zero_element_base_buffer_oob_dynamic_index_raises(self):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(x_ref.at[jnp.int32(0)], o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    with self.assertRaisesRegex(Exception, 'Out-of-bounds read'):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.parameters(
+      ('src_empty', (0, 128), (2, 128), True, 'must match'),
+      ('dst_empty', (2, 128), (0, 128), True, 'must match'),
+      ('negative_size', (-2, 128), (-2, 128), True, 'negative dimensions'),
+      ('negative_vs_empty', (-2, 128), (0, 128), True, 'negative dimensions'),
+      ('two_neg_start', (-2, -4), (-2, -4), True, 'negative dimensions'),
+      ('two_neg_wait', (-2, -4), (-2, -4), False, 'negative dimensions'),
+  )
+  def test_zero_byte_dma_invalid_shape_raises(
+      self, _, src_shape, dst_shape, call_start, expected_regex
+  ):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(
+          x_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(src_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(src_shape[1])),
+          ],
+          o_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(dst_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(dst_shape[1])),
+          ],
+          sem,
+      )
+      if call_start:
+        copy.start()
+      copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    with self.assertRaisesRegex(Exception, expected_regex):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
 
   @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),
