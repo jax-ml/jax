@@ -37,6 +37,10 @@ cc_library(
     visibility = [
         "//tests/numerics/verified:__subpackages__",
     ] + jax_visibility("verified_numerics"),
+    deps = [
+        "@com_google_absl//absl/status",
+        "@tsl//tsl/platform:denormal",
+    ],
 )
 
 cc_library(
@@ -65,12 +69,15 @@ cc_test(
 cc_test(
     name = "lane_test",
     srcs = ["tests/lane_test.cc"],
+    copts = ["-ffp-contract=off"],
     deps = [
         ":hwy_lane",
         ":lane",
         "@com_google_absl//absl/numeric:int128",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/types:span",
         "@highway//:hwy",
+        "@tsl//tsl/platform:denormal",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
     ],
