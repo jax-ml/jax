@@ -448,6 +448,10 @@ def _xla_metadata_call_lin(is_vjp, nzs, *primals, jaxpr, xla_metadata,
 ad.primitive_linearizations[xla_metadata_call_p] = _xla_metadata_call_lin
 
 
+pe.custom_partial_eval_rules[xla_metadata_call_p] = partial(
+    pe._eval_jaxpr_partial_eval, xla_metadata_call_p, jaxpr_param_name='jaxpr')
+
+
 @weakref_lru_cache
 def _transpose_jaxpr(jaxpr, in_tree, in_avals, specs):
   out_tree = None
