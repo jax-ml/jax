@@ -3025,6 +3025,42 @@ class ArrayPjitTest(jtu.JaxTestCase):
         out2.sharding._to_xla_hlo_sharding(out2.ndim))
     self.assertListEqual(ns2, [2, 2, 1, 1])
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_device_put_vmap(self, mesh):
+    s = NamedSharding(mesh, P('x', 'y'), memory_kind='device')
+    x = jax.ShapeDtypeStruct(
+        (2, 4), jnp.float32,
+        sharding=NamedSharding(mesh, P('x', 'y'), memory_kind='pinned_host'))
+    f = jax.vmap(
+        lambda a: jax.device_put(
+            a, NamedSharding(mesh, P('y'), memory_kind='device')))
+    jaxpr = jax.make_jaxpr(f)(x)
+    eqns = [e for e in jaxpr.eqns if e.primitive.name == 'device_put']
+    self.assertLen(eqns, 1)
+    self.assertEqual(eqns[0].params['devices'], (s,))
+    self.assertEqual(
+        eqns[0].params['srcs'],
+        (NamedSharding(mesh.abstract_mesh, P('x', 'y'),
+                       memory_kind='pinned_host'),))
+    out = jax.eval_shape(jax.jit(f, in_shardings=x.sharding), x)
+    self.assertEqual(out.sharding.spec, P('x', 'y'))
+
+    # Even with `jax.memory.Space`, explicit-mode tracing infers a rank-reduced
+    # `NamedSharding` in `srcs`. Transpose swaps `srcs` into `devices`, so
+    # `grad(vmap)` and `vmap(grad)` need `_device_put_batcher` to lift both.
+    move_and_reshard = lambda a: reshard(
+        jax.device_put(a, jax.memory.Space.Device), P(None))
+    grad_vmap_output = jax.eval_shape(
+        jax.grad(lambda z: (jax.vmap(move_and_reshard)(z) ** 2).sum()), x)
+    vmap_grad_output = jax.eval_shape(
+        jax.vmap(jax.grad(lambda a: (move_and_reshard(a) ** 2).sum())), x)
+    self.assertEqual(grad_vmap_output.sharding.spec, P('x', 'y'))
+    self.assertEqual(
+        jax.typeof(grad_vmap_output).memory_space, jax.memory.Space.Host)
+    self.assertEqual(vmap_grad_output.sharding.spec, P('x', 'y'))
+    self.assertEqual(
+        jax.typeof(vmap_grad_output).memory_space, jax.memory.Space.Host)
+
   def test_device_put_sharding_nondivisible_sharding_error(self):
     mesh = jtu.create_mesh((2,), ('x',))
     s = NamedSharding(mesh, P('x'))
