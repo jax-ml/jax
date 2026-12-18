@@ -3114,7 +3114,7 @@ def new_ref(init_val: Any, *, memory_space: Any = None,
       raise ValueError("Cannot pass `kind` together with `grad` or `reread`.")
     ref_kind = _normalize_ref_kind(kind)
   else:
-    ref_kind = RefKind(True if grad is None else bool(grad), bool(reread))
+    ref_kind = RefKind(True if grad is None else grad, bool(reread))
   return ref_p.bind(init_val, memory_space=memory_space, kind=ref_kind, pin=pin)
 ref_p = Primitive('new_ref')
 ref_p.is_effectful = lambda params: True

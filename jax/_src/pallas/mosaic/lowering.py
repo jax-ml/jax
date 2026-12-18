@@ -5004,9 +5004,8 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
     has_static_remainder = False
     has_dynamic_remainder = False
   elif is_static_steps:
-    num_steps_int = cast(int, num_steps)
-    main_steps = num_steps_int // unroll
-    remainder = num_steps_int % unroll
+    main_steps = num_steps // unroll
+    remainder = num_steps % unroll
 
     main_range = main_steps * unroll
     main_ubd = arith.addi(
