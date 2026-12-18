@@ -4053,8 +4053,9 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     else:
       with self.assertRaisesRegex(
           error_handling.MosaicError,
-          r'Not implemented: (Only i1 and i32 scalars are supported|Only i32'
-          r' arith\..* is supported)',
+          r'Not implemented: (Only i1 and i32 scalars are supported'
+          r'|Only i32 arith\..* is supported'
+          r'|Unsupported type( .*)? for arith\..*)',
       ):
         _ = pl.pallas_call(
             kernel,
