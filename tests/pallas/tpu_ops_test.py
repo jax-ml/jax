@@ -1925,11 +1925,12 @@ class OpsTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(result, x)
 
   @parameterized.parameters(
-      (jnp.float32, pltpu.VMEM),
-      (jnp.bfloat16, pltpu.VMEM),
-      (jnp.float32, pltpu.SMEM),
+      (jnp.float32, "VMEM"),
+      (jnp.bfloat16, "VMEM"),
+      (jnp.float32, "SMEM"),
   )
   def test_neg(self, dtype, memory_space):
+    memory_space = getattr(pltpu, memory_space)
     x = np.array(
         [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan], dtype=dtype
     )
