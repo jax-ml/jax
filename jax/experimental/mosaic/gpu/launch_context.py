@@ -1759,15 +1759,25 @@ class LaunchContext:
         dyn_offset = arith.divui(dyn_offset, c(offset_scale, i32))
         dyn_offset = arith.extui(i64, dyn_offset)
         dyn_offset = arith.addi(dyn_offset, gmem_offset)
-        if untransformed_gmem_ref_ty.rank != 2:
-          raise NotImplementedError("Only 2D copies implemented")
+
+        tiling_rank = len(tiling)
+        if untransformed_gmem_ref_ty.rank < tiling_rank:
+          raise NotImplementedError(
+              f"Tiled copies need at least {tiling_rank} dimensions, got"
+              f" {untransformed_gmem_ref_ty.rank}"
+          )
         gmem_slice_shape = tuple(
             s
             for i, s in enumerate(untransformed_slice_shape)
             if i not in squeezed_dims
         )
         transfers = fa.FragmentedArray.transfer_tiled(
-            smem_ref, swizzle, layout, gmem_slice_shape, optimized=False
+            smem_ref,
+            swizzle,
+            layout,
+            gmem_slice_shape,
+            optimized=False,
+            ref_tiling_rank=tiling_rank,
         )
         gmem_base_ptr = utils.getelementptr(
             utils.memref_ptr(untransformed_gmem_ref), [dyn_offset], gep_type
