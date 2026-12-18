@@ -1037,8 +1037,12 @@ def take_along_axis(
     start_index_map=tuple(start_index_map),
     operand_batching_dims=tuple(operand_batching_dims),
     start_indices_batching_dims=tuple(start_indices_batching_dims))
+  single_index = not dims_to_squeeze and core.definitely_equal(
+      idx_shape[axis_int], 1
+  )
   return slicing.gather(
       a, gather_indices, dnums, tuple(slice_sizes),
+      unique_indices=single_index, indices_are_sorted=single_index,
       mode="fill" if mode is None else mode, fill_value=fill_value,
       out_sharding=sharding)
 
