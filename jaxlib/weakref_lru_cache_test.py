@@ -431,7 +431,7 @@ class WeakrefLRUCacheTest(parameterized.TestCase):
     expected_deletes = []
     plan = list(range(N)) * 2
     random.shuffle(plan)
-    keys = [None] * N
+    keys: list[WRKey | None] = [None] * N
     for i in plan:
       if keys[i] is None:
         keys[i] = WRKey()

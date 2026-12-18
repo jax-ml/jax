@@ -24,7 +24,6 @@ from jax._src import array
 from jax._src import config
 from jax._src import core
 from jax._src import dtypes
-from jax._src import linear_util as lu
 from jax._src import pjit as pjit_lib
 from jax._src.random import prng
 from jax._src import sharding_impls
@@ -33,8 +32,8 @@ from jax._src import traceback_util
 from jax._src import util
 from jax._src import xla_bridge as xb
 from jax._src.api_util import (
-    _ensure_index_tuple, argnums_partial, check_callable, donation_vector,
-    fun_signature, fun_sourceinfo, rebase_donate_argnums)
+    _HashableWithStrictTypeEquality, _ensure_index_tuple, check_callable,
+    donation_vector, is_hashable, rebase_donate_argnums)
 from jax._src.interpreters import pxla
 from jax._src.lax import lax
 from jax._src.lib import xla_client as xc
@@ -282,15 +281,14 @@ def pmap(
   axis_name, static_broadcasted_tuple, donate_tuple = _prepare_pmap(
       fun, axis_name, static_broadcasted_argnums, donate_argnums, in_axes,
       out_axes)
-  wrapped_fun = _pmap_wrap_init(fun, static_broadcasted_tuple)
   out_axes_flat, out_axes_tree = tree_flatten(out_axes)
   out_axes_flat = tuple(out_axes_flat)
 
   def infer_params(*args, **kwargs):
     process_count = xb.process_count(backend)
     trace_state_clean = core.trace_state_clean()
-    dyn_f, dyn_argnums, dyn_args = _get_dyn_args(
-        wrapped_fun, static_broadcasted_tuple, args)
+    dyn_argnums, fixed_args, dyn_args = _get_dyn_args(
+        fun, static_broadcasted_tuple, args)
     dyn_args_flat, dyn_args_tree = tree_flatten((dyn_args, kwargs))
     in_axes_flat = _get_in_axes_flat(
         in_axes, dyn_argnums, dyn_args, kwargs, len(dyn_args_flat),
@@ -301,8 +299,8 @@ def pmap(
     mesh_devices = _get_mesh_devices(
         devices, backend, local_axis_size, axis_size, trace_state_clean)
     cached = _cached_shard_map(
-        dyn_f, dyn_args_tree, in_axes_flat, out_axes_flat, out_axes_tree,
-        donated_invars, mesh_devices, axis_name)
+        fun, dyn_argnums, fixed_args, dyn_args_tree, in_axes_flat,
+        out_axes_flat, out_axes_tree, donated_invars, mesh_devices, axis_name)
     jitted_f = (cached.jitted_f_with_shardings if trace_state_clean
                 else cached.jitted_f)
     if process_count > 1:
@@ -398,9 +396,10 @@ class CachedShardMap(NamedTuple):
   jitted_f_with_shardings: Any
 
 
-@lu.cache
-def _cached_shard_map(fun, in_tree, in_axes_flat, out_axes_flat, out_axes_tree,
-                      donated_invars, mesh_devices, axis_name):
+@util.weakref_lru_cache
+def _cached_shard_map(fun, dyn_argnums, fixed_args, in_tree, in_axes_flat,
+                      out_axes_flat, out_axes_tree, donated_invars,
+                      mesh_devices, axis_name):
   mesh = Mesh(mesh_devices, (axis_name,))
   out_axes = tree_unflatten(out_axes_tree, list(out_axes_flat))
   in_specs = tuple(map(partial(_axes_to_pspec, axis_name), in_axes_flat))
@@ -414,7 +413,15 @@ def _cached_shard_map(fun, in_tree, in_axes_flat, out_axes_flat, out_axes_tree,
         in_axes_flat,
     )
     args, kwargs = tree_unflatten(in_tree, args)
-    out = fun.call_wrapped(*args, **kwargs)
+    if dyn_argnums is not None:
+      sentinel = object()
+      full_args = [sentinel] * (len(fixed_args) + len(args))
+      for i, arg in zip(dyn_argnums, args):
+        full_args[i] = arg
+      fixed_args_ = iter(fixed_args)
+      args = [next(fixed_args_).val if x is sentinel else x for x in full_args]
+      assert next(fixed_args_, sentinel) is sentinel
+    out = fun(*args, **kwargs)
     out_flat, out_tree = tree_flatten(out)
     out_axes_flat = broadcast_prefix(out_axes, out, is_leaf=lambda x: x is None)
     out_flat = tree_map(
@@ -498,45 +505,22 @@ def _mapped_axis_size(args, in_axes):
   raise ValueError("pmap requires at least one argument with a mapped axis.")
 
 
-def _pmap_wrap_init(f, static_broadcasted_tuple):
-  """Create a wrapped function with DebugInfo for pmap.
-
-  Args:
-    f: The function to wrap.
-    static_broadcasted_tuple: Tuple of static argument indices.
-
-  Returns:
-    A lu.WrappedFun ready for pmap.
-  """
-  # Compute arg_names from signature, excluding static argnums
-  if (signature := fun_signature(f)) is not None:
-    static_set = frozenset(static_broadcasted_tuple)
-    arg_names = tuple(
-        name
-        for i, name in enumerate(signature.parameters.keys())
-        if i not in static_set
-    )
-  else:
-    arg_names = None
-  dbg = lu.DebugInfo("pmap", fun_sourceinfo(f), arg_names, None)
-  return lu.wrap_init(f, debug_info=dbg)
-
-
-def _get_dyn_args(wrapped_f, static_broadcasted_tuple, args):
+def _get_dyn_args(fun, static_broadcasted_tuple, args):
   """Extract dynamic args and argnums after handling static args.
 
   Args:
-    wrapped_f: The wrapped function.
+    fun: The function being pmapped (used for error messages).
     static_broadcasted_tuple: Tuple of static argument indices.
     args: Positional arguments.
 
   Returns:
-    dyn_f: function with static args bound
-    dyn_argnums: list of dynamic arg indices (or None if no static args)
+    dyn_argnums: tuple of dynamic arg indices (or None if no static args)
+    fixed_args: tuple of hashable-wrapped static positional arguments
     dyn_args: dynamic positional arguments (after static removed)
 
   Raises:
-    ValueError: If static_broadcasted_argnums exceeds number of args.
+    ValueError: If static_broadcasted_argnums exceeds number of args or a
+      static argument is not hashable.
   """
 
   if static_broadcasted_tuple:
@@ -548,14 +532,26 @@ def _get_dyn_args(wrapped_f, static_broadcasted_tuple, args):
           f" argument{'s' if len(args) > 1 else ''}. All static broadcasted"
           " arguments must be passed positionally."
       )
-    dyn_argnums = [
+    dyn_argnums = tuple(
         i for i in range(len(args)) if i not in static_broadcasted_tuple
-    ]
-    wrapped_f, dyn_args = argnums_partial(wrapped_f, dyn_argnums, args)
+    )
+    fixed_args_list = []
+    for i, arg in enumerate(args):
+      if i in dyn_argnums:
+        continue
+      if not is_hashable(arg):
+        raise ValueError(
+            "Non-hashable static arguments are not supported, as this can lead "
+            f"to unexpected cache-misses. Static argument (index {i}) of type "
+            f"{type(arg)} for function {util.fun_name(fun)} is non-hashable.")
+      fixed_args_list.append(_HashableWithStrictTypeEquality(arg))
+    fixed_args = tuple(fixed_args_list)
+    dyn_args = tuple(args[i] for i in dyn_argnums)
   else:
     dyn_argnums = None
+    fixed_args = ()
     dyn_args = args
-  return wrapped_f, dyn_argnums, dyn_args
+  return dyn_argnums, fixed_args, dyn_args
 
 
 def _get_in_axes_flat(

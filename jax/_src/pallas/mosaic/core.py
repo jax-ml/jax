@@ -24,18 +24,19 @@ import enum
 import math
 from typing import Any, Literal
 
-import jax
 from jax._src import core as jax_core
+from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
 from jax._src import state
 from jax._src import tpu_info
+from jax._src import tree
 from jax._src import tree_util
+from jax._src import typing
 from jax._src import util
 from jax._src.frozen_dict import FrozenDict
 from jax._src.pallas import core as pallas_core
 from jax._src.state import types as state_types
 from jax._src.tpu_custom_call import OptLevel
-import jax.numpy as jnp
 
 
 map, unsafe_map = util.safe_map, map
@@ -223,7 +224,7 @@ class CompilerParams:
   replace = dataclasses.replace
 
 
-def check_accumulator_ref(shape: tuple[int, ...], dtype: jax.typing.DTypeLike, mxu_id: int):
+def check_accumulator_ref(shape: tuple[int, ...], dtype: typing.DTypeLike, mxu_id: int):
   if len(shape) < 2:
     raise ValueError(f"Acc ref must be at least 2D, got shape {shape}")
 
@@ -253,15 +254,15 @@ def check_accumulator_ref(shape: tuple[int, ...], dtype: jax.typing.DTypeLike, m
     )
 
 
-@jax.tree_util.register_dataclass
+@tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AccessAssumption:
   """Container holding access assumptions for Mosaic references."""
 
-  no_store: bool = jax.tree.static(default=False)
-  no_bank_conflict: bool = jax.tree.static(default=False)
-  no_hazard: bool = jax.tree.static(default=False)
-  no_hazard_no_deps: bool = jax.tree.static(default=False)
+  no_store: bool = tree.static(default=False)
+  no_bank_conflict: bool = tree.static(default=False)
+  no_hazard: bool = tree.static(default=False)
+  no_hazard_no_deps: bool = tree.static(default=False)
 
   def __post_init__(self):
     has_hazard = self.no_hazard or self.no_hazard_no_deps
@@ -316,14 +317,14 @@ class MemorySpace(enum.Enum):
   def from_type(self, ty):
     return MemoryRef(ty, memory_space=self)
 
-  def __call__(self, shape: Sequence[int], dtype: jax.typing.DTypeLike):
+  def __call__(self, shape: Sequence[int], dtype: typing.DTypeLike):
     # A convenience function for constructing MemoryRef types of ShapedArrays.
     return self.from_type(jax_core.ShapedArray(tuple(shape), dtype))
 
   def like(self, shape_dtype_like):
     if isinstance(shape_dtype_like, jax_core.AbstractValue):
       return self.from_type(shape_dtype_like)
-    return self.from_type(jax.typeof(shape_dtype_like))
+    return self.from_type(jax_core.typeof(shape_dtype_like))
 
   def __matmul__(self, other, /):
     if not isinstance(other, pallas_core.Mesh):
@@ -335,7 +336,7 @@ class MemorySpace(enum.Enum):
 class AccMemorySpace:
   mxu_id: int
 
-  def __call__(self, shape: Sequence[int], dtype: jax.typing.DTypeLike):
+  def __call__(self, shape: Sequence[int], dtype: typing.DTypeLike):
     shape = tuple(shape)
     check_accumulator_ref(shape, dtype, self.mxu_id)
     return MemoryRef(
@@ -448,14 +449,14 @@ class TensorCoreMesh(pallas_core.Mesh):
   def dimension_semantics(self) -> Sequence[DimensionSemantics]:
     return [GridDimensionSemantics.PARALLEL]
 
-  def discharges_effect(self, effect: jax_core.Effect) -> Literal[False]:
-    del effect
-    return False
-
-  def check_is_compatible_with(self, other_mesh):
+  def check_is_compatible_with(self, other_mesh: pallas_core.Mesh):
     if isinstance(other_mesh, TensorCoreMesh) and self != other_mesh:
       raise ValueError("You can't use two different TensorCoreMeshes.")
-    # TODO: Add support for mpmd with SparseCore meshes.
+    if other_mesh.core_type in (
+        CoreType.SC_SCALAR_SUBCORE,
+        CoreType.SC_VECTOR_SUBCORE,
+    ):
+      return other_mesh.check_is_compatible_with(self)
     return super().check_is_compatible_with(other_mesh)
 
   @property

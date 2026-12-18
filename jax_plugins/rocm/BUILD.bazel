@@ -15,7 +15,6 @@
 load(
     "//jaxlib:jax.bzl",
     "py_library_providing_imports_info",
-    "pytype_library",
 )
 load("//jaxlib/rocm:rocm_rpath.bzl", "rocm_cc_binary")
 
@@ -58,5 +57,6 @@ py_library_providing_imports_info(
         "__init__.py",
     ],
     data = [":pjrt_c_api_gpu_plugin.so"],
-    lib_rule = pytype_library,
+    strict_deps = False,
+    type_checking = True,
 )

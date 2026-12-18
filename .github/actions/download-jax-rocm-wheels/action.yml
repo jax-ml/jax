@@ -123,22 +123,38 @@ runs:
 
             # Resolve the ROCm plugin/PJRT wheels path in the vendor store.
             ROCM_WHEELS_BASE_URL="${INPUTS_VENDOR_WHEELS_BASE_URL%/}"
+            if [[ ! "${ROCM_WHEELS_BASE_URL}" =~ ^https:// ]]; then
+              echo "Invalid vendor-wheels-base-url (must use https://): ${ROCM_WHEELS_BASE_URL}"
+              exit 1
+            fi
             if [[ "${INPUTS_S3_DOWNLOAD_URI}" == "latest" ]]; then
               LATEST_KEY="rocm-wheels/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/${INPUTS_ROCM_FULL_VERSION}/LATEST"
-              RESOLVED_S3_URI=$(curl -fsSL "${ROCM_WHEELS_BASE_URL}/${LATEST_KEY}" | tr -d '[:space:]')
-              WHEELS_PATH="${RESOLVED_S3_URI#s3://jax-ci-amd/}"
-              echo "Resolved LATEST pointer to: ${WHEELS_PATH}"
+              RESOLVED_S3_URI=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 "${ROCM_WHEELS_BASE_URL}/${LATEST_KEY}" | tr -d '[:space:]')
+              RAW_S3_URI="${RESOLVED_S3_URI}"
+              echo "Resolved LATEST pointer to: ${RAW_S3_URI}"
             else
-              WHEELS_PATH="${INPUTS_S3_DOWNLOAD_URI#s3://jax-ci-amd/}"
+              RAW_S3_URI="${INPUTS_S3_DOWNLOAD_URI}"
             fi
 
-            WHEELS_URL="${ROCM_WHEELS_BASE_URL}/${WHEELS_PATH%/}"
+            if [[ "${RAW_S3_URI}" != s3://jax-ci-amd/* ]]; then
+              echo "Invalid S3 URI (must start with s3://jax-ci-amd/): ${RAW_S3_URI}"
+              exit 1
+            fi
+            WHEELS_PATH="${RAW_S3_URI#s3://jax-ci-amd/}"
+            WHEELS_PATH="${WHEELS_PATH%/}"
+            wheels_path_re='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+            if [[ ! "${WHEELS_PATH}" =~ ${wheels_path_re} ]] || [[ "/${WHEELS_PATH}/" =~ /\.\./ ]]; then
+              echo "Invalid resolved wheels path: ${WHEELS_PATH}"
+              exit 1
+            fi
+
+            WHEELS_URL="${ROCM_WHEELS_BASE_URL}/${WHEELS_PATH}"
             echo "Downloading ROCm wheels from ${WHEELS_URL}..."
 
-            LISTING=$(curl -fsSL "${WHEELS_URL}/")
+            LISTING=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 "${WHEELS_URL}/")
             FILES=$(echo "$LISTING" | grep -oE 'href="[^"]+\.whl"' | cut -d'"' -f2 || true)
-            PJRT_FILE=$(echo "$FILES" | grep "jax_rocm${JAXCI_ROCM_VERSION}_pjrt-" | head -n1 || true)
-            PLUGIN_FILE=$(echo "$FILES" | grep "jax_rocm${JAXCI_ROCM_VERSION}_plugin-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
+            PJRT_FILE=$(echo "$FILES" | grep -E "^jax_rocm${JAXCI_ROCM_VERSION}_pjrt-" | head -n1 || true)
+            PLUGIN_FILE=$(echo "$FILES" | grep -E "^jax_rocm${JAXCI_ROCM_VERSION}_plugin-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
 
             if [[ -z "${PJRT_FILE}" || -z "${PLUGIN_FILE}" ]]; then
               echo "Could not find ROCm PJRT or plugin wheels in ${WHEELS_URL}"
@@ -149,7 +165,7 @@ runs:
 
             # The base wheels were uploaded to this same prefix.
             if [[ "${INPUTS_JAX_JAXLIB_SOURCE}" == "vendor" ]]; then
-              JAXLIB_FILE=$(echo "$FILES" | grep "jaxlib-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
+              JAXLIB_FILE=$(echo "$FILES" | grep -E "^jaxlib-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
               if [[ -z "${JAXLIB_FILE}" ]]; then
                 echo "Could not find a jaxlib wheel in ${WHEELS_URL}"
                 exit 1
@@ -157,7 +173,7 @@ runs:
               DOWNLOAD_FILES+=("${JAXLIB_FILE}")
 
               if [[ "${INPUTS_DOWNLOAD_JAX_FROM_GCS}" == "1" ]]; then
-                JAX_FILE=$(echo "$FILES" | grep -E 'jax-[0-9].*-py3-none-any\.whl' | head -n1 || true)
+                JAX_FILE=$(echo "$FILES" | grep -E '^jax-[0-9].*-py3-none-any\.whl$' | head -n1 || true)
                 if [[ -z "${JAX_FILE}" ]]; then
                   echo "Could not find a jax wheel in ${WHEELS_URL}"
                   exit 1
@@ -167,12 +183,17 @@ runs:
             fi
 
             DOWNLOAD_URLS=()
+            wheel_re='^[A-Za-z0-9]([A-Za-z0-9._+-]|%2[Bb])*\.whl$'
             for f in "${DOWNLOAD_FILES[@]}"; do
+              if [[ ! "${f}" =~ ${wheel_re} ]]; then
+                echo "Refusing to download unexpected wheel filename: ${f}"
+                exit 1
+              fi
               DOWNLOAD_URLS+=("${WHEELS_URL}/${f}")
             done
 
             PYTHON_BIN="python${INPUTS_PYTHON}"
-            "${PYTHON_BIN}" -m pip download --no-deps --dest "$(pwd)/dist" "${DOWNLOAD_URLS[@]}"
+            "${PYTHON_BIN}" -m pip download --no-deps --dest "$(pwd)/dist" -- "${DOWNLOAD_URLS[@]}"
           elif [[ ${INPUTS_JAXLIB_VERSION} == "pypi_latest" ]]; then
             PYTHON=python${INPUTS_PYTHON}
             $PYTHON -m pip download jaxlib jax-rocm${JAXCI_ROCM_VERSION}-pjrt jax-rocm${JAXCI_ROCM_VERSION}-plugin --dest $(pwd)/dist/ --no-deps

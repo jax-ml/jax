@@ -542,7 +542,13 @@ class ForResult:
     return self.results[0]
 
 
-def fori(bound, carrys):
+def fori(
+    bound: ir.Value,
+    carrys,
+    *,
+    lower_bound: ir.Value | None = None,
+    step: ir.Value | None = None,
+):
   unwrap = False
   if not isinstance(carrys, (list, tuple)):
     carrys = [carrys]
@@ -550,9 +556,15 @@ def fori(bound, carrys):
   flat_carrys, carry_treedef = jax.tree.flatten(carrys)
 
   def wrapper(f):
-    c0 = arith.constant(bound.type, 0)
-    c1 = arith.constant(bound.type, 1)
-    for_op = scf.ForOp(c0, bound, c1, flat_carrys)
+    if lower_bound is None:
+      lb = arith.constant(bound.type, 0)
+    else:
+      lb = lower_bound
+    if step is None:
+      s = arith.constant(bound.type, 1)
+    else:
+      s = step
+    for_op = scf.ForOp(lb, bound, s, flat_carrys)
     with ir.InsertionPoint(for_op.body):
       i = for_op.induction_variable
       inner_carrys = jax.tree.unflatten(carry_treedef, for_op.inner_iter_args)
@@ -1705,18 +1717,18 @@ class CollectiveBarrierRef:
     if self.barrier.num_barriers != 1:
       raise ValueError("Can only arrive on a single barrier")
 
+    # We need to synchronize the threads before arriving, as not all threads
+    # arrive on the barrier.
+    if orders_tensor_core:
+      before_thread_sync(sync_threads=True)
+    else:
+      warpgroup_barrier()
+
     if self.cluster_mask is None:
       pred = single_thread_predicate(ThreadSubset.WARPGROUP)
       if predicate is not None:
         pred = arith.andi(predicate, pred)
-      return self.barrier.arrive(
-          predicate=pred, orders_tensor_core=orders_tensor_core
-      )
-
-    if orders_tensor_core:
-      # We need to synchronize the threads after `::before_thread_sync`, as
-      # not all threads arrive on the barrier.
-      before_thread_sync(sync_threads=True)
+      return self.barrier.arrive(predicate=pred)
 
     i32 = ir.IntegerType.get_signless(32)
     thread_in_warpgroup = arith.remui(thread_idx(), c(WARPGROUP_SIZE, i32))

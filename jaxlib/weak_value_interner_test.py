@@ -24,7 +24,8 @@ from jax._src.util import weak_value_interner
 # We use a custom class because instances of the built-in `object` class
 # cannot be weakly referenced.
 class Object:
-  pass
+  id: int
+  prev: "Object"
 
 
 class _ZeroHash:

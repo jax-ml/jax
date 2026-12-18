@@ -164,132 +164,85 @@ def _half_sq_diff_jvp(
   )
 
 
-@register_dataclass
-@dataclass(frozen=True)
-class _DoubleWord:
-  """A value stored as hi + lo, giving roughly twice the mantissa bits.
-
-  Used for exponents: exp(x) turns an absolute error e in x into a relative
-  error e in the result, so an exponent of 100 rounded to float32 (error ~4e-6)
-  would already cost ~30 ULPs. Carrying the rounding error in `lo` preserves
-  those bits.
-
-  `lo` is excluded from derivatives (dropping its gradient changes results by
-  at most O(eps)). Non-finite `hi` values get `lo = 0` so inf - inf cannot turn
-  into NaN.
-
-  TODO(barron/phawkins): Upstream +-inf guards and AD rules to
-  jax._src.lax.double_word.two_sum/f2_add/two_prod_big and add overflow-safe
-  f2_mul_big, then replace _DoubleWord with double_word calls. Also generally
-  see if double_word.py can be improved by upstreaming anything else here.
-  """
-
-  hi: Array
-  lo: Array
-
-  @classmethod
-  def from_array(cls, x: Array) -> "_DoubleWord":
-    return cls(x, jnp.zeros((), dtype=x.dtype))
-
-  @staticmethod
-  def _two_prod_big(x: Array, y: Array) -> tuple[Array, Array]:
-    # Inline double_word.two_prod_big without its @jit wrapper to avoid nested
-    # jit boundaries inside truncnorm's jitted entry points.
-    prod = x * y
-    x_hi, x_lo = double_word.split_half_mask(x)
-    y_hi, y_lo = double_word.split_half_mask(y)
-    err = (((x_hi * y_hi - prod) + x_hi * y_lo) + x_lo * y_hi) + x_lo * y_lo
-    return prod, err
-
-  @staticmethod
-  def _residual(hi: Array, fn: Any, *args: Array) -> Array:
-    """Computes the low-order residual without propagating gradients or NaNs."""
-    hi = lax.stop_gradient(hi)
-    is_finite = jnp.isfinite(hi)
-    safe_hi = jnp.where(is_finite, hi, 0.0)
-    safe_args = [jnp.where(is_finite, lax.stop_gradient(a), 0.0) for a in args]
-    return jnp.where(is_finite, fn(safe_hi, *safe_args), 0.0)
-
-  def __neg__(self) -> "_DoubleWord":
-    return _DoubleWord(-self.hi, lax.stop_gradient(-self.lo))
-
-  def __add__(self, other: "_DoubleWord | Array") -> "_DoubleWord":
-    if not isinstance(other, _DoubleWord):
-      other = _DoubleWord.from_array(other)
-    hi = self.hi + other.hi
-
-    def _lo(hi, x, y, lo):
-      sum_hi, sum_err = double_word.two_sum(x, y)
-      # sum_hi - hi is 0 unless the compiler fused self.hi + other.hi.
-      return (sum_hi - hi) + sum_err + lo
-
-    return _DoubleWord(
-        hi, self._residual(hi, _lo, self.hi, other.hi, self.lo + other.lo)
-    )
-
-  def __sub__(self, other: "_DoubleWord | Array") -> "_DoubleWord":
-    return self + (-other)
-
-  @classmethod
-  def mul(cls, x: Array, y: Array) -> "_DoubleWord":
-    """Evaluates x * y as a _DoubleWord with non-differentiable residual."""
-    hi = x * y
-
-    def _lo(hi, x, y):
-      prod_hi, prod_err = cls._two_prod_big(x, y)
-      # prod_hi - hi is 0 unless the compiler fused x * y.
-      return (prod_hi - hi) + prod_err
-
-    return cls(hi, cls._residual(hi, _lo, x, y))
-
-  @classmethod
-  def half_sq_diff(cls, x: Array, y: Array) -> "_DoubleWord":
-    """Evaluates (x^2 - y^2) / 2 as a _DoubleWord without cancellation."""
-    hi = _half_sq_diff(x, y)
-
-    def _lo(hi, x, y):
-      same_abs = jnp.abs(x) == jnp.abs(y)
-      x = jnp.where(same_abs, 0.0, x)
-      y = jnp.where(same_abs, 0.0, y)
-      # Split each factor into hi + lo (halving is exact in IEEE float), then
-      # expand 2 * (sub_hi + sub_lo) * (add_hi + add_lo) dropping sub_lo*add_lo.
-      sub_hi, sub_lo = double_word.two_sum(0.5 * x, -0.5 * y)
-      add_hi, add_lo = double_word.two_sum(0.5 * x, 0.5 * y)
-      prod_hi, prod_err = cls._two_prod_big(sub_hi, add_hi)
-      return (2.0 * prod_hi - hi) + 2.0 * (
-          prod_err + (sub_hi * add_lo + sub_lo * add_hi)
-      )
-
-    return cls(hi, cls._residual(hi, _lo, x, y))
+# Exponents are stored as double-word (hi, lo) pairs: exp(x) turns an absolute
+# error e in x into a relative error e in the result, so rounding an exponent
+# of 100 in float32 (~4e-6) would cost ~30 ULPs. The wrappers below mask +/-inf
+# to lo = 0 (avoiding inf - inf -> NaN) and stop gradients on lo so AD does not
+# differentiate through double_word.
+_ExpPair = tuple[Array, Array]
 
 
-def _scale_ln2(exp_shift: Array) -> _DoubleWord:
-  """Computes integer `exp_shift * log(2)` as a _DoubleWord."""
-  dtype = exp_shift.dtype
-  ln2_hi, ln2_mid, ln2_lo = (
-      double_word.LN2_SPLIT_F32
-      if dtype == np.float32
-      else double_word.LN2_SPLIT_F64
-  )
-  # LN2_SPLIT_* zeroes trailing bits of hi/mid, making integer * ln(2) exact.
-  hi = exp_shift * jnp.asarray(ln2_hi, dtype=dtype)
-  mid = exp_shift * jnp.asarray(ln2_mid, dtype=dtype)
-  tail = exp_shift * jnp.asarray(ln2_lo, dtype=dtype)
-  lo = mid + tail
-  return _DoubleWord(hi, lo)
+def _dw_add(a: _ExpPair, b: _ExpPair) -> _ExpPair:
+  """Adds and renormalizes two double-word pairs."""
+  a0, a1 = a
+  b0, b1 = b
+  s = a0 + b0
+  s_sg = lax.stop_gradient(s)
+  is_fin = jnp.isfinite(s_sg)
+  zero = jnp.zeros_like(s_sg)
+  sa0 = jnp.where(is_fin, lax.stop_gradient(a0), zero)
+  sb0 = jnp.where(is_fin, lax.stop_gradient(b0), zero)
+  ss = jnp.where(is_fin, s_sg, zero)
+  su, err = double_word.two_sum(sa0, sb0)
+  sa1 = jnp.where(is_fin, lax.stop_gradient(a1), zero)
+  sb1 = jnp.where(is_fin, lax.stop_gradient(b1), zero)
+  # su - ss is 0 unless the compiler fused a0 + b0 (e.g. into FMA).
+  lo_sum = (su - ss) + err + (sa1 + sb1)
+  hi = s + lo_sum
+  hi_sg = lax.stop_gradient(hi)
+  hi_fin = jnp.isfinite(hi_sg)
+  sh = jnp.where(hi_fin, hi_sg, zero)
+  return hi, jnp.where(hi_fin, lo_sum - (sh - ss), zero)
+
+
+def _dw_sub(a: _ExpPair, b: _ExpPair) -> _ExpPair:
+  """Subtracts two double-word pairs."""
+  return _dw_add(a, (-b[0], -b[1]))
+
+
+def _dw_mul(a: Array, b: Array) -> _ExpPair:
+  """Computes a * b as a double-word pair."""
+  p = a * b
+  p_sg = lax.stop_gradient(p)
+  is_fin = jnp.isfinite(p_sg)
+  zero = jnp.zeros_like(p_sg)
+  sa = jnp.where(is_fin, lax.stop_gradient(a), zero)
+  sb = jnp.where(is_fin, lax.stop_gradient(b), zero)
+  sp = jnp.where(is_fin, p_sg, zero)
+  pu, err = double_word.two_prod_big(sa, sb)
+  # pu - sp is 0 unless the compiler fused a * b (e.g. into FMA).
+  return p, (pu - sp) + err
+
+
+def _half_sq_diff_dw(x: Array, y: Array) -> _ExpPair:
+  """Evaluates (x^2 - y^2) / 2 as a double-word pair without cancellation."""
+  hi = _half_sq_diff(x, y)
+  x_sg = lax.stop_gradient(x)
+  y_sg = lax.stop_gradient(y)
+  hi_sg = lax.stop_gradient(hi)
+  active = jnp.isfinite(hi_sg) & (jnp.abs(x_sg) != jnp.abs(y_sg))
+  sx = jnp.where(active, x_sg, 0.0)
+  sy = jnp.where(active, y_sg, 0.0)
+  sh = jnp.where(active, hi_sg, 0.0)
+  # Halving avoids overflow in (x +/- y) / 2 without rounding error.
+  sub_hi, sub_lo = double_word.two_sum(0.5 * sx, -0.5 * sy)
+  add_hi, add_lo = double_word.two_sum(0.5 * sx, 0.5 * sy)
+  prod_hi, prod_lo = double_word.f2_mul_big(sub_hi, sub_lo, add_hi, add_lo)
+  lo = jnp.where(active, 2.0 * ((prod_hi - 0.5 * sh) + prod_lo), 0.0)
+  return hi, lo
 
 
 @register_dataclass
 @dataclass(frozen=True)
 class _FactoredExp:
-  """Represents coeff * exp(exponent.hi + exponent.lo) * exp(-anchor^2 / 2).
+  """Represents coeff * exp(exponent[0] + exponent[1]) * exp(-anchor^2 / 2).
 
   Densities and tail probabilities have the form exp(-x^2 / 2) times a
   moderate factor, and exp(-x^2 / 2) underflows once |x| exceeds ~38 in float64
   (~13 in float32). Ratios such as phi(z) / P(a, b) ~ exp((a^2 - z^2) / 2)
   remain finite and well-scaled even when both numerator and denominator
   underflow. Storing the Gaussian argument in `anchor` lets `__truediv__`
-  compute (other.anchor^2 - self.anchor^2) / 2 in _DoubleWord before
+  compute (other.anchor^2 - self.anchor^2) / 2 as a double-word before
   exponentiating.
 
   Probabilities and densities store an array in `anchor` (0.0 when no Gaussian
@@ -298,7 +251,7 @@ class _FactoredExp:
   """
 
   coeff: Array
-  exponent: _DoubleWord
+  exponent: _ExpPair
   anchor: Array | None = None
 
   @classmethod
@@ -306,18 +259,17 @@ class _FactoredExp:
       cls, coeff: Array, *, anchor: Array | None = None
   ) -> "_FactoredExp":
     zero = jnp.zeros((), dtype=coeff.dtype)
-    return cls(coeff, _DoubleWord.from_array(zero), anchor)
+    return cls(coeff, (zero, zero), anchor)
 
   @classmethod
   def from_log(
-      cls, exponent: _DoubleWord | Array, *, anchor: Array | None = None
+      cls, exponent: _ExpPair | Array, *, anchor: Array | None = None
   ) -> "_FactoredExp":
-    exp_dw = (
-        exponent
-        if isinstance(exponent, _DoubleWord)
-        else _DoubleWord.from_array(exponent)
-    )
-    return cls(jnp.ones((), dtype=exp_dw.hi.dtype), exp_dw, anchor)
+    if isinstance(exponent, tuple):
+      exp_pair = exponent
+    else:
+      exp_pair = (exponent, jnp.zeros((), dtype=exponent.dtype))
+    return cls(jnp.ones((), dtype=exp_pair[0].dtype), exp_pair, anchor)
 
   @classmethod
   def one(cls, dtype: Any, *, anchor: Array | None = None) -> "_FactoredExp":
@@ -325,19 +277,31 @@ class _FactoredExp:
 
   def value(self) -> Array:
     """Evaluates the represented value in linear space."""
-    # Since |lo| is O(eps), exp(lo) ~= 1 + lo. Multiplying by (1 + lo) instead
-    # of adding val + val * lo avoids flushing val * lo to 0 when val is tiny
-    # on hardware without subnormals (such as TPU). Clamping >= 0.5 ensures
-    # extreme underflow/overflow residuals never flip +0 to -0 or +inf to NaN.
-    lo_correction = jnp.maximum(0.5, 1.0 + self.exponent.lo)
-    val = self.coeff * _exp(self.exponent.hi) * lo_correction
+    # Since |lo| is O(eps), exp(lo) ~= 1 + lo. In the normal range, v + v * lo
+    # preserves low bits of lo that 1 + lo would round away; near underflow or
+    # overflow, v * (1 + lo) avoids FTZ flushing of v * lo (e.g. on TPU) and
+    # inf * 0 = NaN. Clamping lo >= -0.5 keeps 1 + lo >= 0.5 so extreme
+    # residuals never flip +0 to -0 or +inf to NaN.
+    exp_hi, exp_lo = self.exponent
+    lo = jnp.maximum(-0.5, exp_lo)
+    v = self.coeff * _exp(exp_hi)
+    finfo = dtypes.finfo(v.dtype)
+    # Above 2 * tiny / eps, v * lo stays normal whenever |lo| >= eps / 2.
+    min_safe = jnp.asarray(
+        2.0 * float(finfo.tiny) / float(finfo.eps), dtype=v.dtype
+    )
+    max_safe = jnp.asarray(0.5 * float(finfo.max), dtype=v.dtype)
+    abs_v = jnp.abs(v)
+    use_add = (abs_v >= min_safe) & (abs_v <= max_safe)
+    safe_v = jnp.where(use_add, v, 0.0)
+    val = jnp.where(use_add, safe_v + safe_v * lo, v * (1.0 + lo))
     if self.anchor is None:
       return val
     return val * exp_neg_half_sq(self.anchor)
 
   def log_value(self) -> Array:
     """Evaluates log(value()) without underflow or overflow."""
-    base = (_log(self.coeff) + self.exponent.hi) + self.exponent.lo
+    base = (_log(self.coeff) + self.exponent[0]) + self.exponent[1]
     if self.anchor is None:
       return base
     return -2.0 * jnp.square(0.5 * self.anchor) + base
@@ -369,7 +333,7 @@ class _FactoredExp:
       )
     return _FactoredExp(
         scaled * self.coeff,
-        self.exponent + _scale_ln2(exp_shift),
+        _dw_add(self.exponent, double_word.mul_ln2(exp_shift)),
         self.anchor,
     )
 
@@ -377,15 +341,15 @@ class _FactoredExp:
     """Compares two non-negative anchored values in log space."""
     if self.anchor is None or other.anchor is None:
       raise ValueError("Comparison requires anchored _FactoredExp values.")
-    is_self_zero = (self.coeff <= 0.0) | jnp.isneginf(self.exponent.hi)
-    is_other_zero = (other.coeff <= 0.0) | jnp.isneginf(other.exponent.hi)
+    is_self_zero = (self.coeff <= 0.0) | jnp.isneginf(self.exponent[0])
+    is_other_zero = (other.coeff <= 0.0) | jnp.isneginf(other.exponent[0])
     dtype = jnp.result_type(self.coeff, other.coeff)
     one = _FactoredExp.one(dtype, anchor=jnp.zeros((), dtype=dtype))
     safe_self = _select([(is_self_zero, one)], self)
     safe_other = _select([(is_other_zero, one)], other)
     log_diff = (
         _half_sq_diff(safe_other.anchor, safe_self.anchor)
-        + (safe_self.exponent.hi - safe_other.exponent.hi)
+        + (safe_self.exponent[0] - safe_other.exponent[0])
         + (_log(safe_self.coeff) - _log(safe_other.coeff))
     )
     return is_self_zero | (~is_other_zero & (log_diff <= 0.0))
@@ -398,7 +362,7 @@ class _FactoredExp:
     """
     is_self_smaller = self <= other
     small, large = _select([(is_self_smaller, (self, other))], (other, self))
-    has_small = (small.coeff > 0.0) & jnp.isfinite(small.exponent.hi)
+    has_small = (small.coeff > 0.0) & jnp.isfinite(small.exponent[0])
     zero_anchor = jnp.zeros((), dtype=small.coeff.dtype)
     one = _FactoredExp.one(small.coeff.dtype, anchor=zero_anchor)
     safe_small, safe_large = _select([(has_small, (small, large))], (one,) * 2)
@@ -411,7 +375,7 @@ class _FactoredExp:
     if self.anchor is not None and other.anchor is not None:
       raise ValueError("Cannot multiply two anchored _FactoredExp values.")
     coeff = self.coeff * other.coeff
-    exponent = self.exponent + other.exponent
+    exponent = _dw_add(self.exponent, other.exponent)
     anchor = self.anchor if self.anchor is not None else other.anchor
     return _FactoredExp(coeff, exponent, anchor)
 
@@ -419,17 +383,17 @@ class _FactoredExp:
     """Divides two anchored values, cancelling the Gaussian anchors."""
     if self.anchor is None or other.anchor is None:
       raise ValueError("Division requires anchored _FactoredExp values.")
-    exponent = self.exponent - other.exponent
-    exponent = _DoubleWord.half_sq_diff(other.anchor, self.anchor) + exponent
+    exp_diff = _dw_sub(self.exponent, other.exponent)
+    exponent = _dw_add(_half_sq_diff_dw(other.anchor, self.anchor), exp_diff)
     return _FactoredExp(self.coeff / other.coeff, exponent)
 
 
-def _neg_half_log_2pi(x: Array) -> _DoubleWord:
-  """Returns -0.5 * log(2 * pi) as a _DoubleWord for x.dtype."""
+def _neg_half_log_2pi(x: Array) -> _ExpPair:
+  """Returns -0.5 * log(2 * pi) as a double-word pair for x.dtype."""
   hi, lo = _HALF_LN2PI_F32 if x.dtype == np.float32 else _HALF_LN2PI_F64
   hi = jnp.asarray(-hi, dtype=x.dtype)
   lo = jnp.asarray(-lo, dtype=x.dtype)
-  return _DoubleWord(hi, lo)
+  return hi, lo
 
 
 def _normal_pdf(x: Array) -> _FactoredExp:
@@ -463,13 +427,14 @@ def _bound_pdf(
   # When weight == 0 (e.g. the inactive bound at q in {0, 1}), prevent
   # 0 * exp(huge) -> NaN when phi(bound) / denom overflows, while keeping
   # d/d(weight) intact whenever phi(bound) / denom is finite.
-  exp_hi_sg = lax.stop_gradient(ratio.exponent.hi)
-  lo_corr_sg = jnp.maximum(0.5, 1.0 + lax.stop_gradient(ratio.exponent.lo))
+  # Match _FactoredExp.value()'s lo >= -0.5 clamp.
+  exp_hi_sg = lax.stop_gradient(ratio.exponent[0])
+  lo_corr_sg = jnp.maximum(0.5, 1.0 + lax.stop_gradient(ratio.exponent[1]))
   zero_overflow = (ratio.coeff == 0.0) & ~jnp.isfinite(
       _exp(exp_hi_sg) * lo_corr_sg
   )
-  zero_exp = _DoubleWord.from_array(jnp.zeros_like(ratio.exponent.hi))
-  safe_exp = _select([(zero_overflow, zero_exp)], ratio.exponent)
+  zero = jnp.zeros_like(ratio.exponent[0])
+  safe_exp = _select([(zero_overflow, (zero, zero))], ratio.exponent)
   ratio = _FactoredExp(jnp.where(zero_overflow, 0.0, ratio.coeff), safe_exp)
   return jnp.where(is_finite, ratio.value(), 0.0)
 
@@ -504,7 +469,7 @@ def _half_tail_erfcx(x: Array) -> _FactoredExp:
   huge_coeff = to_dtype(_INV_SQRT_2PI) / scaled_x
   coeff = _select([(is_huge, huge_coeff), (is_ok, std_coeff)], 0.0)
   exp_shift = jnp.where(is_huge, to_dtype(-shift_bits), 0.0)
-  return _FactoredExp(coeff, _scale_ln2(exp_shift))
+  return _FactoredExp(coeff, double_word.mul_ln2(exp_shift))
 
 
 # Use Gauss-Legendre quadrature when [a, b] is short and exp(-x^2 / 2) does
@@ -551,7 +516,7 @@ _GL11_POS_WEIGHTS = (
 
 def _normal_prob_quad_parts(
     a: Array, b: Array
-) -> tuple[Array, Array, _DoubleWord, Array]:
+) -> tuple[Array, Array, _ExpPair, Array]:
   """Returns (width, corr, quad_shift, anchor) for Gauss-Legendre on [a, b].
 
   With midpoint m = a + h = b - h and half-width h = (b - a) / 2, substituting
@@ -597,7 +562,8 @@ def _normal_prob_quad_parts(
   use_a = jnp.abs(a) <= jnp.abs(b)
   anchor = jnp.where(use_a, a, b)
   signed_anchor = jnp.where(use_a, -a, b)
-  quad_shift = _DoubleWord.mul(signed_anchor, h) + neg_half_h2
+  zero = jnp.zeros((), dtype=h.dtype)
+  quad_shift = _dw_add(_dw_mul(signed_anchor, h), (neg_half_h2, zero))
   return width, corr, quad_shift, anchor
 
 
@@ -606,14 +572,16 @@ def _normal_prob_quad(a: Array, b: Array) -> _FactoredExp:
   width, corr, quad_shift, anchor = _normal_prob_quad_parts(a, b)
   # Sum the small O(b - a) terms before adding the O(1) -0.5 * log(2 * pi)
   # constant so low bits of quad_shift + log1p(corr) are preserved.
-  exponent = _neg_half_log_2pi(a) + (quad_shift + _log1p(corr))
+  zero = jnp.zeros((), dtype=a.dtype)
+  shift_plus_corr = _dw_add(quad_shift, (_log1p(corr), zero))
+  exponent = _dw_add(_neg_half_log_2pi(a), shift_plus_corr)
   return _FactoredExp(width, exponent, anchor=anchor)
 
 
 def _normal_prob_quad_linear(a: Array, b: Array) -> Array:
   """Evaluates signed Phi(b) - Phi(a) in linear space without log1p/exp."""
   width, corr, quad_shift, anchor = _normal_prob_quad_parts(a, b)
-  exponent = _neg_half_log_2pi(a) + quad_shift
+  exponent = _dw_add(_neg_half_log_2pi(a), quad_shift)
   return _FactoredExp(width * (1.0 + corr), exponent, anchor=anchor).value()
 
 
@@ -647,8 +615,8 @@ def _normal_prob_erfcx(
   he_lo_coeff = jnp.where(in_tail, he_lo.coeff, 0.5)
   is_hi_finite = in_tail & jnp.isfinite(hi) & (hi >= lo)
   safe_hi = jnp.where(is_hi_finite, hi, safe_lo)
-  rel_hi_shift = (he_hi.exponent.hi - he_lo.exponent.hi) + (
-      he_hi.exponent.lo - he_lo.exponent.lo
+  rel_hi_shift = (he_hi.exponent[0] - he_lo.exponent[0]) + (
+      he_hi.exponent[1] - he_lo.exponent[1]
   )
   scale_hi = jnp.where(
       is_hi_finite,
@@ -656,8 +624,8 @@ def _normal_prob_erfcx(
       0.0,
   )
   raw_coeff = he_lo_coeff - scale_hi * jnp.where(is_hi_finite, he_hi.coeff, 0.0)
-  zero_exp = _DoubleWord.from_array(jnp.zeros_like(a))
-  exp_lo = _select([(in_tail, he_lo.exponent)], zero_exp)
+  zero = jnp.zeros_like(a)
+  exp_lo = _select([(in_tail, he_lo.exponent)], (zero, zero))
   base = _FactoredExp(jnp.ones((), dtype=a.dtype), exp_lo, anchor=safe_anchor)
   return base.scale_by(raw_coeff)
 
@@ -716,12 +684,14 @@ def _std_logpdf_from_prob(z: Array, prob_ab: _FactoredExp) -> Array:
 
   Unlike `pdf`, `logpdf` adds `(anchor^2 - z^2) / 2` in log space without
   exponentiating it, so single-word `_half_sq_diff` avoids per-element
-  `_DoubleWord` splitting while keeping the `(a, b)` normalizing constant in
-  `_DoubleWord` and avoiding `1 / (b - a)` overflow on subnormal widths.
+  double-word splitting while keeping the `(a, b)` normalizing constant as a
+  double-word and avoiding `1 / (b - a)` overflow on subnormal widths.
   """
   assert prob_ab.anchor is not None
-  neg_log_norm = _neg_half_log_2pi(z) - prob_ab.exponent - _log(prob_ab.coeff)
-  return (_half_sq_diff(prob_ab.anchor, z) + neg_log_norm.hi) + neg_log_norm.lo
+  zero = jnp.zeros((), dtype=z.dtype)
+  neg_log_norm = _dw_sub(_neg_half_log_2pi(z), prob_ab.exponent)
+  neg_log_norm = _dw_sub(neg_log_norm, (_log(prob_ab.coeff), zero))
+  return (_half_sq_diff(prob_ab.anchor, z) + neg_log_norm[0]) + neg_log_norm[1]
 
 
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(4,))
@@ -800,7 +770,7 @@ def _cdf_from_ratio(is_left: Array, ratio: _FactoredExp, log: bool) -> Array:
   if log:
     log1p_ratio = _log1p(ratio_val)
     # For ratio >= eps, log(ratio / (1 + ratio)) avoids cancellation inside
-    # ratio.log_value() when log(coeff) and exponent.hi nearly cancel near
+    # ratio.log_value() when log(coeff) and exponent[0] nearly cancel near
     # ratio ~ 1. Below eps, ratio.log_value() - log1p(ratio) stays finite even
     # if ratio_val underflows to 0.
     eps = jnp.asarray(dtypes.finfo(ratio_val.dtype).eps, dtype=ratio_val.dtype)
@@ -1162,7 +1132,7 @@ def _ppf_pdf_z(
   tail_prob = bound_tail + quantile_tail
   pdf_tail = _FactoredExp(
       tail_prob.coeff / safe_he_z_coeff,
-      (tail_prob.exponent - he_z.exponent) + _neg_half_log_2pi(z),
+      _dw_add(_dw_sub(tail_prob.exponent, he_z.exponent), _neg_half_log_2pi(z)),
       anchor=tail_prob.anchor,
   )
   use_tail = is_open & (he_z.coeff > 0.0) & (tail_prob.coeff > 0.0)
@@ -1173,8 +1143,8 @@ def _ppf_pdf_z(
   on_a, on_b = z == a, z == b
   anchor = _select([(on_a, a), (on_b, b)], z)
   shift = jnp.where(on_a | on_b, _half_sq_diff(anchor, z), 0.0)
-  log_pdf = _neg_half_log_2pi(z)
-  log_pdf = _DoubleWord(log_pdf.hi + shift, log_pdf.lo)
+  log_pdf_hi, log_pdf_lo = _neg_half_log_2pi(z)
+  log_pdf = (log_pdf_hi + shift, log_pdf_lo)
   pdf_direct = _FactoredExp.from_log(log_pdf, anchor=anchor)
   return _select([(use_tail, pdf_tail)], pdf_direct)
 

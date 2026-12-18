@@ -14,12 +14,16 @@
 
 from functools import partial
 import itertools as it
+import operator
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 
 import jax
 from jax._src import api_util
+from jax._src import config
+from jax._src import core
 from jax import numpy as jnp
 from jax._src import linear_util as lu
 from jax._src import test_util as jtu
@@ -189,6 +193,42 @@ class ApiUtilTest(jtu.JaxTestCase):
     g.foo = "bar"
     self.assertNotEqual(partial(g).func, g.func)
     self.assertRegex(fsi(partial(g)), expected)
+
+    # Unwrap jax.tree_util.Partial(partial(...))'s _HashableCallableShim and
+    # detect built-ins without calling str()/repr() on callables or bound args.
+    class NoStr:
+      def __call__(self):
+        return None
+
+      def __str__(self):
+        raise AssertionError("unexpected __str__")
+
+      def __repr__(self):
+        raise AssertionError("unexpected __repr__")
+
+    self.assertRegex(fsi(jax.tree_util.Partial(partial(f, NoStr()))), expected)
+    self.assertRegex(
+        fsi(jax.tree_util.Partial(
+            jax.tree_util.Partial(partial(f, NoStr())))),
+        expected)
+    self.assertEqual(fsi(NoStr()), "<unknown>")
+    self.assertEqual(fsi(max), "max")
+    self.assertEqual(fsi(operator.add), "add")
+    self.assertEqual(
+        fsi(jax.tree_util.Partial(partial(operator.add, NoStr()))), "add")
+    self.assertEqual(fsi([].append), "<unknown>")
+    self.assertEqual(fsi(int.from_bytes), "<unknown>")
+
+  def test_fun_sourceinfo_does_not_pretty_print_jaxprs(self):
+    with mock.patch.object(core.Jaxpr, "pretty_print",
+                           side_effect=AssertionError("unexpected pretty_print")):
+      _, f_vjp = jax.vjp(jnp.sin, 1.0)
+      jax.jit(f_vjp)(1.0)
+      jax.jit(f_vjp.with_refs())(1.0)
+      _, f_lin = jax.linearize(jnp.sin, 1.0)
+      jax.jit(f_lin)(1.0)
+      with config.remat3(True):
+        jax.grad(jax.remat(jnp.sin))(1.0)
 
 
 if __name__ == "__main__":

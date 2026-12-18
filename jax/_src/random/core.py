@@ -29,6 +29,7 @@ from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import mesh as mesh_lib
 from jax._src import numpy as jnp
+from jax._src import rng_order
 from jax._src import shard_map
 from jax._src.random import prng
 from jax._src.random import threefry2x32
@@ -623,7 +624,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array:
   ...
 
 @typing.overload
@@ -632,7 +634,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int,
-         out_sharding: NamedSharding | P | None = None) -> tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> tuple[Array, ...]:
   ...
 
 @typing.overload
@@ -641,7 +644,8 @@ def bits(key: Key | ArrayLike,
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   ...
 
 def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -649,7 +653,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
          dtype: DTypeLikeUInt | None = None,
          *,
          num_streams: int | None = None,
-         out_sharding: NamedSharding | P | None = None) -> Array | tuple[Array, ...]:
+         out_sharding: NamedSharding | P | None = None,
+         order: rng_order.Order = None) -> Array | tuple[Array, ...]:
   """Sample uniform bits in the form of unsigned integers.
 
   Args:
@@ -670,6 +675,11 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
       sharding mode.
       See the `explicit sharding tutorial <https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time>`_
       for more details.
+    order: optional trace-time random-bit generation schedule annotation for
+      single-stream 32-bit output (``None``, ``"unordered"``, or a ``Tiled``
+      schedule from ``jax._src.rng_order``). Default ``None``. ``"unordered"``
+      falls through to standard sampling when executed; ``Tiled`` schedules are
+      trace-only annotations without eager or XLA lowering.
 
   Returns:
     A random array with the specified shape and dtype, or a tuple of
@@ -689,7 +699,8 @@ def bits(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
   out_sharding = canonicalize_sharding(out_sharding, "bits")
   bit_width = dtype.itemsize * 8
   num_s = 1 if num_streams is None else num_streams
-  out = prng.random_bits(key, bit_width, shape, num_s, out_sharding)
+  out = prng.random_bits(
+      key, bit_width, shape, num_s, out_sharding, order=order)
   return out[0] if num_streams is None else out
 
 
@@ -2295,12 +2306,9 @@ def _gamma_grad_lowering(ctx, a, x, *, use_map=False):
 
 _gamma_grad_p = lax.standard_naryop([lax._float, lax._float],
                                     'random_gamma_grad')
+mlir.register_lowering(_gamma_grad_p, _gamma_grad_lowering)
 mlir.register_lowering(
-    _gamma_grad_p, _gamma_grad_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
-mlir.register_lowering(
-    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True),
-    platform='cpu', shard_map_collective_rule=lambda *_, **__: None)
+    _gamma_grad_p, partial(_gamma_grad_lowering, use_map=True), platform='cpu')
 ad.primitive_jvps[_gamma_grad_p] = lambda primals, tangents: jvp(
     lax_special.random_gamma_grad, primals,
     tuple(map(ad.instantiate_zeros, tangents)))
@@ -2407,8 +2415,8 @@ def _random_gamma_abstract_eval(key_aval, a_aval, *, log_space, out_sharding):
         f'random_gamma leading shape of a {a_aval.shape} must match key shape'
         f' {key_aval.shape}.')
   out_sharding = canonicalize_sharding(out_sharding, 'random_gamma')
-  sharding = prng.resolve_random_sharding(
-      random_gamma_p, _random_gamma_sharding_rule,
+  sharding = lax.lax_utils.call_sharding_rule(
+      random_gamma_p, _random_gamma_sharding_rule, None, None,
       key_aval, a_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_gamma', key_aval, a_aval)
   return a_aval.update(
@@ -2422,9 +2430,7 @@ ad.defjvp2(
     lambda tangent, ans, key, a, **kwds: tangent * _gamma_grad(ans, a, **kwds))
 
 
-def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
-  key_aval, a_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_gamma_decomp(key_aval, a_aval, out_aval, *, log_space):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2472,7 +2478,25 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
         _per_shard, mesh=out_s.mesh, out_specs=out_s.spec,
         axis_names=manual_axes, check_vma=False)(subkeys, a_val)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_gamma_partition_rule(
+    in_avals, out_avals, key, a, *, log_space, out_sharding):
+  key_aval, a_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space)
+  f = mlir.partition_fun(decomp, multiple_results=False)
+  return f(in_avals, out_avals, prng.random_unwrap_p.bind(key), a)
+
+
+def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
+  del out_sharding
+  key_aval, a_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_gamma_decomp(key_aval, a_aval, out_aval, log_space=log_space),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   a_in = a_aval.update(manual_axis_type=core.empty_mat)
@@ -2481,9 +2505,8 @@ def _random_gamma_lowering(ctx, key, a, *, log_space, out_sharding):
       ctx, lowering, key, a, avals_in=[phys_key, a_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    random_gamma_p, _random_gamma_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(random_gamma_p, _random_gamma_lowering)
+core.decompose_partition_rules[random_gamma_p] = _random_gamma_partition_rule
 batching.fancy_primitive_batchers[random_gamma_p] = _gamma_batching_rule
 
 def gamma(key: Key | ArrayLike,  # TODO(jakevdp): make this Key
@@ -2929,10 +2952,10 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
   if not dtypes.issubdtype(dtype, np.integer):
     raise ValueError(f'random_poisson requires an integer dtype, got {dtype}.')
   out_sharding = canonicalize_sharding(out_sharding, 'poisson')
-  sharding = prng.resolve_random_sharding(
+  sharding = lax.lax_utils.call_sharding_rule(
       _random_poisson_p,
       partial(_random_gamma_sharding_rule, name='random_poisson'),
-      key_aval, lam_aval, out_sharding=out_sharding)
+      None, None, key_aval, lam_aval, out_sharding=out_sharding)
   vma = core.standard_vma_rule('random_poisson', key_aval, lam_aval)
   return core.ShapedArray(
       lam_aval.shape, dtype, sharding=sharding,
@@ -2942,9 +2965,7 @@ def _random_poisson_abstract_eval(key_aval, lam_aval, *, dtype, out_sharding):
 _random_poisson_p.def_abstract_eval(_random_poisson_abstract_eval)
 
 
-def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
-  key_aval, lam_aval = ctx.avals_in
-  out_aval, = ctx.avals_out
+def _random_poisson_decomp(key_aval, lam_aval, out_aval, *, dtype):
   impl = key_aval.dtype._impl
   out_s = out_aval.sharding
   manual_axes = frozenset(out_s.mesh.explicit_axes)
@@ -2986,7 +3007,25 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
         axis_names=manual_axes, check_vma=False)(
             key_base, lam_val, counts1, counts2)
 
-  lowering = mlir.lower_fun(_lower_fn, multiple_results=False)
+  return _lower_fn
+
+
+def _random_poisson_partition_rule(
+    in_avals, out_avals, key, lam, *, dtype, out_sharding):
+  key_aval, lam_aval = in_avals
+  out_aval, = out_avals
+  decomp = _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype)
+  f = mlir.partition_fun(decomp, multiple_results=False)
+  return f(in_avals, out_avals, prng.random_unwrap_p.bind(key), lam)
+
+
+def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
+  del out_sharding
+  key_aval, lam_aval = ctx.avals_in
+  out_aval, = ctx.avals_out
+  lowering = mlir.lower_fun(
+      _random_poisson_decomp(key_aval, lam_aval, out_aval, dtype=dtype),
+      multiple_results=False)
   phys_key = core.physical_aval(key_aval).update(
       manual_axis_type=core.empty_mat)
   lam_in = lam_aval.update(manual_axis_type=core.empty_mat)
@@ -2995,9 +3034,8 @@ def _random_poisson_lowering(ctx, key, lam, *, dtype, out_sharding):
       ctx, lowering, key, lam, avals_in=[phys_key, lam_in], avals_out=[out_in])
 
 
-mlir.register_lowering(
-    _random_poisson_p, _random_poisson_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(_random_poisson_p, _random_poisson_lowering)
+core.decompose_partition_rules[_random_poisson_p] = _random_poisson_partition_rule
 batching.fancy_primitive_batchers[_random_poisson_p] = _poisson_batching_rule
 
 
@@ -4780,10 +4818,9 @@ random_clone_p = core.Primitive("random_clone")
 dispatch.simple_impl(random_clone_p)
 random_clone_p.def_abstract_eval(lambda x: x)
 batching.defvectorized(random_clone_p)
-mlir.register_lowering(
-    random_clone_p, lambda _, k: [k],
-    shard_map_collective_rule=lambda *_, **__: mlir.PartitioningRule()
-)
+mlir.register_lowering(random_clone_p, lambda _, k: [k])
+core.collective_rules[random_clone_p] = (
+    lambda *_, **__: core.PartitioningRule())
 
 
 def multinomial(

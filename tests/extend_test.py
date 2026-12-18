@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import jax
+from jax import api_util
 import jax.extend as jex
 import jax.numpy as jnp
 
@@ -64,6 +68,36 @@ class ExtendTest(jtu.JaxTestCase):
     self.assertIs(jex.linear_util.transformation_with_aux, linear_util.transformation_with_aux)
     # TODO(necula): revert this change once we deprecate the old wrap_init
     # self.assertIs(jex.linear_util.wrap_init, linear_util.wrap_init)
+
+  @parameterized.parameters(False, True)
+  def test_linear_util_transformation_closes_on_error(self, with_aux):
+    def gen(x):
+      with jex.core.take_current_trace():
+        with jex.core.set_current_trace(core.Trace()):
+          ans = yield (x,), {}
+          yield (ans, None) if with_aux else ans
+
+    transform = (
+        jex.linear_util.transformation_with_aux(gen)
+        if with_aux else jex.linear_util.transformation(gen)
+    )
+
+    def body(x):
+      def boom(y):
+        raise ValueError('boom')
+      wf = jex.linear_util.wrap_init(
+          boom, debug_info=api_util.debug_info('test', boom, (x,), {}))
+      wf = transform(wf)[0] if with_aux else transform(wf)
+      return wf.call_wrapped(x)
+
+    orig_trace = core.trace_ctx.trace
+    try:
+      with self.assertRaisesRegex(ValueError, 'boom'):
+        jax.grad(body)(1.0)
+      gc.collect()
+      self.assertIs(core.trace_ctx.trace, orig_trace)
+    finally:
+      core.trace_ctx.set_trace(orig_trace)
 
 
 class RandomTest(jtu.JaxTestCase):

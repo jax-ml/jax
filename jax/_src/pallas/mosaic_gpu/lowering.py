@@ -354,7 +354,7 @@ def _smem_ref_bytes(ref: state_types.AbstractRef) -> int:
 
 
 def _smem_ref_union_layout(
-    aval: gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
 ) -> tuple[int, tuple[int, ...]]:
   union_bytes = 0
   offsets: list[int] = []
@@ -381,7 +381,7 @@ def _tmem_cols_for_ref(ref: gpu_core.AbstractTMEMRef) -> int:
 
 
 def _tmem_ref_union_layout(
-    aval: gpu_core.AbstractRefUnion,
+    aval: pallas_core.AbstractRefUnion,
 ) -> tuple[int, bool, tuple[int, ...]]:
   """Returns `(total_cols, collective, member_col_offsets)` for a TMEM union."""
   union_cols = 0
@@ -424,7 +424,7 @@ def _run_scoped_resource_estimator(
   for v, transforms in zip(jaxpr.invars, ref_transforms):
     aval = v.aval
     assert isinstance(aval, state_types.AbstractRef)
-    if isinstance(aval, gpu_core.AbstractRefUnion):
+    if isinstance(aval, pallas_core.AbstractRefUnion):
       if aval.memory_space == gpu_core.TMEM:
         cols_used, is_collective, _ = _tmem_ref_union_layout(aval)
         if is_collective:
@@ -520,7 +520,7 @@ AnyBarrierRef = (
 )
 ScratchTransforms = (
     Sequence[state_types.Transform]
-    | dict[gpu_core.ExtractAliasedRef, Sequence[state_types.Transform]]
+    | dict[pallas_core.ExtractAliasedRef, Sequence[state_types.Transform]]
 )
 
 
@@ -1417,10 +1417,10 @@ def _extract_aliased_ref(
   # Ref there, updating the transforms.
   match transforms:
     case (
-        gpu_core.ExtractAliasedRef(alias_group_idx, idx) as t,
+        pallas_core.ExtractAliasedRef(alias_group_idx, idx) as t,
         *other_transforms,
     ):
-      assert isinstance(ref_aval, gpu_core.AbstractRefUnion)
+      assert isinstance(ref_aval, pallas_core.AbstractRefUnion)
       if ref_aval.memory_space == gpu_core.TMEM:
         _, _, offsets = _tmem_ref_union_layout(ref_aval)
       elif ref_aval.memory_space == gpu_core.SMEM:
@@ -1750,7 +1750,7 @@ def _handle_transforms[T: (ir.Value, tcgen05.TMEMRef)](
   scratch_transforms = ctx.module_ctx.scratch_transforms.get(ref, ())
   if isinstance(scratch_transforms, dict):
     if not transforms or not isinstance(
-        transforms[0], gpu_core.ExtractAliasedRef
+        transforms[0], pallas_core.ExtractAliasedRef
     ):
       raise ValueError("RefUnion must be unpacked before use.")
     scratch_transforms = scratch_transforms[transforms[0]]
@@ -2628,6 +2628,38 @@ def _binary_op_lowering_rule(ctx: LoweringRuleContext, x, y, *, impl, out_dtype=
   return impl(x, y)
 
 
+def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  [out_aval] = ctx.avals_out
+  if out_dtype is not None:
+    ir_out_dtype = mgpu_utils.dtype_to_ir_type(out_aval.dtype)
+    x_aval, y_aval = ctx.avals_in
+    x_dtype, y_dtype = x_aval.dtype, y_aval.dtype
+    if not isinstance(x, mgpu.FragmentedArray) and x_aval.weak_type:
+      x = _ensure_fa(x, out_aval.dtype)
+      x_dtype = out_aval.dtype
+    if not isinstance(y, mgpu.FragmentedArray) and y_aval.weak_type:
+      y = _ensure_fa(y, out_aval.dtype)
+      y_dtype = out_aval.dtype
+    if (
+        x_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(x_dtype) == ir_out_dtype
+    ) or (
+        y_dtype != out_aval.dtype
+        and mgpu_utils.dtype_to_ir_type(y_dtype) == ir_out_dtype
+    ):
+      # We raise for the case where we loose the signedness and out_dtype is
+      # defined.
+      raise NotImplementedError(
+          f"lax.mul with mixed dtypes ({x_dtype}, {y_dtype}) ->"
+          f" {out_aval.dtype} is not supported."
+      )
+  else:
+    ir_out_dtype = None
+  return _binary_op_lowering_rule(
+      ctx, x, y, impl=partial(fa.mul, out_dtype=ir_out_dtype)
+  )
+
+
 def _div(x, y):
   return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
 
@@ -2636,7 +2668,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
   mosaic_lowering_rules[semantics].update({
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
-    lax.mul_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x * y),
+    lax.mul_p: _mul_lowering_rule,
     lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
@@ -2688,10 +2720,52 @@ def _binary_op_lowering_rule_wg(
     )
 
 
+def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
+  [out_aval] = ctx.avals_out
+  f_impl = arith_dialect.mulf
+  if out_dtype is not None:
+    x_aval, y_aval = ctx.avals_in
+    if not isinstance(x, ir.Value) and x_aval.weak_type:
+      x = _ensure_ir_value(x, out_aval.dtype)
+      x_aval = x_aval.update(dtype=out_aval.dtype, weak_type=False)
+    if not isinstance(y, ir.Value) and y_aval.weak_type:
+      y = _ensure_ir_value(y, out_aval.dtype)
+      y_aval = y_aval.update(dtype=out_aval.dtype, weak_type=False)
+    ctx = ctx.replace(avals_in=(x_aval, y_aval))
+    if x_aval.dtype != out_aval.dtype or y_aval.dtype != out_aval.dtype:
+      if (
+          not out_aval.shape
+          or not jnp.issubdtype(x_aval.dtype, jnp.floating)
+          or not jnp.issubdtype(y_aval.dtype, jnp.floating)
+          or not jnp.issubdtype(out_aval.dtype, jnp.floating)
+      ):
+        raise NotImplementedError(
+            f"lax.mul with mixed dtypes ({x_aval.dtype}, {y_aval.dtype}) ->"
+            f" {out_aval.dtype} is not supported."
+        )
+      # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+      if (mulf := getattr(mgpu.dialect, "mulf", None)) is None:
+        raise NotImplementedError(
+            "lax.mul with mixed dtypes in Warpgroup lowering requires"
+            " jaxlib >= 0.12.2."
+        )
+      out_ty = ir.VectorType.get(
+          out_aval.shape, mgpu_utils.dtype_to_ir_type(out_aval.dtype)
+      )
+      f_impl = partial(mulf, out_ty)
+  return _binary_op_lowering_rule_wg(
+      ctx,
+      x,
+      y,
+      si_impl=arith_dialect.muli,
+      ui_impl=arith_dialect.muli,
+      f_impl=f_impl,
+  )
+
+
 for op, si_impl, ui_impl, f_impl in [
     (lax.add_p, arith_dialect.addi, arith_dialect.addi, arith_dialect.addf),
     (lax.sub_p, arith_dialect.subi, arith_dialect.subi, arith_dialect.subf),
-    (lax.mul_p, arith_dialect.muli, arith_dialect.muli, arith_dialect.mulf),
     (
         lax.div_p,
         arith_dialect.divsi,
@@ -2723,6 +2797,9 @@ for op, si_impl, ui_impl, f_impl in [
   )
   mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][op] = rule
   mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][op] = rule
+
+mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
 
 
 def _binary_boolean_op_lowering_rule_wg(
@@ -3610,7 +3687,7 @@ def _run_scoped_lowering_rule(
         continue
       if (
           isinstance(aval, state_types.AbstractRef)
-          and not isinstance(aval, gpu_core.AbstractRefUnion)
+          and not isinstance(aval, pallas_core.AbstractRefUnion)
           and aval.memory_space == gpu_core.GMEM
           and jnp.issubdtype(aval.dtype, pallas_core.semaphore)
       ):
@@ -3632,17 +3709,17 @@ def _run_scoped_lowering_rule(
             " run_scoped if you intend all threads to share the same"
             f" allocation (currently collective_axes={collective_axes})."
         )
-      if isinstance(aval, gpu_core.AbstractRefUnion):
+      if isinstance(aval, pallas_core.AbstractRefUnion):
         # Despite its name, `flatten_ref_union` preserves each ref group's
         # PyTree structure (for `AbstractRefUnion._iter`).
         extracted_refs = jax.tree.leaves(
-            gpu_core.flatten_ref_union(aval),
+            pallas_core.flatten_ref_union(aval),
             is_leaf=lambda x: isinstance(x, pallas_core.TransformedRef),
         )
         union_transforms = {}
         for r, t in zip(extracted_refs, transform):
           (extract,) = r.transforms
-          assert isinstance(extract, gpu_core.ExtractAliasedRef)
+          assert isinstance(extract, pallas_core.ExtractAliasedRef)
           union_transforms[extract] = t
         if aval.memory_space == gpu_core.SMEM:
           smem_bytes, _ = _smem_ref_union_layout(aval)
@@ -3844,15 +3921,16 @@ def _run_state_lowering_rule(
 def _lower_jaxpr_to_for_loop(
     ctx: LoweringRuleContext,
     jaxpr: jax_core.Jaxpr,
-    start: ir.Value,
-    length: int | ir.Value,
+    lower_bound: ir.Value | None,
     consts,
     *args,
-    has_loop_index: bool,
+    upper_bound: ir.Value | None = None,
+    length: int | None = None,
     unroll: int = 1,
 ):
   _consts_avals, arg_avals = util.split_list(ctx.avals_in, [len(consts)])
-  arg_avals = arg_avals[has_loop_index:]
+  if lower_bound is not None:
+    arg_avals = arg_avals[1:]
   out_avals = []
   if arg_avals:
     out_avals = ctx.avals_out[-len(arg_avals):]
@@ -3872,13 +3950,18 @@ def _lower_jaxpr_to_for_loop(
         for a, v, av in zip(is_acc, vals, avals)
     ]
 
-  def const(v: int) -> ir.Value:
-    return _ir_constant(v, start.type)
+  if lower_bound is not None:
+    idx_type = lower_bound.type
+  else:
+    idx_type = ir.IntegerType.get_signless(32)
 
-  def unroll_body(base_idx: ir.Value, body_args, num_steps: int):
+  def const(v: int) -> ir.Value:
+    return _ir_constant(v, idx_type)
+
+  def unroll_body(base_idx: ir.Value | None, body_args, num_steps: int):
     outs = body_args
     for step in range(num_steps):
-      if has_loop_index:
+      if base_idx is not None:
         idx = arith_dialect.addi(base_idx, const(step)) if step else base_idx
         jaxpr_args = [*consts, idx, *outs]
       else:
@@ -3888,39 +3971,72 @@ def _lower_jaxpr_to_for_loop(
       )
     return as_values(outs, out_avals)
 
-  if isinstance(length, ir.Value):
+  carry = as_values(args, arg_avals)
+  if upper_bound is not None:
+    if length is not None:
+      raise ValueError("Cannot specify both `upper_bound` and `length`.")
+    if lower_bound is None:
+      raise ValueError("`lower_bound` must be specified with `upper_bound`.")
     if unroll != 1:
       raise NotImplementedError(
-          "``length`` must be an integer when ``unroll`` is specified, got"
-          f" {length}"
+          "`unroll` is not supported with dynamic `upper_bound`."
       )
-    trip_count = length
-    main_steps = remainder = 0
-  elif unroll == 0 or length // unroll <= 1:
-    trip_count = None
-    main_steps = 0
-    remainder = length
-  else:
-    num_trips, remainder = divmod(length, unroll)
-    trip_count = const(num_trips)
-    main_steps = num_trips * unroll
+    return mgpu.fori(
+        upper_bound,
+        carry,
+        lower_bound=lower_bound,
+    )(lambda i, body_args: unroll_body(i, body_args, 1)).results
 
-  carry = as_values(args, arg_avals)
-  if trip_count is not None:
+  if length is None:
+    raise ValueError("One of `upper_bound` or `length` must be specified.")
+
+  if unroll == 0 or length // unroll <= 1:
+    if length:
+      carry = unroll_body(lower_bound, carry, length)
+    return carry
+
+  num_trips, remainder = divmod(length, unroll)
+  main_steps = num_trips * unroll
+
+  const_lb: int | None = None
+  if (
+      isinstance(lower_bound, ir.OpResult)
+      and isinstance(idx_type, ir.IntegerType)
+  ):
+    lb_op = lower_bound.owner.opview
+    if isinstance(lb_op, arith_dialect.ConstantOp):
+      lb_val = lb_op.literal_value
+      assert isinstance(lb_val, int)
+      max_int = (1 << (idx_type.width - 1)) - 1
+      if lb_val + main_steps <= max_int:
+        const_lb = lb_val
+
+  if const_lb is not None:
+    loop_ub = const(const_lb + main_steps)
+    carry = mgpu.fori(
+        loop_ub,
+        carry,
+        lower_bound=lower_bound,
+        step=const(unroll),
+    )(lambda i, body_args: unroll_body(i, body_args, unroll)).results
+    epilogue_start = loop_ub
+  else:
     def main_loop(i, body_args):
-      base_idx = start
-      if has_loop_index:
+      base_idx = lower_bound
+      if base_idx is not None:
         if unroll > 1:
           i = arith_dialect.muli(i, const(unroll))
-        base_idx = arith_dialect.addi(start, i)
+        base_idx = arith_dialect.addi(base_idx, i)
       return unroll_body(base_idx, body_args, unroll)
 
-    carry = mgpu.fori(trip_count, carry)(main_loop).results
+    carry = mgpu.fori(const(num_trips), carry)(main_loop).results
+    if remainder and lower_bound is not None:
+      epilogue_start = arith_dialect.addi(lower_bound, const(main_steps))
+    else:
+      epilogue_start = None
 
   if remainder:
-    if has_loop_index and main_steps:
-      start = arith_dialect.addi(start, const(main_steps))
-    carry = unroll_body(start, carry, remainder)
+    carry = unroll_body(epilogue_start, carry, remainder)
   return carry
 
 
@@ -3957,24 +4073,25 @@ def _scan_lowering_rule(
   if has_loop_index:
     start, *args = args
     index_aval, *_ = arg_avals
-    start: ir.Value = _ensure_ir_value(start, index_aval.dtype)
+    lower_bound: ir.Value | None = _ensure_ir_value(start, index_aval.dtype)
   else:
-    start = _i32_constant(0)
+    lower_bound = None
 
   for_out = _lower_jaxpr_to_for_loop(
       ctx,
       body_jaxpr,
-      start,
-      length,
+      lower_bound,
       consts,
       *args,
-      has_loop_index=has_loop_index,
+      length=length,
       unroll=unroll,
   )
-  if has_loop_index:
+  if lower_bound is not None:
     # Need to return the final loop index value if the outer scan expects
     # it as an output.
-    loop_index = arith_dialect.addi(start, _ir_constant(length, start.type))
+    loop_index = arith_dialect.addi(
+        lower_bound, _ir_constant(length, lower_bound.type)
+    )
     return [loop_index, *for_out]
   return for_out
 
@@ -4009,10 +4126,9 @@ def _lower_while_via_fori(
       ctx,
       fori_jaxpr,
       lb,
-      arith_dialect.subi(ub, lb),
       consts,
       *args,
-      has_loop_index=True,
+      upper_bound=ub,
   )
   return ub, ub, *for_out
 

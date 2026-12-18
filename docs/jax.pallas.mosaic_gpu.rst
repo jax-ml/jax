@@ -21,7 +21,6 @@ Classes
    OOBFillMode
    PeerMemRef
    RefType
-   RefUnion
    Replicated
    SemaphoreType
    ShapeDtypeStruct

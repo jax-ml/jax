@@ -1885,7 +1885,12 @@ def _xlogy_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
   result = xlogy(x, y)
-  return result, (x_dot * lax.log(y) + y_dot * x / y).astype(result.dtype)
+  # Note: the parentheses around x / y are load-bearing. Transposition reverses
+  # the order of the linear operations, so `y_dot * x / y` pulls back as
+  # `(cotangent / y) * x`, which overflows whenever cotangent / y does even when
+  # the pullback itself is representable. Dividing the primals keeps a single
+  # multiplication to transpose, so the pullback agrees with the tangent.
+  return result, (x_dot * lax.log(y) + y_dot * (x / y)).astype(result.dtype)
 xlogy.defjvp(_xlogy_jvp)
 
 
@@ -1918,7 +1923,10 @@ def _xlog1py_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
   result = xlog1py(x, y)
-  return result, (x_dot * lax.log1p(y) + y_dot * x / (1 + y)).astype(result.dtype)
+  # See the note in _xlogy_jvp: x / (1 + y) is grouped so that the transpose
+  # scales the cotangent once instead of dividing it first.
+  tangent = x_dot * lax.log1p(y) + y_dot * (x / (1 + y))
+  return result, tangent.astype(result.dtype)
 xlog1py.defjvp(_xlog1py_jvp)
 
 @custom_derivatives.custom_jvp
@@ -4458,15 +4466,17 @@ def bernoulli(n: int) -> Array:
   n = core.concrete_or_error(operator.index, n, "Argument n of bernoulli")
   if n < 0:
     raise ValueError("n must be a non-negative integer.")
-  b3 = jnp.array([1, -1/2, 1/6])
-  if n < 3:
-    return b3[:n + 1]
-  bn = jnp.zeros(n + 1).at[:3].set(b3)
-  m = jnp.arange(4, n + 1, 2, dtype=bn.dtype)
-  q1 = (1. / np.pi ** 2) * jnp.cumprod(-(m - 1) * m / 4 / np.pi ** 2)
-  k = jnp.arange(2, 50, dtype=bn.dtype)  # Choose 50 because 2 ** -50 < 1E-15
+  b10 = jnp.array([1, -1/2, 1/6, 0, -1/30, 0, 1/42, 0, -1/30, 0])
+  if n < len(b10):
+    return b10[:n + 1]
+  bn = jnp.zeros(n + 1).at[:len(b10)].set(b10)
+  m = jnp.arange(10, n + 1, 2, dtype=bn.dtype)
+  # Starting factor is -2 * 8! / (2 * pi) ** 8 = -315 / pi ** 8.
+  q1 = (-315. / np.pi ** 8) * jnp.cumprod(-(m - 1) * m / 4 / np.pi ** 2)
+  # For m >= 10, the omitted tail sum_{k=50}^inf k^-m < 49^-9 / 9 < 1e-16.
+  k = jnp.arange(2, 50, dtype=bn.dtype)
   q2 = jnp.sum(k[:, None] ** -m[None, :], axis=0)
-  return bn.at[4::2].set(q1 * (1 + q2))
+  return bn.at[10::2].set(q1 * (1 + q2))
 
 
 @custom_derivatives.custom_jvp

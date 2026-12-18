@@ -25,7 +25,6 @@ from jax._src import ad_util
 from jax._src import api_util
 from jax._src import core
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
 from jax._src import pjit
 from jax._src import sharding_impls
 from jax._src import source_info_util
@@ -778,13 +777,11 @@ def _addupdate_discharge(x, val, idx, tree):
 def _cached_closed_jaxpr_discharge(closed_jaxpr: core.Jaxpr, *, strip_memory_space: bool):
   num_outs = len(closed_jaxpr.outvars)
   discharged_closed_jaxpr = discharge_state(closed_jaxpr, strip_memory_space=strip_memory_space)
-  fun = lu.wrap_init(core.jaxpr_as_fun(discharged_closed_jaxpr),
-                     debug_info=discharged_closed_jaxpr.debug_info)
-  return discharged_closed_jaxpr, num_outs, fun
+  return discharged_closed_jaxpr, num_outs
 
 def _eval_jaxpr_discharge_rule(
     prim, ctx: DischargeContext, *args, call_jaxpr: core.Jaxpr, **params):
-  discharged_jaxpr, num_outs, _ = _cached_closed_jaxpr_discharge(
+  discharged_jaxpr, num_outs = _cached_closed_jaxpr_discharge(
       call_jaxpr, strip_memory_space=ctx.strip_memory_space)
   out_and_ref_vals = prim.bind(*args, call_jaxpr=discharged_jaxpr, **params)
   out_vals, ref_vals = split_list(out_and_ref_vals, [num_outs])
@@ -844,6 +841,17 @@ def _run_state_impl(*args: Any, jaxpr: core.Jaxpr,
   return core.eval_jaxpr(discharged_jaxpr, consts, *args)
 run_state_p.def_impl(_run_state_impl)
 mlir.register_lowering(run_state_p, mlir.lower_fun(_run_state_impl))
+
+def _run_state_partition_rule(in_avals, out_avals, *args, jaxpr, which_linear,
+                              is_initialized):
+  del in_avals, out_avals
+  if not all(is_initialized):
+    raise NotImplementedError(
+        "Uninitialized Refs are not supported in partitioning.")
+  from jax._src.interpreters import pxla  # pyrefly: ignore[missing-module-attribute]
+  discharged = discharge_state(jaxpr)
+  return pxla.partition_eval_jaxpr(discharged, discharged.consts, *args)
+core.decompose_partition_rules[run_state_p] = _run_state_partition_rule
 
 def _run_state_abstract_eval(*avals: core.AbstractValue, jaxpr: core.Jaxpr,
                              which_linear: tuple[bool, ...],

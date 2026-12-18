@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("//jaxlib:jax.bzl", "jax_visibility")
 
 licenses(["notice"])
 
@@ -21,12 +23,39 @@ package(
     default_visibility = ["//visibility:private"],
 )
 
+cc_library(
+    name = "tuple",
+    testonly = True,
+    hdrs = ["tuple.h"],
+    visibility = jax_visibility("verified_numerics"),
+)
+
+cc_library(
+    name = "lane",
+    testonly = True,
+    hdrs = ["lane.h"],
+    visibility = [
+        "//tests/numerics/verified:__subpackages__",
+    ] + jax_visibility("verified_numerics"),
+)
+
+cc_library(
+    name = "hwy_lane",
+    testonly = True,
+    textual_hdrs = ["hwy_lane_inl.h"],
+    visibility = jax_visibility("verified_numerics"),
+    deps = [
+        ":lane",
+        "@highway//:hwy",
+    ],
+)
+
 cc_test(
     name = "tuple_test",
-    srcs = ["tuple_test.cc"],
+    srcs = ["tests/tuple_test.cc"],
     deps = [
-        "//tests/numerics/verified/trusted:hwy_lane",
-        "//tests/numerics/verified/trusted:tuple",
+        ":hwy_lane",
+        ":tuple",
         "@highway//:hwy",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
@@ -35,12 +64,27 @@ cc_test(
 
 cc_test(
     name = "lane_test",
-    srcs = ["lane_test.cc"],
+    srcs = ["tests/lane_test.cc"],
     deps = [
-        "//tests/numerics/verified/trusted:hwy_lane",
-        "//tests/numerics/verified/trusted:lane",
+        ":hwy_lane",
+        ":lane",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/types:span",
+        "@highway//:hwy",
+        "@xla//xla/tsl/platform:test",
+        "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "bigint_test",
+    srcs = ["tests/bigint_test.cc"],
+    deps = [
+        ":hwy_lane",
+        ":lane",
+        ":tuple",
+        "//tests/numerics/verified/untrusted:generated_base",
+        "@com_google_absl//absl/numeric:int128",
         "@highway//:hwy",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",

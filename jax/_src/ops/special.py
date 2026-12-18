@@ -197,13 +197,13 @@ def _logsumexp(a, axis, b, keepdims, return_sign, where, *, weights=False):
       p, q = jnp.where(where, p, 0), jnp.where(where, q, 0)
     return lax.log(abs(sumexp)) + amax, sign, p, q
   sign = lax.sign(sumexp)
-  if return_sign or not np.issubdtype(a_arr.dtype, np.complexfloating):
+  if return_sign or not dtypes.issubdtype(a_arr.dtype, np.complexfloating):
     sumexp = abs(sumexp)
   out = lax.add(lax.log(sumexp), amax.astype(sumexp.dtype))
 
   if return_sign:
     return (out, sign)
-  if b is not None and not np.issubdtype(out.dtype, np.complexfloating):
+  if b is not None and not dtypes.issubdtype(out.dtype, np.complexfloating):
     with config.debug_nans(False):
       out = jnp.where(sign < 0, jnp.array(np.nan, dtype=out.dtype), out)
   return out
@@ -215,7 +215,7 @@ def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
   a_dot, b_dot, _ = tangents
   if isinstance(a_dot, ad_util.SymbolicZero):
     a_dot = ad_util.zeros_like_aval(a_dot.aval)
-  if b is None and not np.issubdtype(jnp.asarray(a).dtype, np.complexfloating):
+  if b is None and not dtypes.issubdtype(jnp.asarray(a).dtype, np.complexfloating):
     primal_out = _logsumexp_impl(a, axis, b, keepdims, return_sign, where)
     s = softmax(a, axis=axis, where=where)
     tangent_out = reductions.sum(s * a_dot, axis=axis, keepdims=keepdims)
@@ -231,8 +231,8 @@ def _logsumexp_impl_jvp(axis, keepdims, return_sign, primals, tangents):
   else:
     if isinstance(b_dot, ad_util.SymbolicZero):
       b_dot = ad_util.zeros_like_aval(b_dot.aval)
-    if (np.issubdtype(jnp.asarray(a).dtype, np.complexfloating) or
-        np.issubdtype(jnp.asarray(b).dtype, np.complexfloating)):
+    if (dtypes.issubdtype(jnp.asarray(a).dtype, np.complexfloating) or
+        dtypes.issubdtype(jnp.asarray(b).dtype, np.complexfloating)):
       f = lambda a_, b_: _logsumexp(a_, axis, b_, keepdims, return_sign, where)
       return api.jvp(f, (a, b), (a_dot, b_dot))
     a, b = promote_args_inexact("logsumexp", a, b)

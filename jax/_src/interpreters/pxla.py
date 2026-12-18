@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Iterable, Sequence
+import contextlib
 import dataclasses
 import functools
 from functools import partial
 import itertools as it
 import logging
 import math
+import threading
 from typing import Any, NamedTuple
 
 from jax._src import api
+from jax._src import api_util
 from jax._src import array
 from jax._src import compiler
 from jax._src import config
@@ -33,12 +36,14 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
+from jax._src import flattree as ft
 from jax._src import jaxpr_util
 from jax._src import literals
 from jax._src import op_shardings
 from jax._src import pjit
 from jax._src import profiler
 from jax._src import sharding_impls
+from jax._src import source_info_util
 from jax._src import stages
 from jax._src import tree_util
 from jax._src import typing
@@ -340,12 +345,31 @@ def global_avals_to_results_handler(
   return ResultsHandler(handlers, shardings, global_out_avals)
 
 
+def _pgle_barrier_sum(x):
+  return x.sum()
+
+def _pgle_device_barrier(devices: tuple[xc.Device, ...]):
+  mesh = Mesh(np.array(devices, dtype=object), ('devices',))
+  in_sharding = NamedSharding(mesh, P('devices'))
+
+  # The barrier has its own mesh, even if the caller set a different one, and
+  # allocates its input buffer under any active transfer guard (e.g.
+  # `jax.transfer_guard('disallow')`).
+  with (sharding_impls.set_mesh(mesh),
+        config.transfer_guard_host_to_device('allow')):
+    x = array.make_array_from_callback(
+        (len(devices),), in_sharding, lambda _: np.zeros((1,), np.int32))
+    # Compiled ahead of time, so that it never goes through PGLE itself.
+    compiled = api.jit(_pgle_barrier_sum).lower(x).compile()
+  return partial(compiled, x)
+
+
 class ExecuteReplicated:
   """The logic to shard inputs, execute a replicated model, returning outputs."""
   __slots__ = ['xla_executable', 'name', 'backend', 'in_handler', 'out_handler',
                'has_unordered_effects', 'ordered_effects', 'keepalive',
                'has_host_callbacks', '_cached_local_devices', 'kept_var_idx',
-               'mut', 'pgle_profiler', '__weakref__']
+               'mut', 'pgle_profiler', 'pgle_barrier', '__weakref__']
 
   def __init__(self, xla_executable, name, backend, in_handler: InputsHandler,
                out_handler: ResultsHandler,
@@ -353,7 +377,8 @@ class ExecuteReplicated:
                ordered_effects: list[core.Effect], keepalive: Any,
                has_host_callbacks: bool, kept_var_idx: frozenset[int],
                mut: MutationData | None,
-               pgle_profiler: profiler.PGLEProfiler | None = None):
+               pgle_profiler: profiler.PGLEProfiler | None = None,
+               pgle_barrier: Callable[[], Any] | None = None):
     self.xla_executable = xla_executable
     self.name = name
     self.backend = backend
@@ -367,6 +392,7 @@ class ExecuteReplicated:
     self.kept_var_idx = kept_var_idx
     self.mut = mut
     self.pgle_profiler = pgle_profiler
+    self.pgle_barrier = pgle_barrier
 
   @property
   def _local_devices(self):
@@ -417,7 +443,7 @@ class ExecuteReplicated:
     if self.mut:
       args = [*args, *self.mut.in_mut]
     input_bufs = self.in_handler(args)
-    with profiler.PGLEProfiler.trace(self.pgle_profiler):
+    with profiler.PGLEProfiler.trace(self.pgle_profiler, self.pgle_barrier):
       if (self.ordered_effects or self.has_unordered_effects
           or self.has_host_callbacks):
         input_bufs = self._add_tokens_to_inputs(input_bufs)
@@ -964,6 +990,169 @@ def _get_context_mesh(context_mesh: Mesh | AbstractMesh) -> Mesh | AbstractMesh:
               cur_mesh.axis_names, cur_mesh.axis_types)
 
 
+def _clear_mat(a: core.AbstractValue) -> core.AbstractValue:
+  return (a.update(manual_axis_type=core.empty_mat)
+          if isinstance(a, core.ShapedArray) else a)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PartitioningCacheKey:
+  primitive: core.Primitive
+  eqn_ctx: core.JaxprEqnContext
+  avals_in: tuple[core.AbstractValue, ...]
+  avals_out: tuple[core.AbstractValue, ...]
+  params: tuple[tuple[str, Any], ...]
+
+
+class _PartitioningCache(threading.local):
+  cache: dict[PartitioningCacheKey, Callable[..., Any]] | None = None
+
+  @contextlib.contextmanager
+  def ctx(self):
+    prev = self.cache
+    if prev is None:
+      self.cache = {}
+    try:
+      yield
+    finally:
+      self.cache = prev
+
+_partitioning_cache = _PartitioningCache()
+_empty_traceback = xc.Traceback()
+
+
+def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
+  from jax._src import shard_map  # type: ignore
+
+  if (prim in core.noop_partition_primitives or
+      (prim is pjit.reshard_p and mesh.are_all_axes_manual)):
+    x, = invals
+    return x
+
+  in_avals = tuple(v.aval for v in eqn.invars)
+  out_avals = tuple(v.aval for v in eqn.outvars)
+
+  if (decompose_rule := core.decompose_partition_rules.get(prim)) is not None:
+    return decompose_rule(in_avals, out_avals, *invals, **eqn.params)
+
+  if not mesh.explicit_axes:
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  rule = core.collective_rules.get(prim)
+  if rule is None:
+    raise NotImplementedError(
+        f'Partitioning rule for {prim} is not implemented.')
+
+  key = PartitioningCacheKey(
+      prim, eqn.ctx, in_avals, out_avals, tuple(sorted(eqn.params.items())))
+
+  can_cache = prim not in mlir._uncacheable_primitives
+  if cache is not None and can_cache and (body := cache.get(key)) is not None:
+    return body(*invals)
+
+  prule = rule(in_avals, out_avals, **eqn.params)
+  assert prule is None or isinstance(prule, core.PartitioningRule)
+  if prule is None:
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in in_avals)
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in out_avals)
+
+  bind_params = prim.get_bind_params(eqn.params) | (prule.per_shard_params or {})
+  in_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                   for a in in_avals)
+  out_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                    for a in out_avals)
+
+  def f(*xs):
+    assert get_abstract_mesh().are_all_axes_manual
+    with source_info_util.user_context(
+        _empty_traceback, name_stack=source_info_util.current_name_stack()):
+      if prule.in_collective is not None:
+        xs = prule.in_collective(*xs)
+      if prule.bind_prim:
+        xs = prim.bind(*xs, **bind_params)
+      elif not prim.multiple_results:
+        xs, = xs
+      if prule.out_collective is not None:
+        xs = prule.out_collective(xs)
+    ys = list(xs) if prim.multiple_results else [xs]
+    return ft.flatten(ys).with_aux(out_specs)
+
+  dbg = api_util.debug_info('shard_map', f, in_avals, {})
+  newly_manual = frozenset(mesh.explicit_axes)
+  def body(*args):
+    out = list(shard_map.shard_map_p.bind(
+        *args, subfuns=(f,), mesh=mesh, in_specs=in_specs, check_vma=False,
+        newly_manual_axes=newly_manual, debug_info=dbg))
+    return out if prim.multiple_results else out[0]
+  if cache is not None and can_cache:
+    cache[key] = body
+  return body(*invals)
+
+
+@weakref_lru_cache
+def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
+  f = partial(partition_eval_jaxpr, jaxpr, jaxpr.consts)
+  in_avals = ft.flatten_args(*map(_clear_mat, jaxpr.in_avals))
+  # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
+  # instead of dropping it.
+  with (_partitioning_cache.ctx(), config._check_vma(False),
+        config.UserContext(config.xla_metadata_context_manager, None)):
+    out, _ = pe.trace_to_jaxpr_nocache(f, in_avals, jaxpr.debug_info)
+  return out.replace(debug_info=jaxpr.debug_info)
+
+
+partition_fun = mlir.partition_fun
+
+
+def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
+  if not config.jax_partitioning.value:
+    raise ValueError(
+        '`partition_eval_jaxpr` requires `jax_partitioning` to be enabled.')
+
+  def read(v: core.Atom) -> Any:
+    return v.val if isinstance(v, core.Literal) else env[v]
+
+  def write(v: core.Var, val: Any) -> None:
+    env[v] = val
+
+  env: dict[core.Var, Any] = {}
+  util.foreach(write, jaxpr.all_invars, [*consts, *args])
+  cache = _partitioning_cache.cache
+  for eqn in jaxpr.eqns:
+    prim = eqn.primitive
+    invals = map(read, eqn.invars)
+    name_stack = (source_info_util.current_name_stack() +
+                  eqn.source_info.name_stack)
+    with (source_info_util.user_context(
+              eqn.source_info.traceback, name_stack=name_stack),
+          eqn.ctx.manager):
+      if not config.jax_partitioning.value:
+        if config.jax_to_pallas.value:
+          raise ValueError(
+              f'Cannot lower `{prim}` in `partition_eval_jaxpr` with'
+              ' `jax_to_pallas=True` when `jax_partitioning` is not enabled.')
+        ans = prim.bind(*invals, **prim.get_bind_params(eqn.params))
+      else:
+        mesh = get_abstract_mesh()
+        if not mesh.empty and not mesh.are_all_axes_explicit_or_manual:
+          raise ValueError(
+              f'Cannot lower `{prim}` with `jax_partitioning` when mesh has'
+              f' Auto axes: {mesh}')
+        ans = _partition_with_shard_map(cache, prim, mesh, eqn, invals)
+    if prim.multiple_results:
+      util.foreach(write, eqn.outvars, ans)
+    else:
+      write(eqn.outvars[0], ans)
+  return map(read, jaxpr.outvars)
+
+
+_modify_jaxpr_passes = []
+
+
 @profiler.annotate_function
 def lower_sharding_computation(
     closed_jaxpr: core.Jaxpr,
@@ -985,9 +1174,18 @@ def lower_sharding_computation(
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None,
 ) -> MeshComputation:
-  jaxpr = closed_jaxpr
+  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
+  if config.jax_partitioning.value:
+    closed_jaxpr = partition_jaxpr(closed_jaxpr)
+    # TODO(yashkatariya): Figure out a better way to allow users to run their
+    # own jaxpr passes.
+    if config.jax_to_pallas.value:
+      for modify_jaxpr_fn in _modify_jaxpr_passes:
+        closed_jaxpr = modify_jaxpr_fn(closed_jaxpr)
+
   global_in_avals = closed_jaxpr.in_avals
   global_out_avals = closed_jaxpr.out_avals
+  jaxpr = closed_jaxpr
 
   if lowering_parameters.hoist_constants_as_args:
     (const_args, global_in_avals, in_shardings, in_layouts, donated_invars,
@@ -998,7 +1196,6 @@ def lower_sharding_computation(
   else:
     const_args = []
 
-  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
   out_layouts = tuple(p if p is not None and o is None else o
                       for o, p in safe_zip(out_layouts, out_layouts_via_prop))
 
@@ -1062,6 +1259,10 @@ def lower_sharding_computation(
   # change this back to just read platform.
   platforms = lowering_platforms or (
       getattr(backend, "_raw_platform", backend.platform),)
+  if config.jax_to_pallas.value and platforms != ('tpu',):
+    raise ValueError(
+        'Cannot lower with `jax_to_pallas=True` on non-TPU platform(s):'
+        f' {platforms}.')
 
   device_list = _create_device_list(device_assignment)
   transfer_mem_kind_in_jaxpr = jaxpr_transfer_mem_kinds(jaxpr)
@@ -1683,11 +1884,18 @@ class UnloadedMeshExecutable:
     handle_outs = global_avals_to_results_handler(
         self.output_avals, self.output_shardings, self.committed)
 
+    pgle_barrier = None
+    if (self.pgle_profiler is not None and self.pgle_profiler.is_enabled()
+        and len(self.device_list) > 1):
+      # Compile the barrier and allocate its tiny input buffer now, rather than
+      # in the first profiled run.
+      pgle_barrier = _pgle_device_barrier(tuple(self.device_list))
+
     unsafe_call = ExecuteReplicated(
         self.xla_executable, self.name, self.backend, handle_args,
         handle_outs, self.unordered_effects, self.ordered_effects, self.keepalive,
         bool(self.host_callbacks), self.kept_var_idx, self.mut,
-        self.pgle_profiler)
+        self.pgle_profiler, pgle_barrier)
     return unsafe_call
 
   def load(self) -> MeshExecutable:

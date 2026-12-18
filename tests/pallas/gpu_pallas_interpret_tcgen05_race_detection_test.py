@@ -16,12 +16,12 @@ import functools
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic_gpu.interpret import interpret_pallas_call as mosaic_interpret
 from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams as InterpretParams
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 import numpy as np
 
 jax.config.parse_flags_with_absl()

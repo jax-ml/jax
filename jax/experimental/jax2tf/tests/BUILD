@@ -45,15 +45,27 @@ py_library(
     srcs = [
         "tf_test_util.py",
     ],
-    strict_deps = False,
     # //:wheel_additives needs visibility to this target
     visibility = jax_visibility("tf_test_util") + if_oss(["//:__pkg__"]),
     deps = [
-        ":jax2tf_limitations",
-        "//jax/_src:internal_test_harnesses",
+        "//jax",
+        "//jax/_src:config",
+        "//jax/_src:mlir",
         "//jax/_src:test_util",
+        "//jax/_src:xla_bridge",
+        "//jax/_src/lib",
         "//jax/experimental/jax2tf",
-    ],
+    ] + py_deps([
+        "absl/logging",
+        "absl/testing",
+        "numpy",
+        "tensorflow_core",
+    ]) + if_oss(
+        [],
+        [
+            "//third_party/tensorflow/compiler/tf2xla/python:xla",
+        ],
+    ),
 )
 
 py_library(

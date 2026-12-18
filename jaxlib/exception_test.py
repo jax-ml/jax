@@ -25,17 +25,20 @@ class ExceptionTest(absltest.TestCase):
     with self.assertRaises(jaxlib.JaxRuntimeError) as mgr:
       test_exceptions.returns_status()
 
-      # absl::StatusCode::kInvalidArgument
-      self.assertEqual(mgr.exception.error_code(), 3)
-      self.assertEqual(mgr.exception.error_message(), "we are testing a status")
+    # absl::StatusCode::kFailedPrecondition
+    self.assertEqual(mgr.exception.error_code, 9)
+    self.assertEqual(
+        mgr.exception.error_message,
+        "FAILED_PRECONDITION: we are testing a status",
+    )
 
   def test_non_status_exception(self):
     with self.assertRaises(jaxlib.JaxRuntimeError) as mgr:
       test_exceptions.throws_string()
 
-      # absl::StatusCode::kUnknown
-      self.assertEqual(mgr.exception.error_code(), 2)
-      self.assertEqual(mgr.exception.error_message(), "we are testing a string")
+    # absl::StatusCode::kUnknown
+    self.assertEqual(mgr.exception.error_code, 2)
+    self.assertEqual(mgr.exception.error_message, "we are testing a string")
 
 
 if __name__ == "__main__":

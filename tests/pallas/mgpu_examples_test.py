@@ -26,10 +26,10 @@ from jax._src import config
 from jax._src import test_util as jtu
 import jax.experimental.mosaic.gpu  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-import jax.experimental.pallas as pl
-import jax.experimental.pallas.mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
+import jax.pallas as pl
+import jax.pallas.mosaic_gpu as plgpu
 import numpy as np
 
 config.parse_flags_with_absl()

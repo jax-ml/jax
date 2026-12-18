@@ -13,7 +13,17 @@ Remember to align the itemized text with the first line of an item within a list
 
 ## Unreleased
 
+* New features
+
+  * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to {class}`jax.pallas.RefUnion`
+    (currently supported by the Mosaic GPU and TPU backends).
+
 ### TPU
+
+* New features
+
+  * {func}`jax.pallas.run_scoped` now supports {class}`jax.pallas.RefUnion` for
+    VMEM and SMEM allocations on TensorCore.
 
 * Deprecations
 
@@ -21,6 +31,13 @@ Remember to align the itemized text with the first line of an item within a list
     Pass the temporary `_explicit_indices=True` parameter (to be removed after
     migration) and accept {class}`jax.pallas.tpu.PipelineStep` as the first
     body argument instead of calling `program_id`.
+
+### Mosaic GPU
+
+* Deprecations
+
+  * {class}`jax.pallas.mosaic_gpu.RefUnion` is deprecated; use
+    {class}`jax.pallas.RefUnion` instead.
 
 ## Release with JAX 0.12.1 (November 18, 2026)
 
@@ -48,9 +65,10 @@ Remember to align the itemized text with the first line of an item within a list
 
 ### Triton
 
-* Removals
-  * Removed the previously deprecated Pallas Triton ops in
-    {mod}`jax.experimental.pallas.ops.gpu`.
+The previously deprecated {mod}`jax.experimental.pallas.triton` and
+{mod}`jax.experimental.pallas.ops.gpu` modules have been removed. To keep using
+Pallas on GPU, please migrate to {mod}`jax.experimental.pallas.mosaic_gpu`.
+To keep using Triton, switch to the official Triton bindings and `jax_triton`.
 
 ### Mosaic GPU
 

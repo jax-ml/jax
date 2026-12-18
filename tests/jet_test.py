@@ -24,7 +24,7 @@ from jax._src import test_util as jtu
 import jax.numpy as jnp
 import jax.scipy.special
 from jax import random
-from jax import jacfwd, jit
+from jax import jit
 from jax.example_libraries import stax
 from jax.experimental.jet import jet, fact, zero_series
 from jax import lax
@@ -35,13 +35,18 @@ def jvp_taylor(fun, primals, series):
   # Computes the Taylor series the slow way, with nested jvp.
   order, = set(map(len, series))
   primals = tuple(jnp.asarray(p) for p in primals)
-  def composition(eps):
-    taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
-                         for i in range(len(terms))) for terms in series]
-    nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
-    return fun(*nudged_args)
+  def deriv(f):
+    return lambda x: jax.jvp(f, (x,), (1.,))[1]
+  @jit
+  def compute_terms(primals, series):
+    def composition(eps):
+      taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
+                           for i in range(len(terms))) for terms in series]
+      nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
+      return fun(*nudged_args)
+    return [repeated(deriv, i+1)(composition)(0.) for i in range(order)]
   primal_out = fun(*primals)
-  terms_out = [repeated(jacfwd, i+1)(composition)(0.) for i in range(order)]
+  terms_out = compute_terms(primals, series)
   return primal_out, terms_out
 
 def repeated(f, n):
@@ -266,6 +271,30 @@ class JetTest(jtu.JaxTestCase):
   def test_reduce_max(self): self.unary_check(lambda x: x.max(axis=1))
   @jtu.skip_on_devices("tpu")
   def test_reduce_min(self): self.unary_check(lambda x: x.min(axis=1))
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_max_first(self): self.unary_check(partial(lax.reduce_max, axes=(1,), gradient_convention='first'))
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_min_first(self): self.unary_check(partial(lax.reduce_min, axes=(1,), gradient_convention='first'))
+
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_minmax_first_ties_multiaxis_and_zero_size(self):
+    x_base = jnp.array([[1.0, 5.0, 5.0], [5.0, 2.0, 5.0]])
+    t1 = jnp.arange(6, dtype=x_base.dtype).reshape(2, 3)
+    t2 = t1 * 10.0
+    x0 = jnp.zeros((3, 0, 5), dtype=np.float32)
+    t0 = jnp.ones_like(x0)
+    for op, x in [(lax.reduce_max, x_base), (lax.reduce_min, -x_base)]:
+      val, (s1, s2) = jet(
+          lambda a: op(a, (0, 1), gradient_convention='first'), (x,), ((t1, t2),))
+      self.assertAllClose((val, s1, s2), (x[0, 1], t1[0, 1], t2[0, 1]))
+      val0, (s0,) = jet(
+          lambda a: op(a, (1,), gradient_convention='first'), (x0,), ((t0,),))
+      self.assertEqual(val0.shape, (3, 5))
+      self.assertAllClose(s0, jnp.zeros((3, 5), dtype=np.float32))
+    with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
+      jet(lambda a: lax.reduce_max(a, (0,), reduction_order='linear',
+                                   gradient_convention='first'),
+          (x_base,), ((t1,),))
   @jtu.skip_on_devices("tpu")
   def test_all_max(self):    self.unary_check(jnp.max)
   @jtu.skip_on_devices("tpu")

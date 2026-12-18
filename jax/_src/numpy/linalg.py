@@ -26,6 +26,7 @@ import numpy as np
 from jax._src import api
 from jax._src import core
 from jax._src import config
+from jax._src import deprecations
 from jax._src.custom_derivatives import custom_jvp
 from jax._src.lax import lax
 from jax._src.lax import linalg as lax_linalg
@@ -1094,8 +1095,9 @@ def _pinv(a: ArrayLike, rtol: ArrayLike | None = None, hermitian: bool = False) 
     return array_creation.empty(arr.shape[:-2] + (n, m), arr.dtype)
   arr = ufuncs.conj(arr)
   if rtol is None:
-    max_rows_cols = max(arr.shape[-2:])
-    rtol = 10. * max_rows_cols * jnp.array(jnp.finfo(arr.dtype).eps)
+    finfo = jnp.finfo(arr.dtype)
+    max_rows_cols = jnp.asarray(core.max_dim(m, n), dtype=finfo.dtype)
+    rtol = 10. * max_rows_cols * finfo.eps
   rtol = jnp.asarray(rtol)
   u, s, vh = svd(arr, full_matrices=False, hermitian=hermitian)
   # Singular values less than or equal to ``rtol * largest_singular_value``
@@ -1331,6 +1333,24 @@ def norm(x: ArrayLike, ord: int | str | float | None = None,
       raise ValueError(f"Improper number of axes for norm: {axis=}. Pass one axis to"
                        " compute a vector-norm, or two axes to compute a matrix-norm.")
 
+@api.jit(static_argnames=('mode',))
+def _qr(a: Array, mode: str = "reduced") -> Array | QRResult:
+  a, = promote_dtypes_inexact(a)
+  if mode == "raw":
+    a, taus = lax_linalg.geqrf(a)
+    return QRResult(a.mT, taus)
+  if mode in ("reduced", "r"):
+    full_matrices = False
+  elif mode == "complete":
+    full_matrices = True
+  else:
+    raise ValueError(f"Unsupported QR decomposition mode '{mode}'")
+  q, r = lax_linalg.qr(a, pivoting=False, full_matrices=full_matrices)
+  if mode == "r":
+    return r
+  return QRResult(q, r)
+
+
 @overload
 def qr(a: ArrayLike,
        mode: Literal["reduced", "complete", "raw", "full"] = "reduced",
@@ -1341,7 +1361,6 @@ def qr(a: ArrayLike, mode: Literal["r"]) -> Array: ...
 def qr(a: ArrayLike, mode: str) -> Array | QRResult: ...
 
 @export
-@api.jit(static_argnames=('mode',))
 def qr(a: ArrayLike, mode: str = "reduced") -> Array | QRResult:
   """Compute the QR decomposition of an array
 
@@ -1408,20 +1427,15 @@ def qr(a: ArrayLike, mode: str = "reduced") -> Array | QRResult:
     Array(True, dtype=bool)
   """
   a = ensure_arraylike("jnp.linalg.qr", a)
-  a, = promote_dtypes_inexact(a)
-  if mode == "raw":
-    a, taus = lax_linalg.geqrf(a)
-    return QRResult(a.mT, taus)
-  if mode in ("reduced", "r", "full"):
-    full_matrices = False
-  elif mode == "complete":
-    full_matrices = True
-  else:
-    raise ValueError(f"Unsupported QR decomposition mode '{mode}'")
-  q, r = lax_linalg.qr(a, pivoting=False, full_matrices=full_matrices)
-  if mode == "r":
-    return r
-  return QRResult(q, r)
+  if mode == "full":
+    # Deprecated 2026-12-09 (removed in NumPy 2.6)
+    deprecations.warn(
+        "jax-numpy-linalg-qr-mode-full",
+        "jnp.linalg.qr: mode='full' is deprecated in favor of mode='reduced'.",
+        stacklevel=2,
+    )
+    mode = "reduced"
+  return _qr(a, mode=mode)
 
 
 @export
@@ -1487,10 +1501,50 @@ def solve(a: ArrayLike, b: ArrayLike) -> Array:
   return jnp.vectorize(lax_linalg._solve, signature=signature)(a, b)
 
 
+def _lstsq_mask(s: Array, rcond: Array | float) -> Array:
+  return (s > 0) & (s >= jnp.array(rcond, dtype=s.dtype) * s[0])
+
+
+def _lstsq_svd(a: Array, b: Array, rcond: Array | float):
+  u, s, vt = svd(a, full_matrices=False)
+  mask = _lstsq_mask(s, rcond)
+  safe_s = jnp.where(mask, s, 1).astype(a.dtype)
+  s_inv = jnp.where(mask, 1 / safe_s, 0)[:, np.newaxis]
+  uTb = tensor_contractions.matmul(u.conj().T, b, precision=lax.Precision.HIGHEST)
+  x = tensor_contractions.matmul(vt.conj().T, s_inv * uTb, precision=lax.Precision.HIGHEST)
+  return x, mask, s, u, vt, s_inv
+
+
+@custom_jvp
+def _lstsq_solve(a: Array, b: Array, rcond: Array | float
+                 ) -> tuple[Array, Array]:
+  x, _, s, *_ = _lstsq_svd(a, b, rcond)
+  return x, s
+
+
+@_lstsq_solve.defjvp
+@config.default_matmul_precision("float32")
+def _lstsq_solve_jvp(primals, tangents):
+  # Differentiating through the SVD divides by s_i**2 - s_j**2, which fails for
+  # repeated singular values. Instead apply the derivative of the
+  # pseudo-inverse (Golub & Pereyra, see _pinv_jvp) to b, reusing the SVD. As
+  # in _pinv_jvp, singular values below the rcond cutoff are treated as zero.
+  a, b, rcond = primals
+  a_dot, b_dot, _ = tangents
+  x, mask, s, u, vt, s_inv = _lstsq_svd(a, b, rcond)
+  a_pinv = lambda y: _H(vt) @ (s_inv * (_H(u) @ y))  # A^+ y
+  a_pinv_h = lambda y: u @ (s_inv * (vt @ y))  # (A^+)^H y
+  r = b - a @ x
+  w = _H(a_dot) @ a_pinv_h(x)
+  x_dot = (a_pinv(b_dot - a_dot @ x + a_pinv_h(_H(a_dot) @ r))
+           + w - _H(vt) @ jnp.where(mask[:, np.newaxis], vt @ w, 0))
+  s_dot = ufuncs.real((u.conj() * (a_dot @ _H(vt))).sum(0))
+  return (x, s), (x_dot, s_dot)
+
+
 def _lstsq(a: ArrayLike, b: ArrayLike, rcond: Array | float | None, *,
            numpy_resid: bool = False) -> tuple[Array, Array, Array, Array]:
   # TODO: add lstsq to lax_linalg and implement this function via those wrappers.
-  # TODO: add custom jvp rule for more robust lstsq differentiation
   a, b = promote_dtypes_inexact(a, b)
   if a.shape[0] != b.shape[0]:
     raise ValueError("Leading dimensions of input arrays must match")
@@ -1511,16 +1565,12 @@ def _lstsq(a: ArrayLike, b: ArrayLike, rcond: Array | float | None, *,
     x = array_creation.zeros((n, *b.shape[1:]), dtype=a.dtype)
   else:
     if rcond is None:
-      rcond = float(jnp.finfo(dtype).eps) * max(n, m)
+      finfo = jnp.finfo(dtype)
+      rcond = finfo.eps * jnp.asarray(core.max_dim(m, n), dtype=finfo.dtype)
     else:
       rcond = jnp.where(rcond < 0, jnp.finfo(dtype).eps, rcond)
-    u, s, vt = svd(a, full_matrices=False)
-    mask = (s > 0) & (s >= jnp.array(rcond, dtype=s.dtype) * s[0])
-    rank = mask.sum()
-    safe_s = jnp.where(mask, s, 1).astype(a.dtype)
-    s_inv = jnp.where(mask, 1 / safe_s, 0)[:, np.newaxis]
-    uTb = tensor_contractions.matmul(u.conj().T, b, precision=lax.Precision.HIGHEST)
-    x = tensor_contractions.matmul(vt.conj().T, s_inv * uTb, precision=lax.Precision.HIGHEST)
+    x, s = _lstsq_solve(a, b, rcond)
+    rank = _lstsq_mask(s, rcond).sum()
   # Numpy returns empty residuals in some cases. To allow compilation, we
   # default to returning full residuals in all cases.
   if numpy_resid and (rank < n or m <= n):

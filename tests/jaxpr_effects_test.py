@@ -25,7 +25,7 @@ from jax._src import dispatch
 from jax._src import config
 from jax._src import core
 from jax._src import effects
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import test_util as jtu
 from jax._src.interpreters import ad
 from jax._src.interpreters import mlir
@@ -167,8 +167,9 @@ class HigherOrderPrimitiveTest(jtu.JaxTestCase):
         effect_p.bind(effect=bar_effect)
         return [x]
       dbg = api_util.debug_info("test", f_, (2.,), {})
-      call_jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          lu.wrap_init(f_, debug_info=dbg), [core.typeof(x)])
+      call_jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          f_, ft.flatten_args(core.typeof(x)), dbg)
+      call_jaxpr, consts = pe.separate_consts(call_jaxpr)
       return core.eval_jaxpr_p.bind(*consts, x, call_jaxpr=call_jaxpr)[0]
     jaxpr = jax.make_jaxpr(f)(2.)
     self.assertIn(foo_effect, jaxpr.effects)

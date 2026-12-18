@@ -155,6 +155,8 @@ def create_descriptor(
     logical_k_major: bool,  # False for LHS (M, K), True for RHS (K, N).
     # Soft deprecated. Use small tiling instead.
     large_tile: tuple[int, int] | None = None,
+    # Constant bits of the descriptor that depend on the instruction family.
+    const_init: int = 0,
 ) -> SmemDescriptor:
   ref_ty = ir.MemRefType(ref.type)
   element_bitwidth = utils.bitwidth(ref_ty.element_type)
@@ -273,6 +275,7 @@ def create_descriptor(
       leading_byte_offset=leading_byte_offset,
       stride_byte_offset=stride_byte_offset,
       swizzle=swizzle,
+      const_init=const_init,
   )
   assert (desc_const & (0xFFFFFFFF if fastest_dim == Dim.K else 0xFFFF)) == 0
 

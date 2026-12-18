@@ -158,6 +158,7 @@ exclude_patterns = [
     'notebooks/*.md',
     'pallas/gpu/quickstart.md',
     'pallas/tpu/quickstart.md',
+    'pallas/tpu/tutorial/*.md',
     'pallas/pipelining.md',
     'pallas/gpu/pipelining.md',
     'pallas/tpu/pipelining.md',
@@ -263,6 +264,7 @@ nb_execution_excludepatterns = [
     'pallas/pipelining.*',
     'pallas/gpu/pipelining.*',
     'pallas/tpu/pipelining.*',
+    'pallas/tpu/tutorial/*',
     'pallas/tpu/distributed.*',
     'pallas/tpu/sparse.*',
     'pallas/tpu/matmul.*',
@@ -484,15 +486,16 @@ rediraffe_redirects = {
   "new_docs/index.rst": "index.rst",
 }
 
-from jupyter_client.provisioning import KernelProvisionerFactory
-from importlib.metadata import EntryPoint
+if sys.platform != "win32":
+  from importlib.metadata import EntryPoint
+  from jupyter_client.provisioning import KernelProvisionerFactory
 
-KernelProvisionerFactory.provisioners["portpicker-provisioner"] = EntryPoint(
-    name="portpicker-provisioner",
-    value="jax_portpicker:PortpickerProvisioner",
-    group="jupyter_client.kernel_provisioners"
-)
-KernelProvisionerFactory.default_provisioner_name = "portpicker-provisioner"
+  KernelProvisionerFactory.provisioners["ipc-provisioner"] = EntryPoint(
+      name="ipc-provisioner",
+      value="jax_ipc_provisioner:IpcProvisioner",
+      group="jupyter_client.kernel_provisioners",
+  )
+  KernelProvisionerFactory.default_provisioner_name = "ipc-provisioner"
 
 
 # -- Superseded-page banner ---------------------------------------------------

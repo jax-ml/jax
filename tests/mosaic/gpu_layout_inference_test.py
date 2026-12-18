@@ -194,6 +194,26 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.assertNotIn("in_layouts", op.attributes)
     self.checkOutLayouts(op, [layout])
 
+  def test_infer_mulf_layout(self):
+    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect, "MulFOp"):
+      self.skipTest("Test requires jaxlib >= 0.12.2")
+    shape = (128, 8)
+    lhs_ty = ir.VectorType.get(shape, ir.Float4E2M1FNType.get())
+    rhs_ty = ir.VectorType.get(shape, ir.Float8E4M3FNType.get())
+    out_ty = ir.VectorType.get(shape, ir.Float8E5M2Type.get())
+    layout = mgpu.WGStridedFragLayout(shape, vec_size=8)
+
+    with ir.InsertionPoint(self.module.body):
+      lhs, rhs = undefs(lhs_ty, rhs_ty)
+      lhs = layout_cast(lhs, layout)
+      op = mgpu.dialect.MulFOp(out_ty, lhs, rhs)
+
+    mgpu.infer_layout(self.module)
+
+    self.checkInLayouts(op, [layout, layout])
+    self.checkOutLayouts(op, [layout])
+
   @parameterized.parameters(
       (mgpu.WGMMA_LAYOUT, None), (None, mgpu.WGMMA_LAYOUT)
   )

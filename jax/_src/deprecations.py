@@ -128,9 +128,11 @@ def warn(deprecation_id: str, message: str, stacklevel: int, *,
 # Register a number of deprecations: we do this here to ensure they're
 # always registered by the time `accelerate` and `is_acelerated` are called.
 register('jax-array-numpy-dtype')
+register('jax-lax-dot-general-preferred-element-type')
 register('jax-nn-one-hot-float-input')
 register('jax-numpy-astype-complex-to-real')
-register('jax-pallas-triton')
+register('jax-numpy-dot-ndim')
+register('jax-numpy-linalg-qr-mode-full')
 register('jax-pallas-mgpu-program-id')
 register('jax-pallas-device-id-type')
 register('jax-pallas-sc-bitcast')

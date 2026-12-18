@@ -38,6 +38,6 @@ jax_multiplatform_test(
         "notap",
     ],
     deps = [
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps("absl/testing"),
 )

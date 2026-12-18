@@ -186,7 +186,7 @@ jax_multiplatform_test(
         "cpu": ["cpu:4"],
     },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 6,
+    shard_count = 8,
     deps = [
         ":numerics_test_util",
     ] + py_deps([

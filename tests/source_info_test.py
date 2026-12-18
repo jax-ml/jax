@@ -16,9 +16,11 @@ import inspect
 import re
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 from jax import export
 from jax import lax
+from jax._src import config
 from jax._src import source_info_util
 from jax._src import test_util as jtu
 from jax._src.lib.mlir import ir
@@ -94,6 +96,62 @@ def find_operation(root, selector: str):
 
 
 class SourceInfoTest(jtu.JaxTestCase):
+
+  @parameterized.product(
+      defvjp=('defvjp', 'defvjp_with_logs', 'defvjp_with_accums'),
+      vjp3=(False, True))
+  def test_custom_vjp_bwd_source_info(self, defvjp, vjp3):
+    self.enterContext(config.custom_vjp3(vjp3))
+    f = jax.custom_vjp(lambda x: (lax.sin(x), x))
+    def bwd_cos(x): return lax.cos(x)
+    inner = jax.jit(lambda x: lax.neg(x))
+    def bwd(x, ct, *accums):
+      with jax.named_scope('user_backward'):
+        g = lax.add(lax.mul(ct[0], bwd_cos(x)), inner(ct[1]))
+      if accums: return accums[0].accum(g)
+      return ((g,), None) if defvjp == 'defvjp_with_logs' else (g,)
+    getattr(f, defvjp)(lambda x: ((lax.sin(x), x), x), bwd)
+    def site1(x): return f(x)[0]  # unused 2nd output -> AD zero cotangent
+    def site2(x): return f(x)[0]
+    def loss(x): return lax.add(site1(x), site2(lax.exp(x))).sum()
+    x = jax.ShapeDtypeStruct((4,), 'float32')
+
+    jaxpr = jax.make_jaxpr(jax.grad(loss))(x)
+    frames = lambda name: [
+        [fr.function_name.split('.')[-1]
+         for fr in source_info_util.user_frames(e.source_info.traceback)]
+        for e in jaxpr.eqns if e.primitive.name == name]
+    self.assertEqual(frames('cos'), [['bwd_cos', 'bwd', 'site2', 'loss'],
+                                     ['bwd_cos', 'bwd', 'site1', 'loss']])
+    self.assertEqual(frames('mul'), [['bwd', 'site2', 'loss'], ['loss'],
+                                     ['bwd', 'site1', 'loss']])
+    self.assertEqual(frames('broadcast_in_dim'),
+                     [['loss'], ['site2', 'loss'], ['site1', 'loss']])
+    self.assertTrue(all('user_backward' in str(e.source_info.name_stack)
+                        for e in jaxpr.eqns if e.primitive.name == 'cos'))
+
+    ir_mod = jax.jit(jax.grad(loss)).lower(x).compiler_ir()
+    cos_ops = find_operations(
+        ir_mod, "func.func[sym_name='main'] stablehlo.cosine")
+    self.assertEqual([('.bwd_cos"' in str(op.location),
+                       '.site1"' in str(op.location),
+                       '.site2"' in str(op.location)) for op in cos_ops],
+                     [(True, False, True), (True, True, False)])
+    neg_loc = str(find_operation(ir_mod, 'stablehlo.negate').location)
+    self.assertFalse('.bwd"' in neg_loc or '.site2"' in neg_loc)
+
+  @parameterized.parameters(False, True)
+  def test_custom_vjp_excluded_bwd_keeps_forward_source(self, vjp3):
+    self.enterContext(config.custom_vjp3(vjp3))
+    f = export.export(jax.jit(lax.sin))(1.).call  # custom_vjp inside jax/_src
+    def site1(x): return f(x)
+    def site2(x): return f(x)
+    def loss(x): return lax.add(site1(x), site2(x))
+    ir_mod = jax.jit(jax.grad(loss)).lower(1.).compiler_ir()
+    locs = [str(op.location) for op in find_operations(
+        ir_mod, "func.func[sym_name='main'] func.call")]
+    self.assertEqual([('.site1"' in l, '.site2"' in l) for l in locs],
+                     [(False, True), (True, False)])
 
   def test_inline_jit_location_uses_callee_location(self):
 

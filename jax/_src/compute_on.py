@@ -23,7 +23,7 @@ from jax._src import dispatch
 from jax._src import core
 from jax._src import effects as effects_lib
 from jax._src import source_info_util
-from jax._src.interpreters import ad, batching, mlir, partial_eval as pe
+from jax._src.interpreters import ad, batching, mlir, partial_eval as pe, pxla
 from jax._src import flattree as ft
 from jax._src.tree_util import (tree_flatten, tree_leaves, tree_unflatten,
                                 tracing_registry)
@@ -214,9 +214,12 @@ def _compute_on_lowering(ctx, *args, jaxpr, compute_type, out_memory_spaces,
   return [on if compute_type == 'tpu_sparsecore' and oms is core.MemorySpace.Device else
           mlir.wrap_with_memory_kind(ctx.module_context, on, core.mem_space_to_kind(oms), a)
           for on, a, oms in zip(out, out_avals, out_memory_spaces)]
-mlir.register_lowering(
-    compute_on_p, _compute_on_lowering,
-    shard_map_collective_rule=lambda *_, **__: None)
+mlir.register_lowering(compute_on_p, _compute_on_lowering)
+
+def _compute_on_partition_rule(in_avals, out_avals, *args, jaxpr, **params):
+  del in_avals, out_avals
+  return compute_on_p.bind(*args, jaxpr=pxla.partition_jaxpr(jaxpr), **params)
+core.decompose_partition_rules[compute_on_p] = _compute_on_partition_rule
 
 
 def _compute_on_batcher(axis_data, vals_in, dims_in, *, jaxpr, compute_type,

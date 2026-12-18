@@ -36,17 +36,17 @@ archive_override(
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-mvOGxZ6hJKM3WnWYprAA6cXybpcFqlw4Fuwg7kFeCwQ=",
-    strip_prefix = "rules_ml_toolchain-fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/fa6c84e46e47b7eb5cf2d922ae1aeced9bf29702.tar.gz"],
+    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
+    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
 )
 
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-n5k4t0UKdmVkxMiqn27z6dvZ1x4ajyYhhC6XtRJ/k0s=",
-    strip_prefix = "xla-b48ab08ffc4870f63150fdf6a223dffb34cc4d09",
-    urls = ["https://github.com/openxla/xla/archive/b48ab08ffc4870f63150fdf6a223dffb34cc4d09.tar.gz"],
+    integrity = "sha256-7an2Zn9NTGY0cwhGJScbTVnoMhHQKWEWXKYomIP8Jeo=",
+    strip_prefix = "xla-b154f08806fae95cdfba6c91c33957ce190d6003",
+    urls = ["https://github.com/openxla/xla/archive/b154f08806fae95cdfba6c91c33957ce190d6003.tar.gz"],
 )
 
 # flatbuffers transitively depends on aspect_rules_esbuild 0.21.0, which is incompatible with Bazel 9.
@@ -93,7 +93,6 @@ use_repo(
     "riegeli",
     "shardy",
     "stablehlo",
-    "triton",
 )
 
 rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")

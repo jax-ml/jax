@@ -1540,7 +1540,7 @@ def _slice_collective_rule(
   in_aval, = in_avals
   in_parts = in_aval.sharding.spec.partitions
   if all(p is None for p in in_parts):
-    return mlir.PartitioningRule()
+    return core.PartitioningRule()
 
   mesh = mesh_lib.get_abstract_mesh()
   eff_strides = strides or (1,) * in_aval.ndim
@@ -1558,15 +1558,15 @@ def _slice_collective_rule(
     else:
       raise NotImplementedError
 
-  return mlir.PartitioningRule(per_shard_params={
+  return core.PartitioningRule(per_shard_params={
       'start_indices': tuple(shard_starts),
       'limit_indices': tuple(shard_limits),
   })
 
 
 mlir.register_lowering(
-    slice_p, _slice_lower, shard_map_collective_rule=_slice_collective_rule
-)
+    slice_p, _slice_lower)
+core.collective_rules[slice_p] = _slice_collective_rule
 
 
 def _dynamic_slice_shape_rule(operand, *start_indices, slice_sizes):
@@ -1722,12 +1722,13 @@ def _dynamic_slice_collective_rule(in_avals, out_avals, *, slice_sizes):
       in_aval.shape, slice_sizes, in_aval.sharding.spec.partitions):
     if part is not None and slice_size != dim_size:
       raise NotImplementedError
-  return mlir.PartitioningRule(per_shard_params={
+  return core.PartitioningRule(per_shard_params={
       'slice_sizes': out_aval.sharding.shard_shape(out_aval.shape)})
 
 mlir.register_lowering(
-    dynamic_slice_p, _dynamic_slice_lower,
-    shard_map_collective_rule=_dynamic_slice_collective_rule)
+    dynamic_slice_p, _dynamic_slice_lower)
+core.collective_rules[dynamic_slice_p] = (
+    _dynamic_slice_collective_rule)
 
 
 def _dynamic_update_slice_shape_rule(operand, update, *start_indices):
@@ -1894,11 +1895,12 @@ def _dynamic_update_slice_collective_rule(in_avals, out_avals):
       op_aval.shape, upd_aval.shape, op_aval.sharding.spec.partitions):
     if part is not None and upd_size != op_size:
       raise NotImplementedError
-  return mlir.PartitioningRule()
+  return core.PartitioningRule()
 
 mlir.register_lowering(
-    dynamic_update_slice_p, _dynamic_update_slice_lower,
-    shard_map_collective_rule=_dynamic_update_slice_collective_rule)
+    dynamic_update_slice_p, _dynamic_update_slice_lower)
+core.collective_rules[dynamic_update_slice_p] = (
+    _dynamic_update_slice_collective_rule)
 
 
 def _gather_dtype_rule(operand, indices, *, fill_value, **kwargs):
@@ -2593,7 +2595,6 @@ def _gather_collective_rule(
     in_avals, out_avals, *, dimension_numbers, slice_sizes, out_sharding,
     mode, fill_value, **params):
   from jax._src.lax import parallel
-  del params
   op_aval, idx_aval = in_avals
   out_aval, = out_avals
   op_parts = op_aval.sharding.spec.partitions
@@ -2608,13 +2609,13 @@ def _gather_collective_rule(
   reduced_axes = core.order_wrt_mesh(
       mesh_lib.get_abstract_mesh(),
       flatten_spec_no_none(op_parts[i] for i in sharded_collapsed))
-  zero_fill = False if out_aval.dtype == np.bool_ else 0
+  # float8_e8m0fnu has no zero, so psum with fill_value=0 corrupts values.
   if sharded_collapsed and (
       not set(sharded_collapsed).issubset(dnums.start_index_map) or
       set(reduced_axes) & set(flatten_spec_no_none(idx_parts)) or
       dtypes.issubdtype(out_aval.dtype, dtypes.extended) or
-      mode == GatherScatterMode.CLIP or
-      (mode == GatherScatterMode.FILL_OR_DROP and fill_value != zero_fill)):
+      out_aval.dtype == dtypes.float8_e8m0fnu or
+      mode == GatherScatterMode.CLIP):
     raise NotImplementedError
 
   # Propagation allows replicated-vs-sharded batch dims, which need a slice.
@@ -2644,36 +2645,61 @@ def _gather_collective_rule(
       raise NotImplementedError
 
   if not sharded_collapsed:
-    return mlir.PartitioningRule(per_shard_params={
+    return core.PartitioningRule(per_shard_params={
         'slice_sizes': tuple(shard_slice_sizes), 'out_sharding': None})
 
+  zero_fill = False if out_aval.dtype == np.bool_ else 0
+  # Non-zero fills would corrupt psum/pmax (e.g. 20. + nan = nan), so gather
+  # with zero fill first and mask globally out-of-bounds entries afterward.
+  mask_fill = mode == GatherScatterMode.FILL_OR_DROP and fill_value != zero_fill
   op_shard_shape = op_aval.sharding.shard_shape(op_aval.shape)
   index_dtype = lax_utils.int_dtype_for_shape(op_aval.shape, signed=True)
   reduce_fn = parallel.pmax if out_aval.dtype == np.bool_ else parallel.psum
 
   def in_collective(op, idx):
     idx = lax._clamp_and_cast_index(idx, index_dtype)
+    if mask_fill:
+      upper = lax.shape_as_value(
+          [op_aval.shape[d] - slice_sizes[d] for d in dnums.start_index_map]
+      ).astype(index_dtype)
+      in_bounds = lax.reduce_and(
+          lax.ge(idx, index_dtype.type(0)) &
+          lax.le(idx, lax.broadcast_in_dim(upper, idx.shape, (idx.ndim - 1,))),
+          (idx.ndim - 1,))
     offsets = lax.stack([
         lax.convert_element_type(parallel.axis_index(op_parts[d]), index_dtype)
         * op_shard_shape[d]
         if d in sharded_collapsed else np.array(0, dtype=index_dtype)
         for d in dnums.start_index_map
     ])
-    return op, idx - lax.broadcast_in_dim(offsets, idx.shape, (idx.ndim - 1,))
+    idx = idx - lax.broadcast_in_dim(offsets, idx.shape, (idx.ndim - 1,))
+    if not mask_fill:
+      return op, idx
+    y = gather_p.bind(
+        op, idx, dimension_numbers=dnums, slice_sizes=tuple(shard_slice_sizes),
+        out_sharding=None, mode=GatherScatterMode.FILL_OR_DROP,
+        fill_value=zero_fill, **params)
+    y = reduce_fn(y, reduced_axes)
+    batch_dims = tuple(d for d in range(y.ndim) if d not in dnums.offset_dims)
+    mask = lax.broadcast_in_dim(in_bounds, y.shape, batch_dims)  # type: ignore
+    return (lax.select(mask, y, lax.full_like(y, fill_value)),)
 
-  return mlir.PartitioningRule(
-      in_collective=in_collective,
-      out_collective=lambda y: reduce_fn(y, reduced_axes),
-      per_shard_params={
-          'slice_sizes': tuple(shard_slice_sizes),
-          'out_sharding': None,
-          'mode': GatherScatterMode.FILL_OR_DROP,
-          'fill_value': zero_fill,
-      },
-  )
+  if mask_fill:
+    return core.PartitioningRule(in_collective=in_collective, bind_prim=False)
+  else:
+    return core.PartitioningRule(
+        in_collective=in_collective,
+        out_collective=lambda y: reduce_fn(y, reduced_axes),
+        per_shard_params={
+            'slice_sizes': tuple(shard_slice_sizes),
+            'out_sharding': None,
+            'mode': GatherScatterMode.FILL_OR_DROP,
+            'fill_value': zero_fill,
+        })
 
 mlir.register_lowering(
-    gather_p, _gather_lower, shard_map_collective_rule=_gather_collective_rule)
+    gather_p, _gather_lower)
+core.collective_rules[gather_p] = _gather_collective_rule
 
 def _scatter_dtype_rule(operand, indices, updates, **kwargs):
   if not dtypes.issubdtype(indices.dtype, np.integer):
@@ -3840,7 +3866,7 @@ def _scatter_collective_rule(
       raise NotImplementedError
 
   if not sharded_inserted:
-    return mlir.PartitioningRule(per_shard_params={'out_sharding': None})
+    return core.PartitioningRule(per_shard_params={'out_sharding': None})
 
   op_shard_shape = op_aval.sharding.shard_shape(op_aval.shape)
   index_dtype = lax_utils.int_dtype_for_shape(op_aval.shape, signed=True)
@@ -3862,37 +3888,37 @@ def _scatter_collective_rule(
     return (op, idx - lax.broadcast_in_dim(offsets, idx.shape, (idx.ndim - 1,)),
             upd)
 
-  return mlir.PartitioningRule(
+  return core.PartitioningRule(
       in_collective=in_collective, per_shard_params={'out_sharding': None})
 
 def _scatter_set_collective_rule(
     in_avals, out_avals, *, update_jaxpr, **params):
   # scatter_apply's update_jaxpr can close over sharded update_consts.
-  if update_jaxpr is not None:
+  if update_jaxpr is not None and mesh_lib.get_abstract_mesh().explicit_axes:
     raise NotImplementedError
   return _scatter_collective_rule(in_avals, out_avals, **params)
 
 mlir.register_lowering(
-    scatter_p, _scatter_lower,
-    shard_map_collective_rule=_scatter_set_collective_rule)
+    scatter_p, _scatter_lower)
+core.collective_rules[scatter_p] = _scatter_set_collective_rule
 mlir.register_lowering(
-    scatter_add_p, partial(_scatter_lower, reducer=hlo.add),
-    shard_map_collective_rule=_scatter_collective_rule)
+    scatter_add_p, partial(_scatter_lower, reducer=hlo.add))
+core.collective_rules[scatter_add_p] = _scatter_collective_rule
 mlir.register_lowering(
-    scatter_sub_p, partial(_scatter_lower, reducer=hlo.subtract),
-    shard_map_collective_rule=_scatter_collective_rule)
+    scatter_sub_p, partial(_scatter_lower, reducer=hlo.subtract))
+core.collective_rules[scatter_sub_p] = _scatter_collective_rule
 mlir.register_lowering(
-    scatter_mul_p, partial(_scatter_lower, reducer=hlo.multiply),
-    shard_map_collective_rule=_scatter_collective_rule)
+    scatter_mul_p, partial(_scatter_lower, reducer=hlo.multiply))
+core.collective_rules[scatter_mul_p] = _scatter_collective_rule
 mlir.register_lowering(
-    scatter_min_p, partial(_scatter_lower, reducer=mlir.min_hlo),
-    shard_map_collective_rule=_scatter_collective_rule)
+    scatter_min_p, partial(_scatter_lower, reducer=mlir.min_hlo))
+core.collective_rules[scatter_min_p] = _scatter_collective_rule
 mlir.register_lowering(
-    scatter_max_p, partial(_scatter_lower, reducer=mlir.max_hlo),
-    shard_map_collective_rule=_scatter_collective_rule)
+    scatter_max_p, partial(_scatter_lower, reducer=mlir.max_hlo))
+core.collective_rules[scatter_max_p] = _scatter_collective_rule
 
 
-def _real_dtype(dtype): return np.finfo(dtype).dtype
+def _real_dtype(dtype): return dtypes.finfo(dtype).dtype
 
 
 def _scatter_addsub_lower_gpu(

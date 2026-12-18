@@ -313,7 +313,9 @@ class PyTreeTest(parameterized.TestCase):
       )
     # Non-type object in node_data[0] raises ValueError (not TypeError).
     with self.assertRaisesRegex(ValueError, "Could not find type"):
-      pytree.PyTreeDef.from_node_data_and_children(registry, (123, None), [])
+      pytree.PyTreeDef.from_node_data_and_children(
+          registry, (123, None), []  # pyrefly: ignore[bad-argument-type]
+      )
     with self.assertRaisesRegex(ValueError, "Leaf PyTreeDef cannot have"):
       pytree.PyTreeDef.from_node_data_and_children(registry, None, [leaf_td])
     with self.assertRaisesRegex(ValueError, "None PyTreeDef cannot have"):

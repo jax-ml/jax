@@ -112,7 +112,7 @@ def extract_apis_from_rst_file(path: str) -> dict[str, list[str]]:
   currentmodule: str = '<none>'
   in_autosummary_block = False
   apis = collections.defaultdict(list)
-  with open(path) as f:
+  with open(path, encoding='utf-8') as f:
     for line in f:
       stripped_line = line.strip()
       if not stripped_line:

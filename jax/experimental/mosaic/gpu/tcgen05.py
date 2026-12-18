@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-import contextlib
 import dataclasses
 import math
 from typing import Any, Literal, cast, overload
@@ -41,12 +40,22 @@ TMEM_MAX_COLS = 512
 # (`tcgen05.alloc.exclusive`), which must be the only TMEM allocation that
 # exists at any point in time.
 TMEM_EXCLUSIVE_MAX_COLS = 576
-TCGEN05_SMEM_DESCRIPTOR_BIT = 1 << 46
 LAYOUT = fa.TCGEN05_LAYOUT
 TRANSPOSED_LAYOUT = fa.TCGEN05_TRANSPOSED_LAYOUT
 ROW_LAYOUT = fa.TCGEN05_ROW_LAYOUT
 COL_LAYOUT = fa.TCGEN05_COL_LAYOUT
 TMEM_NATIVE_LAYOUT = fa.TMEM_NATIVE_LAYOUT
+
+
+def _create_smem_descriptor(*args, **kwargs) -> mma_utils.SmemDescriptor:
+  # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001:
+  # https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-shared-memory-descriptor
+  return mma_utils.create_descriptor(*args, **kwargs, const_init=1 << 46)
+
+
+def _encode_smem_descriptor(*args, **kwargs) -> ir.Value:
+  # Same version field in bits 46-48 as `_create_smem_descriptor`.
+  return mma_utils.encode_descriptor(*args, **kwargs, const_init=1 << 46)
 
 
 def create_instr_descriptor(
@@ -405,12 +414,10 @@ def mma(
   # K is covered by a sequence of instructions issued in `_do_mma`, while N may
   # be split into multiple instruction groups.
   assert m in (64, 128)
-  # K must be a multiple of the swizzle (for both A and B).
-  required_k_multiple = (
-      8
-      * max(a_swizzle * (1 + is_sparse), b_swizzle)
-      // utils.bitwidth(a_element_type)
-  )
+  # By default, every instruction consumes 32B of A and B along K (twice as
+  # many K elements if sparse).
+  base_instr_k = (1 + is_sparse) * 8 * 32 // utils.bitwidth(a_element_type)
+  required_k_multiple = base_instr_k
   if is_sparse and required_k_multiple < 64:
     # This is a limitation of the implementation below. We could relax it if we
     # ever need to support k=32.
@@ -598,14 +605,14 @@ def mma(
     a_operand = a.address
     a_fastest = mma_utils.Dim.K
   else:
-    a_operand = mma_utils.create_descriptor(
+    a_operand = _create_smem_descriptor(
         a,
         swizzle=a_swizzle,
         mn_size=m,
         logical_k_major=False,
     )
     a_fastest = a_operand.fastest_dim
-  b_desc = mma_utils.create_descriptor(
+  b_desc = _create_smem_descriptor(
       b,
       swizzle=b_swizzle,
       mn_size=n_group_elems,
@@ -655,12 +662,8 @@ def mma(
   else:
     a_scale_addr = b_scale_addr = None
     a_scale_m_stride = b_scale_n_stride = None
-  # By default, every instruction consumes 32B of A and B along K (twice as
-  # many K elements if sparse).
   # TODO(allanrenucci): Support larger K values on newer hardware
-  supported_instr_ks = {
-      (1 + is_sparse) * 8 * 32 // utils.bitwidth(mma_a_element_type)
-  }
+  supported_instr_ks = {base_instr_k}
   arch = utils.get_arch()
   # Dense 4-bit block-scaled MMA can issue larger steps than K=64 (32B).
   if (
@@ -975,11 +978,8 @@ def commit_arrive(
         "barrier must be a Mosaic barrier or a SMEM pointer, got:"
         f" {barrier.type}"
     )
-  if predicate is None:
-    predicate_ctx = contextlib.nullcontext()
-  else:
-    predicate_ctx = utils.when(predicate)
-  mod = ".smem.a.read" if commit_a_read_only else ""
+
+  ptx_mod = ".sync_restrict::shared::read::mma::a" if commit_a_read_only else ""
   if collective:
     if ctx is None:
       raise ValueError("ctx must be provided for collective barriers")
@@ -995,24 +995,20 @@ def commit_arrive(
       block_idx = arith.index_castui(i16, utils.cluster_idx())
       even_block_idx = arith.andi(block_idx, arith.constant(i16, ~1))
       mask = arith.shli(arith.constant(i16, 0b11), even_block_idx)
-    # We emit the LLVM intrinsic directly instead of using inline PTX because
-    # there seems to be a miscompilation when using inline PTX. The main
-    # difference is that, when we use a llvm.inline_asm block, the generated
-    # PTX stores the address of the barrier in a register, while otherwise the
-    # instruction is emitted with the immediate `[__dynamic_smem+0x0FF537]` as
-    # the barrier address.
-    #
-    # While it seems like this shouldn't change anything, it appears that ptxas
-    # messes up in that case, producing incorrect code.
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, f"llvm.nvvm.tcgen05.commit{mod}.mc.cg2", [barrier, mask], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster{ptx_mod}.multicast::cluster.b64 [$0], $1;",
+        barrier,
+        mask,
+        predicate=predicate,
+        convergent=True,
+    )
   else:
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, f"llvm.nvvm.tcgen05.commit{mod}.cg1", [barrier], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster{ptx_mod}.b64 [$0];",
+        barrier,
+        predicate=predicate,
+        convergent=True,
+    )
 
 
 def supports_tmem_alloc_expanded_columns() -> bool:
@@ -2129,7 +2125,7 @@ def async_copy_scales_smem_to_tmem(
       store_addr = arith.addi(
           tmem_ref.address, arith.constant(i32, 4 * k_tile),
       )
-      desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+      desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
       _tcgen05_cp(
           "64x128b", store_addr, desc, multicast="warpx2::01_23", collective=collective,
       )
@@ -2170,7 +2166,7 @@ def async_copy_scales_smem_to_tmem(
         arith.constant(i32, 4 * smem_shape[0] * k_tile + 4 * mn_tile),
     )
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp(
         "32x128b", store_addr, desc, multicast="warpx4", collective=collective,
     )
@@ -2214,7 +2210,7 @@ def async_copy_sparse_metadata_smem_to_tmem(
     )
     store_ptr = arith.addi(tmem_ref.address, arith.constant(i32, 4 * k_tile))
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp("128x128b", store_ptr, desc, collective=collective)
 
 
@@ -2295,7 +2291,7 @@ def async_copy_smem_to_tmem(
           smem_minor_tile * cps_per_smem_minor_tile + cp_idx
       ) * tmem_cols_per_cp
       store_addr = arith.addi(tmem_ref.address, arith.constant(i32, tmem_col))
-      desc = mma_utils.encode_descriptor(
+      desc = _encode_smem_descriptor(
           load_ptr, leading_byte_offset, stride_byte_offset, swizzle
       )
       _tcgen05_cp(cp_shape, store_addr, desc, collective=collective)

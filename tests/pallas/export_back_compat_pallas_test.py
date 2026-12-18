@@ -22,6 +22,7 @@ import math
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.internal_test_util import export_back_compat_test_util as bctu
@@ -29,11 +30,10 @@ from jax._src.internal_test_util.export_back_compat_test_data.pallas import mosa
 from jax._src.internal_test_util.export_back_compat_test_data.pallas import mosaic_matmul
 from jax._src.internal_test_util.export_back_compat_test_data.pallas import mosaic_semaphore_dma
 from jax._src.internal_test_util.export_back_compat_test_data.pallas import mosaic_boolean_constant
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.pallas.ops.tpu import matmul
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
+from jax.pallas import tpu as pltpu
 
 
 config.parse_flags_with_absl()

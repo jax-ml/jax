@@ -42,7 +42,7 @@ import jax.numpy as jnp
 import numpy as np
 
 try:
-  import jax.experimental.pallas.mosaic_gpu as plgpu
+  import jax.pallas.mosaic_gpu as plgpu
 except ImportError:
   plgpu = None
 

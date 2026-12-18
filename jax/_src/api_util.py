@@ -17,8 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import inspect
 import operator
-from functools import partial, lru_cache
-import re
+from functools import partial
 from typing import Any, NoReturn
 
 from jax._src import core
@@ -27,11 +26,11 @@ from jax._src import dtypes
 from jax._src.state.types import AbstractRef
 from jax._src.tree_util import (
     PyTreeDef, tree_flatten, tree_unflatten, treedef_children,
-    broadcast_prefix, prefix_errors, none_leaf_registry,
+    prefix_errors, none_leaf_registry,
     broadcast_flattened_prefix_with_treedef, treedef_is_leaf, tree_structure,
-    tracing_registry)
+    tracing_registry, _HashableCallableShim)
 from jax._src import linear_util as lu
-from jax._src.util import (safe_map, HashableFunction, Unhashable, safe_zip,
+from jax._src.util import (cache, safe_map, Unhashable, safe_zip,
                            weakref_lru_cache)
 from jax._src import traceback_util
 
@@ -272,7 +271,7 @@ def _argnums_partial(_fun: Callable,
   return _fun(*args, **kwargs)
 
 
-@lru_cache(maxsize=4096)
+@cache(max_size=4096, trace_context_in_key=False)
 def donation_vector(donate_argnums, donate_argnames, in_tree,
                     kws: bool = True) -> tuple[bool, ...]:
   """Returns a tuple with a boolean value for each leaf in args and kwargs.
@@ -497,30 +496,6 @@ def flatten_axis_resources(what, tree, shardings, tupled_args):
   assert False, "Please open a bug report!"  # This should be unreachable.
 
 
-def flat_out_axes(
-    f: lu.WrappedFun, out_spec: Any
-) -> tuple[lu.WrappedFun, Callable]:
-  leaves, treedef = tree_flatten(out_spec)
-  f, out_axes = _flat_out_axes(f, tuple(leaves), treedef)
-  return f, HashableFunction(out_axes, closure=(tuple(leaves), treedef))
-
-@lu.transformation_with_aux2
-def _flat_out_axes(_fun, _store, _leaves, _treedef, *args, **kwargs):
-  ans = _fun(*args, **kwargs)
-  spec = tree_unflatten(_treedef, _leaves)
-  try:
-    spec_flat = tuple(broadcast_prefix(spec, ans, is_leaf=lambda x: x is None))
-  except ValueError:
-    e, *_ = prefix_errors(spec, ans)
-    # TODO(mattjj): currently hardcoded for pmap; generalize to vmap in followup
-    msg, = e('pmap out_axes').args
-    msg += ("\n\nThe full pytree is the output of the pmapped function. Ensure "
-            "that the `out_axes` argument to `pmap` is a pytree prefix of the "
-            "pmapped function's output.")
-    raise ValueError(msg) from None
-  _store.store(spec_flat)
-  return ans
-
 def check_callable(fun):
   # In Python 3.10+, the only thing stopping us from supporting staticmethods
   # is that we can't take weak references to them, which the C++ JIT requires.
@@ -685,7 +660,7 @@ def debug_info(
   considered static for tracing purposes should be included, and designated
   using `static_argnums` and `static_argnames`.
 
-  See docstring for linear_util.DebugInfo.
+  See docstring for core.DebugInfo.
   """
   res = getattr(fun, "__fun_debug_info__", None)
   if res is not None:
@@ -709,30 +684,27 @@ def save_wrapped_fun_debug_info(wrapper: Callable,
                                 dbg: core.DebugInfo) -> None:
   setattr(wrapper, "__fun_debug_info__", dbg)
 
-_fun_name_re = re.compile(r"(?:<built-in function (\S+)>)")
-
 # TODO(mattjj): make this function internal to this module
 def fun_sourceinfo(fun: Callable) -> str:
   # See DebugInfo.func_src_info
 
   # inspect.unwrap unwraps through multiple wrapped functions
   fun = inspect.unwrap(fun)
-  while isinstance(fun, partial):
-    fun = inspect.unwrap(fun.func)
+  while isinstance(fun, (partial, _HashableCallableShim)):
+    fun = inspect.unwrap(
+        fun.fun if isinstance(fun, _HashableCallableShim) else fun.func)
   try:
     filename = fun.__code__.co_filename
     lineno = fun.__code__.co_firstlineno
     return f"{fun.__name__} at {filename}:{lineno}"
   except AttributeError:
-    try:
-      fun_str = str(fun)
-    except:
-      return "<unknown>"
     # By contract, the function name has no spaces; also, we want to avoid
     # fun_sourceinfo of the form "<object Foo at 0x1234>", because it makes
     # lowering non-deterministic.
-    if m := _fun_name_re.match(fun_str):
-      return m.group(1)
+    if (inspect.isbuiltin(fun) and
+        (fun.__self__ is None or inspect.ismodule(fun.__self__)) and
+        " " not in fun.__name__):
+      return fun.__name__
     return "<unknown>"
 
 
@@ -782,7 +754,7 @@ def _non_static_arg_names(fn_signature: inspect.Signature | None,
                      key=lambda name_x: name_x[0])
     ordered_args = positional + keyword
 
-  return tuple(f'{name}{lu._clean_keystr_arg_names(path)}'
+  return tuple(f'{name}{core._clean_keystr_arg_names(path)}'
                for name, x in ordered_args
                for path, l in tracing_registry.flatten_with_path(x)[0]
                if l is not static)

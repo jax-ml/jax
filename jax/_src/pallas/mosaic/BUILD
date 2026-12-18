@@ -14,7 +14,12 @@
 
 # Package for Mosaic-specific Pallas extensions
 
-load("//jaxlib:jax.bzl", "jax_visibility", "py_deps", "pytype_library", "pytype_strict_library")
+load(
+    "//jaxlib:jax.bzl",
+    "jax_visibility",
+    "py_deps",
+    "py_library",
+)
 
 package(
     default_applicable_licenses = [],
@@ -23,27 +28,29 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = [
         "__init__.py",
         "core.py",
     ],
     deps = [
-        "//jax",
         "//jax/_src:api",
         "//jax/_src:core",
         "//jax/_src:frozen_dict",
         "//jax/_src:lax",
+        "//jax/_src:numpy",
         "//jax/_src:pretty_printer",
         "//jax/_src:tpu_custom_call",
+        "//jax/_src:tree",
         "//jax/_src:tree_util",
+        "//jax/_src:typing",
         "//jax/_src:util",
         "//jax/_src/pallas",
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "error_handling",
     srcs = ["error_handling.py"],
     deps = [
@@ -53,20 +60,21 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "primitives",
     srcs = ["primitives.py"],
     visibility = ["//jax:internal"] + jax_visibility("pallas/mosaic/primitives"),
     deps = [
         ":core",
-        "//jax",
         "//jax/_src:batching",
         "//jax/_src:core",
+        "//jax/_src:deprecations",
         "//jax/_src:dtypes",
         "//jax/_src:effects",
         "//jax/_src:flattree",
         "//jax/_src:lax",
         "//jax/_src:mlir",
+        "//jax/_src:numpy",
         "//jax/_src:pretty_printer",
         "//jax/_src:random",
         "//jax/_src:tree_util",
@@ -76,7 +84,7 @@ pytype_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
     deps = [
@@ -87,8 +95,7 @@ pytype_library(
         ":sc_core",
         ":sc_lowering",
         ":tpu_info",
-        "//jax",
-        "//jax/_src:config",
+        "//jax/_src:basearray",
         "//jax/_src:core",
         "//jax/_src:dtypes",
         "//jax/_src:flattree",
@@ -97,17 +104,15 @@ pytype_library(
         "//jax/_src:mlir",
         "//jax/_src:partial_eval",
         "//jax/_src:sharding_impls",
-        "//jax/_src:source_info_util",
         "//jax/_src:tpu_custom_call",
-        "//jax/_src:tree_util",
-        "//jax/_src:util",
+        "//jax/_src:xla_metadata",
         "//jax/_src/lib",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic",
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lowering",
     srcs = ["lowering.py"],
     visibility = [
@@ -120,9 +125,9 @@ pytype_strict_library(
         ":random",
         ":sc_core",
         ":tpu_info",
-        "//jax",
         "//jax/_src:ad_util",
         "//jax/_src:api",
+        "//jax/_src:api_util",
         "//jax/_src:checkify",
         "//jax/_src:cloud_tpu_init",
         "//jax/_src:config",
@@ -135,6 +140,7 @@ pytype_strict_library(
         "//jax/_src:lax",
         "//jax/_src:mesh",
         "//jax/_src:mlir",
+        "//jax/_src:numpy",
         "//jax/_src:partial_eval",
         "//jax/_src:random",
         "//jax/_src:source_info_util",
@@ -150,7 +156,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_lowering",
     srcs = [
         "sc_lowering.py",
@@ -162,6 +168,7 @@ pytype_strict_library(
         ":pipeline",
         ":primitives",
         ":sc_core",
+        ":tpu_info",
         "//jax/_src:core",
         "//jax/_src:debugging",
         "//jax/_src:lax",
@@ -174,7 +181,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_core",
     srcs = [
         "sc_core.py",
@@ -183,16 +190,18 @@ pytype_strict_library(
     deps = [
         ":core",
         ":tpu_info",
-        "//jax",
         "//jax/_src:core",
+        "//jax/_src:numpy",
         "//jax/_src:pretty_printer",
         "//jax/_src:state_types",
+        "//jax/_src:tree",
         "//jax/_src:tree_util",
+        "//jax/_src:typing",
         "//jax/_src/pallas",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "sc_primitives",
     srcs = [
         "sc_primitives.py",
@@ -218,49 +227,68 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
     deps = [
         ":core",
         ":helpers",
+        ":lowering",
         ":primitives",
         ":tpu_info",
-        "//jax",
+        "//jax/_src:api",
         "//jax/_src:api_util",
+        "//jax/_src:batching",
+        "//jax/_src:config",
+        "//jax/_src:core",
+        "//jax/_src:deprecations",
+        "//jax/_src:effects",
         "//jax/_src:flattree",
         "//jax/_src:lax",
+        "//jax/_src:numpy",
+        "//jax/_src:partial_eval",
+        "//jax/_src:source_info_util",
+        "//jax/_src:tree",
+        "//jax/_src:tree_util",
+        "//jax/_src:typing",
         "//jax/_src:util",
         "//jax/_src/pallas",
         "//jax/_src/pallas/fuser:fusible_dtype",
-        "//jax/_src/pallas/mosaic:lowering",
-        "//jax/extend:backend",
     ] + py_deps("numpy"),
 )
 
-pytype_library(
+py_library(
     name = "random",
     srcs = ["random.py"],
     deps = [
         ":primitives",
-        "//jax",
+        "//jax/_src:api",
         "//jax/_src:blocked_sampler",
+        "//jax/_src:dtypes",
+        "//jax/_src:numpy",
+        "//jax/_src:random",
         "//jax/_src:typing",
+        "//jax/_src/pallas",
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "helpers",
     srcs = ["helpers.py"],
     deps = [
         ":core",
         ":primitives",
-        "//jax",
+        "//jax/_src:api",
+        "//jax/_src:basearray",
+        "//jax/_src:dtypes",
+        "//jax/_src:lax",
+        "//jax/_src:numpy",
+        "//jax/_src:tree",
         "//jax/_src/pallas",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "tpu_info",
     srcs = ["tpu_info.py"],
     visibility = ["//jax:internal"] + jax_visibility("pallas/mosaic/tpu_info"),
@@ -269,17 +297,15 @@ pytype_strict_library(
     ],
 )
 
-pytype_library(
+py_library(
     name = "prefetch",
     srcs = ["prefetch.py"],
     deps = [
         ":core",
-        ":helpers",
         ":pipeline",
+        ":tpu_info",
         "//jax",
-        "//jax/_src:core",
         "//jax/_src:lax",
-        "//jax/_src:tree_util",
         "//jax/_src/pallas",
     ],
 )

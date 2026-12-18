@@ -37,6 +37,8 @@ limitations under the License.
 #include "jaxlib/thunky/mlir_to_proto.h"
 #include "jaxlib/thunky/proto_to_thunks.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_group_thunk.h"
 #include "xla/backends/gpu/runtime/conditional_thunk.h"
@@ -44,6 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
 #include "xla/backends/gpu/runtime/memset_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
@@ -53,6 +56,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -260,24 +264,24 @@ TEST_F(MlirToThunksTest, LowersAsyncStartAndDone) {
 TEST_F(MlirToThunksTest, LowersCollectives) {
   constexpr llvm::StringLiteral kModule = R"mlir(
     module {
-      func.func @main(%arg0: !thunky.buffer<64>, %arg1: !thunky.buffer<64>) {
+      func.func @main(%arg0: !thunky.buffer<64>, %arg1: !thunky.buffer<64>, %arg2: !thunky.buffer<128>) {
         thunky.all_reduce %arg0, %arg1 <{
           element_type = f32,
           group_mode = "cross_replica",
           reduction_kind = "sum",
           replica_groups = [[0, 1]]
         }> : !thunky.buffer<64>, !thunky.buffer<64>
-        thunky.all_gather %arg0, %arg1 <{
+        thunky.all_gather %arg0, %arg2 <{
           element_type = f32,
           group_mode = "cross_replica",
           replica_groups = [[0, 1]]
-        }> : !thunky.buffer<64>, !thunky.buffer<64>
-        thunky.reduce_scatter %arg0, %arg1 <{
+        }> : !thunky.buffer<64>, !thunky.buffer<128>
+        thunky.reduce_scatter %arg2, %arg1 <{
           element_type = f32,
           group_mode = "cross_replica",
           reduction_kind = "sum",
           replica_groups = [[0, 1]]
-        }> : !thunky.buffer<64>, !thunky.buffer<64>
+        }> : !thunky.buffer<128>, !thunky.buffer<64>
         thunky.all_to_all (%arg0), (%arg1) <{
           element_type = f32,
           group_mode = "cross_replica",
@@ -297,12 +301,15 @@ TEST_F(MlirToThunksTest, LowersCollectives) {
   ASSERT_TRUE(module);
 
   std::vector<BufferAllocation> allocs = {BufferAllocation(0, 64, 0),
-                                          BufferAllocation(1, 64, 0)};
+                                          BufferAllocation(1, 64, 0),
+                                          BufferAllocation(2, 128, 0)};
   BufferAllocation::Slice slice0(&allocs[0], 0, 64);
   BufferAllocation::Slice slice1(&allocs[1], 0, 64);
+  BufferAllocation::Slice slice2(&allocs[2], 0, 128);
 
-  auto status_or_thunks = LowerThunkyModuleToThunkSequence(
-      *module, {slice0, slice1}, {}, []() { return Thunk::ThunkInfo(); });
+  auto status_or_thunks =
+      LowerThunkyModuleToThunkSequence(*module, {slice0, slice1, slice2}, {},
+                                       []() { return Thunk::ThunkInfo(); });
   ASSERT_THAT(status_or_thunks, absl_testing::IsOk());
   const ThunkSequence& thunks = *status_or_thunks;
   ASSERT_EQ(thunks.size(), 5);
@@ -486,6 +493,106 @@ TEST_F(MlirToThunksTest, LowersCallThunkProto) {
   EXPECT_EQ(thunks[0]->kind(), Thunk::kMemzero);
 }
 
+TEST_F(MlirToThunksTest,
+       LowersCallThunkProtoKernelWithLaunchDimensionsClusterDims) {
+  BufferAllocation alloc0(0, 64, 0);
+  BufferAllocation::Slice slice0(&alloc0, 0, 64);
+
+  LaunchDimensions expected_dims(se::BlockDim(16, 1, 1),
+                                 se::ThreadDim(128, 1, 1),
+                                 se::ClusterDim(2, 1, 1));
+  ThunkProto proto;
+  auto* kernel_proto = proto.mutable_kernel_thunk();
+  ASSERT_OK_AND_ASSIGN(*kernel_proto->add_args(), slice0.ToProto());
+  *kernel_proto->add_args_shape() = ShapeUtil::MakeShape(U8, {64}).ToProto();
+  kernel_proto->add_written(true);
+  kernel_proto->set_kernel_name("clustered_kernel");
+  *kernel_proto->mutable_launch_dimensions() = expected_dims.ToProto();
+
+  std::string escaped_proto;
+  llvm::raw_string_ostream os(escaped_proto);
+  llvm::printEscapedString(proto.SerializeAsString(), os);
+
+  std::string module_str = absl::StrFormat(
+      R"mlir(
+    module {
+      func.func @main(%%arg0: !thunky.buffer<64>) {
+        thunky.call_thunk_proto %%arg0 : !thunky.buffer<64> name = "clustered_kernel" <{
+          thunk_proto = "%s",
+          asm_text = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry clustered_kernel(.param .u64 p0) { ret; }",
+          binary = ""
+        }>
+        return
+      }
+    }
+  )mlir",
+      escaped_proto);
+
+  auto module = ParseModule(module_str);
+  ASSERT_TRUE(module);
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, LowerThunkyModuleToThunkSequence(
+                                                 *module, {slice0}, {}, []() {
+                                                   return Thunk::ThunkInfo();
+                                                 }));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* custom_kernel_thunk =
+      dynamic_cast<const CustomKernelThunk*>(thunks[0].get());
+  ASSERT_NE(custom_kernel_thunk, nullptr);
+  EXPECT_EQ(custom_kernel_thunk->launch_dimensions(), expected_dims);
+}
+
+TEST_F(MlirToThunksTest, LowersCallThunkProtoKernelWithLegacyClusterDim) {
+  BufferAllocation alloc0(0, 64, 0);
+  BufferAllocation::Slice slice0(&alloc0, 0, 64);
+
+  LaunchDimensions dims_without_cluster(se::BlockDim(16, 1, 1),
+                                        se::ThreadDim(128, 1, 1));
+  se::ClusterDim legacy_cluster_dim(2, 1, 1);
+  ThunkProto proto;
+  auto* kernel_proto = proto.mutable_kernel_thunk();
+  ASSERT_OK_AND_ASSIGN(*kernel_proto->add_args(), slice0.ToProto());
+  *kernel_proto->add_args_shape() = ShapeUtil::MakeShape(U8, {64}).ToProto();
+  kernel_proto->add_written(true);
+  kernel_proto->set_kernel_name("legacy_clustered_kernel");
+  *kernel_proto->mutable_launch_dimensions() = dims_without_cluster.ToProto();
+  *kernel_proto->mutable_cluster_dim() = legacy_cluster_dim.ToProto();
+
+  std::string escaped_proto;
+  llvm::raw_string_ostream os(escaped_proto);
+  llvm::printEscapedString(proto.SerializeAsString(), os);
+
+  std::string module_str = absl::StrFormat(
+      R"mlir(
+    module {
+      func.func @main(%%arg0: !thunky.buffer<64>) {
+        thunky.call_thunk_proto %%arg0 : !thunky.buffer<64> name = "legacy_clustered_kernel" <{
+          thunk_proto = "%s",
+          asm_text = ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry legacy_clustered_kernel(.param .u64 p0) { ret; }",
+          binary = ""
+        }>
+        return
+      }
+    }
+  )mlir",
+      escaped_proto);
+
+  auto module = ParseModule(module_str);
+  ASSERT_TRUE(module);
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, LowerThunkyModuleToThunkSequence(
+                                                 *module, {slice0}, {}, []() {
+                                                   return Thunk::ThunkInfo();
+                                                 }));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* custom_kernel_thunk =
+      dynamic_cast<const CustomKernelThunk*>(thunks[0].get());
+  ASSERT_NE(custom_kernel_thunk, nullptr);
+  EXPECT_EQ(custom_kernel_thunk->launch_dimensions(),
+            LaunchDimensions(se::BlockDim(16, 1, 1), se::ThreadDim(128, 1, 1),
+                             legacy_cluster_dim));
+}
+
 TEST_F(MlirToThunksTest, RoundTripsMlirThroughProto) {
   constexpr llvm::StringLiteral kModule = R"mlir(
     module {
@@ -595,6 +702,139 @@ TEST_F(MlirToThunksTest, RoundTripsProtoWithCustomKernelThroughMlir) {
   ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module3,
                        GpuExecutableProtoToThunkyModule(proto2, &context_));
   EXPECT_EQ(PrintModule(*module2), PrintModule(*module3));
+}
+
+TEST_F(MlirToThunksTest, RebasesRngGetAndUpdateStateThunkSlice) {
+  GpuExecutableProto gpu_proto;
+  auto* virtual_alloc = gpu_proto.mutable_buffer_allocations()->add_values();
+  virtual_alloc->set_index(0);
+  virtual_alloc->set_size(32);
+
+  auto* rng_proto =
+      gpu_proto.add_thunks()->mutable_rng_get_and_update_state_thunk();
+  rng_proto->set_delta(131072);
+  auto* dest = rng_proto->mutable_dest_buffer();
+  dest->set_buffer_allocation_index(0);
+  dest->set_offset(16);
+  dest->set_size(RngGetAndUpdateStateThunk::kStateSizeBytes);
+
+  std::vector<BufferAllocation> physical_allocs = {
+      BufferAllocation(/*index=*/0, /*size=*/16, /*color=*/0),
+      BufferAllocation(/*index=*/1, /*size=*/96, /*color=*/0),
+  };
+  std::vector<BufferAllocation::Slice> input_slices = {
+      BufferAllocation::Slice(&physical_allocs[1], /*offset=*/32, /*size=*/32),
+  };
+
+  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks,
+                       LowerGpuExecutableProtoToThunkSequence(
+                           gpu_proto, input_slices, /*scratch_slices=*/{},
+                           []() { return Thunk::ThunkInfo{}; },
+                           se::CudaComputeCapability{9, 0}));
+  ASSERT_EQ(thunks.size(), 1);
+  const auto* rng_thunk =
+      dynamic_cast<const RngGetAndUpdateStateThunk*>(thunks[0].get());
+  ASSERT_NE(rng_thunk, nullptr);
+  EXPECT_EQ(rng_thunk->delta(), 131072);
+  EXPECT_EQ(rng_thunk->dest(), BufferAllocation::Slice(
+                                   &physical_allocs[1], /*offset=*/48,
+                                   RngGetAndUpdateStateThunk::kStateSizeBytes));
+}
+
+TEST_F(MlirToThunksTest, RejectsInvalidPtxKernelDimensionsAndWrittenLength) {
+  constexpr llvm::StringLiteral kBadWritten = R"mlir(
+    module {
+      func.func @main(%arg0: !thunky.buffer<64>, %arg1: !thunky.buffer<64>) {
+        thunky.ptx_kernel %arg0, %arg1 : !thunky.buffer<64>, !thunky.buffer<64> name = "k" <{
+          ptx = "",
+          grid_dim = array<i64: 1, 1, 1>,
+          block_dim = array<i64: 32, 1, 1>,
+          written = array<i1: false>,
+          shmem_bytes = 0 : i64
+        }>
+        return
+      }
+    }
+  )mlir";
+  auto m_written = ParseModule(kBadWritten);
+  ASSERT_TRUE(m_written);
+  EXPECT_THAT(LowerThunkyModuleToGpuExecutableProto(*m_written),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr llvm::StringLiteral kBadGrid = R"mlir(
+    module {
+      func.func @main(%arg0: !thunky.buffer<64>) {
+        thunky.ptx_kernel %arg0 : !thunky.buffer<64> name = "k" <{
+          ptx = "",
+          grid_dim = array<i64: 1, 1>,
+          block_dim = array<i64: 32, 1, 1>,
+          written = array<i1: true>,
+          shmem_bytes = 0 : i64
+        }>
+        return
+      }
+    }
+  )mlir";
+  auto m_grid = ParseModule(kBadGrid);
+  ASSERT_TRUE(m_grid);
+  EXPECT_THAT(LowerThunkyModuleToGpuExecutableProto(*m_grid),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr llvm::StringLiteral kBadBlock = R"mlir(
+    module {
+      func.func @main(%arg0: !thunky.buffer<64>) {
+        thunky.ptx_kernel %arg0 : !thunky.buffer<64> name = "k" <{
+          ptx = "",
+          grid_dim = array<i64: 1, 1, 1>,
+          block_dim = array<i64: 32>,
+          written = array<i1: true>,
+          shmem_bytes = 0 : i64
+        }>
+        return
+      }
+    }
+  )mlir";
+  auto m_block = ParseModule(kBadBlock);
+  ASSERT_TRUE(m_block);
+  EXPECT_THAT(LowerThunkyModuleToGpuExecutableProto(*m_block),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(MlirToThunksTest, RejectsMismatchedCollectiveBufferSizes) {
+  constexpr llvm::StringLiteral kBadAllGather = R"mlir(
+    module {
+      func.func @main(%arg0: !thunky.buffer<64>, %arg1: !thunky.buffer<64>) {
+        thunky.all_gather %arg0, %arg1 <{
+          element_type = f32,
+          group_mode = "cross_replica",
+          replica_groups = [[0, 1]]
+        }> : !thunky.buffer<64>, !thunky.buffer<64>
+        return
+      }
+    }
+  )mlir";
+  auto m_ag = ParseModule(kBadAllGather);
+  ASSERT_TRUE(m_ag);
+  EXPECT_THAT(LowerThunkyModuleToGpuExecutableProto(*m_ag),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  constexpr llvm::StringLiteral kBadReduceScatter = R"mlir(
+    module {
+      func.func @main(%arg0: !thunky.buffer<64>, %arg1: !thunky.buffer<64>) {
+        thunky.reduce_scatter %arg0, %arg1 <{
+          element_type = f32,
+          group_mode = "cross_replica",
+          reduction_kind = "sum",
+          replica_groups = [[0, 1]]
+        }> : !thunky.buffer<64>, !thunky.buffer<64>
+        return
+      }
+    }
+  )mlir";
+  auto m_rs = ParseModule(kBadReduceScatter);
+  ASSERT_TRUE(m_rs);
+  EXPECT_THAT(LowerThunkyModuleToGpuExecutableProto(*m_rs),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

@@ -53,6 +53,7 @@ from jax._src import array
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
+from jax._src import flattree as ft
 from jax._src import state
 from jax._src import linear_util as lu
 from jax._src import test_util as jtu
@@ -65,7 +66,7 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
-from jax._src.lib import jaxlib_extension_version
+from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -1593,6 +1594,27 @@ class JitTest(jtu.BufferDonationTestCase):
       _ = f(x)
     self.assertEqual(f._cache_size(), 1)
 
+  @jtu.sample_product(dtype=jtu.dtypes.numeric)
+  @unittest.skipIf(
+      xla_version < 96,
+      "Requires xla_version >= 96",
+  )
+  def test_jit_non_native_byte_order(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42712
+    native = np.array([1, 3], dtype=dtype)
+    swapped = native.astype(native.dtype.newbyteorder('S'))
+
+    f_cold = jit(lambda x: x)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_cold(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
+    f_warm = jit(lambda x: x)
+    _ = f_warm(native)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_warm(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
   def test_jit_nan_times_zero(self):
     # https://github.com/jax-ml/jax/issues/4780
     def f(x):
@@ -1637,6 +1659,49 @@ class JitTest(jtu.BufferDonationTestCase):
 
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
+
+  @unittest.skipIf(
+      xla_version < 99,
+      "Requires xla_version >= 99",
+  )
+  def test_jit_large_fusion_intrinsic_lowering(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43054:
+    # XLA:CPU LowerXlaIntrinsicLibPass previously ran greedy region
+    # simplification on fusions with many control-flow blocks, causing
+    # compilation hangs on large modules with math intrinsics.
+    n = 64
+    perm = [(i * 7) % n for i in range(n)]
+
+    @jit
+    def f(x):
+      y = jnp.exp(x)
+      parts = [y[p : p + 1] for p in perm]
+      z = jnp.concatenate(parts, axis=0)
+      return lax.while_loop(
+          lambda state: state[0] < 3,
+          lambda state: (
+              state[0] + 1,
+              lax.cond(
+                  state[0] % 2 == 0,
+                  lambda v: jnp.log1p(jnp.exp(v)),
+                  lambda v: jnp.exp(jnp.log1p(v)),
+                  state[1],
+              ),
+          ),
+          (jnp.int32(0), z),
+      )[1]
+
+    x = jnp.linspace(-0.5, 0.5, n)
+    out = f(x)
+
+    expected = np.exp(np.asarray(x))[perm]
+    for step in range(3):
+      if step % 2 == 0:
+        expected = np.log1p(np.exp(expected))
+      else:
+        expected = np.exp(np.log1p(expected))
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    self.assertAllClose(out, expected, rtol=tol, atol=tol)
 
 
   @unittest.skipIf(
@@ -2585,6 +2650,20 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(jac, jacfwd(lambda x: x**3)(3.))
     self.assertAllClose(aux, [9.], check_dtypes=False)
 
+  @parameterized.parameters(4, 0)
+  def test_jacfwd_and_hessian_with_new_ref(self, size):
+    # https://github.com/jax-ml/jax/issues/42821
+    def f(x):
+      r = jax.new_ref(x)
+      r[...] = r[...] ** 3
+      s = r[...].sum()
+      return jax.freeze(r), s
+    x = jnp.arange(float(size))
+    jac, aux = jit(jacfwd(f, has_aux=True))(x)
+    self.assertAllClose(jac, jnp.diag(3 * x ** 2))
+    self.assertAllClose(aux, (x ** 3).sum())
+    self.assertAllClose(hessian(lambda x: f(x)[1])(x), jnp.diag(6 * x))
+
   def test_jacrev_and_aux_basic(self):
     jac, aux = jacrev(lambda x: (x**3, [x**2]), has_aux=True)(3.)
     self.assertAllClose(jac, jacrev(lambda x: x**3)(3.))
@@ -3431,6 +3510,19 @@ class APITest(jtu.JaxTestCase):
                            np.zeros((4, 2), dtype=float0))
     self.assertArraysEqual(float0_array.transpose(),
                            np.zeros((4, 2), dtype=float0))
+
+  def test_float0_constant_lowering(self):
+    def return_float0():
+      return (
+          np.zeros((), dtype=float0),
+          np.zeros((2, 4), dtype=float0),
+          np.zeros((0, 4), dtype=float0),
+      )
+
+    hlo = jax.jit(return_float0).lower().as_text()
+    self.assertIn("stablehlo.constant dense<false> : tensor<i1>", hlo)
+    self.assertIn("stablehlo.constant dense<false> : tensor<2x4xi1>", hlo)
+    self.assertIn("stablehlo.constant dense<> : tensor<0x4xi1>", hlo)
 
   def test_float0_error(self):
     # float0 is incompatible with other dtypes
@@ -7037,8 +7129,8 @@ class RematTest(jtu.JaxTestCase):
       def named_f(*args):
         my_f = lambda: (f(*args),)
         dbg = api_util.debug_info("test_remat", my_f, (), {})
-        jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-            lu.wrap_init(my_f, debug_info=dbg), [])
+        jaxpr, _ = pe.trace_to_jaxpr_nocache(my_f, ft.flatten_args(), dbg)
+        jaxpr, consts = pe.separate_consts(jaxpr)
         out, = core.eval_jaxpr_p.bind(*consts, call_jaxpr=jaxpr)
         return out
       return named_f
@@ -7093,8 +7185,9 @@ class RematTest(jtu.JaxTestCase):
     def call(f, *args):
       my_f = lambda *args: [f(*args)]
       dbg = api_util.debug_info("test_remat", my_f, args, {})
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          lu.wrap_init(my_f, debug_info=dbg), [core.typeof(x) for x in args])
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          my_f, ft.flatten_args(*(core.typeof(x) for x in args)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.eval_jaxpr_p.bind(*consts, *args, call_jaxpr=jaxpr)[0]
 
     f = call(add_one)
@@ -9154,7 +9247,7 @@ class Remat3Test(RematTest):
   def test_remat_dce_input_to_output_forwarding(self):
     traced = jax.jit(lambda x, y: (x, x * y)).trace(
         jnp.float32(1.), jnp.float32(2.))
-    used, rem = ad_checkpoint.dce(traced, None)
+    used, _, rem = ad_checkpoint.dce(traced, None)
     self.assertEqual(used, [True, True])
     self.assertLen(rem.func.args[0].outvars, 1)
     self.assertAllClose(rem(jnp.float32(3.), jnp.float32(4.)), (3., 12.),
@@ -9163,7 +9256,7 @@ class Remat3Test(RematTest):
     # a forwarding source is kept even if the pruned jaxpr doesn't use it
     traced = jax.jit(lambda x, y: (x, y * y)).trace(
         jnp.float32(1.), jnp.float32(2.))
-    used, rem = ad_checkpoint.dce(traced, None)
+    used, _, rem = ad_checkpoint.dce(traced, None)
     self.assertEqual(used, [True, True])
     self.assertLen(rem.func.args[0].invars, 1)
     self.assertAllClose(rem(jnp.float32(3.), jnp.float32(4.)), (3., 16.),
@@ -9295,6 +9388,37 @@ class Remat3Test(RematTest):
     eqn, = lo.eqns
     self.assertIs(eqn.primitive, pe.eval_jaxpr_p)
     self.assertLen(eqn.params['call_jaxpr'].eqns, 11)  # 10 sins + inner call
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_remat_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    def lowered_text(collect):
+      @partial(jax.remat, policy=jax.checkpoint_policies.checkpoint_dots)
+      def body(x, w):
+        m = jnp.dot(x, x)
+        n = jnp.dot(w, w)
+        cycle = [m * n]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return jnp.sin(n) + m * n
+      g = jax.jit(jax.grad(lambda x, w: body(x, w).sum(), argnums=(0, 1)))
+      s = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+      traced = g.trace(s, s)
+      return str(traced.jaxpr), traced.lower().as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_without_gc, mlir_without_gc = lowered_text(False)
+      jaxpr_with_gc, mlir_with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(jaxpr_without_gc, jaxpr_with_gc)
+    self.assertEqual(mlir_without_gc, mlir_with_gc)
 
 
 @jtu.with_config(jax_pprint_use_color=False)
@@ -10358,6 +10482,69 @@ class GarbageCollectionTest(jtu.JaxTestCase):
 
     assert x_np_weakref() is None
 
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_auto_dce_jaxpr_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c1 = np.ones((4,), dtype=np.float32)
+    c2 = np.full((4,), 2.0, dtype=np.float32)
+    aval = core.ShapedArray((4,), jnp.float32)
+
+    def trace_once(collect):
+      def f(x):
+        cycle = [x + c1, x * 3.0]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return [jnp.sin(x + c2) + c1]
+      dbg = api_util.debug_info('test_auto_dce', f, (aval,), {})
+      wf = lu.wrap_init(f, debug_info=dbg)
+      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(wf, [aval], auto_dce=True)
+      return jaxpr, consts
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_no_gc, consts_no_gc = trace_once(False)
+      jaxpr_gc, consts_gc = trace_once(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(str(jaxpr_no_gc), str(jaxpr_gc))
+    self.assertNotIn('mul', str(jaxpr_no_gc))
+    self.assertLen(consts_no_gc, 2)
+    self.assertAllClose(consts_no_gc, consts_gc)
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_jit_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c = np.arange(4, dtype=np.float32) + 5.0
+    d = np.arange(4, dtype=np.float32) + 9.0
+
+    def lowered_text(collect):
+      def f(x):
+        t = jax.lax.convert_element_type(jnp.asarray(c), jnp.float32)
+        cycle = [t]
+        cycle.append(cycle)
+        del cycle, t
+        if collect:
+          gc.collect()
+        return x * d + c
+      s = jax.ShapeDtypeStruct((4,), jnp.float32)
+      return jax.jit(f).lower(s).as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      without_gc = lowered_text(False)
+      with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(without_gc, with_gc)
+
 
 class OverrideLoweringTest(jtu.JaxTestCase):
 
@@ -10685,7 +10872,7 @@ class TracebackTest(jtu.JaxTestCase):
 
   def test_vmap_traceback(self):
     # TODO(dougalm): improve this
-    expected_depth = 7
+    expected_depth = 6
     init_depth = self.cur_depth()
 
     def foo(x):

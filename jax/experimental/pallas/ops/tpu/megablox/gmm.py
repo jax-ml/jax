@@ -20,10 +20,10 @@ from typing import Any
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
 from jax.experimental.pallas.ops.tpu.megablox import common
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 
 
 partial = functools.partial
@@ -201,12 +201,14 @@ def make_group_metadata(
   # The remaining possible visits occur when a group starts inside of a tile at
   # a position other than the first row. We can calculate which m-dimension tile
   # each group starts in by floor-dividing its offset with `tm` and then count
-  # tile visits with a histogram.
+  # tile visits with a bincount. (Counting integer tile ids with a float32
+  # histogram miscounts for large `tiles_m`, where a bin edge can round onto
+  # an integer and move an id into the next bin.)
   #
   # To avoid double counting tile visits from the group that owns the tile,
-  # filter these out by assigning their tile id to `tile_m` (one beyond the max)
-  # such that they're ignored by the subsequent histogram. Also filter out any
-  # group which is empty.
+  # filter these out by assigning their tile id to `tiles_m` (one beyond the
+  # max) such that they're dropped by the subsequent bincount. Also filter out
+  # any group which is empty.
   #
   # TODO(tgale): Invert the 'partial_tile_mask' predicates to be more clear.
   partial_tile_mask = jnp.logical_or(
@@ -222,10 +224,7 @@ def make_group_metadata(
       partial_tile_mask, tiles_m, group_offsets[:-1] // tm
   )
 
-  tile_visits = (
-      jnp.histogram(partial_tile_ids, bins=tiles_m, range=(0, tiles_m - 1))[0]
-      + 1
-  )
+  tile_visits = jnp.bincount(partial_tile_ids, length=tiles_m) + 1
 
   # Create the m-dimension tile ids for each grid index based on the visit
   # counts for each tile.

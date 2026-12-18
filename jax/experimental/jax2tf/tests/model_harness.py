@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import functools
 from typing import Any
@@ -45,7 +45,7 @@ import tensorflow as tf
 class ModelHarness:
   name: str
   apply: Callable[..., Any]
-  variables: dict[str, Any]
+  variables: Mapping[str, Any]
   inputs: Sequence[np.ndarray]
   rtol: float = 1e-4
   polymorphic_shapes: Sequence[str | None] | None = None
@@ -70,7 +70,7 @@ class ModelHarness:
 
 
 ##### All harnesses in this file.
-ALL_HARNESSES: dict[str, Callable[[str], ModelHarness]] = {}
+ALL_HARNESSES: dict[str, Callable[[], ModelHarness]] = {}
 
 
 def _make_harness(harness_fn, name, poly_shapes=None, tensor_specs=None):
@@ -137,10 +137,10 @@ def _get_gnn_graphs():
   n_graph = n_node.shape[0]
   feature_dim = 10
   graphs = jraph.GraphsTuple(
-      n_node=n_node,
-      n_edge=n_edge,
-      senders=np.zeros(total_n_edge, dtype=np.int32),
-      receivers=np.ones(total_n_edge, dtype=np.int32),
+      n_node=n_node,  # pyrefly: ignore[bad-argument-type]
+      n_edge=n_edge,  # pyrefly: ignore[bad-argument-type]
+      senders=np.zeros(total_n_edge, dtype=np.int32),  # pyrefly: ignore[bad-argument-type]
+      receivers=np.ones(total_n_edge, dtype=np.int32),  # pyrefly: ignore[bad-argument-type]
       nodes=np.ones((total_n_node, feature_dim)),
       edges=np.zeros((total_n_edge, feature_dim)),
       globals=np.zeros((n_graph, feature_dim)),

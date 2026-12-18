@@ -21,15 +21,16 @@ import contextlib
 import dataclasses
 from typing import Any
 
-import jax
 from jax._src import core as jax_core
+from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
+from jax._src import tree
 from jax._src import tree_util
+from jax._src import typing
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import types as state_types
-import jax.numpy as jnp
 
 
 class SparseCorePushStreamWarning(UserWarning):
@@ -82,10 +83,6 @@ class ScalarSubcoreMesh(pallas_core.Mesh):
   @property
   def dimension_semantics(self) -> Sequence[tpu_core.DimensionSemantics]:
     return [tpu_core.GridDimensionSemantics.CORE_PARALLEL]
-
-  def discharges_effect(self, effect):
-    del effect  # Unused.
-    return False
 
   def check_is_compatible_with(self, other_mesh):
     if isinstance(other_mesh, ScalarSubcoreMesh):
@@ -168,10 +165,6 @@ class VectorSubcoreMesh(pallas_core.Mesh):
         tpu_core.GridDimensionSemantics.SUBCORE_PARALLEL,
     ]
 
-  def discharges_effect(self, effect):
-    del effect  # Unused.
-    return False
-
   def check_is_compatible_with(self, other_mesh):
     if isinstance(other_mesh, VectorSubcoreMesh):
       raise ValueError("You can't use two different VectorSubcoreMeshes.")
@@ -209,7 +202,7 @@ class VectorSubcoreMesh(pallas_core.Mesh):
     yield
 
 
-def supported_shapes(dtype: jax.typing.DTypeLike) -> Sequence[tuple[int, ...]]:
+def supported_shapes(dtype: typing.DTypeLike) -> Sequence[tuple[int, ...]]:
   """Returns all supported array shapes for the given dtype on SparseCore."""
   sc_info = get_sparse_core_info()
   num_lanes = sc_info.num_lanes
@@ -233,7 +226,7 @@ class Indices:
   """
 
   values: Any
-  ignored_value: int | None = jax.tree.static(default=None)
+  ignored_value: int | None = tree.static(default=None)
 
   def pretty_print(
       self, context: jax_core.JaxprPpContext, *, print_dtype: bool = True

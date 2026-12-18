@@ -29,10 +29,10 @@ from collections.abc import Sequence
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
+from jax import pallas as pl
 from jax._src import shard_map
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 
 
 P = jax.sharding.PartitionSpec

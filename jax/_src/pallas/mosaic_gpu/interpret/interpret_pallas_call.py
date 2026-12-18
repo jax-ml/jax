@@ -218,7 +218,7 @@ def _get_kernel_buffers(
         kernel_buffer_keys.append(input_buffer_keys[i])
       if is_output:
         kernel_buffer_keys.append(output_buffer_keys[output_idx])
-    elif isinstance(aval, mosaic_gpu_core.AbstractRefUnion):
+    elif isinstance(aval, pallas_core.AbstractRefUnion):
       # Didn't test on this case (plgpu.kernel lowers to `run_scoped`) so raise
       # here for safety.
       raise NotImplementedError(

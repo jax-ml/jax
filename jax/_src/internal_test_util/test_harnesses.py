@@ -2706,13 +2706,17 @@ def _make_reducer_harness(prim,
   define(
       prim,
       f"{name}_shape={jtu.format_shape_dtype_string(shape, dtype)}",
-      lambda arg: (prim.bind(arg, axes=axes, out_sharding=None)
-                   if prim is lax.reduce_sum_p else prim.bind(arg, axes=axes)),
+      lambda arg: (
+          prim.bind(arg, axes=axes, out_sharding=None)
+          if prim in (lax.reduce_sum_p, lax.reduce_max_p, lax.reduce_min_p)
+          else prim.bind(arg, axes=axes)
+      ),
       [RandArg(shape, dtype)],
       prim=prim,
       shape=shape,
       dtype=dtype,
-      axes=axes)
+      axes=axes,
+  )
 
 
 for prim in [

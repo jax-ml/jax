@@ -30,6 +30,7 @@ import numpy as np
 
 import jax
 from jax._src import ad_checkpoint
+from jax._src import callback
 from jax._src import core
 from jax._src import config
 from jax._src import dtypes
@@ -47,6 +48,7 @@ from jax._src import dispatch
 from jax._src.lax import control_flow as lax_control_flow
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
+from jax._src.interpreters import partial_eval as pe
 
 jax.config.parse_flags_with_absl()
 
@@ -2227,6 +2229,23 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     expected = jnp.array([])
     self.assertAllClose(ans, expected)
 
+  @jtu.sample_product(
+      n=[0, 1, 4, 5],
+      batch_size=[0, 2],
+  )
+  def testMapBatchSizeZeroSizeLeaf(self, n, batch_size):
+    # https://github.com/jax-ml/jax/issues/43575
+    f = lambda x: {
+        "a": x["a"] * 2,
+        "z1": jnp.zeros((0,)),
+        "z2": jnp.zeros((2, 0, 3)),
+        "z_in": x["z"],
+    }
+    xs = {"a": jnp.arange(float(n)), "z": jnp.zeros((n, 0))}
+    actual = lax.map(f, xs, batch_size=batch_size)
+    expected = jax.vmap(f)(xs)
+    self.assertAllClose(actual, expected)
+
   @jtu.thread_unsafe_test()  # Cache eviction means we might retrace
   def testCaching(self):
     def cond(x):
@@ -2801,14 +2820,147 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     ext_res, = vjp_fun.args_res
     self.assertIs(ext_res, x)
 
-    if remat is not None:
-      # TODO(mattjj): make the numpy.ndarray test pass w/ remat
-      raise unittest.SkipTest("new-remat-of-scan doesn't convert numpy.ndarray")
-
     x = rng.randn(32, 2, 32).astype('float32')  # numpy.ndarray, not Array
     _, vjp_fun = jax.vjp(cumprod, x)
-    ext_res, *_ = vjp_fun.opaque_residuals
-    self.assertIsInstance(ext_res, jax.Array)
+    ext_res, = vjp_fun.args_res
+    self.assertIsInstance(ext_res, np.ndarray)
+    self.assertAllClose(ext_res, x)
+
+  def test_scan_vjp_forwards_numpy_residuals(self):
+    w_f64 = np.ones((16, 4), dtype=np.float64)
+    w_f32 = np.ones((16, 4), dtype=np.float32)
+    xs_np = np.ones((8, 16), dtype=np.float32)
+
+    def f_asarray(x):
+      def body(_, xi):
+        return None, xi @ jnp.asarray(w_f64, xi.dtype)
+      _, ys = lax.scan(body, None, x)
+      return jnp.sum(ys)
+
+    def f_raw(x):
+      def body(_, xi):
+        return None, xi @ w_f32
+      _, ys = lax.scan(body, None, x)
+      return jnp.sum(ys)
+
+    def g_xs(w):
+      def body(_, xi):
+        return None, xi @ w
+      _, ys = lax.scan(body, None, xs_np)
+      return jnp.sum(ys)
+
+    for fn in (f_asarray, f_raw):
+      jaxpr = jax.make_jaxpr(jax.value_and_grad(fn))(xs_np)
+      fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+      self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+      self.assertAllClose(jax.grad(fn)(xs_np), np.full((8, 16), 4.0, np.float32))
+
+    jaxpr = jax.make_jaxpr(jax.value_and_grad(g_xs))(w_f32)
+    fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+    self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+    self.assertAllClose(jax.grad(g_xs)(w_f32), np.full((16, 4), 8.0, np.float32))
+
+    # Primal scan outputs forwarded from a numpy.ndarray remain jax.Array.
+    _, y = lax.scan(lambda c, x: (c, x), 0, xs_np)
+    self.assertIsInstance(y, jax.Array)
+
+  def test_scan_partial_eval_forwards_jaxpr_consts(self):
+    c = jnp.ones((4, 4), dtype=jnp.float32)
+    simple_jaxpr = jax.make_jaxpr(lambda x: x @ c)(jnp.ones((2, 4), jnp.float32))
+    _, _, _, res_avals, in_fwd_res = pe.partial_eval_jaxpr_nounits_fwd(
+        simple_jaxpr, [True], instantiate=False)
+    self.assertEmpty(res_avals)
+    self.assertEqual(in_fwd_res, [0])
+
+    @jax.custom_jvp
+    def foo(x):
+      return x
+    @foo.defjvp
+    def foo_jvp(primals, tangents):
+      (x,), (x_dot,) = primals, tangents
+      return x, x_dot @ c
+
+    def f(x):
+      _, ys = lax.scan(lambda _, xi: (None, foo(xi)), None, x)
+      return ys
+
+    x = jnp.ones((8, 4), dtype=jnp.float32)
+    jvp_jaxpr = jax.make_jaxpr(lambda x, t: jax.jvp(f, (x,), (t,)))(x, x)
+    known_jaxpr, _, _, res_avals, _ = pe.partial_eval_jaxpr_nounits_fwd(
+        jvp_jaxpr, [False, True], instantiate=False)
+    self.assertEqual([a.shape for a in res_avals], [(4, 4)])
+    fwd_scan = next(e for e in known_jaxpr.eqns if e.primitive is lax.scan_p)
+    self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+
+  def test_scan_grad_does_not_stack_jvp_consts(self):
+    c = jnp.ones((16, 4), dtype=jnp.float32)
+
+    @jax.custom_jvp
+    def foo(x):
+      return x[:4]
+    @foo.defjvp
+    def foo_jvp(primals, tangents):
+      (x,), (x_dot,) = primals, tangents
+      return x[:4], x_dot @ c
+
+    def loss(x):
+      _, ys = lax.scan(lambda _, xi: (None, foo(xi)), None, x)
+      return jnp.sum(ys)
+
+    @jax.jit
+    def jitted_foo(x):
+      return foo(x)
+
+    def loss_with_jit(x):
+      _, ys = lax.scan(lambda _, xi: (None, jitted_foo(xi)), None, x)
+      return jnp.sum(ys)
+
+    x = jnp.ones((8, 16), dtype=jnp.float32)
+    expected_grad = np.full((8, 16), 4.0, dtype=np.float32)
+    for fn in (loss, loss_with_jit):
+      jaxpr = jax.make_jaxpr(jax.value_and_grad(fn))(x)
+      fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+      self.assertEqual([v.aval.shape for v in fwd_scan.outvars], [(8, 4)])
+      self.assertAllClose(jax.grad(fn)(x), expected_grad)
+      _, lin_fn = jax.linearize(fn, x)
+      self.assertAllClose(lin_fn(x), jnp.float32(8 * 16 * 4))
+
+  def test_scan_grad_does_not_hoist_callbacks(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/16637.
+    debug_calls = []
+    io_calls = []
+
+    def run_debug(x):
+      def body(c, _):
+        jax.debug.callback(lambda: debug_calls.append(1))
+        return c + 1.0, None
+      out, _ = lax.scan(body, x, None, length=5)
+      return out
+
+    def run_io(x):
+      def body(c, _):
+        callback.io_callback(lambda: io_calls.append(1), None)
+        return c + 1.0, None
+      out, _ = lax.scan(body, x, None, length=5)
+      return out
+
+    for fn, prim_name in ((run_debug, 'debug_callback'),
+                          (run_io, 'io_callback')):
+      jaxpr = jax.make_jaxpr(jax.grad(fn))(0.0)
+      self.assertNotIn(prim_name, [e.primitive.name for e in jaxpr.eqns])
+      fwd_scan = next(e for e in jaxpr.eqns if e.primitive is lax.scan_p)
+      self.assertIn(prim_name,
+                    [e.primitive.name for e in fwd_scan.params['jaxpr'].eqns])
+
+    self.assertAllClose(jax.jit(jax.grad(run_debug))(0.0), 1.0,
+                        check_dtypes=False)
+    jax.effects_barrier()
+    self.assertLen(debug_calls, 5)
+
+    self.assertAllClose(jax.jit(jax.grad(run_io))(0.0), 1.0,
+                        check_dtypes=False)
+    jax.effects_barrier()
+    self.assertLen(io_calls, 5)
 
   def test_scan_vmap_collectives(self):
     def scan_f(state, x):

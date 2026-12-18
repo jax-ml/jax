@@ -15,6 +15,8 @@
 """Test TPU-specific uses of Pallas memory space APIs."""
 
 import functools
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
 import json
 import re
 from absl.testing import absltest
@@ -24,8 +26,6 @@ from jax._src import core as jax_core
 from jax._src import test_util as jtu
 from jax._src.pallas.mosaic import sc_core
 from jax._src.state import primitives as state_primitives
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 
