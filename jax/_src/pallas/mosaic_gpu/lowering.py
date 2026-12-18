@@ -2628,38 +2628,6 @@ def _binary_op_lowering_rule(ctx: LoweringRuleContext, x, y, *, impl, out_dtype=
   return impl(x, y)
 
 
-def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
-  [out_aval] = ctx.avals_out
-  if out_dtype is not None:
-    ir_out_dtype = mgpu_utils.dtype_to_ir_type(out_aval.dtype)
-    x_aval, y_aval = ctx.avals_in
-    x_dtype, y_dtype = x_aval.dtype, y_aval.dtype
-    if not isinstance(x, mgpu.FragmentedArray) and x_aval.weak_type:
-      x = _ensure_fa(x, out_aval.dtype)
-      x_dtype = out_aval.dtype
-    if not isinstance(y, mgpu.FragmentedArray) and y_aval.weak_type:
-      y = _ensure_fa(y, out_aval.dtype)
-      y_dtype = out_aval.dtype
-    if (
-        x_dtype != out_aval.dtype
-        and mgpu_utils.dtype_to_ir_type(x_dtype) == ir_out_dtype
-    ) or (
-        y_dtype != out_aval.dtype
-        and mgpu_utils.dtype_to_ir_type(y_dtype) == ir_out_dtype
-    ):
-      # We raise for the case where we loose the signedness and out_dtype is
-      # defined.
-      raise NotImplementedError(
-          f"lax.mul with mixed dtypes ({x_dtype}, {y_dtype}) ->"
-          f" {out_aval.dtype} is not supported."
-      )
-  else:
-    ir_out_dtype = None
-  return _binary_op_lowering_rule(
-      ctx, x, y, impl=partial(fa.mul, out_dtype=ir_out_dtype)
-  )
-
-
 def _div(x, y):
   return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
 
@@ -2668,7 +2636,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
   mosaic_lowering_rules[semantics].update({
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
-    lax.mul_p: _mul_lowering_rule,
+    lax.mul_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x * y),
     lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
@@ -2720,52 +2688,10 @@ def _binary_op_lowering_rule_wg(
     )
 
 
-def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
-  [out_aval] = ctx.avals_out
-  f_impl = arith_dialect.mulf
-  if out_dtype is not None:
-    x_aval, y_aval = ctx.avals_in
-    if not isinstance(x, ir.Value) and x_aval.weak_type:
-      x = _ensure_ir_value(x, out_aval.dtype)
-      x_aval = x_aval.update(dtype=out_aval.dtype, weak_type=False)
-    if not isinstance(y, ir.Value) and y_aval.weak_type:
-      y = _ensure_ir_value(y, out_aval.dtype)
-      y_aval = y_aval.update(dtype=out_aval.dtype, weak_type=False)
-    ctx = ctx.replace(avals_in=(x_aval, y_aval))
-    if x_aval.dtype != out_aval.dtype or y_aval.dtype != out_aval.dtype:
-      if (
-          not out_aval.shape
-          or not jnp.issubdtype(x_aval.dtype, jnp.floating)
-          or not jnp.issubdtype(y_aval.dtype, jnp.floating)
-          or not jnp.issubdtype(out_aval.dtype, jnp.floating)
-      ):
-        raise NotImplementedError(
-            f"lax.mul with mixed dtypes ({x_aval.dtype}, {y_aval.dtype}) ->"
-            f" {out_aval.dtype} is not supported."
-        )
-      # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-      if (mulf := getattr(mgpu.dialect, "mulf", None)) is None:
-        raise NotImplementedError(
-            "lax.mul with mixed dtypes in Warpgroup lowering requires"
-            " jaxlib >= 0.12.2."
-        )
-      out_ty = ir.VectorType.get(
-          out_aval.shape, mgpu_utils.dtype_to_ir_type(out_aval.dtype)
-      )
-      f_impl = partial(mulf, out_ty)
-  return _binary_op_lowering_rule_wg(
-      ctx,
-      x,
-      y,
-      si_impl=arith_dialect.muli,
-      ui_impl=arith_dialect.muli,
-      f_impl=f_impl,
-  )
-
-
 for op, si_impl, ui_impl, f_impl in [
     (lax.add_p, arith_dialect.addi, arith_dialect.addi, arith_dialect.addf),
     (lax.sub_p, arith_dialect.subi, arith_dialect.subi, arith_dialect.subf),
+    (lax.mul_p, arith_dialect.muli, arith_dialect.muli, arith_dialect.mulf),
     (
         lax.div_p,
         arith_dialect.divsi,
@@ -2797,9 +2723,6 @@ for op, si_impl, ui_impl, f_impl in [
   )
   mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][op] = rule
   mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][op] = rule
-
-mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
-mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
 
 
 def _binary_boolean_op_lowering_rule_wg(
@@ -4871,7 +4794,9 @@ def _iota_lowering_wg(
 
 
 @register_lowering_rule(primitives.delay_p, mgpu.LoweringSemantics.Lane)
+@register_lowering_rule(primitives.delay_p, *gpu_core.LANExWARP_SEMANTICS)
 @register_lowering_rule(primitives.delay_p, mgpu.LoweringSemantics.Warpgroup)
+@register_lowering_rule(primitives.delay_p, *gpu_core.WGxWARP_SEMANTICS)
 def _delay_lowering(ctx: LoweringRuleContext, nanos):
   del ctx  # Unused.
   if not isinstance(nanos, ir.Value):
