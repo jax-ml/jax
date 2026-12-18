@@ -11399,13 +11399,12 @@ def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
         **_gradient_convention_kw(gradient_convention),
     )
     operand_aval = core.typeof(operand)
-    out_aval, _ = prim.abstract_eval(operand_aval, **bind_kwargs)
     if dtypes.issubdtype(operand_aval.dtype, np.complexfloating):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           f"complex dtypes under autodiff; got {operand_aval.dtype}.")
-    if (out_aval.sharding.spec.unreduced or getu(operand_aval, kind=None)[0] or
-        getr(operand_aval)):
+    if ((out_sharding is not None and out_sharding.spec.unreduced) or
+        getu(operand_aval, kind=None)[0] or getr(operand_aval)):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           "unreduced or reduced sharding under autodiff.")
@@ -11413,6 +11412,7 @@ def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           "reduction_order under autodiff.")
+    prim.abstract_eval(operand_aval, **bind_kwargs)
     if not axes or any(core.definitely_equal(operand.shape[a], 0) for a in axes):
       ans = prim.bind(operand, **bind_kwargs)
       if not axes:
