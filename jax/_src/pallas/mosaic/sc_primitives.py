@@ -40,6 +40,7 @@ from jax._src.pallas.mosaic import lowering as tc_lowering
 from jax._src.pallas.mosaic import primitives as tpu_primitives
 from jax._src.pallas.mosaic import sc_core
 from jax._src.pallas.mosaic import sc_lowering
+from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax._src.state import types as state_types
@@ -352,14 +353,19 @@ scatter_p.is_effectful = lambda params: True
 scatter_p.multiple_results = True
 
 
-@scatter_p.def_effectful_abstract_eval
-def _scatter_abstract_eval(*flat_args, tree, add):
-  ref, transforms, indices, x, mask = jax.tree.unflatten(tree, flat_args)
+def _validate_scatter_args(
+    ref, transforms, indices, x, mask
+) -> jax_core.ShapedArray:
   if transforms:
     ref = state_types.TransformedRef(ref, transforms)
   if ref.dtype not in (jnp.int32, jnp.float32):
     raise TypeError(f"ref.dtype={ref.dtype} must be int32 or float32")
   expected_shape = _indexed_shape(ref, indices)
+  for idx in indices:
+    if idx.dtype not in (jnp.int32, jnp.uint32):
+      raise TypeError(
+          f"Indices must be int32 or uint32 arrays, got {idx.dtype}"
+      )
   if x.shape != expected_shape:
     raise ValueError(
         f"{x.shape=} does not match expected shape {expected_shape}"
@@ -373,15 +379,23 @@ def _scatter_abstract_eval(*flat_args, tree, add):
       )
     if mask.dtype != jnp.bool:
       raise TypeError(f"Mask must be a boolean array, got {mask.dtype}")
+  return jax_core.ShapedArray(expected_shape, ref.dtype)
+
+
+@scatter_p.def_effectful_abstract_eval
+def _scatter_abstract_eval(*flat_args, tree, add):
+  _validate_scatter_args(*jax.tree.unflatten(tree, flat_args))
   effects: set[jax_core.Effect] = {state_types.WriteEffect(0)}
   if add:
     effects.add(state_types.ReadEffect(0))
   return (), effects
 
 
-@sc_lowering.register_lowering_rule(scatter_p)
-def _scatter_lowering_rule(
-    ctx: sc_lowering.LoweringRuleContext, *flat_args, tree, add
+def _prepare_scatter_lowering(
+    ctx: sc_lowering.LoweringRuleContext,
+    flat_args,
+    tree,
+    op_name: str,
 ):
   ref, transforms, indices, x, mask = jax.tree.unflatten(tree, flat_args)
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
@@ -392,7 +406,7 @@ def _scatter_lowering_rule(
   )
   if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
-        f"Scatter only supports storing to VMEM, got {memory_space}"
+        f"{op_name} only supports VMEM refs, got {memory_space}"
     )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
@@ -403,6 +417,16 @@ def _scatter_lowering_rule(
         transforms,
         kernel_type=ctx.lowering_context.kernel_type,
     )
+  return ref, indices, x, mask
+
+
+@sc_lowering.register_lowering_rule(scatter_p)
+def _scatter_lowering_rule(
+    ctx: sc_lowering.LoweringRuleContext, *flat_args, tree, add
+):
+  ref, indices, x, mask = _prepare_scatter_lowering(
+      ctx, flat_args, tree, "Scatter"
+  )
   tpu.vector_store_idx(x, ref, indices, mask=mask, add=add)
   return ()
 
@@ -460,6 +484,76 @@ def addupdate_scatter(
   )
   flat_args, tree = jax.tree.flatten((ref, transforms, indices, x, mask))
   _ = scatter_p.bind(*flat_args, tree=tree, add=True)
+
+
+fetch_and_add_scatter_p = jax_core.Primitive("fetch_and_add_scatter")
+fetch_and_add_scatter_p.is_effectful = lambda params: True
+
+
+@fetch_and_add_scatter_p.def_effectful_abstract_eval
+def _fetch_and_add_scatter_abstract_eval(*flat_args, tree):
+  out_aval = _validate_scatter_args(*jax.tree.unflatten(tree, flat_args))
+  return out_aval, {state_types.ReadEffect(0), state_types.WriteEffect(0)}
+
+
+@sc_lowering.register_lowering_rule(fetch_and_add_scatter_p)
+def _fetch_and_add_scatter_lowering_rule(
+    ctx: sc_lowering.LoweringRuleContext, *flat_args, tree
+):
+  if tpu_info.get_tpu_info().generation < 6:
+    raise NotImplementedError(
+        "fetch_and_add_scatter is only supported on TPU v6e+"
+    )
+  ref, indices, x, mask = _prepare_scatter_lowering(
+      ctx, flat_args, tree, "Fetch and add scatter"
+  )
+  if not ctx.lowering_context.needs_layout_passes:
+    [out_aval] = ctx.avals_out
+    assert isinstance(out_aval, jax_core.ShapedArray)
+    sc_lowering._check_aval_is_supported("Fetch and add scatter", out_aval)
+  if not hasattr(tpu, "VectorLoadStoreIdxAddOp"):
+    raise NotImplementedError(
+        "fetch_and_add_scatter requires a jaxlib with"
+        " tpu.vector_load_store_idx_add"
+    )
+  return tpu.vector_load_store_idx_add(x, ref, indices, mask=mask)  # pyrefly: ignore[missing-attribute]
+
+
+def fetch_and_add_scatter(
+    ref: Ref,
+    indices: Sequence[jax.Array],
+    x: jax.Array,
+    *,
+    mask: jax.Array | None = None,
+) -> jax.Array:
+  """Atomically adds ``x`` to ``ref`` at ``indices`` and returns the old values.
+
+  If multiple active elements target the same index, ``ref`` is updated by the
+  sum of all active elements targeting that index, and each colliding active
+  element receives the intermediate value including updates from earlier active
+  elements in element order. Masked-off elements do not read or modify ``ref``
+  and their returned values are unspecified. Requires TPU v6e+.
+
+  Args:
+    ref: The ref in ``VMEM`` to update. Must have ``int32`` or ``float32``
+      dtype.
+    indices: A sequence of 1D ``int32`` or ``uint32`` arrays, one for each
+      dimension of ``ref``. All arrays must have the same size.
+    x: The array to add. Must match the index length and ``ref`` dtype.
+    mask: An optional boolean array specifying which elements perform the
+      update. If ``None``, all elements are active.
+
+  Returns:
+    The unmodified values loaded from ``ref`` at ``indices`` prior to adding
+    ``x``.
+  """
+  if not indices:
+    raise ValueError("Indices must not be empty")
+  ref, transforms = state_primitives.get_ref_and_transforms(
+      ref, None, "fetch_and_add_scatter"
+  )
+  flat_args, tree = jax.tree.flatten((ref, transforms, indices, x, mask))
+  return fetch_and_add_scatter_p.bind(*flat_args, tree=tree)
 
 
 def bitcast(x: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:

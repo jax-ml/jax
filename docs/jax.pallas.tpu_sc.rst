@@ -37,6 +37,7 @@ Memory operations
    addupdate_compressed
    addupdate_scatter
    fetch_and_add
+   fetch_and_add_scatter
    load_expanded
    load_gather
    slice_subcore_vmem_from_shared
