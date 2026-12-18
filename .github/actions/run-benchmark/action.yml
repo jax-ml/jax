@@ -1,0 +1,113 @@
+# Copyright 2026 The JAX Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Run JAX BAP Benchmark
+description: "Installs JAX benchmark dependencies via uv and runs benchmarks/bap_runner.py."
+
+inputs:
+  python_version:
+    description: "Python version to install (e.g., 3.12)."
+    required: false
+    default: "3.12"
+  benchmark_script:
+    description: "Path to the google_benchmark script relative to repo root."
+    required: true
+  metric_prefix:
+    description: "Prefix for emitted TensorBoard scalar metric tags."
+    required: false
+    default: "api_benchmark"
+  repetitions:
+    description: "Number of Google Benchmark repetitions."
+    required: false
+    default: "5"
+  min_time:
+    description: "Google Benchmark --benchmark_min_time value."
+    required: false
+    default: "0.05s"
+  benchmark_filter:
+    description: "Regex filter forwarded to --benchmark_filter."
+    required: false
+    default: ""
+  xla_flags:
+    description: "Value for XLA_FLAGS during benchmark execution."
+    required: false
+    default: "--xla_force_host_platform_device_count=8"
+  teardown:
+    description: "If true, removes the temporary venv after execution."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python and uv
+      id: setup_python
+      uses: google-ml-infra/actions/setup-uv-python@a1817800cb84c752378772c2a02781cf8309a399
+      with:
+        python-version: ${{ inputs.python_version }}
+
+    - name: Install benchmark dependencies
+      shell: bash
+      env:
+        BASE_PYTHON_BIN: ${{ steps.setup_python.outputs.python-bin }}
+      run: |
+        echo "::group::Install benchmark dependencies"
+        set -euo pipefail
+        VENV_DIR="$GITHUB_WORKSPACE/.venv-bap"
+        uv venv --clear --python "$BASE_PYTHON_BIN" -- "$VENV_DIR"
+        uv pip install --python "$VENV_DIR/bin/python" \
+          "$GITHUB_WORKSPACE/user_repo[ci]" \
+          google-benchmark \
+          tensorboard
+        echo "::endgroup::"
+
+    - name: Run benchmark
+      shell: bash
+      working-directory: user_repo
+      env:
+        BENCHMARK_SCRIPT: ${{ inputs.benchmark_script }}
+        METRIC_PREFIX: ${{ inputs.metric_prefix }}
+        REPETITIONS: ${{ inputs.repetitions }}
+        MIN_TIME: ${{ inputs.min_time }}
+        BENCHMARK_FILTER: ${{ inputs.benchmark_filter }}
+        XLA_FLAGS: ${{ inputs.xla_flags }}
+      run: |
+        echo "::group::Run benchmark"
+        set -euo pipefail
+        VENV_DIR="$GITHUB_WORKSPACE/.venv-bap"
+        export PYTHONPATH="$GITHUB_WORKSPACE/user_repo"
+
+        args=(
+          "--benchmark_script=$BENCHMARK_SCRIPT"
+          "--metric_prefix=$METRIC_PREFIX"
+          "--repetitions=$REPETITIONS"
+        )
+        if [[ -n "$MIN_TIME" ]]; then
+          args+=("--min_time=$MIN_TIME")
+        fi
+        if [[ -n "$BENCHMARK_FILTER" ]]; then
+          args+=("--benchmark_filter=$BENCHMARK_FILTER")
+        fi
+
+        "$VENV_DIR/bin/python" benchmarks/bap_runner.py "${args[@]}"
+        echo "::endgroup::"
+
+    - name: Teardown virtual environment
+      if: ${{ inputs.teardown == 'true' }}
+      shell: bash
+      run: |
+        echo "::group::Teardown virtual environment"
+        set -euo pipefail
+        rm -rf "$GITHUB_WORKSPACE/.venv-bap"
+        echo "::endgroup::"
