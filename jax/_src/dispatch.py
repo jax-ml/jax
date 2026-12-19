@@ -44,7 +44,7 @@ from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval
 from jax._src.interpreters import pxla
 from jax._src.api_util import InternalFloatingPointError
-from jax._src.layout import Layout, Format
+from jax._src.layout import Layout, Format, get_layout_for_vmap
 from jax._src.lib import _jax
 from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
@@ -826,13 +826,51 @@ def _device_put_transpose(cts, *args, devices, srcs, copy_semantics):
 ad.primitive_jvps[device_put_p] = partial(ad.linear_jvp, device_put_p)
 ad.primitive_transposes[device_put_p] = _device_put_transpose
 
-def _device_put_batcher(batched_args, batch_dims, **params):
-  mapped_batch_dims = [bd for bd in batch_dims if bd is not None]
+def _device_put_batcher_for_sharding(s, dim, axis_data):
+  if isinstance(s, Format):
+    layout = (get_layout_for_vmap(dim, s.layout)
+              if isinstance(s.layout, Layout) else s.layout)
+    return Format(layout, _device_put_batcher_for_sharding(
+        s.sharding, dim, axis_data))
+  if not isinstance(s, NamedSharding):
+    return s
+  spmd_name, mesh_axis = axis_data.spmd_name, axis_data.explicit_mesh_axis
+  used = {n for ns in s.spec.partitions
+          for n in (ns if isinstance(ns, tuple) else (ns,))}
+  used |= s.spec.unreduced | s.spec.reduced
+  if spmd_name is not None and set(spmd_name) & used:
+    raise ValueError(f"vmap spmd_axis_name {spmd_name} cannot appear in "
+                     f"device_put sharding spec, but got spec {s.spec}")
+  if mesh_axis is not None and set(mesh_axis) & used:
+    raise ValueError(f"vmapped away explicit mesh axis {mesh_axis} cannot "
+                     "appear in device_put sharding spec, but got spec "
+                     f"{s.spec}")
+  # The target sharding of `device_put` determines the output aval, so the
+  # batch dimension must carry the vmapped mesh axis in Explicit mode too
+  # (unlike shard_map, whose body runs with that axis removed). Without a mesh
+  # axis, use `None` instead of `UNCONSTRAINED` as `_pjit_batcher_for_sharding`
+  # does, because eager `device_put` needs a concrete sharding.
+  val = spmd_name if spmd_name is not None else mesh_axis
+  # Not `pxla.batch_spec`: it rebuilds the spec and drops unreduced/reduced.
+  partitions = s.spec.partitions
+  partitions += (None,) * (dim - len(partitions))
+  return s.update(spec=s.spec.update(
+      partitions=util.tuple_insert(partitions, dim, val)))
+
+def _device_put_batcher(axis_data, vals_in, dims_in, *, devices, srcs,
+                        copy_semantics):
+  mapped_batch_dims = [bd for bd in dims_in if bd is not None]
   assert not mapped_batch_dims or all(
       mapped_batch_dims[0] == bd for bd in mapped_batch_dims[1:]
-  ), batch_dims
-  return device_put_p.bind(*batched_args, **params), batch_dims
-batching.primitive_batchers[device_put_p] = _device_put_batcher
+  ), dims_in
+  devices = tuple(_device_put_batcher_for_sharding(s, d, axis_data)
+                  if d is not None else s for s, d in zip(devices, dims_in))
+  srcs = tuple(_device_put_batcher_for_sharding(s, d, axis_data)
+               if d is not None else s for s, d in zip(srcs, dims_in))
+  outs = device_put_p.bind(*vals_in, devices=devices, srcs=srcs,
+                           copy_semantics=copy_semantics)
+  return outs, dims_in
+batching.fancy_primitive_batchers[device_put_p] = _device_put_batcher
 
 def _tpu_gpu_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
   # TODO(yashkatariya): Maybe we should add the custom calls anyways if it's
