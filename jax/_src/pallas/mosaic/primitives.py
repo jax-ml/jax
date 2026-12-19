@@ -1436,6 +1436,15 @@ def matmul_push_rhs(
     mxu_index: The MXU to use.
     transpose: Whether to transpose the RHS.
   """
+  if staging_register != 0:
+    raise ValueError(
+        f"matmul_push_rhs requires staging_register=0,"
+        f" got staging_register={staging_register}. The libtpu compiler maps"
+        f" staging_register values to hardware MSR registers inconsistently"
+        f" with matmul_lhs_fifo / matmul_acc_lhs, causing the wrong register"
+        f" to be drained and a 'FIFO full' error on the second pass."
+        f" See https://github.com/jax-ml/jax/issues/43438."
+    )
   matmul_push_rhs_p.bind(
       rhs,
       staging_register=staging_register,

@@ -7579,6 +7579,95 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
 
 
+class MatmulPushRhsTransposeStagingRegisterTest(jtu.JaxTestCase):
+  """Regression tests for https://github.com/jax-ml/jax/issues/43438.
+
+  The libtpu compiler maps staging_register to hardware MSR registers
+  inconsistently between matmul_push_rhs and matmul_lhs_fifo / matmul_acc_lhs,
+  regardless of transpose.  Any staging_register != 0 causes the push to target
+  the wrong register, leaving it undrained and triggering "FIFO full" on the
+  second pass.  JAX validates this at trace time.
+  """
+
+  def test_staging_register_nonzero_with_transpose_raises(self):
+    """staging_register != 0 with transpose=True must raise ValueError."""
+    m, k = 128, 128
+    rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
+
+    def kernel(rhs_ref, _out_ref):
+      pltpu.matmul_push_rhs(
+          rhs_ref[...], staging_register=1, mxu_index=0, transpose=True
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"matmul_push_rhs requires staging_register=0",
+    ):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, k), jnp.float32),
+      )(rhs)
+
+  def test_staging_register_nonzero_without_transpose_raises(self):
+    """staging_register != 0 with transpose=False must also raise ValueError."""
+    m, k = 128, 128
+    rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
+
+    def kernel(rhs_ref, _out_ref):
+      pltpu.matmul_push_rhs(
+          rhs_ref[...], staging_register=1, mxu_index=0, transpose=False
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"matmul_push_rhs requires staging_register=0",
+    ):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, k), jnp.float32),
+      )(rhs)
+
+  def test_staging_register_zero_with_transpose_does_not_raise(self):
+    """staging_register=0 with transpose=True must NOT raise at trace time."""
+    m, k = 128, 128
+    rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
+
+    def kernel(rhs_ref, _out_ref):
+      pltpu.matmul_push_rhs(
+          rhs_ref[...], staging_register=0, mxu_index=0, transpose=True
+      )
+
+    # Must not raise ValueError from the new validation.
+    try:
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, k), jnp.float32),
+      )(rhs)
+    except ValueError as e:
+      if "staging_register" in str(e):
+        raise
+
+  def test_staging_register_zero_without_transpose_does_not_raise(self):
+    """staging_register=0 with transpose=False must NOT raise at trace time."""
+    m, k = 128, 128
+    rhs = jnp.ones((m, k), dtype=jnp.bfloat16)
+
+    def kernel(rhs_ref, _out_ref):
+      pltpu.matmul_push_rhs(
+          rhs_ref[...], staging_register=0, mxu_index=0, transpose=False
+      )
+
+    # Must not raise ValueError from the new validation.
+    try:
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((m, k), jnp.float32),
+      )(rhs)
+    except ValueError as e:
+      if "staging_register" in str(e):
+        raise
+
+
 class BarrierSemaphoreTagTest(jtu.JaxTestCase):
 
   @jtu.thread_unsafe_test()  # monkey-patching jax_core.subjaxprs isn't thread-safe
