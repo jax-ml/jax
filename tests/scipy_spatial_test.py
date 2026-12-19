@@ -354,5 +354,77 @@ class LaxBackedScipySpatialTransformTests(jtu.JaxTestCase):
           atol=0,
       )
 
+  @jtu.sample_product(
+      dtype=float_dtypes,
+      degrees=[True, False],
+  )
+  def testRotationIdentityRotvecDebugNans(self, dtype, degrees):
+    with jax.debug_nans(True):
+      rotvec = jsp_Rotation.identity(dtype=dtype).as_rotvec(degrees=degrees)
+      self.assertArraysEqual(rotvec, jnp.zeros(3, dtype=dtype))
+
+      quat = jsp_Rotation.from_rotvec(
+          jnp.zeros(3, dtype=dtype), degrees=degrees
+      ).as_quat()
+      self.assertArraysEqual(quat, jnp.array([0., 0., 0., 1.], dtype=dtype))
+
+      q_batch = jnp.array(
+          [[0., 0., 0., 1.], [0., 0., 0., -1.], [0.5, 0.5, 0.5, 0.5]],
+          dtype=dtype,
+      )
+      out_rotvec = jax.jit(
+          lambda q: jsp_Rotation.from_quat(q).as_rotvec(degrees=degrees)
+      )(q_batch)
+      self.assertEqual(out_rotvec.dtype, dtype)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_rotvec))))
+
+      r_batch = jnp.array(
+          [[0., 0., 0.], [1e-4, 0., 0.], [0.3, -0.4, 0.5]],
+          dtype=dtype,
+      )
+      out_quat = jax.jit(
+          lambda r: jsp_Rotation.from_rotvec(r, degrees=degrees).as_quat()
+      )(r_batch)
+      self.assertEqual(out_quat.dtype, dtype)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out_quat))))
+
+  @jtu.sample_product(degrees=[True, False])
+  def testRotationIdentityRotvecGrad(self, degrees):
+    def from_rotvec(r):
+      return jsp_Rotation.from_rotvec(r, degrees=degrees).as_quat()
+
+    def as_rotvec(q):
+      return jsp_Rotation.from_quat(q).as_rotvec(degrees=degrees)
+
+    r0 = jnp.zeros(3)
+    q0 = jnp.array([0., 0., 0., 1.])
+    scale = jnp.deg2rad(1.) if degrees else 1.
+    expected_from = jnp.vstack([0.5 * scale * jnp.eye(3), jnp.zeros((1, 3))])
+    expected_as = jnp.hstack([2. / scale * jnp.eye(3), jnp.zeros((3, 1))])
+
+    with jax.debug_nans(True):
+      self.assertAllClose(jax.jacrev(from_rotvec)(r0), expected_from)
+      self.assertAllClose(jax.jacrev(as_rotvec)(q0), expected_as)
+
+      r_batch = jnp.array([[0., 0., 0.], [0.1, -0.2, 0.3]])
+      q_batch = jnp.array(
+          [[0., 0., 0., 1.], [0., 0., 0., -1.], [0.5, 0.5, 0.5, 0.5]]
+      )
+      jac_r = jax.vmap(jax.jacrev(from_rotvec))(r_batch)
+      jac_q = jax.vmap(jax.jacrev(as_rotvec))(q_batch)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(jac_r))))
+      self.assertTrue(bool(jnp.all(jnp.isfinite(jac_q))))
+
+      if jax.config.jax_enable_x64:
+        jtu.check_grads(
+            from_rotvec, (r0,), order=2, atol=1e-4, rtol=1e-4, eps=1e-5
+        )
+        jtu.check_grads(
+            as_rotvec, (q0,), order=2, atol=1e-4, rtol=1e-4, eps=1e-5
+        )
+      else:
+        jtu.check_grads(from_rotvec, (r0,), order=1, atol=1e-4, rtol=1e-4)
+        jtu.check_grads(as_rotvec, (q0,), order=1, atol=1e-4, rtol=1e-4)
+
 if __name__ == "__main__":
     absltest.main(testLoader=jtu.JaxTestLoader())
