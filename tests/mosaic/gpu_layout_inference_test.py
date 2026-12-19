@@ -2051,7 +2051,12 @@ class LayoutInferenceTest(parameterized.TestCase):
     out_layouts = [wgmma_layout]
     in_transforms = [arg_transforms]
     if lhs_in_registers:
-      in_layouts.append(wgmma_layout)
+      lhs_layout = (
+          layouts.to_layout_attr(mgpu.MMALayouts(jnp.float32, m_warps=4).lhs)
+          if dtype == jnp.float32
+          else wgmma_layout
+      )
+      in_layouts.append(lhs_layout)
     else:
       in_transforms.append(arg_transforms)
 

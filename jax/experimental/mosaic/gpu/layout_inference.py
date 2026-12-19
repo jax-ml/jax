@@ -44,6 +44,7 @@ from . import launch_context as lc
 from . import layouts as layouts_lib
 from . import tcgen05
 from . import utils
+from .wgmma import reg_lhs_layout as wgmma_reg_lhs_layout
 
 logger = logging.getLogger(__name__)
 
@@ -1175,11 +1176,7 @@ def _wgmma_constraint_system(
       constraints.append(cs.Equals(lhs=a_var, rhs=b_var))
   else:
     a_var = cs.Variable(a)
-    if utils.bitwidth(op.a.type.element_type) == 8:
-      layout = fa.WGMMA_LAYOUT_8BIT
-    else:
-      layout = fa.WGMMA_LAYOUT
-    layout = cs.RegisterLayout(layout)
+    layout = cs.RegisterLayout(wgmma_reg_lhs_layout(op.a.type.element_type))
     assignments[a_var] = layout
     if not cs.is_valid_assignment(a_var, layout):
       raise ValueError(
