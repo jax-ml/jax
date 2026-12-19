@@ -39,7 +39,7 @@ from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton, Format, Layout
 from jax._src.lib import _jax
 from jax._src.lib import xla_client as xc
-from jax._src.mesh import (empty_concrete_mesh, empty_abstract_mesh,
+from jax._src.mesh import (Mesh, empty_concrete_mesh, empty_abstract_mesh,
                            use_abstract_mesh)
 from jax._src.sharding import Sharding
 from jax._src.tree_util import broadcast_prefix, tree_flatten, tree_unflatten
@@ -128,6 +128,36 @@ def _reconstruct_array(fun, args, arr_state, aval_state):
     aval = core.ShapedArray(np_value.shape, np_value.dtype, weak_type=True)
     np_value = literals.TypedNdArray(np_value, aval=aval)
   return api.device_put(np_value)
+
+
+def _reconstruct_distributed_array(
+    shape, dtype, weak_type, platform, process_index, mesh_shape, axis_names,
+    axis_types, device_keys, spec, memory_kind, local_shards):
+  backend = xla_bridge.get_backend(platform)
+  if xla_bridge.process_index(backend) != process_index:
+    raise ValueError(
+        'A pickled distributed array must be restored on its original process '
+        f'{process_index}.')
+  devices_by_key = {(d.process_index, d.id): d for d in backend.devices()}
+  if any(key not in devices_by_key for key in device_keys):
+    raise ValueError(
+        'A pickled distributed array requires its original device topology.')
+  mesh_devices = np.asarray([devices_by_key[key] for key in device_keys],
+                            dtype=object).reshape(mesh_shape)
+  mesh = Mesh(mesh_devices, axis_names, axis_types=axis_types)
+  sharding = NamedSharding(mesh, spec, memory_kind=memory_kind)
+  expected = tuple((d.process_index, d.id)
+                   for d in sharding._addressable_device_assignment)
+  if tuple(key for key, _ in local_shards) != expected:
+    raise ValueError('Pickled shards do not match the addressable devices.')
+  buffers = [
+      api.device_put(value, make_single_device_sharding(
+          devices_by_key[key], memory_kind=memory_kind))
+      for key, value in local_shards
+  ]
+  aval = core.update_aval_with_sharding(
+      core.ShapedArray(shape, dtype, weak_type=weak_type), sharding)
+  return ArrayImpl(aval, sharding, buffers, committed=True)
 
 
 @cache(max_size=4096, trace_context_in_key=False)
@@ -504,6 +534,22 @@ class ArrayImpl(basearray.Array):
       )
 
   def __reduce__(self):
+    if (not self.is_fully_addressable and not self.is_fully_replicated
+        and isinstance(self.sharding, NamedSharding)
+        and not self.sharding.spec.unreduced
+        and not dtypes.issubdtype(self.dtype, dtypes.extended)):
+      sharding = self.sharding
+      mesh = sharding.mesh
+      first_device = mesh.devices.flat[0]
+      device_keys = tuple((d.process_index, d.id) for d in mesh.devices.flat)
+      local_shards = tuple(
+          ((s.device.process_index, s.device.id), np.asarray(s.data))
+          for s in self.addressable_shards)
+      return (_reconstruct_distributed_array, (
+          self.shape, self.dtype, self.aval.weak_type, first_device.platform,
+          xla_bridge.process_index(first_device.client), mesh.devices.shape,
+          mesh.axis_names, mesh.axis_types, device_keys, sharding.spec,
+          sharding.memory_kind, local_shards))
     fun, args, arr_state = self._value.__reduce__()
     aval_state = {'weak_type': self.aval.weak_type}
     return (_reconstruct_array, (fun, args, arr_state, aval_state))

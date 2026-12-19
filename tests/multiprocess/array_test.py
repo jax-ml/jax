@@ -15,6 +15,7 @@
 """Multihost tests for jax.Array."""
 
 import math
+import pickle
 import unittest
 
 from absl.testing import parameterized
@@ -59,6 +60,27 @@ def create_nonaddressable_array(shape, spec=None):
 
 
 class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
+
+  @parameterized.product(protocol=[4, 5], reverse_devices=[False, True])
+  def test_pickle_distributed_array(self, protocol, reverse_devices):
+    devices = jax.devices()
+    if jax.process_count() < 2:
+      self.skipTest("Test requires more than one process.")
+    if reverse_devices:
+      devices = devices[::-1]
+    mesh = jax.sharding.Mesh(np.asarray(devices), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, P('x'))
+    original, expected = create_array((len(devices) * 4,), sharding)
+    self.assertFalse(original.is_fully_addressable)
+
+    restored = pickle.loads(pickle.dumps(original, protocol=protocol))
+    self.assertEqual(restored.shape, original.shape)
+    self.assertEqual(restored.dtype, original.dtype)
+    self.assertEqual(restored.sharding, original.sharding)
+    self.assertEqual(len(restored.addressable_shards),
+                     len(original.addressable_shards))
+    for shard in restored.addressable_shards:
+      self.assertArraysEqual(shard.data, expected[shard.index])
 
   @parameterized.named_parameters(
       (
