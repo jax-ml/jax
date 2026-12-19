@@ -1447,8 +1447,24 @@ def _std(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None,
       raise ValueError(f"dtype argument to jnp.std must be inexact; got {dtype}")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.std is not supported.")
-  return lax.sqrt(var(a, axis=axis, dtype=dtype, correction=correction,
-                      keepdims=keepdims, where=where, mean=mean))
+  return _std_from_variance(var, a, axis=axis, dtype=dtype, correction=correction,
+                            keepdims=keepdims, where=where, mean=mean)
+
+
+def _std_from_variance(
+    variance_fn: Callable[..., Array], a: Array, *, axis: Axis,
+    dtype: DTypeLike | None, correction: int | float, keepdims: bool,
+    where: ArrayLike | None, mean: ArrayLike | None,
+) -> Array:
+  # Keep the variance in its accumulation dtype through the square root.
+  # Casting earlier can overflow the square root's pullback for float16.
+  result_dtype = a.dtype if dtype is None else dtype
+  low_precision = result_dtype in (np.float16, dtypes.bfloat16)
+  variance_dtype = np.float32 if low_precision else dtype
+  variance = variance_fn(a, axis=axis, dtype=variance_dtype, correction=correction,
+                         keepdims=keepdims, where=where, mean=mean)
+  result = lax.sqrt(variance)
+  return result.astype(result_dtype) if low_precision else result
 
 
 @export
@@ -2212,8 +2228,9 @@ def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanstd")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
-  return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
-                         keepdims=keepdims, where=where, mean=mean))
+  return _std_from_variance(nanvar, a, axis=axis, dtype=dtype,
+                            correction=correction, keepdims=keepdims,
+                            where=where, mean=mean)
 
 
 def _cumulative_reduction(
