@@ -1669,11 +1669,18 @@ def _match_emit_pipeline_eqn(
           " use_compiler_pipeline_emitter."
       )
   if aliased_in_idxs:
+    aliased_out_bms = []
+    for i in aliased_in_idxs:
+      bm = grid_mapping.block_mappings[i]
+      bm_ms = tpu_core.memory_space_to_tpu_memory_space(
+          bm.block_aval.memory_space or pallas_core.MemorySpace.DEFAULT,
+          tpu_core.CoreType.TC,
+      )
+      if bm_ms != SEMAPHORE and bm.block_shape:
+        bm = bm.replace(block_aval=bm.block_aval.update(memory_space=ANY))
+      aliased_out_bms.append(bm)
     grid_mapping = grid_mapping.replace(
-        block_mappings=(
-            *grid_mapping.block_mappings,
-            *(grid_mapping.block_mappings[i] for i in aliased_in_idxs),
-        ),
+        block_mappings=(*grid_mapping.block_mappings, *aliased_out_bms),
         num_outputs=grid_mapping.num_outputs + len(aliased_in_idxs),
     )
   if not set(prim_args.body_consts).issubset(scratch_invars):
