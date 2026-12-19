@@ -225,13 +225,6 @@ def _tuples_differ(xs, ys):
   return functools.reduce(_or, tree.leaves(diffs), False)
 
 
-def _tuple_all_binop(binop, xs, ys):
-  """Dynamic reduce_all calculation with a user-provided comparison op."""
-  differences = tree.leaves(tree.map(binop, xs, ys))
-  return functools.reduce(lambda x, y: x & y, differences, True)
-
-_tuple_lt = functools.partial(_tuple_all_binop, lambda x, y: x < y)
-
 def _spec_has_trivial_windowing(spec, grid, full_shape):
   if spec is None:
     return True
@@ -1134,55 +1127,35 @@ class BufferedRef(BufferedRefBase):
     copy.wait_write()
 
 
-def fetch_with_lookahead(buffered_ref, src_ref,
-                         grid,
-                         grid_offsets,
-                         predicate: Array | bool = True,
-                         max_num_fetches: int | None = None):
-  """Fetch future blocks using unbounded lookahead.
-
-  Args:
-    buffered_ref: the BufferedRef to fetch for.
-    src_ref: the source Ref.
-    grid: the grid bounds.
-    grid_offsets: the grid offsets (used for megacore).
-    predicate: a boolean predicate for whether to perform the fetch.
-    max_num_fetches: the maximum number of fetches to perform. If None,
-      this will continually fetch until all copy_in slots are full.
-  """
+def _fetch_with_lookahead(
+    buffered_ref: BufferedRef,
+    src_ref,
+    lo: tuple[Array, ...],
+    hi: tuple[Array, ...],
+    grid: tuple[int | Array, ...],
+    *,
+    limit: Array,
+) -> BufferedRef:
+  """Fetches distinct future blocks within ``[lo, hi)`` up to slot ``limit``."""
   assert buffered_ref.use_lookahead
-  add_offset = lambda x: tuple(
-      i + j for i, j in zip(x, grid_offsets, strict=True))
-  index_inbound = lambda x: _tuple_lt(x, grid)
-  increment_indices = lambda x: _next_index(x, grid, allow_overflow=True)
-  def as_uint32(x):
-    if isinstance(x, bool):
-      return jnp.uint32(x)
-    else:
-      return x.astype(jnp.uint32)
-
-  fetch_limit = buffered_ref.cumulative_wait_in + buffered_ref.in_buffer_count
-  if max_num_fetches is not None:
-    fetch_once_limit = buffered_ref.cumulative_copy_in + max_num_fetches
-    # We would like to write jnp.minimum(fetch_limit, fetch_once_limit)
-    # but this does not compile in Mosaic.
-    fetch_limit = lax.select(fetch_limit < fetch_once_limit,
-                             fetch_limit, fetch_once_limit)
+  if not hi:
+    return buffered_ref
+  increment_indices = lambda x: _next_index(
+      x, lo, hi, grid, allow_overflow=True
+  )
 
   def _loop_cond(carry):
     _, next_indices, cumulative_copy_in = carry
     # Don't fetch more blocks than we have buffers.
-    within_limit = cumulative_copy_in < fetch_limit
+    within_limit = cumulative_copy_in < limit
     # Don't fetch past the end of the grid.
-    in_bounds = index_inbound(next_indices)
-    return predicate & within_limit & in_bounds
+    in_bounds = next_indices[0] < hi[0]
+    return within_limit & in_bounds
 
   def _loop_body(carry):
     current_indices, next_indices, cumulative_copy_in = carry
-    cur_indices_offset = add_offset(current_indices)
-    next_indices_offset = add_offset(next_indices)
-    block_indices = buffered_ref.compute_index(*cur_indices_offset)
-    next_block_indices = buffered_ref.compute_index(*next_indices_offset)
+    block_indices = buffered_ref.compute_index(*current_indices)
+    next_block_indices = buffered_ref.compute_index(*next_indices)
     will_change = _tuples_differ(block_indices, next_block_indices)
     pred = will_change
     if buffered_ref.prefetched_count > 0:
@@ -1190,11 +1163,11 @@ def fetch_with_lookahead(buffered_ref, src_ref,
     bref = buffered_ref.with_slot_index(copy_in_slot=cumulative_copy_in)
     @when(pred)
     def _start():
-      bref.copy_in(src_ref, next_indices_offset)
-    next_copy_in = cumulative_copy_in + as_uint32(will_change)
+      bref.copy_in(src_ref, next_indices)
+    next_copy_in = cumulative_copy_in + jnp.uint32(will_change)
     next_next_indices = increment_indices(next_indices)
     return next_indices, next_next_indices, next_copy_in
-  current_indices = buffered_ref.next_fetch_indices
+  current_indices = tuple(map(jnp.int32, buffered_ref.next_fetch_indices))
   next_fetch = increment_indices(current_indices)
   final_indices, _, final_copy_in_slot = lax.while_loop(
       _loop_cond, _loop_body,
@@ -1233,58 +1206,67 @@ def map_outputs(f, *args):
   return map_brefs(fmap, *args)
 
 
-def _filter_indices(
-    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...]
-) -> tuple[int | Array, ...]:
-  return tuple(
-      jnp.int32(0) if isinstance(g, int) and g == 1 else jnp.int32(i)
-      for i, g in zip(indices, grid, strict=True)
-  )
+def _grid_bounds(
+    grid: tuple[int | Array, ...], grid_offsets: tuple[int | Array, ...]
+) -> tuple[tuple[Array, ...], tuple[Array, ...]]:
+  lo = tuple(map(jnp.int32, grid_offsets))
+  hi = tuple(lo_i + g for lo_i, g in zip(lo, grid, strict=True))
+  return lo, hi
 
 
 def _next_index(
-    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...],
+    indices: tuple[Array, ...],
+    lo: tuple[Array, ...],
+    hi: tuple[Array, ...],
+    grid: tuple[int | Array, ...],
+    *,
     allow_overflow: bool = False,
-) -> tuple[int | Array, ...]:
-  """Increments the grid indices by one.
+) -> tuple[Array, ...]:
+  """Increments the grid indices by one within ``[lo, hi)``.
 
   Args:
-    indices: the current grid indices.
-    grid: the pallas grid.
+    indices: the current offset grid indices.
+    lo: inclusive lower bound for each grid position.
+    hi: exclusive upper bound for each grid position.
+    grid: the local pallas grid sizes.
     allow_overflow: whether to allow the indices to overflow the grid.
-      If False (default), indices will wrap around to zero after reaching the
-      maximum grid size. If True, the bounds on the first grid position
-      will be ignored.
+      If False (default), indices will wrap around to ``lo`` after reaching
+      ``hi``. If True, the bound on the first grid position will be ignored.
 
   Returns:
     The next grid indices.
   """
   out = []
   carry: bool | Array = True
-  for position, (i, g) in enumerate(
-      reversed(list(zip(indices, grid, strict=True)))):
-    inc = lax.select(carry, jnp.int32(i + 1), jnp.int32(i))
-    if allow_overflow and (position == len(grid) - 1):
-      carry = False
-    else:
-      carry = inc == g
-    out.append(lax.select(carry, jnp.int32(0), inc))
-  if allow_overflow:
-    return tuple(reversed(out))
-  else:
-    return _filter_indices(tuple(reversed(out)), grid)
+  for k in reversed(range(len(grid))):
+    overflow = allow_overflow and k == 0
+    if not overflow and isinstance(grid[k], int) and grid[k] == 1:
+      out.append(lo[k])
+      continue
+    i = indices[k]
+    inc = i + 1 if carry is True else lax.select(carry, i + 1, i)
+    carry = False if overflow else inc == hi[k]
+    out.append(inc if carry is False else lax.select(carry, lo[k], inc))
+  return tuple(reversed(out))
 
 
 def _prev_index(
-    indices: tuple[int | Array, ...], grid: tuple[int | Array, ...]
-) -> tuple[int | Array, ...]:
+    indices: tuple[Array, ...],
+    lo: tuple[Array, ...],
+    hi: tuple[Array, ...],
+    grid: tuple[int | Array, ...],
+) -> tuple[Array, ...]:
   out = []
   borrow: bool | Array = True
-  for i, g in reversed(list(zip(indices, grid, strict=True))):
-    dec = lax.select(borrow, jnp.int32(i - 1), jnp.int32(i))
-    borrow = dec == -1
-    out.append(lax.select(borrow, jnp.int32(g - 1), dec))
-  return _filter_indices(tuple(reversed(out)), grid)
+  for k in reversed(range(len(grid))):
+    if isinstance(grid[k], int) and grid[k] == 1:
+      out.append(lo[k])
+      continue
+    i = indices[k]
+    dec = i - 1 if borrow is True else lax.select(borrow, i - 1, i)
+    borrow = dec < lo[k]
+    out.append(lax.select(borrow, hi[k] - 1, dec))
+  return tuple(reversed(out))
 
 
 class Scheduler:
@@ -1293,9 +1275,10 @@ class Scheduler:
   def __init__(
       self,
       step: int | Array,
-      indices: tuple[int | Array, ...],
+      indices: tuple[Array, ...],
       grid: tuple[int | Array, ...],
-      grid_offsets: tuple[int | Array, ...],
+      lo: tuple[Array, ...],
+      hi: tuple[Array, ...],
       num_stages: int,
       trace_scopes=True,
       _explicit_indices: bool = False,
@@ -1304,16 +1287,18 @@ class Scheduler:
 
     Args:
       step: inner step number.
-      indices: current grid indices.
+      indices: current offset grid indices.
       grid: pallas grid for BufferedRefs.
-      grid_offsets: offsets for grid indices (used for megacore).
+      lo: inclusive lower bound for each grid position (used for megacore).
+      hi: exclusive upper bound for each grid position.
       num_stages: number of stages in the pipeline.
       trace_scopes: whether to use named_scope to trace blocks in the pipeline.
       _explicit_indices: whether the pipeline uses explicit indices.
     """
     self.step = step
     self.grid = grid
-    self.grid_offsets = grid_offsets
+    self.lo = lo
+    self.hi = hi
     self.num_stages = num_stages
     self.trace_scopes = trace_scopes
     self._explicit_indices = _explicit_indices
@@ -1325,14 +1310,12 @@ class Scheduler:
     self.first_step = step == 0
     self.last_step = step == self.num_steps - 1
 
-    self.add_offset = lambda x: tuple(
-        jnp.int32(i + j) for i, j in zip(x, grid_offsets, strict=True)
-    )
-
     # Derived grid indices for present, previous, and next steps.
-    self.indices = self.add_offset(indices)
-    next_indices = _next_index(indices, grid)
-    self.next_indices = self.add_offset(next_indices)
+    self.indices = tuple(
+        lo_i if isinstance(g, int) and g == 1 else i
+        for i, lo_i, g in zip(indices, lo, grid, strict=True)
+    )
+    self.next_indices = _next_index(self.indices, lo, hi, grid)
 
     # TODO(justinfu): Don't recompute these on each iteration.
     # fetch_indices/prev_indices store the grid indices indexed by the amount
@@ -1342,13 +1325,13 @@ class Scheduler:
     # meaningful once step >= k.
     self.fetch_indices = [self.indices, self.next_indices]
     self.prev_indices = [self.indices]
-    prev_indices = indices
-    fetch_indices = next_indices
     for _ in range(self.num_stages - 1):
-      prev_indices = _prev_index(prev_indices, grid)
-      fetch_indices = _next_index(fetch_indices, grid)
-      self.prev_indices.append(self.add_offset(prev_indices))
-      self.fetch_indices.append(self.add_offset(fetch_indices))
+      self.prev_indices.append(
+          _prev_index(self.prev_indices[-1], lo, hi, grid)
+      )
+      self.fetch_indices.append(
+          _next_index(self.fetch_indices[-1], lo, hi, grid)
+      )
     self._compute_index_cache = {}
 
   def _compute_index(self, buffered_ref, *indices):
@@ -1459,20 +1442,20 @@ class Scheduler:
       if buffered_ref.use_lookahead:
         if step == 0:
           # We always fetch the first block.
+          buffered_ref = buffered_ref.with_next_fetch(self.lo)
           predicate = self.first_step & in_bounds
           @when(predicate & (step >= buffered_ref.prefetched_count))
           def _start():
-            buffered_ref.copy_in(src_ref,
-              self.add_offset(buffered_ref.next_fetch_indices))
+            buffered_ref.copy_in(src_ref, self.lo)
           buffered_ref = buffered_ref.advance_copy_in_slot(predicate)
         else:
-          buffered_ref = fetch_with_lookahead(
+          buffered_ref = _fetch_with_lookahead(
               buffered_ref,
               src_ref,
+              self.lo,
+              self.hi,
               self.grid,
-              self.grid_offsets,
-              predicate=self.first_step & in_bounds,
-              max_num_fetches=1,
+              limit=buffered_ref.cumulative_copy_in + 1,
           )
       else:
         # Indirect indices cannot be compared as scalars; conservatively refetch.
@@ -1528,8 +1511,13 @@ class Scheduler:
       return buffered_ref
 
     if buffered_ref.use_lookahead:
-      buffered_ref = fetch_with_lookahead(
-          buffered_ref, src_ref, self.grid, self.grid_offsets, predicate=True
+      buffered_ref = _fetch_with_lookahead(
+          buffered_ref,
+          src_ref,
+          self.lo,
+          self.hi,
+          self.grid,
+          limit=buffered_ref.cumulative_wait_in + buffered_ref.in_buffer_count,
       )
     else:
       needs_copy_in = True
@@ -1736,6 +1724,7 @@ def _partition_grid(
     num_cores: int | None = None,
     core_id: Array | int | None = None,
 ) -> tuple[tuple[int | Array, ...], tuple[int | Array, ...]]:
+  grid = tuple(n if isinstance(n, int) else jnp.int32(n) for n in grid)
   assert not ((num_cores is None) ^ (core_id is None)), (
       "Either both num_cores and core_id should be provided, or neither.")
   if num_cores is None or core_id is None:
@@ -2024,12 +2013,15 @@ def _emit_pipeline(
               for b in alloc_brefs))
     )
 
+    lo, hi = _grid_bounds(grid, grid_offsets)
+
     def make_scheduler(step, indices):
       return Scheduler(
           step,
           indices,
           grid,
-          grid_offsets=grid_offsets,
+          lo=lo,
+          hi=hi,
           num_stages=max_buffer_count,
           trace_scopes=trace_scopes,
           _explicit_indices=_explicit_indices,
@@ -2037,7 +2029,6 @@ def _emit_pipeline(
 
     def loop_body(step, carry):
       unaliased_brefs, indices = carry
-      indices = _filter_indices(indices, grid)
       scheduler = make_scheduler(step, indices)
       with scheduler.grid_env():
         # prepare any local VMEM aliases
@@ -2050,10 +2041,7 @@ def _emit_pipeline(
         current_refs = map_brefs(lambda x: x.current_ref, brefs)
         with scheduler._named_scope("ep_run_kernel"):
           if _explicit_indices:
-            pipeline_step = PipelineStep(
-                tuple(jnp.asarray(i, jnp.int32) for i in scheduler.indices),
-                scheduler.step,
-            )
+            pipeline_step = PipelineStep(scheduler.indices, scheduler.step)
             body(pipeline_step, *current_refs, *scratches)
           else:
             body(*current_refs, *scratches)
@@ -2067,16 +2055,14 @@ def _emit_pipeline(
         # we will be returning TransformedRefs which are not valid
         # JAX types.
         brefs = map_brefs(scheduler.unalias_local_refs, brefs)
-      return brefs, _next_index(indices, grid)
+      return brefs, scheduler.next_indices
 
     if no_pipelining:
       # Debugging mode where all copies are synchronous.
-      initial_indices = (jnp.int32(0),) * len(grid)
       brefs = map_brefs(lambda bref: bref.initialize_slots(), allocations)
 
       def _loop_body(step, carry):
         brefs, indices = carry
-        indices = _filter_indices(indices, grid)
         scheduler = make_scheduler(step, indices)
         with scheduler.grid_env():
           # prepare any local VMEM aliases
@@ -2089,8 +2075,7 @@ def _emit_pipeline(
           with scheduler._named_scope("ep_run_kernel"):
             if _explicit_indices:
               pipeline_step = PipelineStep(
-                  tuple(jnp.asarray(i, jnp.int32) for i in scheduler.indices),
-                  jnp.asarray(scheduler.step, jnp.int32),
+                  scheduler.indices, jnp.asarray(scheduler.step, jnp.int32)
               )
               body(pipeline_step, *current_refs, *scratches)
             else:
@@ -2099,21 +2084,15 @@ def _emit_pipeline(
           copy_out = lambda bref, ref: sync_copy(bref, ref, scheduler.indices)
           map_outputs(copy_out, brefs, refs)
         brefs = map_brefs(scheduler.unalias_local_refs, brefs)
-        return brefs, _next_index(indices, grid)
+        return brefs, scheduler.next_indices
 
       with config.mutable_array_checks(False):
-        _fori_loop(
-            0,
-            num_steps,
-            _loop_body,
-            (brefs, initial_indices),
-        )
+        _fori_loop(0, num_steps, _loop_body, (brefs, lo))
     else:
       @when(num_steps > 0)
       def _():
         # pipeline prologue
-        initial_indices = (jnp.int32(0),) * len(grid)
-        scheduler = make_scheduler(0, initial_indices)
+        scheduler = make_scheduler(0, lo)
         brefs = map_brefs(lambda bref: bref.initialize_slots(), allocations)
         def _sync_copy_in(bref, ref):
           if (
@@ -2121,7 +2100,7 @@ def _emit_pipeline(
               and bref.window_ref is not None
               and bref.prefetched_count < 1
           ):
-            sync_copy(ref, bref, initial_indices)
+            sync_copy(ref, bref, lo)
 
         map_inputs(_sync_copy_in, brefs, refs)
         with scheduler.grid_env():
@@ -2135,15 +2114,13 @@ def _emit_pipeline(
 
         # pipeline loop
         with config.mutable_array_checks(False):
-          brefs, next_indices = _fori_loop(
-              0,
-              num_steps,
-              loop_body,
-              (brefs, initial_indices),
-          )
+          brefs, _ = _fori_loop(0, num_steps, loop_body, (brefs, lo))
 
         # pipeline epilogue
-        final_indices = _prev_index(next_indices, grid)
+        final_indices = tuple(
+            lo_i if isinstance(g, int) and g == 1 else hi_i - 1
+            for lo_i, hi_i, g in zip(lo, hi, grid, strict=True)
+        )
         scheduler = make_scheduler(num_steps - 1, final_indices)
         with scheduler.grid_env():
           for lag in range(scheduler.num_stages - 2, -1, -1):
@@ -2153,7 +2130,7 @@ def _emit_pipeline(
 
         def _sync_copy_out(bref, ref):
           if bref.is_trivial_windowing and bref.window_ref is not None:
-            sync_copy(bref, ref, initial_indices)
+            sync_copy(bref, ref, lo)
 
         map_outputs(_sync_copy_out, brefs, refs)
 
