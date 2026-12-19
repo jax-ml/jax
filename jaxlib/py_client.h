@@ -249,8 +249,9 @@ class PyClient {
 
   // `CreateHloOutputCallback` creates an XLA HLO output callback capsule from a
   // Python callable `callable`. `callable` receives as arguments the replica
-  // ID, partition ID, and a list of NumPy arrays (or None for missing operands)
-  // corresponding to the reconstructed operands of the HLO output callback.
+  // ID, partition ID, and a list of read-only NumPy arrays (or None for
+  // missing operands) corresponding to the reconstructed operands of the HLO
+  // output callback, and may be invoked concurrently from runtime threads.
   // It returns the host callback as an opaque capsule object whose reference
   // will keep the Python callable alive. The host callback can be passed to
   // `PyClient::CompileAndLoad` or `PyClient::DeserializeExecutable` via the

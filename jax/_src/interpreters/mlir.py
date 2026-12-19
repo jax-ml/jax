@@ -2232,7 +2232,13 @@ def jaxpr_subcomp(
     eqn_name_stack = name_stack + eqn.source_info.name_stack
     traceback = (eqn.source_info.traceback or xc.Traceback()) + outer_traceback
 
-    can_cache_lowering = (eqn.primitive not in _uncacheable_primitives)
+    can_cache_lowering = (
+        eqn.primitive not in _uncacheable_primitives
+        and (
+            not eqn.effects
+            or not effects_lib.non_cacheable_effects.filter_in(eqn.effects)
+        )
+    )
     avals_in = tuple(v.aval for v in eqn.invars)
 
     if can_cache_lowering:
@@ -2772,7 +2778,16 @@ def _lower_jaxpr_to_fun_cached(
     num_const_args: int, effects, in_avals, out_avals, arg_names=None,
     result_names=None, detached=False):
   assert num_const_args + len(call_jaxpr.in_avals) == len(in_avals)
-  if arg_names is result_names is None:
+  is_cacheable = (
+      arg_names is result_names is None
+      and (
+          not call_jaxpr.effects
+          or not effects_lib.non_cacheable_effects.filter_in(
+              call_jaxpr.effects
+          )
+      )
+  )
+  if is_cacheable:
     # Cacheable.
     key = (fn_name, call_jaxpr, tuple(effects), tuple(ctx.platforms), detached)
     try:
