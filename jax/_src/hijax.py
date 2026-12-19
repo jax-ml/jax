@@ -600,6 +600,7 @@ def _call_hi_primitive_linearized_transpose(
         f"backward-pass log entries, got {type(log).__name__}")
   return log
 ad.fancy_transposes[call_hi_primitive_linearized_p] = _call_hi_primitive_linearized_transpose
+ad.vjp_nodes.add(call_hi_primitive_linearized_p)
 
 def _call_hi_primitive_linearized_prettyprint(eqn, context, settings):
   params = dict(nz_in_flat=eqn.params['nz_in_flat'],

@@ -340,7 +340,7 @@ def backward_pass3(
         env[v] = RefAccum(v.aval.to_ct_aval())
       else:
         assert False
-    elif (isinstance(eqn.primitive, VJPNode) or
+    elif (eqn.primitive in vjp_nodes or
           any(isinstance(read(x), GradAccum) for x in eqn.invars)):
       for v in eqn.outvars:
         env[v] = ValAccum(v.aval.to_ct_aval())
@@ -1160,9 +1160,12 @@ class VJPNode(core.Primitive):
   def is_high(self, *avals, **params):
     return self.prim.is_high(*avals, **params)
 
+vjp_nodes: set[core.Primitive] = set()
+
 @functools.cache
 def vjp_node(prim):
   node = VJPNode(prim)
+  vjp_nodes.add(node)
   for rules in (fancy_transposes, primitive_transposes, core.custom_typechecks):
     if prim in rules:
       rules[node] = rules[prim]
