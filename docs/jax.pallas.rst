@@ -71,7 +71,6 @@ Functions
   multiple_of
   run_scoped
   run_state
-  select_ref
   when
   with_scoped
 

@@ -2026,6 +2026,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     expected = jnp.arange(nrows)[:, None] + jnp.arange(ncols)[None, :]
     np.testing.assert_array_equal(y, expected)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref(self):
     num_refs = 4
     @partial(
@@ -2049,6 +2052,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(*xs)
     np.testing.assert_array_equal(y, x)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_smem_index(self):
     @partial(
         pl.pallas_call,
@@ -2072,6 +2078,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(idx, x0, x1)
     np.testing.assert_allclose(y, [x0, x1][idx][0:8])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_nested(self):
     num_refs = 4
     @partial(
@@ -2107,6 +2116,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       ("annotate", lambda r: pltpu.annotate(r.at[8:], no_hazard=True),
        pltpu.VMEM),
       ("memory_space_cast", lambda r: r.at[8:].memory_space_cast(pltpu.HBM)))
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_transformed(
       self, transform, mem_space=pltpu.HBM, cols=128):
     @partial(
@@ -2127,6 +2139,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       out = kernel(jnp.int32(idx), x0, x1)
       np.testing.assert_array_equal(out[:, :cols], x[8:])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_nested_imbalanced(self):
     @partial(
         pl.pallas_call,
@@ -2145,6 +2160,9 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       out = kernel(jnp.int32(i), jnp.int32(j), a, b, c)
       np.testing.assert_array_equal(out, expected[8:])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_dst(self):
     num_refs = 4
 

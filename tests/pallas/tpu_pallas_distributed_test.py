@@ -686,6 +686,9 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
     )(x)
     np.testing.assert_allclose(y, x + 1)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_remote_dma(self):
     """Tests select_ref with async_remote_copy for a collective permute."""
     num_refs = 4
@@ -751,6 +754,9 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
     expected = jnp.concatenate([x[8 * num_refs :], x[: 8 * num_refs]])
     np.testing.assert_array_equal(y, expected)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_smem_index_remote_dma(self):
     """Tests select_ref with an SMEM scalar index and async_remote_copy."""
 

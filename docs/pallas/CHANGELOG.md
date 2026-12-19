@@ -18,6 +18,11 @@ Remember to align the itemized text with the first line of an item within a list
   * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to {class}`jax.pallas.RefUnion`
     (currently supported by the Mosaic GPU and TPU backends).
 
+* Deprecations
+
+  * {func}`jax.pallas.select_ref` is deprecated; use {func}`jax.lax.cond` or
+    {func}`jax.lax.switch` instead.
+
 ### TPU
 
 * New features

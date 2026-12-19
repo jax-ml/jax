@@ -3333,6 +3333,9 @@ class VectorSubcoreTest(PallasSCTest):
     got = jax.block_until_ready(kernel(x))
     np.testing.assert_array_equal(got, 2.0 * x)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref(self):
     num_refs = 4
 
