@@ -36,6 +36,7 @@ import numpy as np
 import scipy.stats
 
 config.parse_flags_with_absl()
+jtu.request_cpu_devices(4)
 
 def _check_cudnn_backend(fn, *args, **kwargs):
   lowered = jax.jit(fn).lower(*args, **kwargs)
@@ -130,6 +131,25 @@ class NNFunctionsTest(jtu.JaxTestCase):
     self.assertArraysAllClose(
         out, out_ref.astype(dtype), **kwargs
     )
+
+  @parameterized.product(contract=[64, 96, 256])
+  def testScaledMatmulShardedContract(self, contract):
+    # With 4 shards along K, the 2 and 3 scale blocks of contract=64 and 96
+    # can't be split evenly, while the 8 blocks of contract=256 can.
+    if not jtu.test_device_matches(["gpu", "cpu"]):
+      raise unittest.SkipTest("Test requires GPU or CPU.")
+    if jtu.is_device_cuda() and not jtu.is_cuda_compute_capability_at_least("10.0"):
+      raise unittest.SkipTest("Needs compute capability 10.0 or higher.")
+    configs = create_mx_configs("mxfp8")
+    a, b, a_q, b_q, a_scales, b_scales = _generate_quantized_tensors(
+        2, 16, contract, 32, configs,
+    )
+    mesh = jtu.create_mesh((4,), ("k",))
+    sharding = jax.NamedSharding(mesh, jax.P(None, None, "k"))
+    a_q, b_q = jax.device_put((a_q, b_q), sharding)
+    out = jax.jit(nn.scaled_matmul)(a_q, b_q, a_scales, b_scales)
+    out_ref = jnp.matmul(a, jnp.transpose(b, (0, 2, 1)))
+    self.assertArraysAllClose(out, out_ref, rtol=1e-3, atol=1e-3)
 
   @parameterized.product(
       mode=["mxfp8", "mxfp4"],
