@@ -635,6 +635,40 @@ class GetBackendTest(jtu.JaxTestCase):
     mock_get_client.assert_called_once()
     self.assertEqual(mock_get_client.call_args.args[0], "grpc://localhost:1234")
 
+  def test_tpu_plugin_callbacks(self):
+    dummy_c_api = object()
+    dummy_client = self._DummyBackend("tpu", device_count=4)
+    seen_before = []
+    seen_after = []
+
+    self._register_factory("tpu", 300)
+    with (
+        mock.patch.object(xb, "_plugins_registered", True),
+        mock.patch.object(xb, "_plugin_callbacks", []),
+        mock.patch.object(
+            _jax, "pjrt_plugin_loaded", side_effect=[False, True]
+        ),
+        mock.patch.object(_jax, "pjrt_plugin_initialized", return_value=True),
+        mock.patch.object(
+            xc, "load_pjrt_plugin_dynamically", return_value=dummy_c_api
+        ),
+        mock.patch.object(_profiler, "register_plugin_profiler") as mock_prof,
+        mock.patch.object(
+            _jax, "get_c_api_client", return_value=dummy_client
+        ),
+    ):
+      xb.register_plugin_callbacks(lambda c_api: seen_before.append(c_api))
+      self.assertEqual(seen_before, [])
+
+      client = xb.make_tpu_client("libtpu.so")
+      self.assertIs(client, dummy_client)
+      mock_prof.assert_called_once_with(dummy_c_api)
+      self.assertEqual(seen_before, [dummy_c_api])
+      self.assertIs(xb._backend_factories["tpu"].c_api, dummy_c_api)
+
+      xb.register_plugin_callbacks(lambda c_api: seen_after.append(c_api))
+      self.assertEqual(seen_after, [dummy_c_api])
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
