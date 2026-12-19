@@ -669,7 +669,7 @@ def _dma_start_lowering_rule(
       tree, ctx.avals_in
   )
 
-  src_ref, dst_ref, indirect_offsets, _ = _prepare_dma_refs(
+  src_ref, dst_ref, indirect_offsets, is_scatter = _prepare_dma_refs(
       src_ref,
       dst_ref,
       src_aval,
@@ -757,14 +757,25 @@ def _dma_start_lowering_rule(
   sem, _ = _transform_ref(
       sem, sem_aval, sem_aval.shape, kernel_type=ctx.lowering_context.kernel_type
   )
-  tpu.enqueue_indirect_dma(
-      src_ref,
-      dst_ref,
-      indirect_offsets.values,
-      sem,
-      add=add,
-      offset_filter=offset_filter,
-  )
+  if xla_version < 100:
+    cast(Any, tpu.enqueue_indirect_dma)(
+        src_ref,
+        dst_ref,
+        indirect_offsets.values,
+        sem,
+        add=add,
+        offset_filter=offset_filter,
+    )
+  else:
+    cast(Any, tpu.enqueue_indirect_dma)(
+        src_ref,
+        dst_ref,
+        indirect_offsets.values,
+        source_semaphore=sem if is_scatter else None,
+        target_semaphore=None if is_scatter else sem,
+        add=add,
+        offset_filter=offset_filter,
+    )
   return []
 
 
@@ -870,7 +881,16 @@ def _dma_wait_lowering_rule(
   sem, _ = _transform_ref(
       sem, sem_aval, sem_aval.shape, kernel_type=ctx.lowering_context.kernel_type
   )
-  tpu.wait_indirect_dma(sem, src_ref, dst_ref)
+  if xla_version < 100:
+    cast(Any, tpu.wait_indirect_dma)(sem, src_ref, dst_ref)
+  else:
+    cast(Any, tpu.wait_indirect_dma)(
+        src_ref,
+        dst_ref,
+        not is_scatter,
+        source_semaphore=sem if is_scatter else None,
+        target_semaphore=None if is_scatter else sem,
+    )
   return []
 
 
