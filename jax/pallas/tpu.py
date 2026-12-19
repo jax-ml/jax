@@ -54,6 +54,7 @@ from jax._src.pallas.mosaic.primitives import load as load
 from jax._src.pallas.mosaic.primitives import make_async_copy as make_async_copy
 from jax._src.pallas.mosaic.primitives import make_async_remote_copy as make_async_remote_copy
 from jax._src.pallas.mosaic.primitives import matmul_acc_lhs as matmul_acc_lhs
+from jax._src.pallas.mosaic.primitives import matmul_done_with_rhs as matmul_done_with_rhs
 from jax._src.pallas.mosaic.primitives import matmul_lhs_fifo as matmul_lhs_fifo
 from jax._src.pallas.mosaic.primitives import matmul_pop as matmul_pop
 from jax._src.pallas.mosaic.primitives import matmul_pop_fifo as matmul_pop_fifo
