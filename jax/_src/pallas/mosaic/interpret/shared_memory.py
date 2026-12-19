@@ -114,12 +114,18 @@ class Semaphore:
     """Signal the semaphore on `(device_id, core_id)` by `inc`.
 
     Args:
-      inc: A positive integer.  The amount by which to increment the semaphore
-        on the target device.
+      inc: A non-negative integer.  The amount by which to increment the
+        semaphore on the target device.
       global_core_id: The ID of the target core.
       clock: The vector clock of the signaling device at the time of the signal.
       logging_info: Information about the source of the signal.
     """
+    if inc == 0:
+      return
+    if inc < 0:
+      raise ValueError(
+          f"Semaphore signal increment must be non-negative, got {inc}"
+      )
     global_core_id = int(global_core_id)
     with self.cv:
       self.count_by_core[global_core_id] += inc
