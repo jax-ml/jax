@@ -1891,6 +1891,17 @@ effects.control_flow_allowed_effects.add_type(CommsEffect)
 effects.remat_allowed_effects.add_type(CommsEffect)
 effects.custom_derivatives_allowed_effects.add_type(CommsEffect)
 
+# Attached to pallas_calls that must not be removed even if their outputs are
+# unused, so that enclosing calls (e.g. a jit) are not DCE'd either.
+class SideEffect(effects.Effect):
+  pass
+
+side_effect = SideEffect()
+effects.lowerable_effects.add_type(SideEffect)
+effects.control_flow_allowed_effects.add_type(SideEffect)
+effects.remat_allowed_effects.add_type(SideEffect)
+effects.custom_derivatives_allowed_effects.add_type(SideEffect)
+
 kernel_local_effects: effects.EffectTypeSet = effects.EffectTypeSet()
 kernel_local_effects.add_type(jax_core.InternalMutableArrayEffect)
 kernel_local_effects.add_type(checkify.ErrorEffect)

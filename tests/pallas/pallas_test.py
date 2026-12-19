@@ -973,6 +973,23 @@ class PallasCallDCETest(jtu.JaxTestCase):
         self.assertEqual(self.num_pallas_calls_after_dce(f, x), expected)
 
   @parameterized.parameters([False, True])
+  def test_has_side_effects_kept_in_nested_jit(self, nested):
+    if not pltpu:
+      self.skipTest("Pallas TPU is not available")
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+    def check(x):
+      return pl.pallas_call(
+          kernel, out_shape=x,
+          compiler_params=pltpu.CompilerParams(has_side_effects=True))(x)
+    def f(x):
+      (jax.jit(check) if nested else check)(x)
+      return x * 2
+    text = jax.jit(f).trace(x).lower(lowering_platforms=("tpu",)).as_text()
+    self.assertEqual(text.count("tpu_custom_call"), 1)
+
+  @parameterized.parameters([False, True])
   def test_dce_closed_over_ref(self, read_ref):
     def f(x):
       r = jax.new_ref(jnp.zeros_like(x))
