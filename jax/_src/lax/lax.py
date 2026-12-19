@@ -1845,17 +1845,20 @@ def convert_element_type(operand: ArrayLike,
 
 
 def _clamp_and_cast_index(x: ArrayLike, dtype: DTypeLike) -> Array:
-  """Casts `x` to `dtype`, clamping unsigned values that exceed `dtype`'s max."""
+  """Casts `x` to `dtype`, clamping values outside of `dtype`'s range."""
   x_dtype = dtypes.dtype(x)
-  if (
-      dtypes.issubdtype(x_dtype, np.unsignedinteger)
-      and dtypes.iinfo(x_dtype).max > dtypes.iinfo(dtype).max
-  ):
-    max_val = dtypes.iinfo(dtype).max
-    if isinstance(x, (int, np.integer)):
-      x = _min(int(x), max_val)
-    else:
-      x = min(x, _const(x, max_val))
+  if dtypes.issubdtype(x_dtype, np.integer):
+    x_info, info = dtypes.iinfo(x_dtype), dtypes.iinfo(dtype)
+    if x_info.max > info.max:
+      if isinstance(x, (int, np.integer)):
+        x = _min(int(x), info.max)
+      else:
+        x = min(x, _const(x, info.max))
+    if x_info.min < info.min:
+      if isinstance(x, (int, np.integer)):
+        x = _max(int(x), info.min)
+      else:
+        x = max(x, _const(x, info.min))
   return convert_element_type(x, dtype)
 
 def _convert_element_type(
