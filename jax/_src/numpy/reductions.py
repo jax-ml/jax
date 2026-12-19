@@ -2900,7 +2900,18 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
     pred = lax.le(high_weight, lax._const(high_weight, 0.5))
     result = lax.select(pred, low_value, high_value)
   elif method == "midpoint":
-    result = lax.mul(lax.add(low_value, high_value), lax._const(low_value, 0.5))
+    half = lax._const(low_value, 0.5)
+    result = lax.mul(lax.add(low_value, high_value), half)
+    # low + high can overflow when both are large and finite, even when they
+    # are equal. Their difference cannot, since they then share a sign.
+    # (XLA rewrites low * 0.5 + high * 0.5 back into (low + high) * 0.5.)
+    overflowed = lax.bitwise_and(
+        lax.bitwise_and(lax.is_finite(low_value), lax.is_finite(high_value)),
+        lax.bitwise_not(lax.is_finite(result)))
+    result = lax.select(
+        overflowed,
+        lax.add(low_value, lax.mul(lax.sub(high_value, low_value), half)),
+        result)
   elif method == "inverted_cdf":
     if weights is None:
       weights = lax.full_like(a, 1.0)
