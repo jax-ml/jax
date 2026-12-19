@@ -2883,6 +2883,22 @@ class ShardMapTest(jtu.JaxTestCase):
     shard_map(lambda k: jax.random.normal(k[0], (1,)),
               mesh=mesh, in_specs=P('i'), out_specs=P('i'))(keys)  # don't crash
 
+  def test_rng_bit_generator_vma(self):
+    # https://github.com/jax-ml/jax/issues/43650
+    mesh = jtu.create_mesh((4,), ('i',))
+    keys = jnp.arange(16, dtype=jnp.uint32).reshape(4, 4)
+
+    def f(key):
+      new_key, bits = lax.rng_bit_generator(key, (2,), dtype=jnp.uint32)
+      self.assertEqual(jax.typeof(bits).mat.varying,
+                       jax.typeof(new_key).mat.varying)
+      return bits
+
+    with self.assertRaisesRegex(ValueError, 'out_specs'):
+      shard_map(lambda k: f(k[0]), mesh=mesh, in_specs=P('i'),
+                out_specs=P())(keys)
+    shard_map(f, mesh=mesh, in_specs=P(), out_specs=P())(keys[0])  # don't crash
+
   def test_erf_rules(self):
     mesh = jtu.create_mesh((4,), ('i',))
     x = jnp.arange(16.)
