@@ -443,7 +443,8 @@ class ExecuteReplicated:
     if self.mut:
       args = [*args, *self.mut.in_mut]
     input_bufs = self.in_handler(args)
-    with profiler.PGLEProfiler.trace(self.pgle_profiler, self.pgle_barrier):
+    with profiler.PGLEProfiler.trace(
+        self.pgle_profiler, self.pgle_barrier) as wait_for_run:
       if (self.ordered_effects or self.has_unordered_effects
           or self.has_host_callbacks):
         input_bufs = self._add_tokens_to_inputs(input_bufs)
@@ -463,8 +464,7 @@ class ExecuteReplicated:
         handlers = [h.pre_wrap(special_check) for h in handlers]
       out = results.consume_with_handlers(handlers)
 
-      if (self.pgle_profiler is not None and self.pgle_profiler.is_running()
-          and len(out) > 0):
+      if wait_for_run and len(out) > 0:
         out[0].block_until_ready()
 
     if self.mut is None:

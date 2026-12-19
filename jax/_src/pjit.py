@@ -1187,7 +1187,8 @@ def _pjit_call_impl_python(
     if pgle_profiler is None:
       pgle_profiler = profiler.PGLEProfiler(
           config.pgle_profiling_runs.value,
-          config.pgle_aggregation_percentile.value)
+          config.pgle_aggregation_percentile.value,
+          num_warmup_runs=profiler.PGLE_WARMUP_RUNS)
       _pgle_profiler_dict[compilation_target_key] = pgle_profiler
 
     # The method below will return FDO profile when module was profiled
