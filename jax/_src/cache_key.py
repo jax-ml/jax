@@ -181,6 +181,38 @@ def _remove_custom_partitioning_callbacks(m: ir.Module):
   return m
 
 
+_XLA_DEBUG_LOCATIONS_ATTR = "xla.debug_locations"
+
+
+def _has_fused_debug_locations(loc: ir.Location) -> bool:
+  """Returns whether `loc` carries non-empty `xla.debug_locations` metadata."""
+  worklist: list[ir.Location] = [loc]
+  visited: set[ir.Attribute] = set()
+  while worklist:
+    cur = worklist.pop()
+    cur_attr = cur.attr
+    if cur_attr in visited:
+      continue
+    visited.add(cur_attr)
+    if isinstance(cur, ir.FusedLoc):
+      metadata = cur.metadata
+      if (
+          metadata is not None
+          and metadata.typeid == ir.DictAttr.static_typeid
+      ):
+        metadata_dict = ir.DictAttr(metadata)
+        if _XLA_DEBUG_LOCATIONS_ATTR in metadata_dict:
+          debug_locs = metadata_dict[_XLA_DEBUG_LOCATIONS_ATTR]
+          if isinstance(debug_locs, ir.StringAttr) and debug_locs.value:
+            return True
+      worklist.extend(type_cast(list[ir.Location], cur.locations))
+    elif isinstance(cur, ir.NameLoc):
+      worklist.append(cur.child_loc)
+    elif isinstance(cur, ir.CallSiteLoc):
+      worklist.append(cur.callee)
+  return False
+
+
 def _strip_mosaic_debug_info(m: ir.Module) -> None:
   """Strips debug info from Mosaic kernel config in tpu_custom_call ops."""
   try:
@@ -196,7 +228,14 @@ def _strip_mosaic_debug_info(m: ir.Module) -> None:
         != ir.StringAttr.get("tpu_custom_call")
     ):
       return ir.WalkResult.ADVANCE
-    bc = json.loads(ir.StringAttr(op.attributes["backend_config"]).value)
+    raw_bc = ir.StringAttr(op.attributes["backend_config"]).value
+    if "debug_locations" not in raw_bc and _has_fused_debug_locations(
+        op.location
+    ):
+      # Unzipped `debug_locations` are carried in `FusedLoc` metadata and will
+      # be removed by the subsequent `builtin.module(strip-debuginfo)` pass.
+      return ir.WalkResult.ADVANCE
+    bc = json.loads(raw_bc)
     custom_call_config = bc["custom_call_config"]
     if "debug_locations" in custom_call_config:
       # We can safely remove debug locations since the module here is a clone of
@@ -206,9 +245,11 @@ def _strip_mosaic_debug_info(m: ir.Module) -> None:
           json.dumps(bc, separators=(",", ":"))
       )
       return ir.WalkResult.ADVANCE
+    if "debug_locations" in raw_bc and _has_fused_debug_locations(op.location):
+      return ir.WalkResult.ADVANCE
 
-    # Fallback for when debug_locations are still embedded in the kernel bytecode
-    # (e.g. when jax_mosaic_unzip_debug_locations is disabled).
+    # Fallback for when debug_locations are still embedded in the kernel
+    # bytecode (e.g. non-unzipped paths or legacy modules).
     body = custom_call_config["body"]
     ctx = m.context
     tpu.register_dialect(ctx)
@@ -247,11 +288,13 @@ def _canonicalize_ir(
 ) -> bytes:
   with m_original.context:
     m = type_cast(ir.Module, m_original.operation.clone(ip=False))
+    # Run before `strip-debuginfo` so `_strip_mosaic_debug_info` can inspect
+    # `FusedLoc` `xla.debug_locations` metadata on `tpu_custom_call` ops.
+    _strip_mosaic_debug_info(m)
     passes = pm.PassManager.parse(
         "builtin.module(strip-debuginfo)"
     )
     passes.run(m.operation)
-    _strip_mosaic_debug_info(m)
     return _serialize_ir(m, ignore_custom_partitioning)
 
 

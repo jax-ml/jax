@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+from collections.abc import Mapping
 import hashlib
+import io
+import json
 import os
 import re
 import sys
-import unittest
 from typing import cast as type_cast
-
-import numpy as np
+import unittest
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -31,12 +34,14 @@ from jax._src import compiler
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src import xla_bridge
+from jax._src.custom_partitioning import custom_partitioning
+from jax._src.interpreters import mlir as jax_mlir
 from jax._src.lib import xla_client
 from jax._src.lib.mlir import ir
 from jax._src.mesh import Mesh
 from jax._src.partition_spec import PartitionSpec as P
 from jax._src.sharding_impls import NamedSharding
-from jax._src.custom_partitioning import custom_partitioning
+import numpy as np
 
 
 config.parse_flags_with_absl()
@@ -481,6 +486,313 @@ class CacheKeyTest(jtu.JaxTestCase):
         " --noxla_tpu_sdc_checker_no_logging_if_callbacks_are_present"
     )
     self.assertEqual(base, with_excluded)
+
+  def _make_kernel_body_b64(self, source_file: str, line: int) -> str:
+    ctx = jax_mlir.make_ir_context()
+    with ctx:
+      kernel_mlir = f"""
+      module {{
+        func.func @kernel(%arg0: tensor<8xf32> loc("{source_file}":{line}:1)) -> tensor<8xf32> {{
+          %0 = stablehlo.add %arg0, %arg0 : tensor<8xf32> loc("{source_file}":{line + 1}:3)
+          return %0 : tensor<8xf32> loc("{source_file}":{line + 2}:3)
+        }}
+      }}
+      """
+      kernel = ir.Module.parse(kernel_mlir, context=ctx)
+      out = io.BytesIO()
+      kernel.operation.write_bytecode(out)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+  def _make_tpu_custom_call_module(
+      self, backend_config: Mapping[str, object], op_loc: str, arg_loc: str
+  ) -> tuple[ir.Context, ir.Module]:
+    escaped_bc = json.dumps(backend_config, separators=(",", ":")).replace(
+        '"', '\\"'
+    )
+    mlir_text = f"""
+    module @test_mod {{
+      func.func @main(%arg0: tensor<8xf32> {arg_loc}) -> tensor<8xf32> {{
+        %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {{
+          backend_config = "{escaped_bc}"
+        }} : (tensor<8xf32>) -> tensor<8xf32> {op_loc}
+        return %0 : tensor<8xf32>
+      }}
+    }}
+    """
+    ctx = jax_mlir.make_ir_context()
+    return ctx, ir.Module.parse(mlir_text, context=ctx)
+
+  @parameterized.named_parameters(
+      (
+          "direct_fused",
+          'loc(fused<{{xla.debug_locations = "{payload}"}}>["{file}":2:1])',
+      ),
+      (
+          "name_loc_wrapped",
+          (
+              'loc("pallas_call:"("jit(f)/k"(fused<{{xla.debug_locations ='
+              ' "{payload}"}}>["{file}":2:1])))'
+          ),
+      ),
+      (
+          "callsite_callee",
+          (
+              'loc(callsite(fused<{{xla.debug_locations = "{payload}"}}>'
+              '["{file}":2:1] at "{file}":1:1))'
+          ),
+      ),
+      (
+          "nested_fused_with_non_dict_metadata",
+          (
+              'loc(fused<"outer_tag">[fused<{{xla.debug_locations ='
+              ' "{payload}"}}>["{file}":2:1], "{file}":3:1])'
+          ),
+      ),
+      (
+          "nested_fused_without_metadata",
+          (
+              'loc(fused[fused<{{xla.debug_locations = "{payload}"}}>'
+              '["{file}":2:1], "{file}":3:1])'
+          ),
+      ),
+  )
+  @jtu.thread_unsafe_test()  # patches `json.loads` and `ir.Module.parse`
+  def test_canonicalize_ir_fused_loc_fast_path(self, loc_template: str):
+    bc = {"custom_call_config": {"body": "same"}}
+    ctx_a, mod_a = self._make_tpu_custom_call_module(
+        bc,
+        loc_template.format(payload="payload_a", file="dir_a/k.py"),
+        'loc("dir_a/k.py":1:1)',
+    )
+    ctx_b, mod_b = self._make_tpu_custom_call_module(
+        bc,
+        loc_template.format(payload="payload_b", file="dir_b/k.py"),
+        'loc("dir_b/k.py":1:1)',
+    )
+    devices = xla_client.DeviceList((jax.local_devices()[0],))
+    compile_options = compiler.get_compile_options(
+        num_replicas=1, num_partitions=1
+    )
+    backend = xla_bridge.get_backend()
+    with ctx_a, ctx_b:
+      self.assertNotEqual(
+          cache_key._serialize_ir(mod_a, False),
+          cache_key._serialize_ir(mod_b, False),
+      )
+      with (
+          mock.patch.object(
+              json, "loads", side_effect=AssertionError("unexpected json.loads")
+          ),
+          mock.patch.object(
+              ir.Module,
+              "parse",
+              side_effect=AssertionError("unexpected body parse"),
+          ),
+      ):
+        canon_a = cache_key._canonicalize_ir(mod_a, False)
+        canon_b = cache_key._canonicalize_ir(mod_b, False)
+        key_a = cache_key.get(mod_a, devices, compile_options, backend)
+        key_b = cache_key.get(mod_b, devices, compile_options, backend)
+      self.assertEqual(canon_a, canon_b)
+      self.assertEqual(key_a, key_b)
+      self.assertNotIn(b"payload_a", canon_a)
+      self.assertNotIn(b"dir_a/k.py", canon_a)
+
+  @parameterized.named_parameters(
+      ("file_line_col_loc", 'loc("{file}":2:1)'),
+      (
+          "callsite_caller_only_fused",
+          (
+              'loc(callsite("{file}":2:1 at fused<{{xla.debug_locations ='
+              ' "caller_only"}}>["{file}":1:1]))'
+          ),
+      ),
+      (
+          "empty_fused_debug_locations",
+          'loc(fused<{{xla.debug_locations = ""}}>["{file}":2:1])',
+      ),
+      (
+          "non_string_fused_debug_locations",
+          'loc(fused<{{xla.debug_locations = 42 : i32}}>["{file}":2:1])',
+      ),
+      (
+          "non_dict_fused_metadata",
+          'loc(fused<"non_dict">["{file}":2:1])',
+      ),
+  )
+  @jtu.thread_unsafe_test()  # mutates config flag
+  def test_canonicalize_ir_non_unzipped_strips_body_even_when_flag_enabled(
+      self, loc_template: str
+  ):
+    body_a = self._make_kernel_body_b64("dir_a/kernel.py", 10)
+    body_b = self._make_kernel_body_b64("dir_b/kernel.py", 42)
+    self.assertNotEqual(body_a, body_b)
+
+    ctx_a, mod_a = self._make_tpu_custom_call_module(
+        {"custom_call_config": {"body": body_a}},
+        loc_template.format(file="dir_a/caller.py"),
+        'loc("dir_a/caller.py":1:1)',
+    )
+    ctx_b, mod_b = self._make_tpu_custom_call_module(
+        {"custom_call_config": {"body": body_b}},
+        loc_template.format(file="dir_b/caller.py"),
+        'loc("dir_b/caller.py":1:1)',
+    )
+    with ctx_a, ctx_b, config.jax_mosaic_unzip_debug_locations(True):
+      canon_a = cache_key._canonicalize_ir(mod_a, False)
+      canon_b = cache_key._canonicalize_ir(mod_b, False)
+      self.assertEqual(canon_a, canon_b)
+      self.assertNotIn(body_a.encode("ascii"), canon_a)
+      self.assertNotIn(body_b.encode("ascii"), canon_b)
+      self.assertNotIn(b"dir_a/caller.py", canon_a)
+
+  @jtu.thread_unsafe_test()  # patches `json.loads` and `ir.Module.parse`
+  def test_canonicalize_ir_mixed_legacy_and_fused_ops(self):
+    def make_mixed_module(legacy_locs: str, fused_locs: str):
+      mlir_text = f"""
+      module @mixed_mod {{
+        func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {{
+          %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {{
+            backend_config = "{{\\"custom_call_config\\":{{\\"body\\":\\"same\\",\\"debug_locations\\":\\"{legacy_locs}\\"}}}}"
+          }} : (tensor<8xf32>) -> tensor<8xf32>
+          %1 = stablehlo.custom_call @tpu_custom_call(%0) {{
+            backend_config = "{{\\"custom_call_config\\":{{\\"body\\":\\"same\\"}}}}"
+          }} : (tensor<8xf32>) -> tensor<8xf32> loc(callsite(fused<{{xla.debug_locations = "{fused_locs}"}}>["a.py":2:1] at "caller.py":1:1))
+          return %1 : tensor<8xf32>
+        }}
+      }}
+      """
+      ctx = jax_mlir.make_ir_context()
+      return ctx, ir.Module.parse(mlir_text, context=ctx)
+
+    ctx_m1, mod_m1 = make_mixed_module("legacy_a", "fused_a")
+    ctx_m2, mod_m2 = make_mixed_module("legacy_b", "fused_b")
+    with ctx_m1, ctx_m2:
+      with (
+          mock.patch.object(json, "loads", wraps=json.loads) as loads_mock,
+          mock.patch.object(
+              ir.Module,
+              "parse",
+              side_effect=AssertionError("unexpected body parse"),
+          ),
+      ):
+        canon_m1 = cache_key._canonicalize_ir(mod_m1, False)
+        canon_m2 = cache_key._canonicalize_ir(mod_m2, False)
+      self.assertEqual(canon_m1, canon_m2)
+      self.assertNotIn(b"legacy_a", canon_m1)
+      self.assertNotIn(b"fused_a", canon_m1)
+      self.assertEqual(loads_mock.call_count, 2)
+
+  @jtu.thread_unsafe_test()  # patches `json.loads` and `ir.Module.parse`
+  def test_canonicalize_ir_fused_loc_with_unrelated_debug_locations_substring(
+      self,
+  ):
+    bc = {
+        "custom_call_config": {"body": "same"},
+        "unrelated_metadata": "contains debug_locations substring",
+    }
+    ctx_a, mod_a = self._make_tpu_custom_call_module(
+        bc,
+        'loc(fused<{xla.debug_locations = "payload_a"}>["dir_a/k.py":2:1])',
+        'loc("dir_a/k.py":1:1)',
+    )
+    ctx_b, mod_b = self._make_tpu_custom_call_module(
+        bc,
+        'loc(fused<{xla.debug_locations = "payload_b"}>["dir_b/k.py":2:1])',
+        'loc("dir_b/k.py":1:1)',
+    )
+    with ctx_a, ctx_b:
+      with (
+          mock.patch.object(json, "loads", wraps=json.loads) as loads_mock,
+          mock.patch.object(
+              ir.Module,
+              "parse",
+              side_effect=AssertionError("unexpected body parse"),
+          ),
+      ):
+        canon_a = cache_key._canonicalize_ir(mod_a, False)
+        canon_b = cache_key._canonicalize_ir(mod_b, False)
+      self.assertEqual(canon_a, canon_b)
+      self.assertNotIn(b"payload_a", canon_a)
+      self.assertEqual(loads_mock.call_count, 2)
+
+  def test_has_fused_debug_locations_dag(self):
+    # Depth 32 produces 2**32 distinct root-to-leaf paths over 3 * 32 + 1
+    # unique `Location` nodes, so removing `visited` memoization times out while
+    # memoized traversal finishes instantaneously.
+    diamond_depth = 32
+
+    def build_diamond(leaf: ir.Location, depth: int) -> ir.FusedLoc:
+      cur: ir.Location = leaf
+      for level in range(depth):
+        # Wrapping each branch in a distinct `NameLoc` prevents
+        # `mlir::FusedLoc::get` from flattening or deduplicating levels.
+        left = ir.NameLoc.get(f"left_{level}", cur)
+        right = ir.NameLoc.get(f"right_{level}", cur)
+        cur = ir.FusedLoc.get([left, right])
+      self.assertIsInstance(cur, ir.FusedLoc)
+      return type_cast(ir.FusedLoc, cur)
+
+    def assert_diamond_structure(
+        root: ir.FusedLoc, expected_leaf: ir.Location, depth: int
+    ) -> None:
+      cur: ir.Location = root
+      for _ in range(depth):
+        self.assertIsInstance(cur, ir.FusedLoc)
+        children = type_cast(
+            list[ir.Location], type_cast(ir.FusedLoc, cur).locations
+        )
+        self.assertLen(children, 2)
+        left, right = children
+        self.assertIsInstance(left, ir.NameLoc)
+        self.assertIsInstance(right, ir.NameLoc)
+        self.assertNotEqual(left, right)
+        self.assertNotEqual(left.attr, right.attr)
+        left_child = type_cast(ir.NameLoc, left).child_loc
+        right_child = type_cast(ir.NameLoc, right).child_loc
+        self.assertEqual(left_child, right_child)
+        self.assertEqual(left_child.attr, right_child.attr)
+        cur = left_child
+      self.assertEqual(cur, expected_leaf)
+
+    ctx = jax_mlir.make_ir_context()
+    with ctx:
+      leaf_a = ir.FileLineColLoc.get("a.py", 1, 1)
+      shared_without = ir.FusedLoc.get(
+          [leaf_a], metadata=ir.StringAttr.get("t")
+      )
+      dag_without = build_diamond(shared_without, diamond_depth)
+      assert_diamond_structure(dag_without, shared_without, diamond_depth)
+      self.assertFalse(cache_key._has_fused_debug_locations(dag_without))
+
+      debug_attrs: dict[str, ir.Attribute] = {
+          "xla.debug_locations": ir.StringAttr.get("payload")
+      }
+      shared_with = ir.FusedLoc.get(
+          [leaf_a],
+          metadata=ir.DictAttr.get(debug_attrs),
+      )
+      dag_with = build_diamond(shared_with, diamond_depth)
+      assert_diamond_structure(dag_with, shared_with, diamond_depth)
+      self.assertTrue(cache_key._has_fused_debug_locations(dag_with))
+
+      # Combine `dag_without` and `shared_with` in both branch orders (wrapped
+      # in `NameLoc` so the root `FusedLoc` is not flattened) so the positive
+      # path also traverses the full `dag_without` diamond before reaching
+      # `shared_with` regardless of worklist pop order.
+      for first, second in (
+          (
+              ir.NameLoc.get("with_debug", shared_with),
+              ir.NameLoc.get("without_debug", dag_without),
+          ),
+          (
+              ir.NameLoc.get("without_debug", dag_without),
+              ir.NameLoc.get("with_debug", shared_with),
+          ),
+      ):
+        combined = ir.FusedLoc.get([first, second])
+        self.assertLen(type_cast(list[ir.Location], combined.locations), 2)
+        self.assertTrue(cache_key._has_fused_debug_locations(combined))
 
   def filled_compile_options(self):
     compile_options = xla_client.CompileOptions()
