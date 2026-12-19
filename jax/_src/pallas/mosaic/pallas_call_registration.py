@@ -759,6 +759,7 @@ def mpmd_map_tpu_lowering_rule(
             dynamic_shape_replacement_enabled=pallas_core.dynamic_shapes_export_enabled(),
             num_inputs=len(in_nodes),
             num_scratch=num_scratch,
+            input_output_aliases=input_output_aliases,
             fuse_transposed_lhs_in_matmul=mosaic_params.fuse_transposed_lhs_in_matmul,
         )
       else:

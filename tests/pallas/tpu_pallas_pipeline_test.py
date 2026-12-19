@@ -1132,6 +1132,280 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
     self.assertIn('window_bounds = array<i64: 8, 128>', module)
     self.assertNotIn('scf.for', module)
 
+  @parameterized.product(
+      ref_memory_space=[pl.ANY, pltpu.HBM],
+      has_explicit_out=[True, False],
+      use_compiler_pipeline_emitter=[False, True],
+  )
+  def test_mutated_new_ref_discharged_alias(
+      self, ref_memory_space, has_explicit_out, use_compiler_pipeline_emitter
+  ):
+    if (
+        use_compiler_pipeline_emitter
+        and not config.use_emit_pipeline_primitive.value
+    ):
+      self.skipTest('Requires jax_use_emit_pipeline_primitive')
+    shape = (16, 128)
+    block_shape = (8, 128)
+    spec = pl.BlockSpec(
+        block_shape, lambda i: (i, 0), memory_space=pltpu.VMEM
+    )
+
+    def kernel(dst_ref, src_ref, *rest, scratch_ref):
+      def body(step, d_ref, s_ref, *o_refs):
+        i = step.index[0]
+        scratch_ref[...] = s_ref[...] * 2.0
+        pltpu.sync_copy(scratch_ref, d_ref.at[pl.ds(i * 8, 8), :])
+        if o_refs:
+          o_refs[0][...] = s_ref[...] + 3.0
+
+      pltpu.emit_pipeline(
+          body,
+          grid=(2,),
+          in_specs=[pl.BlockSpec(memory_space=ref_memory_space), spec],
+          out_specs=[spec] if has_explicit_out else [],
+          _explicit_indices=True,
+      )(dst_ref, src_ref, *rest)
+
+    @jax.jit
+    def f(dst, src):
+      dst_ref = jax.new_ref(dst)
+      out = pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(shape, jnp.float32)
+          if has_explicit_out
+          else (),
+          scratch_types={'scratch_ref': pltpu.VMEM(block_shape, jnp.float32)},
+          mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+          compiler_params=pltpu.CompilerParams(
+              use_compiler_pipeline_emitter=use_compiler_pipeline_emitter
+          ),
+      )(dst_ref, src)
+      return jax.freeze(dst_ref), out
+
+    dst = jnp.zeros(shape, jnp.float32)
+    src = jnp.arange(16 * 128, dtype=jnp.float32).reshape(shape)
+    with config.enable_checks(True):
+      updated_dst, out = f(dst, src)
+    np.testing.assert_allclose(updated_dst, src * 2.0)
+    if has_explicit_out:
+      np.testing.assert_allclose(out, src + 3.0)
+
+  @parameterized.product(
+      use_compiler_pipeline_emitter=[False, True],
+      wait_vmem_as_any=[False, True],
+  )
+  def test_boundary_vmem_smem_semaphore_refs(
+      self, use_compiler_pipeline_emitter, wait_vmem_as_any
+  ):
+    if (
+        use_compiler_pipeline_emitter
+        and not config.use_emit_pipeline_primitive.value
+    ):
+      self.skipTest('Requires jax_use_emit_pipeline_primitive')
+    shape = (8, 128)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+    sem_spec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    compiler_params = pltpu.CompilerParams(
+        use_compiler_pipeline_emitter=use_compiler_pipeline_emitter
+    )
+
+    def start_body(step, d_ref, s_ref, sc_ref, t_ref, sem_r, smem_out_r):
+      del step
+      t_ref[...] = s_ref[...] + sc_ref[0]
+      smem_out_r[0] = sc_ref[0]
+      pltpu.make_async_copy(t_ref, d_ref, sem_r).start()
+
+    def wait_body(step, d_ref, t_ref, sem_r, smem_in_r):
+      del step
+      pltpu.touch(d_ref)
+      pltpu.touch(smem_in_r)
+      pltpu.make_async_copy(t_ref, t_ref, sem_r).wait()
+
+    @jax.jit
+    def f(dst, src, scale):
+      dst_ref = jax.new_ref(dst)
+      scale_ref = jax.new_ref(scale, memory_space=pltpu.SMEM)
+      tile, sem, smem_out = pl.kernel(
+          pltpu.emit_pipeline(
+              start_body,
+              grid=(1,),
+              in_specs=[any_spec, vmem_spec, smem_spec],
+              out_specs=[vmem_spec, sem_spec, smem_spec],
+              _explicit_indices=True,
+          ),
+          out_type=(
+              pltpu.VMEM(shape, jnp.float32),
+              pltpu.SemaphoreType.DMA,
+              pltpu.SMEM((1,), jnp.float32),
+          ),
+          mesh=mesh,
+          compiler_params=compiler_params,
+      )(dst_ref, src, scale_ref)
+      tile_ref = jax.new_ref(tile, memory_space=pltpu.VMEM @ mesh)
+      sem_ref = jax.new_ref(sem, memory_space=pltpu.SEMAPHORE)
+      smem_in_ref = jax.new_ref(smem_out, memory_space=pltpu.SMEM)
+      pl.kernel(
+          pltpu.emit_pipeline(
+              wait_body,
+              grid=(1,),
+              in_specs=[
+                  any_spec,
+                  any_spec if wait_vmem_as_any else vmem_spec,
+                  sem_spec,
+                  any_spec if wait_vmem_as_any else smem_spec,
+              ],
+              _explicit_indices=True,
+          ),
+          mesh=mesh,
+          compiler_params=compiler_params,
+      )(dst_ref, tile_ref, sem_ref, smem_in_ref)
+      return jax.freeze(dst_ref)
+
+    dst = jnp.zeros(shape, jnp.float32)
+    src = jnp.arange(8 * 128, dtype=jnp.float32).reshape(shape)
+    scale = jnp.array([7.0], dtype=jnp.float32)
+    np.testing.assert_allclose(f(dst, src, scale), src + 7.0)
+
+  def test_compiler_pipeline_emitter_validation_errors(self):
+    if not config.use_emit_pipeline_primitive.value:
+      self.skipTest('Requires jax_use_emit_pipeline_primitive')
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    compiler_params = pltpu.CompilerParams(use_compiler_pipeline_emitter=True)
+
+    def run_pipeline(
+        body,
+        *,
+        x=None,
+        x_memory_space=None,
+        grid=(1,),
+        in_specs=(),
+        out_specs=(),
+        out_type=(),
+    ):
+      @jax.jit
+      def f(*xs):
+        refs = (
+            (jax.new_ref(xs[0], memory_space=x_memory_space),) if xs else ()
+        )
+        out = pl.kernel(
+            pltpu.emit_pipeline(
+                body,
+                grid=grid,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                _explicit_indices=True,
+            ),
+            out_type=out_type,
+            mesh=mesh,
+            compiler_params=compiler_params,
+        )(*refs)
+        return out, *(jax.freeze(r) for r in refs)
+
+      return f(x) if x is not None else f()
+
+    def copy_body(step, x_r, o_r):
+      del step
+      o_r[...] = x_r[...]
+
+    arr = jnp.ones((8, 128), jnp.float32)
+    # Boundary memory space mismatch and unsupported space (CMEM).
+    for ref_ms, spec_ms in ((pltpu.VMEM, pltpu.SMEM), (pltpu.CMEM, pltpu.CMEM)):
+      with self.assertRaisesRegex(
+          ValueError, 'Unsupported kernel/BlockSpec memory space pair'
+      ):
+        run_pipeline(
+            copy_body,
+            x=arr,
+            x_memory_space=ref_ms,
+            in_specs=[pl.BlockSpec(memory_space=spec_ms)],
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        )
+
+    # Non-trivial windows on SEMAPHORE and SMEM outputs.
+    def sem_body(step, sem_r):
+      del step
+      pltpu.touch(sem_r)
+
+    def smem_out_body(step, o_r):
+      del step
+      o_r[0] = 1.0
+
+    for body, ms, out_type in (
+        (sem_body, pltpu.SEMAPHORE, pltpu.SemaphoreType.DMA((2,))),
+        (smem_out_body, pltpu.SMEM, pltpu.SMEM((2,), jnp.float32)),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, 'Non-trivial or padded windows are not supported'
+      ):
+        run_pipeline(
+            body,
+            grid=(2,),
+            out_specs=[pl.BlockSpec((1,), lambda i: (i,), memory_space=ms)],
+            out_type=out_type,
+        )
+
+    def mutate_body(step, x_r):
+      del step
+      x_r[...] = x_r[...] + 1.0
+
+    def accum_body(step, x_r):
+      del step
+      state_primitives.ref_addupdate(x_r, (), jnp.ones_like(x_r))
+
+    # Mutated staged input (ANY ref with VMEM BlockSpec).
+    def mutate_and_copy_body(step, x_r, o_r):
+      del step
+      x_r[...] = x_r[...] + 1.0
+      o_r[...] = x_r[...]
+
+    with self.assertRaisesRegex(
+        ValueError, 'Mutated input Refs with use_compiler_pipeline_emitter'
+    ):
+      run_pipeline(
+          mutate_and_copy_body,
+          x=arr,
+          in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+          out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+          out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+      )
+
+    # Mutated windowed and padded VMEM refs (also exercises AccumEffect).
+    for body, x_in, grid, block_spec in (
+        (
+            mutate_body,
+            jnp.ones((16, 256), jnp.float32),
+            (2,),
+            pl.BlockSpec(
+                (16, 128), lambda i: (0, i), memory_space=pltpu.VMEM
+            ),
+        ),
+        (
+            accum_body,
+            arr,
+            (1,),
+            pl.BlockSpec(
+                (pl.Element(8, padding=(1, 1)), pl.Element(128)),
+                lambda i: (0, 0),
+                memory_space=pltpu.VMEM,
+            ),
+        ),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, 'Non-trivial or padded windows are not supported'
+      ):
+        run_pipeline(
+            body,
+            x=x_in,
+            x_memory_space=pltpu.VMEM,
+            grid=grid,
+            in_specs=[block_spec],
+        )
+
   def test_allocations_rebind_closed_over_tracer(self):
     def pipeline_body(step, x_ref, o_ref):
       del step  # Unused.

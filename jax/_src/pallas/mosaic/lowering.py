@@ -15,7 +15,7 @@
 """Module for lowering JAX to Mosaic-compatible MLIR dialects."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Hashable, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 import contextlib
 import dataclasses
 import functools
@@ -102,6 +102,7 @@ TPUMemorySpace = (
 )
 VMEM = tpu_core.MemorySpace.VMEM
 SMEM = tpu_core.MemorySpace.SMEM
+HBM = tpu_core.MemorySpace.HBM
 HOST = jax_core.MemorySpace.Host
 SEMAPHORE = tpu_core.MemorySpace.SEMAPHORE
 ANY = pallas_core.MemorySpace.ANY
@@ -1506,12 +1507,41 @@ def _get_mesh_shape_and_semantics(
   return mesh_shape, dimension_semantics
 
 
+_ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES = frozenset({
+    (ANY, ANY),
+    (ANY, HBM),
+    (ANY, VMEM),
+    (ANY, SMEM),
+    (HBM, ANY),
+    (HBM, HBM),
+    (HBM, VMEM),
+    (HBM, SMEM),
+    (VMEM, VMEM),
+    (VMEM, ANY),
+    (SMEM, SMEM),
+    (SMEM, ANY),
+    (SEMAPHORE, SEMAPHORE),
+})
+
+
+def _has_unpadded_trivial_window(bm: pallas_core.BlockMapping) -> bool:
+  return (
+      bm.has_trivial_window()
+      and bm.block_aval.shape == bm.array_aval.shape
+      and not any(
+          isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
+          for bd in bm.block_shape
+      )
+  )
+
+
 def _match_emit_pipeline_eqn(
     jaxpr: jax_core.Jaxpr,
     *,
     num_inputs: int,
     num_scratch: int,
     pallas_mesh: pallas_core.Mesh,
+    input_output_aliases: Mapping[int, int],
 ) -> tuple[dict[str, Any], Any, pallas_core.GridMapping, list[jax_core.Var]]:
   if len(jaxpr.eqns) != 1 or jaxpr.eqns[0].primitive.name != "emit_pipeline":
     raise ValueError(
@@ -1569,14 +1599,22 @@ def _match_emit_pipeline_eqn(
     )
 
   io_invars = jaxpr.invars[grid_mapping.slice_block_ops]
-  scratch_invars = jaxpr.invars[grid_mapping.slice_scratch_ops]
+  scratch_invars = jaxpr.invars[-num_scratch:] if num_scratch else []
+  num_aliased = (
+      len(jaxpr.invars) - num_scratch - len(grid_mapping.block_mappings)
+  )
+  out_to_in = {o: i for i, o in input_output_aliases.items()}
+  aliased_in_idxs = [
+      out_to_in.get(grid_mapping.num_outputs + k, -1)
+      for k in range(max(num_aliased, 0))
+  ]
   refs, _ = tree_util.tracing_registry.flatten(
       params["refs_tree"].unflatten(prim_args.refs_flat),
       lambda x: isinstance(x, state.TransformedRef),
   )
   if (
-      len(jaxpr.invars)
-      != len(grid_mapping.block_mappings) + grid_mapping.num_scratch_operands
+      num_aliased < 0
+      or any(not 0 <= i < grid_mapping.num_inputs for i in aliased_in_idxs)
       or grid_mapping.num_inputs != num_inputs
       or tuple(refs) != tuple(io_invars)
   ):
@@ -1585,15 +1623,59 @@ def _match_emit_pipeline_eqn(
         " input/output Refs positionally without slicing, transforms, or"
         " omission when use_compiler_pipeline_emitter=True."
     )
-  for v in io_invars:
+  num_grid = len(grid_mapping.static_grid)
+  body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
+  body_in_vars = {
+      v: i
+      for i, v in enumerate(
+          body_jaxpr.invars[
+              2 * num_grid + 1 : 2 * num_grid + 1 + grid_mapping.num_inputs
+          ]
+      )
+  }
+  mutated_in_set = set(aliased_in_idxs) | {
+      body_in_vars[e.input]
+      for e in body_jaxpr.effects
+      if isinstance(e, (state.WriteEffect, state.AccumEffect))
+      and e.input in body_in_vars
+  }
+  for idx, (v, bm) in enumerate(zip(io_invars, grid_mapping.block_mappings)):
     ms = tpu_core.memory_space_to_tpu_memory_space(
         pallas_core.get_memory_space_aval(v.aval), tpu_core.CoreType.TC
     )
-    if ms not in (ANY, tpu_core.MemorySpace.HBM):
+    bm_ms = tpu_core.memory_space_to_tpu_memory_space(
+        bm.block_aval.memory_space or pallas_core.MemorySpace.DEFAULT,
+        tpu_core.CoreType.TC,
+    )
+    if (ms, bm_ms) not in _ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES:
       raise ValueError(
-          "Expected kernel input/output Refs in HBM or ANY for"
-          f" use_compiler_pipeline_emitter, got {ms}."
+          "Unsupported kernel/BlockSpec memory space pair"
+          f" ({ms}, {bm_ms}) for use_compiler_pipeline_emitter."
       )
+    if idx in mutated_in_set and bm_ms not in (ANY, HBM, ms):
+      raise ValueError(
+          "Mutated input Refs with use_compiler_pipeline_emitter require a"
+          " BlockSpec in ANY, HBM, or a matching memory_space; got ref in"
+          f" {ms} with BlockSpec in {bm_ms}."
+      )
+    if (
+        idx in mutated_in_set
+        or bm_ms == SEMAPHORE
+        or (idx >= grid_mapping.num_inputs and ms == SMEM)
+    ) and not _has_unpadded_trivial_window(bm):
+      raise ValueError(
+          "Non-trivial or padded windows are not supported for mutated input"
+          " Refs, SEMAPHORE refs, or SMEM outputs with"
+          " use_compiler_pipeline_emitter."
+      )
+  if aliased_in_idxs:
+    grid_mapping = grid_mapping.replace(
+        block_mappings=(
+            *grid_mapping.block_mappings,
+            *(grid_mapping.block_mappings[i] for i in aliased_in_idxs),
+        ),
+        num_outputs=grid_mapping.num_outputs + len(aliased_in_idxs),
+    )
   if not set(prim_args.body_consts).issubset(scratch_invars):
     raise ValueError(
         "pltpu.emit_pipeline body may only close over top-level kernel"
@@ -1624,6 +1706,7 @@ def lower_emit_pipeline_into_pipelined_module(
     dynamic_shape_replacement_enabled: bool = False,
     num_inputs: int,
     num_scratch: int,
+    input_output_aliases: Mapping[int, int],
     fuse_transposed_lhs_in_matmul: bool = False,
 ) -> None:
   if pallas_mesh is None:
@@ -1645,15 +1728,19 @@ def lower_emit_pipeline_into_pipelined_module(
       num_inputs=num_inputs,
       num_scratch=num_scratch,
       pallas_mesh=pallas_mesh,
+      input_output_aliases=input_output_aliases,
   )
 
   num_grid = len(grid_mapping.static_grid)
   body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
   io_vars = body_jaxpr.invars[2 * num_grid + 1 :]
-  assert len(io_vars) == len(grid_mapping.block_mappings)
+  num_aliased_outs = len(grid_mapping.block_mappings) - len(io_vars)
+  assert num_aliased_outs >= 0
 
   def new_body(*args):
-    io_args, scratch_args = split_list(args, [len(io_vars)])
+    io_args, _, scratch_args = split_list(
+        args, [len(io_vars), num_aliased_outs]
+    )
     scratch_by_invar = dict(zip(scratch_invars, scratch_args))
     consts = [scratch_by_invar[v] for v in prim_args.body_consts]
     idx = [primitives.program_id(i) for i in range(num_grid)]
@@ -1666,7 +1753,11 @@ def lower_emit_pipeline_into_pipelined_module(
         body_jaxpr, consts, *idx, local_idx, *sizes, *io_args
     )
 
-  in_avals = [*(v.aval for v in io_vars), *grid_mapping.scratch_avals]
+  in_avals = [
+      *(v.aval for v in io_vars),
+      *(bm.block_aval for bm in grid_mapping.block_mappings[len(io_vars) :]),
+      *grid_mapping.scratch_avals,
+  ]
   with grid_mapping.trace_env():
     pipelined_jaxpr, _ = pe.trace_to_jaxpr_nocache(
         new_body,

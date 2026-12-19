@@ -84,6 +84,7 @@ ds = indexing.ds
 SMEM = tpu_core.MemorySpace.SMEM
 VMEM = tpu_core.MemorySpace.VMEM
 HBM = tpu_core.MemorySpace.HBM
+SEMAPHORE = tpu_core.MemorySpace.SEMAPHORE
 ANY = pallas_core.MemorySpace.ANY
 GridDimensionSemantics = tpu_core.GridDimensionSemantics
 PARALLEL = tpu_core.PARALLEL
@@ -549,8 +550,12 @@ def _buffer_memory_space(spec_memory_space):
 
 def _window_aliases_source(spec_memory_space, source_memory_space) -> bool:
   buffer_memory_space = _buffer_memory_space(spec_memory_space)
+  source_memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      source_memory_space, tpu_core.CoreType.TC
+  )
   return (
-      buffer_memory_space is HBM or buffer_memory_space is source_memory_space
+      buffer_memory_space in (HBM, ANY)
+      or buffer_memory_space == source_memory_space
   )
 
 
@@ -658,7 +663,12 @@ class BufferedRef(BufferedRefBase):
       buffer_count,
       grid_rank=None,
       use_lookahead=False,
-      source_memory_space: tpu_core.MemorySpace | Literal[ANY] = ANY,  # pyrefly: ignore[not-a-type]
+      source_memory_space: (
+          tpu_core.MemorySpace
+          | pallas_core.CoreMemorySpace
+          | Literal[ANY]  # pyrefly: ignore[not-a-type]
+          | None
+      ) = ANY,
       tiling: Tiling | None = None,
       is_trivial_windowing: bool = False,
       prefetched_count: int = 0,
@@ -690,7 +700,10 @@ class BufferedRef(BufferedRefBase):
     )
 
     buffer_memory_space = _buffer_memory_space(spec.memory_space)
-    if buffer_memory_space not in (SMEM, VMEM, HBM):
+    source_ms = tpu_core.memory_space_to_tpu_memory_space(
+        source_memory_space, tpu_core.CoreType.TC
+    )
+    if buffer_memory_space not in (SMEM, VMEM, HBM, ANY, SEMAPHORE):
       raise ValueError(
           f"Unsupported buffer memory space: {buffer_memory_space}"
       )
@@ -708,9 +721,9 @@ class BufferedRef(BufferedRefBase):
       raise ValueError(
           "use_lookahead=True is not supported with Indirect block dimensions."
       )
-    if _window_aliases_source(spec.memory_space, source_memory_space):
+    if _window_aliases_source(spec.memory_space, source_ms):
       if buffer_memory_space is HBM:
-        if source_memory_space not in (ANY, HBM):
+        if source_ms not in (ANY, HBM):
           raise ValueError(
               "You cannot request HBM block spec for a non-HBM source for"
               f"{spec=} and {source_memory_space=}")
@@ -733,6 +746,11 @@ class BufferedRef(BufferedRefBase):
           has_allocated_buffer=False,
       )
     else:
+      if buffer_memory_space is SEMAPHORE:
+        raise ValueError(
+            "You cannot request SEMAPHORE block spec for a non-SEMAPHORE"
+            f" source for {spec=} and {source_memory_space=}"
+        )
       if use_lookahead and grid_rank is None:
         raise ValueError(
             "grid_rank must be specified when use_lookahead is True."
@@ -750,6 +768,7 @@ class BufferedRef(BufferedRefBase):
         else:
           buffer_ty = ty.update(shape=(total_buffer_count, *block_shape))
 
+      assert isinstance(buffer_memory_space, tpu_core.MemorySpace)
       window_ref = buffer_memory_space.from_type(buffer_ty)
       if prefetched_count > 0:
         window_ref = None
@@ -2518,7 +2537,7 @@ def emit_pipeline(
         allocations=allocations,
     )
     args_flat, args_tree = tracing_registry.flatten(prim_args)
-    return emit_pipeline_p.bind(
+    emit_pipeline_p.bind(
         *args_flat,
         grid_mapping=grid_mapping,
         body_jaxpr=body_jaxpr,
@@ -2598,7 +2617,9 @@ def _emit_pipeline_effectful_abstract_eval(
         continue
       ref_invar_idx = invar_idx - num_ps_leaves
       ref_idx = get_ref_idx(flat_refs_idx[ref_invar_idx])
-      if ref_invar_idx < num_inputs and isinstance(e, WriteEffect):
+      if ref_invar_idx < num_inputs and isinstance(
+          e, (WriteEffect, state.AccumEffect)
+      ):
         # Writes to an input window only reach the source ref if the window
         # aliases it, i.e. no buffer is allocated (see `BufferedRef.create`).
         if ref_invar_idx < len(flat_alloc_brefs):
