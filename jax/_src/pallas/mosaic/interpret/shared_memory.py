@@ -41,10 +41,12 @@ class Semaphore:
       shared_memory: SharedMemory,
       semaphore_id: int,
       enable_logging: bool = False,
+      is_fixed_id: bool = False,
   ):
     self.shared_memory = shared_memory
     self.id: int = semaphore_id
     self.enable_logging: bool = enable_logging
+    self.is_fixed_id: bool = is_fixed_id
 
     # TODO(jburnim): Use one Condition variable per device.  (Which will be
     # easier to do when we're using single integer device IDs.)
@@ -71,6 +73,10 @@ class Semaphore:
       self.clocks: list[SharedMemory.VectorClock | None] = [
           None
       ] * self.shared_memory.num_cores
+
+  @property
+  def formatted_id(self) -> str:
+    return f"barrier:{self.id}" if self.is_fixed_id else f"{self.id}"
 
   @property
   def num_cores(self) -> int:
@@ -114,12 +120,18 @@ class Semaphore:
     """Signal the semaphore on `(device_id, core_id)` by `inc`.
 
     Args:
-      inc: A positive integer.  The amount by which to increment the semaphore
-        on the target device.
+      inc: A non-negative integer.  The amount by which to increment the
+        semaphore on the target device.
       global_core_id: The ID of the target core.
       clock: The vector clock of the signaling device at the time of the signal.
       logging_info: Information about the source of the signal.
     """
+    if inc == 0:
+      return
+    if inc < 0:
+      raise ValueError(
+          f"Semaphore signal increment must be non-negative, got {inc}"
+      )
     global_core_id = int(global_core_id)
     with self.cv:
       self.count_by_core[global_core_id] += inc
@@ -127,7 +139,7 @@ class Semaphore:
       if self.enable_logging and logging_info is not None:
         self._log(
             logging_info.format(
-                f"semaphore={self.id}, inc={inc},"
+                f"semaphore={self.formatted_id}, inc={inc},"
                 f" count_on_core={int(self.count_by_core[global_core_id])}.\n"
                 f" count_by_core={self.count_by_core.tolist()}.",
                 line_prefix="`signal`",
@@ -191,7 +203,7 @@ class Semaphore:
           if self.enable_logging and logging_info is not None:
             self._log(
               logging_info.format(
-                  f"semaphore={self.id} finished waiting for {value=}, "
+                  f"semaphore={self.formatted_id} finished waiting for {value=}, "
                   f"count_on_core={int(self.count_by_core[global_core_id])}.\n"
                   f"count_by_core={self.count_by_core.tolist()}.",
                   line_prefix="`wait`",
@@ -897,20 +909,13 @@ class SharedMemory(
       with self.lock:
         print(self.mem)
 
-  def _unsafe_get_semaphore(self, sem_id: int) -> Semaphore:
+  def _unsafe_get_semaphore(
+      self, sem_id: int, *, is_fixed_id: bool = False
+  ) -> Semaphore:
     """Returns the semaphore with the given ID. `self.lock` must be held."""
-
-    if sem_id in self.fixed_id_sem:
-      if sem_id in self.sem:
-        # TODO(nrink): For now we make it the responsibility of the client to
-        # ensure that fixed-ID semaphores do not collide with internal
-        # semaphore IDs.
-        raise ValueError(
-            f'Semaphore {sem_id} occurs as both fixed-id and internal.'
-        )
+    if is_fixed_id:
       return self.fixed_id_sem[sem_id]
-    else:
-      return self.sem[sem_id]
+    return self.sem[sem_id]
 
   def append_semaphore_task(
       self,
@@ -964,7 +969,11 @@ class SharedMemory(
     return self.num_cores + slot
 
   def get_semaphores_and_increment_clock(
-      self, sem_ids: Sequence[int | None], global_core_id: int
+      self,
+      sem_ids: Sequence[int | None],
+      global_core_id: int,
+      *,
+      is_fixed_id: bool = False,
   ) -> tuple[list[Semaphore | None], VectorClock | None]:
     """Returns the semaphores with the given `sem_ids` and increments the vector clock for the core with `global_core_id`.
 
@@ -982,6 +991,8 @@ class SharedMemory(
       sem_ids: The IDs of the semaphores to return or None.
       global_core_id: The ID of the core whose vector clock should be
         incremented (if race detection is enabled).
+      is_fixed_id: Whether to resolve `sem_ids` in `self.fixed_id_sem` rather
+        than `self.sem`.
 
     Returns:
       - The semaphores with the given `sem_ids` or None if the corresponding
@@ -1000,7 +1011,7 @@ class SharedMemory(
         if sem_id is None:
           sem = None
         else:
-          sem = self._unsafe_get_semaphore(sem_id)
+          sem = self._unsafe_get_semaphore(sem_id, is_fixed_id=is_fixed_id)
         sems.append(sem)
 
     return sems, clock
@@ -1063,6 +1074,7 @@ class SharedMemory(
                 self.logging_mode is not None
                 and params.LoggingMode.SEMAPHORE in self.logging_mode
             ),
+            is_fixed_id=True,
         )
 
   def update_clocks_for_device_barrier(self, device_id: int):
