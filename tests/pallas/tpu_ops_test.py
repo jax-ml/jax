@@ -590,6 +590,46 @@ class OpsTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(res_v, exp_v)
     np.testing.assert_array_equal(res_i, exp_i)
 
+  @parameterized.parameters(jnp.float32, jnp.bfloat16)
+  def test_top_k_chunked_ties(self, dtype):
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest("Requires TPUv4+")
+    if dtype == jnp.bfloat16 and not jtu.is_device_tpu_at_least(6):
+      self.skipTest("Requires TPUv6+ for bfloat16")
+
+    # Place tied top values at the same 128-element offset across chunks
+    # (including a non-multiple-of-128 tail) to verify chunk-specific masking.
+    x = jnp.zeros((16, 300), dtype=dtype)
+    tied_indices = (7, 135, 263)
+    for idx in tied_indices:
+      x = x.at[:, idx].set(jnp.array(5.0, dtype=dtype))
+    distinct = ((20, 4.0), (40, 3.5), (150, 3.0), (200, 2.5), (280, 2.0))
+    for idx, val in distinct:
+      x = x.at[:, idx].set(jnp.array(val, dtype=dtype))
+    k = 8
+
+    def kernel(x_ref, val_ref, idx_ref):
+      val_ref[...], idx_ref[...] = jax.lax.top_k(
+          x_ref[...], k=k, axis=-1, is_stable=False
+      )
+
+    res_v, res_i = self.pallas_call(
+        kernel,
+        out_shape=[
+            jax.ShapeDtypeStruct((16, k), dtype),
+            jax.ShapeDtypeStruct((16, k), jnp.int32),
+        ],
+    )(x)
+    exp_vals = [5.0, 5.0, 5.0, *(val for _, val in distinct)]
+    np.testing.assert_array_equal(
+        res_v,
+        jnp.broadcast_to(jnp.array(exp_vals, dtype=dtype), (16, k)),
+    )
+    exp_distinct_idxs = [idx for idx, _ in distinct]
+    for row in np.asarray(res_i):
+      self.assertEqual(set(row[:3].tolist()), set(tied_indices))
+      self.assertEqual(row[3:].tolist(), exp_distinct_idxs)
+
   @parameterized.parameters(0, 1)
   def test_bf16_top_k_large_dim(self, axis):
     if not jtu.is_device_tpu_at_least(6):
