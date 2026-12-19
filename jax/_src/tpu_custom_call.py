@@ -365,7 +365,8 @@ class CustomCallBackendConfig:
       sparse_core_config: dict[str, Any] = {}
       if use_core_ids and sc_config.active_core_count == 1:
         sparse_core_config["core_ids"] = ["0"]
-      sparse_core_config["tiling"] = sc_config.tiling.value
+      if sc_config.tiling is not None:
+        sparse_core_config["tiling"] = sc_config.tiling.value
       if sc_config.opt_level is not None:
         sparse_core_config["comp_env"] = {
             "backend_opt_level": sc_config.opt_level.value
