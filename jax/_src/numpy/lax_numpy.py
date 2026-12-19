@@ -1781,7 +1781,7 @@ def gradient(
     f: ArrayLike,
     *varargs: ArrayLike,
     axis: int | Sequence[int] | None = None,
-    edge_order: int | None = None,
+    edge_order: int = 1,
 ) -> Array | list[Array]:
   """Compute the numerical gradient of a sampled function.
 
@@ -1805,7 +1805,8 @@ def gradient(
         - array values must match the length of the corresponding dimension,
           and specify the coordinates at which ``f`` is evaluated.
 
-    edge_order: not implemented in JAX
+    edge_order: 1 or 2 (default 1). Order of the one-sided differences used
+      at the boundaries; 2 gives second-order accurate edges.
     axis: integer or tuple of integers specifying the axis along which
       to compute the gradient. If None (default) calculates the gradient
       along all axes.
@@ -1842,22 +1843,22 @@ def gradient(
     compared to the automatic gradient computed via :func:`jax.grad`.
   """
 
-  if edge_order is not None:
-    raise NotImplementedError(
-        "The 'edge_order' argument to jnp.gradient is not supported."
-    )
+  if edge_order not in (1, 2):
+    raise ValueError(f"edge_order must be 1 or 2, got {edge_order}.")
   a, *spacing = util.promote_dtypes_inexact(
       f, *varargs, allow_mixed_real_complex=True)
 
   def gradient_along_axis(a, h, axis):
     sliced = partial(lax_slicing.slice_in_dim, a, axis=axis)
-    upper_edge = sliced(1, 2) - sliced(0, 1)
-    lower_edge = sliced(-1, None) - sliced(-2, -1)
 
     if np.ndim(h) == 0:
       inner = (sliced(2, None) - sliced(None, -2)) * 0.5 / h
-      lower_edge /= h
-      upper_edge /= h
+      if edge_order == 2:
+        upper_edge = (-1.5 / h) * sliced(0, 1) + (2.0 / h) * sliced(1, 2) + (-0.5 / h) * sliced(2, 3)
+        lower_edge = (0.5 / h) * sliced(-3, -2) + (-2.0 / h) * sliced(-2, -1) + (1.5 / h) * sliced(-1, None)
+      else:
+        upper_edge = (sliced(1, 2) - sliced(0, 1)) / h
+        lower_edge = (sliced(-1, None) - sliced(-2, -1)) / h
 
     elif np.ndim(h) == 1:
       if len(h) != a.shape[axis]:
@@ -1870,8 +1871,25 @@ def gradient(
       h = h.reshape(h_shape)
       sliced_x = partial(lax_slicing.slice_in_dim, h, axis=axis)
 
-      upper_edge /= sliced_x(1, 2) - sliced_x(0, 1)
-      lower_edge /= sliced_x(-1, None) - sliced_x(-2, -1)
+      if edge_order == 2:
+        # Second-order one-sided differences on non-uniform grids, as in numpy.
+        dx1 = sliced_x(1, 2) - sliced_x(0, 1)
+        dx2 = sliced_x(2, 3) - sliced_x(1, 2)
+        upper_edge = (
+            -(2 * dx1 + dx2) / (dx1 * (dx1 + dx2)) * sliced(0, 1)
+            + (dx1 + dx2) / (dx1 * dx2) * sliced(1, 2)
+            - dx1 / (dx2 * (dx1 + dx2)) * sliced(2, 3))
+        dx1 = sliced_x(-2, -1) - sliced_x(-3, -2)
+        dx2 = sliced_x(-1, None) - sliced_x(-2, -1)
+        lower_edge = (
+            dx2 / (dx1 * (dx1 + dx2)) * sliced(-3, -2)
+            - (dx1 + dx2) / (dx1 * dx2) * sliced(-2, -1)
+            + (2 * dx2 + dx1) / (dx2 * (dx1 + dx2)) * sliced(-1, None))
+      else:
+        upper_edge = ((sliced(1, 2) - sliced(0, 1))
+                      / (sliced_x(1, 2) - sliced_x(0, 1)))
+        lower_edge = ((sliced(-1, None) - sliced(-2, -1))
+                      / (sliced_x(-1, None) - sliced_x(-2, -1)))
       dx1 = sliced_x(1, -1) - sliced_x(0, -2)
       dx2 = sliced_x(2, None) - sliced_x(1, -1)
       a = -(dx2) / (dx1 * (dx1 + dx2))
@@ -1890,10 +1908,10 @@ def gradient(
   if len(axis_tuple) == 0:
     return []
 
-  if min(s for i, s in enumerate(a.shape) if i in axis_tuple) < 2:
+  if min(s for i, s in enumerate(a.shape) if i in axis_tuple) < edge_order + 1:
     raise ValueError("Shape of array too small to calculate "
                      "a numerical gradient, "
-                     "at least 2 elements are required.")
+                     f"at least (edge_order + 1) elements are required with {edge_order=}.")
   if len(spacing) == 0:
     dx: Sequence[ArrayLike] = [1.0] * len(axis_tuple)
   elif len(spacing) == 1:
