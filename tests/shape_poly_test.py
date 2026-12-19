@@ -1798,6 +1798,35 @@ class ShapePolyTest(jtu.JaxTestCase):
     _ = export.export(jax.jit(f))(
         jax.ShapeDtypeStruct(export.symbolic_shape("a, b"), np.int32))
 
+  @jtu.sample_product(method=["scan", "scan_unrolled"], side=["left", "right"])
+  def test_searchsorted_symbolic_length(self, method, side):
+    def f(a, v):
+      return jnp.searchsorted(a, v, method=method, side=side)
+
+    exp = export.export(jax.jit(f))(
+        jax.ShapeDtypeStruct(export.symbolic_shape("n"), np.float32),
+        jax.ShapeDtypeStruct((3,), np.float32))
+    v = np.array([0, 3, 9], dtype=np.float32)
+    for values in [[3], [1, 3, 3, 7], [1, 2, 3, 4, 5]]:
+      a = np.array(values, dtype=np.float32)
+      self.assertArraysEqual(exp.call(a, v), np.searchsorted(a, v, side=side),
+                             check_dtypes=False)
+
+  @jtu.sample_product(method=["scan", "scan_unrolled"])
+  def test_searchsorted_possibly_empty(self, method):
+    def f(a, v):
+      return jnp.searchsorted(a, v, method=method)
+
+    n, m = export.symbolic_shape("n - 1, m")
+    exp = export.export(jax.jit(f))(
+        jax.ShapeDtypeStruct((n,), np.float32),
+        jax.ShapeDtypeStruct((m,), np.float32))
+    for values, queries in [([], [1]), ([1, 2], [0, 2, 3, np.nan])]:
+      a = np.array(values, dtype=np.float32)
+      v = np.array(queries, dtype=np.float32)
+      self.assertArraysEqual(exp.call(a, v), np.searchsorted(a, v),
+                             check_dtypes=False)
+
   def test_constraints_ge_compile_time_check(self):
     def f(x):  # x: i32[a]
       a = x.shape[0]
