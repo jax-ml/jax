@@ -115,6 +115,7 @@ from jax.experimental.mosaic.gpu.core import LoweringSemantics as LoweringSemant
 from jax.experimental.mosaic.gpu.fragmented_array import Replicated as Replicated
 from jax.experimental.mosaic.gpu.fragmented_array import Tiling as Tiling
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition as CopyPartition
+from jax.experimental.mosaic.gpu.launch_context import L2EvictionPolicy as L2EvictionPolicy
 from jax.experimental.mosaic.gpu.launch_context import OOBFillMode as OOBFillMode
 
 

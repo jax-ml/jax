@@ -14,6 +14,7 @@ Classes
    ClusterBarrier
    CompilerParams
    CopyPartition
+   L2EvictionPolicy
    MemorySpace
    Mesh
    Layout
