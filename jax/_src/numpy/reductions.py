@@ -1450,9 +1450,7 @@ def _std(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None,
     raise NotImplementedError("The 'out' argument to jnp.std is not supported.")
   computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
   if computation_dtype != out_dtype:
-    # Compute the variance and the square root in the working dtype and cast
-    # back at the end, so that sqrt's gradient is computed in the working dtype
-    # too and does not overflow for float16 inputs.
+    # cast to the computation dtype to avoid narrowing before sqrt
     a = a.astype(computation_dtype)
     dtype = None
   return lax.sqrt(var(a, axis=axis, dtype=dtype, correction=correction,
@@ -2222,7 +2220,7 @@ def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
   computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
   if computation_dtype != out_dtype:
-    # See _std.
+    # cast to the computation dtype to avoid narrowing before sqrt
     a = a.astype(computation_dtype)
     dtype = None
   return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
