@@ -38,8 +38,8 @@ from jax._src.lax.erf import (
     exp_neg_half_sq,
 )
 from jax._src.lax.lax import AccuracyMode, nextafter, optimization_barrier
-from jax._src.numpy.util import promote_args_inexact
 from jax._src.scipy import special
+from jax._src.scipy.stats._util import promote_narrow_floats
 from jax._src.tree_util import register_dataclass, tree_map
 from jax._src.typing import Array, ArrayLike
 import numpy as np
@@ -1262,21 +1262,6 @@ def _ppf_cached_primal_jvp(
   return _ppf_interior_jvp((q, a, b), (dq, da, db))
 
 
-def _prepare_args(name: str, *args: ArrayLike) -> tuple[list[Array], np.dtype]:
-  """Promotes inputs to a common float dtype; upcasts bf16/f16 to f32.
-
-  Returns the promoted arrays (at their input shapes, without upfront
-  broadcasting) and the original promoted dtype so callers can cast back once.
-  """
-  promoted = promote_args_inexact(f"truncnorm.{name}", *args)
-  dtype = promoted[0].dtype
-  if dtypes.issubdtype(dtype, np.complexfloating):
-    raise TypeError(f"{name} does not support complex-valued inputs.")
-  if dtypes.finfo(dtype).bits < 32:
-    promoted = [v.astype(np.float32) for v in promoted]
-  return promoted, dtype
-
-
 # Wrapper avoids a custom_jvp debug_info assertion when passing a nondiff_argnum
 # by keyword under jax_enable_checks=True.
 @partial(custom_derivatives.custom_jvp, nondiff_argnums=(2,))
@@ -1329,7 +1314,8 @@ def _pdf_or_logpdf(
     log: bool = False,
 ) -> Array:
   """Evaluates truncnorm.pdf or truncnorm.logpdf across all inputs."""
-  (x, a, b, loc, scale), dtype = _prepare_args(name, x, a, b, loc, scale)
+  (x, a, b, loc, scale), dtype = promote_narrow_floats(
+      f"truncnorm.{name}", x, a, b, loc, scale, reject_complex=True)
   is_pos = scale > 0
   safe_scale_raw = jnp.where(is_pos, lax.stop_gradient(scale), 1.0)
   z_raw = (lax.stop_gradient(x) - lax.stop_gradient(loc)) / safe_scale_raw
@@ -1395,7 +1381,8 @@ def _cdf_or_sf(
     log: bool = False,
 ) -> Array:
   """Evaluates truncnorm.(log)cdf or truncnorm.(log)sf across all inputs."""
-  (x, a, b, loc, scale), dtype = _prepare_args(name, x, a, b, loc, scale)
+  (x, a, b, loc, scale), dtype = promote_narrow_floats(
+      f"truncnorm.{name}", x, a, b, loc, scale, reject_complex=True)
   is_pos = scale > 0
   safe_scale_raw = jnp.where(is_pos, lax.stop_gradient(scale), 1.0)
   z_raw = (lax.stop_gradient(x) - lax.stop_gradient(loc)) / safe_scale_raw
@@ -1431,7 +1418,8 @@ def _ppf_or_isf(
     survival: bool = False,
 ) -> Array:
   """Evaluates truncnorm.ppf or truncnorm.isf across all inputs."""
-  (q, a, b, loc, scale), dtype = _prepare_args(name, q, a, b, loc, scale)
+  (q, a, b, loc, scale), dtype = promote_narrow_floats(
+      f"truncnorm.{name}", q, a, b, loc, scale, reject_complex=True)
   if survival:
     # By normal symmetry, isf(q; a, b) = -ppf(q; -b, -a).
     a, b = -b, -a
