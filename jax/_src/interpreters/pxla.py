@@ -1394,7 +1394,16 @@ class MeshComputation(stages.Lowering):
                device_assignment: xc.DeviceList | tuple[xc.Device, ...] | None,
                **compile_args):
     self._name = name
-    self._hlo = hlo
+    # Serialize the module to bytecode immediately and re-parse it into a
+    # fresh MLIR context that is not stored in the thread-local context cache.
+    # This decouples the MeshComputation from the lowering thread's context so
+    # that compile() called from a different thread cannot race with the
+    # lowering thread reusing the same ir.Context to lower a new computation.
+    # See https://github.com/jax-ml/jax/issues/43430.
+    hlo_bytes = mlir.module_to_bytecode(hlo)
+    isolated_ctx = mlir._create_ir_context()
+    with isolated_ctx:
+      self._hlo = ir.Module.parse(hlo_bytes)
     self.const_args = const_args
     self._donated_invars = donated_invars
     self._platforms = platforms
