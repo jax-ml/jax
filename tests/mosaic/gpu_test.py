@@ -4760,7 +4760,7 @@ class Sm80Test(TestCase):
     return self._test_ldmatrix(jnp.int8, 8, 4, transpose=True, layout=layout)
 
 
-class BarrierTest(TestCase):
+class BarrierTest(TestCase, jtu.CudaArchSpecificTest):
 
   def test_wg_communication(self):
     i32 = ir.IntegerType.get_signless(32)
@@ -4904,10 +4904,8 @@ class BarrierTest(TestCase):
   def test_collective_arrive_synchronizes_warpgroup(
       self, collective_size, orders_tensor_core
   ):
-    if orders_tensor_core and not jtu.is_cuda_compute_capability_at_least(
-        "10.0"
-    ):
-      self.skipTest("Only works on GPU with capability >= sm100")
+    if orders_tensor_core:
+      self.skip_unless_tcgen05()
     i32 = ir.IntegerType.get_signless(32)
     index = ir.IndexType.get()
     cluster = (collective_size, 1, 1)
