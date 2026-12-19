@@ -1151,6 +1151,7 @@ def lower_jaxpr_into_pipelined_module(
     mesh: mesh_lib.Mesh | None = None,
     dynamic_shape_replacement_enabled: bool = False,
     fuse_transposed_lhs_in_matmul: bool = False,
+    passthrough_indices: Collection[int] = (),
 ) -> None:
   backend = lowering_context.module_context.get_backend(optional=True)
   # NOTE: We should bump this periodically
@@ -1261,10 +1262,17 @@ def lower_jaxpr_into_pipelined_module(
           block_memory_space, kernel_type
       )
       inner_tpu_ms = tpu_core.unwrap_core_memory_space(tpu_memory_space)
+      # TODO(ivyzheng): Remove the libtpu/forward-compat guard once
+      # libtpu >= 0.0.56 is required.
       if (
           tpu_memory_space is ANY
           or inner_tpu_ms == tpu_core.MemorySpace.HBM
           or inner_tpu_ms == tpu_core.MemorySpace.SEMAPHORE
+          or (
+              i in passthrough_indices
+              and not lowering_context.is_forward_compat()
+              and is_libtpu_at_least("0.0.56")
+          )
       ):
         # We checked above that the block does not require windowing.
         window_params.append(ir.DictAttr.get())
@@ -1550,7 +1558,13 @@ def _match_emit_pipeline_eqn(
     num_scratch: int,
     pallas_mesh: pallas_core.Mesh,
     input_output_aliases: Mapping[int, int],
-) -> tuple[dict[str, Any], Any, pallas_core.GridMapping, list[jax_core.Var]]:
+) -> tuple[
+    dict[str, Any],
+    Any,
+    pallas_core.GridMapping,
+    list[jax_core.Var],
+    frozenset[int],
+]:
   if len(jaxpr.eqns) != 1 or jaxpr.eqns[0].primitive.name != "emit_pipeline":
     raise ValueError(
         "use_compiler_pipeline_emitter requires pltpu.emit_pipeline to be the"
@@ -1647,6 +1661,7 @@ def _match_emit_pipeline_eqn(
       if isinstance(e, (state.WriteEffect, state.AccumEffect))
       and e.input in body_in_vars
   }
+  passthrough_vmem_idxs: set[int] = set()
   for idx, (v, bm) in enumerate(zip(io_invars, grid_mapping.block_mappings)):
     ms = tpu_core.memory_space_to_tpu_memory_space(
         pallas_core.get_memory_space_aval(v.aval), tpu_core.CoreType.TC
@@ -1666,17 +1681,26 @@ def _match_emit_pipeline_eqn(
           " BlockSpec in ANY, HBM, or a matching memory_space; got ref in"
           f" {ms} with BlockSpec in {bm_ms}."
       )
+    is_unpadded_trivial = _has_unpadded_trivial_window(bm)
     if (
         idx in mutated_in_set
         or bm_ms == SEMAPHORE
         or (idx >= grid_mapping.num_inputs and ms == SMEM)
-    ) and not _has_unpadded_trivial_window(bm):
+    ) and not is_unpadded_trivial:
       raise ValueError(
           "Non-trivial or padded windows are not supported for mutated input"
           " Refs, SEMAPHORE refs, or SMEM outputs with"
           " use_compiler_pipeline_emitter."
       )
+    if ms == VMEM and bm_ms == VMEM and is_unpadded_trivial:
+      passthrough_vmem_idxs.add(idx)
   if aliased_in_idxs:
+    num_io = len(grid_mapping.block_mappings)
+    passthrough_vmem_idxs.update(
+        num_io + k
+        for k, i in enumerate(aliased_in_idxs)
+        if i in passthrough_vmem_idxs
+    )
     grid_mapping = grid_mapping.replace(
         block_mappings=(
             *grid_mapping.block_mappings,
@@ -1700,7 +1724,13 @@ def _match_emit_pipeline_eqn(
         "Querying pallas_mesh axes is not yet supported with"
         " use_compiler_pipeline_emitter."
     )
-  return params, prim_args, grid_mapping, scratch_invars
+  return (
+      params,
+      prim_args,
+      grid_mapping,
+      scratch_invars,
+      frozenset(passthrough_vmem_idxs),
+  )
 
 
 def lower_emit_pipeline_into_pipelined_module(
@@ -1731,12 +1761,14 @@ def lower_emit_pipeline_into_pipelined_module(
         "use_compiler_pipeline_emitter does not yet support multi-core"
         " TensorCoreMesh."
     )
-  params, prim_args, grid_mapping, scratch_invars = _match_emit_pipeline_eqn(
-      jaxpr,
-      num_inputs=num_inputs,
-      num_scratch=num_scratch,
-      pallas_mesh=pallas_mesh,
-      input_output_aliases=input_output_aliases,
+  params, prim_args, grid_mapping, scratch_invars, passthrough_vmem_idxs = (
+      _match_emit_pipeline_eqn(
+          jaxpr,
+          num_inputs=num_inputs,
+          num_scratch=num_scratch,
+          pallas_mesh=pallas_mesh,
+          input_output_aliases=input_output_aliases,
+      )
   )
 
   num_grid = len(grid_mapping.static_grid)
@@ -1786,6 +1818,7 @@ def lower_emit_pipeline_into_pipelined_module(
       mesh=jax_mesh,
       dynamic_shape_replacement_enabled=dynamic_shape_replacement_enabled,
       fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
+      passthrough_indices=passthrough_vmem_idxs,
   )
 
 

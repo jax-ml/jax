@@ -1269,6 +1269,46 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
     scale = jnp.array([7.0], dtype=jnp.float32)
     np.testing.assert_allclose(f(dst, src, scale), src + 7.0)
 
+  @parameterized.product(
+      use_compiler_pipeline_emitter=[False, True],
+      dtype=[jnp.float32, jnp.bfloat16],
+      shape=[(16, 128), (24, 256)],
+  )
+  def test_mutated_vmem_ref_in_place(
+      self, use_compiler_pipeline_emitter, dtype, shape
+  ):
+    if (
+        use_compiler_pipeline_emitter
+        and not config.use_emit_pipeline_primitive.value
+    ):
+      self.skipTest('Requires jax_use_emit_pipeline_primitive')
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    compiler_params = pltpu.CompilerParams(
+        use_compiler_pipeline_emitter=use_compiler_pipeline_emitter
+    )
+
+    def body(step, x_ref):
+      del step
+      x_ref[...] = x_ref[...] + jnp.array(1.0, dtype=dtype)
+
+    @jax.jit
+    def f(x):
+      x_ref = jax.new_ref(x, memory_space=pltpu.VMEM)
+      pl.kernel(
+          pltpu.emit_pipeline(
+              body,
+              grid=(2,),
+              in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+              _explicit_indices=True,
+          ),
+          mesh=mesh,
+          compiler_params=compiler_params,
+      )(x_ref)
+      return jax.freeze(x_ref)
+
+    x = (jnp.arange(shape[0] * shape[1]) % 64).astype(dtype).reshape(shape)
+    np.testing.assert_allclose(f(x), x + jnp.array(2.0, dtype=dtype))
+
   def test_compiler_pipeline_emitter_validation_errors(self):
     if not config.use_emit_pipeline_primitive.value:
       self.skipTest('Requires jax_use_emit_pipeline_primitive')
