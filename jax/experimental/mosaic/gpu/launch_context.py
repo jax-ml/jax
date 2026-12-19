@@ -1715,6 +1715,28 @@ class LaunchContext:
           raise ValueError(
               "CP_ASYNC requires at least 4 bytes per transfer"
           )
+        # cp.async adds the SMEM linear index to the GMEM base pointer, so
+        # the slice has to sit in GMEM exactly as it does in SMEM: contiguous,
+        # in the same order. Strides of extent-1 dimensions are never stepped
+        # along, so they are free.
+        smem_shape = tuple(smem_ref_ty.shape)
+        contiguous_strides = utils.get_contiguous_strides(smem_shape)
+        if any(
+            gmem_stride != contiguous_stride
+            for extent, gmem_stride, contiguous_stride in zip(
+                smem_shape,
+                untransformed_gmem_strides,
+                contiguous_strides,
+                strict=True,
+            )
+            if extent != 1
+        ):
+          raise NotImplementedError(
+              "Untiled CP_ASYNC copies must be passed a contiguous array."
+              f" Specifically, slice {smem_shape} has GMEM strides"
+              f" {tuple(untransformed_gmem_strides)}, but a contiguous slice"
+              f" of that shape would have strides {tuple(contiguous_strides)}"
+          )
         gmem_base_ptr = utils.memref_ptr(untransformed_gmem_ref)
         gmem_base_ptr = llvm.addrspacecast(
             llvm.PointerType.get(address_space=1), gmem_base_ptr
