@@ -23,6 +23,7 @@ from jax._src import api
 from jax._src import dtypes
 from jax._src import lax
 from jax._src import numpy as jnp
+from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import check_arraylike, promote_args_inexact
 from jax._src.typing import ArrayLike, Array
 from jax._src.util import canonicalize_axis
@@ -309,3 +310,16 @@ def sem(a: ArrayLike, axis: int | None = 0, ddof: int = 1, nan_policy: str = "pr
     return jnp.nanstd(b, axis, ddof=ddof, keepdims=keepdims) / jnp.sqrt(count).astype(b.dtype)
   else:
     raise ValueError(f"{nan_policy} is not supported")
+
+
+def _clamp_to_support(x: Array, loc: Array, scale: Array,
+                      upper: float) -> Array:
+  """Returns (x - loc) / scale clamped to [0, upper].
+
+  The double where keeps x = +-inf from making the gradients with respect to
+  loc and scale NaN.
+  """
+  x_is_inf = jnp.isinf(x)
+  y = lax.div(lax.sub(jnp.where(x_is_inf, loc, x), loc), scale)
+  return lax.clamp(_lax_const(x, 0), jnp.where(x_is_inf, x, y),
+                   _lax_const(x, upper))
