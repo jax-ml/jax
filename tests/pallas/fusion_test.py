@@ -1222,6 +1222,93 @@ class FusionTest(jtu.JaxTestCase):
           jax.jit(lambda a: lax.cond(a.sum() > 0, lambda y: y, lambda y: -y, a))
       )(x)
 
+  def test_lazy_fusible_traces_once_in_fuse(self):
+    x = jnp.arange(16, dtype=jnp.float32).reshape((4, 4))
+    counts = {"eager": 0, "pytree": 0, "standalone": 0}
+    seen_callable = []
+
+    @fuser.fusible
+    def eager_fn(x_fn, out_fn):
+      counts["eager"] += 1
+      return (out_fn or (lambda v: v))(x_fn() * 2.0)
+
+    y_eager = jax.jit(fuser.fuse(lambda a: eager_fn(a + 1.0) + 3.0))(x)
+    self.assertEqual(counts["eager"], 2)
+
+    @fuser.fusible(
+        output_type=lambda a, *, scale=1.0: jax.ShapeDtypeStruct(
+            a.shape, a.dtype
+        )
+    )
+    def callable_fn(x_fn, out_fn, *, scale=1.0):
+      seen_callable.append(disable_nested_fuse.value)
+      return (out_fn or (lambda v: v))(x_fn() * scale)
+
+    y_callable = jax.jit(
+        fuser.fuse(lambda a: callable_fn(a + 1.0, scale=2.0) + 3.0)
+    )(x)
+    self.assertEqual(seen_callable, [False])
+    np.testing.assert_allclose(y_callable, y_eager)
+
+    def run_inline(a):
+      sds = jax.ShapeDtypeStruct(a.shape, a.dtype)
+
+      def inner(x_fn, out_fns):
+        counts["pytree"] += 1
+        v, (o0, o1) = x_fn(), out_fns
+        return (o0(v) if o0 else v), (o1(v * 2.0) if o1 else v * 2.0)
+
+      return fuser.fusible(
+          inner, output_fusion_prefix=(True, True), output_type=(sds, sds)
+      )(a)
+
+    o0, o1 = jax.jit(
+        fuser.fuse(
+            lambda a: ((r := run_inline(a + 1.0)), (r[0] + 3.0, r[1] - 1.0))[1]
+        )
+    )(x)
+    self.assertEqual(counts["pytree"], 1)
+    np.testing.assert_allclose(o0, x + 4.0)
+    np.testing.assert_allclose(o1, (x + 1.0) * 2.0 - 1.0)
+
+    # Standalone eager + jit calls outside fuser.fuse still work with consts.
+    bias = jnp.full((4, 4), 5.0, dtype=jnp.float32)
+
+    @fuser.fusible(output_type=lambda a: a)
+    def standalone(x_fn, out_fn):
+      counts["standalone"] += 1
+      return (out_fn or (lambda v: v))(x_fn() + bias)
+
+    np.testing.assert_allclose(standalone(x), x + bias)
+    np.testing.assert_allclose(jax.jit(standalone)(x), x + bias)
+    self.assertEqual(counts["standalone"], 2)
+
+  def test_lazy_fusible_shard_map_traces_once(self):
+    traces = 0
+
+    @fuser.fusible(output_type=lambda a: a)
+    def kernel(x_fn, out_fn):
+      nonlocal traces
+      traces += 1
+      return (out_fn or (lambda v: v))(x_fn() * 2.0)
+
+    mesh = jax.make_mesh((jax.device_count(),), ("data",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.P("data"))
+
+    @jax.jit
+    @fuser.fuse
+    def f(x):
+      z = jax.shard_map(
+          kernel, mesh=mesh, in_specs=jax.P("data"), out_specs=jax.P("data")
+      )(x + 1.0)
+      return z + 3.0
+
+    x = jax.device_put(
+        jnp.ones(jax.device_count() * 8, dtype=jnp.float32), sharding
+    )
+    np.testing.assert_allclose(f(x), (x + 1.0) * 2.0 + 3.0)
+    self.assertEqual(traces, 1)
+
 
 @dataclasses.dataclass(frozen=True)
 class ArrayTuple:

@@ -115,7 +115,13 @@ def fuse(
       fuse_fn = functools.partial(
           fuse_jaxpr, jaxpr, consts, strict_mode=strict_mode
       )
-      if resolve_fusion_dtypes and fusible_dtype.has_fusion_dtypes(jaxpr):
+      if resolve_fusion_dtypes and (
+          fusible_dtype.has_fusion_dtypes(jaxpr)
+          or any(
+              "jaxpr" not in e.params["_prim"].params
+              for e in _fusible_eqns(jaxpr)
+          )
+      ):
         fuse_fn = fusible_dtype.physicalize(fuse_fn)
       out_flat = fuse_fn(*flat_args)
       return tree_util.tree_unflatten(out_tree, out_flat)
