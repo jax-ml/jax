@@ -5514,6 +5514,93 @@ def _roll_lowering_rule(
   )
 
 
+@register_lowering_rule(lax.rev_p)
+def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
+  x_aval, = ctx.avals_in
+  shape = x_aval.shape
+  dims = tuple(axis for axis in dimensions if shape[axis] > 1)
+  if not dims:
+    return x
+
+  def _rev(val):
+    rank = val.ndim
+    for axis in dims:
+      if axis < rank - 2:
+        parts = lax.split(val, (1,) * shape[axis], axis)[::-1]
+        val = lax.concatenate(parts, axis)
+    minor_dims = tuple(axis for axis in dims if axis >= rank - 2)
+    if not minor_dims:
+      return val
+
+    is_bool = val.dtype == jnp.bool_
+    bitwidth = 32 if is_bool else dtypes.itemsize_bits(val.dtype)
+    if bitwidth not in (8, 16, 32):
+      raise NotImplementedError(
+          "lax.rev on Mosaic TPU only supports bool and 8-, 16-, or 32-bit"
+          f" types, got {val.dtype}")
+    info = tpu_info.get_tpu_info()
+    tpu_gen, lanes = info.generation, info.num_lanes
+    lane_min_gen = (
+        6 if bitwidth == 16 else (5 if rank == 1 and bitwidth == 8 else 4))
+    sublane_min_gen = 5 if bitwidth == 32 else 6
+    min_gen = max(
+        lane_min_gen if axis == rank - 1 else sublane_min_gen
+        for axis in minor_dims)
+    if tpu_gen < min_gen:
+      raise NotImplementedError(
+          f"lax.rev of {val.dtype}{list(shape)} along dimensions={dimensions}"
+          f" requires TPU v{min_gen}+, got TPU v{tpu_gen}")
+    idx_dtype = {8: jnp.uint8, 16: jnp.uint16, 32: jnp.uint32}[bitwidth]
+    sub_tile = info.num_sublanes * (32 // bitwidth)
+
+    def rev_minor(arr, axis):
+      axis_size = arr.shape[axis]
+      tile = lanes if axis == arr.ndim - 1 else sub_tile
+      # arith.xori lowers natively for i8/i16/i32; arith.subi needs i16/i32.
+      fits_tile = axis_size <= tile and (
+          bitwidth != 8 or axis_size & (axis_size - 1) == 0)
+      chunk_size = axis_size if fits_tile else tile
+      idx = lax.broadcasted_iota(
+          idx_dtype, (*arr.shape[:axis], chunk_size, *arr.shape[axis + 1:]),
+          axis)
+      last = idx_dtype(chunk_size - 1)
+      rev_idx = (
+          last - idx if chunk_size & (chunk_size - 1)
+          else lax.bitwise_xor(idx, last))[..., None]
+      batch = tuple(i for i in range(arr.ndim) if i != axis)
+      dnums = lax.GatherDimensionNumbers((), (axis,), (axis,), batch, batch)
+      rem = axis_size % chunk_size
+      sizes = (
+          *[chunk_size] * (axis_size // chunk_size), *([rem] if rem else []))
+      chunks = [lax.gather(chunk, rev_idx, dnums, (1,) * arr.ndim)
+                for chunk in lax.split(arr, sizes, axis)]
+      if not rem:
+        return lax.concatenate(chunks[::-1], axis)
+      else:
+        # Reversed tail sits in `[chunk_size - rem, chunk_size)`; roll to 0.
+        arr = lax.concatenate([*chunks[-2::-1], chunks[-1]], axis)
+        arr = tpu_primitives.roll(arr, jnp.int32(rem), axis)
+        return lax.slice_in_dim(arr, 0, axis_size, axis=axis)
+
+    if is_bool:
+      val = val.astype(jnp.int32)
+    if rank == 1:
+      axis_size, = shape
+      if axis_size > lanes and tpu_gen >= sublane_min_gen:
+        if pad := (-axis_size) % lanes:
+          val = lax.concatenate([val[:pad], val], 0)
+        folded = rev_minor(rev_minor(val.reshape(-1, lanes), 0), 1)
+        val = folded.reshape(-1)[:axis_size]
+      else:
+        val = rev_minor(val.reshape(1, axis_size), 1).reshape(axis_size)
+    else:
+      for axis in minor_dims:
+        val = rev_minor(val, axis)
+    return val.astype(jnp.bool_) if is_bool else val
+
+  return lower_fun(_rev)(ctx, x)
+
+
 @register_lowering_rule(lax.slice_p, kernel_types=[*tpu_core.CoreType])
 def _slice_lowering_rule(
     ctx: LoweringRuleContext, x, limit_indices, start_indices, strides
