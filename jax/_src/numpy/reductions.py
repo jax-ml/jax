@@ -1447,8 +1447,13 @@ def _std(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None,
       raise ValueError(f"dtype argument to jnp.std must be inexact; got {dtype}")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.std is not supported.")
+  computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
+  if computation_dtype != out_dtype:
+    # cast to the computation dtype to avoid narrowing before sqrt
+    a = a.astype(computation_dtype)
+    dtype = None
   return lax.sqrt(var(a, axis=axis, dtype=dtype, correction=correction,
-                      keepdims=keepdims, where=where, mean=mean))
+                      keepdims=keepdims, where=where, mean=mean)).astype(out_dtype)
 
 
 @export
@@ -2212,8 +2217,13 @@ def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanstd")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
+  computation_dtype, out_dtype = _var_promote_types(a.dtype, dtype)
+  if computation_dtype != out_dtype:
+    # cast to the computation dtype to avoid narrowing before sqrt
+    a = a.astype(computation_dtype)
+    dtype = None
   return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
-                         keepdims=keepdims, where=where, mean=mean))
+                         keepdims=keepdims, where=where, mean=mean)).astype(out_dtype)
 
 
 def _cumulative_reduction(

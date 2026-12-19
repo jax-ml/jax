@@ -766,6 +766,20 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self.assertEqual(jnp.isnan(z).sum(), 0)
 
   @jtu.sample_product(
+    jnp_fn=[jnp.std, jnp.nanstd],
+    ddof_expected=[(0, 4096.0), (1, 5792.0)],
+  )
+  def testStdFloat16LargeCotangent(self, jnp_fn, ddof_expected):
+    # Regression test for https://github.com/jax-ml/jax/issues/43278
+    ddof, expected = ddof_expected
+    x = jnp.array([0.96875, 1.03125], jnp.float16)
+    y, vjp_fn = jax.vjp(lambda x: jnp_fn(x, ddof=ddof), x)
+    self.assertEqual(y.dtype, jnp.float16)
+    grad, = vjp_fn(jnp.float16(8192))
+    self.assertEqual(grad.dtype, jnp.float16)
+    self.assertArraysEqual(grad, jnp.array([-expected, expected], jnp.float16))
+
+  @jtu.sample_product(
   [
     dict(shape=(5,), axis=None),
     dict(shape=(5,), axis=0),
