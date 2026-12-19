@@ -119,6 +119,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     reverse mode when used as the tangent solve of {func}`jax.lax.custom_root`
     or inside a {func}`jax.custom_jvp` rule, which previously raised
     `NotImplementedError` ({jax-issue}`#33872`, {jax-issue}`#5309`).
+  * {func}`jax.numpy.zeros_like`, {func}`~jax.numpy.ones_like`,
+    {func}`~jax.numpy.full_like` and {func}`~jax.numpy.empty_like` no longer
+    raise outside `jit` when `x` is replicated on a mesh and `shape` has fewer
+    dimensions than `x` ({jax-issue}`#43567`).
 
 ## JAX 0.12.1 (November 18, 2026)
 
