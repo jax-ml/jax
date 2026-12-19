@@ -1572,8 +1572,12 @@ def _divf_lowering_rule(
       ):
         rhs = _fragmented_array_from_ir(op.rhs, layout)
         return [fragmented_array_to_ir(1 / rhs, op.result.type)]
+  approx = op.fastmath == ir.Attribute.parse("#arith.fastmath<arcp>")
   return _binary_op_lowering_rule(
-      ctx, op, is_signed=None, impl=operator.truediv
+      ctx,
+      op,
+      is_signed=None,
+      impl=functools.partial(fa.FragmentedArray.div, approx=approx),
   )
 
 _lowerings[arith.DivFOp.OPERATION_NAME] = _divf_lowering_rule
