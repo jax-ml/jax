@@ -328,6 +328,25 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
         args_maker,
         tol=1e-4)
 
+  @jtu.sample_product(restart=[1, 2])
+  @jax.default_matmul_precision("float32")
+  def test_gmres_incremental_early_exit(self, restart):
+    A = np.diag(np.array([1., 2.], dtype=np.float32))
+    b = np.ones(2, dtype=np.float32)
+    # The first GMRES iterate minimizes ||b - A x|| over span(b).
+    Ab = A @ b
+    expected = b * ((Ab @ b) / (Ab @ Ab))
+    atol = 0.5
+    self.assertLess(np.linalg.norm(b - A @ expected), atol)
+    self.assertGreater(np.linalg.norm(b), atol)
+
+    x, _ = jax.scipy.sparse.linalg.gmres(
+        A, b, tol=0., atol=atol, restart=restart, maxiter=1,
+        solve_method='incremental')
+
+    self.assertAllClose(x, expected, atol=1e-6, rtol=1e-6)
+    self.assertLess(np.linalg.norm(b - A @ x), atol)
+
   @jtu.sample_product(
     shape=[(2, 2), (7, 7)],
     dtype=float_types + complex_types,
