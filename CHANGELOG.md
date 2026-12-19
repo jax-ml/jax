@@ -92,6 +92,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     scalars. Promotions that change floating-point precision (such as `float32`
     with `complex128`, or `float16` with `complex64`) still raise a
     {class}`~jax.dtypes.TypePromotionError`.
+  * AutoPGLE (`jax_enable_pgle`) with CUDA 13.4 or newer no longer disables
+    command buffers (CUDA graphs) when collecting profile data
+    (`jax_pgle_allow_command_buffers`).
 * Bug fixes
   * Fixed {func}`jax.numpy.linalg.eigh` and {func}`jax.lax.linalg.eigh` on TPU
     for matrices larger than 256 rows: singular or trivial QDWH split points
