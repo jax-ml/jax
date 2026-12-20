@@ -20,6 +20,7 @@ import jax
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
 import jax.experimental.pallas.ops.tpu.megablox as mblx
+from jax.experimental.pallas.ops.tpu.megablox.gmm import make_group_metadata
 import jax.numpy as jnp
 import numpy as np
 
@@ -333,6 +334,44 @@ class GroupedMatmulTest(jtu.JaxTestCase):
     expected_grad_lhs, expected_grad_rhs, *_ = reference_vjpfun(cotangent)
     self.assert_allclose(grad_lhs, expected_grad_lhs, atol=atol, rtol=rtol)
     self.assert_allclose(grad_rhs, expected_grad_rhs, atol=atol, rtol=rtol)
+
+
+@jtu.with_config(jax_numpy_dtype_promotion="standard")
+class MakeGroupMetadataTest(jtu.JaxTestCase):
+  """CPU-runnable tests for the group metadata plan (no TPU required)."""
+
+  @parameterized.parameters(6000, 7000, 10000)
+  def test_large_tiles_m_group_start_tile_is_visited(self, tiles_m):
+    # Regression test: counting partial tile ids with a float32 histogram
+    # miscounted for large tiles_m, so a group starting inside a tile near
+    # the end never visited that tile and its rows there were skipped.
+    tm = 1024
+    m = tiles_m * tm
+    tile = tiles_m - 2
+    start = tile * tm + tm // 2
+    group_sizes = jnp.array([start, m - start], jnp.int32)
+    (_, group_ids, m_tile_ids), num_tiles = (
+        make_group_metadata(
+            group_sizes=group_sizes,
+            m=m,
+            tm=tm,
+            start_group=jnp.int32(0),
+            num_nonzero_groups=2,
+        )
+    )
+    n = int(num_tiles)
+    visits = set(
+        zip(
+            np.asarray(group_ids)[:n].tolist(),
+            np.asarray(m_tile_ids)[:n].tolist(),
+        )
+    )
+    self.assertIn((1, tile), visits)
+    # Every tile is visited, and the shared tile exactly twice.
+    self.assertEqual(n, tiles_m + 1)
+    self.assertEqual(
+        sorted(t for _, t in visits), sorted([*range(tiles_m), tile])
+    )
 
 
 if __name__ == "__main__":
