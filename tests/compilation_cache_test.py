@@ -34,6 +34,7 @@ from jax import jit
 from jax import lax
 from jax import numpy as jnp
 from jax import pmap
+from jax._src import cache_key
 from jax._src import compilation_cache as cc
 from jax._src import compiler
 from jax._src import config
@@ -153,6 +154,76 @@ class CompilationCacheTest(CompilationCacheTestCase):
           "serialize executable only works on " + ",".join(supported_platforms)
       )
     super().setUp()
+
+  def test_cache_distinguishes_jaxlib_builds(self):
+    with tempfile.TemporaryDirectory() as temp_dir:
+      def mul_add(x):
+        return x * 2 + 1
+
+      def run(build_contents):
+        build = pathlib.Path(temp_dir) / "native-build"
+        build.write_bytes(build_contents)
+        # Each invocation represents a fresh process/home for the native build,
+        # while retaining the persistent cache entries from earlier invocations.
+        cache_key._jaxlib_build_digest.cache_clear()
+        try:
+          with mock.patch.object(cache_key, "_jaxlib_build_path",
+                                 return_value=str(build)):
+            jax.clear_caches()
+            self.assertEqual(
+                int(jax.jit(mul_add)(np.int32(3)).block_until_ready()), 7
+            )
+        finally:
+          cache_key._jaxlib_build_digest.cache_clear()
+
+      run(b"build A")
+      self.assertEqual(count_cache_items(), 1)
+      run(b"build A")
+      self.assertEqual(count_cache_items(), 1)
+      run(b"build B")
+      self.assertEqual(count_cache_items(), 2)
+      run(b"build B")
+      self.assertEqual(count_cache_items(), 2)
+
+  def test_disabled_cache_does_not_read_jaxlib_build(self):
+    with (config.enable_compilation_cache(False),
+          mock.patch.object(cache_key, "_jaxlib_build_digest") as digest):
+      self.assertEqual(int(jax.jit(lambda x: x + 1)(np.int32(2))), 3)
+    digest.assert_not_called()
+    self.assertEqual(count_cache_items(), 0)
+
+  def test_unconfigured_cache_does_not_read_jaxlib_build(self):
+    with (config.compilation_cache_dir(None),
+          mock.patch.object(cc, "_cache", None),
+          mock.patch.object(cache_key, "_jaxlib_build_digest") as digest):
+      self.assertEqual(int(jax.jit(lambda x: x + 1)(np.int32(2))), 3)
+    digest.assert_not_called()
+
+  def test_multi_process_key_does_not_read_jaxlib_build(self):
+    computation = jax.jit(lambda x: x + 1).lower(1).compiler_ir()
+    backend = xla_bridge.get_backend()
+    devices = mock.MagicMock(spec=xc.DeviceList)
+    devices.process_indices = {0, 1}
+    devices.__iter__.return_value = [jax.local_devices()[0]]
+    options = compiler.get_compile_options(num_replicas=1, num_partitions=1)
+    with mock.patch.object(cache_key, "_jaxlib_build_digest") as digest:
+      digest.return_value = b"build A"
+      key_a = compiler._get_cache_key(options, backend, computation, devices)
+      digest.side_effect = OSError("could not read build")
+      key_b = compiler._get_cache_key(options, backend, computation, devices)
+    digest.assert_not_called()
+    self.assertIsNotNone(key_a)
+    self.assertEqual(key_a, key_b)
+
+  def test_missing_jaxlib_build_skips_persistent_cache(self):
+    cache_key._jaxlib_build_digest.cache_clear()
+    self.addCleanup(cache_key._jaxlib_build_digest.cache_clear)
+    with tempfile.TemporaryDirectory() as temp_dir:
+      missing = pathlib.Path(temp_dir) / "missing-native-build"
+      with mock.patch.object(cache_key, "_jaxlib_build_path",
+                             return_value=str(missing)):
+        self.assertEqual(int(jax.jit(lambda x: x + 1)(np.int32(2))), 3)
+    self.assertEqual(count_cache_items(), 0)
 
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
@@ -887,7 +958,8 @@ class CompilationCacheTest(CompilationCacheTestCase):
         "zstandard" if compressed.startswith(b"\x28\xb5\x2f\xfd") else "zlib"
     )
     expected_key = cc.cache_key.get(
-        computation, devices, compile_options, backend, expected_algorithm
+        computation, devices, compile_options, backend, expected_algorithm,
+        include_jaxlib_build=True,
     )
     self.assertEqual(
         cc.get_cache_key(computation, devices, compile_options, backend),

@@ -26,6 +26,7 @@ import time
 from typing import Any
 import warnings
 
+from jax._src import cache_key as cache_key_lib
 from jax._src import compilation_cache
 from jax._src import config as config
 from jax._src import distributed
@@ -664,7 +665,7 @@ def _get_cache_key(
         backend,
         config.remove_custom_partitioning_ptr_from_cache_key.value,
     )
-  except _jax.JaxRuntimeError as ex:
+  except (_jax.JaxRuntimeError, cache_key_lib.JaxlibBuildError) as ex:
     logger.error("compile_or_get_cached: unable to generate cache key, "
                   "skipping the cache: %s", ex)
   return None

@@ -14,6 +14,7 @@
 
 import base64
 import copy
+import functools
 import hashlib
 import io
 import json
@@ -64,6 +65,28 @@ def custom_hook() -> str:
   return ""
 
 
+class JaxlibBuildError(RuntimeError):
+  """The native jaxlib build could not be identified."""
+
+
+def _jaxlib_build_path() -> str:
+  # The _jax extension links against the common library containing XLA.
+  filename = {
+      "darwin": "libjax_common.dylib",
+      "win32": "jax_common.dll",
+  }.get(sys.platform, "libjax_common.so")
+  return os.path.join(os.path.dirname(type_cast(str, _jax.__file__)), filename)
+
+
+@functools.cache
+def _jaxlib_build_digest() -> bytes:
+  try:
+    with open(_jaxlib_build_path(), "rb") as lib:
+      return hashlib.file_digest(lib, "sha256").digest()
+  except OSError as err:
+    raise JaxlibBuildError(str(err)) from err
+
+
 def get(
     module: ir.Module,
     devices: xla_client.DeviceList,
@@ -71,6 +94,8 @@ def get(
     backend: xla_client.Client,
     compression_algorithm: str = "zstandard",
     ignore_custom_partitioning: bool = False,
+    *,
+    include_jaxlib_build: bool = False,
 ) -> str:
   """Creates a hashed string to use as a key to the compilation cache.
 
@@ -86,6 +111,8 @@ def get(
       for the executable before persisting in the cache
     ignore_custom_partitioning: whether to remove custom_partitioning callback
       pointers from the computation.
+    include_jaxlib_build: whether to distinguish native jaxlib builds with the
+      same version.
 
   Typical return value example:
    'jit__psum-14ac577cdb2ef6d986078b4054cc9893a9a14a16dbb0d8f37b89167c1f1aacdf'
@@ -132,6 +159,12 @@ def get(
       ),
       ("custom_hook", lambda hash_obj: _hash_string(hash_obj, custom_hook())),
   ]
+
+  if include_jaxlib_build:
+    entries.append((
+        "jaxlib build",
+        lambda hash_obj: hash_obj.update(_jaxlib_build_digest()),
+    ))
 
   hash_obj = hashlib.sha256()
   for name, hashfn in entries:
