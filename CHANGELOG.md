@@ -50,6 +50,15 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     `jax_embedded_constants_max_bytes=-1`. See {ref}`constants-note` for
     details.
   * JAX now requires ml_dtypes version 0.7.0 or newer.
+  * {func}`jax.lax.dot_general`, and the {mod}`jax.numpy` functions built on
+    it, now raise a `ValueError` for complex operands when an explicit
+    {class}`~jax.lax.DotAlgorithm` or {class}`~jax.lax.DotAlgorithmPreset` is
+    requested, whether through `precision` or `jax_default_matmul_precision`.
+    None of the presets name a complex precision type, so the operands were
+    cast to a real one, which discarded the imaginary part and returned the
+    dot of the real parts with nothing to indicate it.
+    `DotAlgorithmPreset.DEFAULT` and the `ANY_F8_*` presets accept any input
+    type and are unaffected.
 * Deprecations
   * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
     deprecated (following NumPy 2.6). Use {func}`jax.numpy.tensordot` with

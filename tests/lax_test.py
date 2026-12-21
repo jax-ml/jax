@@ -1647,6 +1647,25 @@ class LaxTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(ValueError, "The dot algorithm"):
       lax.dot(lhs, rhs, precision="ANY_F8_ANY_F8_F32")
 
+  def testDotAlgorithmComplexOperands(self):
+    # https://github.com/jax-ml/jax/issues/42329
+    # The complex operands were converted to the algorithm's real precision
+    # type, which discarded the imaginary part and quietly returned
+    # Re(lhs) @ Re(rhs). The dtypes decide this, so every platform raises.
+    lhs = np.array([[1 + 1j]], np.complex64)
+    rhs = np.array([[1j]], np.complex64)
+    for precision in ["F32_F32_F32", "BF16_BF16_F32"]:
+      with self.assertRaisesRegex(ValueError, "discard its imaginary part"):
+        lax.dot(lhs, rhs, precision=precision)
+      with self.assertRaisesRegex(ValueError, "discard its imaginary part"):
+        with jax.default_matmul_precision(precision):
+          jnp.matmul(lhs, rhs)
+
+    # DEFAULT names no precision type, so it still computes the complex dot.
+    self.assertAllClose(
+        lax.dot(lhs, rhs, precision=lax.DotAlgorithmPreset.DEFAULT),
+        np.array([[-1 + 1j]], np.complex64))
+
   @jtu.sample_product(precision=["F32_F32_F32", "F16_F16_F32"])
   def testDotAlgorithmCasting(self, precision):
     if jtu.test_device_matches(["tpu"]):
