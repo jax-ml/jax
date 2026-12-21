@@ -66,7 +66,6 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -1595,10 +1594,6 @@ class JitTest(jtu.BufferDonationTestCase):
     self.assertEqual(f._cache_size(), 1)
 
   @jtu.sample_product(dtype=jtu.dtypes.numeric)
-  @unittest.skipIf(
-      xla_version < 96,
-      "Requires xla_version >= 96",
-  )
   def test_jit_non_native_byte_order(self, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/42712
     native = np.array([1, 3], dtype=dtype)
@@ -1660,10 +1655,6 @@ class JitTest(jtu.BufferDonationTestCase):
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
 
-  @unittest.skipIf(
-      xla_version < 99,
-      "Requires xla_version >= 99",
-  )
   def test_jit_large_fusion_intrinsic_lowering(self):
     # Regression test for https://github.com/jax-ml/jax/issues/43054:
     # XLA:CPU LowerXlaIntrinsicLibPass previously ran greedy region
@@ -1703,11 +1694,6 @@ class JitTest(jtu.BufferDonationTestCase):
     tol = {np.float32: 1e-3, np.float64: 1e-6}
     self.assertAllClose(out, expected, rtol=tol, atol=tol)
 
-
-  @unittest.skipIf(
-      jaxlib_extension_version < 533,
-      "Requires jaxlib_extension_version >= 533",
-  )
   def test_execution_options_custom_options(self):
     traces = 0
 

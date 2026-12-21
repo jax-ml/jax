@@ -20,7 +20,6 @@ import jax
 import jax.numpy as jnp
 from jax._src import config
 from jax._src import test_util as jtu
-from jax._src.lib import xla_version
 from jax._src.cudnn.fused_attention_stablehlo import (
     dot_product_attention,
     paged_attention,
@@ -409,8 +408,6 @@ class DotProductAttentionTest(jtu.JaxTestCase):
   @jtu.run_on_devices("cuda")
   def test_sdpa_value_and_grad_donate_argnums(self, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/42820
-    if xla_version < 99:
-      self.skipTest("Requires xla_version >= 99")
     try:
       check_cudnn_version()
     except RuntimeError as e:

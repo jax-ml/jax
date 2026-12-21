@@ -35,7 +35,6 @@ from jax._src import dtypes
 from jax._src import hijax
 from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
-from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
 import jax.experimental.mosaic.gpu as mgpu
 import jax.numpy as jnp
@@ -766,15 +765,13 @@ class PallasCallTest(ptu.PallasTPUTest):
         )
     ):
       self.skipTest(f"{precision} is not supported on TPU.")
-    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    # TODO(ivyzheng): Remove once the libtpu version is rolled up.
     if (
         jtu.test_device_matches(["tpu"])
         and precision == jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9
-        and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"))
+        and not jtu.is_libtpu_at_least("0.0.55")
     ):
-      self.skipTest(
-          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
-      )
+      self.skipTest("BF16_BF16_F32_X9 requires libtpu >= 0.0.55.")
 
     @functools.partial(
         self.pallas_call,

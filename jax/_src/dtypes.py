@@ -32,7 +32,6 @@ import warnings
 from jax._src import config
 from jax._src import traceback_util
 from jax._src.lib import _jax
-from jax._src.lib import jaxlib_extension_version
 from jax._src.typing import Array, DType, DTypeLike
 from jax._src.util import cache, set_module
 import ml_dtypes
@@ -627,22 +626,18 @@ string_dtype = np.dtypes.StringDType()
 # Experimental raw-bytes dtype (backed by IFRT DType::kBytes, no UTF-8
 # validation). Offers no compatibility guarantee and will be deprecated once
 # NumPy NEP 58 lands.
-bytes_dtype: np.dtype | None = (
-    _jax.bytes_dtype if jaxlib_extension_version >= 535 else None
-)
+bytes_dtype: np.dtype = _jax.bytes_dtype
 
 
 def is_string_or_bytes_dtype(dtype: Any) -> bool:
   """Returns True if `dtype` is `string_dtype` or experimental `bytes_dtype`."""
-  return dtype == string_dtype or (
-      bytes_dtype is not None and dtype == bytes_dtype
-  )
+  return dtype == string_dtype or dtype == bytes_dtype
 
 
 _jax_dtype_set = {
     float0,
     string_dtype,
-    *(() if bytes_dtype is None else (bytes_dtype,)),
+    bytes_dtype,
     *_bool_types,
     *_int_types,
     *_float_types,

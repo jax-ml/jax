@@ -93,12 +93,7 @@ import jaxlib.xla_client as xla_client  # noqa: F401
 # number that can be used to perform changes without breaking the main
 # branch on the Jax github.
 jaxlib_extension_version: int = getattr(xla_client, '_version', 0)
-# TODO(phawkins): Simplify fallback and remove ifrt_version once the minimum
-# jaxlib version defines _xla_version.
-xla_version: int = getattr(
-    xla_client, '_xla_version', getattr(xla_client, '_ifrt_version', 0)
-)
-ifrt_version: int = xla_version
+xla_version: int = getattr(xla_client, '_xla_version', 0)
 
 import jaxlib.lapack as lapack  # noqa: F401
 import jaxlib.utils as utils  # noqa: F401
@@ -109,22 +104,14 @@ import jaxlib._xla as _xla  # noqa: F401
 
 import jaxlib.mlir._mlir_libs._jax_mlir_ext as jax_mlir_ext  # noqa: F401
 
-donation_recovery: ModuleType | None
-if jaxlib_extension_version >= 527:
-  from jaxlib._jax import donation_recovery as donation_recovery  # noqa: F401
-else:
-  donation_recovery = None
+from jaxlib._jax import donation_recovery as donation_recovery  # noqa: F401
 from jaxlib._jax import guard_lib as guard_lib  # noqa: F401
 from jaxlib._jax import jax_jit as jax_jit  # noqa: F401
 from jaxlib._jax import pytree as pytree  # noqa: F401
 from jaxlib._jax import Device as Device  # noqa: F401
 from jaxlib import _profiler as _profiler  # noqa: F401
 from jaxlib import _profile_data as _profile_data  # noqa: F401
-_gpu_spec: ModuleType | None
-if jaxlib_extension_version >= 532:
-  from jaxlib import _gpu_spec as _gpu_spec  # noqa: F401
-else:
-  _gpu_spec = None
+from jaxlib import _gpu_spec as _gpu_spec  # noqa: F401
 
 from jaxlib._jax import ffi as ffi  # noqa: F401
 import jaxlib.plugin_support as plugin_support

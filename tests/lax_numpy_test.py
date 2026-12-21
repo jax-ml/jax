@@ -51,7 +51,6 @@ from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src.lax import lax as lax_internal
-from jax._src.lib import xla_version
 from jax._src.numpy import ufuncs as jnp_ufuncs
 from jax._src.util import safe_zip, tuple_update
 
@@ -1772,7 +1771,6 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     self.assertArraysEqual(jnp.concatenate(arrays, axis=None),
                            np.concatenate(arrays, axis=None))
 
-  @unittest.skipIf(xla_version < 93, "Requires xla_version >= 93")
   def testConcatenateIndexedElements(self):
     # Regression test for https://github.com/jax-ml/jax/issues/42758
     @jax.jit

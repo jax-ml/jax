@@ -25,7 +25,6 @@ from jax._src import numpy as jnp
 from jax._src import state
 from jax._src import tree_util
 from jax._src import util
-from jax._src.lib import xla_version
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import arith
 from jax._src.lib.mlir.dialects import memref
@@ -98,8 +97,6 @@ def _load_vreg(
     )
   assert not expand
   sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
-  if xla_version < 99:
-    return tpu.LoadOp(out_vec_type, ref, starts, cast(Any, sublane_mask)).result
   return tpu.load(
       out_vec_type,
       ref,
@@ -374,16 +371,13 @@ def _store_lowering_rule(
     else:
       assert not compress
       sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
-      if xla_version < 99:
-        tpu.StoreOp(val, ref, starts, cast(Any, sublane_mask), add=add)
-      else:
-        tpu.store(
-            val,
-            ref,
-            indices=starts,
-            sublane_mask=sublane_mask,
-            add=add,
-        )
+      tpu.store(
+          val,
+          ref,
+          indices=starts,
+          sublane_mask=sublane_mask,
+          add=add,
+      )
     return old_val
   # Load and store at the full memref rank, keeping integer-indexed dims as
   # size 1, because apply-vector-layout requires the vector rank to match

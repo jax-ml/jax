@@ -18,7 +18,6 @@ import threading
 from absl.testing import absltest
 import jax
 from jax._src.lib import _jax
-from jax._src.lib import jaxlib_extension_version
 from jax._src import test_util as jtu
 from jax._src.lib import xla_client as xc
 
@@ -86,10 +85,6 @@ class DeviceTest(jtu.JaxTestCase):
     self.assertTrue(dl.is_fully_addressable)
     self.assertEqual(dl.addressable_device_list, dl)
 
-  @absltest.skipIf(
-      jaxlib_extension_version < 537,
-      'Requires jaxlib_extension_version >= 537',
-  )
   def test_duck_typed_device_list_concurrent_process_indices(self):
     entered = threading.Event()
     proceed = threading.Event()
@@ -143,17 +138,16 @@ class DeviceTest(jtu.JaxTestCase):
     dl_mixed = xc.DeviceList((devs[0], duck))
     self.assertEqual(tuple(dl_mixed), (devs[0], duck))
 
-    if jaxlib_extension_version >= 538:
-      uninit_dev = _jax.Device.__new__(_jax.Device)
-      dl_uninit = xc.DeviceList((uninit_dev,))
-      self.assertEqual(tuple(dl_uninit), (uninit_dev,))
+    uninit_dev = _jax.Device.__new__(_jax.Device)
+    dl_uninit = xc.DeviceList((uninit_dev,))
+    self.assertEqual(tuple(dl_uninit), (uninit_dev,))
 
-      class SubDevice(_jax.Device):
-        pass
+    class SubDevice(_jax.Device):
+      pass
 
-      uninit_sub = SubDevice.__new__(SubDevice)
-      dl_uninit_sub = xc.DeviceList((uninit_sub,))
-      self.assertEqual(tuple(dl_uninit_sub), (uninit_sub,))
+    uninit_sub = SubDevice.__new__(SubDevice)
+    dl_uninit_sub = xc.DeviceList((uninit_sub,))
+    self.assertEqual(tuple(dl_uninit_sub), (uninit_sub,))
 
 
 if __name__ == '__main__':

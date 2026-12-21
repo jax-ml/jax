@@ -36,8 +36,6 @@ class GpuInfo:
 
 @functools.cache
 def _specs_by_device_kind() -> dict[str, GpuInfo]:
-  if _gpu_spec is None:
-    return {}
   aliases: dict[str, GpuInfo] = {}
   canonical: dict[str, GpuInfo] = {}
   for model in _gpu_spec.GpuModel:

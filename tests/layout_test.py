@@ -21,7 +21,6 @@ import jax
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.layout import LayoutMode, use_layout_mode
-from jax._src.lib import xla_version
 from jax._src.pjit import relayout
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src.util import safe_zip
@@ -595,10 +594,7 @@ class LayoutTest(jtu.JaxTestCase):
 
     sds = jax.ShapeDtypeStruct(np_inp.shape, np_inp.dtype, sharding=s)
     f.lower(sds).compile()(arr)
-    if xla_version >= 94:
-      self.assertTrue(arr.is_deleted())
-    else:
-      self.assertFalse(arr.is_deleted())
+    self.assertTrue(arr.is_deleted())
 
   def test_donation_error_on_auto(self):
     @jax.jit(donate_argnums=0, in_shardings=Format(Layout.AUTO))

@@ -53,7 +53,6 @@ from jax._src.lax import ann
 from jax._src.lax import control_flow
 from jax._src.lax import lax as lax_internal
 from jax._src.lax.control_flow import BranchesPlatforms
-from jax._src.lib import xla_version
 from jax._src.lib import jax_mlir_ext
 from jax._src.lib import xla_client
 from jax._src.lib.mlir import ir
@@ -3376,16 +3375,11 @@ def _parse_dot_precision_attr(
     case lax.Precision.HIGHEST | lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
       attr = "#tpu.contract_precision<fp32>"
     case lax.DotAlgorithmPreset.BF16_BF16_F32_X9:
-      # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-      if (
-          ctx.forward_compatible
-          or xla_version < 97
-          or not ctx.is_libtpu_at_least("0.0.55")
-      ):
+      # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+      if ctx.forward_compatible or not ctx.is_libtpu_at_least("0.0.55"):
         raise NotImplementedError(
             "BF16_BF16_F32_X9 dot precision is not supported in"
-            " forward-compatible mode and requires a newer jaxlib"
-            f" (xla_version >= 97, got {xla_version}) and libtpu >= 0.0.55."
+            " forward-compatible mode and requires libtpu >= 0.0.55."
         )
       attr = "#tpu.contract_precision<bf16x9>"
     case _:
@@ -4124,14 +4118,9 @@ def _reduce_index_helper(
     raise NotImplementedError("Only single axis reduction supported")
 
   axis = axes[0]
-  # Mosaic natively supports 1D inputs to tpu.reduce_index since XLA version
-  # 89. Older versions (and the forward compatible serialization format, which
-  # drops the reduced dimension) require reshaping the input to 2D first.
-  supports_1d = (
-      xla_version >= 89
-      and ctx.is_libtpu_at_least("0.0.54")
-      and not ctx.forward_compatible
-  )
+  # Older libtpu versions (and the forward compatible serialization format,
+  # which drops the reduced dimension) require reshaping 1D inputs to 2D first.
+  supports_1d = ctx.is_libtpu_at_least("0.0.54") and not ctx.forward_compatible
   is_1d = len(x_aval.shape) == 1
   reshape_1d = is_1d and not supports_1d
   if reshape_1d:

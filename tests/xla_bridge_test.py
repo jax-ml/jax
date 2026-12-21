@@ -25,7 +25,6 @@ from jax._src import test_util as jtu
 from jax._src import xla_bridge as xb
 from jax._src.lib import _jax
 from jax._src.lib import _profiler
-from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 
 config.parse_flags_with_absl()
@@ -159,11 +158,10 @@ class XlaBridgeTest(jtu.JaxTestCase):
           actual.device_assignment.serialize(),
           expected.device_assignment.serialize(),
       )
-    if jaxlib_extension_version >= 526:
-      with self.assertRaisesRegex(_jax.JaxRuntimeError, "must be positive"):
-        xc.DeviceAssignment.create(da, 0, len(da))
-      with self.assertRaisesRegex(_jax.JaxRuntimeError, "does not match"):
-        xc.DeviceAssignment.create(da, 1, len(da) + 1)
+    with self.assertRaisesRegex(_jax.JaxRuntimeError, "must be positive"):
+      xc.DeviceAssignment.create(da, 0, len(da))
+    with self.assertRaisesRegex(_jax.JaxRuntimeError, "does not match"):
+      xc.DeviceAssignment.create(da, 1, len(da) + 1)
     with self.assertRaisesRegex(
         ValueError, "device_assignment length.*does not match"
     ):

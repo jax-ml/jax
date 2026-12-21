@@ -301,10 +301,6 @@ class JaxJitTest(jtu.JaxTestCase):
         cache,
     )
 
-  @absltest.skipIf(
-      jaxlib.jaxlib_extension_version < 534,
-      "Requires jaxlib_extension_version >= 534",
-  )
   def testPjitFunctionCacheReentrantClear(self):
     cache = jaxlib._jax.PjitFunctionCache()
     f = lambda x: x
@@ -325,10 +321,6 @@ class JaxJitTest(jtu.JaxTestCase):
     if not jtu.is_gil_disabled():
       self.assertIsNone(w())
 
-  @absltest.skipIf(
-      jaxlib.jaxlib_extension_version < 534,
-      "Requires jaxlib_extension_version >= 534",
-  )
   def testPjitFunctionCacheReentrantKeyEq(self):
     cache = jaxlib._jax.PjitFunctionCache()
     f = lambda x: x
@@ -356,10 +348,6 @@ class JaxJitTest(jtu.JaxTestCase):
     self._make_pjit(cache, f, KeyB())
     self.assertEqual(seen, [KeyA])
 
-  @absltest.skipIf(
-      jaxlib.jaxlib_extension_version < 534,
-      "Requires jaxlib_extension_version >= 534",
-  )
   def testPjitFunctionCacheNonWeakrefableFunction(self):
     class Callable:
       __slots__ = ()

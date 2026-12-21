@@ -24,7 +24,6 @@ from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
-from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
 from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
@@ -1379,11 +1378,9 @@ class OpsTest(ptu.PallasTPUTest):
         lax.DotAlgorithmPreset.BF16_BF16_F32_X9,
         "BF16_BF16_F32_X9",
     )
-    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-    if is_x9 and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55")):
-      self.skipTest(
-          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
-      )
+    # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+    if is_x9 and not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("BF16_BF16_F32_X9 requires libtpu >= 0.0.55.")
     k0, k1 = jax.random.split(jax.random.key(0))
     lhs = jax.random.normal(k0, (128, 128), dtype=jnp.float32)
     rhs = jax.random.normal(k1, (128, 128), dtype=jnp.float32)
@@ -1431,11 +1428,9 @@ class OpsTest(ptu.PallasTPUTest):
 
   @parameterized.parameters(False, True)
   def test_dot_algorithm_preset_bf16x9_cancellation(self, transpose_rhs):
-    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-    if xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"):
-      self.skipTest(
-          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
-      )
+    # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+    if not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest("BF16_BF16_F32_X9 requires libtpu >= 0.0.55.")
     # Construct inputs where hi/mid terms cancel across K, leaving only mid*lo
     # (which BF16_BF16_F32_X6 drops to 0.0 while BF16_BF16_F32_X9 preserves).
     m, l = np.float32(2.0**-9), np.float32(2.0**-18)
@@ -1504,13 +1499,12 @@ class OpsTest(ptu.PallasTPUTest):
       rhs_shape=(128, 128),
       transpose_rhs=False,
   ):
-    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-    if precision == lax.DotAlgorithmPreset.BF16_BF16_F32_X9 and (
-        xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55")
+    # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+    if (
+        precision == lax.DotAlgorithmPreset.BF16_BF16_F32_X9
+        and not jtu.is_libtpu_at_least("0.0.55")
     ):
-      self.skipTest(
-          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
-      )
+      self.skipTest("BF16_BF16_F32_X9 requires libtpu >= 0.0.55.")
     is_matvec = transpose_rhs and rhs_shape[0] == 1
     if (
         not is_matvec

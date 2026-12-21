@@ -29,7 +29,6 @@ from jax import flatten_util
 from jax import tree_util
 from jax._src import flattree as ft
 from jax._src import test_util as jtu
-from jax._src.lib import jaxlib_extension_version
 from jax._src.tree_util import (
     prefix_errors, broadcast_flattened_prefix_with_treedef,
     default_registry, dispatch_registry)
@@ -1101,9 +1100,6 @@ class TreeTest(jtu.JaxTestCase):
     self.assertLen(leaves, 1)
 
   def testFromNodeDataAndChildren(self):
-    if jaxlib_extension_version < 528:
-      self.skipTest("Requires jaxlib_extension_version >= 528")
-
     leaf_td = tree_util.tree_structure(0)
 
     # 1. @register_dataclass with list aux_data (e.g. from json.loads).

@@ -23,7 +23,6 @@ from absl.testing import parameterized
 import jax
 from jax._src import test_util as jtu
 from jax._src.lib import hlo as _hlo
-from jax._src.lib import jaxlib_extension_version
 from jax.experimental import topologies
 import jax.extend.xla as jex_xla
 import jax.numpy as jnp
@@ -102,8 +101,6 @@ class XlaTransformTest(jtu.JaxTestCase):
       jex_xla.PipelineStage.POST_SCHEDULER,
   )
   def test_callback_receives_module_config(self, stage):
-    if jaxlib_extension_version < 530:
-      self.skipTest("Requires jaxlib with module_config support")
     seen = []
 
     def record(serialized_hlo: bytes, module_config: bytes) -> None:
@@ -127,13 +124,6 @@ class XlaTransformTest(jtu.JaxTestCase):
         "fdo_profile": profile})(x)
     # HloModuleConfigProto.fdo_profile is a bytes field, so it appears verbatim.
     self.assertTrue(any(profile in c for c in seen), seen)
-
-  def test_register2_requires_new_jaxlib(self):
-    if jaxlib_extension_version >= 530:
-      self.skipTest("Only applies to jaxlib without module_config support")
-    with self.assertRaises(NotImplementedError):
-      jex_xla.register_hlo_module_transformation2(
-          lambda hlo_module, module_config: None, name="unsupported_test")
 
   @jtu.skip_on_devices("cpu")
   def test_sin_to_cos_platform_filtering(self):

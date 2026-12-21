@@ -228,18 +228,9 @@ def get_compile_options(
             f' match num_replicas ({num_replicas}) * num_partitions'
             f' ({num_partitions}).'
         )
-      if lib.jaxlib_extension_version >= 526:
-        device_assignment = xc.DeviceAssignment.create(
-            device_assignment, num_replicas, num_partitions
-        )
-      else:
-        device_assignment = xc.DeviceAssignment.create(
-            np.fromiter(
-                (d.id for d in device_assignment),
-                dtype=np.int32,
-                count=len(device_assignment),
-            ).reshape((num_replicas, num_partitions))
-        )
+      device_assignment = xc.DeviceAssignment.create(
+          device_assignment, num_replicas, num_partitions
+      )
     else:
       device_assignment = np.array(device_assignment)
 
@@ -290,12 +281,6 @@ def get_compile_options(
 
   debug_options = compile_options.executable_build_options.debug_options
   if not config.cpu_flush_subnormals.value:
-    if lib.jaxlib_extension_version < 529 or lib.xla_version < 92:
-      raise RuntimeError(
-          "jax_cpu_flush_subnormals=False requires jaxlib_extension_version >="
-          f" 529 and xla_version >= 92 (got {lib.jaxlib_extension_version} and"
-          f" {lib.xla_version})."
-      )
     debug_options.xla_cpu_ftz = False
   if lib.cuda_path is not None:
     debug_options.xla_gpu_cuda_data_dir = lib.cuda_path

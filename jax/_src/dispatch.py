@@ -46,7 +46,6 @@ from jax._src.interpreters import pxla
 from jax._src.api_util import InternalFloatingPointError
 from jax._src.layout import Layout, Format
 from jax._src.lib import _jax
-from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.mesh import AbstractMesh, Mesh, get_abstract_mesh
 from jax._src.monitoring import record_scalar, record_event_duration_secs, record_event_time_span
@@ -476,8 +475,7 @@ def _device_put_host_with_layout(
     dll: Layout,
     copy: ArrayCopySemantics,
 ) -> Any:
-  if (jaxlib_extension_version < 539 or
-      not isinstance(x, (np.ndarray, np.generic, int, float, complex)) or
+  if (not isinstance(x, (np.ndarray, np.generic, int, float, complex)) or
       aval.dtype == dtypes.float0 or
       (isinstance(s, NamedSharding) and s.spec.unreduced)):
     return None

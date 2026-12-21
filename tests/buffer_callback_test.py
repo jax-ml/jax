@@ -18,7 +18,6 @@ import numpy as np
 
 import jax
 from jax._src import test_util as jtu
-from jax._src.lib import jaxlib_extension_version
 from jax._src.typing import DLDeviceType
 from jax.experimental import buffer_callback
 import jax.numpy as jnp
@@ -77,9 +76,8 @@ class BufferCallbackTest(jtu.JaxTestCase):
 
     def callback(ctx, out, arg):
       del ctx  # unused
-      if jaxlib_extension_version >= 532:
-        self.assertEqual(arg.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
-        self.assertEqual(out.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
+      self.assertEqual(arg.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
+      self.assertEqual(out.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
 
       x = np.from_dlpack(arg)
       self.assertArraysEqual(x, data)

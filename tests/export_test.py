@@ -35,7 +35,6 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
-from jax._src import lib
 from jax._src import test_util as jtu
 from jax._src import xla_bridge as xb
 from jax._src.interpreters import mlir
@@ -648,23 +647,22 @@ class JaxExportTest(jtu.JaxTestCase):
           serialized_name="test_pytree_namedtuple_error.SomeType",
       )
 
-    if jax._src.lib.jaxlib_extension_version >= 528:
-      CustomNT = collections.namedtuple("CustomNT", ("a", "meta"))
-      tree_util.register_pytree_node(
-          CustomNT,
-          lambda o: ((o.a,), o.meta),
-          lambda meta, children: CustomNT(children[0], meta),
-      )
-      export.register_pytree_node_serialization(
-          CustomNT,
-          serialized_name="test_pytree_namedtuple_error.CustomNT",
-          serialize_auxdata=lambda m: m.encode("utf-8"),
-          deserialize_auxdata=lambda b: b.decode("utf-8"),
-      )
-      ser = export.export(jax.jit(lambda x: x))(CustomNT(jnp.int32(3), "tag")).serialize()
-      exp2 = export.deserialize(ser)
-      res = exp2.call(CustomNT(jnp.int32(5), "tag"))
-      self.assertEqual(res, CustomNT(jnp.int32(5), "tag"))
+    CustomNT = collections.namedtuple("CustomNT", ("a", "meta"))
+    tree_util.register_pytree_node(
+        CustomNT,
+        lambda o: ((o.a,), o.meta),
+        lambda meta, children: CustomNT(children[0], meta),
+    )
+    export.register_pytree_node_serialization(
+        CustomNT,
+        serialized_name="test_pytree_namedtuple_error.CustomNT",
+        serialize_auxdata=lambda m: m.encode("utf-8"),
+        deserialize_auxdata=lambda b: b.decode("utf-8"),
+    )
+    ser = export.export(jax.jit(lambda x: x))(CustomNT(jnp.int32(3), "tag")).serialize()
+    exp2 = export.deserialize(ser)
+    res = exp2.call(CustomNT(jnp.int32(5), "tag"))
+    self.assertEqual(res, CustomNT(jnp.int32(5), "tag"))
 
   def test_pytree_dataclass_iterable_auxdata(self):
     if not CAN_SERIALIZE: raise unittest.SkipTest("test requires flatbuffers")
@@ -692,28 +690,27 @@ class JaxExportTest(jtu.JaxTestCase):
     res = exp2.call(CustomDC(jnp.int32(5), 17))
     self.assertEqual(res, CustomDC(jnp.int32(5), 17))
 
-    if lib.jaxlib_extension_version >= 528:
-      @functools.partial(
-          tree_util.register_dataclass,
-          data_fields=("x",),
-          meta_fields=("tag",),
-      )
-      @dataclasses.dataclass
-      class BadDC:
-        x: jax.Array
-        tag: int
+    @functools.partial(
+        tree_util.register_dataclass,
+        data_fields=("x",),
+        meta_fields=("tag",),
+    )
+    @dataclasses.dataclass
+    class BadDC:
+      x: jax.Array
+      tag: int
 
-      export.register_pytree_node_serialization(
-          BadDC,
-          serialized_name="test_pytree_dataclass_iterable_auxdata.BadDC",
-          serialize_auxdata=lambda aux: str(int(aux[0])).encode("utf-8"),
-          deserialize_auxdata=lambda b: np.array(int(b.decode("utf-8"))),
-      )
-      bad_ser = export.export(jax.jit(lambda v: v))(
-          BadDC(jnp.int32(3), 17)
-      ).serialize()
-      with self.assertRaises(ValueError):
-        export.deserialize(bad_ser)
+    export.register_pytree_node_serialization(
+        BadDC,
+        serialized_name="test_pytree_dataclass_iterable_auxdata.BadDC",
+        serialize_auxdata=lambda aux: str(int(aux[0])).encode("utf-8"),
+        deserialize_auxdata=lambda b: np.array(int(b.decode("utf-8"))),
+    )
+    bad_ser = export.export(jax.jit(lambda v: v))(
+        BadDC(jnp.int32(3), 17)
+    ).serialize()
+    with self.assertRaises(ValueError):
+      export.deserialize(bad_ser)
 
   def test_pytree_custom_types(self):
     if not CAN_SERIALIZE: raise unittest.SkipTest("test requires flatbuffers")
