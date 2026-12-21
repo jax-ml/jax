@@ -212,6 +212,7 @@ py_library(
         ":primitives",
         ":sc_core",
         ":sc_lowering",
+        ":tpu_info",
         "//jax",
         "//jax/_src:api_util",
         "//jax/_src:core",

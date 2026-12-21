@@ -33,6 +33,7 @@ from jax._src.pallas import core as pallas_core
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic import sc_core
 from jax._src.pallas.mosaic import tpu_info
+from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
 from jax.pallas import tpu as pltpu
 from jax.pallas import tpu_sc as plsc
@@ -1360,6 +1361,389 @@ class VectorSubcoreTest(PallasSCTest):
         kernel(x, indices),
         jnp.ones_like(x).at[indices[mask]].add(x[mask]),
     )
+
+  def _skip_if_no_vector_load_store_idx_add(self):
+    if not hasattr(tpu, "VectorLoadStoreIdxAddOp"):
+      self.skipTest(
+          "Test requires a jaxlib with tpu.vector_load_store_idx_add."
+      )
+    if not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("fetch_and_add_scatter requires libtpu >= 0.0.56.")
+    if not jtu.is_device_tpu_at_least(6):
+      self.skipTest("fetch_and_add_scatter requires TPU v6e+.")
+
+  @parameterized.product(
+      mask_fn=MASK_FNS,
+      dtype=[jnp.int32, jnp.float32],
+      needs_layout_passes=[False, True],
+  )
+  def test_fetch_and_add_scatter(self, mask_fn, dtype, needs_layout_passes):
+    self._skip_if_no_vector_load_store_idx_add()
+    init = (jnp.arange(self.num_lanes) + 10).astype(dtype)
+    x = (jnp.arange(self.num_lanes) + 1).astype(dtype)
+    indices = jax.random.permutation(
+        jax.random.key(42), jnp.arange(self.num_lanes, dtype=jnp.int32)
+    )
+
+    @self.vector_subcore_kernel(
+        out_shape=(x, x),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
+    )
+    def kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      val = x_ref[...]
+      idx = indices_ref[...]
+      updated_ref[...] = init_ref[...]
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          updated_ref.at[idx], val, mask=mask_fn(idx)
+      )
+
+    mask = mask_fn(indices)
+    updated, old = kernel(init, x, indices)
+    np.testing.assert_array_equal(updated, init.at[indices[mask]].add(x[mask]))
+    np.testing.assert_array_equal(old[mask], init[indices][mask])
+
+  @staticmethod
+  def _fetch_and_add_scatter_ref(init, indices, x, mask):
+    expected_updated = np.array(init)
+    expected_old = np.zeros_like(expected_updated)
+    for i, (idx_val, add_val, active) in enumerate(
+        zip(np.asarray(indices), np.asarray(x), np.asarray(mask))
+    ):
+      if active:
+        expected_old[i] = expected_updated[idx_val]
+        expected_updated[idx_val] += add_val
+    return expected_updated, expected_old
+
+  @parameterized.product(mask_fn=MASK_FNS, dtype=[jnp.int32, jnp.float32])
+  def test_fetch_and_add_scatter_duplicate_indices(self, mask_fn, dtype):
+    self._skip_if_no_vector_load_store_idx_add()
+    positions = jnp.arange(self.num_lanes, dtype=jnp.int32)
+    init = (positions + 40).astype(dtype)
+    x = (positions + 1).astype(dtype)
+    indices = (positions // 2) % 2
+
+    @self.vector_subcore_kernel(out_shape=(x, x))
+    def kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      pos = jnp.arange(self.num_lanes, dtype=jnp.int32)
+      updated_ref[...] = init_ref[...]
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          updated_ref.at[indices_ref[...]], x_ref[...], mask=mask_fn(pos)
+      )
+
+    mask = mask_fn(positions)
+    updated, old = kernel(init, x, indices)
+    expected_updated, expected_old = self._fetch_and_add_scatter_ref(
+        init, indices, x, mask
+    )
+    np.testing.assert_array_equal(updated, expected_updated)
+    np.testing.assert_array_equal(old[mask], expected_old[mask])
+
+  def test_scatter_uint32_indices(self):
+    init = jnp.arange(self.num_lanes, dtype=jnp.int32) + 10
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32) + 1
+    indices = jax.random.permutation(
+        jax.random.key(9), jnp.arange(self.num_lanes, dtype=jnp.uint32)
+    )
+
+    @self.vector_subcore_kernel(out_shape=init)
+    def addupdate_kernel(init_ref, x_ref, indices_ref, out_ref):
+      out_ref[...] = init_ref[...]
+      plsc.addupdate_scatter(out_ref, [indices_ref[...]], x_ref[...])
+
+    np.testing.assert_array_equal(
+        addupdate_kernel(init, x, indices), init.at[indices].add(x)
+    )
+
+    self._skip_if_no_vector_load_store_idx_add()
+
+    @self.vector_subcore_kernel(out_shape=(init, x))
+    def fetch_add_kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      updated_ref[...] = init_ref[...]
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          updated_ref.at[indices_ref[...]], x_ref[...]
+      )
+
+    updated, old = fetch_add_kernel(init, x, indices)
+    np.testing.assert_array_equal(updated, init.at[indices].add(x))
+    np.testing.assert_array_equal(old, init[indices])
+
+  @parameterized.parameters(False, True)
+  def test_fetch_and_add_scatter_2d(self, broadcast_row_idx):
+    self._skip_if_no_vector_load_store_idx_add()
+    num_steps = 4
+    init = (
+        jnp.arange(num_steps * self.num_lanes, dtype=jnp.int32).reshape(
+            num_steps, self.num_lanes
+        )
+        + 100
+    )
+    x = jnp.arange(num_steps * self.num_lanes, dtype=jnp.int32).reshape(
+        num_steps, self.num_lanes
+    )
+    indices = jax.random.permutation(
+        jax.random.key(42), jnp.arange(self.num_lanes, dtype=jnp.int32)
+    )
+
+    @self.vector_subcore_kernel(out_shape=(x, x))
+    def kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      idx = indices_ref[...]
+      updated_ref[...] = init_ref[...]
+      for i in range(num_steps):
+        row_idx = (
+            jnp.int32(i)
+            if broadcast_row_idx
+            else jnp.full(idx.shape, i, dtype=jnp.int32)
+        )
+        old_ref[i] = plsc.fetch_and_add_scatter(
+            updated_ref.at[row_idx, idx], x_ref[i]
+        )
+
+    updated, old = kernel(init, x, indices)
+    for i in range(num_steps):
+      np.testing.assert_array_equal(updated[i], init[i].at[indices].add(x[i]))
+      np.testing.assert_array_equal(old[i], init[i][indices])
+
+  def test_fetch_and_add_scatter_core_memory_space(self):
+    self._skip_if_no_vector_load_store_idx_add()
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core", subcore_axis_name="subcore", num_cores=1
+    )
+    shape = (self.num_lanes,)
+    dtype = jnp.int32
+
+    @pl.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct(shape, dtype),
+            jax.ShapeDtypeStruct(shape, dtype),
+        ),
+        mesh=mesh,
+        scratch_types=[
+            pltpu.VMEM(shape, dtype) @ mesh,
+            pltpu.VMEM(shape, dtype) @ mesh,
+        ],
+    )
+    def kernel(updated_out_ref, old_out_ref, buf_ref, old_ref):
+      buf_ref[...] = jnp.full(shape, 5, dtype)
+      idx = jnp.arange(self.num_lanes, dtype=jnp.int32)
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          buf_ref.at[idx], jnp.ones(shape, dtype)
+      )
+      pltpu.sync_copy(buf_ref, updated_out_ref)
+      pltpu.sync_copy(old_ref, old_out_ref)
+
+    updated, old = kernel()
+    np.testing.assert_array_equal(updated, jnp.full(shape, 6, dtype))
+    np.testing.assert_array_equal(old, jnp.full(shape, 5, dtype))
+
+  @parameterized.parameters(*MASK_FNS)
+  def test_fetch_and_add_scatter_multi_vreg(self, mask_fn):
+    self._skip_if_no_vector_load_store_idx_add()
+    size = 2 * self.num_lanes
+    positions = jnp.arange(size, dtype=jnp.int32)
+    init = positions + 20
+    x = positions + 1
+    indices = (positions // 2) % (self.num_lanes // 2)
+
+    @self.vector_subcore_kernel(
+        out_shape=(x, x),
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=True),
+    )
+    def kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      pos = jnp.arange(size, dtype=jnp.int32)
+      updated_ref[...] = init_ref[...]
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          updated_ref.at[indices_ref[...]], x_ref[...], mask=mask_fn(pos)
+      )
+
+    mask = mask_fn(positions)
+    updated, old = kernel(init, x, indices)
+    expected_updated, expected_old = self._fetch_and_add_scatter_ref(
+        init, indices, x, mask
+    )
+    np.testing.assert_array_equal(updated, expected_updated)
+    np.testing.assert_array_equal(old[mask], expected_old[mask])
+
+  def test_fetch_and_add_scatter_transformed_ref(self):
+    self._skip_if_no_vector_load_store_idx_add()
+    init = (
+        jnp.arange(2 * self.num_lanes, dtype=jnp.int32).reshape(
+            2, self.num_lanes
+        )
+        + 30
+    )
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32) + 1
+    indices = jax.random.permutation(
+        jax.random.key(11), jnp.arange(self.num_lanes, dtype=jnp.int32)
+    )
+
+    @self.vector_subcore_kernel(out_shape=(init, x))
+    def kernel(init_ref, x_ref, indices_ref, updated_ref, old_ref):
+      updated_ref[...] = init_ref[...]
+      old_ref[...] = plsc.fetch_and_add_scatter(
+          updated_ref.at[1].at[indices_ref[...]], x_ref[...]
+      )
+
+    updated, old = kernel(init, x, indices)
+    np.testing.assert_array_equal(updated[0], init[0])
+    np.testing.assert_array_equal(updated[1], init[1].at[indices].add(x))
+    np.testing.assert_array_equal(old, init[1][indices])
+
+  def test_fetch_and_add_scatter_invalid_args(self):
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32)
+    indices = jnp.arange(self.num_lanes, dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def untransformed_ref(x_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(o_ref, x_ref[...])
+
+    with self.assertRaisesRegex(TypeError, "must be a TransformedRef"):
+      untransformed_ref(x)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def slice_index(x_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(o_ref.at[:], x_ref[...])
+
+    with self.assertRaisesRegex(ValueError, "does not support slice indices"):
+      slice_index(x)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def scalar_index(x_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(o_ref.at[0], x_ref[...])
+
+    with self.assertRaisesRegex(ValueError, "requires 1-D array indices"):
+      scalar_index(x)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def rank2_index(x_ref, o_ref):
+      idx_2d = jnp.zeros((2, self.num_lanes), dtype=jnp.int32)
+      o_ref[...] = plsc.fetch_and_add_scatter(o_ref.at[idx_2d], x_ref[...])
+
+    with self.assertRaisesRegex(ValueError, "requires 1-D array indices"):
+      rank2_index(x)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def ref_index(x_ref, indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref], x_ref[...]
+      )
+
+    with self.assertRaisesRegex(TypeError, "does not support Ref indices"):
+      ref_index(x, indices)
+
+    x_2d = jnp.zeros((2, self.num_lanes), dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(out_shape=(x_2d, x))
+    def chained_indirect(x_ref, indices_ref, buf_ref, o_ref):
+      idx = indices_ref[...]
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          buf_ref.at[idx % 2].at[idx], x_ref[...]
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "does not support chained indirect indexing"
+    ):
+      chained_indirect(x, indices)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def bad_mask_dtype(x_ref, indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref[...]], x_ref[...], mask=x_ref[...]
+      )
+
+    with self.assertRaisesRegex(TypeError, "Mask must be a boolean array"):
+      bad_mask_dtype(x, indices)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def bad_mask_shape(x_ref, indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref[...]], x_ref[...], mask=jnp.ones((1,), jnp.bool)
+      )
+
+    with self.assertRaisesRegex(ValueError, "does not match expected shape"):
+      bad_mask_shape(x, indices)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def bad_index_dtype(x_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[jnp.zeros(x.shape, dtype=jnp.float32)], x_ref[...]
+      )
+
+    with self.assertRaisesRegex(
+        TypeError, "Indices must be int32 or uint32 arrays"
+    ):
+      bad_index_dtype(x)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def bad_x_dtype(x_ref, indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref[...]], x_ref[...].astype(jnp.float32)
+      )
+
+    with self.assertRaisesRegex(TypeError, "val.dtype="):
+      bad_x_dtype(x, indices)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def bad_x_shape(indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref[...]],
+          jnp.ones((2 * self.num_lanes,), dtype=jnp.int32),
+      )
+
+    with self.assertRaisesRegex(ValueError, "does not match expected shape"):
+      bad_x_shape(indices)
+
+    bf16_x = jnp.zeros((self.num_lanes,), dtype=jnp.bfloat16)
+
+    @self.vector_subcore_kernel(out_shape=bf16_x)
+    def bad_ref_dtype(indices_ref, o_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          o_ref.at[indices_ref[...]], jnp.zeros_like(bf16_x)
+      )
+
+    with self.assertRaisesRegex(TypeError, "must be int32 or float32"):
+      bad_ref_dtype(indices)
+
+    if not jtu.is_device_tpu_at_least(6):
+      @self.vector_subcore_kernel(out_shape=x)
+      def unsupported_generation(x_ref, indices_ref, o_ref):
+        o_ref[...] = plsc.fetch_and_add_scatter(
+            o_ref.at[indices_ref[...]], x_ref[...]
+        )
+
+      with self.assertRaisesRegex(
+          NotImplementedError, r"only supported on TPU v6e\+"
+      ):
+        unsupported_generation(x, indices)
+      return
+
+    @self.vector_subcore_kernel(
+        out_shape=x,
+        scratch_shapes=[pltpu.SMEM((self.num_lanes,), jnp.int32)],
+    )
+    def bad_memory_space(x_ref, indices_ref, o_ref, smem_ref):
+      o_ref[...] = plsc.fetch_and_add_scatter(
+          smem_ref.at[indices_ref[...]], x_ref[...]
+      )
+
+    with self.assertRaisesRegex(ValueError, "only supports VMEM refs"):
+      bad_memory_space(x, indices)
+
+    multi_x = jnp.arange(2 * self.num_lanes, dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(
+        out_shape=multi_x,
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+    )
+    def bad_multi_vreg_no_layout(o_ref):
+      zeros = jnp.zeros((2 * self.num_lanes,), dtype=jnp.int32)
+      _ = plsc.fetch_and_add_scatter(o_ref.at[zeros], zeros)
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Fetch and add scatter"
+    ):
+      bad_multi_vreg_no_layout()
 
   @parameterized.product(mask_fn=MASK_FNS, needs_layout_passes=[False, True])
   def test_load_expanded(self, mask_fn, needs_layout_passes):
