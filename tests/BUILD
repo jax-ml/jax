@@ -1056,6 +1056,7 @@ jax_multiplatform_test(
     srcs = ["lax_scipy_special_functions_test.py"],
     backend_tags = {
         "cpu": [
+            "cpu:4",
             "nomsan",  # Times out.
             "notsan",  # Times out.
         ],
