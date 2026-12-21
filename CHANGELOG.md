@@ -22,6 +22,8 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     (`sm_50` through `sm_75`, including V100 and T4) and raise an error on
     Ampere (`sm_80`) and newer GPUs. Use `jax[cuda13]` (now also the default
     for `jax[cuda]`) on Ampere and newer GPUs.
+  * Removed `jax.lax.psend` and `jax.lax.precv`, which were deprecated in
+    JAX v0.12.0.
 
 ## JAX 0.12.2 (December 21, 2026)
 
