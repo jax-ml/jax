@@ -1665,16 +1665,11 @@ class IOCallbackTest(jtu.JaxTestCase):
       release.set()
       releaser.join(timeout=5.0)
 
-    for i in range(2):
-      token.get_token(i).block_until_ready()
-    for i in (-1, 2):
-      with self.assertRaises(IndexError):
-        token.get_token(i)
+    token.block_until_ready()
 
     empty_results = gated_exec.execute_sharded([x], with_tokens=False)
     empty_token = empty_results.consume_token()
     empty_token.block_until_ready()
-    empty_token.get_token(2).block_until_ready()
     jax.block_until_ready(empty_results.disassemble_into_single_device_arrays())
 
     def fail(_):
@@ -1692,9 +1687,6 @@ class IOCallbackTest(jtu.JaxTestCase):
     ).consume_token()
     with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "boom"):
       fail_token.block_until_ready()
-    for i in range(2):
-      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "boom"):
-        fail_token.get_token(i).block_until_ready()
 
   def test_create_hlo_output_callback(self):
     client = xla_client.make_cpu_client(asynchronous=False)

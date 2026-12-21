@@ -405,13 +405,13 @@ class ExecuteReplicated:
       input_bufs = [*tokens, *input_bufs]
     return input_bufs
 
-  def _handle_token_bufs(self, token_bufs, sharded_token):
+  def _handle_token_bufs(self, token_bufs, runtime_token):
     # token_bufs: Sequence[Sequence[tokenArray]], for each effect the returned
     # token buffers.
-    # sharded_token: ShardedToken, representing the computation's runtime token.
+    # runtime_token: Token, representing the computation's runtime token.
     if self.addressable_device_list:
       dispatch.runtime_tokens.set_output_runtime_token(
-          self.addressable_device_list, sharded_token)
+          self.addressable_device_list, runtime_token)
     for eff, token_buf in zip(self.ordered_effects, token_bufs):
       assert len(token_buf) > 0
       if len(token_buf) == 1:
@@ -447,8 +447,8 @@ class ExecuteReplicated:
 
         result_token_bufs = results.consume_with_handlers(
             [lambda xs: xs] * len(self.ordered_effects), strict=False)
-        sharded_runtime_token = results.consume_token()
-        self._handle_token_bufs(result_token_bufs, sharded_runtime_token)
+        runtime_token = results.consume_token()
+        self._handle_token_bufs(result_token_bufs, runtime_token)
       else:
         results = self.xla_executable.execute_sharded(input_bufs)
 

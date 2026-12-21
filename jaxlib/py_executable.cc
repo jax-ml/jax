@@ -120,8 +120,14 @@ namespace jax {
 
 // PyToken
 
-absl::Status PyToken::Await() {
+PyToken::PyToken(xla::Future<> future) : future_(std::move(future)) {
   CHECK(future_.IsValid());
+}
+
+absl::Status PyToken::Await() const {
+  if (!future_.IsValid()) {
+    return absl::OkStatus();
+  }
   absl::Status status;
   {
     nb::gil_scoped_release gil_release;
@@ -138,34 +144,7 @@ absl::Status PyToken::Await() {
 void PyToken::Register(nb::module_& m) {
   nb::class_<PyToken> token(m, "Token");
   token.def("block_until_ready",
-            [](PyToken& self) { xla::ThrowIfError(self.Await()); });
-}
-
-// PyShardedToken
-
-PyToken PyShardedToken::GetPyToken(int device_id) const {
-  if (!future_.IsValid() || num_devices_ <= 0) {
-    return PyToken::ReadyPyToken();
-  }
-  if (device_id < 0 || device_id >= num_devices_) {
-    throw nb::index_error("ShardedToken::get_token index out of range");
-  }
-  return PyToken(future_);
-}
-
-absl::Status PyShardedToken::Await() const {
-  if (!future_.IsValid()) {
-    return absl::OkStatus();
-  }
-  return PyToken(future_).Await();
-}
-
-void PyShardedToken::Register(nb::module_& m) {
-  nb::class_<PyShardedToken> sharded_token(m, "ShardedToken");
-  sharded_token.def("block_until_ready", [](const PyShardedToken& self) {
-    xla::ThrowIfError(self.Await());
-  });
-  sharded_token.def("get_token", &PyShardedToken::GetPyToken);
+            [](const PyToken& self) { xla::ThrowIfError(self.Await()); });
 }
 
 // PyExecuteResults
@@ -219,12 +198,12 @@ std::vector<ifrt::ArrayRef> PyExecuteResults::Consume() {
   return std::move(ifrt_arrays_);
 }
 
-PyShardedToken PyExecuteResults::ConsumeToken() {
+PyToken PyExecuteResults::ConsumeToken() {
   if (token_consumed_) {
     throw nb::value_error("ExecuteResults token already consumed.");
   }
   token_consumed_ = true;
-  return PyShardedToken(result_status_, num_computations_);
+  return result_status_.IsValid() ? PyToken(result_status_) : PyToken();
 }
 
 std::vector<std::vector<PyArray>>

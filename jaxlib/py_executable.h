@@ -52,30 +52,9 @@ namespace jax {
 
 class PyToken {
  public:
-  PyToken() = default;
-  explicit PyToken(xla::Future<> future) : future_(std::move(future)) {}
-
-  static PyToken ReadyPyToken() {
-    return PyToken(xla::Future<>(absl::OkStatus()));
-  }
-
-  absl::Status Await();
-
-  static void Register(nanobind::module_& m);
-
- private:
-  xla::Future<> future_;
-};
-
-// PyShardedToken represents the shared execution status for a sharded call.
-class PyShardedToken {
- public:
   // Default construction creates an always-ready token.
-  PyShardedToken() = default;
-  PyShardedToken(xla::Future<> future, int num_devices)
-      : future_(std::move(future)), num_devices_(num_devices) {}
-
-  PyToken GetPyToken(int device_id) const;
+  PyToken() = default;
+  explicit PyToken(xla::Future<> future);
 
   absl::Status Await() const;
 
@@ -83,7 +62,6 @@ class PyShardedToken {
 
  private:
   xla::Future<> future_;
-  int num_devices_ = 0;
 };
 
 class PyExecuteResults {
@@ -105,7 +83,7 @@ class PyExecuteResults {
 
   std::vector<xla::ifrt::ArrayRef> Consume();
 
-  PyShardedToken ConsumeToken();
+  PyToken ConsumeToken();
 
   size_t Size() const {
     CheckNotDisassembled();
