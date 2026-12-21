@@ -2128,9 +2128,15 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     # Regression test for https://github.com/jax-ml/jax/issues/43431
     x = jax.random.normal(jax.random.key(0), (64, 128), jnp.bfloat16)
     w = (jax.random.normal(jax.random.key(1), (128, 128)) / 11).astype(jnp.bfloat16)
-    loss = lambda x: jnp.max(jax.nn.gelu(x @ w), axis=-1).astype(jnp.float32).sum()
+    f = lambda x: jax.nn.gelu(x @ w)
+    f_jit = jax.jit(f)
+    loss = lambda x: jnp.max(f(x), axis=-1).astype(jnp.float32).sum()
+    # Evaluate `f` under jit for the eager reference so intermediate bfloat16
+    # rounding in un-jitted `gelu` does not create 1-ULP differences that break
+    # row-max ties differently between eager and jitted execution.
+    loss_ref = lambda x: jnp.max(f_jit(x), axis=-1).astype(jnp.float32).sum()
     with config.fix_reduce_chooser_jvp(True):
-      g_eager, g_jit = jax.grad(loss)(x), jax.jit(jax.grad(loss))(x)
+      g_eager, g_jit = jax.grad(loss_ref)(x), jax.jit(jax.grad(loss))(x)
     for g in (g_eager, g_jit):
       self.assertEqual(int((g == 0).all(axis=1).sum()), 0)
     self.assertAllClose(g_jit, g_eager, rtol=1e-2, atol=1e-2)
