@@ -18,6 +18,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 * Breaking changes
   * Dropped support for NumPy 2.2; JAX now requires NumPy 2.3 or newer.
+  * JAX CUDA 12 wheels (`jax[cuda12]`) now support pre-Ampere GPUs only
+    (`sm_50` through `sm_75`, including V100 and T4) and raise an error on
+    Ampere (`sm_80`) and newer GPUs. Use `jax[cuda13]` (now also the default
+    for `jax[cuda]`) on Ampere and newer GPUs.
 
 ## JAX 0.12.2 (December 21, 2026)
 

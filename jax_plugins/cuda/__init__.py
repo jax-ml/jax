@@ -272,6 +272,24 @@ def _check_cuda_versions(raise_on_first_error: bool = False,
       cuda_versions.cuda_compute_capability(d)
       for d in range(cuda_versions.cuda_device_count())
   ]
+  cuda_build_version = cuda_versions.cuda_runtime_build_version()
+  if (
+      12000 <= cuda_build_version < 13000
+      and any(cc >= 80 for cc in compute_capabilities)
+  ):
+    unsupported = sorted(
+        {f"sm_{cc}" for cc in compute_capabilities if cc >= 80}
+    )
+    msg = (
+        "JAX CUDA 12 wheels only support pre-Ampere GPUs (compute capability "
+        f"< 8.0), but found {', '.join(unsupported)}. Please install the "
+        'CUDA 13 wheels instead (e.g. `pip install --upgrade "jax[cuda13]"`).'
+    )
+    if raise_on_first_error:
+      raise RuntimeError(msg)
+    else:
+      results.append({"installed": True, "msg": msg, "passed": False})
+
   # cuBLAS has a known issue whereby many kernels free Tensor Memory multiple
   # times between CUDA versions 12.8 and 13.1 inclusive---making them unsafe
   # to use in scenarios involving several concurrent streams of compute kernels.

@@ -100,7 +100,7 @@ setup(
 
         'cuda': [
           f"jaxlib>={_current_jaxlib_version},<={_jax_version}",
-          f"jax-cuda12-plugin[with-cuda]>={_current_jaxlib_version},<={_jax_version}",
+          f"jax-cuda13-plugin[with-cuda]>={_current_jaxlib_version},<={_jax_version}",
         ],
 
         'cuda12': [
