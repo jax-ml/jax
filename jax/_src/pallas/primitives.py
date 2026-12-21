@@ -271,13 +271,16 @@ def _load_discharge_rule(ctx, *args_flat, args_tree, **_):
   *prev_transforms, idx = transforms
   assert isinstance(idx, NDIndexer)
   ref = state_discharge.transform_array(ref, prev_transforms)
-  if all((isinstance(s, Slice) or not s.shape) for s in idx.indices):  # pyrefly: ignore[missing-attribute]
+  if all(isinstance(s, (Slice, int)) or not s.shape for s in idx.indices):
     # TODO(ayx): support strided load/store in interpret mode.
     for s in idx.indices:
       if isinstance(s, Slice) and s.stride > 1:
         raise NotImplementedError("Unimplemented stride support.")
     indices = idx.indices
-    scalar_dims = [not isinstance(s, Slice) and not s.shape for s in indices]  # pyrefly: ignore[missing-attribute]
+    scalar_dims = [
+        not isinstance(s, Slice) and (isinstance(s, int) or not s.shape)
+        for s in indices
+    ]
     slice_starts = [s.start if isinstance(s, Slice) else s for s in indices]
     slice_sizes = tuple(s.size if isinstance(s, Slice) else 1 for s in indices)
     # fixes an inconsistency with lax.dynamic_slice where if the slice goes out
@@ -395,7 +398,7 @@ def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
   *prev_transforms, idx = transforms
   assert isinstance(idx, NDIndexer)
   ref = state_discharge.transform_array(ref, prev_transforms)
-  if all((isinstance(s, Slice) or not s.shape) for s in idx.indices):  # pyrefly: ignore[missing-attribute]
+  if all(isinstance(s, (Slice, int)) or not s.shape for s in idx.indices):
     # TODO(ayx): support strided load/store in interpret mode.
     for s in idx.indices:
       if isinstance(s, Slice) and s.stride > 1:
@@ -404,7 +407,7 @@ def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
     scalar_dims = [
         i
         for i, s in enumerate(indices)
-        if not isinstance(s, Slice) and not s.shape  # pyrefly: ignore[missing-attribute]
+        if not isinstance(s, Slice) and (isinstance(s, int) or not s.shape)
     ]
     slice_starts = [s.start if isinstance(s, Slice) else s for s in indices]
     slice_sizes = tuple(s.size if isinstance(s, Slice) else 1 for s in indices)

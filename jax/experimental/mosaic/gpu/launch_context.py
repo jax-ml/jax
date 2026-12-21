@@ -1388,7 +1388,6 @@ class LaunchContext:
         raise ValueError("Async copies only support striding up to 5 dimensions")
     del squeezed_dims
 
-    # pyrefly: ignore[redefinition]
     dyn_base_indices: list[ir.Value] = list(dyn_base_indices)
     slice_shape = list(slice_shape)
     assert all(d == 1 for d in slice_shape[:num_squeezed_dims])
@@ -1745,7 +1744,7 @@ class LaunchContext:
         if gmem_transform != (TileTransform(tiling),):
           raise NotImplementedError(gmem_transform)
         layout = fa.tiled_copy_smem_gmem_layout(
-            *smem_ref_ty.shape[-4:-2], swizzle, element_bitwidth  # pyrefly: ignore[bad-argument-count]
+            smem_ref_ty.shape[-4], smem_ref_ty.shape[-3], swizzle, element_bitwidth
         )
         dst_tiled_strides = [
             arith.constant(i32, s)

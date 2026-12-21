@@ -181,7 +181,11 @@ def _aval_shape(aval: core.AbstractValue) -> Shape:
     # An AbstractFuture is a future of an array. While the array has a shape,
     # the future itself acts more like a token, which has no shape.
     return ()
-  return () if aval is core.abstract_token else core.physical_aval(aval).shape  # pyrefly: ignore[missing-attribute]
+  if aval is core.abstract_token:
+    return ()
+  phys_aval = core.physical_aval(aval)
+  assert isinstance(phys_aval, core.ShapedArray)
+  return phys_aval.shape
 
 
 def _convert_layout_for_lowering(

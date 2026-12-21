@@ -1876,7 +1876,7 @@ def _convert_element_type(
       if sharding is None:
         return operand
       if (isinstance(operand, core.Tracer) and
-          operand.aval.sharding == sharding):  # pyrefly: ignore[missing-attribute]
+          getattr(operand.aval, 'sharding', None) == sharding):
         return operand
     if sharding is not None or weak_type:
       raise NotImplementedError
@@ -4728,26 +4728,27 @@ def full_like(x: ArrayLike | DuckTypedArray,
     return dtype_._rules.full(fill_shape, fill_value, dtype_)
 
   if sharding is None and shape is None and isinstance(x, core.Tracer):
-    sharding = x.aval.sharding  # pyrefly: ignore[missing-attribute]
+    sharding = getattr(x.aval, 'sharding', None)
   else:
     # If `x` has a sharding but no `_committed` attribute
     # (in case of ShapeDtypeStruct), default it to True.
+    # Tracer has special logic in handling sharding and even though
+    # hasattr(x, 'sharding') returns False, it is very slow.
+    # This bypasses the check.
+    x_sharding = (
+        None if isinstance(x, core.Tracer) else getattr(x, 'sharding', None)
+    )
     use_x_sharding = (
         sharding is None
-        # Tracer have special logic in handling sharding and even
-        # though hasattr(x, 'sharding') returns False, it is very slow.
-        # This bypasses the check.
-        and not isinstance(x, core.Tracer)
-        and hasattr(x, 'sharding')
-        and x.sharding is not None
-        and (x.sharding._is_concrete or not get_concrete_mesh().empty or
-             (isinstance(x.sharding, NamedSharding) and x.sharding.mesh._any_axis_explicit))
+        and x_sharding is not None
+        and (x_sharding._is_concrete or not get_concrete_mesh().empty or
+             (isinstance(x_sharding, NamedSharding) and x_sharding.mesh._any_axis_explicit))
         and getattr(x, '_committed', True)
         and not weak_type
-        and (fill_shape == np.shape(x) or x.sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
+        and (fill_shape == np.shape(x) or x_sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
     )
     if use_x_sharding:
-      sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      sharding = x_sharding
   val = full(fill_shape, _convert_element_type(fill_value, dtype_, weak_type),
              sharding=sharding)
   val = _full_like_insert_pvary(val, x)
@@ -4799,21 +4800,22 @@ def empty_like(x: ArrayLike | DuckTypedArray, *,
   dtype = _dtype(dtype) if dtype is not None else _dtype(x)
 
   if out_sharding is None and shape is None and isinstance(x, core.Tracer):
-    out_sharding = x.aval.sharding  # pyrefly: ignore[missing-attribute]
+    out_sharding = getattr(x.aval, 'sharding', None)
   else:
+    x_sharding = (
+        None if isinstance(x, core.Tracer) else getattr(x, 'sharding', None)
+    )
     use_x_sharding = (
         out_sharding is None
-        and not isinstance(x, core.Tracer)
-        and hasattr(x, 'sharding')
-        and x.sharding is not None
-        and (x.sharding._is_concrete or not get_concrete_mesh().empty or
-             (isinstance(x.sharding, NamedSharding) and x.sharding.mesh._any_axis_explicit))
+        and x_sharding is not None
+        and (x_sharding._is_concrete or not get_concrete_mesh().empty or
+             (isinstance(x_sharding, NamedSharding) and x_sharding.mesh._any_axis_explicit))
         and getattr(x, '_committed', True)
         and not weak_type
-        and (fill_shape == np.shape(x) or x.sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
+        and (fill_shape == np.shape(x) or x_sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
     )
     if use_x_sharding:
-      out_sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      out_sharding = x_sharding
 
   if (out_sharding is not None and out_sharding._is_concrete):
     broadcast_shape = out_sharding.shard_shape(fill_shape)
