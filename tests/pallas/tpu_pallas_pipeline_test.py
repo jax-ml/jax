@@ -18,7 +18,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 from typing import Any
-from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -1574,8 +1573,7 @@ class EmitPipelineImplicitIndicesDeprecationTest(jtu.JaxTestCase):
               [__file__],
           )
 
-  @jtu.thread_unsafe_test()  # mocking isn't thread-safe
-  def test_explicit_indices_flag_and_allowlist(self):
+  def test_explicit_indices_flag(self):
     def make_kernel(explicit_indices=None):
       @pl.kernel(
           out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
@@ -1608,16 +1606,6 @@ class EmitPipelineImplicitIndicesDeprecationTest(jtu.JaxTestCase):
           'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
       ):
         make_kernel(explicit_indices=False)(x)
-
-      with mock.patch.object(
-          config, 'pallas_tpu_emit_pipeline_legacy_files', (__file__,)
-      ):
-        with self.assertNoWarnings():
-          make_kernel()(x)
-        with self.assertDeprecationWarnsOrRaises(
-            'jax-pallas-tpu-emit-pipeline-indices', 'deprecated'
-        ):
-          make_kernel(explicit_indices=False)(x)
 
 
 @jtu.with_config(jax_pallas_poison_buffers=True)

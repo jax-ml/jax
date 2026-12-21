@@ -2167,24 +2167,20 @@ def _emit_pipeline(
 def _resolve_explicit_indices(
     explicit_indices: bool | None, *, warn: bool = True
 ) -> bool:
-  if explicit_indices:
-    return True
-  # The user's frame is not at a fixed depth: the public wrappers call
-  # emit_pipeline themselves.
-  frame, stacklevel = sys._getframe(), 1
-  while (
-      not source_info_util.is_user_filename(frame.f_code.co_filename)
-      and (outer := frame.f_back) is not None
-  ):
-    frame, stacklevel = outer, stacklevel + 1
-  if (
+  if explicit_indices or (
       explicit_indices is None
       and config.pallas_tpu_pipeline_explicit_indices.value
   ):
-    return not frame.f_code.co_filename.endswith(
-        config.pallas_tpu_emit_pipeline_legacy_files
-    )
+    return True
   if warn:
+    # The user's frame is not at a fixed depth: the public wrappers call
+    # emit_pipeline themselves.
+    frame, stacklevel = sys._getframe(), 1
+    while (
+        not source_info_util.is_user_filename(frame.f_code.co_filename)
+        and (outer := frame.f_back) is not None
+    ):
+      frame, stacklevel = outer, stacklevel + 1
     deprecations.warn(
         "jax-pallas-tpu-emit-pipeline-indices",
         "pltpu.emit_pipeline without _explicit_indices=True is deprecated. "
