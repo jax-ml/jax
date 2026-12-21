@@ -386,6 +386,42 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
       lsp_stats.beta.pdf(x, a, b, loc, scale), atol=1e-5,
       rtol=2e-5)
 
+
+  @jtu.sample_product(
+      [
+          dict(distribution="cauchy", df=1., shape_args=()),
+          dict(distribution="t", df=3., shape_args=(3.,)),
+      ],
+      dtype=(jnp.float16, jnp.bfloat16),
+      scale_value=(1e-3, 1e-4),
+  )
+  def testHeavyTailedLogPdfLowPrecisionOverflow(
+      self, distribution, df, shape_args, dtype, scale_value
+  ):
+    scipy_fun = getattr(osp_stats, distribution).logpdf
+    lax_fun = getattr(lsp_stats, distribution).logpdf
+
+    def args_maker():
+      return [np.array([-10., -1., 0., 1., 10.], dtype=dtype),
+              np.array(scale_value, dtype=dtype)]
+
+    def reference(x, scale):
+      x = np.asarray(x, dtype=np.float64)
+      scale = np.asarray(scale, dtype=np.float64)
+      values = scipy_fun(x, *shape_args, scale=scale)
+      grads = -(df + 1) * x / (x**2 + df * scale**2)
+      return values.astype(dtype), grads.astype(dtype)
+
+    def logpdf(x, scale):
+      return lax_fun(x, *shape_args, scale=scale)
+
+    evaluate = jax.vmap(
+        jax.value_and_grad(logpdf), in_axes=(0, None))
+
+    self._CheckAgainstNumpy(
+        reference, evaluate, args_maker, atol=1e-2, rtol=2e-2)
+    self._CompileAndCheck(evaluate, args_maker, atol=1e-2, rtol=2e-2)
+
   @genNamedParametersNArgs(3)
   def testCauchyLogPdf(self, shapes, dtypes):
     rng = jtu.rand_default(self.rng())
