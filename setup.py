@@ -76,7 +76,7 @@ setup(
     install_requires=[
         f'jaxlib >={_minimum_jaxlib_version}, <={_jax_version}',
         'ml_dtypes>=0.7.0',
-        'numpy>=2.2',
+        'numpy>=2.3',
         'opt_einsum',
     ],
     extras_require={

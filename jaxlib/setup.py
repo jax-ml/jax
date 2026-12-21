@@ -61,7 +61,7 @@ setup(
     packages=['jaxlib'],
     python_requires='>=3.12',
     install_requires=[
-        'numpy>=2.0',
+        'numpy>=2.3',
         'ml_dtypes>=0.7.0',
     ],
     url='https://github.com/jax-ml/jax',

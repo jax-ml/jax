@@ -1461,7 +1461,7 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     neg = self.rng().randint(0, 2, size=len(shape), dtype=bool)
     axes = np.where(neg, axes - len(shape), axes)
 
-    np_fun = partial(getattr(np, "permute_dims", np.transpose), axes=axes)
+    np_fun = partial(np.permute_dims, axes=axes)
     jnp_fun = partial(jnp.permute_dims, axes=axes)
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, check_dtypes=True)
     self._CompileAndCheck(jnp_fun, args_maker, check_dtypes=True)
@@ -4290,8 +4290,8 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     equal_nan=[True, False]
   )
   def testIsCloseCornerCases(self, atol, rtol, equal_nan):
-    if jtu.numpy_version() >= (2, 3, 0) and (np.isinf(atol) or np.isinf(rtol)):
-      self.skipTest("NumPy 2.3.0 now throws warnings for inf atol/rtol")
+    if np.isinf(atol) or np.isinf(rtol):
+      self.skipTest("NumPy >= 2.3 throws warnings for inf atol/rtol")
     vals = np.array([-np.nan, -np.inf, -1.00001, -1.0, -0.00001, -0.0,
                      0.0, 0.00001, 1.0, 1.00001, np.inf, np.nan])
     x, y = np.meshgrid(vals, vals)

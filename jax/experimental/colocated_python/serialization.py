@@ -314,13 +314,6 @@ def _serialize_specs(
   DO NOT USE THIS FUNCTION EXCEPT FOR THE INTERNAL IMPLEMENTATION OF
   colocated_python. See serialize() for details.
   """
-  if not hasattr(np.dtypes, "StringDType"):
-    raise TypeError(
-        "Serializing Colocated Python requires StringDType. Please use"
-        " numpy to 2.0.0 or later, or explicitly provide an output spec"
-        " function."
-    )
-
   s_bytes = _serialize((specs_treedef, specs_leaves))
   s_str = base64.b64encode(s_bytes).decode("ascii")
   s_np_array = np.array(s_str, dtype=np.dtypes.StringDType())

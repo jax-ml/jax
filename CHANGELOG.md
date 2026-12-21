@@ -16,6 +16,9 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+* Breaking changes
+  * Dropped support for NumPy 2.2; JAX now requires NumPy 2.3 or newer.
+
 ## JAX 0.12.2 (December 21, 2026)
 
 * New features

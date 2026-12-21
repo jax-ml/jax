@@ -3,7 +3,7 @@
 
 <!--* freshness: { reviewed: '2024-05-02' } *-->
 
-For NumPy and SciPy version support, JAX follows the Python scientific community's
+For NumPy version support, JAX follows the Python scientific community's
 [SPEC 0](https://scientific-python.org/specs/spec-0000/).
 
 For Python version support, we have heard from users that a 36-month support window can
@@ -22,18 +22,10 @@ This means we support at least:
 
 * All NumPy feature releases in the 24 months prior to each JAX release. For example:
 
-  * **NumPy 2.2** was released December 2024, and will be supported in new JAX releases at least until **December 2026**.
   * **NumPy 2.3** was released June 2025, and will be supported in new JAX releases at least until **June 2027**.
   * **NumPy 2.4** was released December 2025, and will be supported in new JAX releases at least until **December 2027**.
   * **NumPy 2.5** was released June 2026, and will be supported in new JAX releases at least until **June 2028**.
 
-* All SciPy feature releases in the 24 months prior to each JAX release. For example:
-
-  * **SciPy 1.15** was released January 2025, and will be supported in new JAX releases at least until **January 2027**.
-  * **SciPy 1.16** was released June 2025, and will be supported in new JAX releases at least until **June 2027**.
-  * **SciPy 1.17** was released January 2026, and will be supported in new JAX releases at least until **January 2028**.
-  * **SciPy 1.18** was released June 2026, and will be supported in new JAX releases at least until **June 2028**.
-
-JAX releases may support older versions of Python, NumPy, and SciPy than strictly required
+JAX releases may support older versions of Python and NumPy than strictly required
 by this policy, but support for older versions may be dropped at any time beyond the listed
 dates.
