@@ -25,6 +25,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * Removed `jax.lax.psend` and `jax.lax.precv`, which were deprecated in
     JAX v0.12.0.
 
+* Deprecations
+  * `jax.experimental.thunky` is deprecated; use {mod}`jax.executor` instead
+    (`jax.executor.call_executor_p` replaces `call_thunky_p`).
+
 ## JAX 0.12.2 (December 21, 2026)
 
 * New features

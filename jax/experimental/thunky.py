@@ -12,10 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Forwarding shim for :mod:`jax.executor`, which is the preferred import path."""
+"""Deprecated forwarding shim for :mod:`jax.executor`."""
+
+import warnings
 
 import jax.executor as _executor
 from jax.executor import *  # noqa: F403
+
+# Added December 21, 2026.
+warnings.warn(
+    "jax.experimental.thunky is deprecated; use jax.executor instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
+del warnings
 
 call_thunky_p = _executor.call_executor_p
 del _executor
