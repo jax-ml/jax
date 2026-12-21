@@ -1262,7 +1262,7 @@ def dce_jaxpr(jaxpr: Jaxpr, used_outputs: bool | Sequence[bool],
               instantiate: bool | Sequence[bool] = False,
               live_inputs: bool | Sequence[bool] = True,
               ) -> tuple[Jaxpr, list[bool]]:
-  """Runs dead-code elementation on a given jaxpr.
+  """Runs dead-code elimination on a given jaxpr.
 
   Args:
     jaxpr: The jaxpr to DCE.
