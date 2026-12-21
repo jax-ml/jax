@@ -20,18 +20,10 @@ limitations under the License.
 #include <cstdint>
 #include <type_traits>
 
-#include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "xla/ffi/api/ffi.h"
 
-// Underlying function pointers (i.e., KERNEL_CLASS::Fn) are initialized either
-// by the nanobind wrapper that links them to an existing SciPy lapack instance,
-// or using the lapack_kernels_strong.cc static initialization to link them
-// directly to lapack for use in a pure C++ context.
-
 namespace jax {
-
-extern bool lapack_kernels_initialized;
 
 struct MatrixParams {
   enum class Side : char { kLeft = 'L', kRight = 'R' };
@@ -81,23 +73,10 @@ enum class Sort : char { kNoSortEigenvalues = 'N', kSortEigenvalues = 'S' };
 
 }  // namespace schur
 
+// Specializations invoke the corresponding linked ILP64 BLAS or LAPACK symbol
+// directly without taking its address.
 template <typename KernelType>
-void AssignKernelFn(void* func) {
-  KernelType::fn = reinterpret_cast<typename KernelType::FnType*>(func);
-}
-
-template <typename KernelType>
-void AssignKernelFn(typename KernelType::FnType* func) {
-  KernelType::fn = func;
-}
-
-// Calls a LAPACK or BLAS kernel through its function pointer without a CFI
-// type check.  The pointers may come from SciPy or Fortran code without CFI
-// type hashes.
-template <typename Fn, typename... Args>
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI inline void CallLapackFn(Fn* fn, Args... args) {
-  fn(args...);
-}
+struct LapackFn;
 
 }  // namespace jax
 
@@ -122,8 +101,6 @@ struct TriMatrixEquationSolver {
                       const ValueType* alpha, const ValueType* a,
                       const IntType* lda, ValueType* b, const IntType* ldb);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       ::xla::ffi::Buffer<dtype> y, ::xla::ffi::ResultBuffer<dtype> y_out,
@@ -145,8 +122,6 @@ struct LuDecomposition {
   using ValueType = ::xla::ffi::NativeType<dtype>;
   using FnType = void(IntType* m, IntType* n, ValueType* a, IntType* lda,
                       IntType* ipiv, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -170,8 +145,6 @@ struct QrFactorization {
   using FnType = void(IntType* m, IntType* n, ValueType* a, IntType* lda,
                       ValueType* tau, ValueType* work, IntType* lwork,
                       IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(::xla::ffi::ThreadPool thread_pool,
                                   ::xla::ffi::Buffer<dtype> x,
@@ -202,8 +175,6 @@ struct PivotingQrFactorization {
       void(IntType* m, IntType* n, ValueType* a, IntType* lda, IntType* jpvt,
            ValueType* tau, ValueType* work, IntType* lwork, IntType* info)>;
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       ::xla::ffi::Buffer<LapackIntDtype> jpvt,
@@ -231,8 +202,6 @@ struct OrthogonalQr {
                       IntType* lda, ValueType* tau, ValueType* work,
                       IntType* lwork, IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(::xla::ffi::ThreadPool thread_pool,
                                   ::xla::ffi::Buffer<dtype> x,
                                   ::xla::ffi::Buffer<dtype> tau,
@@ -251,8 +220,6 @@ struct OrthogonalQrMultiply {
                       IntType* k, ValueType* a, IntType* lda, ValueType* tau,
                       ValueType* c, IntType* ldc, ValueType* work,
                       IntType* lwork, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(::xla::ffi::ThreadPool thread_pool,
                                   ::xla::ffi::Buffer<dtype> a,
@@ -279,8 +246,6 @@ struct CholeskyFactorization {
   using FnType = void(char* uplo, IntType* n, ValueType* a, IntType* lda,
                       IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       MatrixParams::UpLo uplo, ::xla::ffi::ResultBuffer<dtype> x_out,
@@ -305,8 +270,6 @@ struct SingularValueDecomposition {
                       IntType* lda, ValueType* s, ValueType* u, IntType* ldu,
                       ValueType* vt, IntType* ldvt, ValueType* work,
                       IntType* lwork, IntType* iwork, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -340,8 +303,6 @@ struct SingularValueDecompositionComplex {
                       IntType* lwork, RealType* rwork, IntType* iwork,
                       IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       ::xla::ffi::ResultBuffer<dtype> x_out,
@@ -372,8 +333,6 @@ struct SingularValueDecompositionQR {
                       ValueType* a, IntType* lda, ValueType* s, ValueType* u,
                       IntType* ldu, ValueType* vt, IntType* ldvt,
                       ValueType* work, IntType* lwork, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -406,8 +365,6 @@ struct SingularValueDecompositionQRComplex {
                       IntType* ldu, ValueType* vt, IntType* ldvt,
                       ValueType* work, IntType* lwork, RealType* rwork,
                       IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -475,8 +432,6 @@ struct EigenvalueDecompositionSymmetric {
                       IntType* lwork, IntType* iwork, IntType* liwork,
                       IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(::xla::ffi::ThreadPool thread_pool,
                                   ::xla::ffi::Buffer<dtype> x,
                                   MatrixParams::UpLo uplo,
@@ -503,8 +458,6 @@ struct EigenvalueDecompositionHermitian {
                       IntType* lda, RealType* w, ValueType* work,
                       IntType* lwork, RealType* rwork, IntType* lrwork,
                       IntType* iwork, IntType* liwork, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -559,8 +512,6 @@ struct EigenvalueDecomposition {
                       IntType* ldvl, ValueType* vr, IntType* ldvr,
                       ValueType* work, IntType* lwork, IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       eig::ComputationMode compute_left, eig::ComputationMode compute_right,
@@ -595,8 +546,6 @@ struct EigenvalueDecompositionComplex {
                       IntType* lda, ValueType* w, ValueType* vl, IntType* ldvl,
                       ValueType* vr, IntType* ldvr, ValueType* work,
                       IntType* lwork, RealType* rwork, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
@@ -635,8 +584,6 @@ struct SchurDecomposition {
                       ValueType* work, IntType* lwork, bool* bwork,
                       IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       schur::ComputationMode mode, schur::Sort sort,
@@ -674,8 +621,6 @@ struct SchurDecompositionComplex {
                       ValueType* work, IntType* lwork, RealType* rwork,
                       bool* bwork, IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       schur::ComputationMode mode, schur::Sort sort,
@@ -709,8 +654,6 @@ struct HessenbergDecomposition {
                       IntType* lda, ValueType* tau, ValueType* work,
                       IntType* lwork, IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       int32_t low, int32_t high, ::xla::ffi::ResultBuffer<dtype> x_out,
@@ -739,8 +682,6 @@ struct TridiagonalReduction {
                       RealType* d, RealType* e, ValueType* tau, ValueType* work,
                       IntType* lwork, IntType* info);
 
-  inline static FnType* fn = nullptr;
-
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> x,
       MatrixParams::UpLo uplo, ::xla::ffi::ResultBuffer<dtype> x_out,
@@ -768,8 +709,6 @@ struct TridiagonalSolver {
   using ValueType = ::xla::ffi::NativeType<dtype>;
   using FnType = void(IntType* n, IntType* nrhs, ValueType* dl, ValueType* d,
                       ValueType* du, ValueType* b, IntType* ldb, IntType* info);
-
-  inline static FnType* fn = nullptr;
 
   static ::xla::ffi::Error Kernel(
       ::xla::ffi::ThreadPool thread_pool, ::xla::ffi::Buffer<dtype> dl,
@@ -854,5 +793,97 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(lapack_cunmqr_ffi);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(lapack_zunmqr_ffi);
 
 }  // namespace jax
+
+#define JAX_DECLARE_LAPACK_FN(Kernel, dtype, name)                      \
+  extern "C" {                                                          \
+  jax::Kernel<::xla::ffi::DataType::dtype, int64_t>::FnType name##_64_; \
+  }                                                                     \
+  namespace jax {                                                       \
+  template <>                                                           \
+  struct LapackFn<Kernel<::xla::ffi::DataType::dtype, int64_t>> {       \
+    template <typename... Args>                                         \
+    static void Call(Args... args) {                                    \
+      ::name##_64_(args...);                                            \
+    }                                                                   \
+  };                                                                    \
+  } /* namespace jax */                                                 \
+  static_assert(true)
+
+JAX_DECLARE_LAPACK_FN(TriMatrixEquationSolver, F32, strsm);
+JAX_DECLARE_LAPACK_FN(TriMatrixEquationSolver, F64, dtrsm);
+JAX_DECLARE_LAPACK_FN(TriMatrixEquationSolver, C64, ctrsm);
+JAX_DECLARE_LAPACK_FN(TriMatrixEquationSolver, C128, ztrsm);
+
+JAX_DECLARE_LAPACK_FN(LuDecomposition, F32, sgetrf);
+JAX_DECLARE_LAPACK_FN(LuDecomposition, F64, dgetrf);
+JAX_DECLARE_LAPACK_FN(LuDecomposition, C64, cgetrf);
+JAX_DECLARE_LAPACK_FN(LuDecomposition, C128, zgetrf);
+
+JAX_DECLARE_LAPACK_FN(QrFactorization, F32, sgeqrf);
+JAX_DECLARE_LAPACK_FN(QrFactorization, F64, dgeqrf);
+JAX_DECLARE_LAPACK_FN(QrFactorization, C64, cgeqrf);
+JAX_DECLARE_LAPACK_FN(QrFactorization, C128, zgeqrf);
+
+JAX_DECLARE_LAPACK_FN(PivotingQrFactorization, F32, sgeqp3);
+JAX_DECLARE_LAPACK_FN(PivotingQrFactorization, F64, dgeqp3);
+JAX_DECLARE_LAPACK_FN(PivotingQrFactorization, C64, cgeqp3);
+JAX_DECLARE_LAPACK_FN(PivotingQrFactorization, C128, zgeqp3);
+
+JAX_DECLARE_LAPACK_FN(OrthogonalQr, F32, sorgqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQr, F64, dorgqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQr, C64, cungqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQr, C128, zungqr);
+
+JAX_DECLARE_LAPACK_FN(OrthogonalQrMultiply, F32, sormqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQrMultiply, F64, dormqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQrMultiply, C64, cunmqr);
+JAX_DECLARE_LAPACK_FN(OrthogonalQrMultiply, C128, zunmqr);
+
+JAX_DECLARE_LAPACK_FN(CholeskyFactorization, F32, spotrf);
+JAX_DECLARE_LAPACK_FN(CholeskyFactorization, F64, dpotrf);
+JAX_DECLARE_LAPACK_FN(CholeskyFactorization, C64, cpotrf);
+JAX_DECLARE_LAPACK_FN(CholeskyFactorization, C128, zpotrf);
+
+JAX_DECLARE_LAPACK_FN(SingularValueDecomposition, F32, sgesdd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecomposition, F64, dgesdd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionComplex, C64, cgesdd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionComplex, C128, zgesdd);
+
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionQR, F32, sgesvd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionQR, F64, dgesvd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionQRComplex, C64, cgesvd);
+JAX_DECLARE_LAPACK_FN(SingularValueDecompositionQRComplex, C128, zgesvd);
+
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionSymmetric, F32, ssyevd);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionSymmetric, F64, dsyevd);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionHermitian, C64, cheevd);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionHermitian, C128, zheevd);
+
+JAX_DECLARE_LAPACK_FN(EigenvalueDecomposition, F32, sgeev);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecomposition, F64, dgeev);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionComplex, C64, cgeev);
+JAX_DECLARE_LAPACK_FN(EigenvalueDecompositionComplex, C128, zgeev);
+
+JAX_DECLARE_LAPACK_FN(TridiagonalReduction, F32, ssytrd);
+JAX_DECLARE_LAPACK_FN(TridiagonalReduction, F64, dsytrd);
+JAX_DECLARE_LAPACK_FN(TridiagonalReduction, C64, chetrd);
+JAX_DECLARE_LAPACK_FN(TridiagonalReduction, C128, zhetrd);
+
+JAX_DECLARE_LAPACK_FN(SchurDecomposition, F32, sgees);
+JAX_DECLARE_LAPACK_FN(SchurDecomposition, F64, dgees);
+JAX_DECLARE_LAPACK_FN(SchurDecompositionComplex, C64, cgees);
+JAX_DECLARE_LAPACK_FN(SchurDecompositionComplex, C128, zgees);
+
+JAX_DECLARE_LAPACK_FN(HessenbergDecomposition, F32, sgehrd);
+JAX_DECLARE_LAPACK_FN(HessenbergDecomposition, F64, dgehrd);
+JAX_DECLARE_LAPACK_FN(HessenbergDecomposition, C64, cgehrd);
+JAX_DECLARE_LAPACK_FN(HessenbergDecomposition, C128, zgehrd);
+
+JAX_DECLARE_LAPACK_FN(TridiagonalSolver, F32, sgtsv);
+JAX_DECLARE_LAPACK_FN(TridiagonalSolver, F64, dgtsv);
+JAX_DECLARE_LAPACK_FN(TridiagonalSolver, C64, cgtsv);
+JAX_DECLARE_LAPACK_FN(TridiagonalSolver, C128, zgtsv);
+
+#undef JAX_DECLARE_LAPACK_FN
 
 #endif  // JAXLIB_CPU_LAPACK_KERNELS_H_

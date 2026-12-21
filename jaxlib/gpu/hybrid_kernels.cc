@@ -292,30 +292,28 @@ class PivotingQrFactorizationHost {
       IntType info_v;
       if constexpr (std::is_same_v<IntType, int32_t>) {
         if constexpr (is_complex_dtype) {
-          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
-                       x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
-                       tau_host.get() + i * min_dim, work.get(), &lwork,
-                       rwork.get(), &info_v);
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
+              &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
+              tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
+              &info_v);
         } else {
-          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
-                       x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
-                       tau_host.get() + i * min_dim, work.get(), &lwork,
-                       &info_v);
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
+              &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
+              tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
         }
       } else {
         for (int64_t j = 0; j < n; ++j) {
           jpvt_tmp[j] = static_cast<IntType>(jpvt_host.get()[i * n + j]);
         }
         if constexpr (is_complex_dtype) {
-          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
-                       x_host.get() + i * m * n, &m, jpvt_tmp.get(),
-                       tau_host.get() + i * min_dim, work.get(), &lwork,
-                       rwork.get(), &info_v);
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
+              &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
+              tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
+              &info_v);
         } else {
-          CallLapackFn(PivotingQrFactorization<DataType, IntType>::fn, &m, &n,
-                       x_host.get() + i * m * n, &m, jpvt_tmp.get(),
-                       tau_host.get() + i * min_dim, work.get(), &lwork,
-                       &info_v);
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
+              &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
+              tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
         }
         for (int64_t j = 0; j < n; ++j) {
           jpvt_host.get()[i * n + j] = static_cast<int32_t>(jpvt_tmp[j]);
@@ -473,12 +471,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::F32>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::F32, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::F32, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::F32, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::F32, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::F64:
@@ -486,12 +479,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::F64>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::F64, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::F64, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::F64, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::F64, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::C64:
@@ -499,12 +487,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::C64>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::C64, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::C64, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::C64, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::C64, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::C128:
@@ -512,12 +495,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::C128>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::C128, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::C128, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::C128, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::C128, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     default:
@@ -561,9 +539,9 @@ class EigRealHost {
 
   void compute(Real* x, Real* wr, Real* wi, Real* vl, Real* vr, Real* work,
                IntType lwork, IntType* info) {
-    CallLapackFn(EigenvalueDecomposition<DataType, IntType>::fn, &jobvl_,
-                 &jobvr_, &n_, x, &n_, wr, wi, vl, &n_, vr, &n_, work, &lwork,
-                 info);
+    LapackFn<EigenvalueDecomposition<DataType, IntType>>::Call(
+        &jobvl_, &jobvr_, &n_, x, &n_, wr, wi, vl, &n_, vr, &n_, work, &lwork,
+        info);
   }
 
  private:
@@ -731,12 +709,7 @@ ffi::Error EigRealDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, wr, wi, vl,
                                           vr, info);
       } else {
-        if (EigenvalueDecomposition<ffi::F32, int64_t>::fn != nullptr) {
-          return EigReal<ffi::F32, int64_t>(EigRealHost<ffi::F32, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            wr, wi, vl, vr, info);
-        }
-        return EigReal<ffi::F32, int32_t>(EigRealHost<ffi::F32, int32_t>(),
+        return EigReal<ffi::F32, int64_t>(EigRealHost<ffi::F32, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           wr, wi, vl, vr, info);
       }
@@ -746,12 +719,7 @@ ffi::Error EigRealDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, wr, wi, vl,
                                           vr, info);
       } else {
-        if (EigenvalueDecomposition<ffi::F64, int64_t>::fn != nullptr) {
-          return EigReal<ffi::F64, int64_t>(EigRealHost<ffi::F64, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            wr, wi, vl, vr, info);
-        }
-        return EigReal<ffi::F64, int32_t>(EigRealHost<ffi::F64, int32_t>(),
+        return EigReal<ffi::F64, int64_t>(EigRealHost<ffi::F64, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           wr, wi, vl, vr, info);
       }
@@ -800,9 +768,9 @@ class EigCompHost {
 
   void compute(Complex* x, Complex* w, Complex* vl, Complex* vr, Complex* work,
                IntType lwork, Real* rwork, IntType* info) {
-    CallLapackFn(EigenvalueDecompositionComplex<DataType, IntType>::fn, &jobvl_,
-                 &jobvr_, &n_, x, &n_, w, vl, &n_, vr, &n_, work, &lwork, rwork,
-                 info);
+    LapackFn<EigenvalueDecompositionComplex<DataType, IntType>>::Call(
+        &jobvl_, &jobvr_, &n_, x, &n_, w, vl, &n_, vr, &n_, work, &lwork, rwork,
+        info);
   }
 
  private:
@@ -962,12 +930,7 @@ ffi::Error EigCompDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, w, vl, vr,
                                           info);
       } else {
-        if (EigenvalueDecompositionComplex<ffi::C64, int64_t>::fn != nullptr) {
-          return EigComp<ffi::C64, int64_t>(EigCompHost<ffi::C64, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            w, vl, vr, info);
-        }
-        return EigComp<ffi::C64, int32_t>(EigCompHost<ffi::C64, int32_t>(),
+        return EigComp<ffi::C64, int64_t>(EigCompHost<ffi::C64, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           w, vl, vr, info);
       }
@@ -977,12 +940,7 @@ ffi::Error EigCompDispatch(gpuStream_t stream, std::string_view magma,
                                            cols, stream, left, right, x, w, vl,
                                            vr, info);
       } else {
-        if (EigenvalueDecompositionComplex<ffi::C128, int64_t>::fn != nullptr) {
-          return EigComp<ffi::C128, int64_t>(EigCompHost<ffi::C128, int64_t>(),
-                                             batch, cols, stream, left, right,
-                                             x, w, vl, vr, info);
-        }
-        return EigComp<ffi::C128, int32_t>(EigCompHost<ffi::C128, int32_t>(),
+        return EigComp<ffi::C128, int64_t>(EigCompHost<ffi::C128, int64_t>(),
                                            batch, cols, stream, left, right, x,
                                            w, vl, vr, info);
       }

@@ -44,26 +44,14 @@ cc_library(
         ":thread_pool",
         "//jaxlib:ffi_helpers",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@lapack",
         "@xla//xla/ffi/api:c_api",
         "@xla//xla/ffi/api:ffi",
     ],
-)
-
-cc_library(
-    name = "lapack_kernels_using_lapack",
-    srcs = ["lapack_kernels_using_lapack.cc"],
-    # compatible with libtpu
-    copts = ["-DJAX_LAPACK_ILP64"],
-    deps = [
-        ":lapack_kernels",
-        "@lapack",
-    ],
-    alwayslink = 1,
 )
 
 cc_library(
@@ -96,7 +84,6 @@ nanobind_extension(
     ],
     deps = [
         ":lapack_kernels",
-        ":lapack_kernels_using_lapack",
         ":tridiagonal_solve_kernels",
         "//jaxlib:kernel_nanobind_helpers",
         "@nanobind",
@@ -112,7 +99,6 @@ cc_library(
     deps = [
         ":digamma_kernels",
         ":lapack_kernels",
-        ":lapack_kernels_using_lapack",
         ":lgamma_kernels",
         ":sparse_kernels",
         ":tridiagonal_solve_kernels",
