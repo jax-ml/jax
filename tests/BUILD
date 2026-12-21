@@ -43,7 +43,10 @@ jax_multiplatform_test(
             "//tests/config:is_tsan": 12,
             "//conditions:default": 5,
         }),
-        "gpu": 10,
+        "gpu": if_oss(
+            20,
+            google_value = 10,
+        ),
         "tpu": 5,
     },
     deps = [
