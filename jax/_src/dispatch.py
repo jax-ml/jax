@@ -120,16 +120,16 @@ class RuntimeTokenSet(threading.local):
   # computation, sharded over the devices in that computation.
   current_tokens: dict[core.Effect, core.Token]
 
-  # For each device, the runtime token returned by the last dispatched
-  # computation on that device.
-  output_runtime_tokens: dict[Device, RuntimeToken]
+  # For each addressable DeviceList, the runtime token returned by the last
+  # dispatched computation on those devices.
+  output_runtime_tokens: dict[xc.DeviceList, RuntimeToken]
 
   def __init__(self):
     self.current_tokens = {}
     self.output_runtime_tokens = {}
 
   def get_token_input(
-      self, eff: core.Effect, devices: list[Device]
+      self, eff: core.Effect, devices: xc.DeviceList
   ) -> core.Token:
     tok = self.current_tokens.get(eff, np.zeros(0, np.bool_))
 
@@ -152,7 +152,9 @@ class RuntimeTokenSet(threading.local):
       # the XLA program may be needed.
       try:
         return api.device_put(
-            tok, NamedSharding(Mesh(devices, 'x'), PartitionSpec('x')))
+            tok,
+            NamedSharding(Mesh(np.array(devices), 'x'), PartitionSpec('x')),
+        )
       except _jax.JaxRuntimeError:
         # This exception here indicates that, in attempting to reshard the
         # token from the previous computation, we ran `tok.block_until_ready()`
@@ -170,11 +172,13 @@ class RuntimeTokenSet(threading.local):
   def set_token_result(self, eff: core.Effect, token: core.Token):
     self.current_tokens[eff] = token
 
-  def set_output_runtime_token(self, device: Device, token: RuntimeToken):
-    # We're free to clobber the previous output token because on each
-    # device we have a total ordering of computations. Only the token
-    # from the latest computation matters.
-    self.output_runtime_tokens[device] = token
+  def set_output_runtime_token(
+      self, device_list: xc.DeviceList, token: RuntimeToken
+  ):
+    # Computations on each device are totally ordered, so a newer token for the
+    # same device_list supersedes the previous one. Distinct overlapping lists
+    # retain separate entries until block_until_ready().
+    self.output_runtime_tokens[device_list] = token
 
   def clear(self):
     self.current_tokens = {}

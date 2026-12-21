@@ -368,7 +368,7 @@ class ExecuteReplicated:
   """The logic to shard inputs, execute a replicated model, returning outputs."""
   __slots__ = ['xla_executable', 'name', 'backend', 'in_handler', 'out_handler',
                'has_unordered_effects', 'ordered_effects', 'keepalive',
-               'has_host_callbacks', '_cached_local_devices', 'kept_var_idx',
+               'has_host_callbacks', 'addressable_device_list', 'kept_var_idx',
                'mut', 'pgle_profiler', 'pgle_barrier', '__weakref__']
 
   def __init__(self, xla_executable, name, backend, in_handler: InputsHandler,
@@ -377,6 +377,7 @@ class ExecuteReplicated:
                ordered_effects: list[core.Effect], keepalive: Any,
                has_host_callbacks: bool, kept_var_idx: frozenset[int],
                mut: MutationData | None,
+               addressable_device_list: xc.DeviceList,
                pgle_profiler: profiler.PGLEProfiler | None = None,
                pgle_barrier: Callable[[], Any] | None = None):
     self.xla_executable = xla_executable
@@ -386,7 +387,7 @@ class ExecuteReplicated:
     self.out_handler = out_handler
     self.has_unordered_effects = bool(unordered_effects)
     self.ordered_effects = ordered_effects
-    self._cached_local_devices = None
+    self.addressable_device_list = addressable_device_list
     self.keepalive = keepalive
     self.has_host_callbacks = has_host_callbacks
     self.kept_var_idx = kept_var_idx
@@ -394,16 +395,11 @@ class ExecuteReplicated:
     self.pgle_profiler = pgle_profiler
     self.pgle_barrier = pgle_barrier
 
-  @property
-  def _local_devices(self):
-    if self._cached_local_devices is None:
-      self._cached_local_devices = self.xla_executable.local_devices()
-    return self._cached_local_devices
-
   def _add_tokens_to_inputs(self, input_bufs):
     if self.ordered_effects:
       tokens = [
-          dispatch.runtime_tokens.get_token_input(eff, self._local_devices)._buf
+          dispatch.runtime_tokens.get_token_input(
+              eff, self.addressable_device_list)._buf
           for eff in self.ordered_effects
       ]
       input_bufs = [*tokens, *input_bufs]
@@ -412,10 +408,10 @@ class ExecuteReplicated:
   def _handle_token_bufs(self, token_bufs, sharded_token):
     # token_bufs: Sequence[Sequence[tokenArray]], for each effect the returned
     # token buffers.
-    # sharded_token: ShardedToken, containing the RuntimeTokens for each device
-    for i, device in enumerate(self._local_devices):
+    # sharded_token: ShardedToken, representing the computation's runtime token.
+    if self.addressable_device_list:
       dispatch.runtime_tokens.set_output_runtime_token(
-          device, sharded_token.get_token(i))
+          self.addressable_device_list, sharded_token)
     for eff, token_buf in zip(self.ordered_effects, token_bufs):
       assert len(token_buf) > 0
       if len(token_buf) == 1:
@@ -1895,7 +1891,8 @@ class UnloadedMeshExecutable:
         self.xla_executable, self.name, self.backend, handle_args,
         handle_outs, self.unordered_effects, self.ordered_effects, self.keepalive,
         bool(self.host_callbacks), self.kept_var_idx, self.mut,
-        self.pgle_profiler, pgle_barrier)
+        self.device_list.addressable_device_list, self.pgle_profiler,
+        pgle_barrier)
     return unsafe_call
 
   def load(self) -> MeshExecutable:
