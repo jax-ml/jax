@@ -40,6 +40,7 @@ from jax._src import pjit
 from jax._src import random as jax_random
 from jax._src import source_info_util
 from jax._src import state
+from jax._src import tpu_custom_call
 from jax._src import traceback_util
 from jax._src import tree_util
 from jax._src import util
@@ -227,6 +228,7 @@ class LoweringContext:
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   core_axis_names: tuple[Hashable, ...] = ()
+  ir_version: int | None = None
 
   replace = dataclasses.replace
 
@@ -321,6 +323,7 @@ class PipelinedLoweringContext(LoweringContext):
       fuse_transposed_lhs_in_matmul: bool,
       lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
       dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+      ir_version: int | None = None,
   ):
     arg_block_shapes = [
         *mgm.scalar_prefetch_block_shapes,
@@ -354,6 +357,7 @@ class PipelinedLoweringContext(LoweringContext):
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
         core_axis_names=core_axis_names,
+        ir_version=ir_version,
     )
 
 
@@ -373,6 +377,7 @@ class UnpipelinedLoweringContext(LoweringContext):
       needs_layout_passes: bool = False,
       mesh_indices: Sequence[ir.Value] = (),
       fuse_transposed_lhs_in_matmul: bool = False,
+      ir_version: int | None = None,
   ):
     mesh_size = tuple(mesh_shape[i][1] for i in range(len(mesh_shape)))
     mesh_names = tuple(mesh_shape[i][0] for i in range(len(mesh_shape)))
@@ -404,6 +409,7 @@ class UnpipelinedLoweringContext(LoweringContext):
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=lowering_cache,
         core_axis_names=mesh_names,
+        ir_version=ir_version,
     )
 
 
@@ -423,6 +429,7 @@ class PallasLoweringCacheKey:
   block_shapes: tuple[tuple[int | pallas_core.Squeezed, ...] | None, ...]
   grid_arity: int
   forward_compatible: bool = False
+  ir_version: int | None = None
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   grid_sizes: tuple[int, ...] = ()
@@ -1200,6 +1207,7 @@ def lower_jaxpr_into_pipelined_module(
     )
 
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   sym_tab = ir.SymbolTable(module.operation)
 
   def ctx_factory(jaxpr_indices):
@@ -1213,6 +1221,7 @@ def lower_jaxpr_into_pipelined_module(
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
         dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1273,6 +1282,7 @@ def lower_jaxpr_into_pipelined_module(
             backend=backend,
             lowering_cache=cache,
             dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+            ir_version=ir_version,
         )
       assert mlir_func.verify(), mlir_func
       block_shape = list(pallas_core._get_block_shape(bm.block_shape))
@@ -1808,6 +1818,7 @@ def lower_jaxpr_into_unpipelined_module(
     )
   sym_tab = ir.SymbolTable(module.operation)
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   mesh_shape, dimension_semantics = _get_mesh_shape_and_semantics(pallas_mesh)
   num_grid = len(mesh_shape)
   mesh_index_types = [jax_core.ShapedArray((), jnp.int32)] * len(mesh_shape)
@@ -1829,6 +1840,7 @@ def lower_jaxpr_into_unpipelined_module(
         mesh_indices=mesh_indices,
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1909,6 +1921,7 @@ def lower_jaxpr_to_transform_func(
     dynamic_shape_replacement_fn: DynamicShapeReplacementFn,
     lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
     dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+    ir_version: int | None = None,
 ) -> func.FuncOp:
   num_grid = len(mosaic_grid_mapping.grid_types)
   arg_types = [
@@ -1940,6 +1953,7 @@ def lower_jaxpr_to_transform_func(
         dynamic_shape_replacement_fn=dynamic_shape_replacement_fn,
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
+        ir_version=ir_version,
     )
     out = jaxpr_subcomp(lowering_context, jaxpr, *jaxpr_indices,
                         *scalar_prefetch)
@@ -2182,6 +2196,7 @@ def jaxpr_subcomp(
               block_shapes=block_shapes,
               grid_arity=grid_arity,
               forward_compatible=ctx.forward_compatible,
+              ir_version=ctx.ir_version,
               needs_layout_passes=ctx.needs_layout_passes,
               fuse_transposed_lhs_in_matmul=ctx.fuse_transposed_lhs_in_matmul,
               grid_sizes=ctx.grid_sizes,
@@ -4179,8 +4194,9 @@ def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   # Note: This iterative argmax implementation assumes the input has at least k
   # values distinct from -inf. If the input contains fewer than k values
   # distinct from -inf, all remaining elements will be tied at -inf after
-  # masking, which may cause repeated indices in the output. We keep this
-  # behavior to avoid adding expensive defensive masking logic.
+  # masking, which may cause repeated indices in the output. NaN handling is
+  # also unspecified in Pallas top_k. We keep this behavior to avoid adding
+  # expensive defensive masking logic.
   axis = axis % operand.ndim
   index_dtype = jnp.int16 if operand.dtype == jnp.bfloat16 else jnp.int32
   iota = lax.broadcasted_iota(index_dtype, operand.shape, axis)
@@ -4230,6 +4246,26 @@ def _top_k_lowering_rule(
     raise NotImplementedError(
         "is_stable=True is not supported in Pallas top_k. For efficiency, only"
         " is_stable=False is supported"
+    )
+
+  ir_version = ctx.lowering_context.ir_version
+  if (
+      hasattr(tpu, "top_k")
+      and (ir_version is None or ir_version >= 24)
+      and k >= 1
+  ):
+    x_val = _ensure_mlir_value(x, ctx.avals_in[0])
+    val_aval, idx_aval = ctx.avals_out
+    axis_norm = axis % len(ctx.avals_in[0].shape)
+    return list(
+        tpu.top_k(
+            ctx.aval_to_ir_type(val_aval),
+            ctx.aval_to_ir_type(idx_aval),
+            x_val,
+            axis=axis_norm,
+            largest=True,
+            is_stable=False,
+        )
     )
 
   return lower_fun(_top_k_impl)(ctx, x, k=k, axis=axis)
