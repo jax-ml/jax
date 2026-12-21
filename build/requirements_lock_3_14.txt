@@ -487,14 +487,14 @@ kiwisolver==1.5.1 ; python_full_version < '3.15' \
     --hash=sha256:fc271a6f0a2126958f4090e5507b9da5848927dae331f8f763bd4aa642b3d2cd \
     --hash=sha256:febcce10f2bcdbb80b4ea919238a6a4ac13dbc4c7cadbe8d5d75c3682f8b5404
     # via matplotlib
-libtpu==0.0.53.1 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:30d2c3ba20047080e6bae8dbacb62115a627780d7a8f9a66163fd085f032b5ba \
-    --hash=sha256:54eff1c73872c1c5697d70e158b52e0c4a5286184c3582e2075d439b4ea028cf \
-    --hash=sha256:838295bfc8560136d0ebe4eecb55786eb2d5031a38e3d921b7e58b1977fab0b8 \
-    --hash=sha256:91544c2141c9e5310ab354d48446bb91fe927630b07003bee2b3675bb2b35446 \
-    --hash=sha256:a84b8e09ceda97bd89fd06a86b9a05c43e5d351c4b9b1b11e927326dcad9ba0d \
-    --hash=sha256:e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3 \
-    --hash=sha256:fa3ceb1df9c3395e8175b3917ebb4347202d4a03c69a24656026f7ff85abea7f
+libtpu==0.0.55 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:29468ff53b3f74583df3313287058bc9bd597bcbbcfd5e51fc68c191734d08b4 \
+    --hash=sha256:39c4b582efe15a3cc5f73db5df96b151b2bfdf9d4bfff68458d293c612a86383 \
+    --hash=sha256:42f11fcd905b03e50d555eb1abfe769a1483695a30cd80e52f7c6c86b8902abc \
+    --hash=sha256:481db7f6deb075b4becd2d305b31f0d56aa9a9a4f7c3476fbdd943902a71a8a1 \
+    --hash=sha256:78729acd20070c9fa7dbfd2fd74e74cdbf9ffc711fe34e4ab33a79d0a6bba2b6 \
+    --hash=sha256:8dd7c36fe5a684ab8ac13bf1ca4452035bdaa54928896f7e92962d4db02887b4 \
+    --hash=sha256:a29ba8cbd4d4fecd8303b755e872a6a88811d8f9b8ee3d16e084509cb44d3efc
     # via -r build/requirements.in
 markdown-it-py==4.3.0 \
     --hash=sha256:7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa \
