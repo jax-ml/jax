@@ -71,25 +71,6 @@ partial = functools.partial
 _count_pjit_lowerings = jtu.count_events('pallas_mosaic_pjit_lowering')
 
 
-def only_passes_in_interpret(
-    unless_generation: int | None = None, *args, **kwargs
-):
-  def decorator(f, *args, **kwargs):
-    def wrapper(self, *args, **kwargs):
-      if self.INTERPRET or (
-          unless_generation is not None
-          and jtu.is_device_tpu_at_least(unless_generation)
-      ):
-        f(self, *args, **kwargs)
-      else:
-        with self.assertRaises(Exception):
-          f(self, *args, **kwargs)
-
-    return wrapper
-
-  return decorator
-
-
 def trace_to_jaxpr(f: Callable, *args: Any):
   return pe.trace_to_jaxpr(
       f,
