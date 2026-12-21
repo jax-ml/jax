@@ -599,9 +599,10 @@ def log_softmax(x: ArrayLike,
     :func:`softmax`
   """
   x_arr = numpy_util.ensure_arraylike("log_softmax", x)
-  x_max = jnp.max(x_arr, axis, where=where, initial=-np.inf, keepdims=True)
+  x_max = jnp.max(
+      lax.stop_gradient(x_arr), axis, where=where, initial=-np.inf, keepdims=True)
   x_safe = x_arr if where is None else jnp.where(where, x_arr, -np.inf)
-  shifted = x_safe - lax.stop_gradient(x_max)
+  shifted = x_safe - x_max
   shifted_logsumexp = jnp.log(
       jnp.sum(jnp.exp(shifted), axis, where=where, keepdims=True))
   result = shifted - shifted_logsumexp

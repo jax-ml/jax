@@ -310,6 +310,8 @@ defzero(lax.ceil_p)
 defzero(lax.round_p)
 defzero(lax.sign_p)
 defzero(ad_util.stop_gradient_p)
+jet_rules[lax_internal.fix_value_p] = lambda primals, series: (
+    lax_internal.fix_value_p.bind(primals[0]), series[0])
 defzero(lax.is_finite_p)
 defzero(lax.shift_left_p)
 defzero(lax.shift_right_arithmetic_p)

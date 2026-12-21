@@ -2588,3 +2588,15 @@ cpu_flush_subnormals = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True,
 )
+
+fix_reduce_chooser_jvp = bool_state(
+    name='jax_fix_reduce_chooser_jvp',
+    default=False,
+    help=(
+        'If True, use fix_value_p in reduce_max/reduce_min JVP rules to '
+        'ensure bitwise-equivalent values across reductions and equality '
+        'comparisons.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
