@@ -13,15 +13,21 @@ Remember to align the itemized text with the first line of an item within a list
 
 ## Unreleased
 
-* New features
-
-  * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to {class}`jax.pallas.RefUnion`
-    (currently supported by the Mosaic GPU and TPU backends).
-
 * Deprecations
 
   * {func}`jax.pallas.select_ref` is deprecated; use {func}`jax.lax.cond` or
     {func}`jax.lax.switch` instead.
+
+## Released with JAX 0.12.2 (December 21, 2026)
+
+* New features
+
+  * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to
+    {class}`jax.pallas.RefUnion`.
+  * {func}`jax.pallas.fuser.pull_block_spec` and
+    {func}`jax.pallas.fuser.push_pull_block_spec` now accept
+    `extra_index_maps`, and {class}`jax.pallas.fuser.custom_fusion` adds
+    `def_pull_block_spec_with_ctx`.
 
 ### TPU
 
@@ -29,22 +35,66 @@ Remember to align the itemized text with the first line of an item within a list
 
   * {func}`jax.pallas.run_scoped` now supports {class}`jax.pallas.RefUnion` for
     VMEM and SMEM allocations on TensorCore.
+  * {func}`jax.pallas.kernel` now supports combining
+    {class}`jax.pallas.tpu.TensorCoreMesh` and SparseCore meshes in a single
+    kernel.
+  * {func}`jax.pallas.tpu.emit_pipeline_with_async_prefetch` now accepts
+    `mesh=None` to prefetch inside an active kernel.
+  * Matrix multiplications in Pallas TPU kernels now support
+    {class}`jax.lax.DotAlgorithmPreset` values `BF16_BF16_F32_X3`,
+    `BF16_BF16_F32_X6`, and `BF16_BF16_F32_X9`.
+  * Added lowering for in-register {func}`jax.lax.dynamic_slice` on TensorCore
+    and SparseCore vector subcores.
+  * {data}`jax.pallas.tpu.VMEM` block specs now support second-minor block
+    sizes of `1`, `2`, or `4` across all input tilings when the size is at
+    least `32 // dtype_bitwidth`.
+  * SparseCore vector subcore kernels now support arbitrary-shape 32-bit
+    {func}`jax.lax.iota`, and {func}`jax.pallas.tpu_sc.all_reduce_ffs` now
+    supports layout passes and multi-vector masks.
+  * TPU interpret mode adds `exact_dma_clock_slots` on
+    {class}`jax.pallas.tpu.InterpretParams` for exact DMA race detection and
+    supports tagged {func}`jax.pallas.tpu.get_barrier_semaphore` and
+    {func}`jax.pallas.tpu.touch`.
 
 * Deprecations
 
-  * Implicit indices in {func}`jax.pallas.tpu.emit_pipeline` are deprecated.
-    Pass the temporary `_explicit_indices=True` parameter (to be removed after
-    migration) and accept {class}`jax.pallas.tpu.PipelineStep` as the first
-    body argument instead of calling `program_id`.
+  * Implicit indices in {func}`jax.pallas.tpu.emit_pipeline`,
+    {func}`jax.pallas.tpu.emit_pipeline_with_allocations`, and
+    {func}`jax.pallas.tpu.emit_pipeline_with_async_prefetch` are deprecated.
+    Pass the temporary `_explicit_indices=True` parameter (or enable
+    `jax_pallas_tpu_pipeline_explicit_indices`) and accept
+    {class}`jax.pallas.tpu.PipelineStep` as the first body argument instead of
+    calling {func}`jax.pallas.program_id`.
+  * `allow_hbm_allocation_in_run_scoped` on
+    {class}`jax.pallas.tpu.InterpretParams` is deprecated and is now a no-op.
+
+### Triton
+
+The previously deprecated {mod}`jax.experimental.pallas.triton` module has been
+removed. To keep using Pallas on GPU, please migrate to
+{mod}`jax.pallas.mosaic_gpu`. To keep using Triton, switch to the official
+Triton bindings and [`jax-triton`](https://github.com/jax-ml/jax-triton).
 
 ### Mosaic GPU
+
+* New features
+
+  * {func}`jax.pallas.mosaic_gpu.dynamic_scheduling_loop` now accepts an
+    `allocations` argument (produced by its `get_allocations` method), letting
+    each thread run its own loop over a shared dynamic schedule (for single
+    use per thread).
+  * {func}`jax.pallas.mosaic_gpu.tcgen05_mma` now supports TF32 matrix
+    multiplications on Blackwell for `float32` operands.
+  * Loop lowering ({func}`jax.lax.fori_loop`, {func}`jax.pallas.loop`, and
+    {func}`jax.lax.scan`) now supports static `unroll` factors that do not
+    evenly divide the trip count as well as zero-trip loops.
 
 * Deprecations
 
   * {class}`jax.pallas.mosaic_gpu.RefUnion` is deprecated; use
     {class}`jax.pallas.RefUnion` instead.
 
-## Release with JAX 0.12.1 (November 18, 2026)
+## Released with JAX 0.12.1 (November 18, 2026)
 
 * Deprecations
 
@@ -70,22 +120,14 @@ Remember to align the itemized text with the first line of an item within a list
 
 ### Triton
 
-The previously deprecated {mod}`jax.experimental.pallas.triton` and
-{mod}`jax.experimental.pallas.ops.gpu` modules have been removed. To keep using
-Pallas on GPU, please migrate to {mod}`jax.experimental.pallas.mosaic_gpu`.
-To keep using Triton, switch to the official Triton bindings and `jax_triton`.
+* Removals
+  * Removed the previously deprecated Pallas Triton ops in
+    {mod}`jax.experimental.pallas.ops.gpu`.
 
 ### Mosaic GPU
 
 * New features
 
-  * {func}`jax.experimental.pallas.mosaic_gpu.dynamic_scheduling_loop` now
-    accepts an `allocations` argument, and the returned decorator has a
-    `get_allocations` method. Allocating the scheduling state once with
-    `pl.run_scoped` lets each thread (e.g. each warpgroup, under `pl.when` on
-    the `thread_axis` index) run its own loop over the same dynamic schedule.
-    Each thread must run exactly one such loop; the allocations cannot be
-    reused by sequential loops.
   * {func}`jax.experimental.pallas.mosaic_gpu.tcgen05_commit_arrive` now accepts
     a keyword-only `commit_a_read_only` boolean flag (defaulting to `False`) to
     track completion of SMEM reads of the `a` operand of preceding
