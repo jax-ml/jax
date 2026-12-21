@@ -67,32 +67,30 @@ class PyToken {
   xla::Future<> future_;
 };
 
-// PyShardedToken contains a PyToken for each device's execution.
+// PyShardedToken represents the shared execution status for a sharded call.
 class PyShardedToken {
  public:
-  // Default construction creates a always-ready token.
+  // Default construction creates an always-ready token.
   PyShardedToken() = default;
-  explicit PyShardedToken(std::vector<xla::Future<>> futures)
-      : futures_(std::move(futures)) {}
+  PyShardedToken(xla::Future<> future, int num_devices)
+      : future_(std::move(future)), num_devices_(num_devices) {}
 
-  PyToken GetPyToken(int device_id) const {
-    if (futures_.empty()) return PyToken::ReadyPyToken();
-    return PyToken(futures_.at(device_id));
-  }
+  PyToken GetPyToken(int device_id) const;
 
-  absl::Status Await();
+  absl::Status Await() const;
 
   static void Register(nanobind::module_& m);
 
  private:
-  std::vector<xla::Future<>> futures_;
+  xla::Future<> future_;
+  int num_devices_ = 0;
 };
 
 class PyExecuteResults {
  public:
   PyExecuteResults(const nb_class_ptr<PyClient>& client,
                    std::vector<xla::ifrt::ArrayRef> ifrt_arrays,
-                   int num_computations, PyShardedToken token,
+                   int num_computations,
                    xla::Future<> result_status = xla::Future<>());
 
   std::vector<std::vector<PyArray>> DisassembleIntoSingleDeviceArrays();
@@ -124,7 +122,6 @@ class PyExecuteResults {
   nb_class_ptr<PyClient> client_;
   std::vector<xla::ifrt::ArrayRef> ifrt_arrays_;
   int num_computations_;
-  PyShardedToken token_;
   // Only set if the computation has tokens.
   xla::Future<> result_status_;
 };

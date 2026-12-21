@@ -1623,6 +1623,79 @@ class IOCallbackTest(jtu.JaxTestCase):
     jax.vmap(f)(jnp.arange(3.))  # don't crash
     jax.effects_barrier()
 
+  def test_execute_sharded_token(self):
+    if jax.local_device_count() < 2:
+      self.skipTest("Test requires >= 2 local devices.")
+    mesh = Mesh(np.array(jax.local_devices()[:2]), ("x",))
+    spec = jax.sharding.PartitionSpec("x")
+    sharding = jax.sharding.NamedSharding(mesh, spec)
+    x = jax.device_put(jnp.arange(2, dtype=jnp.int32), sharding)
+
+    started, release, completed = (threading.Event() for _ in range(3))
+
+    def gated(v):
+      if int(np.asarray(v).item()) == 0:
+        started.set()
+        if release.wait(timeout=5.0):
+          completed.set()
+
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
+    @shard_map(mesh=mesh, in_specs=spec, out_specs=spec)
+    def gated_fn(v):
+      io_callback(gated, None, v, ordered=False)
+      return v + 1
+
+    def unblocker():
+      if started.wait(timeout=5.0):
+        time.sleep(0.02)
+        release.set()
+
+    gated_exec = gated_fn.lower(x).compile().runtime_executable()
+    releaser = threading.Thread(target=unblocker, daemon=True)
+    releaser.start()
+    try:
+      results = gated_exec.execute_sharded([x], with_tokens=True)
+      token = results.consume_token()
+      with self.assertRaises(ValueError):
+        results.consume_token()
+      token.block_until_ready()
+      self.assertTrue(completed.is_set())
+      jax.block_until_ready(results.disassemble_into_single_device_arrays())
+    finally:
+      release.set()
+      releaser.join(timeout=5.0)
+
+    for i in range(2):
+      token.get_token(i).block_until_ready()
+    for i in (-1, 2):
+      with self.assertRaises(IndexError):
+        token.get_token(i)
+
+    empty_results = gated_exec.execute_sharded([x], with_tokens=False)
+    empty_token = empty_results.consume_token()
+    empty_token.block_until_ready()
+    empty_token.get_token(2).block_until_ready()
+    jax.block_until_ready(empty_results.disassemble_into_single_device_arrays())
+
+    def fail(_):
+      raise RuntimeError("boom")
+
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
+    @shard_map(mesh=mesh, in_specs=spec, out_specs=spec)
+    def failing(v):
+      io_callback(fail, None, v, ordered=False)
+      return v
+
+    fail_exec = failing.lower(x).compile().runtime_executable()
+    fail_token = fail_exec.execute_sharded(
+        [x], with_tokens=True
+    ).consume_token()
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "boom"):
+      fail_token.block_until_ready()
+    for i in range(2):
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "boom"):
+        fail_token.get_token(i).block_until_ready()
+
   def test_create_hlo_output_callback(self):
     client = xla_client.make_cpu_client(asynchronous=False)
     capsule = client.create_hlo_output_callback(123, 2, lambda *_args: None)
