@@ -302,6 +302,15 @@ jax_py_test(
 )
 
 jax_py_test(
+    name = "k8s_cluster_test",
+    srcs = ["k8s_cluster_test.py"],
+    deps = [
+        "//jax",
+        "//jax/_src:test_util",
+    ] + py_deps("absl/testing"),
+)
+
+jax_py_test(
     name = "multiprocess_gpu_test",
     srcs = ["multiprocess_gpu_test.py"],
     args = [
