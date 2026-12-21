@@ -1188,7 +1188,8 @@ def inv(a: ArrayLike) -> Array:
     to poor performance and loss of precision as the size of the problem grows.
     Instead, you should use a direct solver like :func:`jax.numpy.linalg.solve`:
 
-    >>> jnp.linalg.solve(a, b)
+    >>> with jnp.printoptions(precision=2):
+    ...   jnp.linalg.solve(a, b)
      Array([ 0.  ,  1.25, -0.5 ], dtype=float32)
   """
   arr = ensure_arraylike("jnp.linalg.inv", a)
@@ -1473,7 +1474,8 @@ def solve(a: ArrayLike, b: ArrayLike) -> Array:
     ...                [3., 2., 1.]])
     >>> b = jnp.array([14., 16., 10.])
     >>> x = jnp.linalg.solve(A, b)
-    >>> x
+    >>> with jnp.printoptions(precision=2):
+    ...   x
     Array([1., 2., 3.], dtype=float32)
 
     Confirming that the result solves the system:
