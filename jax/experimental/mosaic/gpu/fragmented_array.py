@@ -2268,7 +2268,9 @@ class FragmentedArray:
     if approx and self.mlir_dtype != ir.F32Type.get():
       raise NotImplementedError
     return self._pointwise(
-        self._lift_fast_instr("sqrt.approx.f32") if approx else mlir_math.sqrt
+        self._lift_fast_instr("sqrt.approx.ftz.f32")
+        if approx
+        else mlir_math.sqrt
     )
 
   def abs(self) -> FragmentedArray:
