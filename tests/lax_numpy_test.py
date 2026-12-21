@@ -5917,6 +5917,13 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     expected = jtu.with_jax_dtype_defaults(np.arange)(5)
     self.assertAllClose(ans, expected)
 
+  def testArangeLowPrecisionFloatNoStep(self):
+    # Integer offsets above the mantissa range (256 for bfloat16, 2048 for
+    # float16) must not be rounded before start is added.
+    for dtype, bound in [(jnp.bfloat16, 256), (jnp.float16, 2048)]:
+      self.assertArraysEqual(jnp.arange(-bound, bound, dtype=dtype),
+                             np.arange(-bound, bound).astype(dtype))
+
   @jtu.sample_product(
     args=[(5,), (0, 5)],
     specify_device=[True, False],
