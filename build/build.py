@@ -212,11 +212,11 @@ def add_artifact_subcommand_arguments(parser: argparse.ArgumentParser):
   cuda_group.add_argument(
       "--cuda_major_version",
       type=str,
-      default="12",
+      default="13",
       help="""
         Which CUDA major version should the wheel be tagged as? Auto-detected if
         --cuda_version is set. When --cuda_version is not set, the default is to
-        set the major version to 12 to match the default in .bazelrc.
+        set the major version to 13 to match the default in .bazelrc.
         """,
   )
 

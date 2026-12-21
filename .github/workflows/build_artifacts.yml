@@ -39,7 +39,7 @@ on:
       cuda-version:
         description: "Which cuda version should the artifact be built for?"
         type: choice
-        default: "12"
+        default: "13"
         options:
         - "12"
         - "13"
@@ -78,7 +78,7 @@ on:
       cuda-version:
         description: "Which cuda version should the artifact be built for?"
         type: string
-        default: "12"
+        default: "13"
       clone_main_xla:
         description: "Should latest XLA be used?"
         type: string

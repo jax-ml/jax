@@ -25,11 +25,11 @@ on:
       cuda-version:
         description: "Which CUDA version to test?"
         type: string
-        default: "12.9"
+        default: "13"
       use-nvidia-pip-wheels:
         description: "Whether to download CUDA packages from PyPI?"
         type: boolean
-        default: false
+        default: true
       enable-x64:
         description: "Should x64 mode be enabled?"
         type: string

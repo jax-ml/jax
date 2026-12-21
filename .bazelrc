@@ -236,9 +236,6 @@ common:cuda12 --config=cuda_v12
 common:cuda13 --config=cuda_common
 common:cuda13 --config=cuda_v13
 
-# Alias for backward compatibility.
-common:cuda --config=cuda12
-
 # This config is used for building targets with CUDA/NVSHMEM libraries from stubs.
 common:cuda_libraries_from_stubs --@local_config_cuda//cuda:include_cuda_libs=false
 
@@ -365,9 +362,6 @@ common:ci_linux_x86_64_cuda12 --config=ci_linux_x86_64
 # Use Clang for CUDA 12 builds since CUDA 12 nvcc does not support libc++.
 common:ci_linux_x86_64_cuda12 --config=build_cuda_with_clang
 
-# Alias for backward compatibility.
-common:ci_linux_x86_64_cuda --config=ci_linux_x86_64_cuda12
-
 common:ci_linux_x86_64_cuda13 --config=cuda13
 common:ci_linux_x86_64_cuda13 --config=ci_linux_x86_64
 # Use NVCC for CUDA 13 builds since CUDA 13.4 nvcc supports libc++.
@@ -390,8 +384,6 @@ common:ci_linux_aarch64_cuda12 --config=cuda12
 common:ci_linux_aarch64_cuda12 --config=ci_linux_aarch64_cuda_common
 # Use Clang for CUDA 12 builds since CUDA 12 nvcc does not support libc++.
 common:ci_linux_aarch64_cuda12 --config=build_cuda_with_clang
-# Alias for backward compatibility.
-common:ci_linux_aarch64_cuda --config=ci_linux_aarch64_cuda12
 
 common:ci_linux_aarch64_cuda13 --config=cuda13
 common:ci_linux_aarch64_cuda13 --config=ci_linux_aarch64_cuda_common
@@ -509,8 +501,6 @@ common:rbe_linux_x86_64_cuda_common --repo_env=HERMETIC_CUDA_UMD_VERSION="13.1.1
 
 common:rbe_linux_x86_64_cuda12 --config=rbe_linux_x86_64_cuda_common
 common:rbe_linux_x86_64_cuda12 --config=ci_linux_x86_64_cuda12
-# Alias for backward compatibility.
-common:rbe_linux_x86_64_cuda --config=rbe_linux_x86_64_cuda12
 
 common:rbe_linux_x86_64_cuda13 --config=rbe_linux_x86_64_cuda_common
 common:rbe_linux_x86_64_cuda13 --config=ci_linux_x86_64_cuda13

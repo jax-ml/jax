@@ -38,7 +38,7 @@ on:
       cuda-version:
         description: "Which CUDA version to test?"
         type: string
-        default: "12"
+        default: "13"
       enable-x64:
         description: "Should x64 mode be enabled?"
         type: string
