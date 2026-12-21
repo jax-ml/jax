@@ -240,7 +240,7 @@ Maximum error in units in the last place (ULPs) for `float32`:
 | {func}`~jax.lax.sqrt` | 0.5 | 1.0 | 3.0 | 3.0 | 2.0 | 2.0 | |
 | {func}`~jax.lax.square` | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | 0.5 | |
 | {func}`~jax.lax.tan` | 0.5 | 3.5 | 6.5 | 7.0 | 5.5 | 5.5 | |
-| {func}`~jax.lax.tanh` | 5.0 | 5.5 | 1365.5 | 92.0 | 1.5 | 1.5 | |
+| {func}`~jax.lax.tanh` | 2.5 | 5.5 | 1365.5 | 92.0 | 1.5 | 1.5 | |
 | {func}`~jax.lax.tanpi` | 2.0 | 3.0 | 3.0 | 3.0 | 3.0 | 3.0 | |
 | {func}`~jax.numpy.deg2rad` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | |
 | {func}`~jax.numpy.hypot` | 1.5 | 2.0 | 3.5 | 3.5 | 2.5 | 2.5 | |
@@ -312,7 +312,7 @@ double-float representation; see {ref}`tpu-float64`.
 | {func}`~jax.lax.sqrt` | 0.5 | 0.5 |
 | {func}`~jax.lax.square` | 0.5 | 0.5 |
 | {func}`~jax.lax.tan` | 0.5 | 2.5 |
-| {func}`~jax.lax.tanh` | 7.0 | 3.5 |
+| {func}`~jax.lax.tanh` | 3.0 | 3.5 |
 | {func}`~jax.lax.tanpi` | 1.5 | 2.0 |
 | {func}`~jax.numpy.deg2rad` | 1.0 | 1.0 |
 | {func}`~jax.numpy.hypot` | 1.5 | 1.5 |
