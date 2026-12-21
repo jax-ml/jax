@@ -292,7 +292,7 @@ jobs:
         matrix:
           # Python values need to match the matrix stategy in the artifact build jobs above
           # See exlusions for what is fully tested
-          runner: ["linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
           python: ["3.12",]
           cuda: [
             {version: "12.1", use-nvidia-pip-wheels: false},
@@ -301,6 +301,16 @@ jobs:
             ]
           enable-x64: [1, 0]
           exclude:
+            # CUDA 12 is scoped to pre-Ampere GPUs (T4); Ampere+ runs CUDA 13 only.
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda:
+                version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.1"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.9"
             # H100 runs only a single config, CUDA 13 Enable x64 1
             - runner: "linux-x86-a3-8g-h100-8gpu"
               cuda:
@@ -373,11 +383,16 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12",]
           cuda-version: ["12", "13"]
           jaxlib-version: ["head", "pypi_latest"]
           enable-x64: [1, 0]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with build_jaxlib=false, (jax version = ${{ format('{0}', 'head') }})"
     with:
       runner: ${{ matrix.runner }}
@@ -411,10 +426,15 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12"]
           cuda-version: ["12", "13"]
           enable-x64: [1]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with ${{ format('{0}', 'build_jaxlib=wheel') }}"
     with:
       runner: ${{ matrix.runner }}
