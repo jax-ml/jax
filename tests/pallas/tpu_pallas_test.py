@@ -5410,10 +5410,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     def kernel(x_ref, y_ref):
       y_ref[...] = x_ref[...].reshape(output_shape)
 
-    key = jax.random.key(42)
-    x = jax.random.uniform(
-        key, shape=input_shape, minval=-10.0, maxval=10.0
-    ).astype(dtype)
+    x = (
+        np.random.default_rng(42)
+        .uniform(-10.0, 10.0, size=input_shape)
+        .astype(dtype)
+    )
     out = self.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(output_shape, dtype),
@@ -5751,10 +5752,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       def kernel(x_ref, y_ref):
         y_ref[...] = x_ref[...].reshape(out_shape)
 
-      key = jax.random.key(42)
-      x = jax.random.uniform(
-          key, shape=in_shape, minval=-10.0, maxval=10.0
-      ).astype(dtype)
+      x = (
+          np.random.default_rng(42)
+          .uniform(-10.0, 10.0, size=in_shape)
+          .astype(dtype)
+      )
       out = self.pallas_call(
           kernel,
           out_shape=jax.ShapeDtypeStruct(out_shape, dtype),
