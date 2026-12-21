@@ -176,150 +176,176 @@ jax::TridiagonalSolver<ffi::DataType::C128, LapackInt>::FnType JAX_LAPACK_FN(
 
 namespace jax {
 
+namespace {
+
+template <typename KernelType, typename KernelType::FnType& Fn,
+          typename... Args>
+void AssignDirectKernelFnImpl(void (*)(Args...)) {
+  AssignKernelFn<KernelType>([](Args... args) { Fn(args...); });
+}
+
+// Wraps each BLAS/LAPACK symbol in a direct-call lambda so strict CFI checks do
+// not compare JAX's std::complex* declarations against C/Fortran provider
+// signatures. Taking Fn by reference (not pointer) keeps the call direct at -O0
+// and under classic CFI instead of decaying to an indirect call.
+template <typename KernelType, typename KernelType::FnType& Fn>
+void AssignDirectKernelFn() {
+  AssignDirectKernelFnImpl<KernelType, Fn>(
+      static_cast<typename KernelType::FnType*>(nullptr));
+}
+
+}  // namespace
+
 static auto init = []() -> int {
-  AssignKernelFn<TriMatrixEquationSolver<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(strsm));
-  AssignKernelFn<TriMatrixEquationSolver<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dtrsm));
-  AssignKernelFn<TriMatrixEquationSolver<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(ctrsm));
-  AssignKernelFn<TriMatrixEquationSolver<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(ztrsm));
+  AssignDirectKernelFn<TriMatrixEquationSolver<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(strsm)>();
+  AssignDirectKernelFn<TriMatrixEquationSolver<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dtrsm)>();
+  AssignDirectKernelFn<TriMatrixEquationSolver<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(ctrsm)>();
+  AssignDirectKernelFn<TriMatrixEquationSolver<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(ztrsm)>();
 
-  AssignKernelFn<LuDecomposition<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgetrf));
-  AssignKernelFn<LuDecomposition<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgetrf));
-  AssignKernelFn<LuDecomposition<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgetrf));
-  AssignKernelFn<LuDecomposition<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgetrf));
+  AssignDirectKernelFn<LuDecomposition<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgetrf)>();
+  AssignDirectKernelFn<LuDecomposition<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgetrf)>();
+  AssignDirectKernelFn<LuDecomposition<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgetrf)>();
+  AssignDirectKernelFn<LuDecomposition<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zgetrf)>();
 
-  AssignKernelFn<QrFactorization<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgeqrf));
-  AssignKernelFn<QrFactorization<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgeqrf));
-  AssignKernelFn<QrFactorization<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgeqrf));
-  AssignKernelFn<QrFactorization<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgeqrf));
+  AssignDirectKernelFn<QrFactorization<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgeqrf)>();
+  AssignDirectKernelFn<QrFactorization<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgeqrf)>();
+  AssignDirectKernelFn<QrFactorization<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgeqrf)>();
+  AssignDirectKernelFn<QrFactorization<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zgeqrf)>();
 
-  AssignKernelFn<PivotingQrFactorization<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgeqp3));
-  AssignKernelFn<PivotingQrFactorization<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgeqp3));
-  AssignKernelFn<PivotingQrFactorization<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgeqp3));
-  AssignKernelFn<PivotingQrFactorization<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgeqp3));
+  AssignDirectKernelFn<PivotingQrFactorization<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgeqp3)>();
+  AssignDirectKernelFn<PivotingQrFactorization<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgeqp3)>();
+  AssignDirectKernelFn<PivotingQrFactorization<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgeqp3)>();
+  AssignDirectKernelFn<PivotingQrFactorization<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zgeqp3)>();
 
-  AssignKernelFn<OrthogonalQr<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sorgqr));
-  AssignKernelFn<OrthogonalQr<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dorgqr));
-  AssignKernelFn<OrthogonalQr<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cungqr));
-  AssignKernelFn<OrthogonalQr<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zungqr));
+  AssignDirectKernelFn<OrthogonalQr<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sorgqr)>();
+  AssignDirectKernelFn<OrthogonalQr<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dorgqr)>();
+  AssignDirectKernelFn<OrthogonalQr<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cungqr)>();
+  AssignDirectKernelFn<OrthogonalQr<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zungqr)>();
 
-  AssignKernelFn<OrthogonalQrMultiply<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sormqr));
-  AssignKernelFn<OrthogonalQrMultiply<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dormqr));
-  AssignKernelFn<OrthogonalQrMultiply<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cunmqr));
-  AssignKernelFn<OrthogonalQrMultiply<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zunmqr));
+  AssignDirectKernelFn<OrthogonalQrMultiply<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sormqr)>();
+  AssignDirectKernelFn<OrthogonalQrMultiply<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dormqr)>();
+  AssignDirectKernelFn<OrthogonalQrMultiply<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cunmqr)>();
+  AssignDirectKernelFn<OrthogonalQrMultiply<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zunmqr)>();
 
-  AssignKernelFn<CholeskyFactorization<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(spotrf));
-  AssignKernelFn<CholeskyFactorization<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dpotrf));
-  AssignKernelFn<CholeskyFactorization<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cpotrf));
-  AssignKernelFn<CholeskyFactorization<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zpotrf));
+  AssignDirectKernelFn<CholeskyFactorization<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(spotrf)>();
+  AssignDirectKernelFn<CholeskyFactorization<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dpotrf)>();
+  AssignDirectKernelFn<CholeskyFactorization<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cpotrf)>();
+  AssignDirectKernelFn<CholeskyFactorization<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zpotrf)>();
 
-  AssignKernelFn<SingularValueDecomposition<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgesdd));
-  AssignKernelFn<SingularValueDecomposition<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgesdd));
-  AssignKernelFn<
-      SingularValueDecompositionComplex<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgesdd));
-  AssignKernelFn<
-      SingularValueDecompositionComplex<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgesdd));
+  AssignDirectKernelFn<
+      SingularValueDecomposition<ffi::DataType::F32, LapackInt>,
+      JAX_LAPACK_FN(sgesdd)>();
+  AssignDirectKernelFn<
+      SingularValueDecomposition<ffi::DataType::F64, LapackInt>,
+      JAX_LAPACK_FN(dgesdd)>();
+  AssignDirectKernelFn<
+      SingularValueDecompositionComplex<ffi::DataType::C64, LapackInt>,
+      JAX_LAPACK_FN(cgesdd)>();
+  AssignDirectKernelFn<
+      SingularValueDecompositionComplex<ffi::DataType::C128, LapackInt>,
+      JAX_LAPACK_FN(zgesdd)>();
 
-  AssignKernelFn<SingularValueDecompositionQR<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgesvd));
-  AssignKernelFn<SingularValueDecompositionQR<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgesvd));
-  AssignKernelFn<
-      SingularValueDecompositionQRComplex<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgesvd));
-  AssignKernelFn<
-      SingularValueDecompositionQRComplex<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgesvd));
+  AssignDirectKernelFn<
+      SingularValueDecompositionQR<ffi::DataType::F32, LapackInt>,
+      JAX_LAPACK_FN(sgesvd)>();
+  AssignDirectKernelFn<
+      SingularValueDecompositionQR<ffi::DataType::F64, LapackInt>,
+      JAX_LAPACK_FN(dgesvd)>();
+  AssignDirectKernelFn<
+      SingularValueDecompositionQRComplex<ffi::DataType::C64, LapackInt>,
+      JAX_LAPACK_FN(cgesvd)>();
+  AssignDirectKernelFn<
+      SingularValueDecompositionQRComplex<ffi::DataType::C128, LapackInt>,
+      JAX_LAPACK_FN(zgesvd)>();
 
-  AssignKernelFn<
-      EigenvalueDecompositionSymmetric<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(ssyevd));
-  AssignKernelFn<
-      EigenvalueDecompositionSymmetric<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dsyevd));
-  AssignKernelFn<
-      EigenvalueDecompositionHermitian<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cheevd));
-  AssignKernelFn<
-      EigenvalueDecompositionHermitian<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zheevd));
+  AssignDirectKernelFn<
+      EigenvalueDecompositionSymmetric<ffi::DataType::F32, LapackInt>,
+      JAX_LAPACK_FN(ssyevd)>();
+  AssignDirectKernelFn<
+      EigenvalueDecompositionSymmetric<ffi::DataType::F64, LapackInt>,
+      JAX_LAPACK_FN(dsyevd)>();
+  AssignDirectKernelFn<
+      EigenvalueDecompositionHermitian<ffi::DataType::C64, LapackInt>,
+      JAX_LAPACK_FN(cheevd)>();
+  AssignDirectKernelFn<
+      EigenvalueDecompositionHermitian<ffi::DataType::C128, LapackInt>,
+      JAX_LAPACK_FN(zheevd)>();
 
-  AssignKernelFn<EigenvalueDecomposition<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgeev));
-  AssignKernelFn<EigenvalueDecomposition<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgeev));
-  AssignKernelFn<EigenvalueDecompositionComplex<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgeev));
-  AssignKernelFn<
-      EigenvalueDecompositionComplex<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgeev));
+  AssignDirectKernelFn<EigenvalueDecomposition<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgeev)>();
+  AssignDirectKernelFn<EigenvalueDecomposition<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgeev)>();
+  AssignDirectKernelFn<
+      EigenvalueDecompositionComplex<ffi::DataType::C64, LapackInt>,
+      JAX_LAPACK_FN(cgeev)>();
+  AssignDirectKernelFn<
+      EigenvalueDecompositionComplex<ffi::DataType::C128, LapackInt>,
+      JAX_LAPACK_FN(zgeev)>();
 
-  AssignKernelFn<TridiagonalReduction<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(ssytrd));
-  AssignKernelFn<TridiagonalReduction<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dsytrd));
-  AssignKernelFn<TridiagonalReduction<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(chetrd));
-  AssignKernelFn<TridiagonalReduction<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zhetrd));
+  AssignDirectKernelFn<TridiagonalReduction<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(ssytrd)>();
+  AssignDirectKernelFn<TridiagonalReduction<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dsytrd)>();
+  AssignDirectKernelFn<TridiagonalReduction<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(chetrd)>();
+  AssignDirectKernelFn<TridiagonalReduction<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zhetrd)>();
 
-  AssignKernelFn<SchurDecomposition<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgees));
-  AssignKernelFn<SchurDecomposition<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgees));
-  AssignKernelFn<SchurDecompositionComplex<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgees));
-  AssignKernelFn<SchurDecompositionComplex<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgees));
+  AssignDirectKernelFn<SchurDecomposition<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgees)>();
+  AssignDirectKernelFn<SchurDecomposition<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgees)>();
+  AssignDirectKernelFn<SchurDecompositionComplex<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgees)>();
+  AssignDirectKernelFn<
+      SchurDecompositionComplex<ffi::DataType::C128, LapackInt>,
+      JAX_LAPACK_FN(zgees)>();
 
-  AssignKernelFn<HessenbergDecomposition<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgehrd));
-  AssignKernelFn<HessenbergDecomposition<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgehrd));
-  AssignKernelFn<HessenbergDecomposition<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgehrd));
-  AssignKernelFn<HessenbergDecomposition<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgehrd));
+  AssignDirectKernelFn<HessenbergDecomposition<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgehrd)>();
+  AssignDirectKernelFn<HessenbergDecomposition<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgehrd)>();
+  AssignDirectKernelFn<HessenbergDecomposition<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgehrd)>();
+  AssignDirectKernelFn<HessenbergDecomposition<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zgehrd)>();
 
-  AssignKernelFn<TridiagonalSolver<ffi::DataType::F32, LapackInt>>(
-      JAX_LAPACK_FN(sgtsv));
-  AssignKernelFn<TridiagonalSolver<ffi::DataType::F64, LapackInt>>(
-      JAX_LAPACK_FN(dgtsv));
-  AssignKernelFn<TridiagonalSolver<ffi::DataType::C64, LapackInt>>(
-      JAX_LAPACK_FN(cgtsv));
-  AssignKernelFn<TridiagonalSolver<ffi::DataType::C128, LapackInt>>(
-      JAX_LAPACK_FN(zgtsv));
+  AssignDirectKernelFn<TridiagonalSolver<ffi::DataType::F32, LapackInt>,
+                       JAX_LAPACK_FN(sgtsv)>();
+  AssignDirectKernelFn<TridiagonalSolver<ffi::DataType::F64, LapackInt>,
+                       JAX_LAPACK_FN(dgtsv)>();
+  AssignDirectKernelFn<TridiagonalSolver<ffi::DataType::C64, LapackInt>,
+                       JAX_LAPACK_FN(cgtsv)>();
+  AssignDirectKernelFn<TridiagonalSolver<ffi::DataType::C128, LapackInt>,
+                       JAX_LAPACK_FN(zgtsv)>();
 
   lapack_kernels_initialized = true;
   return 0;
