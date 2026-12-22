@@ -39,6 +39,16 @@ logger = logging.getLogger(__name__)
 _T = TypeVar('_T')
 
 
+def _parse_bool_str(val: str, name: str) -> bool:
+  val_lower = val.lower()
+  if val_lower in ('y', 'yes', 't', 'true', 'on', '1'):
+    return True
+  elif val_lower in ('n', 'no', 'f', 'false', 'off', '0'):
+    return False
+  else:
+    raise ValueError(f"invalid truth value {val!r} for {name!r}")
+
+
 def bool_env(varname: str, default: bool) -> bool:
   """Read an environment variable and interpret it as a boolean.
 
@@ -51,13 +61,7 @@ def bool_env(varname: str, default: bool) -> bool:
   Raises: ValueError if the environment variable is anything else.
   """
   val = os.getenv(varname, str(default))
-  val = val.lower()
-  if val in ('y', 'yes', 't', 'true', 'on', '1'):
-    return True
-  elif val in ('n', 'no', 'f', 'false', 'off', '0'):
-    return False
-  else:
-    raise ValueError(f"invalid truth value {val!r} for environment {varname!r}")
+  return _parse_bool_str(val, varname)
 
 def int_env(varname: str, default: int) -> int:
   """Read an environment variable and interpret it as an integer."""
@@ -429,7 +433,14 @@ def bool_state(
   def parser(val):
     if validator:
       validator(val)
-    return bool(val)
+    if isinstance(val, bool):
+      return val
+    if isinstance(val, str):
+      return _parse_bool_str(val, name)
+    raise TypeError(
+        f"Value for bool config option {name!r} must be a bool or str, got "
+        f"{val!r} of type {getattr(type(val), '__name__', type(val))}"
+    )
 
   s = State[bool](
       name, default, help, update_global_hook=update_global_hook,
@@ -468,7 +479,15 @@ def optional_bool_state(
   def parser(val):
     if validator is not None:
       validator(val)
-    return None if val is None else bool(val)
+    if val is None or isinstance(val, bool):
+      return val
+    if isinstance(val, str):
+      return _parse_bool_str(val, name)
+    raise TypeError(
+        f"Value for optional bool config option {name!r} must be a bool, str, "
+        f"or None, got {val!r} of type "
+        f"{getattr(type(val), '__name__', type(val))}"
+    )
 
   s = State[bool | None](
       name, default, help, update_global_hook=update_global_hook,  # type: ignore
