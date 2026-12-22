@@ -1005,6 +1005,7 @@ class DMA:
           src_local_core_id=0,
           source_info=self.source_info,
       )
+      assert self.data_size > 0
 
       if self.detect_races:
         self.clock.inc(self.virtual_device_id)
@@ -1053,6 +1054,7 @@ class DMA:
           src_local_core_id=0,
           source_info=self.source_info,
       )
+      assert self.data_size > 0
 
       if self.detect_races:
         self.clock.inc(self.virtual_device_id)
@@ -1085,9 +1087,11 @@ def dma_start(
     src_memory_space,
     src_id,
     src_transforms,
+    src_shape,
     dst_memory_space,
     dst_id,
     dst_transforms,
+    dst_shape,
     dst_sem_id,
     src_sem_id,
     dst_device_id,
@@ -1102,8 +1106,21 @@ def dma_start(
   )
   src_memory_space, src_id = int(src_memory_space), int(src_id)
   src_transforms = jax.tree.map(int, src_transforms)
+  src_shape = tuple(int(d) for d in src_shape)
   dst_memory_space, dst_id = int(dst_memory_space), int(dst_id)
   dst_transforms = jax.tree.map(int, dst_transforms)
+  dst_shape = tuple(int(d) for d in dst_shape)
+  if any(d < 0 for d in src_shape) or any(d < 0 for d in dst_shape):
+    raise ValueError(
+        f'DMA shape cannot have negative dimensions: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  if src_shape != dst_shape:
+    raise ValueError(
+        f'DMA source and destination shapes must match: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+
   dst_sem_id = int(dst_sem_id)
   src_sem_id = int(src_sem_id) if src_sem_id is not None else None
   if dst_device_id is not None:
@@ -1114,6 +1131,16 @@ def dma_start(
     dst_local_core_id = int(dst_local_core_id)
   else:
     dst_local_core_id = src_local_core_id  # Same core on destination device as on source.
+  if not (0 <= dst_device_id < shared_memory.num_devices):
+    raise ValueError(
+        f'DMA destination device_id={dst_device_id} out of range '
+        f'[0, {shared_memory.num_devices})'
+    )
+  if not (0 <= dst_local_core_id < shared_memory.num_cores_per_device):
+    raise ValueError(
+        f'DMA destination local_core_id={dst_local_core_id} out of range '
+        f'[0, {shared_memory.num_cores_per_device})'
+    )
   dst_global_core_id = shared_memory.get_global_core_id(
       dst_device_id, dst_local_core_id
   )
@@ -1122,6 +1149,18 @@ def dma_start(
       (src_sem_id, dst_sem_id), src_global_core_id
   )
   assert dst_sem is not None
+
+  if 0 in src_shape:
+    # For simplicity, we accept (and skip) all size-0 DMAs here, which differs
+    # slightly from `get`, `store`, and `swap`, where we raise on a size-0 range
+    # that contains OOB integer indices -- like `jnp.zeros((5, 2))[0:0, 7]`.
+    # (So we don't have to fetch the buffer here or potentially recompute
+    # the padding.)
+    #
+    # NOTE: On a real TPU, a 0-byte DMA targeting a REGULAR semaphore
+    # (count_dones=True) still increments the semaphore by 1. Interpret mode
+    # currently models only DMAs that use DMA semahpores.
+    return token
 
   assert dma_id_counter is not None
   id = dma_id_counter.get_next()
@@ -1177,13 +1216,34 @@ def dma_start(
 
 
 @fail_on_exception
-def dma_wait(token, device_id, local_core_id, sem_id, size, source_info=None):
+def dma_wait(
+    token,
+    device_id,
+    local_core_id,
+    sem_id,
+    src_shape,
+    dst_shape,
+    read_dtype_itemsize,
+    source_info=None,
+):
   shared_memory = _get_shared_memory()
 
   device_id = int(device_id)
   local_core_id = int(local_core_id)
   sem_id = int(sem_id)
-  size = int(size)
+  src_shape = tuple(int(d) for d in src_shape)
+  dst_shape = tuple(int(d) for d in dst_shape)
+  if any(d < 0 for d in src_shape) or any(d < 0 for d in dst_shape):
+    raise ValueError(
+        f'DMA shape cannot have negative dimensions: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  if src_shape != dst_shape:
+    raise ValueError(
+        f'DMA source and destination shapes must match: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  size = math.prod(src_shape) * int(read_dtype_itemsize)
 
   global_core_id = shared_memory.get_global_core_id(device_id, local_core_id)
 
@@ -1677,8 +1737,23 @@ def _interpret_jaxpr(
         orig_src_ref, orig_dst_ref, *_ = jax.tree.unflatten(
             eqn.params['tree'], eqn.invars
         )
+        orig_src_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_src_ref
+        )
+        orig_dst_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_dst_ref
+        )
+        src_ref_aval = state.transform_type(src_transforms, orig_src_var.aval)
+        dst_ref_aval = state.transform_type(dst_transforms, orig_dst_var.aval)
+        assert isinstance(src_ref_aval, state.AbstractRef)
+        assert isinstance(dst_ref_aval, state.AbstractRef)
+        if src_ref_aval.dtype != dst_ref_aval.dtype:
+          raise ValueError(
+              f'DMA source and destination dtypes must match: '
+              f'src_dtype={src_ref_aval.dtype}, dst_dtype={dst_ref_aval.dtype}'
+          )
         src_memory_space = _forward_any_to_hbm(
-            getattr(orig_src_ref.aval, 'memory_space', None)
+            getattr(orig_src_var.aval, 'memory_space', None)
         )
         if src_memory_space is None:
           # This is brittle. There are examples where a ref with memory_space
@@ -1700,7 +1775,7 @@ def _interpret_jaxpr(
           # `dma_start` callback below.
           src_memory_space = mosaic_core.MemorySpace.HBM
         dst_memory_space = _forward_any_to_hbm(
-            getattr(orig_dst_ref.aval, 'memory_space', None)
+            getattr(orig_dst_var.aval, 'memory_space', None)
         )
         if dst_memory_space is None:
           # TODO(nrink): See comment for `src_memory_space` above.
@@ -1714,9 +1789,11 @@ def _interpret_jaxpr(
             TPU_MEMORY_SPACE_IDXS[src_memory_space],
             src,
             src_transforms,
+            tuple(src_ref_aval.shape),
             TPU_MEMORY_SPACE_IDXS[dst_memory_space],
             dst,
             dst_transforms,
+            tuple(dst_ref_aval.shape),
             state_discharge.transform_array(dst_sem, dst_sem_transforms),
             state_discharge.transform_array(src_sem, src_sem_transforms),
             target_device_id,
@@ -1725,17 +1802,32 @@ def _interpret_jaxpr(
         out = []
 
       elif prim is mosaic_primitives.dma_wait_p:
-        src, _, dst_sem, _, _ = jax.tree.unflatten(
+        src, dst, dst_sem, _, _ = jax.tree.unflatten(
             eqn.params['tree'], deferred_invals()
         )
         _, src_transforms = mosaic_primitives._get_ref_and_transforms(src)
+        _, dst_transforms = mosaic_primitives._get_ref_and_transforms(dst)
         dst_sem, dst_sem_transforms = mosaic_primitives._get_ref_and_transforms(
             dst_sem
         )
-        src_ref_aval = state.transform_type(src_transforms, eqn.invars[0].aval)
+        orig_src_ref, orig_dst_ref, *_ = jax.tree.unflatten(
+            eqn.params['tree'], eqn.invars
+        )
+        orig_src_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_src_ref
+        )
+        orig_dst_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_dst_ref
+        )
+        src_ref_aval = state.transform_type(src_transforms, orig_src_var.aval)
+        dst_ref_aval = state.transform_type(dst_transforms, orig_dst_var.aval)
         assert isinstance(src_ref_aval, state.AbstractRef)
-        read_shape = src_ref_aval.shape
-        read_dtype = src_ref_aval.dtype
+        assert isinstance(dst_ref_aval, state.AbstractRef)
+        if src_ref_aval.dtype != dst_ref_aval.dtype:
+          raise ValueError(
+              f'DMA source and destination dtypes must match: '
+              f'src_dtype={src_ref_aval.dtype}, dst_dtype={dst_ref_aval.dtype}'
+          )
         token = callback.io_callback(
             functools.partial(dma_wait, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
@@ -1743,7 +1835,9 @@ def _interpret_jaxpr(
             ctx.device_id,
             ctx.local_core_id,
             state_discharge.transform_array(dst_sem, dst_sem_transforms),
-            math.prod(read_shape) * read_dtype.itemsize,
+            tuple(src_ref_aval.shape),
+            tuple(dst_ref_aval.shape),
+            src_ref_aval.dtype.itemsize,
         )
         out = []
 
@@ -2701,9 +2795,10 @@ def interpret_pallas_call(
         TPU_MEMORY_SPACE_IDXS[mosaic_core.MemorySpace.HBM],
         output_buffer_id,
         (
-            indexing.NDIndexer.from_indices_shape(
-                tuple(indexing.ds(0, s) for s in val.shape),
-                output_buffer_shape,
+            indexing.NDIndexer(
+                indices=tuple(indexing.ds(0, s) for s in val.shape),
+                shape=output_buffer_shape,
+                int_indexer_shape=(),
             ),
         ),
     )
