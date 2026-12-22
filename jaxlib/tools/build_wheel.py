@@ -59,6 +59,12 @@ parser.add_argument(
 parser.add_argument(
     "--srcs", help="source files for the wheel", action="append"
 )
+parser.add_argument(
+    "--libcxx_shared",
+    help="hermetic libc++ shared library files to bundle in the wheel",
+    action="append",
+    default=[],
+)
 
 args = parser.parse_args()
 
@@ -147,7 +153,13 @@ plat_name={tag}
     )
 
 
-def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
+def prepare_wheel(
+    wheel_sources_path: pathlib.Path,
+    *,
+    cpu,
+    wheel_sources,
+    libcxx_shared=None,
+):
   """Assembles a source tree for the wheel in `wheel_sources_path`. In case of
   build under @jax strip the prefix"""
   # wheel_sources is a list of file paths, not a prefix. If provided, use empty prefix.
@@ -443,6 +455,7 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
         dst_dir=jaxlib_dir / "include" / "xla" / "ffi" / "api",
         src_files=xla_ffi_files,
    )
+  build_utils.copy_shared_libs(libcxx_shared, jaxlib_dir)
 
 tmpdir = None
 sources_path = args.sources_path
@@ -456,6 +469,7 @@ try:
       pathlib.Path(sources_path),
       cpu=args.cpu,
       wheel_sources=args.srcs,
+      libcxx_shared=args.libcxx_shared,
   )
   package_name = "jaxlib"
   if args.editable:
