@@ -23,6 +23,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     Ampere (`sm_80`) and newer GPUs. Use `jax[cuda13]` (now also the default
     for `jax[cuda]`) on Ampere and newer GPUs.
 
+* Bug fixes
+  * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
+    returning exact zeros for large `p` ({jax-issue}`#43694`).
+
 ## JAX 0.12.2 (December 21, 2026)
 
 * New features
