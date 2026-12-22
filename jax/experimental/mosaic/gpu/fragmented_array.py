@@ -1030,6 +1030,13 @@ TCGEN05_LAYOUT = TiledLayout(
     lane_dims=(-3, -2),
     vector_dim=-1,
 )
+# Like WGMMA_LAYOUT_8BIT, only each warp holds a 32xN strip instead of 16xN.
+TCGEN05_LAYOUT_8BIT = TiledLayout(
+    Tiling(((128, 16), (32, 16), (8, 16), (4,))),
+    warp_dims=(-7,),
+    lane_dims=(-3, -2),
+    vector_dim=-1,
+)
 # Like WGMMA_TRANSPOSED_LAYOUT, only each warp holds a 32xN strip instead of 16xN.
 TCGEN05_TRANSPOSED_LAYOUT = TiledLayout(
     Tiling(((128, 8), (32, 8), (8, 8), (2, 2), (2, 1))),
