@@ -115,7 +115,13 @@ def fuse(
       fuse_fn = functools.partial(
           fuse_jaxpr, jaxpr, consts, strict_mode=strict_mode
       )
-      if resolve_fusion_dtypes and fusible_dtype.has_fusion_dtypes(jaxpr):
+      if resolve_fusion_dtypes and (
+          fusible_dtype.has_fusion_dtypes(jaxpr)
+          or any(
+              "jaxpr" not in e.params["_prim"].params
+              for e in _fusible_eqns(jaxpr)
+          )
+      ):
         fuse_fn = fusible_dtype.physicalize(fuse_fn)
       out_flat = fuse_fn(*flat_args)
       return tree_util.tree_unflatten(out_tree, out_flat)
@@ -204,6 +210,24 @@ def _construct_output_permutation(
   return [order.index(i) for i in range(len(order))]
 
 
+def _check_output_fusion_inputs(in_type, args, kwargs):
+  actual = (
+      args[0]
+      if len(args) == 1 and not kwargs
+      else (args if not kwargs else (args, kwargs))
+  )
+  expected_flat, expected_tree = tree_util.tree_flatten(in_type)
+  actual_flat, actual_tree = tree_util.tree_flatten(actual)
+  if actual_tree != expected_tree or not all(
+      jax_core.typematch(expected, jax_core.typeof(arg))
+      for expected, arg in zip(expected_flat, actual_flat, strict=True)
+  ):
+    raise TypeError(
+        f"Fusible `out_type` mismatch: declared {in_type}, got "
+        f"{tree_util.tree_map(jax_core.typeof, actual)}."
+    )
+
+
 def _construct_output_fusions(
     candidate_values,
     jaxpr_out_src,
@@ -213,6 +237,7 @@ def _construct_output_fusions(
     output_fusion_prefix,  # Pytree defining output groups
     *,
     strict_mode: bool = True,
+    check_in_type: bool = False,
 ):
   # 1. Create jaxpr_out: represents computation *after* the fusible
   #    Inputs: fusion_eqn_outvars
@@ -290,14 +315,19 @@ def _construct_output_fusions(
       output_fusions.append(None)
       continue
 
-    def _fn(jaxpr, vals, *args, **kwargs):
+    in_type = jax.tree.map(lambda x: x.aval, outvars_group)
+    out_type = tuple(v.aval for v in jaxpr_out_for_group.outvars)
+
+    def _fn(jaxpr, vals, expected_in_type, *args, **kwargs):
+      if check_in_type:
+        _check_output_fusion_inputs(expected_in_type, args, kwargs)
       flat_args, _ = tree_util.tree_flatten((args, kwargs))
       out_flat = jax_core.eval_jaxpr(jaxpr, vals, *flat_args)
       return tuple(out_flat)
 
-    fn = functools.partial(_fn, jaxpr_out_for_group, values_for_jaxpr)
-    in_type = jax.tree.map(lambda x: x.aval, outvars_group)
-    out_type = tuple(v.aval for v in jaxpr_out_for_group.outvars)
+    fn = functools.partial(
+        _fn, jaxpr_out_for_group, values_for_jaxpr, in_type
+    )
     fusion = fusion_lib.Fusion(
         fn,
         (in_type, {}),
@@ -467,12 +497,51 @@ def fuse_jaxpr(
       construct_input_fusion(candidate_values, pre_jaxpr, var)
       for var in fusion_eqn.invars[fusible.num_consts :]
   ])
+  is_lazy = "jaxpr" not in fusible.params
   output_fusions, output_permutation = _construct_output_fusions(
       candidate_values, jaxpr.replace(eqns=pre_eqns + post_eqns), dep_outvars,
       fusion_eqn.outvars, fusible.out_tree, fusible.output_fusion_prefix,
       strict_mode=strict_mode,
+      check_in_type=is_lazy,
   )
-  flat_out = jax.tree.leaves(fusible.func(*in_fusions, output_fusions))
-  dep_outs = [flat_out[i] for i in output_permutation]
-  assert len(dep_outs) == len(dep_outvars), (len(dep_outs), len(dep_outvars))
+  raw_out = fusible.func(*in_fusions, output_fusions)
+  flat_out = jax.tree.leaves(raw_out)
+  if is_lazy:
+    prefix_tree = tree_util.tree_structure(fusible.output_fusion_prefix)
+    try:
+      raw_groups = prefix_tree.flatten_up_to(raw_out)
+    except ValueError as e:
+      raise TypeError(
+          f"Fusible `out_type` mismatch: output structure {raw_out} does not "
+          f"match `output_fusion_prefix` {fusible.output_fusion_prefix}."
+      ) from e
+    for of, raw_group, expected_group in zip(
+        prefix_tree.flatten_up_to(output_fusions),
+        raw_groups,
+        prefix_tree.flatten_up_to(fusible.out_aval),
+        strict=True,
+    ):
+      if of is None and tree_util.tree_structure(
+          raw_group
+      ) != tree_util.tree_structure(expected_group):
+        raise TypeError(
+            f"Fusible `out_type` mismatch: declared {fusible.out_aval}, got "
+            f"{tree_util.tree_map(jax_core.typeof, raw_out)}."
+        )
+    if len(flat_out) != len(output_permutation):
+      raise TypeError(
+          "Fusible `out_type` mismatch: expected "
+          f"{len(output_permutation)} output leaves, got {len(flat_out)}."
+      )
+    dep_outs = [flat_out[i] for i in output_permutation]
+    for expected_var, out in zip(dep_outvars, dep_outs, strict=True):
+      actual_aval = jax_core.typeof(out)
+      if not jax_core.typematch(expected_var.aval, actual_aval):
+        raise TypeError(
+            f"Fusible `out_type` mismatch: expected {expected_var.aval}, got "
+            f"{actual_aval}."
+        )
+  else:
+    dep_outs = [flat_out[i] for i in output_permutation]
+    assert len(dep_outs) == len(dep_outvars), (len(dep_outs), len(dep_outvars))
   return util.merge_lists(uses_fusible, _eval_indep(), dep_outs)
