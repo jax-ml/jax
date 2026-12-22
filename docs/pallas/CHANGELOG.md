@@ -13,6 +13,13 @@ Remember to align the itemized text with the first line of an item within a list
 
 ## Unreleased
 
+* Removals
+
+  * Removed the previously deprecated `jax.experimental.pallas.core_map`. Use
+    {func}`jax.pallas.kernel` instead.
+  * Removed the previously deprecated `jax.experimental.pallas.reciprocal`.
+    Use {func}`jax.pallas.tpu.reciprocal` instead.
+
 * Deprecations
 
   * {func}`jax.pallas.select_ref` is deprecated; use {func}`jax.lax.cond` or
