@@ -17,7 +17,6 @@
 
 from jax._src.interpreters import pxla as _deprecated_pxla
 from jax._src import mesh as _deprecated_mesh
-from jax._src import op_shardings as _deprecated_op_shardings
 
 from jax._src.interpreters.pxla import (
   create_compile_options as create_compile_options,
@@ -52,7 +51,6 @@ if _typing.TYPE_CHECKING:
   MeshComputation = _deprecated_pxla.MeshComputation
   global_avals_to_results_handler = _deprecated_pxla.global_avals_to_results_handler
   thread_resources = _deprecated_mesh.thread_resources
-  op_sharding_to_indices = _deprecated_op_shardings.op_sharding_to_indices
 else:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)
