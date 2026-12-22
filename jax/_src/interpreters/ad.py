@@ -1065,8 +1065,9 @@ def instantiate_zeros(tangent):
     if hasattr(tangent.aval, 'sharding'):
       # TODO(dougalm, yashkatariya): Delete this context manager once we figure
       # out how to ensure jaxpr arguments always have the context mesh.
-      ctx = (mesh_lib.use_abstract_mesh(tangent.aval.sharding.mesh)  # type: ignore
-             if isinstance(tangent.aval.sharding, NamedSharding)
+      s = tangent.aval.sharding  # type: ignore
+      ctx = (mesh_lib.use_abstract_mesh(s.mesh)  # type: ignore
+             if isinstance(s, NamedSharding) and not s.mesh.empty
              else contextlib.nullcontext())
       with ctx:
         return zeros_like_aval(tangent.aval)

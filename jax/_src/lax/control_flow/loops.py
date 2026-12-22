@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import contextlib
 import dataclasses
 import enum
 from functools import partial
@@ -664,20 +665,33 @@ def _scan_impl(*args, reverse, length, ft_in, ft_out, jaxpr,
 
   def body_fun(while_carry):
     i_, carry, yss = while_carry
-    with use_abstract_mesh(core.typeof(i_).sharding.mesh):
-      i = num_trips - i_ - 1 if reverse else i_
+
+    idx_by_mesh = {}
+    def rev_idx():
+      if not reverse:
+        return i_
+      m = get_abstract_mesh()
+      i = idx_by_mesh.get(m, None)
+      if i is not None:
+        return i
+      i = num_trips - i_ - 1
+      idx_by_mesh[m] = i
+      return i
+
     xs = []
     for x in xss:
-      with use_abstract_mesh(core.typeof(x).sharding.mesh):
+      x_mesh = core.typeof(x).sharding.mesh
+      with (contextlib.nullcontext() if x_mesh.empty
+            else use_abstract_mesh(x_mesh)):
         o = slicing.dynamic_index_in_dim(
-            x, i, keepdims=False, allow_negative_indices=False)
+            x, rev_idx(), keepdims=False, allow_negative_indices=False)
       xs.append(o)
     carry, ys = inner(unroll, carry, xs)
     out_yss = []
     for y, upd in zip(yss, ys):
       with use_abstract_mesh(core.typeof(y).sharding.mesh):
         o = slicing.dynamic_update_index_in_dim(
-            y, upd, i, 0, allow_negative_indices=False)
+            y, upd, rev_idx(), 0, allow_negative_indices=False)
       out_yss.append(o)
     return i_ + 1, carry, out_yss
 

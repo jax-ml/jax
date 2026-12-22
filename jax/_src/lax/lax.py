@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Sequence
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -4507,7 +4508,8 @@ ad_util.aval_zeros_likers[ShapedArray] = zeros_like_shaped_array
 def empty_like_shaped_array(aval):
   out = core.pvary(empty2(aval.dtype, memory_space=aval.memory_space),
                    tuple(aval.mat.varying))
-  with use_abstract_mesh(aval.sharding.mesh):
+  mesh = aval.sharding.mesh
+  with contextlib.nullcontext() if mesh.empty else use_abstract_mesh(mesh):
     out = broadcast(out, aval.shape, out_sharding=aval.sharding)
   if core.typeof(out).layout != aval.layout:
     out = pjit.relayout(out, aval.layout)
