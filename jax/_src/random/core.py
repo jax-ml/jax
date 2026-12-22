@@ -4217,9 +4217,9 @@ def _generalized_normal(key: Key, p, shape, dtype, out_sharding=None):
   sample_s = _sample_sharding("generalized_normal", shape, out_sharding, p)
   p, = _align_params(shape, sample_s, p)
   keys = split(key)
-  g = gamma(keys[0], 1 / p, shape, dtype, out_sharding=sample_s)
+  log_g = loggamma(keys[0], 1 / p, shape, dtype, out_sharding=sample_s)
   r = rademacher(keys[1], shape, dtype, out_sharding=sample_s)
-  return r * g ** (1 / p)
+  return r * jnp.exp(log_g / p)
 
 def ball(
   key: Key | ArrayLike,  # TODO(jakevdp): make this Key

@@ -1497,6 +1497,34 @@ class DistributionsTest(RandomTestBase):
     samples = rand(key, p, shape=(300, *shape), dtype=dtype)
     self._CheckKolmogorovSmirnovCDF(samples.ravel(), scipy.stats.gennorm(p).cdf)
 
+  @jtu.sample_product(p=[10., 100.], dtype=jtu.dtypes.floating)
+  def testGeneralizedNormalLargeP(self, p, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/43694
+    samples = random.generalized_normal(
+        self.make_key(0), p, shape=(10000,), dtype=dtype)
+    self.assertEqual(jnp.count_nonzero(samples), samples.size)
+    self._CheckKolmogorovSmirnovCDF(samples, scipy.stats.gennorm(p).cdf)
+
+  def testGeneralizedNormalLargePGrad(self):
+    def mean_abs(p):
+      return jnp.abs(random.generalized_normal(
+          self.make_key(0), p, shape=(10000,), dtype=jnp.float32)).mean()
+    # E|x| = gamma(2 / p) / gamma(1 / p). The previous implementation gave nan
+    # gradients here.
+    p = 20.
+    moment = lambda p: np.exp(
+        scipy.special.gammaln(2 / p) - scipy.special.gammaln(1 / p))
+    expected = (moment(p + 0.1) - moment(p - 0.1)) / 0.2
+    self.assertAllClose(jax.grad(mean_abs)(p), expected, rtol=0.1,
+                        check_dtypes=False)
+
+  @jtu.sample_product(p=[10., 100.], dtype=jtu.dtypes.floating)
+  @jtu.skip_on_devices("tpu")  # TPU precision causes issues.
+  def testBallLargeP(self, p, dtype):
+    samples = random.ball(self.make_key(0), d=3, p=p, shape=(10000,),
+                          dtype=dtype)
+    self.assertEqual(jnp.count_nonzero(samples), samples.size)
+
   @jtu.sample_product(
     d=range(1, 5),
     p=[.5, 1., 1.5, 2., 2.5],

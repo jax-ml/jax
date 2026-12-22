@@ -29,6 +29,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * `jax.experimental.thunky` is deprecated; use {mod}`jax.executor` instead
     (`jax.executor.call_executor_p` replaces `call_thunky_p`).
 
+* Bug fixes
+  * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
+    returning exact zeros for large `p` ({jax-issue}`#43694`).
+
 ## JAX 0.12.2 (December 21, 2026)
 
 * New features
