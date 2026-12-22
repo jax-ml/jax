@@ -27,6 +27,7 @@ import hypothesis.strategies as hps
 import jax
 from jax import lax
 from jax import pallas as pl
+from jax._src import deprecations
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax._src.pallas import core as pallas_core
@@ -3337,6 +3338,8 @@ class VectorSubcoreTest(PallasSCTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     @self.vector_subcore_kernel(

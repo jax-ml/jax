@@ -22,6 +22,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import lax
+from jax._src import deprecations
 from jax._src import shard_map
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
@@ -691,6 +692,8 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
   )
   def test_select_ref_remote_dma(self):
     """Tests select_ref with async_remote_copy for a collective permute."""
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     def kernel(*refs):
@@ -759,6 +762,8 @@ class PallasCallRemoteDMATest(parameterized.TestCase):
   )
   def test_select_ref_smem_index_remote_dma(self):
     """Tests select_ref with an SMEM scalar index and async_remote_copy."""
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
 
     def kernel(idx_ref, x0_ref, x1_ref, y_ref):
       def body(ready_sem, send_sem, recv_sem):

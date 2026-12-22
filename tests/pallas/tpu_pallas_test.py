@@ -36,6 +36,7 @@ from jax import pallas as pl
 from jax._src import compilation_cache
 from jax._src import config
 from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import flattree as ft
 from jax._src import shard_map
 from jax._src import state
@@ -2011,6 +2012,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2037,6 +2040,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_smem_index(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[
@@ -2063,6 +2068,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_nested(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2102,6 +2109,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
   )
   def test_select_ref_transformed(
       self, transform, mem_space=pltpu.HBM, cols=128):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
@@ -2124,6 +2133,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_nested_imbalanced(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * 2
@@ -2145,6 +2156,8 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
   )
   def test_select_ref_dst(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     @jax.jit
