@@ -4405,11 +4405,19 @@ class FragmentedArray:
       if atomic != "add":
         raise NotImplementedError(f"f32 only supports add atomics, got {atomic}")
       ptx_type = "f32"
-    elif isinstance(element_type, ir.IntegerType) and element_bitwidth == 32:
+    elif isinstance(element_type, ir.IntegerType) and element_bitwidth in (32, 64):
+      if cluster_barrier_ptr is not None and element_bitwidth == 64:
+        raise NotImplementedError("64-bit types are not supported for async atomics")
+      if multimem and element_bitwidth == 64:
+        raise NotImplementedError("64-bit types are not supported for multimem atomics")
       if atomic in ("and", "or", "xor"):
-        ptx_type = "b32"
+        ptx_type = f"b{element_bitwidth}"
+      elif atomic == "add" and element_bitwidth == 64:
+        # PTX has no atom.add.s64 / red.add.s64; two's-complement addition is
+        # identical for signed and unsigned 64-bit integers.
+        ptx_type = "u64"
       else:
-        ptx_type = "s32" if self.is_signed else "u32"
+        ptx_type = f"{'s' if self.is_signed else 'u'}{element_bitwidth}"
     elif isinstance(element_type, (ir.F16Type, ir.BF16Type)):
       if cluster_barrier_ptr is not None:
         raise NotImplementedError("f16/bf16 not supported for async atomics")
@@ -4427,30 +4435,29 @@ class FragmentedArray:
       raise NotImplementedError(
           f"Unsupported element type for atomic stores: {element_type}"
       )
-    [vec_len] = vreg.type.shape
     if element_bitwidth == 16:
+      [vec_len] = vreg.type.shape
       if vec_len % 2 != 0:
         raise NotImplementedError(
             f"f16/bf16 atomic stores require even vector length,"
             f" got {vec_len}"
         )
-    i32_vec_len = vec_len * element_bitwidth // 32
-    vreg = utils.bitcast(vreg, ir.VectorType.get(
-        (i32_vec_len,), i32,
-    ))
+      vreg = utils.bitcast(vreg, ir.VectorType.get((vec_len // 2,), i32))
+    reg_ty = vreg.type.element_type
+    [vec_len] = vreg.type.shape
     regs = [
         llvm.extractelement(vreg, arith.constant(i32, i))
-        for i in range(i32_vec_len)
+        for i in range(vec_len)
     ]
     width = 1
     if not is_smem and element_bitwidth == 16:
       for vec_width in (4, 2):
-        if i32_vec_len % vec_width == 0:
+        if vec_len % vec_width == 0:
           width = vec_width
           break
-    for start in range(0, i32_vec_len, width):
+    for start in range(0, vec_len, width):
       regs_slice = regs[start:start + width]
-      ptr = utils.getelementptr(base_ptr, [start], i32)
+      ptr = utils.getelementptr(base_ptr, [start], reg_ty)
       if element_bitwidth == 16 and not is_smem:
         # Annoyingly, the global atomics don't support v1, so we have to
         # use unpacked registers with .v2 and hope that ptxas optimizes it.
