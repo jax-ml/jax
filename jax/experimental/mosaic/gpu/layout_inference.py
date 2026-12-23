@@ -180,11 +180,8 @@ def extract_assignment_candidates_from_reduce_equation(
   for candidate in candidates:
     if len(candidate.base_tile_shape) > len(large_shape):
       continue
-    num_untiled_dims = len(large_shape) - len(candidate.base_tile_shape)
-    reduced_tiling_axes = tuple(
-        a - num_untiled_dims for a in reduction_dims if a >= num_untiled_dims
-    )
-    if candidate.reduce(reduced_tiling_axes) == small.value:
+    reduced = candidate.reduce_array_axes(reduction_dims, len(large_shape))
+    if reduced == small.value:
       yield cs.RegisterLayout(candidate)
 
 

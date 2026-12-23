@@ -2421,12 +2421,16 @@ def _broadcast_in_dim_lowering_rule(
     if y_aval.shape[-1] % 16 == 0:
       candidates.append(tcgen05.fa_m64_collective_layout(y_aval.shape[-1]))
     for candidate in candidates:
-      if len(candidate.base_tile_shape) != len(shape):
+      if len(candidate.base_tile_shape) > len(shape):
         continue
-      # check if base_tile_shape is compatible with shape
-      if any(s % t != 0 for s, t in zip(shape, candidate.base_tile_shape)):
+      # check if base_tile_shape is compatible with the trailing dims of shape
+      if any(
+          s % t != 0
+          for s, t in zip(shape[-len(candidate.base_tile_shape):],
+                          candidate.base_tile_shape)
+      ):
         continue
-      if candidate.reduce(new_dims) == layout:
+      if candidate.reduce_array_axes(new_dims, len(shape)) == layout:
         if new_layout is None:
           new_layout = candidate
         elif candidate == mgpu.TCGEN05_LAYOUT and new_layout == mgpu.WGMMA_LAYOUT:
