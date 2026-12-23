@@ -723,8 +723,6 @@ class OpsTest(PallasBaseTest):
         "uint2",
     }:
       self.skipTest("sub-byte casts are buggy on GPU")  # b/391292861
-    if to_dtype == "float16" and not sut_is_mosaic_gpu:
-      self.skipTest("float16 is only supported with Mosaic GPU")
     if sut_is_mosaic_gpu and to_dtype == "bool":
       self.skipTest("Sub-byte types are not yet supported with Mosaic GPU")
 
@@ -777,16 +775,6 @@ class OpsTest(PallasBaseTest):
         self.skipTest("Not supported on this TPU generation")
     if jtu.test_device_matches(["tpu"]) and jtu.get_tpu_version() < 4:
       self.skipTest("Not supported on this TPU generation")
-    if jtu.test_device_matches(["gpu"]) and (
-        to_dtype in {"int4", "uint4", "int2", "uint2"}
-        or from_dtype in {"int2", "uint2"}
-    ):
-      self.skipTest("sub-byte casts are buggy on GPU")  # b/391292861
-    if self.INTERPRET and (to_dtype in {"int2", "uint2"} or
-                           from_dtype in {"int2", "uint2"}):
-      self.skipTest("Test fails on CPU.")
-    if from_dtype == "float16" or to_dtype == "float16" and not sut_is_mosaic_gpu:
-      self.skipTest("float16 is only supported with Mosaic GPU")
     if sut_is_mosaic_gpu:
       unsupported_types = {"bool", "int4", "uint4", "int2", "uint2"}
       if to_dtype in unsupported_types or from_dtype in unsupported_types:
@@ -818,17 +806,8 @@ class OpsTest(PallasBaseTest):
         )
 
     # TODO(sharadmv,apaszke): add support for the following casts
-    if from_dtype == "bool" and to_dtype in {
-        "int16",
-        "int8",
-        "int4",
-        "uint16",
-        "uint8",
-        "uint4",
-        "int2",
-        "uint2",
-    }:
-      self.skipTest("Not supported: cannot extend to sub-32 bit types")
+    if from_dtype == "bool" and to_dtype in {"int2", "uint2"}:
+      self.skipTest("Not supported: cannot extend bool to 2-bit types")
 
     if from_dtype != "bool":
       from_bitwidth = dtypes.itemsize_bits(from_dtype)
@@ -994,9 +973,7 @@ class OpsTest(PallasBaseTest):
       self.skipTest("64-bit types require x64_enabled")
 
     if jtu.test_device_matches(["tpu"]):
-      if dtype == jnp.float16:
-        self.skipTest("f16 load not supported on TPU")
-      if dtype in (jnp.int16, jnp.uint16):
+      if dtype in (jnp.int16, jnp.uint16, jnp.float16):
         if jtu.get_tpu_version() < 4:
           self.skipTest("requires TPU v4+")
 
@@ -1261,16 +1238,6 @@ class OpsTest(PallasBaseTest):
       ):
         self.skipTest(f"{fn.__name__} not implemented on TPU")
 
-    if (
-        jtu.test_device_matches(["gpu"])
-        and fn
-        in (jnp.ceil, jnp.floor, jnp.expm1, jnp.log1p, jnp.cbrt, lax.rsqrt,
-            jnp.tan, jnp.asin, jnp.acos, jnp.atan, jnp.sinh, jnp.cosh, jnp.tanh,
-            jnp.asinh, jnp.acosh, jnp.atanh)
-        and dtype == "bfloat16"
-    ):
-      self.skipTest(f"bfloat16 {fn.__name__} is not supported on GPU")
-
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct((8, 128), dtype),
@@ -1300,16 +1267,6 @@ class OpsTest(PallasBaseTest):
 
     if jtu.test_device_matches(["tpu"]) and jnp.dtype(dtype).itemsize == 2:
       self.skipTest("16-bit types are not supported on TPU")
-
-    if (
-        jtu.test_device_matches(["gpu"])
-        and fn
-        in (jnp.ceil, jnp.floor, jnp.expm1, jnp.log1p, jnp.cbrt, lax.rsqrt,
-            jnp.tan, jnp.asin, jnp.acos, jnp.atan, jnp.sinh, jnp.cosh, jnp.tanh,
-            jnp.asinh, jnp.acosh, jnp.atanh)
-        and dtype == "bfloat16"
-    ):
-      self.skipTest(f"bfloat16 {fn.__name__} is not supported on GPU")
 
     if (
         jtu.test_device_matches(["tpu"])
@@ -1919,9 +1876,6 @@ class OpsTest(PallasBaseTest):
   def test_true_divide(self, dtype, out_dtype):
     self.skip_if_mosaic_gpu()
 
-    if jtu.test_device_matches(["gpu"]) and dtype == "bfloat16":
-      self.skipTest("bfloat16 not supported")
-
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct((8, 8), out_dtype),
@@ -2082,9 +2036,6 @@ class OpsTest(PallasBaseTest):
   )
   def test_reshape(self, in_shape, out_shape):
     self.skip_if_mosaic_gpu()
-
-    if jtu.test_device_matches(["tpu"]):
-      self.skipTest("Not supported on TPU")
 
     @functools.partial(
         self.pallas_call,
@@ -2723,31 +2674,25 @@ class OpsTest(PallasBaseTest):
     self.skip_if_mosaic_gpu()
 
     if not isinstance(axis, int):
-      self.skipTest("TODO: tuple axes are not yet supported")
+      if op in (jnp.argmin, jnp.argmax):
+        self.skipTest("argmin/argmax does not support tuple axes")
+      if jtu.test_device_matches(["tpu"]) and len(axis) == 2:
+        self.skipTest("Rank-0 output block spec is not supported on TPU")
 
     if not jax.config.x64_enabled and jnp.dtype(dtype).itemsize == 8:
       self.skipTest("64-bit types require x64_enabled")
 
     if jtu.test_device_matches(["tpu"]):
-      if dtype == "float16" or dtype == "uint32":
+      if dtype == "uint32" or (dtype == "float16" and op != jnp.sum):
         self.skipTest("Unsupported input type for reduction on TPU")
       if op in (jnp.argmin, jnp.argmax) and dtype != "float32":
         self.skipTest("argmin/argmax on TPU only supports float32")
-      if dtype == "bfloat16":
+      if dtype in ("bfloat16", "float16"):
         if jtu.get_tpu_version() < 4:
           self.skipTest("require 16-bit iota")
 
-      if jtu.get_tpu_version() < 5 and axis == 1:
+      if jtu.get_tpu_version() < 5 and axis in (1, (1,)):
         self.skipTest("sublane gather not supported on old TPUs")
-
-    # Skip argmin/argmax on GPU in 64-bit mode because Pallas expects
-    # `index_type` to be i32
-    if (
-        jax.config.x64_enabled
-        and jtu.test_device_matches(["gpu"])
-        and op in (jnp.argmin, jnp.argmax)
-    ):
-      self.skipTest("Not supported on GPU in 64-bit mode")
 
     m, n = 32, 8
 
@@ -2847,7 +2792,7 @@ class OpsTest(PallasBaseTest):
   def test_bitcast_convert_type_array(self, in_dtype, out_dtype):
     self.skip_if_mosaic_gpu()
 
-    if jtu.test_device_matches(["tpu"]):
+    if jtu.test_device_matches(["tpu"]) and jtu.get_tpu_version() < 4:
       if (
           dtypes.itemsize_bits(in_dtype) != 32
           and dtypes.itemsize_bits(out_dtype) != 32
