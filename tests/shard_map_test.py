@@ -1735,7 +1735,30 @@ class ShardMapTest(jtu.JaxTestCase):
       return lax.psum(w * steps().astype(jnp.float32), 'i')
 
     self.assertAllClose(jax.jit(loss)(jnp.float32(3.)), 30.)
-    self.assertAllClose(jax.jit(jax.grad(loss))(jnp.float32(3.)), 10.)
+    grad = jax.jit(jax.grad(loss))(jnp.float32(3.))
+    actual = [np.asarray(s.data).item() for s in grad.addressable_shards]
+    self.assertAllClose(actual, [10.] * 4)
+
+  def test_while_varying_predicate_forwarded_carry(self):
+    mesh = jtu.create_mesh((2, 2), ('i', 'j'))
+
+    @shard_map(mesh=mesh, in_specs=(), out_specs=(P(('i', 'j')), P()))
+    def f():
+      def cond(state):
+        return state[0] < 1 + 2 * lax.axis_index('i') + lax.axis_index('j')
+
+      def body(state):
+        n, fixed = state
+        return n + 1, fixed
+
+      n, fixed = lax.while_loop(
+          cond, body, (jnp.int32(0), jnp.float32(7.)))
+      self.assertEqual(jax.typeof(fixed).mat.varying, frozenset())
+      return jnp.expand_dims(n, 0), fixed
+
+    counts, fixed = jax.jit(f)()
+    self.assertAllClose(counts, np.arange(1, 5, dtype=np.int32))
+    self.assertAllClose(fixed, jnp.float32(7.))
 
   def test_while_rep_rule(self):
     mesh = jtu.create_mesh((2, 2,), ('x', 'y'))
