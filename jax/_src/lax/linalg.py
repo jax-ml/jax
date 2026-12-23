@@ -1624,6 +1624,33 @@ def _ormqr_cpu_gpu_lowering(ctx, a, taus, c, *, left, transpose,
   return rule(ctx, a, taus, c, left=left, transpose=transpose)
 
 
+def _ormqr_batching_rule(
+    axis_data, batched_args, batch_dims, *, left, transpose):
+  a, taus, c = batched_args
+  ba, bt, bc = batch_dims
+  if ba is None and bt is None and bc is None:
+    return ormqr(a, taus, c, left=left, transpose=transpose), None
+  if ba is None and bt is None:
+    # Treat the batch dimension of `c` as additional columns (or rows), rather
+    # than broadcasting `a` and `taus`.
+    if left:
+      c = batching.moveaxis(c, bc, -1)
+      c_flat = c.reshape(c.shape[:-2] + (c.shape[-2] * c.shape[-1],))
+      bdim_out = c.ndim - 1
+    else:
+      c = batching.moveaxis(c, bc, -2)
+      c_flat = c.reshape(c.shape[:-3] + (c.shape[-3] * c.shape[-2], c.shape[-1]))
+      bdim_out = c.ndim - 2
+    out_flat = ormqr(a, taus, c_flat, left=left, transpose=transpose)
+    return out_flat.reshape(c.shape), bdim_out
+  else:
+    a, taus, c = (
+        batching.bdim_at_front(x, bdim, axis_data.size,
+                               axis_data.explicit_mesh_axis)
+        for x, bdim in zip(batched_args, batch_dims))
+    return ormqr(a, taus, c, left=left, transpose=transpose), 0
+
+
 ormqr_p = standard_linalg_primitive(
     (_float | _complex, _float | _complex, _float | _complex), (2, 1, 2),
     _ormqr_shape_rule, "ormqr")
@@ -1631,6 +1658,7 @@ mlir.register_lowering(ormqr_p, mlir.lower_fun(
     _ormqr_lowering, multiple_results=False))
 register_cpu_gpu_lowering(ormqr_p, _ormqr_cpu_gpu_lowering,
                           supported_platforms=("cpu", "cuda", "rocm", "oneapi"))
+batching.fancy_primitive_batchers[ormqr_p] = _ormqr_batching_rule
 
 
 # LU decomposition
