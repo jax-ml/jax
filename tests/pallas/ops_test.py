@@ -716,6 +716,13 @@ class OpsTest(PallasBaseTest):
       # Currently only casts between 32-bit types and to bf16 are supported.
       if to_dtype not in {"int32", "uint32", "float32", "bfloat16"}:
         self.skipTest("Not supported on this TPU generation")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and not self.INTERPRET
+        and to_dtype == "float16"
+        and not jtu.is_libtpu_at_least("0.0.55")
+    ):
+      self.skipTest("float16 requires libtpu >= 0.0.55")
     if jtu.test_device_matches(["gpu"]) and to_dtype in {
         "int4",
         "uint4",
@@ -775,6 +782,13 @@ class OpsTest(PallasBaseTest):
         self.skipTest("Not supported on this TPU generation")
     if jtu.test_device_matches(["tpu"]) and jtu.get_tpu_version() < 4:
       self.skipTest("Not supported on this TPU generation")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and not self.INTERPRET
+        and (from_dtype == "float16" or to_dtype == "float16")
+        and not jtu.is_libtpu_at_least("0.0.55")
+    ):
+      self.skipTest("float16 requires libtpu >= 0.0.55")
     if sut_is_mosaic_gpu:
       unsupported_types = {"bool", "int4", "uint4", "int2", "uint2"}
       if to_dtype in unsupported_types or from_dtype in unsupported_types:
@@ -976,6 +990,12 @@ class OpsTest(PallasBaseTest):
       if dtype in (jnp.int16, jnp.uint16, jnp.float16):
         if jtu.get_tpu_version() < 4:
           self.skipTest("requires TPU v4+")
+      if (
+          dtype == jnp.float16
+          and not self.INTERPRET
+          and not jtu.is_libtpu_at_least("0.0.55")
+      ):
+        self.skipTest("float16 requires libtpu >= 0.0.55")
 
     @functools.partial(
         self.pallas_call,
@@ -2685,6 +2705,12 @@ class OpsTest(PallasBaseTest):
     if jtu.test_device_matches(["tpu"]):
       if dtype == "uint32" or (dtype == "float16" and op != jnp.sum):
         self.skipTest("Unsupported input type for reduction on TPU")
+      if (
+          dtype == "float16"
+          and not self.INTERPRET
+          and not jtu.is_libtpu_at_least("0.0.55")
+      ):
+        self.skipTest("float16 requires libtpu >= 0.0.55")
       if op in (jnp.argmin, jnp.argmax) and dtype != "float32":
         self.skipTest("argmin/argmax on TPU only supports float32")
       if dtype in ("bfloat16", "float16"):
@@ -2792,12 +2818,19 @@ class OpsTest(PallasBaseTest):
   def test_bitcast_convert_type_array(self, in_dtype, out_dtype):
     self.skip_if_mosaic_gpu()
 
-    if jtu.test_device_matches(["tpu"]) and jtu.get_tpu_version() < 4:
+    if jtu.test_device_matches(["tpu"]):
+      if jtu.get_tpu_version() < 4:
+        if (
+            dtypes.itemsize_bits(in_dtype) != 32
+            and dtypes.itemsize_bits(out_dtype) != 32
+        ):
+          self.skipTest("Only support bitcast between 32-bit types on TPU")
       if (
-          dtypes.itemsize_bits(in_dtype) != 32
-          and dtypes.itemsize_bits(out_dtype) != 32
+          jnp.float16 in (in_dtype, out_dtype)
+          and not self.INTERPRET
+          and not jtu.is_libtpu_at_least("0.0.55")
       ):
-        self.skipTest("Only support bitcast between 32-bit types on TPU")
+        self.skipTest("float16 requires libtpu >= 0.0.55")
 
     m, n = 4, 4
     out_shape = jax.ShapeDtypeStruct((m, n), out_dtype)
