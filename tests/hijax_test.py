@@ -17,11 +17,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+import gc
 import itertools as it
 import textwrap
 import traceback
 from typing import Any
 import unittest
+import weakref
 import numpy as np
 
 from absl.testing import absltest, parameterized
@@ -5058,6 +5060,31 @@ class CustomVJPRemat3Test(jtu.JaxTestCase):
         return barrier_shapes(fn, w0)
       self.assertEqual(aliased_ref((True, False)), [((False, (2, 3)),)])
       self.assertEqual(aliased_ref((False, False)), [])
+
+  @jtu.thread_unsafe_test()
+  def test_subtrace_and_remat_do_not_leak(self):
+    name = jax.ad_checkpoint.checkpoint_name
+    policy = jax.checkpoint_policies.save_only_these_names('y')
+
+    def run(use_remat):
+      axis = f'_subtrace_leak_{use_remat}'
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), (axis,))
+      with jax.set_mesh(mesh):
+        f = jax.shard_map(
+            lambda x: jax.lax.psum(
+                jax.jit(jnp.cos)(name(jnp.sin(x), 'y')), axis).sum(),
+            in_specs=jax.P(axis), out_specs=jax.P())
+        if use_remat:
+          f = jax.remat(f, policy=policy)
+        jax.jit(jax.grad(f))(jnp.ones(4, jnp.float32)).block_until_ready()
+      return weakref.ref(mesh)
+
+    refs = [run(False)]
+    with config.remat3(True):
+      refs.append(run(True))
+    jax.clear_caches()
+    gc.collect()
+    self.assertEqual([r() for r in refs], [None, None])
 
 
 if __name__ == '__main__':
