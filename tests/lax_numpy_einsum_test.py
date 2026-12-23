@@ -364,6 +364,33 @@ class EinsumTest(jtu.JaxTestCase):
     self.assertLen(jaxpr.eqns, 1)
     self.assertEqual(jaxpr.eqns[0].params['preferred_element_type'], 'float32')
 
+  @parameterized.parameters(
+      ('float32', 'float32', None, 'float32'),
+      ('float32', 'float32', 'complex128', 'float64'),
+      ('int64', 'int64', None, 'int64'),
+      ('int32', 'uint64', None, 'float64'),
+  )
+  @jax.numpy_dtype_promotion('standard')
+  def test_preferred_element_type_mixed_real_complex(
+      self, a_dtype, b_dtype, preferred, first_dtype
+  ):
+    if not jax.config.x64_enabled and '64' in a_dtype + b_dtype + first_dtype:
+      self.skipTest('Requires x64')
+    out_dtype = preferred or 'complex64'
+    c = np.full((2, 3), 1 + 2j, 'complex64')
+    a, b = np.ones((3, 4), a_dtype), np.ones((4, 2), b_dtype)
+    fn = partial(jnp.einsum, 'ij,jk,kl->il', optimize=[(1, 2), (0, 1)],
+                 preferred_element_type=preferred)
+    with self.assertNoWarnings():
+      jaxpr = jax.make_jaxpr(fn)(c, a, b)
+      out = fn(c, a, b)
+    self.assertEqual(
+        [e.params['preferred_element_type'] for e in jaxpr.eqns],
+        [np.dtype(first_dtype), np.dtype(out_dtype)],
+    )
+    expected = np.einsum('ij,jk,kl->il', c, a, b).astype(out_dtype)
+    self.assertAllClose(out, expected)
+
   def test_inf_nan(self):
     x = np.array([[[np.inf, np.inf],
                    [   1.0,    1.0]]])
