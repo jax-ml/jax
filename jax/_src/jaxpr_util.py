@@ -273,36 +273,89 @@ def pprof_equation_profile(jaxpr: core.Jaxpr, *,
   )
 
 
-def eqns_using_var_with_invar_index(jaxpr: core.Jaxpr, invar: core.Var) -> Iterator[tuple[core.JaxprEqn, int]]:
-  """Find all the equations which use invar and the positional index of its binder"""
-  for eqn in jaxpr.eqns:
-    for invar_index, eqn_var in enumerate(eqn.invars):
-      if eqn_var == invar:
-        yield eqn, invar_index
-        break # we found the var, no need to keep looking in this eqn
+def _child_jaxpr_binders_for_eqn(
+    eqn: core.JaxprEqn,
+    var: core.Var,
+) -> list[tuple[core.Jaxpr, core.Var]]:
+  """Return (child_jaxpr, binder) pairs for every occurrence of var in eqn.invars.
 
-def jaxpr_and_binder_in_params(params, index: int) -> Iterator[tuple[core.Jaxpr, core.Var]]:
-  for val in params.values():
-    vals = val if isinstance(val, tuple) else (val,)
-    for v in vals:
-      if isinstance(v, core.Jaxpr):
-        if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
-        yield v, v.invars[index]
-      elif isinstance(v, core.Jaxpr):
-        if index >= len(v.invars):
-          raise RuntimeError(f"Failed to find index {index} in jaxpr.invars while building report")
-        yield v, v.invars[index]
+  Each control-flow primitive maps its equation inputs to nested-jaxpr binders
+  differently.  cond does not forward the predicate to its branches; while
+  spreads three input groups (cond-consts, body-consts, carry) across two
+  jaxprs with different binder layouts.  The generic fallback uses a direct
+  positional mapping via all_invars, which is correct for primitives such as
+  scan whose equation inputs align 1-to-1 with the jaxpr's all_invars.
+  """
+  prim_name = eqn.primitive.name
+  # Collect every position at which var appears (the same var can fill multiple
+  # inputs, e.g. a while-loop carry that is also captured as a constant).
+  positions = [i for i, v in enumerate(eqn.invars) if v == var]
+  result: list[tuple[core.Jaxpr, core.Var]] = []
+
+  if prim_name == 'cond':
+    # eqn.invars = [pred, *branch_args]
+    # branch.all_invars = [*branch_arg_binders]  (pred is NOT forwarded)
+    branches = eqn.params.get('branches', ())
+    for pos in positions:
+      if pos == 0:
+        continue  # predicate is consumed by cond itself, not passed to branches
+      branch_idx = pos - 1
+      for branch in branches:
+        if branch_idx < len(branch.all_invars):
+          result.append((branch, branch.all_invars[branch_idx]))
+
+  elif prim_name == 'while':
+    # eqn.invars = [*cond_consts(nc), *body_consts(nb), *carry]
+    # cond_jaxpr.all_invars = [*cond_const_binders(nc), *carry_binders]
+    # body_jaxpr.all_invars = [*body_const_binders(nb), *carry_binders]
+    cond_jaxpr = eqn.params.get('cond_jaxpr')
+    body_jaxpr = eqn.params.get('body_jaxpr')
+    nc = eqn.params.get('cond_nconsts', 0)
+    nb = eqn.params.get('body_nconsts', 0)
+    for pos in positions:
+      if pos < nc:
+        # cond const -> cond_jaxpr.all_invars[pos]
+        if cond_jaxpr is not None and pos < len(cond_jaxpr.all_invars):
+          result.append((cond_jaxpr, cond_jaxpr.all_invars[pos]))
+      elif pos < nc + nb:
+        # body const -> body_jaxpr.all_invars[pos - nc]
+        body_idx = pos - nc
+        if body_jaxpr is not None and body_idx < len(body_jaxpr.all_invars):
+          result.append((body_jaxpr, body_jaxpr.all_invars[body_idx]))
+      else:
+        # carry -> appears in both cond_jaxpr (after nc consts) and body_jaxpr
+        # (after nb consts); index in cond_jaxpr = pos - nb, in body_jaxpr = pos - nc
+        cond_idx = pos - nb
+        if cond_jaxpr is not None and cond_idx < len(cond_jaxpr.all_invars):
+          result.append((cond_jaxpr, cond_jaxpr.all_invars[cond_idx]))
+        body_idx = pos - nc
+        if body_jaxpr is not None and body_idx < len(body_jaxpr.all_invars):
+          result.append((body_jaxpr, body_jaxpr.all_invars[body_idx]))
+
+  else:
+    # Generic positional mapping: eqn.invars[pos] -> jaxpr.all_invars[pos].
+    # This is correct for primitives like scan where the equation inputs align
+    # directly with the jaxpr's all_invars (consts first, then explicit inputs).
+    for pos in positions:
+      for val in eqn.params.values():
+        vals = val if isinstance(val, tuple) else (val,)
+        for v in vals:
+          if isinstance(v, core.Jaxpr) and pos < len(v.all_invars):
+            result.append((v, v.all_invars[pos]))
+
+  return result
+
 
 def eqns_using_var(jaxpr: core.Jaxpr, invar: core.Var) -> Iterator[core.JaxprEqn]:
-  """Find the leaf equations using a variable"""
-  # The complexity of this call is because the invar might originate from a nested jaxpr
-  for eqn, invar_index in eqns_using_var_with_invar_index(jaxpr, invar):
-    if (child_jaxprs_and_vars := tuple(jaxpr_and_binder_in_params(eqn.params, invar_index))):
-      for (jaxpr, invar) in child_jaxprs_and_vars:
-        yield from eqns_using_var(jaxpr, invar)
+  """Find the leaf equations using a variable."""
+  for eqn in jaxpr.eqns:
+    if invar not in eqn.invars:
+      continue
+    child_pairs = _child_jaxpr_binders_for_eqn(eqn, invar)
+    if child_pairs:
+      for child_jaxpr, binder in child_pairs:
+        yield from eqns_using_var(child_jaxpr, binder)
     else:
-      # if the previous condition fails, there is no deeper jaxpr to explore =(
       yield eqn
 
 
