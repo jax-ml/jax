@@ -1437,6 +1437,145 @@ class VectorSubcoreTest(PallasSCTest):
           out[row, : mask[row].sum()], x[row][mask[row]]
       )
 
+  @parameterized.product(
+      mask_fn=[None, *MASK_FNS],
+      ndim=[1, 2],
+      needs_layout_passes=[False, True],
+  )
+  def test_load_masked(self, mask_fn, ndim, needs_layout_passes):
+    if ndim == 2 and not needs_layout_passes:
+      self.skipTest("2D shapes require layout passes")
+    if mask_fn is not None and not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("Requires libtpu >= 0.0.56")
+    shape = (self.num_lanes,) if ndim == 1 else (2, self.num_lanes + 3)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct(shape=shape, dtype=jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
+    )
+    def kernel(x_ref, o_ref):
+      mask = None if mask_fn is None else mask_fn(x_ref[...])
+      o_ref[...] = pltpu.load(x_ref.at[...], mask=mask)
+
+    x = jnp.arange(math.prod(shape), dtype=jnp.int32).reshape(shape)
+    if mask_fn is None:
+      np.testing.assert_array_equal(kernel(x), x)
+    else:
+      mask = mask_fn(x)
+      np.testing.assert_array_equal(kernel(x)[mask], x[mask])
+
+  def test_load_masked_row(self):
+    if not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("Requires libtpu >= 0.0.56")
+    x = jnp.arange(2 * self.num_lanes, dtype=jnp.float32).reshape(2, -1)
+
+    @self.vector_subcore_kernel(out_shape=x[1])
+    def kernel(x_ref, o_ref):
+      mask = x_ref[0, :].astype(jnp.int32) % 2 == 0
+      o_ref[...] = pltpu.load(x_ref.at[1, :], mask=mask)
+
+    np.testing.assert_array_equal(kernel(x)[::2], x[1, ::2])
+
+  @parameterized.parameters(False, True)
+  def test_load_masked_out_of_bounds(self, needs_layout_passes):
+    if not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("Requires libtpu >= 0.0.56")
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct((self.num_lanes,), jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
+    )
+    def kernel(x_ref, o_ref):
+      mask = x_ref[...] % 2 == 0
+      o_ref[...] = pltpu.load(
+          x_ref.at[pl.ds(jnp.int32(1), self.num_lanes)], mask=mask
+      )
+
+    np.testing.assert_array_equal(kernel(x)[::2], x[1::2])
+
+  def test_load_invalid_mask_dtype(self):
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def kernel(x_ref, o_ref):
+      o_ref[...] = pltpu.load(x_ref.at[...], mask=x_ref[...])
+
+    with self.assertRaisesRegex(TypeError, "Mask must be a boolean array"):
+      jax.jit(kernel).lower(x)
+
+  def test_load_masked_non_32bit(self):
+    x = jnp.arange(self.num_lanes, dtype=jnp.int16)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def kernel(x_ref, o_ref):
+      o_ref[...] = pltpu.load(x_ref.at[...], mask=x_ref[...] >= 0)
+
+    with self.assertRaisesRegex(NotImplementedError, "require 32-bit elements"):
+      jax.jit(kernel).lower(x)
+
+  @parameterized.product(
+      mask_fn=[None, *MASK_FNS],
+      ndim=[1, 2],
+      needs_layout_passes=[False, True],
+  )
+  def test_store_masked(self, mask_fn, ndim, needs_layout_passes):
+    if ndim == 2 and not needs_layout_passes:
+      self.skipTest("2D shapes require layout passes")
+    if mask_fn is not None and not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("Requires libtpu >= 0.0.56")
+    shape = (self.num_lanes,) if ndim == 1 else (2, self.num_lanes + 3)
+
+    @self.vector_subcore_kernel(
+        out_shape=jax.ShapeDtypeStruct(shape=shape, dtype=jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            needs_layout_passes=needs_layout_passes
+        ),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = jnp.full_like(o_ref, -1)
+      x = x_ref[...]
+      mask = None if mask_fn is None else mask_fn(x)
+      pltpu.store(o_ref.at[...], x, mask=mask)
+
+    x = jnp.arange(math.prod(shape), dtype=jnp.int32).reshape(shape)
+    if mask_fn is None:
+      expected = x
+    else:
+      mask = mask_fn(x)
+      expected = jnp.where(mask, x, -1)
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  def test_store_masked_row(self):
+    if not jtu.is_libtpu_at_least("0.0.56"):
+      self.skipTest("Requires libtpu >= 0.0.56")
+    x = jnp.arange(self.num_lanes, dtype=jnp.float32)
+    expected = jnp.full((2, self.num_lanes), -1, dtype=jnp.float32)
+
+    @self.vector_subcore_kernel(out_shape=expected)
+    def kernel(x_ref, o_ref):
+      o_ref[...] = jnp.full_like(o_ref, -1)
+      x = x_ref[...]
+      pltpu.store(o_ref.at[1, :], x, mask=x.astype(jnp.int32) % 2 == 0)
+
+    expected = expected.at[1, ::2].set(x[::2])
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  def test_store_invalid_mask_shape(self):
+    x = jnp.arange(self.num_lanes, dtype=jnp.int32)
+
+    @self.vector_subcore_kernel(out_shape=x)
+    def kernel(x_ref, o_ref):
+      x = x_ref[...]
+      pltpu.store(o_ref.at[...], x, mask=x[0] >= 0)
+
+    with self.assertRaisesRegex(ValueError, "Mask must have shape"):
+      jax.jit(kernel).lower(x)
+
   def test_addupdate(self):
     @self.vector_subcore_kernel(
         out_shape=jax.ShapeDtypeStruct(

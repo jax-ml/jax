@@ -76,72 +76,74 @@ def _get_lowering_rule(ctx: LoweringRuleContext, ref, *flat_transforms, tree):
   )
 
 
+def _check_mask(
+    ctx: LoweringRuleContext, mask_aval: ShapedAbstractValue | None
+) -> None:
+  if mask_aval is None:
+    return
+  [out_aval] = ctx.avals_out
+  if mask_aval.dtype != jnp.bool:
+    raise TypeError(f"Mask must be a boolean array, got {mask_aval.dtype}")
+  if mask_aval.shape != out_aval.shape:
+    raise ValueError(
+        f"Mask must have shape {out_aval.shape}, got {mask_aval.shape}"
+    )
+  if out_aval.dtype.itemsize != 4:
+    raise NotImplementedError("Masked loads and stores require 32-bit elements")
+  # TODO(b/553486062): Remove after 2027-01-19 once IR version is >= 24 and
+  # minimum libtpu is >= 0.0.56.
+  ir_version = ctx.lowering_context.ir_version
+  if ir_version is not None and ir_version < 24:
+    raise NotImplementedError(
+        "Masked loads and stores require Mosaic IR version 24 or newer"
+    )
+
+
+@register_lowering_rule(pallas_primitives.load_p)
+def _masked_load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, mask = args_tree.unflatten(args_flat)
+  _, _, mask_aval = args_tree.unflatten(ctx.avals_in)
+  _check_mask(ctx, mask_aval)
+  flat_transforms, tree = tree_util.tree_flatten(transforms)
+  return _load_lowering_rule(
+      ctx, ref, mask, *flat_transforms, tree=tree, expand=False
+  )
+
+
 def _load_vreg(
-    ctx: LoweringRuleContext,
     out_vec_type: ir.VectorType,
     ref: ir.Value,
     starts: Sequence[ir.Value],
     mask: ir.Value | None,
     expand: bool = False,
 ) -> ir.Value:
-  if mask is not None:
-    # TODO(naumsmogers): once we support non-expand masked loads, differentiate
-    # ops here.
-    assert expand
-    if not ctx.forward_compatible:
-      return tpu.expand_load_vreg(out_vec_type, ref, indices=starts, mask=mask)
-    # TODO: b/481866110 - Remove tpu.vector_load in favor of
-    # tpu.expand_load_vreg above after 10/20/2026.
-    return tpu.vector_load(
-        out_vec_type, ref, indices=starts, strides=[], mask=mask
-    )
-  assert not expand
-  sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
-  return tpu.load(
-      out_vec_type,
-      ref,
-      indices=starts,
-      sublane_mask=sublane_mask,
-  )
+  if expand:
+    assert mask is not None
+    return tpu.expand_load_vreg(out_vec_type, ref, indices=starts, mask=mask)
+
+  sublane_mask = mask
+  if sublane_mask is None:
+    sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
+  return tpu.load(out_vec_type, ref, indices=starts, sublane_mask=sublane_mask)
 
 
 def _vector_load(
-    ctx: LoweringRuleContext,
     memref_vec_type: ir.VectorType,
     ref: ir.Value,
     starts: Sequence[ir.Value],
     mask: ir.Value | None,
     expand: bool = False,
 ) -> ir.Value:
-  if mask is not None:
-    # TODO(naumsmogers): once we support non-expand masked loads, differentiate
-    # ops here.
-    assert expand
-    mask_memref_type = ir.VectorType.get(
-        memref_vec_type.shape, ir.IntegerType.get_signless(1)
+  if expand:
+    assert mask is not None
+    return tpu.vector_expand_load(
+        result=memref_vec_type,
+        base=ref,
+        indices=starts,
+        mask=mask,
+        expand_dim=len(memref_vec_type.shape) - 1,
     )
-    mask_memref_rank = vector.shape_cast(mask_memref_type, mask)
-    if not ctx.forward_compatible:
-      return tpu.vector_expand_load(
-          result=memref_vec_type,
-          base=ref,
-          indices=starts,
-          mask=mask_memref_rank,
-          expand_dim=len(memref_vec_type.shape) - 1,
-      )
-    else:
-      return tpu.vector_load(
-          memref_vec_type,
-          ref,
-          indices=starts,
-          strides=[],
-          mask=mask_memref_rank,
-      )
-  else:
-    assert not expand
-    return tpu.vector_load(
-        memref_vec_type, ref, indices=starts, strides=[], mask=None
-    )
+  return tpu.vector_load(memref_vec_type, ref, starts, mask=mask)
 
 
 def _load_lowering_rule(
@@ -149,9 +151,6 @@ def _load_lowering_rule(
 ):
   if expand and mask is None:
     raise ValueError("Expand load requires a mask")
-  if not expand and mask is not None:
-    # TODO(naumsmogers): Support non-expand masked loads.
-    raise NotImplementedError("Non-expand load does not support masks")
 
   ref_aval, *_flat_index_avals = ctx.avals_in
   assert isinstance(ref_aval, state.AbstractRef)
@@ -230,7 +229,7 @@ def _load_lowering_rule(
       out_aval.shape, _dtype_to_ir_type(out_aval.dtype)
   )
   if not ctx.lowering_context.needs_layout_passes:
-    return _load_vreg(ctx, out_vec_type, ref, starts, mask, expand)
+    return _load_vreg(out_vec_type, ref, starts, mask, expand)
   # Load at the full memref rank, keeping integer-indexed dims as size 1,
   # because apply-vector-layout requires the vector rank to match the memref.
   memref_vec_shape = cast(
@@ -240,7 +239,12 @@ def _load_lowering_rule(
   memref_vec_type = ir.VectorType.get(
       memref_vec_shape, _dtype_to_ir_type(out_aval.dtype)
   )
-  load_val = _vector_load(ctx, memref_vec_type, ref, starts, mask, expand)
+  if mask is not None:
+    mask_type = ir.VectorType.get(
+        memref_vec_shape, ir.IntegerType.get_signless(1)
+    )
+    mask = vector.shape_cast(mask_type, mask)
+  load_val = _vector_load(memref_vec_type, ref, starts, mask, expand)
   return vector.shape_cast(out_vec_type, load_val)
 
 
@@ -260,6 +264,25 @@ def _swap_lowering_rule(
   )
 
 
+@register_lowering_rule(pallas_primitives.swap_p)
+def _masked_swap_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, val, mask = args_tree.unflatten(args_flat)
+  _, _, _, mask_aval = args_tree.unflatten(ctx.avals_in)
+  _check_mask(ctx, mask_aval)
+  flat_transforms, tree = tree_util.tree_flatten(transforms)
+  old_val = _store_lowering_rule(
+      ctx,
+      ref,
+      val,
+      mask,
+      *flat_transforms,
+      tree=tree,
+      add=False,
+      compress=False,
+  )
+  return old_val if mask is None else arith.select(mask, old_val, val)
+
+
 def _store_lowering_rule(
     ctx: LoweringRuleContext,
     ref,
@@ -272,9 +295,6 @@ def _store_lowering_rule(
 ):
   if compress and mask is None:
     raise ValueError("Compress swap requires a mask")
-  if not compress and mask is not None:
-    # TODO(naumsmogers): Support non-compress masked stores.
-    raise NotImplementedError("Non-compress swap does not support masks")
 
   ref_aval, _, *_flat_index_avals = ctx.avals_in
   assert isinstance(ref_aval, state.AbstractRef)
@@ -355,22 +375,13 @@ def _store_lowering_rule(
       out_aval.shape, _dtype_to_ir_type(out_aval.dtype)
   )
   if not ctx.lowering_context.needs_layout_passes:
-    old_val = _load_vreg(ctx, out_vec_type, ref, starts, mask, expand=compress)
-    if mask is not None:
-      # TODO(naumsmogers): once we support non-compress masked stores,
-      # differentiate ops here.
-      assert compress
-      if not ctx.forward_compatible:
-        tpu.compress_store_vreg(val, ref, indices=starts, mask=mask, add=add)
-      else:
-        # TODO: b/481866110 - Remove tpu.vector_store in favor of
-        # tpu.compress_store_vreg above after 10/13/2026.
-        tpu.vector_store(
-            val, ref, indices=starts, strides=[], mask=mask, add=add
-        )
+    old_val = _load_vreg(out_vec_type, ref, starts, mask, expand=compress)
+    if compress:
+      tpu.compress_store_vreg(val, ref, indices=starts, mask=mask, add=add)
     else:
-      assert not compress
-      sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
+      sublane_mask = mask
+      if sublane_mask is None:
+        sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
       tpu.store(
           val,
           ref,
@@ -389,42 +400,26 @@ def _store_lowering_rule(
   memref_vec_type = ir.VectorType.get(
       memref_vec_shape, _dtype_to_ir_type(out_aval.dtype)
   )
-  old_val = _vector_load(
-      ctx, memref_vec_type, ref, starts, mask, expand=compress
-  )
-  old_val = vector.shape_cast(out_vec_type, old_val)
-  val_memref_rank = vector.shape_cast(memref_vec_type, val)
   if mask is not None:
-    assert compress
-    mask_memref_type = ir.VectorType.get(
+    mask_type = ir.VectorType.get(
         memref_vec_shape, ir.IntegerType.get_signless(1)
     )
-    mask_memref_rank = vector.shape_cast(mask_memref_type, mask)
-    if not ctx.forward_compatible:
-      # TODO(naumsmogers): once we support non-compress masked stores,
-      # differentiate ops here.
-      tpu.vector_compress_store(
-          val_memref_rank,
-          ref,
-          indices=starts,
-          mask=mask_memref_rank,
-          compress_dim=len(memref_vec_shape) - 1,
-          add=add,
-      )
-    else:
-      tpu.vector_store(
-          val_memref_rank,
-          ref,
-          starts,
-          strides=[],
-          mask=mask_memref_rank,
-          add=add,
-      )
-  else:
-    assert not compress
-    tpu.vector_store(
-        val_memref_rank, ref, starts, strides=[], mask=None, add=add
+    mask = vector.shape_cast(mask_type, mask)
+  old_val = _vector_load(memref_vec_type, ref, starts, mask, expand=compress)
+  old_val = vector.shape_cast(out_vec_type, old_val)
+  val_memref_rank = vector.shape_cast(memref_vec_type, val)
+  if compress:
+    assert mask is not None
+    tpu.vector_compress_store(
+        val_memref_rank,
+        ref,
+        indices=starts,
+        mask=mask,
+        compress_dim=len(memref_vec_shape) - 1,
+        add=add,
     )
+  else:
+    tpu.vector_store(val_memref_rank, ref, starts, mask=mask, add=add)
   return old_val
 
 
