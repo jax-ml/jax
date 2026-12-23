@@ -2327,8 +2327,8 @@ def _get_lowering_rule(
   indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
   # Call _load_lowering_rule (since it's more general)
   ref_aval, *_ = ctx.avals_in
-  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None, None))
-  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None, None))
+  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None))
+  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None))
   ctx = ctx.replace(
       avals_in=avals_flat,
       block_shapes=[ctx.block_shapes[0], *[None] * (len(avals_flat) - 1)],
@@ -2807,9 +2807,9 @@ def _canonicalize_transforms_to_indexer(
 
 
 @register_lowering_rule(primitives.load_p, ensure_mlir_values=False)
-def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree, **_):
-  ref, transforms, mask, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(ctx.avals_in)
+def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, mask = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -2916,10 +2916,8 @@ def _prng_key_load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree
   We store these scalars in a bundle type called KeyScalarBundle, which has
   special case handling for functions that consume the key such as set_seed.
   """
-  ref, transforms, _, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(
-      ctx.avals_in
-  )
+  ref, transforms, _ = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -3007,7 +3005,7 @@ def _maybe_cast_store_to_memref_type(
 
 @register_lowering_rule(primitives.swap_p, ensure_mlir_values=False)
 def _masked_swap_lowering_rule(
-    ctx: LoweringRuleContext, *args_flat, args_tree, **_
+    ctx: LoweringRuleContext, *args_flat, args_tree
 ):
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, val_aval, mask_aval = args_tree.unflatten(

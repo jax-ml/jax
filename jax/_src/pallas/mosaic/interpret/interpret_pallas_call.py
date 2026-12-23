@@ -1446,7 +1446,7 @@ def _interpret_jaxpr(
           out = out[0]
 
       elif prim is primitives.load_p:
-        (ref, transforms, mask, _) = jax.tree.unflatten(
+        (ref, transforms, mask) = jax.tree.unflatten(
             eqn.params['args_tree'], deferred_invals())
         if mask is not None:
           raise NotImplementedError('masked load_p')
