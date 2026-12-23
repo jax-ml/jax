@@ -1694,6 +1694,18 @@ def while_loop[T](cond_fun: Callable[[T], BooleanNumeric],
   if any(changed):
     init_aval = init_val_flat.map(core.typeof)
     cond_jaxpr, body_jaxpr, body_out_avals = _create_jaxpr(init_aval)
+  pred_varying = cond_jaxpr.out_avals[0].mat.varying
+  if pred_varying:
+    def promote_carry(x):
+      aval = core.typeof(x)
+      if not isinstance(aval, ShapedArray):
+        return x
+      return core.pvary(x, tuple(pred_varying - aval.mat.varying))
+
+    init_val_flat = init_val_flat.map(promote_carry)
+    init_aval = init_val_flat.map(core.typeof)
+    cond_jaxpr, body_jaxpr, body_out_avals = _create_jaxpr(init_aval)
+
   if config.disable_jit.value and (
       _writes_refs(cond_jaxpr) or body_ran and _writes_refs(body_jaxpr)):
     raise NotImplementedError(

@@ -1719,6 +1719,24 @@ class ShardMapTest(jtu.JaxTestCase):
       shard_map(g, mesh=mesh, in_specs=(P(None), P('x'), P(('x', 'y'))),
                 out_specs=[P(None), P(None), P(('x', 'y'))])(x, x, x)
 
+  def test_while_varying_predicate(self):
+    mesh = jtu.create_mesh((4,), ('i',))
+
+    def steps():
+      return lax.while_loop(
+          lambda n: n < lax.axis_index('i') + 1,
+          lambda n: n + 1, jnp.int32(0))
+
+    with self.assertRaisesRegex(ValueError, "require replication"):
+      shard_map(steps, mesh=mesh, in_specs=(), out_specs=P())()
+
+    @shard_map(mesh=mesh, in_specs=P(), out_specs=P())
+    def loss(w):
+      return lax.psum(w * steps().astype(jnp.float32), 'i')
+
+    self.assertAllClose(jax.jit(loss)(jnp.float32(3.)), 30.)
+    self.assertAllClose(jax.jit(jax.grad(loss))(jnp.float32(3.)), 10.)
+
   def test_while_rep_rule(self):
     mesh = jtu.create_mesh((2, 2,), ('x', 'y'))
 
