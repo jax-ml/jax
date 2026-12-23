@@ -3715,6 +3715,53 @@ class DialectLoweringTest(MosaicGpuTest):
       self.assertEqual((desc_const.literal_value >> 46) & 0b111, 0b001)
 
 
+class SerializationTest(MosaicGpuTest):
+
+  def test_mbarrier_test_wait_serde(self):
+    ctx = ir.Context.current
+    ctx.allow_unregistered_dialects = True
+    module = ir.Module.parse(
+        """
+        func.func @test(%addr: !llvm.ptr<3>, %phase: i32) -> i1 {
+          %0 = nvvm.mbarrier.test.wait %addr, %phase : !llvm.ptr<3>, i32 -> i1
+          return %0 : i1
+        }
+        """
+    )
+    pm = mlir_interpreter.passmanager.PassManager.parse(
+        "builtin.module(mosaic_gpu-serde{serialize=true})",
+        ctx,
+    )
+    pm.run(module.operation)
+
+    # Replace `mbarrierPhase` with an `OpaqueAttr` (matching `custom_call.cc`,
+    # where the module is parsed before `nvvm` is loaded) so `nvvm_attrs_upgrade`
+    # exercises `MakeNvvmProperty("mbarrier_phase", ...)`.
+    wait_op = module.body.operations[0].regions[0].blocks[0].operations[0]
+    wait_op.attributes["mbarrierPhase"] = ir.OpaqueAttr.get(
+        "nvvm", b"mbarrier_phase<none>", ir.NoneType.get(ctx), ctx
+    )
+    pm = mlir_interpreter.passmanager.PassManager.parse(
+        "builtin.module(mosaic_gpu-serde{serialize=false})",
+        ctx,
+    )
+    pm.run(module.operation)
+    module.operation.verify()
+
+    pm = mlir_interpreter.passmanager.PassManager.parse(
+        "builtin.module(mosaic_gpu-serde{serialize=true target-version=9})",
+        ctx,
+    )
+    pm.run(module.operation)
+    self.assertNotIn("mbarrierPhase", str(module))
+    pm = mlir_interpreter.passmanager.PassManager.parse(
+        "builtin.module(mosaic_gpu-serde{serialize=false})",
+        ctx,
+    )
+    pm.run(module.operation)
+    module.operation.verify()
+
+
 if hp is not None:
   @hps.composite
   def shape_and_tiling(draw):

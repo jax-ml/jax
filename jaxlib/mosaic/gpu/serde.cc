@@ -59,7 +59,9 @@ constexpr llvm::StringRef kMangledDialect = "stable_mosaic_gpu.";
 constexpr llvm::StringRef kVersionAttrName = "stable_mosaic_gpu.version";
 // When this is bumped, we should file a TODO to update the forward-compatible
 // version in Mosaic GPU lowering in a month!
-constexpr int kVersion = 9;
+// TODO(bchetioui): Update the forward-compatible version to 10 in Mosaic GPU
+// lowering after 2027-01-23.
+constexpr int kVersion = 10;
 
 // TODO(phawkins): Simplify to JAX_XLA_VERSION_NUMBER >= 82 once pinned XLA
 // defines JAX_XLA_VERSION_NUMBER.
@@ -152,6 +154,10 @@ std::optional<mlir::Attribute> MakeNvvmProperty(llvm::StringRef tag,
   } else if (tag == "reduction_kind") {
     if (auto val = mlir::NVVM::symbolizeReductionKind(inner)) {
       return mlir::NVVM::ReductionKindAttr::get(ctx, *val);
+    }
+  } else if (tag == "mbarrier_phase") {
+    if (auto val = mlir::NVVM::symbolizeMBarrierPhase(inner)) {
+      return mlir::NVVM::MBarrierPhaseAttr::get(ctx, *val);
     }
   }
 
@@ -477,8 +483,27 @@ const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
   return *rules;
 }
 
+LogicalResult nvvm_mbarrier_test_wait_downgrade(Operation* op, int version) {
+  if (version < 10) {
+    if (mlir::Attribute attr = op->getAttr("mbarrierPhase")) {
+      auto phase_attr = mlir::dyn_cast<mlir::NVVM::MBarrierPhaseAttr>(attr);
+      if (!phase_attr ||
+          phase_attr.getValue() != mlir::NVVM::MBarrierPhase::NONE) {
+        return op->emitOpError(
+                   "Can't downgrade: non-default mbarrierPhase attribute: ")
+               << attr;
+      }
+      op->removeAttr("mbarrierPhase");
+    }
+  }
+  return success();
+}
+
 const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
-  static auto rules = new llvm::StringMap<DowngradeRuleType>{};
+  static auto rules = new llvm::StringMap<DowngradeRuleType>{
+      {::llvm::StringLiteral("nvvm.mbarrier.test.wait"),
+       nvvm_mbarrier_test_wait_downgrade},
+  };
   return *rules;
 }
 
