@@ -141,16 +141,25 @@ def _parse_version(v: str) -> tuple[int, ...]:
 def is_libtpu_at_least(version_str: str) -> bool:
   """Returns True if not running on Cloud TPU.
 
-  If running on Cloud TPU, returns True if the installed libtpu version
-  is at least `version_str`.
+  If running on Cloud TPU, returns True if the loaded libtpu version is at
+  least `version_str`.
 
-  Note: This checks the version of the installed `libtpu` Python package.
+  If `LIBTPU_VERSION_OVERRIDE` is set in the environment, it is compared
+  against `version_str` directly. This allows test harnesses that load a custom
+  shared library via `TPU_LIBRARY_PATH` (for example release-branch or
+  cherry-pick testing) to preserve version-skip guards instead of assuming HEAD.
+
+  Otherwise, this checks the version of the installed `libtpu` Python package.
   If `TPU_LIBRARY_PATH` is set to a different path than the installed
-  package's default, a warning will be issued as the loaded library
-  might not match the package version we are checking.
+  package's default, a warning or info log is issued and HEAD is assumed.
   """
   if not running_in_cloud_tpu_vm:
     return True
+
+  required_version = _parse_version(version_str)
+  version_override = os.environ.get('LIBTPU_VERSION_OVERRIDE')
+  if version_override:
+    return _parse_version(version_override) >= required_version
 
   tpu_library_path = get_tpu_library_path()
   libtpu = maybe_import_libtpu()
@@ -186,6 +195,5 @@ def is_libtpu_at_least(version_str: str) -> bool:
     return True
 
   actual_version = _parse_version(libtpu.__version__)
-  required_version = _parse_version(version_str)
 
   return actual_version >= required_version

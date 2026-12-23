@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import types
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax._src import cloud_tpu_init as cloud_tpu_init_lib
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.cloud_tpu_init import cloud_tpu_init
@@ -167,6 +172,71 @@ class ConfigTest(jtu.JaxTestCase):
     # Outside, it should be restored to True
     self.assertTrue(cfg.value)
 
+  def test_is_libtpu_at_least_not_cloud_tpu(self):
+    with mock.patch.object(
+        cloud_tpu_init_lib, 'running_in_cloud_tpu_vm', False
+    ):
+      with mock.patch.dict(
+          os.environ, {'LIBTPU_VERSION_OVERRIDE': '0.0.1'}, clear=False
+      ):
+        self.assertTrue(cloud_tpu_init_lib.is_libtpu_at_least('9.9.9'))
+
+  def test_is_libtpu_at_least_version_override(self):
+    with (
+        mock.patch.object(cloud_tpu_init_lib, 'running_in_cloud_tpu_vm', True),
+        mock.patch.dict(
+            os.environ,
+            {
+                'LIBTPU_VERSION_OVERRIDE': '0.0.53',
+                'TPU_LIBRARY_PATH': '/tmp/custom_libtpu.so',
+            },
+            clear=False,
+        ),
+    ):
+      self.assertTrue(cloud_tpu_init_lib.is_libtpu_at_least('0.0.52'))
+      self.assertTrue(cloud_tpu_init_lib.is_libtpu_at_least('0.0.53'))
+      self.assertFalse(cloud_tpu_init_lib.is_libtpu_at_least('0.0.54'))
+
+  def test_is_libtpu_at_least_custom_path_without_override_assumes_head(self):
+    fake_libtpu = types.SimpleNamespace(
+        __version__='0.0.50',
+        get_library_path=lambda: '/venv/libtpu/libtpu.so',
+    )
+    with (
+        mock.patch.object(cloud_tpu_init_lib, 'running_in_cloud_tpu_vm', True),
+        mock.patch.object(
+            cloud_tpu_init_lib, 'maybe_import_libtpu', return_value=fake_libtpu
+        ),
+        mock.patch.object(
+            cloud_tpu_init_lib,
+            'get_tpu_library_path',
+            return_value='/tmp/custom_libtpu.so',
+        ),
+        mock.patch.dict(os.environ, {}, clear=False),
+    ):
+      os.environ.pop('LIBTPU_VERSION_OVERRIDE', None)
+      self.assertTrue(cloud_tpu_init_lib.is_libtpu_at_least('0.0.55'))
+
+  def test_is_libtpu_at_least_uses_installed_version(self):
+    fake_libtpu = types.SimpleNamespace(
+        __version__='0.0.54',
+        get_library_path=lambda: '/venv/libtpu/libtpu.so',
+    )
+    with (
+        mock.patch.object(cloud_tpu_init_lib, 'running_in_cloud_tpu_vm', True),
+        mock.patch.object(
+            cloud_tpu_init_lib, 'maybe_import_libtpu', return_value=fake_libtpu
+        ),
+        mock.patch.object(
+            cloud_tpu_init_lib,
+            'get_tpu_library_path',
+            return_value='/venv/libtpu/libtpu.so',
+        ),
+        mock.patch.dict(os.environ, {}, clear=False),
+    ):
+      os.environ.pop('LIBTPU_VERSION_OVERRIDE', None)
+      self.assertTrue(cloud_tpu_init_lib.is_libtpu_at_least('0.0.54'))
+      self.assertFalse(cloud_tpu_init_lib.is_libtpu_at_least('0.0.55'))
 
 
 if __name__ == '__main__':
