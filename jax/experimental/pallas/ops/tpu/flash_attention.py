@@ -111,20 +111,57 @@ class BlockSizes:
 
   @classmethod
   def get_default(cls, batch_size, num_heads, q_seq_len, kv_len, d_model):
-    # TODO(apaszke,sharadmv): Select better parameters based on a heuristic.
-    del batch_size, num_heads, q_seq_len, kv_len, d_model  # Unused.
+    try:
+      vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    except ValueError:
+      vmem_capacity = 16 * 1024 * 1024
+    vmem_budget = min(12 * 1024 * 1024, vmem_capacity // 2)
+
+    def fits_vmem(bq, bkv, bb):
+      # Conservative f32 + optional attention-bias estimate covering fwd and
+      # backward (dkv/dq) double-buffered inputs/outputs and scratch buffers.
+      fwd_bytes = (
+          2 * bb * (2 * bq * d_model + 2 * bkv * d_model + bq * bkv) * 4
+          + bq * d_model * 4
+      )
+      bwd_bytes = (
+          2 * (2 * bq * d_model + 4 * bkv * d_model) * 4
+          + 2 * bkv * d_model * 4
+          + bq * bkv * 4
+      )
+      return max(fwd_bytes, bwd_bytes) <= vmem_budget
+
+    # Larger blocks amortize fixed per-grid-step overhead; choose the largest
+    # divisor of 512/256/128 per sequence axis that fits within VMEM.
+    q_cands = [b for b in (512, 256) if q_seq_len % b == 0] + [128]
+    k_cands = [b for b in (512, 256) if kv_len % b == 0] + [128]
+    block_q, block_k_major = 128, 128
+    for bq in q_cands:
+      for bkv in k_cands:
+        if fits_vmem(bq, bkv, 1):
+          if bq * bkv > block_q * block_k_major or (
+              bq * bkv == block_q * block_k_major and bq > block_q
+          ):
+            block_q, block_k_major = bq, bkv
+    can_fold_b = (
+        batch_size % 2 == 0
+        and (batch_size >= 4 or num_heads >= 2 or q_seq_len // block_q >= 2)
+        and fits_vmem(block_q, block_k_major, 2)
+    )
+    block_b = 2 if can_fold_b else 1
+    block_q_minor, block_k = min(block_q, 256), min(block_k_major, 256)
     return BlockSizes(
-        block_q=128,
-        block_k_major=128,
-        block_k=128,
-        block_b=1,
-        block_q_major_dkv=128,
-        block_k_major_dkv=128,
-        block_k_dkv=128,
-        block_q_dkv=128,
-        block_k_major_dq=128,
-        block_k_dq=128,
-        block_q_dq=128,
+        block_q=block_q,
+        block_k_major=block_k_major,
+        block_k=block_k,
+        block_b=block_b,
+        block_q_major_dkv=block_q,
+        block_k_major_dkv=block_k_major,
+        block_k_dkv=block_k,
+        block_q_dkv=block_q_minor,
+        block_k_major_dq=block_k_major,
+        block_k_dq=block_k,
+        block_q_dq=block_q,
     )
 
 
@@ -389,13 +426,17 @@ def _flash_attention_kernel_single_batch(
   else:
     should_run = True
 
-  @pl.when(should_run)
-  def run():
-    @pl.loop(0, block_k_major, step=block_k, unroll=True)
+  def make_body(row_start=0, causal_mask_mode="general"):
     def _body(start_k):
-      m_prev = m_scratch_ref[batch_idx]
-      l_prev = l_scratch_ref[batch_idx]
-      q = q_tile_ref[batch_idx]  # [block_q, head_dim]
+      # Processes q rows [row_start, block_q) against kv sub-block start_k.
+      # causal_mask_mode: "general" builds the full causal mask, "none" skips it
+      # (block strictly below the diagonal), and "diag" uses a local col <= row
+      # mask (diagonal block with row_start == start_k).
+      num_rows = block_q - row_start
+      rows = (*batch_idx, pl.ds(row_start, num_rows), slice(None))
+      m_prev = m_scratch_ref[rows]
+      l_prev = l_scratch_ref[rows]
+      q = q_tile_ref[rows]  # [num_rows, head_dim]
       k = k_tile_ref[
           (*batch_idx, pl.dslice(start_k, block_k), slice(None))
       ]  # [block_k, head_dim]
@@ -431,12 +472,13 @@ def _flash_attention_kernel_single_batch(
         ]  # [1, block_k].
         mask = jnp.equal(q_segment_ids, kv_segment_ids).astype(jnp.bool_)
 
-      if causal:
-        mask_shape = (block_q, block_k)
+      if causal and causal_mask_mode != "none":
+        mask_shape = (num_rows, block_k)
         row_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 0)
-        row_ids += q_seq_idx * block_q
         col_ids = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 1)
-        col_ids += kv_seq_idx * block_k_major + start_k
+        if causal_mask_mode == "general":
+          row_ids += q_seq_idx * block_q
+          col_ids += kv_seq_idx * block_k_major + start_k
         causal_mask = col_ids <= row_ids
         mask = (
             causal_mask if mask is None else jnp.logical_and(mask, causal_mask)
@@ -469,16 +511,41 @@ def _flash_attention_kernel_single_batch(
           raise NotImplementedError(
               f"{head_dim=} should be a multiple of {MIN_BLOCK_SIZE} if larger"
           )
-      l_scratch_ref[batch_idx] = l_next
-      m_scratch_ref[batch_idx] = m_next
+      l_scratch_ref[rows] = l_next
+      m_scratch_ref[rows] = m_next
 
       l_next_inv_safe = jnp.where(l_next == 0.0, 1.0, 1.0 / l_next)
-      acc_scratch_ref[batch_idx] *= l_broadcast(l_corr * l_next_inv_safe)
+      acc_scratch_ref[rows] *= l_broadcast(l_corr * l_next_inv_safe)
       v = v_tile_ref[(*batch_idx, pl.dslice(start_k, block_k), slice(None))]
       o_curr = jax.lax.dot(
           p.astype(v.dtype), v, preferred_element_type=jnp.float32
       )
-      acc_scratch_ref[batch_idx] += o_curr * l_broadcast(l_next_inv_safe)
+      acc_scratch_ref[rows] += o_curr * l_broadcast(l_next_inv_safe)
+
+    return _body
+
+  fast_path = (
+      causal
+      and block_q == block_k_major
+      and ab_tile_ref is None
+      and q_segment_ids_tile_ref is None
+  )
+  if fast_path:
+    # Strictly below-diagonal blocks need no mask; on the diagonal block,
+    # q rows before start_k are fully masked so only [start_k, block_q) run.
+    @pl.when(kv_seq_idx < q_seq_idx)
+    def run_interior():
+      pl.loop(0, block_k_major, step=block_k, unroll=True)(make_body(0, "none"))
+
+    @pl.when(kv_seq_idx == q_seq_idx)
+    def run_diagonal():
+      for start_k in range(0, block_k_major, block_k):
+        make_body(start_k, "diag")(start_k)
+  else:
+
+    @pl.when(should_run)
+    def run():
+      pl.loop(0, block_k_major, step=block_k, unroll=True)(make_body())
 
   @pl.when(kv_seq_idx == (kv_seq_len // block_k_major) - 1)
   def store_output():
@@ -905,7 +972,7 @@ def _flash_attention_dkv_kernel(
       p = p * jnp.tile(
           1 / l, (1, block_k // MIN_BLOCK_SIZE)
       )  # [block_q_major, block_k_major]
-      dv = lax.dot(p.T.astype(do.dtype), do, preferred_element_type=jnp.float32)
+      dv = lax.dot(p.astype(do.dtype).T, do, preferred_element_type=jnp.float32)
       dv_scratch_ref[pl.ds(start_k, block_k), :] += dv.astype(
           dv_scratch_ref.dtype
       )
@@ -923,7 +990,7 @@ def _flash_attention_dkv_kernel(
 
       # ds: [block_q_major, block_k_major]
       # q: [block_q_major, head_dim]
-      dk = lax.dot(ds.T.astype(do.dtype), q, preferred_element_type=jnp.float32)
+      dk = lax.dot(ds.astype(do.dtype).T, q, preferred_element_type=jnp.float32)
       dk_scratch_ref[pl.ds(start_k, block_k), :] += dk.astype(
           dk_scratch_ref.dtype
       )
@@ -990,13 +1057,13 @@ def _flash_attention_bwd_dkv(
 
   def qo_index_map(batch_index, head_index, kv_seq_index, q_seq_index):
     if causal:
-      # If the q block is skipped, stay at the 0th q block.
+      # If the q block is skipped, prefetch the first q block that will run.
       next_q_index = lax.select(
           below_or_on_diag(
               q_seq_index, block_q_major, kv_seq_index, block_k_major
           ),
           q_seq_index,
-          0,
+          lax.min(kv_seq_index * block_k_major // block_q_major, grid[3] - 1),
       )
     else:
       next_q_index = q_seq_index
@@ -1017,8 +1084,7 @@ def _flash_attention_bwd_dkv(
   assert k.ndim == len(kv_spec.block_shape)
   assert v.ndim == len(kv_spec.block_shape)
 
-  def lm_index_map(batch_index, head_index, _, q_seq_index):
-    return (batch_index, head_index, q_seq_index, 0)
+  lm_index_map = qo_index_map
 
   lm_spec = pl.BlockSpec((1, 1, block_q_major, MIN_BLOCK_SIZE), lm_index_map)
   assert lm_spec.block_shape is not None
@@ -1321,7 +1387,7 @@ def _flash_attention_bwd_dq(
   m = jnp.broadcast_to(m[..., None], (*m.shape, MIN_BLOCK_SIZE))
   l = jnp.broadcast_to(l[..., None], (*l.shape, MIN_BLOCK_SIZE))
   # Preprocess contraction for bwd pass
-  di = jnp.broadcast_to(di[..., None], (*di.shape, block_k_major))
+  di = jnp.broadcast_to(di[..., None], (*di.shape, MIN_BLOCK_SIZE))
 
   grid = (
       batch_size,

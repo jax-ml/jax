@@ -408,6 +408,26 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "tpu_flash_attention_test",
+    srcs = [
+        "tpu_flash_attention_test.py",
+    ],
+    enable_backends = ["tpu"],
+    shard_count = 4,
+    tags = [
+        "noasan",
+        "nomsan",
+        "notsan",
+    ],
+    deps = [
+        "//jax/experimental:pallas_tpu_ops",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "tpu_gmm_test",
     srcs = [
         "tpu_gmm_test.py",
