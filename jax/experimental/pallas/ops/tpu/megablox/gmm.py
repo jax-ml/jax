@@ -254,17 +254,6 @@ def make_group_metadata(
   return (group_offsets, group_ids, m_tile_ids), num_tiles
 
 
-def _get_group_size(
-    *, grid_id: jnp.ndarray, group_metadata: GroupMetadata
-) -> jnp.ndarray:
-  """Calculate the number of rows in the current group."""
-  group_offsets, group_ids = group_metadata[:2]
-  group_id = group_ids[grid_id]
-  group_start = group_offsets[group_id]
-  group_end = group_offsets[group_id + 1]
-  return group_end - group_start
-
-
 def _get_store_mask(
     *,
     grid_id: jnp.ndarray,
@@ -633,7 +622,7 @@ def tgmm(
       tm=tm,
       start_group=group_offset[0],
       num_nonzero_groups=num_actual_groups,
-      visit_empty_groups=True,
+      visit_empty_groups=existing_out is None,
   )
 
   def kernel(
@@ -647,9 +636,14 @@ def tgmm(
   ):
     grid_id = pl.program_id(2)
     group_offsets, group_ids, m_tile_ids = group_metadata
-    del group_offsets, group_offset, m_tile_ids
+    del group_offset
 
     group = group_ids[grid_id]
+    group_start = group_offsets[group]
+    group_end = group_offsets[group + 1]
+    m_id = m_tile_ids[grid_id] * tm
+    is_full_tile = jnp.logical_and(m_id >= group_start, m_id + tm <= group_end)
+
     prev_grid_id = jnp.where(grid_id > 0, grid_id - 1, 0)
     prev_group = group_ids[prev_grid_id]
 
@@ -659,44 +653,54 @@ def tgmm(
     def _zero_acc():
       acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
-    # We'll only do computation if our group has a nonzero number of rows in it.
-    dont_skip = (
-        _get_group_size(grid_id=grid_id, group_metadata=group_metadata) > 0
-    )
+    dot_dims = (((0,), (0,)), ((), ()))
 
-    @pl.when(dont_skip)
-    def _do():
-      rhs_mask = _get_store_mask(
-          grid_id=grid_id,
-          group_metadata=group_metadata,
-          tm=tm,
-          tn=tn,
-      )
-      lhs_mask = _get_store_mask(
-          grid_id=grid_id,
-          group_metadata=group_metadata,
-          tm=tm,
-          tn=tk,
-      )
-
-      loaded_lhs = lhs[...]
-      loaded_rhs = rhs[...]
-      loaded_lhs = lax.select(
-          lhs_mask[...],
-          loaded_lhs.astype(jnp.float32),
-          jnp.zeros_like(lhs, jnp.float32),
-      ).swapaxes(0, 1)
-      loaded_rhs = lax.select(
-          rhs_mask[...],
-          loaded_rhs.astype(jnp.float32),
-          jnp.zeros_like(rhs, jnp.float32),
-      )
-
-      acc_scratch[...] += lax.dot(
-          loaded_lhs.astype(input_dtype),
-          loaded_rhs.astype(input_dtype),
+    def _do_full():
+      acc_scratch[...] += lax.dot_general(
+          lhs[...].astype(input_dtype),
+          rhs[...].astype(input_dtype),
           preferred_element_type=jnp.float32,
+          dimension_numbers=dot_dims,
       )
+
+    def _do_partial():
+      iota = lax.broadcasted_iota(jnp.int32, (tm, tk), 0) + m_id
+      lhs_mask = jnp.logical_and(iota >= group_start, iota < group_end)
+      if tk == tn:
+        rhs_mask = lhs_mask
+      else:
+        iota_rhs = lax.broadcasted_iota(jnp.int32, (tm, tn), 0) + m_id
+        rhs_mask = jnp.logical_and(
+            iota_rhs >= group_start, iota_rhs < group_end
+        )
+
+      loaded_lhs = lax.select(
+          lhs_mask,
+          lhs[...].astype(jnp.float32),
+          jnp.zeros_like(lhs, jnp.float32),
+      ).astype(input_dtype)
+      loaded_rhs = lax.select(
+          rhs_mask,
+          rhs[...].astype(jnp.float32),
+          jnp.zeros_like(rhs, jnp.float32),
+      ).astype(input_dtype)
+      acc_scratch[...] += lax.dot_general(
+          loaded_lhs,
+          loaded_rhs,
+          preferred_element_type=jnp.float32,
+          dimension_numbers=dot_dims,
+      )
+
+    if existing_out is not None:
+      lax.cond(is_full_tile, _do_full, _do_partial)
+    else:
+      def _do_not_full():
+        # Only compute if our group has a nonzero number of rows.
+        @pl.when(group_end > group_start)
+        def _():
+          _do_partial()
+
+      lax.cond(is_full_tile, _do_full, _do_not_full)
 
     is_end_of_grid = grid_id == (pl.num_programs(2) - 1)
     next_grid_id = jnp.where(is_end_of_grid, grid_id, grid_id + 1)
@@ -775,7 +779,8 @@ def tgmm(
       ),
       input_output_aliases=input_output_aliases,
       compiler_params=pltpu.CompilerParams(
-              dimension_semantics=("parallel", "arbitrary", "arbitrary")),
+          dimension_semantics=("parallel", "parallel", "arbitrary")
+      ),
       interpret=interpret,
       cost_estimate=cost_estimate,
   )

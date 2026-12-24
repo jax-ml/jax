@@ -87,22 +87,33 @@ def _gmm_bwd(
       transpose_rhs=not transpose_rhs,
       interpret=interpret,
   )
-  grad_rhs = backend.tgmm(
-      lhs.swapaxes(0, 1),
-      grad,
-      group_sizes,
-      rhs.dtype,
-      tiling,
-      group_offset,
-      num_actual_groups,
-      interpret=interpret,
-  )
-
-  # NOTE: If the rhs transposition is fused into the forward pass we need to
-  # return the transpose of the rhs gradient that we calculated above.
-  #
-  # TODO(tgale, enriqueps, apaske): Fuse this transposition into the tgmm.
-  grad_rhs = grad_rhs.swapaxes(1, 2) if transpose_rhs else grad_rhs
+  if transpose_rhs:
+    bwd_tiling = (
+        (tiling[0], tiling[2], tiling[1])
+        if isinstance(tiling, tuple)
+        else tiling
+    )
+    grad_rhs = backend.tgmm(
+        grad.swapaxes(0, 1),
+        lhs,
+        group_sizes,
+        rhs.dtype,
+        bwd_tiling,
+        group_offset,
+        num_actual_groups,
+        interpret=interpret,
+    )
+  else:
+    grad_rhs = backend.tgmm(
+        lhs.swapaxes(0, 1),
+        grad,
+        group_sizes,
+        rhs.dtype,
+        tiling,
+        group_offset,
+        num_actual_groups,
+        interpret=interpret,
+    )
   return grad_lhs, grad_rhs, None, None, grad
 
 
