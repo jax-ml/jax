@@ -188,17 +188,21 @@ class KeyReuseSignature:
         arg._consumed = arg._consumed | sink.mask
         if np.any(sink.mask):
           arg._source_info = source_info_util.current()
+    forwarded_consumed = []
+    for forward in self.forwards:
+      arg_in = args_in[forward.in_idx]
+      arg_out = args_out[forward.out_idx]
+      if (isinstance(arg_in, prng.PRNGKeyArray) and
+          isinstance(arg_out, prng.PRNGKeyArray)):
+        forwarded_consumed.append((arg_out, arg_in._consumed))
     for arg in args_out:
       if isinstance(arg, prng.PRNGKeyArray):
         arg._consumed = True
     for source in self.sources:
       if isinstance(args_out[source.idx], prng.PRNGKeyArray):
         args_out[source.idx]._consumed = ~np.asarray(source.mask)
-    for forward in self.forwards:
-      arg_in = args_in[forward.in_idx]
-      arg_out = args_out[forward.out_idx]
-      if isinstance(arg_in, prng.PRNGKeyArray) and isinstance(arg_out, prng.PRNGKeyArray):
-        arg_out._consumed = arg_in._consumed
+    for arg_out, consumed in forwarded_consumed:
+      arg_out._consumed = consumed
 
 
 class DynamicKeyReuseSignature(NamedTuple):
@@ -298,6 +302,7 @@ key_reuse_signatures[random.random_gamma_p] = KeyReuseSignature(Sink(0))
 # TODO(jakevdp): broadcast should probably consume the input to avoid implicit duplication
 key_reuse_signatures[lax.broadcast_in_dim_p] = KeyReuseSignature(Forward(0, 0))
 key_reuse_signatures[lax.copy_p] = KeyReuseSignature(Forward(0, 0))
+key_reuse_signatures[lax.stop_gradient_p] = KeyReuseSignature(Forward(0, 0))
 key_reuse_signatures[core.stage_p] = KeyReuseSignature(Forward(0, 0))
 key_reuse_signatures[lax.convert_element_type_p] = KeyReuseSignature(Forward(0, 0))
 key_reuse_signatures[lax.reshape_p] = KeyReuseSignature(Forward(0, 0))

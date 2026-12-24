@@ -4576,7 +4576,9 @@ def _tri(dtype: DTypeLike, shape: Shape, offset: DimSize) -> Array:
                                      sharding=None)
 
 def _stop_gradient(x):
-  if dtypes.issubdtype(core.typeof(x).dtype, dtypes.extended):
+  dtype = core.typeof(x).dtype
+  if (isinstance(dtype, dtypes.ExtendedDType) and
+      not hasattr(dtype._rules, 'tangent_dtype')):
     return x
   elif isinstance(x, ad.JVPTracer):
     return _stop_gradient(x.primal)
