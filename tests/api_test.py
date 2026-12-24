@@ -874,6 +874,27 @@ class JitTest(jtu.BufferDonationTestCase):
 
     jit_fun(a)  # doesn't crash
 
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_vjp(self):
+    c, x, y = jnp.array(1.), jnp.array(2.), jnp.array(3.)
+    f = jit(lambda x, y: (x * x + y + c, y), donate_argnums=(0, 1))
+    (_, z), pullback = jax.vjp(f, x, y)
+    self.assertNotDeleted(x)
+    self.assertDeleted(y)
+    self.assertEqual(z, 3.)
+    self.assertAllClose(pullback((1., 1.)), (4., 2.))
+
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_partial_eval(self):
+    f = jit(lambda t, x, y: (x + y, y, x * t), donate_argnums=(1, 2))
+    x, y = jnp.array(2.), jnp.array(3.)
+    def g(t):
+      _, z, xt = f(t, x, y)
+      return xt + z * t
+    transpose = jax.linear_transpose(g, 1.)
+    self.assertDeleted(y)
+    self.assertEqual(transpose(1.)[0], 5.)
+
   def test_jit_reference_dropping(self):
     x = jnp.ones(10)
     f = (lambda x: lambda: x)(x)  # reference to x in f's closure
@@ -6187,7 +6208,8 @@ class APITest(jtu.JaxTestCase):
       fwd_eqn = next(e for e in jaxpr.eqns if e.primitive.name == 'shard_map')
       self.assertLen(fwd_eqn.outvars, 2)
 
-  def test_structured_residuals_input_forwarded_by_jit(self):
+  @parameterized.parameters(False, True)
+  def test_structured_residuals_input_forwarded_by_jit(self, donate):
     # An sres leaf that is a forwarded input shouldn't be returned from the
     # jit fwd call; it's restored from the caller's argument.
     def my_sin_lin(_is_vjp, nzs, x):
@@ -6202,9 +6224,11 @@ class APITest(jtu.JaxTestCase):
                            mlir.lower_fun(lax.sin, multiple_results=False))
     ad_internal.primitive_linearizations[my_sin_p] = my_sin_lin
 
-    f = jax.jit(my_sin_p.bind)
+    c = jnp.array(1.)
+    f = jax.jit(lambda x: my_sin_p.bind(x) + c,
+                donate_argnums=0 if donate else None)
     with config.use_direct_linearize(True):
-      _, f_vjp = jax.vjp(f, 1.0)
+      _, f_vjp = jax.vjp(f, jnp.array(1.))
       x_ct, = f_vjp(1.0)
       self.assertAllClose(x_ct, jnp.cos(1.0))
 

@@ -1667,6 +1667,15 @@ def _pjit_jvp(primals_in, tangents_in,
 ad.primitive_jvps[jit_p] = _pjit_jvp
 
 
+def _clear_forwarded_donations(donated, num_consts, in_fwd_res, in_fwd_sres=()):
+  if not any(donated):
+    return donated
+  saved = {i - num_consts for i in in_fwd_res
+           if i is not None and i >= num_consts}
+  saved.update(i for i in in_fwd_sres if i is not None)
+  return tuple(d and i not in saved for i, d in enumerate(donated))
+
+
 def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings,
                     in_layouts, out_layouts, donated_invars, ctx_mesh, name,
                     keep_unused, inline, compiler_options_kvs):
@@ -1690,8 +1699,11 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
   in_fwd_primal, in_fwd_ures, in_fwd_sres = \
       split_list(in_fwd, [len(primal_out_avals), len(ures_out_avals)])
   assert all(f is None for f in in_fwd_ures)
+  fwd_donated_invars = _clear_forwarded_donations(
+      donated_invars, len(jaxpr.consts), in_fwd_res, in_fwd_sres)
   in_fwd = [
-      fwd if isinstance(os, UnspecifiedValue) and ol is None else None
+      fwd if (fwd is not None and isinstance(os, UnspecifiedValue)
+              and ol is None and not fwd_donated_invars[fwd]) else None
       for os, ol, fwd in zip(out_shardings, out_layouts, in_fwd_primal)
   ] + in_fwd_ures + in_fwd_sres
   del in_fwd_primal, in_fwd_ures, in_fwd_sres
@@ -1748,7 +1760,7 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
                    out_shardings=primal_out_shardings,
                    in_layouts=in_layouts,
                    out_layouts=primal_out_layouts,
-                   donated_invars=donated_invars,
+                   donated_invars=fwd_donated_invars,
                    ctx_mesh=ctx_mesh,
                    name=name,
                    keep_unused=keep_unused,
@@ -1822,8 +1834,11 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   in_fwd: list[int | None] = pe._jaxpr_forwarding(known_jaxpr)
   in_fwd_primal, in_fwd_res_ = split_list(in_fwd, [num_out_primals])
   assert all(f is None for f in in_fwd_res_)
+  known_donated_invars = _clear_forwarded_donations(
+      keep_where(donated_invars, known_ins), len(jaxpr.consts), in_fwd_res)
   in_fwd = [
-      fwd if isinstance(os, UnspecifiedValue) and ol is None else None
+      fwd if (fwd is not None and isinstance(os, UnspecifiedValue)
+              and ol is None and not known_donated_invars[fwd]) else None
       for os, ol, fwd in zip(
           keep_where(out_shardings, known_outs),
           keep_where(out_layouts, known_outs), in_fwd_primal)
@@ -1855,7 +1870,7 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
       out_shardings=known_out_shardings,
       in_layouts=keep_where(in_layouts, known_ins),
       out_layouts=known_out_layouts,
-      donated_invars=keep_where(donated_invars, known_ins),
+      donated_invars=known_donated_invars,
       ctx_mesh=ctx_mesh,
       name=name, keep_unused=keep_unused, inline=inline,
       compiler_options_kvs=compiler_options_kvs)
