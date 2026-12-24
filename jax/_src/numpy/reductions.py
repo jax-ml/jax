@@ -226,7 +226,8 @@ def _reduction_init_val(a: Array, init_val: Any) -> np.ndarray:
 
 def _cast_to_bool(operand: Array) -> Array:
   if dtypes.issubdtype(operand.dtype, np.complexfloating):
-    operand = operand.real
+    # convert_element_type(complex, bool) discards the imaginary part.
+    return lax.ne(operand, lax._const(operand, 0))
   return lax.convert_element_type(operand, np.bool_)
 
 def _cast_to_numeric(operand: Array) -> Array:
