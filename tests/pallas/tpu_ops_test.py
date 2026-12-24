@@ -2679,6 +2679,38 @@ class ConvTest(ptu.PallasTPUTest):
     self.assertArraysEqual(got, jax.lax.mul(x, y, out_dtype=jnp.float32))
     self.assertArraysEqual(got_lit, jax.lax.mul(x, 3.5, out_dtype=jnp.float32))
 
+  def test_bool_minmax_and_dynamic_slice(self):
+    x = (jnp.arange(32 * 128, dtype=jnp.int32).reshape(32, 128) % 3) == 0
+    y = (jnp.arange(32 * 128, dtype=jnp.int32).reshape(32, 128) % 5) < 2
+    v = (jnp.arange(128, dtype=jnp.int32) % 4) == 1
+
+    def kernel(x_ref, y_ref, v_ref, idx_ref, mx_ref, mn_ref, ds_ref, vds_ref):
+      i = idx_ref[0]
+      mx_ref[...] = jnp.maximum(x_ref[...], y_ref[...])
+      mn_ref[...] = jnp.minimum(x_ref[...], y_ref[...])
+      ds_ref[...] = lax.dynamic_slice(x_ref[...], (i, i + 3), (8, 64))
+      vds_ref[...] = lax.dynamic_slice(v_ref[...], (i,), (64,))
+
+    out_shape = (
+        jax.ShapeDtypeStruct((32, 128), jnp.bool_),
+        jax.ShapeDtypeStruct((32, 128), jnp.bool_),
+        jax.ShapeDtypeStruct((8, 64), jnp.bool_),
+        jax.ShapeDtypeStruct((64,), jnp.bool_),
+    )
+    in_specs = (
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    )
+    mx, mn, ds, vds = self.pallas_call(
+        kernel, out_shape=out_shape, in_specs=in_specs)(
+            x, y, v, jnp.array([5], jnp.int32))
+    self.assertArraysEqual(mx, x | y)
+    self.assertArraysEqual(mn, x & y)
+    self.assertArraysEqual(ds, x[5:13, 8:72])
+    self.assertArraysEqual(vds, v[5:69])
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

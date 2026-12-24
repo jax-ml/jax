@@ -282,19 +282,29 @@ def _lower_to_custom_call(
   physical_avals = [jax_core.physical_aval(aval) for aval in ctx.avals_in]
   physical_out_avals = [jax_core.physical_aval(aval) for aval in ctx.avals_out]
   ctx = ctx.replace(avals_in=physical_avals, avals_out=physical_out_avals)
+  use_direct_bool = (
+      lowering.get_bool_memref_type(kernel_type, ctx.is_forward_compat())
+      == lowering.INT8_BOOL_MEMREF_TYPE
+  )
+  if use_direct_bool:
+    for aval in (*physical_avals, *physical_out_avals):
+      if (isinstance(aval, state_types.AbstractLinVal)
+          and dtypes.issubdtype(aval.dtype, dtypes.bool_)):
+        raise NotImplementedError
+    kernel_in_avals = physical_avals
+    kernel_out_avals = physical_out_avals
+  else:
+    # Booleans are loaded into the kernel as integers.
+    def _maybe_cast_inputs(*args):
+      return [_jax_value_to_mosaic_value(x) for x in args]
 
-  # Booleans are loaded into the kernel as integers.
-  def _maybe_cast_inputs(*args):
-    args = [_jax_value_to_mosaic_value(x) for x in args]
-    return args
-
-  kernel_in_avals = [_jaxpr_kernel_aval_to_mosaic(x) for x in physical_avals]
-  kernel_out_avals = [
-      _jaxpr_kernel_aval_to_mosaic(x) for x in physical_out_avals
-  ]
-  cast_ctx = ctx.replace(avals_out=kernel_in_avals)
-  with xla_metadata.clear_xla_metadata():
-    in_nodes = mlir.lower_fun(_maybe_cast_inputs)(cast_ctx, *in_nodes)
+    kernel_in_avals = [_jaxpr_kernel_aval_to_mosaic(x) for x in physical_avals]
+    kernel_out_avals = [
+        _jaxpr_kernel_aval_to_mosaic(x) for x in physical_out_avals
+    ]
+    cast_ctx = ctx.replace(avals_out=kernel_in_avals)
+    with xla_metadata.clear_xla_metadata():
+      in_nodes = mlir.lower_fun(_maybe_cast_inputs)(cast_ctx, *in_nodes)
 
   # Dynamic grid bounds have to go at the front.
   dynamic_grid_args, args = (
@@ -365,6 +375,8 @@ def _lower_to_custom_call(
       tiling=_resolve_tiling(mosaic_params, kernel_type),
       opt_level=mosaic_params.opt_level,
   )
+  if use_direct_bool:
+    return out_nodes
   _maybe_cast_to_bool = (
       lambda x, aval: x.astype(dtypes.bool_)
       if aval.dtype == dtypes.bool_
@@ -737,6 +749,17 @@ def mpmd_map_tpu_lowering_rule(
           " TensorCore and SparseCore mpmd_map."
       )
 
+  match [*core_types]:
+    case [kernel_type]:
+      pass
+    case _:
+      # Use a stub ``kernel_type`` if we are lowering multiple kernels.
+      # This will hopefully cause a runtime error if ``kernel_type`` is ever
+      # accessed.
+      kernel_type = None
+  bool_memref_type = lowering.get_bool_memref_type(
+      kernel_type, ctx.is_forward_compat())
+
   with (
       mlir_ctx,
       ir.Location.unknown(mlir_ctx),
@@ -775,6 +798,7 @@ def mpmd_map_tpu_lowering_rule(
             num_scratch=num_scratch,
             needs_layout_passes=mosaic_params.needs_layout_passes,
             fuse_transposed_lhs_in_matmul=mosaic_params.fuse_transposed_lhs_in_matmul,
+            bool_memref_type=bool_memref_type,
         )
 
   if debug:
@@ -785,15 +809,6 @@ def mpmd_map_tpu_lowering_rule(
 
   if name is None:
     name = "_".join(jaxpr.debug_info.func_name for jaxpr in jaxprs)
-
-  match [*core_types]:
-    case [kernel_type]:
-      pass
-    case _:
-      # Use a stub ``kernel_type`` if we are lowering multiple kernels.
-      # This will hopefully cause a runtime error if ``kernel_type`` is ever
-      # accessed.
-      kernel_type = None
 
   def _maybe_expand_scalar_input(is_scalar, in_node, aval):
     if is_scalar:
