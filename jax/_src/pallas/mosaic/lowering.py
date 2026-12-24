@@ -108,6 +108,17 @@ SEMAPHORE = tpu_core.MemorySpace.SEMAPHORE
 ANY = pallas_core.MemorySpace.ANY
 # Booleans are stored as the following type in memrefs.
 BOOL_MEMREF_TYPE = np.dtype('int32')
+INT8_BOOL_MEMREF_TYPE = np.dtype('int8')
+
+
+def get_bool_memref_type(
+    kernel_type: tpu_core.CoreType | None, forward_compatible: bool
+) -> np.dtype:
+  if (kernel_type is tpu_core.CoreType.TC and not forward_compatible
+      and is_libtpu_at_least("0.0.56") and tpu_info.is_tpu_device()
+      and tpu_info.get_tpu_info().generation >= 6):
+    return INT8_BOOL_MEMREF_TYPE
+  return BOOL_MEMREF_TYPE
 
 type ShapedAbstractValue = pallas_utils.ShapedAbstractValue
 
@@ -229,6 +240,7 @@ class LoweringContext:
   fuse_transposed_lhs_in_matmul: bool = False
   core_axis_names: tuple[Hashable, ...] = ()
   ir_version: int | None = None
+  bool_memref_type: np.dtype = BOOL_MEMREF_TYPE
 
   replace = dataclasses.replace
 
@@ -324,6 +336,7 @@ class PipelinedLoweringContext(LoweringContext):
       lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
       dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
       ir_version: int | None = None,
+      bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
   ):
     arg_block_shapes = [
         *mgm.scalar_prefetch_block_shapes,
@@ -358,6 +371,7 @@ class PipelinedLoweringContext(LoweringContext):
         dynamic_shape_env=dynamic_shape_env,
         core_axis_names=core_axis_names,
         ir_version=ir_version,
+        bool_memref_type=bool_memref_type,
     )
 
 
@@ -378,6 +392,7 @@ class UnpipelinedLoweringContext(LoweringContext):
       mesh_indices: Sequence[ir.Value] = (),
       fuse_transposed_lhs_in_matmul: bool = False,
       ir_version: int | None = None,
+      bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
   ):
     mesh_size = tuple(mesh_shape[i][1] for i in range(len(mesh_shape)))
     mesh_names = tuple(mesh_shape[i][0] for i in range(len(mesh_shape)))
@@ -410,6 +425,7 @@ class UnpipelinedLoweringContext(LoweringContext):
         lowering_cache=lowering_cache,
         core_axis_names=mesh_names,
         ir_version=ir_version,
+        bool_memref_type=bool_memref_type,
     )
 
 
@@ -438,6 +454,7 @@ class PallasLoweringCacheKey:
   core_axis_names: tuple[Hashable, ...] = ()
   jax_mesh_context: pallas_utils.MeshInfo | None = None
   dynamic_shape_env: frozenset[tuple[shape_poly._DimExpr, Any]] | None = None
+  bool_memref_type: np.dtype = BOOL_MEMREF_TYPE
 
 
 class UncacheablePrimitiveError(Exception):
@@ -540,6 +557,10 @@ class LoweringRuleContext:
   def is_libtpu_at_least(self, version_str: str) -> bool:
     return is_libtpu_at_least(version_str)
 
+  @property
+  def bool_memref_type(self) -> np.dtype:
+    return self.lowering_context.bool_memref_type
+
   def aval_to_ir_type(
       self,
       aval,
@@ -557,6 +578,7 @@ class LoweringRuleContext:
         is_kernel_boundary=is_kernel_boundary,
         allow_extended_types=allow_extended_types,
         kernel_type=self.lowering_context.kernel_type,
+        bool_memref_type=self.lowering_context.bool_memref_type,
     )
 
 
@@ -583,7 +605,8 @@ def _memory_space_to_mosaic_attribute(
 
 
 def _dtype_to_ir_type(dtype: DTypeLike,
-                      is_kernel_boundary: bool = False) -> ir.Type:
+                      is_kernel_boundary: bool = False,
+                      bool_memref_type: np.dtype = BOOL_MEMREF_TYPE) -> ir.Type:
   if jnp.issubdtype(dtype, pallas_core.semaphore_dtype):
     if jnp.issubdtype(dtype, tpu_core.dma_semaphore):
       return ir.Type.parse("!tpu.dma_semaphore")
@@ -596,7 +619,7 @@ def _dtype_to_ir_type(dtype: DTypeLike,
   if jnp.issubdtype(dtype, dtypes.extended):
     raise NotImplementedError(f"Extended dtype {dtype} is unsupported.")
   if is_kernel_boundary and jnp.issubdtype(dtype, jnp.bool):
-    dtype = BOOL_MEMREF_TYPE
+    dtype = bool_memref_type
   # TODO(justinfu): Remove after mosaic supports unsigned types.
   # This conversion makes mosaic interpret all unsigned types as signed types.
   type = mlir.dtype_to_ir_type(jnp.dtype(dtype))
@@ -615,6 +638,7 @@ def aval_to_ir_type(
     is_kernel_boundary: bool = False,
     allow_extended_types: bool = True,
     kernel_type: tpu_core.CoreType,
+    bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
 ):
   if isinstance(aval, pallas_core.AbstractRefUnion):
     raise NotImplementedError(
@@ -638,6 +662,7 @@ def aval_to_ir_type(
         is_kernel_boundary=is_kernel_boundary,
         allow_extended_types=False,
         kernel_type=kernel_type,
+        bool_memref_type=bool_memref_type,
     )
   if isinstance(aval, tpu_core.AbstractSemaphore):
     if aval.sem_type is tpu_core.SemaphoreType.DMA:
@@ -658,18 +683,22 @@ def aval_to_ir_type(
     memspace = _memory_space_to_mosaic_attribute(memory_space, kernel_type)
     shape = dynamic_shape_replacement_fn(shape)
     return ir.MemRefType.get(shape,
-      _dtype_to_ir_type(aval.dtype, is_kernel_boundary=True),
+      _dtype_to_ir_type(
+          aval.dtype, is_kernel_boundary=True, bool_memref_type=bool_memref_type),
       memory_space=memspace)
   if isinstance(aval, jax_core.ShapedArray):
     if shape is None:
       shape = aval.shape
     if not shape:
       return _dtype_to_ir_type(
-          aval.dtype, is_kernel_boundary=is_kernel_boundary)
+          aval.dtype, is_kernel_boundary=is_kernel_boundary,
+          bool_memref_type=bool_memref_type)
     shape = dynamic_shape_replacement_fn(shape)
     return ir.VectorType.get(
         dynamic_shape_replacement_fn(shape),
-        _dtype_to_ir_type(aval.dtype, is_kernel_boundary=is_kernel_boundary))
+        _dtype_to_ir_type(
+            aval.dtype, is_kernel_boundary=is_kernel_boundary,
+            bool_memref_type=bool_memref_type))
   raise NotImplementedError(aval)
 
 
@@ -817,6 +846,7 @@ class MosaicGridMapping:
       mesh: mesh_lib.Mesh | None,
       dynamic_shape_replacement_fn: DynamicShapeReplacementFn,
       kernel_type: tpu_core.CoreType,
+      bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
   ):
     self.grid = grid_mapping.grid
     self.grid_names = grid_mapping.grid_names
@@ -852,7 +882,8 @@ class MosaicGridMapping:
     )
 
     _get_arg_type = functools.partial(
-        aval_to_ir_type, dynamic_shape_replacement_fn, kernel_type=kernel_type
+        aval_to_ir_type, dynamic_shape_replacement_fn, kernel_type=kernel_type,
+        bool_memref_type=bool_memref_type,
     )
 
     in_avals = [
@@ -989,6 +1020,7 @@ def _check_block_mappings(
     lowering_context: mlir.LoweringRuleContext,
     debug_info: jax_core.DebugInfo,
     kernel_type: tpu_core.CoreType,
+    bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
 ) -> None:
   del lowering_context  # originally needed for forward compat
   for bm in block_mappings:
@@ -1051,7 +1083,7 @@ def _check_block_mappings(
       bs1, as1 = 1, 1
 
     if bm.array_aval.dtype == jnp.bool_:
-      bitwidth = dtypes.itemsize_bits(BOOL_MEMREF_TYPE)
+      bitwidth = dtypes.itemsize_bits(bool_memref_type)
     else:
       bitwidth = dtypes.itemsize_bits(physical_dtype)
     packing = 32 // bitwidth
@@ -1106,8 +1138,8 @@ def _check_block_mappings(
             " shape, or 2) the first (and only) dimension of the block shape"
             f" is a multiple of {chunk_size}, or 3) the first (and only)"
             " dimension of the block shape is a power of 2 and at least the"
-            f" tiling size ({min_tiling} = 128 * (32 //"
-            f" {dtypes.itemsize_bits(physical_dtype)})) of the array shape. "
+            f" tiling size ({min_tiling} = 128 * (32 // {bitwidth})) of the"
+            " array shape. "
             + err_details()
         )
 
@@ -1180,8 +1212,11 @@ def lower_jaxpr_into_pipelined_module(
     dynamic_shape_replacement_fn = lambda x: x
 
   # Verify that we have legal block mappings to catch errors early.
+  forward_compatible = lowering_context.is_forward_compat()
+  bool_memref_type = get_bool_memref_type(kernel_type, forward_compatible)
   _check_block_mappings(
-      grid_mapping.block_mappings, lowering_context, debug_info, kernel_type
+      grid_mapping.block_mappings, lowering_context, debug_info, kernel_type,
+      bool_memref_type,
   )
 
   mosaic_grid_mapping = MosaicGridMapping(
@@ -1191,6 +1226,7 @@ def lower_jaxpr_into_pipelined_module(
       mesh,
       dynamic_shape_replacement_fn,
       kernel_type,
+      bool_memref_type,
   )
   mosaic_grid_mapping.maybe_compress_grid()
   num_grid = len(mosaic_grid_mapping.grid_types)
@@ -1215,13 +1251,14 @@ def lower_jaxpr_into_pipelined_module(
         mosaic_grid_mapping,
         jaxpr_indices,
         kernel_type=kernel_type,
-        forward_compatible=lowering_context.is_forward_compat(),
+        forward_compatible=forward_compatible,
         backend=backend,
         dynamic_shape_replacement_fn=dynamic_shape_replacement_fn,
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
         dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
         ir_version=ir_version,
+        bool_memref_type=bool_memref_type,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1277,12 +1314,13 @@ def lower_jaxpr_into_pipelined_module(
             name=func_name,
             mosaic_grid_mapping=mosaic_grid_mapping,
             kernel_type=kernel_type,
-            forward_compatible=lowering_context.is_forward_compat(),
+            forward_compatible=forward_compatible,
             dynamic_shape_replacement_fn=dynamic_shape_replacement_fn,
             backend=backend,
             lowering_cache=cache,
             dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
             ir_version=ir_version,
+            bool_memref_type=bool_memref_type,
         )
       assert mlir_func.verify(), mlir_func
       block_shape = list(pallas_core._get_block_shape(bm.block_shape))
@@ -1801,6 +1839,7 @@ def lower_jaxpr_into_unpipelined_module(
     num_scratch: int,
     needs_layout_passes: bool = False,
     fuse_transposed_lhs_in_matmul: bool = False,
+    bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
 ) -> None:
   if pallas_mesh is None:
     raise ValueError("Mesh must be provided.")
@@ -1824,7 +1863,9 @@ def lower_jaxpr_into_unpipelined_module(
   mesh_index_types = [jax_core.ShapedArray((), jnp.int32)] * len(mesh_shape)
   arg_jax_types = [*mesh_index_types, *[v.aval for v in jaxpr.invars]]
   arg_mlir_types = [
-      aval_to_ir_type(lambda x: x, v, kernel_type=pallas_mesh.core_type)
+      aval_to_ir_type(
+          lambda x: x, v, kernel_type=pallas_mesh.core_type,
+          bool_memref_type=bool_memref_type)
       for v in arg_jax_types
   ]
 
@@ -1841,6 +1882,7 @@ def lower_jaxpr_into_unpipelined_module(
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
         ir_version=ir_version,
+        bool_memref_type=bool_memref_type,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1922,6 +1964,7 @@ def lower_jaxpr_to_transform_func(
     lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
     dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
     ir_version: int | None = None,
+    bool_memref_type: np.dtype = BOOL_MEMREF_TYPE,
 ) -> func.FuncOp:
   num_grid = len(mosaic_grid_mapping.grid_types)
   arg_types = [
@@ -1954,6 +1997,7 @@ def lower_jaxpr_to_transform_func(
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
         ir_version=ir_version,
+        bool_memref_type=bool_memref_type,
     )
     out = jaxpr_subcomp(lowering_context, jaxpr, *jaxpr_indices,
                         *scalar_prefetch)
@@ -2209,6 +2253,7 @@ def jaxpr_subcomp(
                   if ctx.dynamic_shape_env is not None
                   else None
               ),
+              bool_memref_type=ctx.bool_memref_type,
           )
           cache_entry = ctx.lowering_cache.get(cache_key, None)
 
@@ -2563,7 +2608,7 @@ def _reshape_memref(
   ref_ty = ir.MemRefType(ref.type)
   target_ref_ty = ir.MemRefType.get(
       reshaper.shape,
-      _dtype_to_ir_type(ref_aval.dtype),
+      ref_ty.element_type,
       memory_space=ref_ty.memory_space,
   )
   return (
@@ -2902,7 +2947,8 @@ def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
               physical_out_shape
           ),
           _dtype_to_ir_type(physical_out_dtype,
-                            is_kernel_boundary=True))
+                            is_kernel_boundary=True,
+                            bool_memref_type=ctx.bool_memref_type))
       load_val = vector.shape_cast(vec_type, load_val)
     else:
       load_val = vector.extract(load_val, [], [0] * len(load_aval.shape))
@@ -2977,19 +3023,21 @@ def _maybe_cast_load_to_bool(
   """
   if out_aval.dtype != jnp.bool_:
     return val
-  load_scalar_type = _dtype_to_ir_type(BOOL_MEMREF_TYPE)
   pred = _cmpsi_lowering_types[lax.ne_p]
   predicate = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), pred)
-  const_zero = ir.IntegerAttr.get(load_scalar_type, 0)
   if out_aval.shape:  # Vector case.
     load_vector_type = ctx.aval_to_ir_type(out_aval, is_kernel_boundary=True)
+    const_zero = ir.IntegerAttr.get(load_vector_type.element_type, 0)
     vector_zeros = arith.constant(
         load_vector_type,
         ir.DenseElementsAttr.get_splat(load_vector_type, const_zero)
     )
     return arith.cmpi(predicate, val, vector_zeros)
   else:  # Scalar case.
-    const_zero = arith.constant(load_scalar_type, const_zero)
+    i32 = ir.IntegerType.get_signless(32)
+    if val.type != i32:
+      val = arith.extui(i32, val)
+    const_zero = arith.constant(i32, ir.IntegerAttr.get(i32, 0))
     return arith.cmpi(predicate, val, const_zero)
 
 
@@ -3000,6 +3048,9 @@ def _maybe_cast_store_to_memref_type(
   if expected_aval.dtype != jnp.bool_:
     return val
   int_out_type = ctx.aval_to_ir_type(expected_aval, is_kernel_boundary=True)
+  i32 = ir.IntegerType.get_signless(32)
+  if not expected_aval.shape and int_out_type != i32:
+    return arith.trunci(int_out_type, arith.extui(i32, val))
   return arith.extui(int_out_type, val)
 
 
@@ -3088,7 +3139,8 @@ def _masked_swap_lowering_rule(
   )
   mem_aval_vec_type = ir.VectorType.get(
       ctx.lowering_context.dynamic_shape_replacement_fn(mem_aval.shape),
-      _dtype_to_ir_type(mem_aval.dtype, is_kernel_boundary=True)
+      _dtype_to_ir_type(mem_aval.dtype, is_kernel_boundary=True,
+                        bool_memref_type=ctx.bool_memref_type)
   )
   if need_stride:
     result = tpu.strided_load(mem_aval_vec_type, ref, starts, strides)
@@ -3101,11 +3153,13 @@ def _masked_swap_lowering_rule(
     # We are slicing a scalar so provided dummy 1 indices
     result_vec_type = ir.VectorType.get(
         ctx.lowering_context.dynamic_shape_replacement_fn(aval_out.shape),
-      _dtype_to_ir_type(aval_out.dtype, is_kernel_boundary=True))
+        _dtype_to_ir_type(aval_out.dtype, is_kernel_boundary=True,
+                          bool_memref_type=ctx.bool_memref_type))
     result = vector.shape_cast(result_vec_type, result)
     val_vec_type = ir.VectorType.get(
         ctx.lowering_context.dynamic_shape_replacement_fn(mem_aval.shape),
-      _dtype_to_ir_type(mem_aval.dtype, is_kernel_boundary=True))
+        _dtype_to_ir_type(mem_aval.dtype, is_kernel_boundary=True,
+                          bool_memref_type=ctx.bool_memref_type))
     val = vector.shape_cast(val_vec_type, val)
     if mask is not None:
       mask_vec_type = ir.VectorType.get(
@@ -4090,6 +4144,8 @@ def _max_lowering_rule(ctx: LoweringRuleContext, x, y):
     return arith.maxui(x, y)
   elif jnp.issubdtype(aval_out.dtype, jnp.floating):
     return arith.maximumf(x, y)
+  elif aval_out.dtype == jnp.bool_:
+    return arith.ori(x, y)
   raise NotImplementedError(aval_out.dtype)
 
 
@@ -4112,6 +4168,8 @@ def _min_lowering_rule(ctx: LoweringRuleContext, x, y):
     return arith.minui(x, y)
   elif jnp.issubdtype(aval_out.dtype, jnp.floating):
     return arith.minimumf(x, y)
+  elif aval_out.dtype == jnp.bool_:
+    return arith.andi(x, y)
   raise NotImplementedError(aval_out.dtype)
 
 def _reduce_index_helper(
@@ -5544,6 +5602,9 @@ def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
   if not dims:
     return x
 
+  supports_i8_bool = (
+      not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.56"))
+
   def _rev(val):
     rank = val.ndim
     for axis in dims:
@@ -5555,13 +5616,16 @@ def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
       return val
 
     is_bool = val.dtype == jnp.bool_
-    bitwidth = 32 if is_bool else dtypes.itemsize_bits(val.dtype)
+    info = tpu_info.get_tpu_info()
+    tpu_gen, lanes = info.generation, info.num_lanes
+    bool_dtype = jnp.int8 if supports_i8_bool and tpu_gen >= 6 else jnp.int32
+    bitwidth = (
+        dtypes.itemsize_bits(bool_dtype) if is_bool
+        else dtypes.itemsize_bits(val.dtype))
     if bitwidth not in (8, 16, 32):
       raise NotImplementedError(
           "lax.rev on Mosaic TPU only supports bool and 8-, 16-, or 32-bit"
           f" types, got {val.dtype}")
-    info = tpu_info.get_tpu_info()
-    tpu_gen, lanes = info.generation, info.num_lanes
     lane_min_gen = (
         6 if bitwidth == 16 else (5 if rank == 1 and bitwidth == 8 else 4))
     sublane_min_gen = 5 if bitwidth == 32 else 6
@@ -5605,7 +5669,7 @@ def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
         return lax.slice_in_dim(arr, 0, axis_size, axis=axis)
 
     if is_bool:
-      val = val.astype(jnp.int32)
+      val = val.astype(bool_dtype)
     if rank == 1:
       axis_size, = shape
       if axis_size > lanes and tpu_gen >= sublane_min_gen:
@@ -5638,14 +5702,62 @@ def _slice_lowering_rule(
   )
 
 
+def _cumred_lowering_rule(
+    ctx: LoweringRuleContext, x, *, axis: int, reverse: bool, combine,
+    allow_bool: bool = False,
+):
+  (x_aval,) = ctx.avals_in
+  supports_1d_and_bool = (
+      not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.56"))
+  is_bool = x_aval.dtype == jnp.bool_
+  if ((is_bool and not (allow_bool and supports_1d_and_bool))
+      or (not is_bool and x_aval.dtype not in (
+          jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32))):
+    raise NotImplementedError(
+        f"Cumulative reduction does not support {x_aval.dtype} operands")
+  n = x_aval.shape[axis]
+  if not isinstance(n, int):
+    raise NotImplementedError(
+        "Cumulative reduction does not support dynamic axis size")
+  if n <= 1:
+    return x
+
+  def _roll(arr, amount):
+    if arr.ndim == 1 and not supports_1d_and_bool:
+      return tpu_primitives.roll(arr[None], amount, 1)[0]
+    return tpu_primitives.roll(arr, amount, axis)
+
+  def _scan(cur):
+    idx = lax.broadcasted_iota(jnp.int32, cur.shape, axis)
+    for bit in range((n - 1).bit_length()):
+      shift = 1 << bit
+      if reverse:
+        cur = jnp.where(
+            idx < n - shift, combine(cur, _roll(cur, n - shift)), cur)
+      else:
+        cur = jnp.where(idx >= shift, combine(_roll(cur, shift), cur), cur)
+    return cur
+
+  return lower_fun(_scan)(ctx, x)
+register_lowering_rule(lax.cumsum_p)(
+    functools.partial(_cumred_lowering_rule, combine=lax.add))
+register_lowering_rule(lax.cummax_p)(
+    functools.partial(_cumred_lowering_rule, combine=lax.max, allow_bool=True))
+register_lowering_rule(lax.cummin_p)(
+    functools.partial(_cumred_lowering_rule, combine=lax.min, allow_bool=True))
+
+
 @register_lowering_rule(lax.dynamic_slice_p)
 def _dynamic_slice_lowering_rule(
     ctx: LoweringRuleContext, x, *start_indices, slice_sizes
 ):
   x_aval, *start_avals = ctx.avals_in
+  supports_1d_and_bool = (
+      not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.56"))
   if (
-      x_aval.dtype == jnp.bool_ or
-      dtypes.itemsize_bits(x_aval.dtype) not in (4, 8, 16, 32)
+      (x_aval.dtype == jnp.bool_ and not supports_1d_and_bool)
+      or (x_aval.dtype != jnp.bool_
+          and dtypes.itemsize_bits(x_aval.dtype) not in (4, 8, 16, 32))
   ):
     raise NotImplementedError(
         f"dynamic_slice does not support {x_aval.dtype} operands"
@@ -5660,7 +5772,7 @@ def _dynamic_slice_lowering_rule(
     for axis, (s, d, size) in enumerate(zip(starts, x.shape, slice_sizes)):
       if size != d:
         s = lax.clamp(s.dtype.type(0), s, s.dtype.type(d - size))
-        if x.ndim == 1:
+        if x.ndim == 1 and not supports_1d_and_bool:
           x = tpu_primitives.roll(x[None], d - s, 1)[0]
         else:
           x = tpu_primitives.roll(x, d - s, axis)
@@ -6901,7 +7013,11 @@ def _pad_lowering_rule(ctx: LoweringRuleContext, *args, **kwargs):
       if isinstance(padding_value, ir.Value):
         pad = vector.broadcast(pad_vec_type, padding_value)
       else:
-        scalar_attr = ir.FloatAttr.get(operand.type.element_type, padding_value)
+        elem_type = operand.type.element_type
+        scalar_attr = (
+            ir.IntegerAttr.get(elem_type, int(padding_value))
+            if isinstance(elem_type, ir.IntegerType)
+            else ir.FloatAttr.get(elem_type, padding_value))
         pad = arith.constant(
             pad_vec_type,
             ir.DenseElementsAttr.get_splat(pad_vec_type, scalar_attr),
