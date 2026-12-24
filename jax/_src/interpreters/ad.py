@@ -177,10 +177,11 @@ def _linearize_jaxpr(
   with core.set_current_trace(lin_trace, check_leaks=True):
     ans = core.eval_jaxpr(jaxpr, jaxpr.consts, *tracers)
     out_primals, out_tangents = unzip2(map(lin_trace.to_primal_tangent_pair, ans))
-    out_tangents = [instantiate_zeros(t) if inst else t
-                    for t, inst in zip(out_tangents, instantiate)]
     structured_residuals = lin_trace.structured_residuals
     del lin_trace, ans, new_arg, tracers
+  with core.set_current_trace(tangent_trace):
+    out_tangents = [instantiate_zeros(t) if inst else t
+                    for t, inst in zip(out_tangents, instantiate)]
 
   # pe._check_no_returned_refs(debug_info, out_tangents)
   nzs_out = [type(t) is not Zero for t in out_tangents]
