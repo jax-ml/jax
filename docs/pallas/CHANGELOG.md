@@ -19,11 +19,31 @@ Remember to align the itemized text with the first line of an item within a list
     {func}`jax.pallas.kernel` instead.
   * Removed the previously deprecated `jax.experimental.pallas.reciprocal`.
     Use {func}`jax.pallas.tpu.reciprocal` instead.
-
+  * Passing a non-`None` `device_id_type` to {func}`jax.pallas.semaphore_signal`,
+    {func}`jax.pallas.tpu.make_async_remote_copy`, or
+    {func}`jax.pallas.mosaic_gpu.remote_ref` now raises a `ValueError` instead of
+    a deprecation warning (deprecated in JAX v0.12.0).
 * Deprecations
 
   * {func}`jax.pallas.select_ref` is deprecated; use {func}`jax.lax.cond` or
     {func}`jax.lax.switch` instead.
+
+### TPU
+
+* Removals
+
+  * Removed the previously deprecated `jax.pallas.tpu_sc.bitcast` (deprecated in
+    JAX v0.12.0). Use `jax.pallas.tpu.bitcast(x, dtype, dim=-1)` instead.
+  * Removed the previously deprecated `jax.pallas.tpu.BufferType.MANUAL`
+    (deprecated in JAX v0.12.0).
+
+### Mosaic GPU
+
+* Removals
+
+  * Using {func}`jax.pallas.program_id` in Mosaic GPU kernels now raises a
+    `ValueError` instead of a deprecation warning (deprecated in JAX v0.11.2).
+    Use {func}`jax.lax.axis_index` instead.
 
 ## Released with JAX 0.12.2 (December 21, 2026)
 

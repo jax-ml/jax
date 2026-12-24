@@ -1627,12 +1627,6 @@ class VectorSubcoreTest(PallasSCTest):
     self.skip_if_tc_tiling(
         "Fails due to incorrectly inferred tiling in tpu.memref_squeeze"
     )
-    self.enter_context(
-        jtu.ignore_warning(
-            category=DeprecationWarning,
-            message="plsc.bitcast is deprecated",
-        )
-    )
     new_shape = (
         self.num_lanes * jnp.dtype(dtype).itemsize // jnp.dtype(new_dtype).itemsize,
     )

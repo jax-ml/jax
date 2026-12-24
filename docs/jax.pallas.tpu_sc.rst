@@ -21,7 +21,6 @@ Functions
 .. autosummary::
    :toctree: _autosummary
 
-   bitcast
    pack
    parallel_loop
    sort_key_val

@@ -265,25 +265,11 @@ def _spec_has_trivial_windowing(spec, grid, full_shape):
   return True
 
 
-class _BufferTypeMeta(enum.EnumMeta):
-
-  def __getattribute__(cls, name: str):
-    if name == "MANUAL":
-      deprecations.warn(
-          "jax-pallas-buffertype-manual",
-          "BufferType.MANUAL is deprecated and will be removed in a future"
-          " release.",
-          stacklevel=2,
-      )
-    return super().__getattribute__(name)
-
-
-class BufferType(enum.Enum, metaclass=_BufferTypeMeta):
+class BufferType(enum.Enum):
   """Buffer type for the arguments to an emitted pipeline."""
   INPUT = 1
   OUTPUT = 2
   INPUT_OUTPUT = 3
-  MANUAL = 4
 
   @property
   def is_input(self):
@@ -382,10 +368,6 @@ class BufferedRefBase:
   @property
   def is_input_output(self):
     return self.buffer_type == BufferType.INPUT_OUTPUT
-
-  @property
-  def is_manual(self):
-    return self.buffer_type == BufferType["MANUAL"]
 
   @property
   def is_trivial_windowing(self) -> bool:

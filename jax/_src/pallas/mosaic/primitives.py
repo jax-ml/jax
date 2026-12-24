@@ -21,7 +21,6 @@ import logging
 from typing import Any
 
 from jax._src import core as jax_core
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
@@ -885,18 +884,12 @@ def make_async_remote_copy(
         "`device_id` is required for a remote copy. Use `make_async_copy` for"
         " a local one."
     )
+  # TODO(jakevdp): remove device_id_type argument for JAX v0.14.
   if device_id_type is not None:
-    deprecations.warn(
-        "jax-pallas-device-id-type",
-        "device_id_type is deprecated and will be removed in a future release.",
-        stacklevel=2,
+    raise ValueError(
+        "device_id_type was deprecated in JAX v0.12.0 and removed in JAX"
+        " v0.13.0."
     )
-  else:
-    device_id_type = primitives.DeviceIdType.MESH
-  if device_id_type == primitives.DeviceIdType.LOGICAL:
-    assert not isinstance(
-        device_id, tuple | dict
-    ), "LOGICAL device_id_type does not support device_id as a tuple or dict."
 
   return AsyncCopyDescriptor(
       src_ref,
@@ -904,7 +897,7 @@ def make_async_remote_copy(
       recv_sem,
       send_sem,
       device_id,
-      device_id_type=device_id_type,
+      device_id_type=primitives.DeviceIdType.MESH,
   )
 
 

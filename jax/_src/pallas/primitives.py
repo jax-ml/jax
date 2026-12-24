@@ -28,7 +28,6 @@ from jax._src import api_util
 from jax._src import config
 from jax._src import core as jax_core
 from jax._src import debugging
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
@@ -919,14 +918,12 @@ def semaphore_signal(
     _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
       `WriteEffect` on the semaphore Ref.
   """
+  # TODO(jakevdp): remove device_id_type argument for JAX v0.14.
   if device_id_type is not None:
-    deprecations.warn(
-        "jax-pallas-device-id-type",
-        "device_id_type is deprecated and will be removed in a future release.",
-        stacklevel=2,
+    raise ValueError(
+        "device_id_type was deprecated in JAX v0.12.0 and removed in JAX"
+        " v0.13.0."
     )
-  else:
-    device_id_type = DeviceIdType.MESH
   ref, transforms = _get_ref_and_transforms(sem_or_view)
   inc = jnp.asarray(inc, dtype=jnp.int32)
   device_id = canonicalize_device_id(device_id)
@@ -935,7 +932,7 @@ def semaphore_signal(
   semaphore_signal_p.bind(
       *flat_args,
       args_tree=args_tree,
-      device_id_type=device_id_type,
+      device_id_type=DeviceIdType.MESH,
       _unsafe_no_write_effect=_unsafe_no_write_effect,
   )
 

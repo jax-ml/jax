@@ -34,7 +34,6 @@ from jax._src import config
 from jax._src import core as jax_core
 from jax._src import custom_derivatives
 from jax._src import debugging
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import flattree as ft
 from jax._src import layout as jax_layout
@@ -1249,15 +1248,11 @@ def lower_jaxpr_to_mosaic_gpu(
 @register_lowering_rule(
     primitives.program_id_p, mgpu.LoweringSemantics.Warpgroup)
 def _program_id_lowering_rule(ctx: LoweringRuleContext, axis):
-  if ctx.module_ctx.program_ids is None:
-    raise NotImplementedError("pl.program_id() is not supported in this context")
-  deprecations.warn(
-      "jax-pallas-mgpu-program-id",
-      "Using pl.program_id in Pallas MGPU is deprecated. Use jax.lax.axis_index"
-      " instead.",
-      stacklevel=2,
+  del ctx, axis
+  raise ValueError(
+      "Using pl.program_id in Pallas MGPU was deprecated in JAX v0.11.2 and"
+      " removed in JAX v0.13.0. Use jax.lax.axis_index instead."
   )
-  return ctx.module_ctx.program_ids[axis]
 
 
 @register_lowering_rule(primitives.multiple_of_p, mgpu.LoweringSemantics.Lane)
