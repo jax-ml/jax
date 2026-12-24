@@ -1395,6 +1395,98 @@ def sparse_meta_layout() -> TMEMLayout:
 
 
 @dataclasses.dataclass(frozen=True)
+class TMEMTransferPlan:
+  """Describes how to transfer an array between registers and TMEM.
+
+  Attributes:
+    instr_shape: The shape of the `tcgen05.ld` / `tcgen05.st` instructions.
+    tmem_cols: The number of TMEM columns accessed by an instruction with num=1.
+    unpacked: Whether every register is spread over multiple TMEM columns.
+    register_order: The position in the register array of every 32-bit register
+      used by the instructions. Has shape [row steps, num, registers per num].
+  """
+
+  instr_shape: str
+  tmem_cols: int
+  unpacked: bool
+  register_order: np.ndarray
+
+
+def plan_tmem_transfer(
+    tmem_layout: TMEMLayout,
+    reg_layout: fa.TiledLayout,
+    shape: tuple[int, int],
+    bitwidth: int,
+) -> TMEMTransferPlan | None:
+  """Plans a transfer between registers and TMEM, in either direction.
+
+  Returns `None` if the transfer is not supported.
+  """
+  packing = tmem_layout.vector_length
+  has_default_layout = tmem_layout == tmem_default_layout(packing)
+  is_at_least_16b = bitwidth in {16, 32}
+  columns = shape[1]
+  try:
+    regs_shape = reg_layout.registers_shape(shape)
+  except ValueError:  # The shape is not divisible into tiles.
+    return None
+
+  # Arrange the positions of the vector registers into the order in which they are
+  # transferred. When a row is split across 4 lanes, each lane holds 4 groups of
+  # registers, 8 rows apart. Otherwise, there is only one.
+  vregs = np.arange(math.prod(regs_shape)).reshape(regs_shape)
+  if reg_layout == LAYOUT and has_default_layout and is_at_least_16b:
+    vregs = vregs.T.reshape(4, -1)
+  elif reg_layout == tmem_layout.as_tiled_layout() and packing * bitwidth == 32:
+    vregs = vregs.reshape(1, -1)
+  # TODO(apaszke): Support the case where we have a long vector length in the
+  # FA more generally, not just for 2x32b.
+  # 16-bit types are special, because the instructions can (un)pack them.
+  elif (
+      reg_layout == TMEM_NATIVE_LAYOUT
+      and has_default_layout
+      and ((bitwidth == 16 and packing == 1) or bitwidth == 32)
+  ):
+    vregs = vregs.reshape(1, -1)
+  elif is_at_least_16b and columns % 16 == 0 and packing <= columns // 2 and (
+      reg_layout == fa.WGMMA_LAYOUT
+      and tmem_layout == tmem_half_lane_layout(columns, packing)
+  ):
+    vregs = vregs.T.reshape(2, -1)
+    vregs = np.concatenate(np.split(vregs, 2, axis=1), axis=0)
+  elif is_at_least_16b and columns % 16 == 0 and packing <= 8 and (
+      reg_layout == fa_m64_collective_layout(columns)
+      and tmem_layout == tmem_m64_collective_layout(columns, packing)
+  ):
+    vregs = vregs.reshape(4, -1)
+  else:
+    return None
+
+  # Split vectors into 32-bit registers.
+  regs_per_vreg = reg_layout.vector_length * bitwidth // 32
+  regs = vregs[..., None] * regs_per_vreg + np.arange(regs_per_vreg)
+  elems_per_reg = 32 // bitwidth
+  if regs.shape[0] == 1:
+    instr_shape = "32x32b"
+    regs_per_row = 1
+    register_order = regs.reshape(1, -1, 1)
+  else:
+    # From a single lane perspective a num tile has 2 vectors, 8 rows apart.
+    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
+    # and https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
+    instr_shape = "16x256b" if bitwidth == 32 else "16x128b"
+    regs_per_row = 4 * regs_per_vreg
+    register_order = regs.reshape(2, 2, -1, regs_per_vreg).swapaxes(1, 2)
+    register_order = register_order.reshape(2, -1, 2 * regs_per_vreg)
+  return TMEMTransferPlan(
+      instr_shape,
+      tmem_cols=regs_per_row * elems_per_reg // packing,
+      unpacked=packing != elems_per_reg,
+      register_order=register_order,
+  )
+
+
+@dataclasses.dataclass(frozen=True)
 class TMEMRef:
   address: ir.Value
   shape: tuple[int, int]
@@ -1520,19 +1612,17 @@ class TMEMRef:
       is_signed: bool | None = None,
       reduce: LoadReduceOp | None = None,  # Reduction operator for the minor dimension.
   ) -> fa.FragmentedArray | tuple[fa.FragmentedArray, fa.FragmentedArray]:
-    packing = self.packing
     bitwidth = utils.bitwidth(self.dtype)
-    is_at_least_16b = bitwidth in {16, 32}
     columns = self.shape[1]
     if layout is None:
-      if is_at_least_16b and self.layout == tmem_default_layout(packing):
-        layout = LAYOUT
-      elif is_at_least_16b and packing <= columns // 2 and self.layout == tmem_half_lane_layout(columns, packing):
-        layout = fa.WGMMA_LAYOUT
-      elif is_at_least_16b and columns % 16 == 0 and self.layout == tmem_m64_collective_layout(columns, packing):
-        layout = fa_m64_collective_layout(columns)
-      elif packing * bitwidth == 32:
-        layout = self.layout.as_tiled_layout()
+      # Pick the first register layout this TMEM layout can be loaded into.
+      candidates = [LAYOUT, fa.WGMMA_LAYOUT]
+      if columns % 16 == 0:
+        candidates.append(fa_m64_collective_layout(columns))
+      candidates.append(self.layout.as_tiled_layout())
+      for layout in candidates:
+        if plan_tmem_transfer(self.layout, layout, self.shape, bitwidth):
+          break
       else:
         raise ValueError(f"TMEM layout {self.layout} is not supported")
     if reduce is not None:
@@ -1553,7 +1643,6 @@ class TMEMRef:
       else:
         raise ValueError(f"Unsupported dtype for reduction: {self.dtype}")
 
-    has_default_layout = self.layout == tmem_default_layout(packing)
     regs_shape = layout.registers_shape(self.shape)
     # TODO(olechwierowicz): `sparse_meta_layout()` does not really describe the
     # actual TMEM layout of the result of `async_copy_sparse_smem_to_tmem`.
@@ -1565,85 +1654,26 @@ class TMEMRef:
       raise NotImplementedError("Sparse meta layout loads unsupported.")
     if regs_shape[0] != 1:  # We'll need to issue multiple loads below.
       raise NotImplementedError("Loading multiple row tiles")
-    if (
-        layout == LAYOUT
-        and self.layout == tmem_default_layout(packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError(
-            "Fused load-reduce is not supported for this layout"
-        )
-      reduced_reg = None
-      registers = _load_32xcols(
-          self.address, columns, self.dtype, packing
-      ).T.reshape(regs_shape)
-    elif layout == self.layout.as_tiled_layout() and packing * bitwidth == 32:
-      # TODO(apaszke): We raise NotImplemented here because technically for some
-      # layouts this does make sense. I think only for those where all
-      # dimensions that map to columns map only to columns.
-      if reduce is not None:
-        raise NotImplementedError(
-            "Fused load-reduce is not supported for this layout"
-        )
-      assert len(layout.base_tile_shape) == 2
-      cols = math.prod(regs_shape) * packing
-      flat_registers, reduced_reg = _load_32xcols_native(
-          self.address, cols, self.dtype, packing, packing, reduce=None
-      )
-      assert reduced_reg is None
-      registers = flat_registers.reshape(regs_shape)
-    # TODO(apaszke): Support the case where we have a long vector length in the
-    # FA more generally, not just for 2x32b.
-    # 16-bit types are special, because the store instruction can unpack them.
-    elif layout == TMEM_NATIVE_LAYOUT and has_default_layout and (
-        (bitwidth == 16 and packing == 1)
-        or (bitwidth == 32 and layout.vector_length == 2)
-    ):
-      flat_registers, reduced_reg = _load_32xcols_native(
-          self.address, columns, self.dtype, packing, TMEM_NATIVE_LAYOUT.vector_length, reduce=reduce
-      )
-      registers = flat_registers.reshape(regs_shape)
-    elif (
-        layout == fa.WGMMA_LAYOUT
-        and self.layout == tmem_half_lane_layout(columns, packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError("Fused load-reduce is not supported for this layout")
-      reduced_reg = None
-      # Load half the columns, since they are folded over lanes.
-      raw_registers = _load_32xcols(
-          self.address, columns // 2, self.dtype, packing
-      )
-      assert raw_registers.shape[0] == 4
-      registers = np.concatenate([raw_registers[:2], raw_registers[2:]], axis=1)
-      registers = registers.T.reshape(regs_shape)
-    elif (
-        layout == fa_m64_collective_layout(columns)
-        and self.layout == tmem_m64_collective_layout(columns, packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError("Fused load-reduce is not supported for this layout")
-      reduced_reg = None
-      regs_shape = layout.registers_shape(self.shape)
-      # We take half the columns, because they are split over halves of TMEM.
-      registers = _load_32xcols(
-          self.address, columns // 2, self.dtype, packing
-      ).reshape(regs_shape)
-    else:
+    plan = plan_tmem_transfer(self.layout, layout, self.shape, bitwidth)
+    if plan is None:
       raise ValueError(
           f"Loads from TMEM layout {self.layout} to register layout"
           f" {layout} are not supported"
       )
+    # TODO(apaszke): We raise NotImplemented here because technically for some
+    # layouts this does make sense. I think only for those where all
+    # dimensions that map to columns map only to columns.
+    if reduce is not None and layout != TMEM_NATIVE_LAYOUT:
+      raise NotImplementedError(
+          "Fused load-reduce is not supported for this layout"
+      )
+    registers, reduced_reg = _load_registers(
+        self.address, plan, self.dtype, regs_shape, reduce
+    )
     result = fa.FragmentedArray(
         _registers=registers, _layout=layout, _is_signed=is_signed
     )
     if reduce is None:
-      # The None assignments in the branches let us use the linter to ensure
-      # that we didn't forget to handle reduce in any of the cases.
-      assert reduced_reg is None
       return result
     reduced_layout = layout.reduce((len(layout.base_tile_shape) - 1,))
     assert reduced_layout.vector_length == 1
@@ -1679,47 +1709,15 @@ class TMEMRef:
     # vector dims.
     if self.layout == sparse_meta_layout():
       raise NotImplementedError("Sparse meta layout stores unsupported.")
-    packing = self.packing
-    has_default_layout = self.layout == tmem_default_layout(packing=packing)
-    bitwidth = utils.bitwidth(self.dtype)
-    is_at_least_16b = bitwidth in {16, 32}
-    if value.layout == LAYOUT and has_default_layout and is_at_least_16b:
-      _store_32xcols(
-          self.address, value.registers.T.reshape((4, -1)), packing
-      )
-    elif value.layout == self.layout.as_tiled_layout() and packing * bitwidth == 32:
-      _store_32xcols_native(self.address, value.registers.reshape(-1), packing)
-    # TODO(apaszke): Support the case where we have a long vector length in the
-    # FA more generally, not just for 2x32b.
-    # TODO(apaszke): Support a wider range of layouts when dealing with unpacking.
-    # 16-bit types are special, because the store instruction can unpack them.
-    elif (
-        value.layout == TMEM_NATIVE_LAYOUT
-        and has_default_layout
-        and ((bitwidth == 16 and packing == 1) or bitwidth == 32)
-    ):
-      _store_32xcols_native(self.address, value.registers.reshape(-1), packing)
-    elif (
-        value.layout == fa.WGMMA_LAYOUT
-        and self.layout == tmem_half_lane_layout(self.shape[1], packing=packing)
-        and is_at_least_16b
-    ):
-      registers = value.registers.T.reshape(2, -1)
-      registers = np.concatenate(np.split(registers, 2, axis=1), axis=0)
-      _store_32xcols(self.address, registers, packing)
-    elif (
-        value.layout == fa_m64_collective_layout(self.shape[1])
-        and self.layout == tmem_m64_collective_layout(
-            self.shape[1], packing=packing
-        )
-        and is_at_least_16b
-    ):
-      _store_32xcols(self.address, value.registers.reshape(4, -1), packing)
-    else:
+    plan = plan_tmem_transfer(
+        self.layout, value.layout, self.shape, utils.bitwidth(self.dtype)
+    )
+    if plan is None:
       raise ValueError(
           f"Storing from register layout {value.layout} to TMEM layout"
           f" {self.layout} is not supported"
       )
+    _store_registers(self.address, plan, value.registers)
 
   def _debug_print(self) -> None:
     i32 = ir.IntegerType.get_signless(32)
@@ -1742,219 +1740,64 @@ class TMEMRef:
       utils.debug_print(f"[{{}}, {c}]: {{}}", lane, val, uniform=False)
 
 
-def _transfer_32xcols(
-    base_addr: ir.Value,
-    cols: int,
-    atom_shape: tuple[int, int],
-    tmem_packing: int,
-    reg_packing: int,
-) -> Iterator[tuple[ir.Value, int, int, slice]]:
-  """Generates a sequence of parameters for a given TMEM read or write.
-
-  Arguments:
-    base_addr: The base address of the TMEM region.
-    cols: The number of logical columns to transfer.
-    atom_shape: The logical shape of the tile written by the warp in a single
-      TMEM transfer.
-    tmem_packing: Packing degree in TMEM. When packing is 1, but the data is
-      16-bit, we expect that each transfer actually involves double the number
-      of physical columns.
-    reg_packing: The number of elements that fit in a single 32-bit register.
-  """
+def _transfer_steps(
+    base_addr: ir.Value, plan: TMEMTransferPlan
+) -> Iterator[tuple[ir.Value, int, np.ndarray]]:
+  """Yields the address, num and register order of every instruction."""
   i32 = ir.IntegerType.get_signless(32)
-  atom_rows, atom_cols = atom_shape
-  assert cols % atom_cols == 0
-  total_num = cols // atom_cols
-  regs_per_instr = atom_shape[0] * atom_shape[1] // (utils.WARP_SIZE * reg_packing)
-  assert 32 % atom_rows == 0
-  num_row_steps = 32 // atom_rows
+  num_row_steps, total_num, regs_per_instr = plan.register_order.shape
   # We artificially lower the instr_num compared to its limits, because higher
   # values can lead to register spills..
   max_num = 1 << (total_num.bit_length() - 1)  # power of 2 <= than total_num
   max_num = min(max_num, 32 // regs_per_instr)
-  for lane_step in range(num_row_steps):
-    addr_row = arith.addi(base_addr, utils.c((lane_step * atom_rows) << 16, i32))
+  for row_step, order in enumerate(plan.register_order):
+    row = row_step * (fa.WARP_SIZE // num_row_steps)
+    addr_row = arith.addi(base_addr, utils.c(row << 16, i32))
     num_processed = 0
     instr_num = max_num
     while (remaining := total_num - num_processed) > 0:
       while instr_num > remaining:
         instr_num //= 2
-      num_slice = slice(num_processed, num_processed + instr_num)
-      addr_row_col = arith.addi(
-          addr_row, utils.c(num_processed * atom_cols // tmem_packing, i32)
-      )
-      yield addr_row_col, instr_num, lane_step, num_slice
+      addr = arith.addi(addr_row, utils.c(num_processed * plan.tmem_cols, i32))
+      yield addr, instr_num, order[num_processed : num_processed + instr_num].flat
       num_processed += instr_num
-    assert num_processed == total_num
 
 
-def _store_32xcols(base_addr, vector_regs, tmem_packing) -> None:
+def _store_registers(
+    base_addr: ir.Value, plan: TMEMTransferPlan, vector_regs: np.ndarray
+) -> None:
   i32 = ir.IntegerType.get_signless(32)
-  assert vector_regs.ndim == 2 and vector_regs.shape[0] == 4
-  cols = vector_regs.shape[1] * 8
-
-  reg_packing = 64 // utils.bitwidth(vector_regs.flat[0].type)
-  if reg_packing == 1:
-    store_shape = "16x256b"  # 4 threads * 64 bits per vreg = 256 bits
-    regs = np.empty((4, vector_regs.shape[1], 2), dtype=object)
-    c0 = arith.constant(i32, 0)
-    c1 = arith.constant(i32, 1)
-    for idx, vreg in np.ndenumerate(vector_regs):
-      regs[(*idx, 0)] = llvm.extractelement(vreg, c0)
-      regs[(*idx, 1)] = llvm.extractelement(vreg, c1)
-    regs = regs.reshape(2, 2, vector_regs.shape[1], 2).swapaxes(1, 2)
-    # From a single lane perspective a num tile consists of a 2x2, with the
-    # minor dim traversing columns and major being 8 rows apart.
-    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
-    assert regs.shape[-2:] == (2, 2)
-    assert tmem_packing == 1
-    unpack = False
-  elif reg_packing == 2:
-    store_shape = "16x128b"  # 4 threads * 32 bits per vreg = 128 bits
-    # From a single lane perspective a num tile has 2 registers, 8 rows apart.
-    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
-    regs = vector_regs.reshape(2, 2, vector_regs.shape[1]).swapaxes(1, 2)
-    assert 1 <= tmem_packing <= 2
-    unpack = tmem_packing == 1
-  else:
-    raise NotImplementedError(reg_packing)
-
-  it = _transfer_32xcols(base_addr, cols, (16, 8), tmem_packing, reg_packing)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    regs_slice = regs[lane_step, num_slice].flat
-    _tmem_store(addr_row_col, store_shape, instr_num, regs_slice, unpack)
+  num_i32 = utils.bitwidth(vector_regs.flat[0].type) // 32
+  vec_i32 = ir.VectorType.get((num_i32,), i32)
+  idxs = [arith.constant(i32, i) for i in range(num_i32)]
+  regs = []
+  for vreg in vector_regs.flat:
+    vreg = utils.bitcast(vreg, vec_i32)
+    regs.extend(llvm.extractelement(vreg, i) for i in idxs)
+  for addr, num, order in _transfer_steps(base_addr, plan):
+    _tmem_store(
+        addr, plan.instr_shape, num, [regs[i] for i in order], plan.unpacked
+    )
 
 
-def _store_32xcols_native(base_addr, vector_regs, tmem_packing) -> None:
-  i32 = ir.IntegerType.get_signless(32)
-  assert vector_regs.ndim == 1
-  vec_ty = ir.VectorType(vector_regs.flat[0].type)
-  [vector_length] = vec_ty.shape
-  elt_bitwidth = utils.bitwidth(vec_ty.element_type)
-  reg_packing = 32 // elt_bitwidth
-  store_atom_shape = (32, reg_packing)
-  # TODO(apaszke): More general register splitting code, not just 2x32b.
-  if reg_packing == 1:
-    if vector_length == 2:
-      # Transform data such that each reg is 32 bits wide.
-      regs: list[ir.Value | None] = [None] * (len(vector_regs) * 2)
-      c0 = arith.constant(i32, 0)
-      c1 = arith.constant(i32, 1)
-      for idx, vreg in enumerate(vector_regs):
-        regs[2 * idx] = llvm.extractelement(vreg, c0)
-        regs[2 * idx + 1] = llvm.extractelement(vreg, c1)
-    else:
-      regs = [utils.bitcast(r, i32) for r in vector_regs]
-    assert tmem_packing == 1
-    unpack = False
-  elif reg_packing == 2:
-    assert vector_length == 2
-    # In this case, registers are already packed into 32-bit registers.
-    regs = [utils.bitcast(r, i32) for r in vector_regs]
-    if elt_bitwidth == 16:
-      assert 1 <= tmem_packing <= 2
-      unpack = tmem_packing == 1
-    else:
-      if tmem_packing == 1 and elt_bitwidth != 32:
-        raise NotImplementedError(
-            f"Unsupported packing: {tmem_packing} for element type {elt_bitwidth}"
-        )
-      assert tmem_packing == 32 // elt_bitwidth
-      unpack = False
-  else:
-    if tmem_packing != reg_packing:
-      raise NotImplementedError(
-          f"Only {reg_packing} packing supported for bitwidth {elt_bitwidth},"
-          f" but got TMEM packing of {tmem_packing}"
-      )
-    assert utils.bitwidth(vec_ty) == 32
-    regs = [utils.bitcast(r, i32) for r in vector_regs]
-    unpack = False
-  cols = len(regs) * reg_packing
-  it = _transfer_32xcols(base_addr, cols, store_atom_shape, tmem_packing, reg_packing)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    assert lane_step == 0
-    regs_slice = regs[num_slice]
-    _tmem_store(addr_row_col, "32x32b", instr_num, regs_slice, unpack)
-
-
-def _load_32xcols(base_addr, cols, dtype, tmem_packing) -> np.ndarray:
-  i32 = ir.IntegerType.get_signless(32)
-  vec_ty = ir.VectorType.get((2,), dtype)
-  reg_packing = 32 // utils.bitwidth(dtype)
-  if reg_packing == 1:
-    load_shape = "16x256b"  # 4 threads * 64 bits per vreg = 256 bits
-    assert tmem_packing == 1
-    pack = False
-  elif reg_packing == 2:
-    load_shape = "16x128b"  # 4 threads * 32 bits per vreg = 128 bits
-    assert 1 <= tmem_packing <= 2
-    pack = tmem_packing == 1
-  else:
-    raise NotImplementedError(reg_packing)
-
-  vector_regs = np.ndarray((4, cols // 8), dtype=object)
-
-  it = _transfer_32xcols(base_addr, cols, (16, 8), tmem_packing, reg_packing)
-  c0 = arith.constant(i32, 0)
-  c1 = arith.constant(i32, 1)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    regs = _tmem_load(addr_row_col, load_shape, instr_num, pack)
-    row_slice = slice(lane_step * 2, (lane_step + 1) * 2)
-    # This aliases the original array, so updates will be reflected there.
-    vector_regs_update = vector_regs[row_slice, num_slice]
-    assert vector_regs_update.shape == (2, instr_num), (vector_regs_update.shape, instr_num)
-    if reg_packing == 1:
-      regs = [llvm.bitcast(dtype, r) for r in regs]
-      # From a single lane perspective a num tile consists of a 2x2, with the
-      # minor dim traversing columns and major being 8 rows apart.
-      # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
-      regs = np.asarray(regs, dtype=object).reshape(instr_num, 2, 2).swapaxes(0, 1)
-      undef = llvm.mlir_undef(vec_ty)
-      assert regs.shape == (*vector_regs_update.shape, 2)
-      for idx in np.ndindex(vector_regs_update.shape):
-        high_undef = llvm.insertelement(undef, regs[(*idx, 0)], c0)
-        vreg = llvm.insertelement(high_undef, regs[(*idx, 1)], c1)
-        vector_regs_update[idx] = vreg
-    else:
-      assert reg_packing == 2
-      regs = [llvm.bitcast(vec_ty, r) for r in regs]
-      # From a single lane perspective a num tile has 2 registers, 8 rows apart.
-      # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
-      regs = np.asarray(regs, dtype=object).reshape(instr_num, 2).swapaxes(0, 1)
-      vector_regs_update[...] = regs
-
-  return vector_regs
-
-
-def _load_32xcols_native(
-    base_addr, cols, dtype, tmem_packing, vector_length, reduce: LoadReduceOp | None
+def _load_registers(
+    base_addr: ir.Value,
+    plan: TMEMTransferPlan,
+    dtype: ir.Type,
+    regs_shape: tuple[int, ...],
+    reduce: LoadReduceOp | None,
 ) -> tuple[np.ndarray, ir.Value | None]:
-  i32 = ir.IntegerType.get_signless(32)
-  vec_ty = ir.VectorType.get((vector_length,), dtype)
-  reg_packing = 32 // utils.bitwidth(dtype)
-  assert vector_length % reg_packing == 0
-  load_shape = "32x32b"
-  load_atom_shape = (32, reg_packing)
-  if reg_packing == 2:
-    assert 1 <= tmem_packing <= 2
-    pack = tmem_packing == 1
-  else:
-    if tmem_packing != reg_packing:
-      raise NotImplementedError(
-          f"Only {reg_packing} supported for element type {dtype}, but got"
-          f" TMEM packing of {tmem_packing}"
-      )
-    pack = False
+  """Returns the loaded registers, and the result of the reduction.
 
-  it = _transfer_32xcols(base_addr, cols, load_atom_shape, tmem_packing, reg_packing)
-  c0 = arith.constant(i32, 0)
-  c1 = arith.constant(i32, 1)
-  regs = [None] * (cols // reg_packing)
+  The registers are vectors of `dtype`, in an array of shape `regs_shape`.
+  """
+  i32 = ir.IntegerType.get_signless(32)
+  regs = np.empty(plan.register_order.size, dtype=object)
   red_reg = None
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    assert lane_step == 0, lane_step
-    instr_regs = _tmem_load(addr_row_col, load_shape, instr_num, pack, reduce, dtype)
+  for addr, num, order in _transfer_steps(base_addr, plan):
+    instr_regs = _tmem_load(
+        addr, plan.instr_shape, num, plan.unpacked, reduce, dtype
+    )
     if reduce:
       *instr_regs, instr_red_reg = instr_regs
       instr_red_reg = utils.bitcast(instr_red_reg, dtype)
@@ -1983,21 +1826,21 @@ def _load_32xcols_native(
             raise ValueError(f"Unsupported reduction kind: {reduce}")
       else:
         raise ValueError(f"Unsupported reduction dtype: {dtype}")
-    if reg_packing == 1 and vector_length == 2:
-      regs[num_slice] = [llvm.bitcast(dtype, r) for r in instr_regs]
-    else:
-      regs[num_slice] = [utils.bitcast(r, vec_ty) for r in instr_regs]
+    for i, reg in zip(order, instr_regs, strict=True):
+      regs[i] = reg
 
-  if reg_packing == 1 and vector_length == 2:
-    vector_regs = np.ndarray((cols // 2,), dtype=object)
-    undef = llvm.mlir_undef(vec_ty)
-    for idx in range(vector_regs.size):
-      high_undef = llvm.insertelement(undef, regs[2 * idx], c0)
-      vreg = llvm.insertelement(high_undef, regs[2 * idx + 1], c1)
-      vector_regs[idx] = vreg
-  else:
-    assert vector_length == reg_packing
-    vector_regs = np.asarray(regs, dtype=object)
+  # Every vector register is assembled from `num_i32` 32-bit registers.
+  num_i32, remainder = divmod(regs.size, math.prod(regs_shape))
+  assert remainder == 0
+  vec_i32 = ir.VectorType.get((num_i32,), i32)
+  vec_ty = ir.VectorType.get((num_i32 * 32 // utils.bitwidth(dtype),), dtype)
+  idxs = [arith.constant(i32, i) for i in range(num_i32)]
+  vector_regs = np.empty(regs_shape, dtype=object)
+  for i, vec_regs in enumerate(regs.reshape(-1, num_i32)):
+    vreg = llvm.mlir_undef(vec_i32)
+    for idx, reg in zip(idxs, vec_regs, strict=True):
+      vreg = llvm.insertelement(vreg, reg, idx)
+    vector_regs.flat[i] = utils.bitcast(vreg, vec_ty)
 
   if red_reg is not None:
     red_reg = vector.broadcast(ir.VectorType.get((1,), dtype), red_reg)
