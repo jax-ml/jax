@@ -114,6 +114,15 @@ class PallasTest(ptu.PallasTest):
     np.testing.assert_array_equal(add_one(x), x + 1.0)
 
   def test_add_one_1d(self):
+    if (
+        jtu.test_device_matches(["tpu"])
+        and not self.INTERPRET
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest(
+          "TPU v3 or older requires at least 128*packing*2 block size"
+      )
+
     num_steps = 8
     x = jnp.ones((num_steps * 128), floatx)
 
@@ -427,6 +436,11 @@ class PallasCallTest(ptu.PallasTPUTest):
                                  dtype=dtype))
 
   def test_block_spec_mapped_dimension(self):
+    if jtu.test_device_matches(["tpu"]) and not self.INTERPRET:
+      if not jtu.is_device_tpu_at_least(4):
+        self.skipTest("1-row VMEM block retiling requires TPU v4 or newer.")
+      if not jtu.is_libtpu_at_least("0.0.54"):
+        self.skipTest("1-row VMEM block retiling requires libtpu >= 0.0.54.")
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct((4,), jnp.float32),
