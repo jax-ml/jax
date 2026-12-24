@@ -1163,19 +1163,35 @@ class HijaxTest(jtu.JaxTestCase):
     y = jax.device_put(jnp.arange(3.), jax.P(None))
     tup = make_tup(x, y)
 
-    @jax.jit
     @jax.shard_map(in_specs=TupP((jax.P('i'), jax.P(None))),
                    out_specs=TupP((jax.P(None), jax.P('i'))))
     def fun(tup):
       a, b = get_tuple_element(tup, 0), get_tuple_element(tup, 1)
       return make_tup(b, a)
-    out = fun(tup)
-    x_ = get_tuple_element(out, 1)
-    y_ = get_tuple_element(out, 0)
-    self.assertAllClose(x, x_)
-    self.assertAllClose(y, y_)
-    self.assertEqual(x.sharding, x_.sharding)
-    self.assertEqual(y.sharding, y_.sharding)
+
+    for shmap_fn in (fun, jax.jit(fun)):
+      out = shmap_fn(tup)
+      x_ = get_tuple_element(out, 1)
+      y_ = get_tuple_element(out, 0)
+      self.assertAllClose(x, x_)
+      self.assertAllClose(y, y_)
+      self.assertEqual(x.sharding, x_.sharding)
+      self.assertEqual(y.sharding, y_.sharding)
+
+    out_only_hi = jax.shard_map(
+        lambda a: make_tup(a, a),
+        in_specs=jax.P('i'),
+        out_specs=TupP((jax.P('i'), jax.P('i'))),
+    )(x)
+    self.assertAllClose(get_tuple_element(out_only_hi, 0), x)
+
+  def test_tuple_shmap_eager_auto_mesh(self):
+    mesh = jtu.create_mesh((2,), ('i',), axis_types=(jax.sharding.AxisType.Auto,))
+    x = jnp.arange(4.)
+    tup = make_tup(x)
+    spec = TupP((jax.P('i'),))
+    out = jax.shard_map(lambda t: t, mesh=mesh, in_specs=spec, out_specs=spec)(tup)
+    self.assertAllClose(get_tuple_element(out, 0), x)
 
   # @jtu.with_explicit_mesh((2, 2), ('i', 'j'))
   # def test_tuple_shmap_out_specs_error(self, mesh):
@@ -3272,15 +3288,17 @@ class HijaxTest(jtu.JaxTestCase):
     arr1 = jax.device_put(jnp.arange(8, dtype=jnp.float32), jax.P('x'))
     arr2 = jax.device_put(jnp.arange(8, dtype=jnp.float32), jax.P('x'))
 
-    @jax.jit
-    @jax.shard_map(in_specs=(MulSpec(jax.P('x')), MulSpec(jax.P('x'))),
-                   out_specs=MulSpec(jax.P('x')))
-    def f(x, y):
-      return my_mul(x, y)
-
-    _, f_vjp = jax.vjp(f, MulH(arr1), MulH(arr2))
-    x = jax.device_put(jnp.ones((8,), dtype=jnp.float32), jax.P('x'))
-    f_vjp(MulH(x))  # doesn't crash
+    for check_vma in (True, False):
+      shmap_f = jax.shard_map(
+          lambda x, y: my_mul(x, y),
+          in_specs=(MulSpec(jax.P('x')), MulSpec(jax.P('x'))),
+          out_specs=MulSpec(jax.P('x')),
+          check_vma=check_vma,
+      )
+      for f in (shmap_f, jax.jit(shmap_f)):
+        _, f_vjp = jax.vjp(f, MulH(arr1), MulH(arr2))
+        x = jax.device_put(jnp.ones((8,), dtype=jnp.float32), jax.P('x'))
+        f_vjp(MulH(x))  # doesn't crash
 
   def test_instantiate_zeros_hipspec_sharding(self):
     tup = HiTup((jnp.ones(2),))
