@@ -3718,15 +3718,30 @@ class DialectLoweringTest(MosaicGpuTest):
 class SerializationTest(MosaicGpuTest):
 
   def test_mbarrier_test_wait_serde(self):
-    ctx = ir.Context.current
+    # Parse the `OpaqueAttr` before registering `nvvm` (matching
+    # `custom_call.cc`, where the module is parsed before `nvvm` is loaded) so
+    # `nvvm_attrs_upgrade` exercises `MakeNvvmProperty("mbarrier_phase", ...)`
+    # without calling `ir.OpaqueAttr.get`, which leaks a `Py_buffer` in MLIR's
+    # Python bindings under LeakSanitizer.
+    ctx = ir.Context()
     ctx.allow_unregistered_dialects = True
+    opaque_phase = ir.OpaqueAttr(
+        ir.Attribute.parse("#nvvm.mbarrier_phase<none>", ctx)
+    )
+    self.assertEqual(opaque_phase.dialect_namespace, "nvvm")
+    self.assertEqual(opaque_phase.data, b"mbarrier_phase<none>")
+    ctx.append_dialect_registry(mlir_interpreter.upstream_dialects)
+    ctx.load_all_available_dialects()
+    mgpu.dialect.register_dialect(ctx)
+
     module = ir.Module.parse(
         """
         func.func @test(%addr: !llvm.ptr<3>, %phase: i32) -> i1 {
           %0 = nvvm.mbarrier.test.wait %addr, %phase : !llvm.ptr<3>, i32 -> i1
           return %0 : i1
         }
-        """
+        """,
+        ctx,
     )
     pm = mlir_interpreter.passmanager.PassManager.parse(
         "builtin.module(mosaic_gpu-serde{serialize=true})",
@@ -3734,13 +3749,8 @@ class SerializationTest(MosaicGpuTest):
     )
     pm.run(module.operation)
 
-    # Replace `mbarrierPhase` with an `OpaqueAttr` (matching `custom_call.cc`,
-    # where the module is parsed before `nvvm` is loaded) so `nvvm_attrs_upgrade`
-    # exercises `MakeNvvmProperty("mbarrier_phase", ...)`.
     wait_op = module.body.operations[0].regions[0].blocks[0].operations[0]
-    wait_op.attributes["mbarrierPhase"] = ir.OpaqueAttr.get(
-        "nvvm", b"mbarrier_phase<none>", ir.NoneType.get(ctx), ctx
-    )
+    wait_op.attributes["mbarrierPhase"] = opaque_phase
     pm = mlir_interpreter.passmanager.PassManager.parse(
         "builtin.module(mosaic_gpu-serde{serialize=false})",
         ctx,
