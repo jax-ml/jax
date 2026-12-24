@@ -1391,6 +1391,13 @@ py_library(
     ],
 )
 
+# protobuf is an optional dependency, checked for at runtime.
+py_library(
+    name = "protobuf",
+    srcs = ["protobuf.py"],
+    deps = ["//jax/_src/lib"],
+)
+
 py_library(
     name = "layout",
     srcs = ["layout.py"],

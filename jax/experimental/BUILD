@@ -663,6 +663,13 @@ py_library(
 )
 
 py_library(
+    name = "protobuf",
+    srcs = ["protobuf.py"],
+    visibility = ["//visibility:public"],
+    deps = ["//jax/_src:protobuf"],
+)
+
+py_library(
     name = "thunky",
     srcs = ["thunky.py"],
     visibility = [
