@@ -61,9 +61,50 @@ def matmul(
     acc_dtype = jnp.int32
 
   l, r = block_shape
+  m, k_dim, n = x.shape[0], x.shape[1], y.shape[1]
+  x_bytes = jnp.dtype(x.dtype).itemsize
+  y_bytes = jnp.dtype(y.dtype).itemsize
+  o_bytes = jnp.dtype(out_dtype).itemsize
+  acc_bytes = jnp.dtype(acc_dtype).itemsize
+  try:
+    tpu_info = pltpu.get_tpu_info()
+    vmem_capacity = tpu_info.vmem_capacity_bytes
+    num_cores = tpu_info.num_cores
+  except ValueError:
+    vmem_capacity = 16 * 1024 * 1024
+    num_cores = 1
+
+  def vmem_usage(bl, br, bk):
+    # Double-buffered inputs and output, plus the accumulator scratch.
+    return (
+        2 * (bl * bk * x_bytes + bk * br * y_bytes + bl * br * o_bytes)
+        + bl * br * acc_bytes
+    )
+
+  # Treat block_shape as the minimum output tile and widen it within a per-core
+  # VMEM budget to cut grid steps and HBM re-streaming while preserving
+  # multi-core parallelism. K may also be taken in 2x chunks to halve
+  # accumulator passes.
+  vmem_budget = min(12 * 1024 * 1024, vmem_capacity // 2)
+  max_tile = 1024
+  min_parallel_tiles = num_cores if (m // l) * (n // r) >= num_cores else 1
+  candidates = [
+      (bl, br, bk)
+      for bl in range(l, min(m, max_tile) + 1, l)
+      if m % bl == 0
+      for br in range(r, min(n, max_tile) + 1, r)
+      if n % br == 0 and (m // bl) * (n // br) >= min_parallel_tiles
+      for bk in (block_k, 2 * block_k)
+      if bk == block_k or k_dim % bk == 0
+  ]
+  l, r, block_k = max(
+      (c for c in candidates if vmem_usage(*c) <= vmem_budget),
+      key=lambda c: (c[0] * c[1], c[1], c[2]),
+      default=(l, r, block_k),
+  )
   return pl.pallas_call(
       matmul_kernel,
-      out_shape=jax.ShapeDtypeStruct((x.shape[0], y.shape[1]), out_dtype),
+      out_shape=jax.ShapeDtypeStruct((m, n), out_dtype),
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=0,
           in_specs=[
@@ -71,10 +112,11 @@ def matmul(
               pl.BlockSpec((block_k, r), lambda _, j, k: (k, j)),
           ],
           out_specs=pl.BlockSpec((l, r), lambda i, j, k: (i, j)),
-          grid=(x.shape[0] // l, y.shape[1] // r, x.shape[1] // block_k),
+          grid=(m // l, n // r, k_dim // block_k),
           scratch_shapes=[pltpu.VMEM((l, r), acc_dtype)],
       ),
       compiler_params=pltpu.CompilerParams(
-          dimension_semantics=("parallel", "parallel", "arbitrary")),
+          dimension_semantics=("parallel", "parallel", "arbitrary")
+      ),
       debug=debug,
   )(x, y)
