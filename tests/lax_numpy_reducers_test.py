@@ -1303,6 +1303,17 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self._CompileAndCheck(
       jnp_fun, args_maker, check_dtypes=False)
 
+  @jtu.sample_product(dtype=float_dtypes)
+  def testMedianMidpointLargeValues(self, dtype):
+    # (low + high) * 0.5 overflowed to inf for large finite values, even when
+    # low == high, so jnp.median of [finfo.max] returned inf.
+    big = jnp.finfo(dtype).max
+    for x in ([big], [big] * 2, [big] * 3, [-big, -big], [-big, big]):
+      x = np.array(x, dtype=dtype)
+      expected = x.dtype.type(0) if x[0] != x[-1] else x[0]
+      self.assertEqual(jnp.median(x), expected)
+      self.assertEqual(jnp.percentile(x, 50, method="midpoint"), expected)
+
   def testMedianEmptyReductionRaises(self):
     x = np.empty((0,), dtype=np.float32)
     msg = "median reduction axis must be non-empty"
