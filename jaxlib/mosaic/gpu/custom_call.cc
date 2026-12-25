@@ -13,7 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -150,6 +149,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
+#include "xla/backends/gpu/target_lowering/nvptx_compilation_target.h"
 #include "xla/backends/gpu/target_lowering/nvptx_libdevice_path.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/core/collectives/symmetric_memory.h"
@@ -170,6 +170,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/collective_kernel_metadata.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/util.h"
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/traceme.h"
@@ -191,7 +192,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeHostFunc(
 
 // Returns the latest PTX ISA version supported by both LLVM and the underlying
 // PTX compiler.
-absl::StatusOr<std::string> GetPtxIsaVersion(
+absl::StatusOr<se::SemanticVersion> GetPtxIsaVersion(
     const se::cuda::CompilationProvider& compilation_provider) {
   ASSIGN_OR_RETURN(int ptxas_latest_version,
                    compilation_provider.GetLatestPtxIsaVersion());
@@ -200,9 +201,8 @@ absl::StatusOr<std::string> GetPtxIsaVersion(
   // ISA that it isn't aware of yet. Find the latest version supported
   // by LLVM and return the minimum of the two versions, one from
   // ptxas and the other from LLVM.
-  ASSIGN_OR_RETURN(int llvm_latest_version, GetLatestLlvmPtxIsaVersion());
-  int final_version = std::min(ptxas_latest_version, llvm_latest_version);
-  return absl::StrFormat("ptx%d", final_version);
+  return xla::gpu::nvptx::GetPtxVersionForCompilation(
+      llvm::Triple("nvptx64-nvidia-cuda"), ptxas_latest_version);
 }
 
 void EnsureLLVMisInitialized() {
@@ -451,8 +451,9 @@ absl::StatusOr<se::CudaComputeCapability> GetCudaComputeCapability() {
   CUDA_RETURN_IF_ERROR(cuDeviceGetAttribute(
       &minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
 
-  ASSIGN_OR_RETURN(std::string sm, GetSmVersion(major, minor));
-  bool has_accelerated_features = sm.ends_with('a');
+  // Arch-specific variants exist for >=9.0; we want to use them if supported by
+  // the underlying toolchain.
+  bool has_accelerated_features = major >= 9;
 
   using FeatureExtension = se::CudaComputeCapability::FeatureExtension;
   return se::CudaComputeCapability(major, minor,
@@ -592,15 +593,20 @@ absl::Status RunMlirPasses(mlir::ModuleOp module, se::CudaComputeCapability cc,
                            bool is_nvshmem_used, const DumpOptions& dump_opts) {
   ASSIGN_OR_RETURN(se::cuda::CompilationProvider * compilation_provider,
                    GetAssemblyToBinaryCompilationProvider());
-  ASSIGN_OR_RETURN(std::string sm, GetSmVersion(cc.major, cc.minor));
   // Here, it is important to use a PTX ISA version that is supported by both
   // the underlying compilation provider, and by LLVM. Using a version that is
   // newer than what LLVM supports will lead to the indication being ignored by
   // LLVM (potentially causing a version downgrade), while using a version that
   // is newer than what the compilation provider supports will lead to LLVM
   // potentially generating PTX that the compilation provider cannot handle.
-  ASSIGN_OR_RETURN(std::string llvm_ptx_isa,
+  ASSIGN_OR_RETURN(se::SemanticVersion ptx_version,
                    GetPtxIsaVersion(*compilation_provider));
+  // Use the most-specialised architecture for the hardware that's known to
+  // LLVM/XLA/ptxas; e.g. with ptxas 13.3 this would map a 10.7 GPU to sm_103f.
+  se::CudaComputeCapability target_cc =
+      xla::gpu::nvptx::ResolveSupportedComputeCapability(cc, ptx_version);
+  std::string sm = target_cc.GetPtxAsTargetName(
+      se::CudaComputeCapability::CompileMode::kSass);
   std::string nvshmem_path = "";
   if (is_nvshmem_used) {
     ASSIGN_OR_RETURN(nvshmem_path, GetNvshmemLlvmLibPath());
@@ -609,7 +615,10 @@ absl::Status RunMlirPasses(mlir::ModuleOp module, se::CudaComputeCapability cc,
   // verification on sm_103a, sm_110a etc. where we see spurious failures.
   bool verify_target = !((cc.major == 10 && cc.minor > 0) || cc.major == 11);
   ASSIGN_OR_RETURN(auto passes,
-                   GetPassPipeline(compilation_provider, cc, sm, llvm_ptx_isa,
+                   GetPassPipeline(compilation_provider, target_cc, sm,
+                                   absl::StrFormat("ptx%d%d",
+                                                   ptx_version.major_version(),
+                                                   ptx_version.minor_version()),
                                    nvshmem_path, verify_target));
   return RunPasses(std::move(passes), module, dump_opts);
 }

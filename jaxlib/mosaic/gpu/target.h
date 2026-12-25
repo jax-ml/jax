@@ -15,7 +15,6 @@ limitations under the License.
 #ifndef THIRD_PARTY_PY_JAX_JAXLIB_MOSAIC_GPU_TARGET_H_
 #define THIRD_PARTY_PY_JAX_JAXLIB_MOSAIC_GPU_TARGET_H_
 
-#include <string>
 #include <string_view>
 
 #include "absl/status/statusor.h"
@@ -25,9 +24,6 @@ namespace mosaic::gpu {
 
 // Mirrors `--xla_gpu_cuda_data_dir`'s default value.
 constexpr std::string_view kDefaultCudaDataDir = "./cuda_sdk_lib";
-
-absl::StatusOr<std::string> GetSmVersion(int major, int minor);
-absl::StatusOr<int> GetLatestLlvmPtxIsaVersion();
 
 absl::StatusOr<stream_executor::cuda::CompilationProvider*>
 GetAssemblyToBinaryCompilationProvider();
