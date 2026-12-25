@@ -59,6 +59,7 @@ from jax.experimental.mosaic.gpu import tcgen05
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.mosaic.gpu.launch_context import AsyncCopyImplementation
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
+from jax.experimental.mosaic.gpu.launch_context import L2CacheHint
 from jax.experimental.mosaic.gpu.launch_context import OOBFillMode
 from jax.experimental.mosaic.gpu.launch_context import TileTransform
 import jax.numpy as jnp
@@ -927,6 +928,8 @@ def _copy_gmem_to_smem_pp_eqn(
   if eqn.params["has_user_predicate"]:
     flat_args, user_predicate = flat_args[:-1], flat_args[-1]
     pp_params["user_predicate"] = user_predicate.pretty_print(context)
+  if (l2_cache_hint := eqn.params.get("l2_cache_hint")) is not None:
+    pp_params["l2_cache_hint"] = l2_cache_hint.name.lower()
   flat_src_transforms, flat_dst_transforms, flat_barrier_transforms = (
       util.split_list(
           flat_args,
@@ -986,6 +989,7 @@ def _copy_gmem_to_smem_lowering(
     oob_mode,
     has_barrier,
     has_user_predicate,
+    l2_cache_hint=None,
 ):
   if has_barrier:
     barrier, *flat_args = flat_args
@@ -1120,6 +1124,10 @@ def _copy_gmem_to_smem_lowering(
       raise NotImplementedError(
           "The cp.async implementation does not support user-defined predicates"
       )
+    if l2_cache_hint is not None:
+      raise NotImplementedError(
+          "The cp.async implementation does not support l2_cache_hint"
+      )
   else:
     if oob_mode is None:
       oob_mode = OOBFillMode.ZEROS
@@ -1136,6 +1144,8 @@ def _copy_gmem_to_smem_lowering(
         raise NotImplementedError(
             "im2col copies do not support collective_axes or leader_tracked."
         )
+      if l2_cache_hint is not None:
+        raise NotImplementedError("im2col copies do not support l2_cache_hint.")
       match gmem_transforms:
         case ():
           pass
@@ -1260,6 +1270,7 @@ def _copy_gmem_to_smem_lowering(
         ),
         swizzle=swizzle,
         gmem_transform=gmem_transforms,
+        l2_cache_hint=l2_cache_hint,
         **copy_params,
         **predicate_kwarg,  # pyrefly: ignore[bad-argument-type]
     )
@@ -1328,6 +1339,13 @@ def _copy_gmem_to_smem_lowering(
     )
     return ()
 
+  extra_kwargs: dict[str, Any] = {}
+  if l2_cache_hint is not None:
+    # TODO(jianmingt): Remove once minimum jaxlib version is >= 0.12.2.
+    if not hasattr(mgpu.dialect.AsyncLoadOp, "l2_cache_hint"):
+      raise NotImplementedError("l2_cache_hint requires jaxlib >= 0.12.2.")
+    extra_kwargs["l2_cache_hint"] = ir.IntegerAttr.get(i32, l2_cache_hint.value)
+
   mgpu.dialect.async_load(
       src,
       dst,
@@ -1341,6 +1359,7 @@ def _copy_gmem_to_smem_lowering(
       leader_tracked=leader_tracked_attr,
       oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
       gmem_peer_id=copy_params.get("gmem_peer_id"),
+      **extra_kwargs,
   )
   return ()
 
@@ -1353,6 +1372,7 @@ def copy_gmem_to_smem(
     leader_tracked: CopyPartition | None = None,
     oob_mode: OOBFillMode | None = None,
     predicate: bool | jax.Array | None = None,
+    l2_cache_hint: L2CacheHint | None = None,
 ) -> None:
   """Asynchronously copies a GMEM reference to a SMEM reference.
 
@@ -1406,12 +1426,18 @@ def copy_gmem_to_smem(
     predicate: A boolean indicating whether the copy should be performed. If
       ``None``, the copy is always performed. If ``False``, neither the copy nor
       the barrier arrival is performed.
+    l2_cache_hint: Optional L2 eviction priority for tiled and contiguous bulk
+      TMA copies (Hopper and newer). Use ``L2CacheHint.EVICT_FIRST`` for
+      streaming data, ``L2CacheHint.EVICT_LAST`` for reused data, or
+      ``L2CacheHint.EVICT_NORMAL`` for the default priority.
 
   See also:
     :func:`jax.pallas.mosaic_gpu.barrier_arrive`
     :func:`jax.pallas.mosaic_gpu.barrier_wait`
     :func:`jax.pallas.mosaic_gpu.wait_gmem_to_smem`
   """
+  if l2_cache_hint is not None and not isinstance(l2_cache_hint, L2CacheHint):
+    raise TypeError(f"Expected an L2CacheHint, got {l2_cache_hint!r}")
   src, src_transforms = state_primitives.get_ref_and_transforms(
       src, None, "copy_gmem_to_smem"
   )
@@ -1458,6 +1484,7 @@ def copy_gmem_to_smem(
       oob_mode=oob_mode,
       has_barrier=has_barrier,
       has_user_predicate=predicate is not None,
+      **({"l2_cache_hint": l2_cache_hint} if l2_cache_hint is not None else {}),
   )
   return None
 
