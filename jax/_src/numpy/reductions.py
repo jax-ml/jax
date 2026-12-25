@@ -902,6 +902,24 @@ def _reduce_logical_xor(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None
                     initial=initial, where_=where)
 
 
+def _logsumexp_base(a: ArrayLike, axis: Axis, keepdims: bool,
+                    initial: ArrayLike | None, where: ArrayLike | None, *,
+                    name: str, exp: Callable[[Array], Array],
+                    log: Callable[[Array], Array],
+                    logaddexp: Callable[[ArrayLike, ArrayLike], Array]) -> Array:
+  a = ensure_arraylike(name, a)
+  where = check_where(name, where)
+  a_arr, = promote_dtypes_inexact(a)
+  pos_dims, dims = _reduction_dims(a_arr, axis)
+  amax = max(a_arr.real, axis=dims, keepdims=keepdims, where=where, initial=-np.inf)
+  amax = lax.stop_gradient(lax.select(lax.is_finite(amax), amax, lax.full_like(amax, 0)))
+  amax_with_dims = amax if keepdims else lax.expand_dims(amax, pos_dims)
+  exp_a = exp(lax.sub(a_arr, amax_with_dims.astype(a_arr.dtype)))
+  sumexp = exp_a.sum(axis=dims, keepdims=keepdims, where=where)
+  result = lax.add(log(sumexp), amax.astype(sumexp.dtype))
+  return result if initial is None else logaddexp(initial, result)
+
+
 def _logsumexp(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
                out: None = None, keepdims: bool = False,
                initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
@@ -912,35 +930,28 @@ def _logsumexp(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "jnp.logaddexp.reduce")
   # TODO(phawkins): dtype isn't used here. That seems like a bug!
   del dtype
-  a = ensure_arraylike("logsumexp", a)
-  where = check_where("logsumexp", where)
-  a_arr, = promote_dtypes_inexact(a)
-  pos_dims, dims = _reduction_dims(a_arr, axis)
-  amax = max(a_arr.real, axis=dims, keepdims=keepdims, where=where, initial=-np.inf)
-  amax = lax.stop_gradient(lax.select(lax.is_finite(amax), amax, lax.full_like(amax, 0)))
-  amax_with_dims = amax if keepdims else lax.expand_dims(amax, pos_dims)
-  exp_a = lax.exp(lax.sub(a_arr, amax_with_dims.astype(a_arr.dtype)))
-  sumexp = exp_a.sum(axis=dims, keepdims=keepdims, where=where)
-  result = lax.add(lax.log(sumexp), amax.astype(sumexp.dtype))
-  return result if initial is None else lax_other.logaddexp(initial, result)
+  return _logsumexp_base(a, axis, keepdims, initial, where, name="logsumexp",
+                         exp=lax.exp, log=lax.log,
+                         logaddexp=lax_other.logaddexp)
 
 
 def _logsumexp2(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
                 out: None = None, keepdims: bool = False,
                 initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
-  """Compute log2(sum(2 ** a)) via logsumexp."""
+  """Compute log2(sum(2 ** a)) while avoiding precision loss."""
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.logaddexp2.reduce is not supported.")
   if dtype is not None:
     dtype = dtypes.check_and_canonicalize_user_dtype(
         dtype, "jnp.logaddexp2.reduce")
-  a = ensure_arraylike("logsumexp2", a)
-  where = check_where("logsumexp2", where)
-  ln2 = float(np.log(2))
-  if initial is not None:
-    initial *= ln2
-  return _logsumexp(a * ln2, axis=axis, dtype=dtype, keepdims=keepdims,
-                    where=where, initial=initial) / ln2
+  del dtype
+  # Work in base 2 rather than scaling by ln(2) and calling _logsumexp: the
+  # scaled values are rounded, and once the compiler fuses that scaling into
+  # the subtraction of the maximum, the difference for large inputs is no
+  # longer zero and exp2 of it overflows or underflows (#43580).
+  return _logsumexp_base(a, axis, keepdims, initial, where, name="logsumexp2",
+                         exp=lax.exp2, log=lax.log2,
+                         logaddexp=lax_other.logaddexp2)
 
 @export
 def amin(a: ArrayLike, axis: Axis = None, out: None = None,
