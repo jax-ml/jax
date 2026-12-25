@@ -54,6 +54,12 @@ c = utils.c
 
 ReductionKind = nvvm.ReductionKind
 
+_F32_ARCP_MIN = math.ldexp(1.0, -126)
+_F32_ARCP_MAX = math.ldexp(1.0, 126)
+# Include `contract` (matching `addf`/`subf`/`mulf`) so LLVM propagates it onto
+# the folded `fmul`, enabling FMA fusion with adjacent adds/subtracts.
+_F32_ARCP_FASTMATH = arith.FastMathFlags.arcp | arith.FastMathFlags.contract
+
 @dataclasses.dataclass(frozen=True)
 class Tiling:
   """A tiling expression describing a permutation of elements of an nd-array.
@@ -1904,17 +1910,81 @@ class FragmentedArray:
         and float(ir.FloatAttr(reg.owner.opview.value)) == 1.0
     )
 
-  def __truediv__(self, other):
+  @staticmethod
+  def _is_safe_f32_arcp_divisor(val: Any) -> bool:
+    """Returns whether `val` is a constant normal f32 value with normal 1/val.
+
+    Restricts `arcp` to `2**-126 <= |c| <= 2**126` so both `c` and `1.0 / c`
+    are strictly normal binary32 values (avoiding subnormal divisors with
+    normal inexact reciprocals in LLVM `DAGCombiner` and keeping `arcp` off
+    constants `InstCombine` declines to fold).
+    """
+    def is_safe_f32(c: float) -> bool:
+      if not math.isfinite(c):
+        return False
+      with np.errstate(over="ignore"):
+        c_f32 = float(np.float32(c))
+      return (
+          math.isfinite(c_f32) and _F32_ARCP_MIN <= abs(c_f32) <= _F32_ARCP_MAX
+      )
+
+    def is_safe_ir_value(v: ir.Value) -> bool:
+      while isinstance(v, ir.OpResult) and isinstance(
+          v.owner.opview, vector.BroadcastOp
+      ):
+        v = v.owner.opview.source
+      if not (
+          isinstance(v, ir.OpResult)
+          and isinstance(v.owner.opview, arith.ConstantOp)
+      ):
+        return False
+      attr = v.owner.opview.value
+      if isinstance(attr, ir.FloatAttr) and isinstance(attr.type, ir.F32Type):
+        return is_safe_f32(float(attr))
+      if (
+          isinstance(attr, ir.DenseElementsAttr)
+          and attr.is_splat
+          and isinstance(ir.ShapedType(attr.type).element_type, ir.F32Type)
+      ):
+        return is_safe_f32(float(ir.FloatAttr(attr.get_splat_value())))
+      return False
+
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+      try:
+        return is_safe_f32(float(val))
+      except OverflowError:
+        return False
+    if isinstance(val, FragmentedArray):
+      if not isinstance(val.mlir_dtype, ir.F32Type):
+        return False
+      return all(is_safe_ir_value(reg) for reg in val.registers.flat)
+    if isinstance(val, ir.Value):
+      return is_safe_ir_value(val)
+    return False
+
+  def div(self, other, *, approx: bool = False) -> FragmentedArray:
     if not isinstance(self.mlir_dtype, ir.FloatType):
-      return NotImplemented
+      raise NotImplementedError(self.mlir_dtype)
     if (
         isinstance(other, FragmentedArray)
         and isinstance(other.mlir_dtype, ir.Float8E8M0FNUType)
         and FragmentedArray._is_e8m0_constant_one(self)
     ):
       return other._e8m0_reciprocal()
+    divf: Callable[..., ir.Value] = arith.divf
+    if (
+        approx
+        and isinstance(self.mlir_dtype, ir.F32Type)
+        and FragmentedArray._is_safe_f32_arcp_divisor(other)
+    ):
+      divf = functools.partial(arith.divf, fastmath=_F32_ARCP_FASTMATH)
     # (a * b) / (c * d) = (a / c) * (b / d)
-    return self._pointwise(arith.divf, other, distributes_over=("prod",))
+    return self._pointwise(divf, other, distributes_over=("prod",))
+
+  def __truediv__(self, other):
+    if not isinstance(self.mlir_dtype, ir.FloatType):
+      return NotImplemented
+    return self.div(other)
 
   def __rtruediv__(self, other):
     if not isinstance(self.mlir_dtype, ir.FloatType):

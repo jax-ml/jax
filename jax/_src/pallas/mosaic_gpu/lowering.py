@@ -2655,8 +2655,13 @@ def _mul_lowering_rule(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
   )
 
 
-def _div(x, y):
-  return x / y if isinstance(x.mlir_dtype, ir.FloatType) else x.trunc_div(y)
+def _div_lowering_rule(ctx: LoweringRuleContext, x, y):
+  def impl(lhs, rhs):
+    if isinstance(lhs.mlir_dtype, ir.FloatType):
+      return lhs.div(rhs, approx=ctx.module_ctx.approx_math)
+    return lhs.trunc_div(rhs)
+
+  return _binary_op_lowering_rule(ctx, x, y, impl=impl)
 
 
 for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
@@ -2664,7 +2669,7 @@ for semantics in [gpu_core.LANExWG_SEMANTICS, gpu_core.LANExWARP_SEMANTICS]:
     lax.add_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x + y),
     lax.sub_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x - y),
     lax.mul_p: _mul_lowering_rule,
-    lax.div_p: partial(_binary_op_lowering_rule, impl=_div),
+    lax.div_p: _div_lowering_rule,
     lax.rem_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x % y),
     lax.and_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x & y),
     lax.or_p: partial(_binary_op_lowering_rule, impl=lambda x, y: x | y),
@@ -2758,15 +2763,35 @@ def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
   )
 
 
+def _div_lowering_rule_wg(ctx: LoweringRuleContext, x, y):
+  def f_impl(lhs, rhs):
+    if not ctx.module_ctx.approx_math:
+      return arith_dialect.divf(lhs, rhs)
+    if not isinstance(lhs.type, ir.VectorType):
+      # Scalar ops bypass dialect lowering, so delegate directly to
+      # FragmentedArray.div.
+      return (
+          mgpu.FragmentedArray.splat(lhs, ())
+          .div(rhs, approx=True)
+          .registers.item()
+      )
+    return arith_dialect.divf(
+        lhs, rhs, fastmath=arith_dialect.FastMathFlags.arcp
+    )
+
+  return _binary_op_lowering_rule_wg(
+      ctx,
+      x,
+      y,
+      si_impl=arith_dialect.divsi,
+      ui_impl=arith_dialect.divui,
+      f_impl=f_impl,
+  )
+
+
 for op, si_impl, ui_impl, f_impl in [
     (lax.add_p, arith_dialect.addi, arith_dialect.addi, arith_dialect.addf),
     (lax.sub_p, arith_dialect.subi, arith_dialect.subi, arith_dialect.subf),
-    (
-        lax.div_p,
-        arith_dialect.divsi,
-        arith_dialect.divui,
-        arith_dialect.divf,
-    ),
     (lax.rem_p, arith_dialect.remsi, arith_dialect.remui, arith_dialect.remf),
     (
         lax.max_p,
@@ -2795,6 +2820,8 @@ for op, si_impl, ui_impl, f_impl in [
 
 mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
 mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.mul_p] = _mul_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWG_SEMANTICS][lax.div_p] = _div_lowering_rule_wg
+mosaic_lowering_rules[gpu_core.WGxWARP_SEMANTICS][lax.div_p] = _div_lowering_rule_wg
 
 
 def _binary_boolean_op_lowering_rule_wg(

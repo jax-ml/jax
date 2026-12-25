@@ -456,6 +456,198 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     rtol = 1e-2 if approx_math else 2e-3
     np.testing.assert_allclose(y, lax.tanh(x), atol=atol, rtol=rtol)
 
+  @parameterized.product(
+      divisor=(448.0, 128.0, -3.0, math.sqrt(128.0)),
+      approx_math=(False, True),
+      scalar=(False, True),
+  )
+  def test_div_constant_approx_math(self, divisor, approx_math, scalar):
+    shape = () if scalar else (256,)
+    c_f32 = float(np.float32(divisor))
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=approx_math),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...] / c_f32
+
+    if scalar:
+      x = jnp.array(3.7, dtype=jnp.float32)
+    else:
+      x = jnp.concatenate([
+          jnp.array(
+              [0.0, -0.0, 2.0**-127, -2.0**-127, jnp.inf, -jnp.inf, jnp.nan],
+              dtype=jnp.float32,
+          ),
+          jnp.linspace(-20.0, 20.0, 249, dtype=jnp.float32),
+      ])
+
+    y = kernel(x)
+    np.testing.assert_allclose(
+        y,
+        x / np.float32(c_f32),
+        rtol=1e-6,
+        atol=2 * np.finfo(np.float32).smallest_subnormal,
+        equal_nan=True,
+    )
+    if not scalar:
+      np.testing.assert_array_equal(
+          np.signbit(y[:2]), np.signbit(np.asarray(x[:2]) / np.float32(c_f32))
+      )
+
+  @parameterized.parameters(448.0, 128.0, -3.0)
+  def test_div_constant_approx_math_fma(self, divisor):
+    c_f32 = float(np.float32(divisor))
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, acc_ref, o_ref):
+      o_ref[...] = acc_ref[...] + x_ref[...] / c_f32
+
+    x = jnp.linspace(-10.0, 10.0, 256, dtype=jnp.float32)
+    acc = jnp.linspace(1.0, 5.0, 256, dtype=jnp.float32)
+    np.testing.assert_allclose(
+        kernel(x, acc), acc + x / np.float32(c_f32), rtol=1e-6
+    )
+
+  def test_div_constant_approx_math_boundary_divisors(self):
+    x = jnp.linspace(0.5, 20.0, 256, dtype=jnp.float32)
+    max_safe_non_pow2 = float(
+        np.nextafter(np.float32(math.ldexp(1.0, 126)), np.float32(0.0))
+    )
+    for c_val in (
+        math.ldexp(1.0, 126),
+        math.ldexp(1.0, -126),
+        max_safe_non_pow2,
+        1.5 * math.ldexp(1.0, 126),
+        3.0 * math.ldexp(1.0, -129),
+    ):
+      c_f32 = float(np.float32(c_val))
+
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+          compiler_params=plgpu.CompilerParams(approx_math=True),
+      )
+      def kernel(x_ref, o_ref, _c=c_f32):
+        o_ref[...] = x_ref[...] / _c
+
+      np.testing.assert_allclose(
+          kernel(x),
+          x / np.float32(c_f32),
+          rtol=1e-6,
+          atol=2 * np.finfo(np.float32).smallest_subnormal,
+      )
+
+    for c_val in (0.0, -0.0, math.inf, math.nan):
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+          compiler_params=plgpu.CompilerParams(approx_math=True),
+      )
+      def special_kernel(x_ref, o_ref, _c=c_val):
+        o_ref[...] = x_ref[...] / jnp.float32(_c)
+
+      with np.errstate(all="ignore"):
+        expected = np.asarray(x, dtype=np.float32) / np.float32(c_val)
+      np.testing.assert_array_equal(special_kernel(x), expected)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def dyn_kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = x_ref[...] / y_ref[...]
+
+    flt_max = float(np.finfo(np.float32).max)
+    dx = jnp.pad(
+        jnp.array([flt_max, -flt_max, 2.0**-127, 1.0], dtype=jnp.float32),
+        (0, 252),
+        constant_values=4.0,
+    )
+    dy = jnp.pad(
+        jnp.array([flt_max, flt_max, 2.0**-127, 2.0**-127], dtype=jnp.float32),
+        (0, 252),
+        constant_values=3.0,
+    )
+    np.testing.assert_allclose(dyn_kernel(dx, dy), dx / dy, rtol=1e-6)
+
+  def test_div_approx_math_warp_map(self):
+    @self.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+        ),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, y_ref, o_const, o_pow2, o_rcp, o_div):
+      @plgpu.warp_map
+      def _(warp_id):
+        vx = x_ref[warp_id]
+        vy = y_ref[warp_id]
+        o_const[warp_id] = vx / 448.0
+        o_pow2[warp_id] = vx / 128.0
+        o_rcp[warp_id] = 1.0 / vx
+        o_div[warp_id] = vx / vy
+
+    x = jnp.array([2.0, -4.0, 2.0**-127, 7.5], dtype=jnp.float32)
+    y = jnp.array([3.0, 5.0, 2.0**-127, -2.5], dtype=jnp.float32)
+    o_const, o_pow2, o_rcp, o_div = kernel(x, y)
+    np.testing.assert_allclose(
+        o_const,
+        x / jnp.float32(448.0),
+        rtol=1e-6,
+        atol=2 * np.finfo(np.float32).smallest_subnormal,
+    )
+    np.testing.assert_array_equal(o_pow2, x / jnp.float32(128.0))
+    np.testing.assert_allclose(o_rcp, 1.0 / x, rtol=1e-6)
+    np.testing.assert_allclose(o_div, x / y, rtol=1e-6)
+
+  @parameterized.parameters(
+      jnp.float16, jnp.bfloat16, jnp.float64, jnp.int32, jnp.uint32
+  )
+  def test_div_approx_math_non_f32(self, dtype):
+    if dtype == jnp.float64 and not config.enable_x64.value:
+      self.skipTest("float64 requires x64 to be enabled")
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct([256], dtype),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = lax.div(x_ref[...], jnp.asarray(3, dtype=dtype))
+
+    x = (jnp.arange(256) + 1).astype(dtype)
+    np.testing.assert_array_equal(
+        kernel(x), lax.div(x, jnp.asarray(3, dtype=dtype))
+    )
+
+  def test_div_approx_math_e8m0_reciprocal(self):
+    shape = (64, 256)
+    transforms = self.default_transforms(
+        swizzle=128, dtype=jnp.dtype(jnp.float8_e8m0fnu)
+    )
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(shape, jnp.float8_e8m0fnu),
+        in_specs=[plgpu.BlockSpec(transforms=transforms)],
+        out_specs=plgpu.BlockSpec(transforms=transforms),
+        compiler_params=plgpu.CompilerParams(approx_math=True),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = 1 / x_ref[...]
+
+    x_uint8 = (np.arange(np.prod(shape), dtype=np.uint8).reshape(shape) % 253) + 1
+    x = lax.bitcast_convert_type(jnp.array(x_uint8), jnp.float8_e8m0fnu)
+    result_uint8 = np.asarray(
+        lax.bitcast_convert_type(kernel(x), jnp.uint8)
+    )
+    np.testing.assert_array_equal(result_uint8, 254 - x_uint8)
+
   @parameterized.parameters(jnp.float32, jnp.int32, jnp.uint32)
   def test_sign(self, dtype):
     @functools.partial(
