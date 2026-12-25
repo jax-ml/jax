@@ -30,7 +30,6 @@ from jax._src.traceback_util import api_boundary
 from jax._src import flattree as ft
 from jax._src.tree_util import tree_leaves, tree_map, tree_structure
 from jax._src.util import split_list, safe_map
-import numpy as np
 
 from jax._src.lax.control_flow.common import (
     _check_tree,
@@ -280,9 +279,8 @@ def _flatten(args):
 
 def _check_shapes(func_name, expected_name, actual, expected):
   def _shape(x):
-    if isinstance(x, core.AbstractValue):
-      return x.shape if isinstance(x, core.ShapedArray) else x
-    return np.shape(x)
+    aval = x if isinstance(x, core.AbstractValue) else core.typeof(x)
+    return aval.shape if isinstance(aval, core.ShapedArray) else aval
   actual_shapes = _map(_shape, actual)
   expected_shapes = _map(_shape, expected)
   if actual_shapes != expected_shapes:
@@ -409,7 +407,8 @@ def custom_linear_solve(
 def _linear_solve_abstract_eval(*args, const_lengths, jaxprs):
   out_avals = tuple(jaxprs.solve.out_avals)
   if any(core.getu(a)[0] or core.getr(a)
-         for a in args[sum(const_lengths):] + out_avals):
+         for a in args[sum(const_lengths):] + out_avals
+         if isinstance(a, core.ShapedArray)):
     raise NotImplementedError
   return out_avals, jaxprs.solve.effects
 
@@ -592,3 +591,11 @@ mlir.register_lowering(
                                    multiple_results=True))
 ad.primitive_transposes[linear_solve_p] = _linear_solve_transpose_rule
 batching.fancy_primitive_batchers[linear_solve_p] = _linear_solve_batching_rule
+
+
+def _linear_solve_is_high(*avals, const_lengths, jaxprs):
+  del const_lengths
+  return (any(a.is_high for a in avals) or
+          any(j is not None and j.is_high for j in jaxprs))
+linear_solve_p.is_high = _linear_solve_is_high  # type: ignore[method-assign]
+linear_solve_p.to_lojax = _custom_linear_solve_impl  # type: ignore[method-assign]
