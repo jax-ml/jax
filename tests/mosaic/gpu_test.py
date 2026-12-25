@@ -6178,6 +6178,343 @@ class AsyncCopyTest(TestCase, jtu.CudaArchSpecificTest):
     x = jnp.arange(128, dtype=jnp.float32)
     np.testing.assert_array_equal(kernel(x), jnp.stack([x, x], axis=0))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="contiguous_evict_normal",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_NORMAL,
+          oob_mode=mgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          expected_in=(
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes",
+          ),
+          expected_not_in=("createpolicy", ".L2::cache_hint"),
+      ),
+      dict(
+          testcase_name="contiguous_evict_first",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_FIRST,
+          oob_mode=mgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          expected_in=(
+              "createpolicy.fractional.L2::evict_first.b64",
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+              ".L2::cache_hint",
+          ),
+          expected_not_in=(),
+      ),
+      dict(
+          testcase_name="contiguous_evict_last",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_LAST,
+          oob_mode=mgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          expected_in=(
+              "createpolicy.fractional.L2::evict_last.b64",
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+              ".L2::cache_hint",
+          ),
+          expected_not_in=(),
+      ),
+      dict(
+          testcase_name="tiled_evict_normal",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_NORMAL,
+          oob_mode=mgpu.OOBFillMode.ZEROS,
+          expected_in=(
+              "cp.async.bulk.tensor.2d.shared::cta.global"
+              ".mbarrier::complete_tx::bytes",
+          ),
+          expected_not_in=("createpolicy", ".L2::cache_hint"),
+      ),
+      dict(
+          testcase_name="tiled_evict_first",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_FIRST,
+          oob_mode=mgpu.OOBFillMode.ZEROS,
+          expected_in=(
+              "createpolicy.fractional.L2::evict_first.b64",
+              "cp.async.bulk.tensor.2d.shared::cta.global"
+              ".mbarrier::complete_tx::bytes.L2::cache_hint",
+          ),
+          expected_not_in=(),
+      ),
+      dict(
+          testcase_name="tiled_evict_last",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_LAST,
+          oob_mode=mgpu.OOBFillMode.ZEROS,
+          expected_in=(
+              "createpolicy.fractional.L2::evict_last.b64",
+              "cp.async.bulk.tensor.2d.shared::cta.global"
+              ".mbarrier::complete_tx::bytes.L2::cache_hint",
+          ),
+          expected_not_in=(),
+      ),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_tma_load_l2_cache_hint(
+      self, l2_cache_hint, oob_mode, expected_in, expected_not_in
+  ):
+    shape = (64, 64)
+    dtype = jnp.float32
+    i1 = ir.IntegerType.get_signless(1)
+
+    def kernel(ctx, src, dst, smem):
+      tmp, barrier = smem
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          swizzle=None,
+          barrier=barrier,
+          oob_mode=oob_mode,
+          l2_cache_hint=l2_cache_hint,
+      )
+      barrier.wait_parity(c(0, i1))
+      copy(tmp, dst, swizzle=None)
+
+    x = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+    smem = (jax.ShapeDtypeStruct(shape, dtype), mgpu.Barrier(1))
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, smem)(x)
+    np.testing.assert_array_equal(y, x)
+    ptx_text = ptx()
+    for token in expected_in:
+      self.assertIn(token, ptx_text)
+    for token in expected_not_in:
+      self.assertNotIn(token, ptx_text)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_tma_load_multicast_l2_cache_hint(self):
+    def body(ctx, src, dst, scratch):
+      tmp, barrier = scratch
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          collective=gpu.Dimension.x,
+          barrier=barrier,
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_LAST,
+      )
+      barrier.wait()
+      block_id = gpu.cluster_block_id(gpu.Dimension.x)
+      ctx.async_copy(src_ref=tmp, dst_ref=dst, gmem_slice=block_id)
+
+    dtype = jnp.float32
+    kernel = mgpu.as_gpu_kernel(
+        body,
+        grid=(2, 1, 1),
+        cluster=(2, 1, 1),
+        block=(128, 1, 1),
+        in_shape=jax.ShapeDtypeStruct((128,), dtype),
+        out_shape=jax.ShapeDtypeStruct((2, 128), dtype),
+        smem_scratch_shape=[
+            jax.ShapeDtypeStruct((128,), dtype),
+            mgpu.Barrier(1),
+        ],
+    )
+    x = jnp.arange(128, dtype=dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      y = kernel(x)
+    np.testing.assert_array_equal(y, jnp.stack([x, x], axis=0))
+    ptx_text = ptx()
+    self.assertIn("createpolicy.fractional.L2::evict_last.b64", ptx_text)
+    self.assertIn(".multicast::cluster.L2::cache_hint", ptx_text)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="evict_last",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_LAST,
+          expected_in=(
+              "createpolicy.fractional.L2::evict_last.b64",
+              ".multicast::cluster.cta_group::2.L2::cache_hint",
+          ),
+          expected_not_in=(),
+      ),
+      dict(
+          testcase_name="evict_normal",
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_NORMAL,
+          expected_in=(".multicast::cluster.cta_group::2",),
+          expected_not_in=("createpolicy", ".L2::cache_hint"),
+      ),
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_tma_load_replicated_l2_cache_hint(
+      self, l2_cache_hint, expected_in, expected_not_in
+  ):
+    self.skip_unless_tcgen05()
+    index = ir.IndexType.get()
+    dtype = jnp.float32
+    shape = (8, 64)
+    cluster = (2, 1, 1)
+
+    def kernel(ctx, src, dst, scratch):
+      tmp, barrier, cluster_barrier = scratch
+      block_id_x = gpu.cluster_block_id(gpu.Dimension.x)
+      is_first_block = arith.cmpi(
+          arith.CmpIPredicate.eq, block_id_x, c(0, index)
+      )
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          swizzle=None,
+          barrier=barrier,
+          collective=gpu.Dimension.x,
+          leader_tracked=mgpu.CopyPartition.REPLICATED,
+          l2_cache_hint=l2_cache_hint,
+      )
+      with when(is_first_block):
+        barrier.wait()
+      cluster_barrier.arrive()
+      cluster_barrier.wait()
+      copy(tmp, memref_slice(dst, block_id_x), swizzle=None)
+
+    x = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+    smem_shape = (
+        jax.ShapeDtypeStruct(shape, dtype),
+        mgpu.Barrier(1),
+        mgpu.ClusterBarrier(collective_dims=(gpu.Dimension.x,)),
+    )
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      y = mgpu.as_gpu_kernel(
+          kernel,
+          cluster,
+          (128, 1, 1),
+          x,
+          jax.ShapeDtypeStruct((2, *shape), dtype),
+          smem_shape,
+          cluster=cluster,
+      )(x)
+    np.testing.assert_array_equal(y[0], x)
+    np.testing.assert_array_equal(y[1], x)
+    ptx_text = ptx()
+    for token in expected_in:
+      self.assertIn(token, ptx_text)
+    for token in expected_not_in:
+      self.assertNotIn(token, ptx_text)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_tma_load_partitioned_l2_cache_hint(self):
+    self.skip_unless_tcgen05()
+    index = ir.IndexType.get()
+    dtype = jnp.float32
+    shape = (16, 64)
+    half = shape[0] // 2
+    smem_shape_val = (half, 64)
+    cluster = (2, 1, 1)
+
+    def kernel(ctx, src, dst, scratch):
+      tmp, barrier, cluster_barrier = scratch
+      block_id_x = gpu.cluster_block_id(gpu.Dimension.x)
+      is_first_block = arith.cmpi(
+          arith.CmpIPredicate.eq, block_id_x, c(0, index)
+      )
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          swizzle=None,
+          barrier=barrier,
+          collective=gpu.Dimension.x,
+          leader_tracked=mgpu.CopyPartition.PARTITIONED(0),
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_FIRST,
+      )
+      with when(is_first_block):
+        barrier.wait()
+      cluster_barrier.arrive()
+      cluster_barrier.wait()
+      copy(tmp, memref_slice(dst, block_id_x), swizzle=None)
+
+    x = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+    smem_shape = (
+        jax.ShapeDtypeStruct(smem_shape_val, dtype),
+        mgpu.Barrier(1),
+        mgpu.ClusterBarrier(collective_dims=(gpu.Dimension.x,)),
+    )
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      y = mgpu.as_gpu_kernel(
+          kernel,
+          cluster,
+          (128, 1, 1),
+          x,
+          jax.ShapeDtypeStruct((2, *smem_shape_val), dtype),
+          smem_shape,
+          cluster=cluster,
+      )(x)
+    np.testing.assert_array_equal(y[0], x[:half])
+    np.testing.assert_array_equal(y[1], x[half:])
+    ptx_text = ptx()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx_text)
+    self.assertIn(".cta_group::2.L2::cache_hint", ptx_text)
+
+  @parameterized.parameters("evict_first", 0, mgpu.OOBFillMode.ZEROS)
+  def test_async_copy_l2_cache_hint_wrong_type(self, hint):
+    shape = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+    def kernel(ctx, src, dst, scratch):
+      del dst
+      tmp, barrier = scratch
+      ctx.async_copy(
+          src_ref=src, dst_ref=tmp, barrier=barrier, l2_cache_hint=hint
+      )
+
+    with self.assertRaisesRegex(TypeError, "Expected an L2CacheHint"):
+      mgpu.as_gpu_kernel(
+          kernel, (1, 1, 1), (128, 1, 1), shape, shape, (shape, mgpu.Barrier(1))
+      )
+
+  def test_async_copy_l2_cache_hint_unsupported_raises(self):
+    shape = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+    smem = (shape, mgpu.Barrier(1))
+
+    for l2_cache_hint in (
+        mgpu.L2CacheHint.EVICT_FIRST, mgpu.L2CacheHint.EVICT_NORMAL
+    ):
+      def smem_to_gmem_kernel(ctx, src, dst, scratch, hint=l2_cache_hint):
+        del src
+        tmp, _ = scratch
+        ctx.async_copy(src_ref=tmp, dst_ref=dst, l2_cache_hint=hint)
+
+      with self.assertRaisesRegex(
+          NotImplementedError, "only supported for GMEM -> SMEM copies"
+      ):
+        mgpu.as_gpu_kernel(
+            smem_to_gmem_kernel, (1, 1, 1), (128, 1, 1), shape, shape, smem
+        )
+
+    def cp_async_kernel(ctx, src, dst, scratch):
+      del dst
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=scratch,
+          implementation=mgpu.AsyncCopyImplementation.CP_ASYNC,
+          oob_mode=mgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_FIRST,
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "CP_ASYNC implementation does not support l2_cache_hint",
+    ):
+      mgpu.as_gpu_kernel(
+          cp_async_kernel, (1, 1, 1), (128, 1, 1), shape, shape, shape
+      )
+
+    def gather_kernel(ctx, src, dst, scratch):
+      del dst
+      tmp, barrier = scratch
+      i32 = ir.IntegerType.get_signless(32)
+      gather_idxs = mgpu.FragmentedArray.splat(
+          c(0, i32),
+          (64,),
+          layout=fa.TMA_INDICES_LAYOUT,
+          is_signed=False,
+      )
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          gmem_slice=(gather_idxs, slice(None)),
+          barrier=barrier,
+          l2_cache_hint=mgpu.L2CacheHint.EVICT_FIRST,
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "Gather/scatter TMA does not support l2_cache_hint",
+    ):
+      mgpu.as_gpu_kernel(
+          gather_kernel, (1, 1, 1), (128, 1, 1), shape, shape, smem
+      )
+
 
 class FragmentedArrayTest(TestCase, jtu.CudaArchSpecificTest):
 

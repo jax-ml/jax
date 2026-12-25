@@ -360,6 +360,9 @@ llvm::LogicalResult AsyncLoadOp::verify() {
           "Only the `promise_in_bounds` out-of-bounds fill mode is supported "
           "without a `barrier`.");
     }
+    if (getL2CacheHint().has_value()) {
+      return emitOpError("`l2_cache_hint` requires a `barrier`.");
+    }
   }
 
   return llvm::success();
