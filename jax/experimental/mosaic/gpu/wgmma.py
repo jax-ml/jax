@@ -28,7 +28,19 @@ import numpy as np
 from . import fragmented_array as fa
 from . import mma_utils
 from . import utils
-from .mma import SUPPORTED_F8_TYPES
+from .mma import MMALayouts, SUPPORTED_F8_TYPES
+
+
+def reg_lhs_layout(element_type: ir.Type) -> fa.TiledLayout:
+  """Returns the required FragmentedArray layout for WGMMA A in registers."""
+  bw = utils.bitwidth(element_type)
+  if bw == 8:
+    return fa.WGMMA_LAYOUT_8BIT
+  if bw == 16:
+    return fa.WGMMA_LAYOUT
+  if bw == 32:
+    return MMALayouts(element_type, m_warps=4).lhs
+  raise ValueError(f"Unsupported A register array dtype: {element_type}")
 
 
 bytewidth = utils.bytewidth
@@ -121,6 +133,7 @@ def _wgmma_m64(
     a: fa.FragmentedArray | mma_utils.SmemDescriptor,
     b_desc: mma_utils.SmemDescriptor,
     m_start: int,
+    n_start: int,
     n: int,
     k: int,
     a_element_type: ir.Type,
@@ -131,20 +144,24 @@ def _wgmma_m64(
     raise ValueError(f"Unsupported wgmma types {(out_ty, a_element_type)=}")
   if not _supported_wgmma_types(out_ty, b_element_type):
     raise ValueError(f"Unsupported wgmma types {(out_ty, b_element_type)=}")
-  if n % 8:
-    raise ValueError
+  if n % 8 or n > 256:
+    raise ValueError(f"N must be a multiple of 8 and <= 256, got: {n}")
 
   bf16 = ir.BF16Type.get()
   f16 = ir.F16Type.get()
+  f32 = ir.F32Type.get()
   i8 = ir.IntegerType.get_signless(8)
   i32 = ir.IntegerType.get_signless(32)
   f8e5m2 = ir.Float8E5M2Type.get()
   f8e4m3fn = ir.Float8E4M3FNType.get()
   if a_in_regs := isinstance(a, fa.FragmentedArray):
-    if a.mlir_dtype not in {bf16, f16, i8, f8e5m2, f8e4m3fn}:
+    if a.mlir_dtype not in {bf16, f16, f32, i8, f8e5m2, f8e4m3fn}:
       raise ValueError(f"Unsupported A register array dtype: {a.mlir_dtype}")
-    if a.layout not in {fa.WGMMA_LAYOUT, fa.WGMMA_LAYOUT_8BIT}:
-      raise ValueError("Unsupported A register array layout")
+    if a.layout != reg_lhs_layout(a.mlir_dtype):
+      raise ValueError(
+          f"Unsupported A register array layout {a.layout} for dtype"
+          f" {a.mlir_dtype}"
+      )
     a_transpose = None
   else:
     a_transpose = a.fastest_dim != mma_utils.Dim.K
@@ -181,7 +198,7 @@ def _wgmma_m64(
     num_imm_regs = 2
 
   if a_in_regs:
-    a_reg_constraints = ["r"] * 4  # 4x (b)f16x2 or s8x4 registers
+    a_reg_constraints = ["r"] * 4  # 4x f32, (b)f16x2, or s8x4 registers
     if supports_transpose:
       num_imm_regs -= 1  # transpose not supported for a in registers
   else:
@@ -271,7 +288,7 @@ def _wgmma_m64(
     else:
       assert isinstance(a, mma_utils.SmemDescriptor)
       a_args = [a.slice_i64(m_start, k_offset, k_instr)]
-    b_descriptor = b_desc.slice_i64(0, k_offset, k_instr)
+    b_descriptor = b_desc.slice_i64(n_start, k_offset, k_instr)
     assert len(a_args) == len(a_reg_constraints)
     acc_struct = llvm.inline_asm(
         llvm.StructType.get_literal([out_ty_field] * len(acc_regs)),
@@ -324,9 +341,9 @@ def wgmma(
   if a_in_regs := isinstance(a, fa.FragmentedArray):
     m, k2 = a.shape
     element_type2 = a.mlir_dtype
-    if element_type2 not in {f16, bf16, i8, f8e5m2, f8e4m3fn}:
+    if element_type2 not in {f16, bf16, f32, i8, f8e5m2, f8e4m3fn}:
       raise ValueError(
-          "Only f16, bf16, i8, f8e5m2, f8e4m3fn are supported for A "
+          "Only f16, bf16, f32, i8, f8e5m2, f8e4m3fn are supported for A "
           f"in registers, got {element_type2}"
       )
     if element_type2 == i8 and swizzle == 32:
@@ -389,9 +406,8 @@ def wgmma(
   # instructions must be issued in groups of the same width as the swizzle.
   m_group_elems = 64  # Hopper has a fixed M instruction shape.
   k_group_elems = swizzle // utils.bytewidth(element_type)
-  if n > 256 or n % 8:
-    raise ValueError(f"N must be a multiple of 8 and <= 256, got: {n}")
-  n_group_elems = n  # We assume only one N group below.
+  if n % 8:
+    raise ValueError(f"N must be a multiple of 8, got: {n}")
   if m % m_group_elems:
     raise ValueError(f"M must be a multiple of {m_group_elems}, got: {m}")
   if k % k_group_elems:
@@ -408,7 +424,7 @@ def wgmma(
       else element_type2
   )
 
-  # Step 3. Compute the operand descriptors.
+  # Step 3. Compute the operand descriptors and issue the instructions.
   if isinstance(a, fa.FragmentedArray):
     a_operand = wgmma_fence(a)  # Make sure the registers are ready.
   else:
@@ -419,27 +435,30 @@ def wgmma(
         logical_k_major=False,
         large_tile=(m_group_elems, k_group_elems),
     )
-  b_desc = mma_utils.create_descriptor(
-      b,
-      swizzle=swizzle,
-      mn_size=n_group_elems,
-      logical_k_major=True,
-      large_tile=(k_group_elems,) * 2,  # It's not a typo that we use k for n.
-  )
 
-  # Step 4. Issue the instructions.
   new_acc_regs = acc._value.registers.copy()
-  for mi in range(m_groups):
-    new_acc_regs[mi : mi + 1] = _wgmma_m64(
-        new_acc_regs[mi : mi + 1],
-        a_operand,
-        b_desc,
-        m_start=mi * m_group_elems,
-        n=n_group_elems,
-        k=k,
-        a_element_type=a_wgmma_element_type,
-        b_element_type=b_wgmma_element_type,
+  for n_offset in range(0, n, 256):
+    n_group_elems = min(256, n - n_offset)
+    b_desc = mma_utils.create_descriptor(
+        b,
+        swizzle=swizzle,
+        mn_size=n_group_elems,
+        logical_k_major=True,
+        large_tile=(k_group_elems,) * 2,  # It's not a typo that we use k for n.
     )
+    ns = slice(n_offset // 8, (n_offset + n_group_elems) // 8)
+    for mi in range(m_groups):
+      new_acc_regs[mi : mi + 1, ns] = _wgmma_m64(
+          new_acc_regs[mi : mi + 1, ns],
+          a_operand,
+          b_desc,
+          m_start=mi * m_group_elems,
+          n_start=n_offset,
+          n=n_group_elems,
+          k=k,
+          a_element_type=a_wgmma_element_type,
+          b_element_type=b_wgmma_element_type,
+      )
   return WGMMAAccumulator(
       _value=fa.FragmentedArray(
           _registers=new_acc_regs,

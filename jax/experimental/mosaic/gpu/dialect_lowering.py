@@ -46,6 +46,7 @@ from . import layouts as layouts_lib
 from . import tcgen05
 from . import utils
 from . import wgmma
+from .wgmma import reg_lhs_layout as wgmma_reg_lhs_layout
 
 
 @dataclasses.dataclass()
@@ -1709,11 +1710,7 @@ def _mgpu_wgmma_op_lowering_rule(
   b_swizzle = swizzle_from_transforms_attr(b_transforms)
 
   if isinstance(wgmma_op.a.type, ir.VectorType):
-    expected_a_layout = (
-        fa.WGMMA_LAYOUT_8BIT
-        if utils.bitwidth(element_type) == 8
-        else fa.WGMMA_LAYOUT
-    )
+    expected_a_layout = wgmma_reg_lhs_layout(element_type)
     assert in_layouts[1] == layouts_lib.to_layout_attr(expected_a_layout)
     a_operand = _fragmented_array_from_ir(wgmma_op.a, in_layouts[1], is_signed)
   else:
