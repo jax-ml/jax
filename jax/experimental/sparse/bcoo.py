@@ -15,6 +15,7 @@
 """BCOO (Bached coordinate format) matrix object and associated primitives."""
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 import functools
 from functools import partial
@@ -1838,6 +1839,212 @@ def bcoo_concatenate(operands: Sequence[BCOO], *, dimension: int) -> BCOO:
   return BCOO((new_data, new_indices), shape=out_aval.shape)
 
 
+def _reshape_index_block_limbs(
+    index_cols: Sequence[Array],
+    old_shape: tuple[int, ...],
+    new_shape: tuple[int, ...],
+    index_dtype: np.dtype,
+) -> tuple[Array, ...]:
+  """Reshape sparse indices with unsigned multi-limb arithmetic to avoid overflow."""
+  if config.enable_x64.value:
+    word_dtype = jnp.uint64
+    word_bits = 64
+  else:
+    word_dtype = jnp.uint32
+    word_bits = 32
+  half_bits = word_bits // 2
+  half_mask_int = (1 << half_bits) - 1
+  half_mask = word_dtype(half_mask_int)
+  half_shift = word_dtype(half_bits)
+  word_limit = 1 << word_bits
+
+  ref = index_cols[0]
+  zero = jnp.zeros(ref.shape, dtype=word_dtype)
+
+  # Build exact flattened indices as little-endian base-2**half_bits limbs.
+  max_val = math.prod(old_shape) - 1
+  num_limbs = max(1, (max_val.bit_length() + half_bits - 1) // half_bits)
+  limbs = [zero] * num_limbs
+
+  stride = 1
+  for col, dim in reversed(list(safe_zip(index_cols, old_shape))):
+    if dim > 1:
+      max_col = min(dim - 1, int(np.iinfo(col.dtype).max))
+      clipped = jnp.clip(
+          col, 0, np.array(max_col, dtype=col.dtype)
+      ).astype(word_dtype)
+      col_limbs = [clipped & half_mask]
+      if dim - 1 > half_mask_int:
+        col_limbs.append(clipped >> half_shift)
+
+      s = stride
+      s_limbs = []
+      while s:
+        s_limbs.append(s & half_mask_int)
+        s >>= half_bits
+
+      for b, c_limb in enumerate(col_limbs):
+        carry = zero
+        for a, s_limb in enumerate(s_limbs):
+          pos = a + b
+          if pos >= num_limbs:
+            break
+          # Bounded by (B - 1) + (B - 1)**2 + (B - 1) == B**2 - 1 == 2**word_bits - 1.
+          total = limbs[pos] + c_limb * word_dtype(s_limb) + carry
+          limbs[pos] = total & half_mask
+          carry = total >> half_shift
+        pos = len(s_limbs) + b
+        while pos < num_limbs:
+          total = limbs[pos] + carry
+          limbs[pos] = total & half_mask
+          carry = total >> half_shift
+          pos += 1
+    stride *= dim
+
+  # Unravel limbs into new_shape using chunked division by each static dim.
+  out_cols: list[Array] = [zero] * len(new_shape)
+  remaining_max = max_val
+  for out_idx in range(len(new_shape) - 1, 0, -1):
+    dim = new_shape[out_idx]
+    if dim == 1:
+      out_cols[out_idx] = jnp.zeros(ref.shape, dtype=index_dtype)
+      continue
+    rem = zero
+    q_limbs = [zero] * len(limbs)
+    if dim <= word_limit // 2:
+      chunk_bits = half_bits
+      while dim * (1 << chunk_bits) > word_limit:
+        chunk_bits //= 2
+      chunk_shift = word_dtype(chunk_bits)
+      chunk_mask = word_dtype((1 << chunk_bits) - 1)
+      dim_val = word_dtype(dim)
+      for idx in range(len(limbs) - 1, -1, -1):
+        w = limbs[idx]
+        q_w = zero
+        for shift in range(half_bits - chunk_bits, -1, -chunk_bits):
+          s_w = word_dtype(shift)
+          chunk = (w >> s_w) & chunk_mask
+          cur = (rem << chunk_shift) | chunk
+          q_chunk, rem = jnp.divmod(cur, dim_val)
+          q_w = q_w | (q_chunk << s_w)
+        q_limbs[idx] = q_w
+    else:
+      one = word_dtype(1)
+      top_shift = word_dtype(word_bits - 1)
+      dim_mod = word_dtype(dim & (word_limit - 1))
+      for idx in range(len(limbs) - 1, -1, -1):
+        w = limbs[idx]
+        q_w = zero
+        for shift in range(half_bits - 1, -1, -1):
+          s_w = word_dtype(shift)
+          bit = (w >> s_w) & one
+          hi = rem >> top_shift
+          val = (rem << one) | bit
+          ge = (hi != 0) if dim == word_limit else ((hi != 0) | (val >= dim_mod))
+          rem = jnp.where(ge, val - dim_mod, val)
+          q_w = q_w | (ge.astype(word_dtype) << s_w)
+        q_limbs[idx] = q_w
+
+    out_cols[out_idx] = rem.astype(index_dtype)
+    remaining_max //= dim
+    new_num_limbs = max(1, (remaining_max.bit_length() + half_bits - 1) // half_bits)
+    limbs = q_limbs[:new_num_limbs]
+
+  lead = limbs[0]
+  for k, w in enumerate(limbs[1:], 1):
+    lead = lead | (w << word_dtype(k * half_bits))
+  out_cols[0] = lead.astype(index_dtype)
+  return tuple(out_cols)
+
+
+def _reshape_index_block(
+    index_cols: Sequence[Array],
+    old_shape: tuple[int, ...],
+    new_shape: tuple[int, ...],
+    index_dtype: np.dtype,
+) -> tuple[Array, ...]:
+  block_size = math.prod(old_shape)
+  candidates: list[np.dtype] = [index_dtype]
+  for candidate in (np.dtype(np.int32), np.dtype(np.uint32)):
+    if candidate not in candidates:
+      candidates.append(candidate)
+  if config.enable_x64.value:
+    for candidate in (np.dtype(np.int64), np.dtype(np.uint64)):
+      if candidate not in candidates:
+        candidates.append(candidate)
+
+  max_idx = int(np.iinfo(index_dtype).max)
+  max_signed = int(np.iinfo(np.int64 if config.enable_x64.value else np.int32).max)
+  max_dim = max(*old_shape, *new_shape)
+  for flat_dtype in candidates:
+    if block_size - 1 <= int(np.iinfo(flat_dtype).max):
+      if np.issubdtype(flat_dtype, np.unsignedinteger) and max_dim > max_signed:
+        continue
+      # Clip in index_dtype before widening to an unsigned flat_dtype so
+      # negative indices clip to 0 rather than wrapping.
+      cols = tuple(
+          jnp.clip(
+              col, 0, np.array(min(dim - 1, max_idx), dtype=index_dtype)
+          ).astype(flat_dtype)
+          for col, dim in safe_zip(index_cols, old_shape)
+      )
+      flat_indices = jnp.ravel_multi_index(cols, dims=old_shape, mode='clip')
+      new_cols = jnp.unravel_index(flat_indices, new_shape)
+      return tuple(col.astype(index_dtype) for col in new_cols)
+
+  return _reshape_index_block_limbs(index_cols, old_shape, new_shape, index_dtype)
+
+
+def _reshape_sparse_indices(
+    index_cols: Sequence[Array],
+    old_shape: tuple[int, ...],
+    new_shape: tuple[int, ...],
+    index_dtype: np.dtype,
+) -> tuple[Array, ...]:
+  ref = index_cols[0]
+  if 0 in old_shape or 0 in new_shape:
+    return tuple(jnp.zeros(ref.shape, dtype=index_dtype) for _ in new_shape)
+
+  max_idx = int(np.iinfo(index_dtype).max)
+  if any(d - 1 > max_idx for d in new_shape):
+    raise ValueError(
+        f"bcoo_reshape: index dtype {index_dtype} is not large enough to hold "
+        f"indices for reshaped sparse dimensions {new_shape}.")
+
+  out_cols: list[Array] = []
+  i = j = 0
+  n_old, n_new = len(old_shape), len(new_shape)
+  while i < n_old or j < n_new:
+    while i < n_old and old_shape[i] == 1:
+      i += 1
+    while j < n_new and new_shape[j] == 1:
+      out_cols.append(jnp.zeros(ref.shape, dtype=index_dtype))
+      j += 1
+    if i >= n_old and j >= n_new:
+      break
+    i0, j0 = i, j
+    old_prod = old_shape[i]
+    new_prod = new_shape[j]
+    i += 1
+    j += 1
+    while old_prod != new_prod:
+      if old_prod < new_prod:
+        old_prod *= old_shape[i]
+        i += 1
+      else:
+        new_prod *= new_shape[j]
+        j += 1
+    if i - i0 == 1 and j - j0 == 1:
+      max_col = min(old_shape[i0] - 1, max_idx)
+      out_cols.append(
+          jnp.clip(index_cols[i0], 0, np.array(max_col, dtype=index_dtype)))
+    else:
+      out_cols.extend(
+          _reshape_index_block(
+              index_cols[i0:i], old_shape[i0:i], new_shape[j0:j], index_dtype))
+  return tuple(out_cols)
+
+
 def bcoo_reshape(mat: BCOO, *, new_sizes: Sequence[int],
                  dimensions: Sequence[int] | None = None,
                  sharding=None) -> BCOO:
@@ -1866,7 +2073,11 @@ def bcoo_reshape(mat: BCOO, *, new_sizes: Sequence[int],
   batch_size = math.prod(batch_shape)
   sparse_size = math.prod(sparse_shape)
 
-  cuml_shape = np.cumprod(new_sizes)
+  cuml_shape: list[int] = []
+  prod = 1
+  for s in new_sizes:
+    prod *= int(s)
+    cuml_shape.append(prod)
   if batch_size != 1 and batch_size not in cuml_shape:
     raise ValueError("bcoo_reshape: new shape cannot mix batch and sparse dimensions; "
                      f"got shape={mat.shape} new_shape={new_sizes} with n_batch={mat.n_batch}")
@@ -1874,10 +2085,10 @@ def bcoo_reshape(mat: BCOO, *, new_sizes: Sequence[int],
     raise ValueError("bcoo_reshape: new shape cannot mix sparse and dense dimensions; "
                      f"got shape={mat.shape} new_shape={new_sizes} with n_dense={mat.n_dense}")
 
-  i1 = cuml_shape.searchsorted(batch_size, side='right')
-  i2 = cuml_shape.searchsorted(batch_size * sparse_size, side='right')
+  i1 = bisect.bisect_right(cuml_shape, batch_size)
+  i2 = bisect.bisect_right(cuml_shape, batch_size * sparse_size)
   new_batch_shape, new_sparse_shape, new_dense_shape = split_list(
-      new_sizes, [int(i1), int(i2 - i1)])
+      new_sizes, [i1, i2 - i1])
 
   # Reshape batch & dense dimensions: this is accomplished via a standard reshape.
   data = lax.reshape(
@@ -1893,11 +2104,11 @@ def bcoo_reshape(mat: BCOO, *, new_sizes: Sequence[int],
   elif sparse_shape:
     index_cols = tuple(indices[..., i] for i in sparse_perm)
     sparse_shape = [int(mat.shape[mat.n_batch + i]) for i in sparse_perm]
-    flat_indices = jnp.ravel_multi_index(index_cols, dims=tuple(sparse_shape), mode='clip')
     with jax.numpy_rank_promotion('allow'):
       oob_indices = (indices >= jnp.array(mat.shape[mat.n_batch: mat.n_batch + mat.n_sparse],
                                           dtype=indices.dtype)).any(-1, keepdims=True)
-    new_index_cols = jnp.unravel_index(flat_indices, new_sparse_shape)
+    new_index_cols = _reshape_sparse_indices(
+        index_cols, tuple(sparse_shape), tuple(new_sparse_shape), indices.dtype)
     indices = jnp.concatenate([col[..., None] for col in new_index_cols], axis=-1)
     indices = jnp.where(oob_indices, jnp.array(new_sparse_shape, dtype=indices.dtype), indices)
 
