@@ -307,6 +307,20 @@ def _are_specs_overlapping(lhs, rhs):
   rhs = (rhs,) if isinstance(rhs, str) else rhs
   return not set(lhs).isdisjoint(rhs)
 
+# Sharding K is only valid if each shard holds whole scale blocks. Otherwise,
+# drops the K sharding of lhs and rhs.
+def _drop_unaligned_k_sharding(lhs, rhs, shapes):
+  k_spec = lhs.spec[2]
+  if k_spec is None:
+    return lhs, rhs
+  k_axes = (k_spec,) if isinstance(k_spec, str) else k_spec
+  num_k_shards = np.prod([lhs.mesh.shape[axis] for axis in k_axes])
+  if all(s.shape[2] % num_k_shards == 0 for s in shapes[2:]):
+    return lhs, rhs
+  drop_k = lambda s: NamedSharding(s.mesh, P(*s.spec[:2], None))
+  return drop_k(lhs), drop_k(rhs)
+
+
 def _get_output_sharding(shardings):
   lhs, rhs = shardings[0], shardings[1]
   batch_spec, m_spec, _ = lhs.spec
@@ -400,7 +414,7 @@ def _scaled_matmul_partition(
   shardings = tree_util.tree_map(lambda x: x.sharding, shapes)
   _check_shardings(shardings)
 
-  lhs, rhs = shardings[0], shardings[1]
+  lhs, rhs = _drop_unaligned_k_sharding(shardings[0], shardings[1], shapes)
   out = output_shape[0].sharding
   use_all_reduce = _enable_all_reduce(lhs, rhs)
   reduce_scatter_dim = _get_reduce_scatter_dim(lhs, rhs, out)
