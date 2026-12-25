@@ -35,6 +35,7 @@ from jax._src.random.core import (
     _bits_to_normal,
     _check_broadcast_shapes,
     _poisson_from_normal,
+    _poisson_scaled_divide,
     _safe_int_to_float,
     _signed_midpoint_and_complement,
 )
@@ -1194,6 +1195,32 @@ class DistributionsTest(RandomTestBase):
     # based on the central limit theorem).
     self.assertAllClose(samples.mean(), lam, rtol=0.02, check_dtypes=False)
     self.assertAllClose(samples.var(), lam, rtol=0.03, check_dtypes=False)
+
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testPoissonScaledDivideMixedRange(self, dtype):
+    finfo = np.finfo(dtype)
+    denominator = np.asarray(
+        [2 * finfo.tiny, 4 * finfo.tiny, 1., finfo.max / 4,
+         finfo.max / 2], dtype=dtype)
+    numerator = denominator.copy()
+    expected = np.ones_like(denominator)
+    self.assertArraysEqual(
+        _poisson_scaled_divide(numerator, denominator), expected)
+    self.assertArraysEqual(
+        jax.jit(_poisson_scaled_divide)(numerator, denominator), expected)
+
+  def testPoissonLargeLambdaVariance(self):
+    # Check both contraction and inflation of the rejection-sampling
+    # variance, using the same total number of samples as a scalar test.
+    lam = np.asarray([3e6, 1e8], dtype=np.float32)
+    rates = jnp.repeat(jnp.asarray(lam), 10000)
+    samples = np.asarray(
+        random.poisson(self.make_key(0), rates, dtype=np.int32)
+    ).astype(np.float64).reshape(2, 10000)
+    self.assertAllClose(samples.mean(axis=1), lam, rtol=1e-4,
+                        check_dtypes=False)
+    self.assertAllClose(samples.var(axis=1), lam, rtol=0.05,
+                        check_dtypes=False)
 
   def testPoissonBatched(self):
     key = self.make_key(1)
