@@ -35,6 +35,7 @@ from jax._src.numpy import vectorize as jnp_vectorize
 from jax._src.numpy.util import (
     check_arraylike, ensure_arraylike, promote_dtypes, promote_dtypes_inexact,
     promote_dtypes_complex, promote_args_inexact)
+from jax._src.scipy.logm import logm as logm
 from jax._src.scipy.special import comb
 from jax._src.tpu.linalg import qdwh
 from jax._src.typing import Array, ArrayLike, DTypeLike
@@ -1452,7 +1453,8 @@ def expm(A: ArrayLike, *, upper_triangular: bool = False, max_squarings: int = 1
     norm and ``c=2.42`` for float64/complex128, or ``c=1.97`` for float32/complex64.
 
   See Also:
-    :func:`jax.scipy.linalg.expm_frechet`
+    - :func:`jax.scipy.linalg.expm_frechet`
+    - :func:`jax.scipy.linalg.logm`
 
   Examples:
 
@@ -2260,7 +2262,8 @@ def sqrtm(A: ArrayLike, blocksize: int = 1) -> Array:
     An array of shape ``(N, N)`` containing the matrix square root of ``A``
 
   See Also:
-    :func:`jax.scipy.linalg.expm`
+    - :func:`jax.scipy.linalg.expm`
+    - :func:`jax.scipy.linalg.logm`
 
   Examples:
     >>> a = jnp.array([[1., 2., 3.],
