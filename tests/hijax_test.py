@@ -3494,6 +3494,129 @@ class HijaxTest(jtu.JaxTestCase):
       self.assertIsInstance(out_jit, jax.Array)
       self.assertArraysEqual(out_jit, x)
 
+  def test_custom_linear_solve_hitype(self):
+    @dataclass(frozen=True)
+    class Box:
+      val: jax.Array
+
+    @dataclass(frozen=True)
+    class BoxTy(HiType):
+      val_aval: core.ShapedArray
+
+      def lo_ty(self):
+        return [self.val_aval]
+
+      def lower_val(self, hi_val: Box) -> list[jax.Array]:
+        return [hi_val.val]
+
+      def raise_val(self, val) -> Box:
+        return Box(val)
+
+      def to_tangent_aval(self):
+        return self
+
+      def vspace_zero(self):
+        return Box(jnp.zeros(self.val_aval.shape, self.val_aval.dtype))
+
+      def vspace_add(self, x: Box, y: Box) -> Box:
+        return Box(x.val + y.val)
+
+    register_hitype(Box, lambda b: BoxTy(core.typeof(b.val)))
+
+    class BoxScale(HiPrim):
+      def __init__(self, a_aval, b_aval):
+        self.in_avals = (a_aval, b_aval)
+        self.out_aval = b_aval
+        self.params = {}
+        super().__init__()
+
+      def expand(self, a, b):
+        return Box(a * b.val)
+
+      def jvp(self, primals, tangents):
+        (a, b), (adot, bdot) = primals, tangents
+        out = box_scale(a, b)
+        bdot = instantiate_zeros(bdot)
+        if type(adot) is Zero:
+          return out, box_scale(a, bdot)
+        return out, Box(a * bdot.val + adot * b.val)
+
+      def transpose(self, out_ct, a, b):
+        b.accum(box_scale(a, out_ct))
+
+    def box_scale(a, b):
+      return BoxScale(core.typeof(a), core.typeof(b))(a, b)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    box = Box(x)
+
+    # Eager and jit identity solve on single-array HiType (without .shape).
+    out_eager = jax.lax.custom_linear_solve(lambda t: t, box, lambda mv, r: r)
+    self.assertIsInstance(out_eager, Box)
+    self.assertArraysEqual(out_eager.val, x)
+
+    out_jit = jax.jit(
+        lambda b: jax.lax.custom_linear_solve(lambda t: t, b, lambda mv, r: r)
+    )(box)
+    self.assertIsInstance(out_jit, Box)
+    self.assertArraysEqual(out_jit.val, x)
+
+    # Multi-array HiType (QArray) under jit.
+    q = QArray(jnp.arange(6, dtype=jnp.int8).reshape(2, 3),
+               jnp.array([1.0, 2.0], dtype=jnp.float32))
+    q_jit = jax.jit(
+        lambda b: jax.lax.custom_linear_solve(lambda t: t, b, lambda mv, r: r)
+    )(q)
+    self.assertIsInstance(q_jit, QArray)
+    self.assertArraysEqual(q_jit.arr, q.arr)
+    self.assertArraysEqual(q_jit.scale, q.scale)
+
+    # has_aux=True and mixed (HiType, Array) pytree under jit.
+    out_b, aux = jax.jit(
+        lambda b: jax.lax.custom_linear_solve(
+            lambda t: t, b, lambda mv, r: (r, jnp.array(3.0)), has_aux=True)
+    )(box)
+    self.assertIsInstance(out_b, Box)
+    self.assertArraysEqual(out_b.val, x)
+    self.assertAllClose(aux, jnp.array(3.0))
+
+    mixed = (box, jnp.array([1.0, 2.0], dtype=jnp.float32))
+    out_m = jax.jit(
+        lambda b: jax.lax.custom_linear_solve(lambda t: t, b, lambda mv, r: r)
+    )(mixed)
+    self.assertIsInstance(out_m[0], Box)
+    self.assertArraysEqual(out_m[0].val, x)
+    self.assertArraysEqual(out_m[1], mixed[1])
+
+    # JVP and VJP under jit (symmetric=True and symmetric=False).
+    f_sym = lambda b: jax.lax.custom_linear_solve(
+        lambda t: box_scale(jnp.array(2.0), t), b,
+        lambda mv, r: box_scale(jnp.array(0.5), r),
+        symmetric=True)
+    primal, tangent = jax.jit(
+        lambda b, db: jax.jvp(f_sym, (b,), (db,))
+    )(box, Box(jnp.ones(4, dtype=jnp.float32)))
+    self.assertAllClose(primal.val, 0.5 * x)
+    self.assertAllClose(tangent.val, 0.5 * jnp.ones(4, dtype=jnp.float32))
+
+    primal2, vjp_fn = jax.vjp(jax.jit(f_sym), box)
+    (ct,) = vjp_fn(Box(jnp.ones(4, dtype=jnp.float32)))
+    self.assertAllClose(primal2.val, 0.5 * x)
+    self.assertAllClose(ct.val, 0.5 * jnp.ones(4, dtype=jnp.float32))
+
+    f_nonsym = lambda b: jax.lax.custom_linear_solve(
+        lambda t: box_scale(jnp.array(2.0), t), b,
+        lambda mv, r: box_scale(jnp.array(0.5), r),
+        transpose_solve=lambda vm, r: box_scale(jnp.array(0.5), r),
+        symmetric=False)
+    def vjp_in_jit(b, ct_in):
+      y, fn = jax.vjp(f_nonsym, b)
+      (ct_out,) = fn(ct_in)
+      return y, ct_out
+    primal3, ct3 = jax.jit(vjp_in_jit)(box, Box(jnp.ones(4, dtype=jnp.float32)))
+    self.assertAllClose(primal3.val, 0.5 * x)
+    self.assertAllClose(ct3.val, 0.5 * jnp.ones(4, dtype=jnp.float32))
+
 
 class RefTest(jtu.JaxTestCase):
 
