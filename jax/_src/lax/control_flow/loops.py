@@ -1509,7 +1509,7 @@ batching.fancy_primitive_batchers[scan_p] = _scan_batching_rule
 core.custom_typechecks[scan_p] = partial(_scan_typecheck, False)
 pe.partial_eval_jaxpr_custom_rules[scan_p] = _scan_partial_eval_custom
 pe.dce_rules[scan_p] = _scan_dce_rule
-state_discharge.register_discharge_rule(scan_p)(_scan_state_discharge_rule)
+state_discharge.register_discharge_rule(scan_p, unpin_linvals=True)(_scan_state_discharge_rule)
 remat.rules[scan_p] = _scan_remat
 
 def _scan_is_high(*_, jaxpr, **__) -> bool:
@@ -2536,7 +2536,7 @@ def _while_partition_rule(in_avals, out_avals, *args, cond_jaxpr, body_jaxpr,
 
 mlir.register_lowering(while_p, _while_lowering)
 core.decompose_partition_rules[while_p] = _while_partition_rule
-state_discharge.register_discharge_rule(while_p)(_while_discharge_rule)
+state_discharge.register_discharge_rule(while_p, unpin_linvals=True)(_while_discharge_rule)
 pe.dce_rules[while_p] = _while_dce_rule
 
 def _while_is_high(*_, cond_jaxpr, body_jaxpr, **__):
