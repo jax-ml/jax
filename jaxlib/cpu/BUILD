@@ -37,6 +37,10 @@ cc_library(
     # compatible with libtpu
     copts = ["-fexceptions"],
     features = ["-use_header_modules"],
+    linkopts = select({
+        "//jaxlib/tools:macos_arm64": ["-framework", "Accelerate"],
+        "//conditions:default": [],
+    }),
     visibility = [
         "//jax:internal",
     ] + jax_visibility("jaxlib/cpu/lapack_kernels"),
