@@ -882,14 +882,7 @@ def _cholesky_shape_rule(shape):
 def _cholesky_jvp_rule(primals, tangents):
   x, = primals
   sigma_dot, = tangents
-  if dtypes.issubdtype(sigma_dot.dtype, np.complexfloating):
-    r, i = lax.real(sigma_dot), lax.imag(sigma_dot)
-    sigma_dot = lax.complex(
-        _tril(r) + _T(_tril(r, -1)),
-        _tril(i, -1) - _T(_tril(i, -1)),
-    )
-  else:
-    sigma_dot = _tril(sigma_dot) + _T(_tril(sigma_dot, -1))
+  sigma_dot = _hermitian_from_lower_triangle(sigma_dot)
   L = _tril(cholesky_p.bind(x))
 
   # Forward-mode rule from https://arxiv.org/pdf/1602.07527.pdf
@@ -1370,9 +1363,12 @@ def _eigh_jvp_rule(
   # https://www.win.tue.nl/analysis/reports/rana06-33.pdf and
   # https://people.orie.cornell.edu/aslewis/publications/99-clarke.pdf
   a_dot, = tangents
+  # The wrapper has already symmetrized the input if requested. The
+  # primitive reads only the selected triangle, so its tangent must too.
+  a_dot = _hermitian_from_lower_triangle(a_dot if lower else _H(a_dot))
 
   v, w_real = eigh_p.bind(
-      symmetrize(a),
+      a,
       lower=lower,
       sort_eigenvalues=sort_eigenvalues,
       subset_by_index=subset_by_index,
@@ -3176,6 +3172,16 @@ def _H(x: Array) -> Array:
   return _T(x).conj()
 
 def symmetrize(x: Array) -> Array: return (x + _H(x)) / 2
+
+def _hermitian_from_lower_triangle(x: Array) -> Array:
+  """Reflect the lower triangle and discard the imaginary diagonal."""
+  if dtypes.issubdtype(x.dtype, np.complexfloating):
+    r, i = lax.real(x), lax.imag(x)
+    return lax.complex(
+        _tril(r) + _T(_tril(r, -1)),
+        _tril(i, -1) - _T(_tril(i, -1)),
+    )
+  return _tril(x) + _T(_tril(x, -1))
 
 def _tril(m: Array, k:int = 0) -> Array:
   *_, N, M = m.shape
