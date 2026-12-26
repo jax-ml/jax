@@ -174,6 +174,111 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker)
     self._CompileAndCheck(lax_fun, args_maker)
 
+  def testLogSumExpZeroWeightJacobian(self):
+    # Regression for https://github.com/jax-ml/jax/issues/22398.
+    a = jnp.zeros(2)
+    b = jnp.array([1., 0.])
+    fun = lambda b: lsp_special.logsumexp(a, axis=0, b=b)
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jac(fun)(b), jnp.ones_like(b))
+      self.assertAllClose(jax.jit(jac(fun))(b), jnp.ones_like(b))
+
+  @jtu.sample_product(large=[False, True], negative=[False, True], jit=[False, True])
+  def testLogSumExpZeroWeightMixedDerivatives(self, large, negative, jit):
+    a = jnp.array([0., 90. if large else 1.], dtype=jnp.float32)
+    b = jnp.array([-10. if negative else 10., 0.], dtype=jnp.float32)
+    def fun(a, b):
+      return lsp_special.logsumexp(a, b=b, return_sign=True)[0]
+
+    # Calculate the analytic result in host float64; no JAX x64 is needed.
+    q = np.exp(np.asarray(a, np.float64)) / float(b[0])
+    p = np.asarray(b, np.float64) * q
+    mixed = ((np.eye(2) - p[:, None]) * q[None, :]).astype(np.float32)
+    q = q.astype(np.float32)
+    run = jax.jit if jit else lambda f: f
+    self.assertAllClose(run(jax.jacfwd(fun, 1))(a, b), q, rtol=1e-5, atol=1e-6)
+    for jac in (jax.jacfwd(jax.grad(fun, 0), 1),
+                lambda a, b: jax.jacfwd(jax.grad(fun, 1), 0)(a, b).T):
+      self.assertAllClose(run(jac)(a, b), mixed, rtol=1e-5, atol=1e-6)
+
+  @jax.numpy_rank_promotion('allow')
+  def testLogSumExpZeroWeightMixedBroadcastMask(self):
+    a = jnp.array([[0., 1., -1.], [1., -1., 0.]])
+    b = jnp.array([2., 0., -0.25])
+    mask = jnp.array([[True, True, False], [True, True, True]])
+    def fun(a, b):
+      return lsp_special.logsumexp(a, b=b, where=mask, axis=1,
+                                   return_sign=True)[0].sum()
+    def reference(a, b):
+      return jnp.log(jnp.abs(jnp.where(mask, b * jnp.exp(a), 0).sum(1))).sum()
+    for inner, outer in ((0, 1), (1, 0)):
+      actual = jax.jit(jax.jacfwd(jax.grad(fun, inner), outer))(a, b)
+      expected = jax.jacfwd(jax.grad(reference, inner), outer)(a, b)
+      self.assertAllClose(actual, expected, rtol=1e-5, atol=1e-6)
+
+  def testLogSumExpDominantWeightMixedDerivative(self):
+    # The smaller mass is below one ulp at 1, but its contribution to
+    # the mixed derivative is representable.
+    a = jnp.array([0., -60.], dtype=jnp.float32)
+    b = jnp.array([2.**-40, 1.], dtype=jnp.float32)
+    fun = lambda a, b: lsp_special.logsumexp(a, b=b)
+    expected = np.float32(np.exp(-60.) / (2.**-40 + np.exp(-60.))**2)
+    for inner, outer in ((0, 1), (1, 0)):
+      mixed = jax.jacfwd(jax.grad(fun, inner), outer)(a, b)
+      self.assertAllClose(mixed[0, 0], expected, rtol=1e-5, atol=0)
+
+  @jax.numpy_dtype_promotion('standard')
+  def testLogSumExpIntegerWeightsGradient(self):
+    a = jnp.array([0., 1.])
+    b = jnp.array([2, 0])
+    fun = lambda a, b: lsp_special.logsumexp(a, b=b)
+    for run in (lambda f: f, jax.jit):
+      self.assertAllClose(run(jax.grad(fun, 0))(a, b), jnp.array([1., 0.]))
+      self.assertEqual(run(jax.grad(fun, 1, allow_int=True))(a, b).dtype,
+                       jax.dtypes.float0)
+
+  @jtu.sample_product(keepdims=[False, True], negative=[False, True])
+  @jax.numpy_rank_promotion('allow')
+  def testLogSumExpZeroWeightMask(self, keepdims, negative):
+    a = jnp.log(jnp.array([1., 2., 3.]))
+    b = jnp.array([[2., 0., 1.], [1., 0., 1.]])
+    if negative:
+      b = -b
+    mask = jnp.array([[True, True, False], [True, True, True]])
+
+    def fun(a, b):
+      return lsp_special.logsumexp(a, axis=1, b=b, where=mask,
+                                   keepdims=keepdims, return_sign=True)[0]
+
+    def reference(a, b):
+      total = jnp.where(mask, b * jnp.exp(a), 0).sum(1, keepdims=keepdims)
+      return jnp.log(jnp.abs(total))
+
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jax.jit(jac(fun, argnums=(0, 1)))(a, b),
+                          jac(reference, argnums=(0, 1))(a, b))
+
+  def testLogSumExpZeroWeightNonfinite(self):
+    a = jnp.array([0., jnp.inf, jnp.nan, 1000.])
+    b = jnp.array([2., 0., 0., 0.])
+    fun = lambda a, b: lsp_special.logsumexp(a, b=b)
+    self.assertAllClose(fun(a, b), jnp.log(b[0]))
+    for jac in (jax.jacfwd, jax.jacrev):
+      with jax.debug_infs(True), jax.debug_nans(True):
+        da, db = jax.jit(jac(fun, argnums=(0, 1)))(a, b)
+      self.assertAllClose(da, jnp.array([1., 0., 0., 0.]))
+      self.assertAllClose(db, jnp.array([0.5, 0., 0., 0.]))
+    self.assertTrue(jnp.isnan(fun(jnp.array([0., jnp.nan]), jnp.ones(2))))
+
+  def testLogSumExpZeroWeightBfloat16(self):
+    dtype = jnp.bfloat16
+    a = jnp.array([0., 88.5, 89.], dtype=dtype)
+    b = jnp.array([1., 0., 0.], dtype=dtype)
+    fun = lambda b: lsp_special.logsumexp(a, b=b)
+    expected = jnp.stack([jnp.ones_like(a[0]), jnp.exp(a[1]), jnp.zeros_like(a[0])])
+    for jac in (jax.jacfwd, jax.jacrev):
+      self.assertAllClose(jax.jit(jac(fun))(b), expected)
+
   def testLogSumExpOnes(self):
     # Regression test for https://github.com/jax-ml/jax/issues/7390
     args_maker = lambda: [np.ones(4, dtype='float32')]
