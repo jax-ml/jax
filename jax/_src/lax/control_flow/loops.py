@@ -1694,6 +1694,33 @@ def while_loop[T](cond_fun: Callable[[T], BooleanNumeric],
   if any(changed):
     init_aval = init_val_flat.map(core.typeof)
     cond_jaxpr, body_jaxpr, body_out_avals = _create_jaxpr(init_aval)
+  pred_varying = cond_jaxpr.out_avals[0].mat.varying
+  if pred_varying:
+    forwarded = pe._jaxpr_forwarding(body_jaxpr)
+    promote = [
+        f != i and isinstance(a, ShapedArray) and
+        bool(pred_varying - a.mat.varying)
+        for i, (f, a) in enumerate(zip(forwarded, init_aval))]
+    if any(promote):
+      def promote_carry(x, needed):
+        if not needed:
+          return x
+        mat = core.typeof(x).mat
+        missing = pred_varying - mat.varying
+        if missing & mat.unreduced:
+          raise NotImplementedError(
+              'while_loop cannot promote a modified unreduced carry')
+        reduced = missing & mat.reduced
+        if reduced:
+          x = core.reduced_vary_cast(x, tuple(reduced))
+        if invariant := missing - reduced:
+          x = core.pvary(x, tuple(invariant))
+        return x
+
+      init_val_flat = init_val_flat.map2(promote, promote_carry)
+      init_aval = init_val_flat.map(core.typeof)
+      cond_jaxpr, body_jaxpr, body_out_avals = _create_jaxpr(init_aval)
+
   if config.disable_jit.value and (
       _writes_refs(cond_jaxpr) or body_ran and _writes_refs(body_jaxpr)):
     raise NotImplementedError(
