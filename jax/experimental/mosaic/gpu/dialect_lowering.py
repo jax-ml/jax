@@ -857,7 +857,10 @@ def _vector_multi_dim_reduction_op_lowering_rule(
 
   if not isinstance(src.layout, fa.TiledLayout):
     raise NotImplementedError(f"Unsupported layout: {src.layout}")
-  reduced_dim = src.layout.tiling.tile_dimension(op.reduction_dims[0])
+  untiled_rank = len(src.shape) - len(src.layout.base_tile_shape)
+  reduced_axis = op.reduction_dims[0] - untiled_rank
+  assert reduced_axis >= 0, f"Cannot reduce untiled dimension {op.reduction_dims[0]}"
+  reduced_dim = src.layout.tiling.tile_dimension(reduced_axis)
   if any(reduced_dim[d] for d in src.layout.partitioned_warp_dims):
     # cross-warp reductions require scratch space.
     dtype = op.source.type.element_type
