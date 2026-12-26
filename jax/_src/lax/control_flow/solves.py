@@ -30,7 +30,6 @@ from jax._src.traceback_util import api_boundary
 from jax._src import flattree as ft
 from jax._src.tree_util import tree_leaves, tree_map, tree_structure
 from jax._src.util import split_list, safe_map
-import numpy as np
 
 from jax._src.lax.control_flow.common import (
     _check_tree,
@@ -280,9 +279,8 @@ def _flatten(args):
 
 def _check_shapes(func_name, expected_name, actual, expected):
   def _shape(x):
-    if isinstance(x, core.AbstractValue):
-      return x.shape if isinstance(x, core.ShapedArray) else x
-    return np.shape(x)
+    aval = x if isinstance(x, core.AbstractValue) else core.typeof(x)
+    return aval.shape if isinstance(aval, core.ShapedArray) else aval
   actual_shapes = _map(_shape, actual)
   expected_shapes = _map(_shape, expected)
   if actual_shapes != expected_shapes:
@@ -415,10 +413,12 @@ def _linear_solve_abstract_eval(*args, const_lengths, jaxprs):
   num_aux = len(jaxprs.solve.out_avals) - len(jaxprs.matvec.out_avals)
   if num_aux > 0:
     args_to_raise += tuple(jaxprs.solve.out_avals[-num_aux:])
-  out_vma = core.standard_vma_rule('linear_solve', *args_to_raise)
-  if any(core.getu(a)[0] or core.getr(a) for a in args_to_raise):
+  shaped_args = [a for a in args_to_raise if isinstance(a, core.ShapedArray)]
+  out_vma = core.standard_vma_rule('linear_solve', *shaped_args)
+  if any(core.getu(a)[0] or core.getr(a) for a in shaped_args):
     raise NotImplementedError
   return (tuple(a.update(manual_axis_type=a.mat.update(varying=out_vma))
+                if isinstance(a, core.ShapedArray) else a
                 for a in args_to_raise),
           jaxprs.solve.effects)
 
@@ -601,3 +601,11 @@ mlir.register_lowering(
                                    multiple_results=True))
 ad.primitive_transposes[linear_solve_p] = _linear_solve_transpose_rule
 batching.fancy_primitive_batchers[linear_solve_p] = _linear_solve_batching_rule
+
+
+def _linear_solve_is_high(*avals, const_lengths, jaxprs):
+  del const_lengths
+  return (any(a.is_high for a in avals) or
+          any(j is not None and j.is_high for j in jaxprs))
+linear_solve_p.is_high = _linear_solve_is_high  # type: ignore[method-assign]
+linear_solve_p.to_lojax = _custom_linear_solve_impl  # type: ignore[method-assign]
