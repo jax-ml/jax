@@ -970,8 +970,9 @@ class WGMMALayoutTest(TestCase):
              jnp.float8_e4m3fn, jnp.float8_e4m3fnuz],
       swizzle=(32, 64, 128),
       num_col_tiles=(1, 2, 3),
+      layout=(fa.WGMMA_LAYOUT, fa.TCGEN05_LAYOUT_8BIT),
   )
-  def test_load_and_store_tiled_f8(self, dtype, swizzle, num_col_tiles):
+  def test_load_and_store_tiled_f8(self, dtype, swizzle, num_col_tiles, layout):
     # We use a different test than `test_store_tiled` because converting
     # `iota` to `f8` type requires additional specialized logic that is not
     # yet available.
@@ -983,7 +984,9 @@ class WGMMALayoutTest(TestCase):
       del ctx
       smem_inp, smem_out = smem
       copy(inp, smem_inp, swizzle=swizzle)
-      arr = mgpu.FragmentedArray.load_tiled(smem_inp, swizzle=swizzle)
+      arr = mgpu.FragmentedArray.load_tiled(
+          smem_inp, swizzle=swizzle, layout=layout
+      )
       arr.store_tiled(smem_out, swizzle=swizzle)
       copy(smem_out, out, swizzle=swizzle)
     expected = (
@@ -1697,6 +1700,7 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       dtype_packing=[(jnp.float32, 1), (jnp.float16, 1), (jnp.float16, 2), (jnp.float8_e5m2, 4)],
       reg_tmem_layout=[
           (lambda _c, _p: tcgen05.LAYOUT, lambda _, p: tcgen05.tmem_default_layout(p)),
+          (lambda _c, _p: tcgen05.LAYOUT_8BIT, lambda _, p: tcgen05.tmem_default_layout(p)),
           (lambda _c, _p: fa.WGMMA_LAYOUT, tcgen05.tmem_half_lane_layout),
           (
               lambda c, _p: tcgen05.fa_m64_collective_layout(c),
@@ -1719,7 +1723,8 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     packed = jnp.finfo(dtype).bits * packing == 32
     if is_native_transfer and not packed:
       self.skipTest("Not implemented yet")
-    if not is_native_transfer and dtype == jnp.float8_e5m2:
+    is_8bit = dtype == jnp.float8_e5m2
+    if not is_native_transfer and is_8bit != (reg_layout == tcgen05.LAYOUT_8BIT):
       self.skipTest("Not implemented yet")
 
     def kernel(ctx, input, output, tmem):
@@ -2482,15 +2487,16 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
       in_jax_dtype=(jnp.float8_e5m2, jnp.float8_e4m3fn),
       n=(128, 256),
       rhs_transpose=(False, True),
+      lhs_layout=(fa.tmem_native_layout(vector_length=4), tcgen05.LAYOUT_8BIT),
   )
-  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose):
+  def test_mma_lhs_tmem_fp8(self, in_jax_dtype, n, rhs_transpose, lhs_layout):
     # On sm_107f, these MMAs use K=64 instructions (see `tcgen05.mma`).
     self._basic_mma_lhs_tmem_test(
         m=128,
         n=n,
         in_jax_dtype=in_jax_dtype,
         out_jax_dtype=jnp.float32,
-        lhs_layout=fa.tmem_native_layout(vector_length=4),
+        lhs_layout=lhs_layout,
         swizzle=128,
         rhs_transpose=rhs_transpose,
     )
