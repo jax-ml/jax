@@ -3258,7 +3258,8 @@ def _gen_derivatives(p: Array,
 @jit(static_argnums=(0, 2))
 def _gen_associated_legendre(l_max: int,
                              x: Array,
-                             is_normalized: bool) -> Array:
+                             is_normalized: bool,
+                             sin_theta: Array | None = None) -> Array:
   r"""Computes associated Legendre functions (ALFs) of the first kind.
 
   The ALFs of the first kind are used in spherical harmonics. The spherical
@@ -3298,6 +3299,9 @@ def _gen_associated_legendre(l_max: int,
     is_normalized: True if the associated Legendre functions are normalized.
       With normalization, `N_l^m` is applied such that the spherical harmonics
       form a set of orthonormal basis functions of L^2(S^2).
+    sin_theta: Optional 1D array of ``|sin(θ)|`` matching ``x = cos(θ)``. When
+      provided, used in place of ``sqrt(1 - x**2)`` to avoid catastrophic
+      cancellation and singular derivatives near the poles.
 
   Returns:
     The 3D array of shape `(l_max + 1, l_max + 1, len(x))` containing the values
@@ -3320,8 +3324,10 @@ def _gen_associated_legendre(l_max: int,
   p = p.at[(0, 0)].set(initial_value)
 
   # Compute the diagonal entries p(l,l) with recurrence.
+  if sin_theta is None:
+    sin_theta = jnp.sqrt(1.0 - x * x)
   y = jnp.cumprod(
-      jnp.broadcast_to(jnp.sqrt(1.0 - x * x), (l_max, x.shape[0])),
+      jnp.broadcast_to(sin_theta, (l_max, x.shape[0])),
       axis=0)
   p_diag = initial_value * jnp_einsum.einsum('i,ij->ij', f_a, y)
   diag_indices = jnp.diag_indices(l_max + 1)
@@ -3464,8 +3470,10 @@ def _sph_harm(n: Array,
   """Computes the spherical harmonics."""
 
   cos_colatitude = jnp.cos(theta)
+  sin_colatitude = jnp.abs(jnp.sin(theta))
 
-  legendre = _gen_associated_legendre(n_max, cos_colatitude, True)
+  legendre = _gen_associated_legendre(
+      n_max, cos_colatitude, True, sin_colatitude)
   legendre_val = legendre.at[abs(m), n, jnp.arange(len(n))].get(mode="clip")
 
   angle = abs(m) * phi
