@@ -956,8 +956,8 @@ def _dot_product_attention_core(query, key, value, bias, mask, is_causal,
   padded_logits = _apply_masks(logits, mask, is_causal, q_seqlen, kv_seqlen,
                                local_window_size)
 
-  # Softmax and it is always carried out in fp32.
-  padded_logits = padded_logits.astype(np.float32)
+  # Preserve float64 while promoting lower-precision logits.
+  padded_logits = padded_logits.astype(logits_dtype)
   probs = softmax(padded_logits, axis=-1).astype(key.dtype)
 
   encoded = jnp_einsum.einsum('BNTS,BSNH->BTNH', probs, value)

@@ -445,6 +445,21 @@ class NNFunctionsTest(jtu.JaxTestCase):
     self.assertAllClose(dV_ref, dV_ans, rtol=.01, atol=.01)
     self.assertAllClose(dbias_ref, dbias_ans, rtol=.02, atol=.02)
 
+  def testDotProductAttentionFloat64Precision(self):
+    with jax.enable_x64():
+      key = jnp.array([1e8, 1e8 + 1.], dtype=jnp.float64)
+      query = jnp.ones((1, 1, 1, 1), dtype=key.dtype)
+      value = jnp.array([0., 1.], dtype=key.dtype).reshape(1, 2, 1, 1)
+      def f(k):
+        return nn.dot_product_attention(
+            query, k.reshape(1, 2, 1, 1), value,
+            implementation='xla').sum()
+      expected = jax.nn.sigmoid(jnp.float64(1.))
+      for fn in (f, jax.jit(f)):
+        self.assertAllClose(fn(key), expected)
+        self.assertAllClose(jax.grad(fn)(key),
+                            jnp.array([-1., 1.]) * expected * (1 - expected))
+
   def testDotProductAttentionFloat64MaskDebugInfs(self):
     # Regression test for https://github.com/jax-ml/jax/issues/37422
     with jax.enable_x64():
