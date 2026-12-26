@@ -1257,7 +1257,7 @@ def _cond_partition_rule(in_avals, out_avals, *args, branches, **params):
 mlir.register_lowering(cond_p, _cond_lowering)
 core.decompose_partition_rules[cond_p] = _cond_partition_rule
 
-@register_discharge_rule(cond_p)
+@register_discharge_rule(cond_p, unpin_linvals=True)
 def _cond_state_discharge_rule(ctx, index, *args,
                                branches, **params):
   assert not ctx.should_discharge[0], "Can't discharge the index."
