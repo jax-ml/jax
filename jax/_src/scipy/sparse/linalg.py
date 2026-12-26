@@ -247,7 +247,8 @@ def _shapes(pytree):
 
 
 def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
-            maxiter=None, M=None, check_symmetric=False):
+            maxiter=None, M=None, check_symmetric=False,
+            assume_ipart_is_zero=False):
   if x0 is None:
     x0 = tree_map(jnp.zeros_like, b)
 
@@ -288,8 +289,8 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
   # real-valued positive-definite linear operators are symmetric
   def real_valued(x):
     return not issubclass(x.dtype.type, np.complexfloating)
-  symmetric = all(map(real_valued, tree_leaves(b))) \
-    if check_symmetric else False
+  symmetric = assume_ipart_is_zero or (
+      check_symmetric and all(map(real_valued, tree_leaves(b))))
   x = lax.custom_linear_solve(
       A,
       b,
@@ -301,7 +302,8 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
   return x, info
 
 
-def cg(A, b, x0=None, *, tol=1e-5, atol=0.0, maxiter=None, M=None):
+def cg(A, b, x0=None, *, tol=1e-5, atol=0.0, maxiter=None, M=None,
+       assume_ipart_is_zero=False):
   """Use Conjugate Gradient iteration to solve ``Ax = b``.
 
   The numerics of JAX's ``cg`` should exact match SciPy's ``cg`` (up to
@@ -349,6 +351,13 @@ def cg(A, b, x0=None, *, tol=1e-5, atol=0.0, maxiter=None, M=None):
       rate of convergence, which implies that fewer iterations are needed
       to reach a given error tolerance.
 
+  assume_ipart_is_zero : boolean, optional
+      Set to True when the linear operator has no imaginary part, even if
+      its dtype or the right hand side is complex. This lets differentiation
+      reuse the operator instead of constructing its transpose. Defaults to
+      False, which preserves the default symmetry check based on ``b``.
+      Do not set this for an operator with a nonzero imaginary part.
+
   See also
   --------
   scipy.sparse.linalg.cg
@@ -356,7 +365,8 @@ def cg(A, b, x0=None, *, tol=1e-5, atol=0.0, maxiter=None, M=None):
   """
   return _isolve(_cg_solve,
                  A=A, b=b, x0=x0, tol=tol, atol=atol,
-                 maxiter=maxiter, M=M, check_symmetric=True)
+                 maxiter=maxiter, M=M, check_symmetric=True,
+                 assume_ipart_is_zero=assume_ipart_is_zero)
 
 
 def _safe_normalize(x, thresh=None):

@@ -152,6 +152,29 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
         lambda x, y: lax_cg(posify(x), y),
         (a, b), order=2, rtol=2e-1)
 
+  @jtu.sample_product(assume_ipart_is_zero=[False, True])
+  def test_cg_assume_ipart_is_zero(self, assume_ipart_is_zero):
+    a = jnp.array([[4., 1.], [1., 3.]])
+    b = jnp.array([1. + 2.j, 3. - 1.j])
+    cotangent = jnp.array([2. - 1.j, 1. + 3.j])
+    matvec = lambda x: a @ x
+
+    def solve(rhs):
+      return lax_cg(matvec, rhs, assume_ipart_is_zero=assume_ipart_is_zero)
+
+    # A complex RHS uses a separate transpose unless explicitly opted in.
+    eqn, = [eqn for eqn in jax.make_jaxpr(solve)(b).jaxpr.eqns
+            if eqn.primitive.name == 'custom_linear_solve']
+    jaxprs = eqn.params['jaxprs']
+    self.assertEqual(jaxprs.matvec is jaxprs.vecmat, assume_ipart_is_zero)
+
+    # Compare both the solution and the transposed solve for a complex RHS.
+    expected = jnp.linalg.solve(a, b)
+    expected_cotangent = jnp.linalg.solve(a.T, cotangent)
+    actual, pullback = jax.vjp(jit(solve), b)
+    self.assertAllClose(expected, actual)
+    self.assertAllClose(expected_cotangent, pullback(cotangent)[0])
+
   def test_cg_ndarray(self):
     A = lambda x: 2 * x
     b = jnp.arange(9.0).reshape((3, 3))
