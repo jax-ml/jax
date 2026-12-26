@@ -38,6 +38,7 @@ from jax._src.interpreters import mlir
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton, Format, Layout
 from jax._src.lib import _jax
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.mesh import (empty_concrete_mesh, empty_abstract_mesh,
                            use_abstract_mesh)
@@ -1372,11 +1373,20 @@ def _sharding_indices_and_eq(src_sharding, dst_sharding, ndim):
   return hlos_eq and len_eq
 
 
+def _can_use_ifrt_reshard(x, layout) -> bool:
+  if (layout is not None or x.dtype == dtypes.float0 or
+      dtypes.is_string_or_bytes_dtype(x.dtype)):
+    return False
+  return x.sharding._device_assignment[0].client._supports_reshard_arrays
+
+
 def _array_shard_arg(xs, shardings, layouts, copy_semantics):
   util.test_event("_array_shard_arg")
   results = []
   batch_xs, batch_devs, batch_shardings, batch_indices = [], [], [], []
   batch_cs = []
+  reshard_xs, reshard_devs, reshard_shardings, reshard_indices = [], [], [], []
+  reshard_cs = []
 
   for i, (x, sharding, layout, cs) in enumerate(
       safe_zip(xs, shardings, layouts, copy_semantics)):
@@ -1408,12 +1418,41 @@ def _array_shard_arg(xs, shardings, layouts, copy_semantics):
       elif not same_layout:
         results.append(api.device_put(x, Format(layout, sharding)))
       else:
-        indices = sharding.addressable_devices_indices_map(x.shape).values()
         if x.sharding.num_devices == 1:
+          indices = sharding.addressable_devices_indices_map(x.shape).values()
           results.append(shard_device_array(x, devices, indices, sharding))
+        elif (jaxlib_extension_version >= 542 and
+              _can_use_ifrt_reshard(x, layout)):
+          results.append(None)
+          reshard_xs.append(x)
+          reshard_devs.append(devices)
+          reshard_shardings.append(sharding)
+          reshard_indices.append(i)
+          reshard_cs.append(cs)
         else:
+          indices = sharding.addressable_devices_indices_map(x.shape).values()
           results.append(
               shard_sharded_device_array_slow_path(x, devices, indices, sharding))
+
+  if reshard_xs:
+    util.test_event("batched_reshard_arrays")
+    copy_outs, reshard_outs = xc.batched_copy_and_reshard_arrays(
+        batch_xs, batch_devs, batch_shardings, batch_cs,
+        reshard_xs, reshard_shardings, reshard_cs)
+    for i, copy_out in safe_zip(batch_indices, copy_outs):
+      assert results[i] is None
+      results[i] = copy_out
+    for i, x, devices, sharding, reshard_out in safe_zip(
+        reshard_indices, reshard_xs, reshard_devs, reshard_shardings,
+        reshard_outs):
+      assert results[i] is None
+      if reshard_out is not None:
+        results[i] = reshard_out
+      else:
+        indices = sharding.addressable_devices_indices_map(x.shape).values()
+        results[i] = shard_sharded_device_array_slow_path(
+            x, devices, indices, sharding)
+    return results
 
   util.test_event("batched_copy_array")
   copy_outs = xc.batched_copy_array_to_devices_with_sharding(
