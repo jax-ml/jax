@@ -584,6 +584,15 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
       actual = lsp_special.spence(x)
       self.assertArraysEqual(actual, nan_array, check_dtypes=False)
 
+  def test_spence_grad(self):
+    # d/dx spence(x) = log(x) / (1 - x), with limit -1 at x = 1.
+    # Regression test: the gradient used to be 0 at x = 1 and NaN for
+    # 1 < x <= 2.
+    x = jnp.array([0.25, 0.5, 1.0, 1.25, 1.5, 2.0, 4.0])
+    grad = jax.grad(lambda x: jnp.sum(lsp_special.spence(x)))(x)
+    expected = jnp.where(x == 1.0, -1.0, jnp.log(x) / (1.0 - x))
+    self.assertAllClose(grad, expected, rtol=1e-6, check_dtypes=False)
+
   @jtu.sample_product(
     [dict(yshape=yshape, xshape=xshape, dx=dx, axis=axis)
       for yshape, xshape, dx, axis in [
