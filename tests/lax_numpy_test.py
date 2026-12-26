@@ -6703,38 +6703,53 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
         for axis in itertools.combinations(range(len(shape)), _num_axes)
     ],
     dtype=inexact_dtypes,
+    edge_order=[1, 2],
   )
-  def testGradient(self, shape, varargs, axis, dtype):
+  def testGradient(self, shape, varargs, axis, dtype, edge_order):
     rng = jtu.rand_default(self.rng())
     args_maker = self._GetArgsMaker(rng, [shape], [dtype])
-    jnp_fun = lambda y: jnp.gradient(y, *varargs, axis=axis)
-    np_fun = lambda y: np.gradient(y, *varargs, axis=axis)
-    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, check_dtypes=False)
-    self._CompileAndCheck(jnp_fun, args_maker)
+    jnp_fun = lambda y: jnp.gradient(y, *varargs, axis=axis, edge_order=edge_order)
+    np_fun = lambda y: np.gradient(y, *varargs, axis=axis, edge_order=edge_order)
+    # Second-order edges combine three terms, so low-precision rounding differs
+    # slightly from numpy at the boundaries.
+    tol = (jtu.tolerance(dtype, {np.float16: 1e-2, jax.dtypes.bfloat16: 5e-2})
+           if edge_order == 2 else None)
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, check_dtypes=False, tol=tol)
+    self._CompileAndCheck(jnp_fun, args_maker, tol=tol)
 
   @jtu.sample_product(
       shape=[(5,), (5, 7), (5, 10, 3)],
       dtype=inexact_dtypes,
+      edge_order=[1, 2],
   )
-  def testGradientNonConstant(self, shape, dtype):
+  def testGradientNonConstant(self, shape, dtype, edge_order):
     rng = jtu.rand_default(self.rng())
 
     varargs = [(s,) for s in shape]
     args = [shape] + varargs
     args_maker = self._GetArgsMaker(rng, args, [dtype] * len(args))
     atol = jtu.tolerance(
-        dtype, {np.float16: 4e-2, jax.dtypes.bfloat16: 4e-1, np.float32: 2e-5}
+        dtype, {np.float16: 4e-2, jax.dtypes.bfloat16: 4e-1, np.float32: 2e-5,
+                np.float64: 1e-14, np.complex128: 1e-14}
     )
     rtol = jtu.tolerance(dtype, {jax.dtypes.bfloat16: 5e-1})
+    np_fun = partial(np.gradient, edge_order=edge_order)
+    jnp_fun = partial(jnp.gradient, edge_order=edge_order)
     self._CheckAgainstNumpy(
-        np.gradient,
-        jnp.gradient,
+        np_fun,
+        jnp_fun,
         args_maker,
         check_dtypes=False,
         atol=atol,
         rtol=rtol,
     )
-    self._CompileAndCheck(jnp.gradient, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
+
+  def testGradientEdgeOrderErrors(self):
+    with self.assertRaisesRegex(ValueError, "edge_order must be 1 or 2"):
+      jnp.gradient(jnp.arange(5.0), edge_order=3)
+    with self.assertRaisesRegex(ValueError, r"at least \(edge_order \+ 1\) elements"):
+      jnp.gradient(jnp.arange(2.0), edge_order=2)
 
   def testZerosShapeErrors(self):
     # see https://github.com/jax-ml/jax/issues/1822
