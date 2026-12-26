@@ -1344,8 +1344,8 @@ class TestPromotionTables(jtu.JaxTestCase):
     # Regression test for https://github.com/jax-ml/jax/issues/6051
     if dtype in intn_dtypes:
       self.skipTest('XLA support for int1, int2 and int4 is incomplete.')
-    if dtype == dtypes.float8_e5m3fnu:
-      self.skipTest("XLA does not support float8_e5m3fnu.")
+    if dtype == dtypes.float8_e5m3fnu and jtu.test_device_matches(['tpu']):
+      self.skipTest("TPU does not support float8_e5m3fnu.")
     if dtype in custom_complex_dtypes:
       self.skipTest("XLA does not support complex32 or bcomplex32.")
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
@@ -1377,8 +1377,8 @@ class TestPromotionTables(jtu.JaxTestCase):
   )
   @jax.numpy_dtype_promotion('standard')
   def testFloatPromotionError(self, dtype, bit_width):
-    if dtype == dtypes.float8_e5m3fnu:
-      self.skipTest('XLA does not support float8_e5m3fnu.')
+    if dtype == dtypes.float8_e5m3fnu and jtu.test_device_matches(['tpu']):
+      self.skipTest('TPU does not support float8_e5m3fnu.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest('TPU does not support float8_e8m0fnu.')
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1410,8 +1410,8 @@ class TestPromotionTables(jtu.JaxTestCase):
   @parameterized.parameters(float_dtypes)
   @config.explicit_x64_dtypes('allow')
   def testFloatArrayCreation(self, dtype):
-    if dtype == dtypes.float8_e5m3fnu:
-      self.skipTest('XLA does not support float8_e5m3fnu.')
+    if dtype == dtypes.float8_e5m3fnu and jtu.test_device_matches(['tpu']):
+      self.skipTest('TPU does not support float8_e5m3fnu.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest('TPU does not support float8_e8m0fnu.')
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1480,8 +1480,8 @@ class TestPromotionTables(jtu.JaxTestCase):
         self.skipTest('XLA support for int4 is incomplete.')
       if dtypes.iinfo(dtype).bits <= 2:
         self.skipTest('XLA support for int2 is incomplete.')
-    if dtype == dtypes.float8_e5m3fnu:
-      self.skipTest('XLA does not support float8_e5m3fnu.')
+    if dtype == dtypes.float8_e5m3fnu and jtu.test_device_matches(['tpu']):
+      self.skipTest('TPU does not support float8_e5m3fnu.')
     if dtype in custom_complex_dtypes:
       self.skipTest('XLA does not support complex32 or bcomplex32.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
