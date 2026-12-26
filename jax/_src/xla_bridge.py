@@ -826,45 +826,82 @@ def backends() -> dict[str, xla_client.Client]:
       _at_fork_handler_installed = True
 
     if jax_platforms := config.jax_platforms.value:
-      platforms = []
-      # Allow platform aliases in the list of platforms.
-      for platform in jax_platforms.split(","):
-        platforms.extend(expand_platform_alias(platform))
-      priorities = range(len(platforms), 0, -1)
-      # If the user specified a list of platforms explicitly, always fail
-      # loudly.
-      fail_quietly_list = [False] * len(platforms)
-      platform_registrations = list(
-        zip(platforms, priorities, fail_quietly_list))
-    else:
-      platform_registrations = [
-          (platform, registration.priority, registration.fail_quietly)
-          for platform, registration
-          in _backend_factories.items()
-      ]
-    default_priority = -1000
-    for platform, priority, fail_quietly in platform_registrations:
-      try:
-        if platform == "cuda" and not hardware_utils.has_visible_nvidia_gpu():
-          continue
-
-        backend = _init_backend(platform)
-        _backends[platform] = backend
-
-        if priority > default_priority:
-          _default_backend = backend
-          default_priority = priority
-      except Exception as err:
-        err_msg = f"Unable to initialize backend '{platform}': {err}"
-        if fail_quietly:
-          _backend_errors[platform] = str(err)
-          logger.info(err_msg)
+      requested_platforms = jax_platforms.split(",")
+      expanded_groups: list[tuple[str | None, list[str]]] = []
+      total_candidates = 0
+      for req in requested_platforms:
+        if req in _alias_to_platforms:
+          candidates = expand_platform_alias(req)
+          expanded_groups.append((req, candidates))
+          total_candidates += len(candidates)
         else:
-          if config.jax_platforms.value:
-            err_msg += " (set JAX_PLATFORMS='' to automatically choose an available backend)"
+          expanded_groups.append((None, [req]))
+          total_candidates += 1
+
+      next_priority = total_candidates
+      platform_groups: list[tuple[str | None, list[tuple[str, int, bool]]]] = []
+      for alias_name, candidates in expanded_groups:
+        # For a platform alias (e.g. "gpu" -> ["cuda", "rocm", "oneapi"]),
+        # individual candidates may be absent on the host, so fail quietly per
+        # candidate and only raise if every candidate in the alias fails.
+        fail_quietly = alias_name is not None
+        group_entries = []
+        for candidate in candidates:
+          group_entries.append((candidate, next_priority, fail_quietly))
+          next_priority -= 1
+        platform_groups.append((alias_name, group_entries))
+    else:
+      platform_groups = [(
+          None,
+          [
+              (platform, registration.priority, registration.fail_quietly)
+              for platform, registration in _backend_factories.items()
+          ],
+      )]
+
+    default_priority = -1000
+    for alias_name, group_entries in platform_groups:
+      alias_initialized = False
+      alias_errors: list[str] = []
+      for platform, priority, fail_quietly in group_entries:
+        if platform in _backends:
+          alias_initialized = True
+          if priority > default_priority:
+            _default_backend = _backends[platform]
+            default_priority = priority
+          continue
+        try:
+          if platform == "cuda" and not hardware_utils.has_visible_nvidia_gpu():
+            if alias_name is not None:
+              alias_errors.append("cuda: no visible NVIDIA GPU")
+            continue
+
+          backend = _init_backend(platform)
+          _backends[platform] = backend
+          alias_initialized = True
+
+          if priority > default_priority:
+            _default_backend = backend
+            default_priority = priority
+        except Exception as err:
+          err_msg = f"Unable to initialize backend '{platform}': {err}"
+          if fail_quietly:
+            _backend_errors[platform] = str(err)
+            logger.info(err_msg)
+            alias_errors.append(f"{platform}: {err}")
           else:
-            err_msg += " (you may need to uninstall the failing plugin package, or set JAX_PLATFORMS=cpu to skip this backend.)"
-          raise RuntimeError(err_msg)
+            if config.jax_platforms.value:
+              err_msg += " (set JAX_PLATFORMS='' to automatically choose an available backend)"
+            else:
+              err_msg += " (you may need to uninstall the failing plugin package, or set JAX_PLATFORMS=cpu to skip this backend.)"
+            raise RuntimeError(err_msg)
+
+      if alias_name is not None and not alias_initialized:
+        details = "; ".join(alias_errors) if alias_errors else "no backends registered"
+        raise RuntimeError(
+            f"Unable to initialize backend '{alias_name}' ({details}) "
+            "(set JAX_PLATFORMS='' to automatically choose an available backend)"
+        )
 
     assert _default_backend is not None
     if not config.jax_platforms.value:
