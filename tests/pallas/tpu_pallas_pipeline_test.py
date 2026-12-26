@@ -26,12 +26,14 @@ import hypothesis.strategies as hps
 import jax
 from jax import pallas as pl
 from jax._src import config
+from jax._src import core as jax_core
 from jax._src import deprecations
 from jax._src import hijax
 from jax._src import hypothesis_test_util as htu
 from jax._src import state
 from jax._src import test_util as jtu
 from jax._src import test_warning_util
+from jax._src.interpreters import partial_eval as pe
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 import jax.numpy as jnp
@@ -101,6 +103,69 @@ def basic_matmul_kernel(
   @pl.when(k_index == num_k - 1)
   def _reduce_out():
     out_ref[...] = acc_scratch_ref[...].astype(out_ref.dtype)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class GatherBlocksRef(pltpu.BufferedRef):
+  """Copies its blocks from a `(table, block_ids)` pair of source refs.
+
+  The block for grid index `i` is `table` block `block_ids[i]`.
+  """
+
+  def copy_in(self, src_ref, grid_indices):
+    table_ref, block_ids_ref = src_ref
+    slot = self.current_copy_in_slot
+    rows = self.window_ref.shape[1]  # (slots, rows, lanes)
+    start = block_ids_ref[grid_indices[0]] * rows
+    pltpu.make_async_copy(
+        table_ref.at[pl.ds(start, rows)],
+        self.window_ref.at[slot],
+        self.sem_recvs.at[slot],
+    ).start()
+
+  def wait_in(self, src_ref, grid_indices):
+    del src_ref, grid_indices
+    slot = self.current_wait_in_slot
+    window_ref = self.window_ref.at[slot]
+    pltpu.make_async_copy(
+        window_ref, window_ref, self.sem_recvs.at[slot]
+    ).wait()
+
+
+@dataclasses.dataclass(frozen=True)
+class Pair:
+  """A hi value made of two lo values."""
+
+  x0: Any
+  x1: Any
+
+
+@dataclasses.dataclass(frozen=True)
+class PairType(hijax.HiType):
+  """The type of a `Pair` of two arrays with the same `shape` and `dtype`."""
+
+  shape: tuple[int, ...]
+  dtype: jnp.dtype
+
+  def update(self, *, shape=None, dtype=None, **kwargs) -> PairType:
+    del kwargs  # Unused.
+    return PairType(
+        self.shape if shape is None else shape,
+        self.dtype if dtype is None else dtype,
+    )
+
+  def lo_ty(self) -> list[jax_core.ShapedArray]:
+    return [jax_core.ShapedArray(self.shape, self.dtype)] * 2
+
+  def lower_val(self, hi_val: Pair) -> list[Any]:
+    return [hi_val.x0, hi_val.x1]
+
+  def raise_val(self, x0: Any, x1: Any) -> Pair:
+    return Pair(x0, x1)
+
+  def lower_block_spec(self, block_spec: pl.BlockSpec) -> list[pl.BlockSpec]:
+    return [block_spec, block_spec]
 
 
 class PallasCallPipelineTest(jtu.JaxTestCase):
@@ -1543,6 +1608,41 @@ class PallasCallPipelineTest(jtu.JaxTestCase):
         out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
     )(x)
     np.testing.assert_allclose(out, x + 5.0)
+
+  @parameterized.parameters(False, True)
+  def test_custom_buffered_ref_multi_ref_operand(self, with_specs):
+    # `GatherBlocksRef` copies its blocks from a `(table, block_ids)` operand.
+    def pipeline_body(step, x_ref, o_ref):
+      del step  # Unused.
+      o_ref[...] = x_ref[...] + 1.0
+
+    def kernel(block_ids_ref, table_hbm_ref, o_hbm_ref):
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      specs = dict(in_specs=[spec], out_specs=[spec]) if with_specs else {}
+      allocs = (
+          GatherBlocksRef.input(spec, jnp.float32),
+          pltpu.BufferedRef.output(spec, jnp.float32),
+      )
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              pipeline_body, grid=(4,), _explicit_indices=True, **specs
+          )((table_hbm_ref, block_ids_ref), o_hbm_ref, allocations=a),
+          allocs,
+      )
+
+    block_ids = jnp.array([3, 0, 5, 1], dtype=jnp.int32)
+    table = jnp.arange(6 * 8 * 128, dtype=jnp.float32).reshape((6 * 8, 128))
+    out = pl.pallas_call(
+        kernel,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((4 * 8, 128), jnp.float32),
+    )(block_ids, table)
+    expected = table.reshape((6, 8, 128))[block_ids].reshape((4 * 8, 128))
+    np.testing.assert_array_equal(out, expected + 1.0)
 
 
 # TODO(slebedev): Remove once implicit pipeline indices are removed.
@@ -4292,6 +4392,224 @@ class PallasCallPipelineEffectsTest(jtu.JaxTestCase):
     if aliased:
       expected_effects.add(state.WriteEffect(x))
     self.assertSetEqual(jaxpr.effects, expected_effects)
+
+  def test_multi_ref_operand_effects(self):
+    # `GatherBlocksRef` copies its blocks from a `(table, block_ids)` operand,
+    # so the pipeline reads both refs through the operand's single block spec.
+    def body(step, x, o):
+      del step  # Unused.
+      x[...] = x[...] + 1.0  # Writes its private window, not the table.
+      o[...] = x[...]
+
+    def kernel(block_ids_ref, table_ref, o_ref):
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      allocs = (
+          GatherBlocksRef.input(spec, jnp.float32),
+          pltpu.BufferedRef.output(spec, jnp.float32),
+      )
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              body,
+              grid=(4,),
+              in_specs=[spec],
+              out_specs=[spec],
+              _explicit_indices=True,
+          )((table_ref, block_ids_ref), o_ref, allocations=a),
+          allocs,
+      )
+
+    jaxpr = jax.make_jaxpr(kernel)(
+        pltpu.SMEM((4,), jnp.int32).get_ref_aval(),
+        pltpu.HBM((48, 128), jnp.float32).get_ref_aval(),
+        pltpu.HBM((32, 128), jnp.float32).get_ref_aval(),
+    )
+    block_ids, table, o = jaxpr.invars
+    self.assertSetEqual(
+        jaxpr.effects,
+        {
+            state.ReadEffect(block_ids),
+            state.ReadEffect(table),
+            state.WriteEffect(o),
+        },
+    )
+    (run_scoped_eqn,) = jaxpr.eqns
+    (eqn,) = [
+        e
+        for e in run_scoped_eqn.params['jaxpr'].eqns
+        if e.primitive.name == 'emit_pipeline'
+    ]
+    # One block mapping and one body window per block spec.
+    self.assertLen(eqn.params['grid_mapping'].block_mappings, 2)
+    self.assertEqual(eqn.params['grid_mapping'].num_inputs, 1)
+    # The body also gets the `PipelineStep` leaves and the grid size.
+    self.assertLen(eqn.params['body_jaxpr'].invars, 3 + 2)
+
+  def test_multi_ref_operand_array_leaf_effects(self):
+    # Arrays in a multi-ref operand are not refs, so the pipeline has no
+    # effects on them.
+    def body(step, x, o):
+      del step  # Unused.
+      x[...] = x[...] + 1.0
+      o[...] = x[...]
+
+    def kernel(block_ids_ref, table_ref, o_ref):
+      block_ids = block_ids_ref[...]
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      allocs = (
+          GatherBlocksRef.input(spec, jnp.float32),
+          pltpu.BufferedRef.output(spec, jnp.float32),
+      )
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              body,
+              grid=(4,),
+              in_specs=[spec],
+              out_specs=[spec],
+              _explicit_indices=True,
+          )((table_ref, block_ids), o_ref, allocations=a),
+          allocs,
+      )
+
+    jaxpr = jax.make_jaxpr(kernel)(
+        pltpu.SMEM((4,), jnp.int32).get_ref_aval(),
+        pltpu.HBM((48, 128), jnp.float32).get_ref_aval(),
+        pltpu.HBM((32, 128), jnp.float32).get_ref_aval(),
+    )
+    jax_core.check_jaxpr(jaxpr.jaxpr)
+    block_ids_ref, table, o = jaxpr.invars
+    self.assertSetEqual(
+        jaxpr.effects,
+        {
+            state.ReadEffect(block_ids_ref),
+            state.ReadEffect(table),
+            state.WriteEffect(o),
+        },
+    )
+
+  def test_to_lojax_keeps_lo_operands_whole(self):
+    # Lowering a pipeline with a hi operand must not change its lo operands:
+    # `TransformedRef`s, multi-ref operands and pytree containers.
+    def body(step, x, y, o):
+      del step, o  # Unused.
+      x[...] = x[...] + y[...]
+
+    def kernel(block_ids_ref, table_ref, y_ref, hi_ref):
+      j = block_ids_ref[0]
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      allocs = (
+          GatherBlocksRef.input(spec, jnp.float32),
+          pltpu.BufferedRef.input(spec, jnp.float32),
+      )
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              body,
+              grid=(4,),
+              in_specs=[spec, spec],
+              out_specs=[spec],
+              _explicit_indices=True,
+          )(
+              (table_ref.at[pl.ds(j * 8, 48)], block_ids_ref),
+              y_ref.at[j].at[pl.ds(0, 32)],
+              (hi_ref,),
+              allocations=a,
+          ),
+          allocs,
+      )
+
+    jaxpr = jax.make_jaxpr(kernel)(
+        pltpu.SMEM((4,), jnp.int32).get_ref_aval(),
+        pltpu.HBM((96, 128), jnp.float32).get_ref_aval(),
+        pltpu.HBM((2, 32, 128), jnp.float32).get_ref_aval(),
+        pltpu.HBM((32, 128), jnp.float32)
+        .get_ref_aval()
+        .update(inner_aval=PairType((32, 128), jnp.float32)),
+    )
+    lo_jaxpr = pe.lower_jaxpr2(jaxpr)
+    jax_core.check_jaxpr(lo_jaxpr.jaxpr)
+    block_ids_ref, table, y, hi_x0, hi_x1 = lo_jaxpr.jaxpr.invars
+    self.assertSetEqual(
+        lo_jaxpr.effects,
+        {
+            state.ReadEffect(block_ids_ref),
+            state.ReadEffect(table),
+            state.ReadEffect(y),
+            state.WriteEffect(hi_x0),
+            state.WriteEffect(hi_x1),
+        },
+    )
+
+    (run_scoped_eqn,) = [
+        e for e in lo_jaxpr.eqns if e.primitive.name == 'run_scoped'
+    ]
+    (eqn,) = [
+        e
+        for e in run_scoped_eqn.params['jaxpr'].eqns
+        if e.primitive.name == 'emit_pipeline'
+    ]
+    all_args = eqn.params['args_tree'].unflatten(eqn.invars)
+    (table_view, ids), y_view, hi_x0_view, hi_x1_view = eqn.params[
+        'refs_tree'
+    ].unflatten(all_args.refs_flat)
+    # One lo operand per lo block mapping, with containers and transforms kept.
+    self.assertLen(eqn.params['grid_mapping'].block_mappings, 4)
+    self.assertIsInstance(table_view, state.TransformedRef)
+    self.assertIsInstance(table_view.ref, jax_core.Var)
+    self.assertLen(table_view.transforms, 1)
+    self.assertIsInstance(ids, jax_core.Var)
+    self.assertIsInstance(y_view, state.TransformedRef)
+    self.assertIsInstance(y_view.ref, jax_core.Var)
+    self.assertLen(y_view.transforms, 2)
+    self.assertIsInstance(hi_x0_view, tuple)
+    self.assertLen(hi_x0_view, 1)
+    self.assertIsInstance(hi_x1_view, tuple)
+    self.assertLen(hi_x1_view, 1)
+
+  def test_to_lojax_multi_ref_operand_with_hi_ref_raises(self):
+    def kernel(block_ids_ref, hi_ref, o_ref):
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      allocs = (GatherBlocksRef.input(spec, jnp.float32),)
+      pl.run_scoped(
+          lambda a: pltpu.emit_pipeline(
+              lambda *_: None,
+              grid=(4,),
+              in_specs=[spec],
+              out_specs=[spec],
+              _explicit_indices=True,
+          )((hi_ref, block_ids_ref), o_ref, allocations=a),
+          allocs,
+      )
+
+    jaxpr = jax.make_jaxpr(kernel)(
+        pltpu.SMEM((4,), jnp.int32).get_ref_aval(),
+        pltpu.HBM((48, 128), jnp.float32)
+        .get_ref_aval()
+        .update(inner_aval=PairType((48, 128), jnp.float32)),
+        pltpu.HBM((32, 128), jnp.float32).get_ref_aval(),
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, 'hi refs as single-ref operands without transforms'
+    ):
+      pe.lower_jaxpr2(jaxpr)
+
+  def test_multi_ref_operand_requires_allocation(self):
+    def kernel(block_ids_ref, table_ref, o_ref):
+      spec = pl.BlockSpec((8, 128), lambda i: (i, 0))
+      pltpu.emit_pipeline(
+          lambda *_: None,
+          grid=(4,),
+          in_specs=[spec],
+          out_specs=[spec],
+          _explicit_indices=True,
+      )((table_ref, block_ids_ref), o_ref)
+
+    with self.assertRaisesRegex(
+        ValueError, 'operands with multiple refs must be copied by an allocated'
+    ):
+      jax.make_jaxpr(kernel)(
+          pltpu.SMEM((4,), jnp.int32).get_ref_aval(),
+          pltpu.HBM((48, 128), jnp.float32).get_ref_aval(),
+          pltpu.HBM((32, 128), jnp.float32).get_ref_aval(),
+      )
 
   @parameterized.product(num_leaves=[0, 2], aliased=[False, True])
   def test_multi_leaf_pytree_window_view_raises(self, num_leaves, aliased):
