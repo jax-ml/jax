@@ -525,6 +525,91 @@ class DialectTest(MosaicGpuTest):
     ):
       self.module.operation.verify()
 
+  def test_async_load_op_with_l2_cache_hint(self):
+    with ir.InsertionPoint(self.module.body):
+      i32 = ir.IntegerType.get_signless(32)
+      i64 = ir.IntegerType.get_signless(64)
+      source, destination, barrier, idx, cache_hint = undefs(
+          ir.MemRefType.get([4], ir.F32Type.get()),
+          ir.MemRefType.get([4], ir.F32Type.get()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+          i32,
+          i64,
+      )
+      mgpu.dialect.async_load(
+          source,
+          destination,
+          [idx],
+          slice_lengths=[4],
+          barrier=barrier,
+          collective=ir.ArrayAttr.get([]),
+          l2_cache_hint=cache_hint,
+      )
+
+    self.assertTrue(self.module.operation.verify())
+    roundtripped = ir.Module.parse(str(self.module))
+    self.assertTrue(roundtripped.operation.verify())
+    self.assertEqual(str(roundtripped), str(self.module))
+
+  def test_async_load_op_l2_cache_hint_requires_barrier(self):
+    with ir.InsertionPoint(self.module.body):
+      i32 = ir.IntegerType.get_signless(32)
+      i64 = ir.IntegerType.get_signless(64)
+      source, destination, idx, cache_hint = undefs(
+          ir.MemRefType.get([4], ir.F32Type.get()),
+          ir.MemRefType.get([4], ir.F32Type.get()),
+          i32,
+          i64,
+      )
+      mgpu.dialect.async_load(
+          source,
+          destination,
+          [idx],
+          slice_lengths=[4],
+          collective=ir.ArrayAttr.get([]),
+          oob_fill_mode=mgpu.dialect.OOBFillMode.kPromiseInBounds,
+          l2_cache_hint=cache_hint,
+      )
+
+    with self.assertRaisesRegex(
+        ir.MLIRError,
+        "`l2_cache_hint` requires a `barrier`.",
+    ):
+      self.module.operation.verify()
+
+  def test_create_l2_cache_hint_validation_and_narrow_ints(self):
+    with ir.InsertionPoint(self.module.body):
+      i1 = ir.IntegerType.get_signless(1)
+      i32 = ir.IntegerType.get_signless(32)
+      i64 = ir.IntegerType.get_signless(64)
+      si32 = ir.IntegerType.get_signed(32)
+
+      # Static enum emits a single createpolicy instruction.
+      static_hint = mgpu.create_l2_cache_hint(
+          mgpu.L2EvictionPolicy.EVICT_FIRST
+      )
+      self.assertEqual(static_hint.type, i64)
+      self.assertIn("L2::evict_first", str(static_hint.owner))
+
+      # Non-signless MLIR integer types are rejected cleanly.
+      signed_val = undefs(si32)
+      with self.assertRaisesRegex(TypeError, "signless scalar integer"):
+        mgpu.create_l2_cache_hint(signed_val)
+
+      # Dynamic i1 policy uses unsigned extension (arith.extui), not arith.extsi.
+      dyn_i1 = undefs(i1)
+      self.assertEqual(mgpu.create_l2_cache_hint(dyn_i1).type, i64)
+
+      # Dynamic i32 and i64 policies are accepted directly without truncation.
+      dyn_i32, dyn_i64 = undefs(i32, i64)
+      self.assertEqual(mgpu.create_l2_cache_hint(dyn_i32).type, i64)
+      self.assertEqual(mgpu.create_l2_cache_hint(dyn_i64).type, i64)
+
+    module_ir = str(self.module)
+    self.assertIn("arith.extui", module_ir)
+    self.assertNotIn("arith.extsi", module_ir)
+    self.assertTrue(self.module.operation.verify())
+
   @parameterized.parameters(
       ((2, 8, 16), (32, 16), (-1,), (0,), (1,)),
       ((2, 8, 8, 16), (32, 16), (-1, -1), (-1, -1), (1, 2)),

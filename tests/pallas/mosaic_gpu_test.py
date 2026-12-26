@@ -1952,6 +1952,313 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     # Each block gets the same data and writes it out.
     np.testing.assert_array_equal(y, jnp.stack([x, x], axis=0))
 
+  @parameterized.product(
+      policy_case=[
+          (plgpu.L2EvictionPolicy.EVICT_NORMAL, "evict_normal"),
+          (plgpu.L2EvictionPolicy.EVICT_FIRST, "evict_first"),
+          (plgpu.L2EvictionPolicy.EVICT_LAST, "evict_last"),
+          (plgpu.L2EvictionPolicy.EVICT_UNCHANGED, "evict_unchanged"),
+      ],
+      oob_mode=[
+          plgpu.OOBFillMode.ZEROS,
+          plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+      ],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_static(self, policy_case, oob_mode):
+    policy, ptx_policy = policy_case
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref, o_ref, smem_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          smem_ref,
+          barrier_ref,
+          oob_mode=oob_mode,
+          eviction_policy=policy,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(jax.random.key(0), shape, dtype=dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      y = kernel(x)
+    np.testing.assert_array_equal(y, x)
+    ptx = output()
+    self.assertIn(f"createpolicy.fractional.L2::{ptx_policy}.b64", ptx)
+    if oob_mode == plgpu.OOBFillMode.PROMISE_IN_BOUNDS:
+      self.assertIn(
+          "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+          ".L2::cache_hint",
+          ptx,
+      )
+    else:
+      self.assertIn("cp.async.bulk.tensor.2d", ptx)
+      self.assertIn(".L2::cache_hint", ptx)
+
+  @parameterized.parameters(False, True)
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_dynamic(self, warp_level):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref, cond_ref, o_ref, smem_ref, barrier_ref):
+      use_evict_first = cond_ref[0] != 0
+      policy = jnp.where(
+          use_evict_first,
+          plgpu.L2EvictionPolicy.EVICT_FIRST,
+          plgpu.L2EvictionPolicy.EVICT_NORMAL,
+      )
+      if warp_level:
+        @plgpu.warp_map
+        def _(warp_id):
+          @pl.when(warp_id == 0)
+          def _():
+            plgpu.copy_gmem_to_smem(
+                x_ref,
+                smem_ref,
+                barrier_ref,
+                eviction_policy=policy,
+            )
+      else:
+        plgpu.copy_gmem_to_smem(
+            x_ref,
+            smem_ref,
+            barrier_ref,
+            eviction_policy=policy,
+        )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(jax.random.key(1), shape, dtype=dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      y0 = kernel(x, jnp.array([0], dtype=jnp.int32))
+      y1 = kernel(x, jnp.array([1], dtype=jnp.int32))
+    np.testing.assert_array_equal(y0, x)
+    np.testing.assert_array_equal(y1, x)
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+    self.assertIn("createpolicy.fractional.L2::evict_normal.b64", ptx)
+    self.assertNotIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+    self.assertNotIn("createpolicy.fractional.L2::evict_unchanged.b64", ptx)
+    self.assertIn(".L2::cache_hint", ptx)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_multicast(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, *shape), dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+        cluster=(2,),
+        cluster_names=("cluster",),
+    )
+    def kernel(x_ref, o_ref, smem_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          smem_ref,
+          barrier_ref,
+          collective_axes="cluster",
+          eviction_policy=plgpu.L2EvictionPolicy.EVICT_FIRST,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref.at[lax.axis_index("cluster")])
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(jax.random.key(2), shape, dtype=dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      y = kernel(x)
+    np.testing.assert_array_equal(y, jnp.stack([x, x], axis=0))
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+    self.assertIn(".multicast::cluster.L2::cache_hint", ptx)
+
+  def test_copy_gmem_to_smem_eviction_policy_invalid(self):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def bad_type_kernel(x_ref, o_ref, smem_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref, smem_ref, barrier_ref, eviction_policy="evict_first"  # pyrefly: ignore[bad-argument-type]
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jnp.zeros(shape, dtype=dtype)
+    with self.assertRaisesRegex(TypeError, "eviction_policy"):
+      bad_type_kernel(x)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def bad_dtype_kernel(x_ref, o_ref, smem_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref, smem_ref, barrier_ref, eviction_policy=jnp.float32(1.0)
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    with self.assertRaisesRegex(ValueError, "scalar integer array"):
+      bad_dtype_kernel(x)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16),
+        scratch_types=[plgpu.SMEM((32, 16), jnp.int16), plgpu.Barrier()],
+    )
+    def im2col_kernel(o_ref, scratch_ref, barrier_ref):
+      o_im2col = plgpu.im2col_ref(o_ref, window_shape=(3, 3))
+      plgpu.copy_gmem_to_smem(
+          o_im2col.at[pl.ds(0, 32), 0, 0, pl.ds(0, 16)],
+          scratch_ref,
+          barrier_ref,
+          eviction_policy=plgpu.L2EvictionPolicy.EVICT_FIRST,
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "im2col copies do not support eviction_policy"
+    ):
+      jax.jit(im2col_kernel).lower()
+
+  @run_on_sm80
+  @parameterized.parameters(False, True)
+  def test_copy_gmem_to_smem_eviction_policy_cp_async_raises(self, dynamic):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype)],
+    )
+    def kernel(x_ref, cond_ref, o_ref, smem_ref):
+      policy = (
+          jnp.where(
+              cond_ref[0] != 0,
+              plgpu.L2EvictionPolicy.EVICT_FIRST,
+              plgpu.L2EvictionPolicy.EVICT_NORMAL,
+          )
+          if dynamic
+          else plgpu.L2EvictionPolicy.EVICT_FIRST
+      )
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          smem_ref,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          eviction_policy=policy,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jnp.zeros(shape, dtype=dtype)
+    cond = jnp.array([1], dtype=jnp.int32)
+    with (
+        mock.patch.object(
+            mgpu.utils, "get_arch", return_value=mgpu.utils.Arch(8, 0)
+        ),
+        self.assertRaisesRegex(
+            NotImplementedError,
+            "The cp.async implementation does not support eviction_policy",
+        ),
+    ):
+      jax.jit(kernel).lower(x, cond)
+
+  @parameterized.parameters(False, True)
+  def test_copy_gmem_to_smem_eviction_policy_with_predicate(self, dynamic):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref, flags_ref, o_ref, smem_ref, barrier_ref):
+      pred = flags_ref[0] != 0
+      policy = (
+          jnp.where(
+              flags_ref[1] != 0,
+              plgpu.L2EvictionPolicy.EVICT_FIRST,
+              plgpu.L2EvictionPolicy.EVICT_NORMAL,
+          )
+          if dynamic
+          else plgpu.L2EvictionPolicy.EVICT_FIRST
+      )
+      plgpu.store(smem_ref, jnp.full(shape, -1.0, dtype), optimized=False)
+      plgpu.commit_smem()
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          smem_ref,
+          barrier_ref,
+          predicate=pred,
+          eviction_policy=policy,
+      )
+      @pl.when(pred)
+      def _():
+        plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(jax.random.key(3), shape, dtype=dtype)
+    np.testing.assert_array_equal(
+        kernel(x, jnp.array([1, 1], dtype=jnp.int32)), x
+    )
+    np.testing.assert_array_equal(
+        kernel(x, jnp.array([0, 1], dtype=jnp.int32)),
+        jnp.full(shape, -1.0, dtype),
+    )
+
+  @parameterized.parameters(jnp.uint8, jnp.int32)
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_dynamic_fallback(
+      self, policy_dtype
+  ):
+    shape = (64, 64)
+    dtype = jnp.float32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(shape, dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype), plgpu.Barrier()],
+    )
+    def kernel(x_ref, policy_ref, o_ref, smem_ref, barrier_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          smem_ref,
+          barrier_ref,
+          eviction_policy=policy_ref[0],
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(jax.random.key(4), shape, dtype=dtype)
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      for val in (0, 1, 2, 3, 99):
+        y = kernel(x, jnp.array([val], dtype=policy_dtype))
+        np.testing.assert_array_equal(y, x)
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+    self.assertIn("createpolicy.fractional.L2::evict_last.b64", ptx)
+    self.assertIn("createpolicy.fractional.L2::evict_unchanged.b64", ptx)
+    self.assertIn(".L2::cache_hint", ptx)
+
   @parameterized.parameters(True, False)
   def test_kernel_scratch_kwargs(self, vmap):
 
@@ -9243,6 +9550,119 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     if squeezed_index:
       a = a[0]
     np.testing.assert_array_equal(result, a + b)
+
+  @parameterized.parameters(
+      plgpu.CopyPartition.PARTITIONED(0),
+      plgpu.CopyPartition.REPLICATED,
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_leader_tracked(
+      self, leader_tracked
+  ):
+    block_size = (128, 128)
+    smem_shape = (
+        (block_size[0] // 2, block_size[1])
+        if isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED)
+        else block_size
+    )
+    a = jax.random.uniform(
+        jax.random.key(0), shape=block_size, dtype=jnp.float32
+    )
+
+    def kernel(a_gmem, out_gmem, a_smem, a_tma_barrier, cluster_barrier):
+      cluster_idx = lax.axis_index("x")
+      plgpu.copy_gmem_to_smem(
+          a_gmem,
+          a_smem,
+          a_tma_barrier,
+          collective_axes="x",
+          leader_tracked=leader_tracked,
+          eviction_policy=plgpu.L2EvictionPolicy.EVICT_FIRST,
+      )
+      @pl.when(cluster_idx == 0)
+      def _():
+        plgpu.barrier_wait(a_tma_barrier)
+      plgpu.barrier_arrive(cluster_barrier)
+      plgpu.barrier_wait(cluster_barrier)
+      if isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED):
+        out_slice = pl.ds(cluster_idx * smem_shape[0], smem_shape[0])
+        out_gmem[out_slice] = a_smem[...]
+      else:
+        out_gmem[cluster_idx] = a_smem[...]
+
+    out_shape = (
+        block_size
+        if isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED)
+        else (2, *block_size)
+    )
+    f = self.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct(out_shape, jnp.float32),
+        cluster=(2,),
+        cluster_names=("x",),
+        scratch_types=(
+            plgpu.SMEM(smem_shape, jnp.float32),
+            plgpu.Barrier(num_arrivals=1),
+            plgpu.ClusterBarrier(collective_axes=("x",)),
+        ),
+    )
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      y = f(a)
+    expected = (
+        a
+        if isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED)
+        else jnp.stack([a, a], axis=0)
+    )
+    np.testing.assert_array_equal(y, expected)
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+    if isinstance(leader_tracked, plgpu.CopyPartition.PARTITIONED):
+      self.assertIn(".cta_group::2.L2::cache_hint", ptx)
+    else:
+      self.assertIn(".cta_group::2.multicast::cluster.L2::cache_hint", ptx)
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_copy_gmem_to_smem_eviction_policy_gather(self):
+    shape = (128, 128)
+    out_shape = (64, 64)
+    dtype = jnp.int32
+    idxs_layout = (
+        plgpu.Layout.TMA_INDICES
+        if self.LOWERING_SEMANTICS == plgpu.LoweringSemantics.Lane
+        else None
+    )
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(out_shape, dtype),
+        out_specs=plgpu.BlockSpec(memory_space=plgpu.SMEM),
+        in_specs=(
+            pl.BlockSpec(memory_space=plgpu.GMEM),
+            pl.BlockSpec(memory_space=plgpu.GMEM),
+        ),
+        scratch_shapes=[plgpu.Barrier()],
+    )
+    def kernel(x_ref_gmem, idx_ref, o_ref, barrier_ref):
+      idxs = plgpu.load(idx_ref, layout=idxs_layout, optimized=False)
+      plgpu.copy_gmem_to_smem(
+          x_ref_gmem.at[idxs, 64:],
+          o_ref,
+          barrier_ref,
+          eviction_policy=plgpu.L2EvictionPolicy.EVICT_FIRST,
+      )
+      plgpu.barrier_wait(barrier_ref)
+
+    x = (jnp.arange(math.prod(shape)) % 7).reshape(shape).astype(dtype)
+    idx = jax.random.permutation(jax.random.key(1234), out_shape[0]).astype(
+        jnp.uint32
+    )
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
+      y = kernel(x, idx)
+    np.testing.assert_array_equal(y, x[idx, 64:])
+    ptx = output()
+    self.assertIn("createpolicy.fractional.L2::evict_first.b64", ptx)
+    self.assertIn(".tile::gather4", ptx)
+    self.assertIn(".L2::cache_hint", ptx)
 
   @parameterized.parameters(((2,),), ((2, 2),))
   def test_copy_gmem_to_smem_replicated(self, cluster):
