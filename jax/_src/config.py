@@ -431,6 +431,8 @@ def bool_state(
   config._contextmanager_flags.add(name)
 
   def parser(val):
+    if isinstance(val, str):
+      raise TypeError(f"Expected a boolean value for {name}, got {val!r}")
     if validator:
       validator(val)
     if isinstance(val, bool):
@@ -477,6 +479,8 @@ def optional_bool_state(
   config._contextmanager_flags.add(name)
 
   def parser(val):
+    if isinstance(val, str):
+      raise TypeError(f"Expected a boolean or None for {name}, got {val!r}")
     if validator is not None:
       validator(val)
     if val is None or isinstance(val, bool):

@@ -56,6 +56,10 @@ class ConfigTest(jtu.JaxTestCase):
       {"testcase_name": "_bool", "config_name": "jax_test_bool_config",
        "config_obj": jax_test_bool_config, "default": True, "val1": False,
        "val2": True},
+      {"testcase_name": "_optional_bool",
+       "config_name": "jax_test_optional_bool_config",
+       "config_obj": jax_test_optional_bool_config, "default": None,
+       "val1": False, "val2": True},
   )
   def test_config_setting_via_update(self, config_name, config_obj, default, val1, val2):
     self.assertEqual(config_obj.value, default)
@@ -74,6 +78,8 @@ class ConfigTest(jtu.JaxTestCase):
        "default": "default", "val1": "xxx", "val2": "yyy"},
       {"testcase_name": "_bool", "config_obj": jax_test_bool_config,
        "default": True, "val1": False, "val2": True},
+      {"testcase_name": "_optional_bool", "config_obj": jax_test_optional_bool_config,
+       "default": None, "val1": False, "val2": True},
   )
   def test_config_setting_via_context(self, config_obj, default, val1, val2):
     self.assertEqual(config_obj.value, default)
@@ -132,6 +138,19 @@ class ConfigTest(jtu.JaxTestCase):
       self.assertIs(cfg.value, expected)
     with cfg(val):
       self.assertIs(cfg.value, expected)
+
+  @parameterized.product(
+      config_obj=[jax_test_bool_config, jax_test_optional_bool_config],
+      value=['false', '0', 'no'],
+  )
+  def test_bool_config_rejects_strings(self, config_obj, value):
+    original = config_obj.value
+    with self.assertRaisesRegex(TypeError, config_obj.name):
+      jax.config.update(config_obj.name, value)
+    with self.assertRaisesRegex(TypeError, config_obj.name):
+      with config_obj(value):
+        pass
+    self.assertIs(config_obj.value, original)
 
   def test_cloud_tpu_init(self):
     if not jtu.is_cloud_tpu():
