@@ -9710,6 +9710,37 @@ class PipelineTest(PallasTest):
     with self.assertRaisesRegex(NotImplementedError, "provably in bounds"):
       kernel(x)
 
+  @run_on_sm80
+  def test_copy_gmem_to_smem_non_contig_unsupported(self):
+    # An untiled cp.async copy needs to be handed a contiguous region in memory
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async addressing constraint is pre-Hopper only")
+
+    shape, block = (8, 128), (8, 64)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[:, pl.ds(jax.lax.axis_index("g"), block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "must be passed a contiguous array",
+    ):
+      kernel(x)
+
   @parameterized.product(num_steps=[0, 1, 5, 100], max_concurrent_steps=[2, 3])
   @run_on_sm80
   def test_emit_in_specs_only_dynamic_grid(
