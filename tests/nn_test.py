@@ -126,7 +126,9 @@ class NNFunctionsTest(jtu.JaxTestCase):
     if mode == "nvfp4":
       kwargs = {"rtol": 0.5, "atol": 0.5}
     else:
-      kwargs = {"rtol": 1e-3, "atol": 1e-3}
+      # test_util defaults: float32=1e-6, float16=1e-3, bfloat16=1e-2.
+      tol = {jnp.float32: 1e-3}
+      kwargs = {"rtol": tol, "atol": tol}
     self.assertArraysAllClose(
         out, out_ref.astype(dtype), **kwargs
     )
