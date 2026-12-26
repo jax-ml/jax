@@ -4422,5 +4422,71 @@ class LoweringCacheTest(jtu.JaxTestCase):
       )
 
 
+class MixedKernelHbmTilingTest(jtu.JaxTestCase):
+  """Regression tests for https://github.com/jax-ml/jax/issues/43625.
+
+  Mixed TC+SC kernels must not force COMPACT tiling on TC-only 8-bit HBM
+  inputs.  Previously kernel_type=None caused _resolve_tiling to return
+  Tiling.COMPACT, which caused XLA to insert HBM retiling copies.
+  """
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.is_device_tpu_at_least(7):
+      self.skipTest("Test requires TPU v7x or later")
+
+  def test_mixed_tc_sc_kernel_no_compact_tiling_on_hbm_inputs(self):
+    """Mixed TC+SC kernel must not force COMPACT tiling on TC-only HBM inputs.
+
+    Checks that the lowered custom call does NOT contain
+    TILING_COMPACT in the backend config when kernel_type=None.
+    COMPACT would cause XLA to insert unnecessary retiling copies for 8-bit
+    HBM inputs that only the TC side reads.
+    """
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
+    sc_mesh = plsc.ScalarSubcoreMesh(axis_name="sc", num_cores=1)
+
+    def tc_worker(w_ref, sem_ref, out_ref):
+      pl.semaphore_wait(sem_ref.at[0], 1)
+      out_ref[...] = w_ref[...].astype(jnp.bfloat16)
+
+    def sc_worker(w_ref, sem_ref, out_ref):
+      del w_ref, out_ref
+      pl.semaphore_signal(sem_ref.at[0], 1, device_id={"tc": 0})
+
+    sem_type = pltpu.SemaphoreType.REGULAR((1,)) @ tc_mesh
+    out_type = jax.ShapeDtypeStruct((8, 128), jnp.bfloat16)
+
+    @jax.jit
+    def f(w):
+      sem = pl.empty_ref_like(sem_type)
+      return pl.kernel(
+          [tc_worker, sc_worker], mesh=[tc_mesh, sc_mesh], out_type=out_type
+      )(pltpu.with_memory_space_constraint(w, pltpu.HBM), sem)
+
+    w = jnp.ones((8, 128), jnp.float8_e4m3fn)
+    lowered = f.lower(w)
+    hlo_text = lowered.as_text()
+    # COMPACT tiling forces T(8,128)(4,1) for 8-bit inputs; we must not see it.
+    self.assertNotIn("TILING_COMPACT", hlo_text)
+
+  def test_pure_sc_kernel_still_uses_compact_tiling(self):
+    """Pure SC kernels must still use COMPACT tiling (default for SC)."""
+    sc_mesh = plsc.ScalarSubcoreMesh(axis_name="sc", num_cores=1)
+
+    def sc_worker(x_ref, o_ref):
+      pltpu.sync_copy(x_ref, o_ref)
+
+    x = jnp.ones((8, 128), jnp.int32)
+
+    @jax.jit
+    def f(x):
+      return pl.kernel(sc_worker, mesh=sc_mesh, out_type=x)(x)
+
+    lowered = f.lower(x)
+    hlo_text = lowered.as_text()
+    self.assertIn("TILING_COMPACT", hlo_text)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
