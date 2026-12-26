@@ -4576,7 +4576,7 @@ def _tri(dtype: DTypeLike, shape: Shape, offset: DimSize) -> Array:
                                      sharding=None)
 
 def _stop_gradient(x):
-  dtype = core.typeof(x).dtype
+  dtype = getattr(core.typeof(x), 'dtype', None)
   if (isinstance(dtype, dtypes.ExtendedDType) and
       not hasattr(dtype._rules, 'tangent_dtype')):
     return x
@@ -12249,8 +12249,14 @@ def _stop_gradient_batch_rule(batched_args, batch_dims):
   dim, = batch_dims
   return stop_gradient(x), dim
 
+def _stop_gradient_to_lojax(hi_x):
+  aval = core.typeof(hi_x)
+  return aval.raise_val(*(_stop_gradient(x) for x in aval.lower_val(hi_x)))
+
 ad.primitive_jvps[ad_util.stop_gradient_p] = _stop_gradient_jvp_rule
 batching.primitive_batchers[ad_util.stop_gradient_p] = _stop_gradient_batch_rule
+ad_util.stop_gradient_p.is_high = lambda aval: aval.is_high  # type: ignore
+ad_util.stop_gradient_p.to_lojax = _stop_gradient_to_lojax  # type: ignore
 
 
 def create_token(_=None):
@@ -12489,8 +12495,7 @@ copy_p.is_high = lambda x: x.is_high  # type: ignore
 
 def _copy_to_lojax(hi_x):
   aval = core.typeof(hi_x)
-  lo_x, = aval.lower_val(hi_x)
-  return aval.raise_val(copy_p.bind(lo_x))
+  return aval.raise_val(*(copy_p.bind(x) for x in aval.lower_val(hi_x)))
 copy_p.to_lojax = _copy_to_lojax  # type: ignore
 
 

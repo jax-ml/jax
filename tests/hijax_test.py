@@ -3176,6 +3176,35 @@ class HijaxTest(jtu.JaxTestCase):
     self.assertAllClose(dy, jnp.full(2, 2.0))
     self.assertAllClose(dscale, jnp.sum(x * 2.0))
 
+  def test_stop_gradient_checkpoint_name_copy_hitype(self):
+    # https://github.com/jax-ml/jax/issues/43745
+    q = QArray(jnp.ones((2, 3), jnp.int8), jnp.array([1.0, 2.0], jnp.float32))
+    ops = (jax.lax.stop_gradient,
+           lambda z: jax.ad_checkpoint.checkpoint_name(z, 'a'),
+           jax.lax.copy_p.bind)
+    for op in ops:
+      for fn in (op, jax.jit(op)):
+        out = fn(q)
+        self.assertArraysEqual(out.arr, q.arr)
+        self.assertArraysEqual(out.scale, q.scale)
+      self.assertEqual(jax.jit(op)(HiTup(())).elts, ())
+
+    x = jnp.array([0.5, 1.0, 1.5])
+    def loss(x):
+      s = jax.lax.stop_gradient(make_tup(x, 2.0 * x))
+      return jnp.sum(get_tuple_element(s, 0) * x + get_tuple_element(s, 1))
+    self.assertAllClose(jax.grad(jax.jit(loss))(x), x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('a')
+    @partial(jax.checkpoint, policy=policy)
+    def f(x):
+      t = jax.ad_checkpoint.checkpoint_name(
+          make_tup(jnp.sin(x), jnp.cos(x)), 'a')
+      return jnp.sum(get_tuple_element(t, 0) * get_tuple_element(t, 1))
+    expected = jax.grad(lambda x: jnp.sum(jnp.sin(x) * jnp.cos(x)))(x)
+    self.assertAllClose(jax.jit(jax.grad(f))(x), expected)
+    self.assertTrue(any("named 'a'" in d for _, d in saved_residuals(f, x)))
+
   @jtu.with_explicit_mesh((2,), 'x')
   def test_shmap_grad_hitype(self, mesh):
     class Mul(HiPrim):
