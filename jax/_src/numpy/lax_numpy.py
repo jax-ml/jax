@@ -6064,14 +6064,17 @@ def _arange(start: ArrayLike | DimSize, stop: ArrayLike | DimSize | None = None,
   if stop is None:
     start, stop = 0, start
 
+  # Low-precision floats cannot represent large integer offsets exactly, so
+  # compute in float32 and cast once at the end.
+  if (dtype is not None and
+      dtypes.issubdtype(dtype, np.floating) and
+      dtypes.finfo(dtype).bits < 32):
+    working_dtype = np.dtype('float32')
+  else:
+    working_dtype = dtype
+
   if step is not None:
     # arange(N, M, K)
-    if (dtype is not None and
-        dtypes.issubdtype(dtype, np.floating) and
-        dtypes.finfo(dtype).bits < 32):
-      working_dtype = np.dtype('float32')
-    else:
-      working_dtype = dtype
     size = max(0, int(np.ceil((stop - start) / step)))
     return lax.convert_element_type(
         lax.add(lax.convert_element_type(start, working_dtype),
@@ -6082,12 +6085,17 @@ def _arange(start: ArrayLike | DimSize, stop: ArrayLike | DimSize | None = None,
   elif start == 0:
     # arange(M) or arange(0, M)
     size = max(0, int(np.ceil(stop)))
-    return lax.broadcasted_iota(dtype, (size,), 0, out_sharding=out_sharding)
+    return lax.convert_element_type(
+        lax.broadcasted_iota(working_dtype, (size,), 0, out_sharding=out_sharding),
+        dtype)
   else:
     # arange(N, M)
     size = max(0, int(np.ceil(stop - start)))
-    return lax.add(lax.convert_element_type(start, dtype),
-                    lax.broadcasted_iota(dtype, (size,), 0, out_sharding=out_sharding))
+    return lax.convert_element_type(
+        lax.add(lax.convert_element_type(start, working_dtype),
+                lax.broadcasted_iota(working_dtype, (size,), 0,
+                                     out_sharding=out_sharding)),
+        dtype)
 
 def _arange_dynamic(
     start: DimSize, stop: DimSize, step: DimSize, dtype: DTypeLike) -> Array:
