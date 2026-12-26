@@ -2810,6 +2810,113 @@ class JaxExportTest(jtu.JaxTestCase):
         ],
     )(arr)
 
+  def test_poly_dce_prunes_unused_constant_shaped_inputs(self):
+    def f(unused_static, x, unused_poly):
+      del unused_static, unused_poly
+      return x + 1.0
+
+    b, c = export.symbolic_shape("b, c", constraints=("b >= 2", "c >= 2"))
+    args_specs = (
+        jax.ShapeDtypeStruct((16, 16), np.float32),
+        jax.ShapeDtypeStruct((b, 4), np.float32),
+        jax.ShapeDtypeStruct((c,), np.float32),
+    )
+    exp = export.export(jax.jit(f))(*args_specs)
+    # Unused constant-shaped input 0 is pruned; used input 1 and unused
+    # polymorphic input 2 (carrying dim var c) are retained.
+    self.assertEqual(exp.module_kept_var_idx, (1, 2))
+    # Verify emitted MLIR shape_assertion references original arg index 1
+    # (not kept index 0) when leading static arg 0 was pruned.
+    mlir_text = exp.mlir_module()
+    self.assertIn("args[1].shape[0]", mlir_text)
+    self.assertNotIn("args[0].shape[0]", mlir_text)
+
+    x_val = np.ones((6, 4), dtype=np.float32)
+    static_val = np.zeros((16, 16), dtype=np.float32)
+    poly_val = np.zeros((3,), dtype=np.float32)
+    self.assertAllClose(exp.call(static_val, x_val, poly_val), x_val + 1.0)
+
+    # Roundtrip through serialization (which drops SymbolicScope constraints,
+    # so calling with violating shapes exercises the emitted MLIR
+    # shape_assertion directly).
+    exp_rt = export.deserialize(exp.serialize())
+    self.assertEqual(exp_rt.module_kept_var_idx, (1, 2))
+    self.assertAllClose(exp_rt.call(static_val, x_val, poly_val), x_val + 1.0)
+    with self.assertRaises(ValueError) as cm:
+      exp_rt.call(static_val, np.ones((1, 4), dtype=np.float32), poly_val)
+    self.assertRegex(str(cm.exception.__cause__), r"args\[1\]\.shape\[0\]")
+    with self.assertRaises(ValueError) as cm:
+      exp_rt.call(static_val, x_val, np.zeros((1,), dtype=np.float32))
+    self.assertRegex(str(cm.exception.__cause__), r"args\[2\]\.shape\[0\]")
+
+  def test_poly_dce_keep_unused_and_constvars(self):
+    used_const = np.arange(4, dtype=np.float32).reshape((1, 4))
+    unused_const = np.ones((8, 8), dtype=np.float32)
+
+    def f(unused_static, x):
+      del unused_static
+      _ = jnp.sin(unused_const)
+      return x + used_const
+
+    (b,) = export.symbolic_shape("b")
+    args_specs = (
+        jax.ShapeDtypeStruct((16, 16), np.float32),
+        jax.ShapeDtypeStruct((b, 4), np.float32),
+    )
+    exp_pruned = get_exported(jax.jit(f))(*args_specs)
+    self.assertEqual(exp_pruned.module_kept_var_idx, (1,))
+    x_val = np.ones((3, 4), dtype=np.float32)
+    self.assertAllClose(
+        exp_pruned.call(np.zeros((16, 16), dtype=np.float32), x_val),
+        x_val + used_const,
+    )
+
+    exp_kept = get_exported(jax.jit(f, keep_unused=True))(*args_specs)
+    self.assertEqual(exp_kept.module_kept_var_idx, (0, 1))
+
+  def test_poly_dce_vjp_and_kwargs(self):
+    def f(unused_static, *, x):
+      del unused_static
+      return jnp.sum(x * x)
+
+    (b,) = export.symbolic_shape("b", constraints=("b >= 2",))
+    static_spec = jax.ShapeDtypeStruct((8, 8), np.float32)
+    x_spec = jax.ShapeDtypeStruct((b, 4), np.float32)
+    exp = export.export(jax.jit(f))(static_spec, x=x_spec)
+    self.assertEqual(exp.module_kept_var_idx, (1,))
+    self.assertIn("kwargs['x'].shape[0]", exp.mlir_module())
+
+    exp_rt = export.deserialize(exp.serialize(vjp_order=1))
+    static_val = np.zeros((8, 8), dtype=np.float32)
+    x_val = np.arange(12, dtype=np.float32).reshape((3, 4))
+    g_static, g_x = jax.grad(lambda s, x: exp_rt.call(s, x=x), argnums=(0, 1))(
+        static_val, x_val
+    )
+    self.assertAllClose(g_static, np.zeros_like(static_val))
+    self.assertAllClose(g_x, 2.0 * x_val)
+
+  def test_poly_dce_multi_platform_and_donation(self):
+    def f(unused_static, x):
+      del unused_static
+      return x * 2.0
+
+    (b,) = export.symbolic_shape("b")
+    args_specs = (
+        jax.ShapeDtypeStruct((8, 8), np.float32),
+        jax.ShapeDtypeStruct((b, 4), np.float32),
+    )
+    platforms = ("cpu", "tpu", "cuda", "rocm", "oneapi")
+    exp = get_exported(
+        jax.jit(f, donate_argnums=(0, 1)), platforms=platforms
+    )(*args_specs)
+    self.assertEqual(exp.platforms, platforms)
+    self.assertEqual(exp.module_kept_var_idx, (1,))
+    self.assertIn("tf.aliasing_output = 0", exp.mlir_module())
+    x_val = np.ones((3, 4), dtype=np.float32)
+    self.assertAllClose(
+        exp.call(np.zeros((8, 8), dtype=np.float32), x_val), x_val * 2.0
+    )
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
