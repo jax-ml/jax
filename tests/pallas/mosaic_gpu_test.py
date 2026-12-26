@@ -168,6 +168,20 @@ def run_on_sm80(method):
   return method
 
 
+# (name, operand shape, block shape, transforms) for the pre-Hopper cp.async
+# out-of-bounds tests. In each case the block overhangs the operand, so the
+# copy has to be bounded rather than promised in bounds.
+_OOB_ZERO_FILL_CASES = (
+    # The block overhangs by a whole row, so the transfers covering it are
+    # entirely out of bounds and copy no bytes at all.
+    ("whole_rows", (3, 128), (4, 128), ()),
+    # The bound falls *inside* a transfer: 386 is not a multiple of the
+    # 4-element vector, so one transfer is partly valid and the hardware
+    # zero-fills the rest of it.
+    ("split_transfer", (386,), (512,), ()),
+)
+
+
 class PallasTest(jtu.JaxTestCase, metaclass=PallasTestMetaclass):
   LOWERING_SEMANTICS: ClassVar[plgpu.LoweringSemantics]
 
@@ -9690,25 +9704,301 @@ class PipelineTest(PallasTest):
     x = jax.random.uniform(jax.random.key(0), (m, n)).astype(dtype)
     np.testing.assert_allclose(kernel(x), x.sum(0, keepdims=True), rtol=1e-6)
 
+  @parameterized.named_parameters(*_OOB_ZERO_FILL_CASES)
   @run_on_sm80
-  def test_emit_in_specs_only_requires_in_bounds(self):
+  def test_emit_in_specs_out_of_bounds_zero_fill(
+      self, shape, block, transforms
+  ):
     if jtu.is_cuda_compute_capability_at_least("9.0"):
       self.skipTest("cp.async OOB constraint is pre-Hopper only")
 
-    n = 128
+    def kernel(x_gmem, o_gmem):
+      # The output covers the whole (overhanging) block, so nothing but the
+      # pipelined input copy can go out of bounds.
+      def body(_, x_smem):
+        o_gmem[...] = x_smem[...] * 2.0
 
-    @self.kernel()
-    def kernel(x_gmem):
       plgpu.emit_pipeline(
-          lambda _, x_smem: None,
-          in_specs=[plgpu.BlockSpec((4, n), lambda i: (i, 0))],
-          grid=(2,),
+          body,
+          in_specs=[
+              plgpu.BlockSpec(
+                  block,
+                  lambda i: (i, *(0,) * (len(block) - 1)),
+                  oob_fill_mode=plgpu.OOBFillMode.ZEROS,
+                  transforms=transforms,
+              )
+          ],
+          grid=(1,),
       )(x_gmem)
 
-    x = jnp.zeros((6, n), dtype=jnp.float32)
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    f = self.kernel(kernel, out_type=jax.ShapeDtypeStruct(block, jnp.float32))
+    expected = np.zeros(block, np.float32)
+    expected[tuple(slice(s) for s in shape)] = np.asarray(x) * 2.0
+    np.testing.assert_array_equal(f(x), expected)
 
-    with self.assertRaisesRegex(NotImplementedError, "provably in bounds"):
+  @parameterized.parameters(0, 1)
+  @run_on_sm80
+  def test_copy_gmem_to_smem_squeezed_dim_overhang_zero_fill(self, plane):
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (2, 5, 128), (8, 128)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # The block overhangs the plane. The rows past its end have to be
+      # zero-filled rather than read from whatever follows it. The start is
+      # dynamic (but zero) so that the slice reaches the cp.async bounds check
+      # rather than being rejected as statically out of bounds first. Plane 1
+      # is the case that needs the bound to track the plane origin: bounding
+      # at the end of plane 0 would zero the whole block.
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[plane, pl.ds(jax.lax.axis_index("g"), block[0])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    expected = np.zeros(block, np.float32)
+    expected[: shape[1]] = np.asarray(x)[plane]
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_single_sliced_dim_nonzero_start(self):
+    # Only one dimension is sliced, so the slice is contiguous whatever its
+    # start: there is no row for an overhang to wrap into, and the holes are a
+    # genuine suffix of the run. A non-zero start must be accepted here, and
+    # bounded by the end of its own row rather than the end of the ref.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (8, 256), (128,)
+    row, start = 1, 200
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # Dynamic (but equal to `start`), so the slice is not rejected as
+      # statically out of bounds before it reaches the copy.
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[row, pl.ds(jax.lax.axis_index("g") + start, block[0])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    expected = np.zeros(block, np.float32)
+    expected[: shape[1] - start] = np.asarray(x)[row, start:]
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_non_contig_unsupported(self):
+    # An untiled cp.async copy needs to be handed a contiguous region in
+    # memory. That holds whether or not the transfers are bounded, so this is
+    # rejected under PROMISE_IN_BOUNDS too, where the slice is in bounds.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (8, 128), (8, 64)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[:, pl.ds(jax.lax.axis_index("g"), block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "must be passed a contiguous array",
+    ):
       kernel(x)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_unit_leading_dim_overhang_zero_fill(self):
+    # The contiguous region is picked out by an extent-1 *sliced* dim rather
+    # than a squeezed one. The overhang past row 8 has to zero-fill at the end
+    # of that region; bounding at the end of the ref would read plane 3.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (4, 8, 128), (1, 12, 128)
+    plane = 2
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # Dynamic (but zero) start, so the overhanging slice reaches the copy
+      # rather than being rejected as statically out of bounds.
+      row = jax.lax.axis_index("g")
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[pl.ds(plane, 1), pl.ds(row, block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    expected = np.zeros(block, np.float32)
+    expected[0, : shape[1]] = np.asarray(x)[plane]
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_minor_dim_nonzero_start_unsupported(self):
+    # The slice spans both dimensions in full, so it passes the contiguity
+    # rule; the non-zero start is what puts a hole at the end of every row.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape = block = (8, 128)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      start = jax.lax.axis_index("g") + 1
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[:, pl.ds(start, block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(
+        NotImplementedError, "must be copied from its start"
+    ):
+      kernel(x)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_minor_dim_overhang_unsupported(self):
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (8, 100), (8, 128)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # A dynamic start, so the slice reaches the cp.async bounds check rather
+      # than being rejected as statically out of bounds first.
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[:, pl.ds(jax.lax.axis_index("g"), block[1])],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        "must be passed a contiguous array",
+    ):
+      kernel(x)
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_oob_plane_zero_fill(self):
+    # A plane index past the end of the ref. The region it picks out does not
+    # exist, so the whole block zero-fills rather than reading past the ref.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (2, 8, 128), (8, 128)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      # Dynamic, so it is not rejected as statically out of bounds first.
+      plane = jax.lax.axis_index("g") + shape[0]
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[plane],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    np.testing.assert_array_equal(kernel(x), np.zeros(block, np.float32))
+
+  @run_on_sm80
+  def test_copy_gmem_to_smem_oob_inner_plane_zero_fill(self):
+    # Like the test above, but the out-of-bounds index is on the minor of two
+    # squeezed dimensions. Its offset stays well inside the ref, so the region
+    # it picks out has to be ruled out by its own index rather than by landing
+    # past the end of the ref.
+    if jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("cp.async OOB constraint is pre-Hopper only")
+
+    shape, block = (2, 4, 128), (128,)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(block, jnp.float32),
+        scratch_types=[plgpu.SMEM(block, jnp.float32)],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_gmem, o_ref, smem):
+      row = jax.lax.axis_index("g") + shape[1]
+      plgpu.copy_gmem_to_smem(
+          x_gmem.at[0, row],
+          smem,
+          None,
+          oob_mode=plgpu.OOBFillMode.ZEROS,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = smem[...]
+
+    x = jax.random.uniform(jax.random.key(0), shape, dtype=jnp.float32)
+    np.testing.assert_array_equal(kernel(x), np.zeros(block, np.float32))
 
   @parameterized.product(num_steps=[0, 1, 5, 100], max_concurrent_steps=[2, 3])
   @run_on_sm80
