@@ -100,6 +100,26 @@ class ODETest(jtu.JaxTestCase):
     jtu.check_grads(integrate, (y0, ts, *args), modes=["rev"], order=2,
                     rtol=tol, atol=tol)
 
+  def test_grad_with_integer_arg(self):
+    # https://github.com/jax-ml/jax/issues/16517
+    def dynamics(y, t, arg1, arg2):
+      return -y * arg1 + arg2.astype(y.dtype)
+
+    y0 = jnp.array([2., 3.])
+    ts = jnp.array([0., 1.])
+    arg1 = jnp.array(0.2)
+    arg2 = jnp.array(1, dtype=jnp.int32)
+
+    def integrate(arg1):
+      return odeint(dynamics, y0, ts, arg1, arg2)
+
+    def integrate_float_arg(arg1):
+      return odeint(dynamics, y0, ts, arg1, arg2.astype(arg1.dtype))
+
+    self.assertAllClose(jax.jacobian(integrate)(arg1),
+                        jax.jacobian(integrate_float_arg)(arg1),
+                        rtol=1e-6, atol=1e-6)
+
   def test_swoop(self):
     def swoop(_np, y, t, arg1, arg2):
       return _np.array(y - _np.sin(t) - _np.cos(t) * arg1 + arg2)
