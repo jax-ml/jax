@@ -25,12 +25,14 @@ from absl.testing import absltest, parameterized
 import jax
 from jax._src import api
 from jax._src import compilation_cache as cc
+from jax._src import compiler
 from jax._src import config
 from jax._src import monitoring
 from jax._src import pjit
 from jax._src import profiler
 from jax._src import test_util as jtu
 from jax._src.interpreters import pxla
+from jax._src.lib.mlir import ir
 from jax.experimental import profiler as exp_profiler
 from jax.experimental.serialize_executable import (
     deserialize_and_load,
@@ -585,19 +587,25 @@ class PgleTest(jtu.JaxTestCase):
           self.assertLen(w, 1)
           self.assertIn("PERSISTENT CACHE WRITE with key jit_h-", str(w[0].message))
 
-  @parameterized.parameters([True, False])
+  @parameterized.product(
+      enable_compilation_cache=[True, False],
+      pgle_allow_command_buffers=['yes', 'no'],
+  )
   @jtu.thread_unsafe_test()
-  def testAutoPgleWithCommandBuffers(self, enable_compilation_cache):
+  def testAutoPgleWithCommandBuffers(self, enable_compilation_cache,
+                                     pgle_allow_command_buffers):
     with (config.pgle_profiling_runs(1),
           config.enable_compilation_cache(enable_compilation_cache),
           config.enable_pgle(True),
-          tempfile.TemporaryDirectory() as dump_dir,
+          config.pgle_allow_command_buffers(pgle_allow_command_buffers),
+          mock.patch.object(compiler, 'backend_compile_and_load',
+                            wraps=compiler.backend_compile_and_load)
+          as compile_mock,
           tempfile.TemporaryDirectory() as cache_dir):
       if enable_compilation_cache:
         cc.reset_cache()
         cc.set_cache_dir(cache_dir)
       compiler_options = {
-        'xla_dump_to': dump_dir,
         # FUSION, see https://github.com/openxla/xla/issues/22459
         'xla_gpu_enable_command_buffer': 1,
         'xla_gpu_graph_min_graph_size': 1,
@@ -611,28 +619,34 @@ class PgleTest(jtu.JaxTestCase):
       x = jnp.arange(1)
       expected = x * 2
 
-      # This is ugly, but it does not seem possible to get the AutoPGLE-recompiled
-      # executable text (.lower(x).compile().as_text() or similar).
-      def get_new_files():
-        additions = set(os.listdir(dump_dir)) - get_new_files.seen_files
-        get_new_files.seen_files |= additions
-        new_files = list(filter(lambda f: f.endswith('debug_options'), additions))
-        assert len(new_files) == 1
-        with open(os.path.join(dump_dir, new_files[0])) as ifile:
-          return ifile.read()
+      # The PGLE runs use the module compiled for PGLE data collection; the run
+      # after them re-compiles it with PGLE data.
+      for _ in range(config.pgle_profiling_runs.value + 1):
+        self.assertArraysEqual(jax.block_until_ready(f(x)), expected)
 
-      get_new_files.seen_files = set()
-
-      # Run 1
-      self.assertArraysEqual(jax.block_until_ready(f(x)), expected)
-      self.assertNotIn(
-          'xla_gpu_enable_command_buffer: 1', get_new_files()
-      )  # b/376647494 workaround
-      # Run 2
-      self.assertArraysEqual(jax.block_until_ready(f(x)), expected)
-      self.assertIn(
-          'xla_gpu_enable_command_buffer', get_new_files()
-      )  # workaround disabled
+      # The XLA option overrides that JAX passed when compiling `f`. They take
+      # precedence over XLA_FLAGS.
+      overrides = []
+      for call in compile_mock.call_args_list:
+        _, module, _, options, _ = call.args
+        sym_name = ir.StringAttr(module.operation.attributes['sym_name']).value
+        if sym_name == 'jit_f':
+          overrides.append(dict(options.env_option_overrides))
+      self.assertLen(overrides, 2)
+      profiling_overrides, pgle_overrides = overrides
+      # The re-compilation uses the options of `f`, unchanged.
+      self.assertEqual(pgle_overrides, compiler_options)
+      if pgle_allow_command_buffers == 'yes':
+        # Command buffers are left as configured, with telemetry enabled and
+        # command buffers kept while profiling.
+        self.assertEqual(profiling_overrides, pgle_overrides | {
+            'xla_enable_command_buffers_during_profiling': True,
+            'xla_gpu_enable_command_buffer_telemetry': True,
+        })
+      else:
+        # Command buffers are disabled, i.e. no command types are enabled.
+        self.assertEqual(profiling_overrides,
+                         pgle_overrides | {'xla_gpu_enable_command_buffer': ''})
 
     api.clear_caches()
     pjit._pgle_profiler_dict.clear()
