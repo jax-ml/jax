@@ -564,9 +564,12 @@ def _gmres_incremental(A, b, x0, unit_residual, residual_norm, ptol, restart, M)
   carry = (0, residual_norm, V, R, beta_vec, givens)
   carry = lax.while_loop(loop_cond, arnoldi_qr_step, carry)
   k, residual_norm, V, R, beta_vec, _ = carry
-  del k  # Until we figure out how to pass this to the user.
+  # Zero out entries at indices >= k: on early exit (k < restart), beta_vec[k]
+  # holds the residual estimate while R[k, k] is still 1 from initialization, so
+  # leaving it unmasked would add a spurious beta_vec[k] * v_k term to dx.
+  rhs = jnp.where(jnp.arange(restart) < k, beta_vec[:-1], 0)
 
-  y = jsp_linalg.solve_triangular(R[:, :-1].T, beta_vec[:-1])
+  y = jsp_linalg.solve_triangular(R[:, :-1].T, rhs)
   dx = tree_map(lambda X: _dot(X[..., :-1], y), V)
 
   x = _add(x0, dx)

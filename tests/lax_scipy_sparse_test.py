@@ -456,6 +456,17 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     solution_tol = 1e-8 if using_x64 else 1e-4
     self.assertAllClose(x, solution, atol=solution_tol, rtol=solution_tol)
 
+  def test_gmres_incremental_early_exit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43573:
+    # When incremental GMRES exits the inner loop early (k < restart), the
+    # residual estimate at beta_vec[k] must not be used as an extra coefficient.
+    A = jnp.diag(jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32))
+    b = jnp.array([1.0, 0.0, 0.0, 0.0], dtype=jnp.float32)
+    x, _ = jax.scipy.sparse.linalg.gmres(
+        A, b, tol=1e-2, restart=4, maxiter=1, solve_method='incremental'
+    )
+    self.assertAllClose(x, b, atol=1e-5, rtol=1e-5)
+
   @jtu.sample_product(
     shape=[(2, 2), (4, 4)],
     dtype=float_types + complex_types,
