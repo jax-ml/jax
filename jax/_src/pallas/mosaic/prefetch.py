@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import dataclasses
-import math
 
 import jax
 from jax._src import state
@@ -159,35 +158,30 @@ def emit_pipeline_with_async_prefetch(
           (2, *(b.in_buffer_count for b in allocs_flat if b.is_buffered)),
           default=2,
       )
-      lo, hi = pipeline._grid_bounds(partitioned_grid, grid_offsets)
-
-      @helpers.when(math.prod(partitioned_grid) > 0)
-      def _():
-        scheduler = pipeline.Scheduler(
-            0,
-            lo,
-            partitioned_grid,
-            lo=lo,
-            hi=hi,
-            num_stages=max_buffer_count,
-            trace_scopes=trace_scopes,
-            _explicit_indices=_explicit_indices,
-        )
-        brefs = [
-            dataclasses.replace(b, prefetched_count=0).initialize_slots()
-            if b.is_buffered
-            else b
-            for b in allocs_flat
-        ]
-        with scheduler.grid_env():
-          for step in range(max_prefetch):
-            for i, (b, orig_b, in_ref) in enumerate(
-                zip(brefs, allocs_flat, in_refs_list, strict=True)
-            ):
-              if orig_b.buffer_type.is_input and orig_b.prefetched_count > step:
-                brefs[i] = scheduler.initialize_step(
-                    b, in_ref, step=step, init_limit=orig_b.prefetched_count
-                )
+      scheduler = pipeline.Scheduler(
+          0,
+          (0,) * len(partitioned_grid),
+          partitioned_grid,
+          grid_offsets=grid_offsets,
+          num_stages=max_buffer_count,
+          trace_scopes=trace_scopes,
+          _explicit_indices=_explicit_indices,
+      )
+      brefs = [
+          dataclasses.replace(b, prefetched_count=0).initialize_slots()
+          if b.is_buffered
+          else b
+          for b in allocs_flat
+      ]
+      with scheduler.grid_env():
+        for step in range(max_prefetch):
+          for i, (b, orig_b, in_ref) in enumerate(
+              zip(brefs, allocs_flat, in_refs_list, strict=True)
+          ):
+            if orig_b.buffer_type.is_input and orig_b.prefetched_count > step:
+              brefs[i] = scheduler.initialize_step(
+                  b, in_ref, step=step, init_limit=orig_b.prefetched_count
+              )
 
     if mesh is None:
       # Already inside a kernel: issue the prefetch DMAs directly.
