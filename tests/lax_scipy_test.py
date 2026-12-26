@@ -30,6 +30,7 @@ from jax import numpy as jnp
 from jax import lax
 from jax import scipy as jsp
 from jax._src.scipy import special as lsp_special_internal
+from jax._src import deprecations
 from jax._src import test_util as jtu
 from jax._src.lib import gpu_solver
 from jax.scipy import special as lsp_special
@@ -350,10 +351,9 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
          [0, 1, 2, 3, 6], [0.01, 1.1, 11.4, 30.0, 100.6], [5, 20, 50, 80, 200]
      )],
   )
-  @jtu.ignore_warning(category=DeprecationWarning, message="jax.scipy.special.bessel_jn is deprecated")
   def testBesselJn(self, order, z, n_iter):
     def lax_fun(z):
-      return lsp_special.bessel_jn(z, v=order, n_iter=n_iter)
+      return lsp_special_internal.bessel_jn(z, v=order, n_iter=n_iter)
 
     def scipy_fun(z):
       vals = [osp_special.jv(v, z) for v in range(order+1)]
@@ -368,7 +368,6 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     shape=[(2,), (3,), (4,), (3, 5), (2, 2, 3)],
     dtype=float_dtypes,
   )
-  @jtu.ignore_warning(category=DeprecationWarning, message="jax.scipy.special.bessel_jn is deprecated")
   def testBesselJnRandomPositiveZ(self, order, shape, dtype):
     rng = jtu.rand_default(self.rng(), scale=1)
     points = jnp.abs(rng(shape, dtype))
@@ -376,7 +375,7 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     args_maker = lambda: [points]
 
     def lax_fun(z):
-      return lsp_special.bessel_jn(z, v=order, n_iter=15)
+      return lsp_special_internal.bessel_jn(z, v=order, n_iter=15)
 
     def scipy_fun(z):
       vals = [osp_special.jv(v, z) for v in range(order+1)]
@@ -384,6 +383,15 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
 
     self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker, rtol=1E-6)
     self._CompileAndCheck(lax_fun, args_maker, rtol=1E-8)
+
+  def testBesselJnDeprecation(self):
+    msg = "jax.scipy.special.bessel_jn is deprecated"
+    if deprecations.is_accelerated_attribute(lsp_special, "bessel_jn"):
+      with self.assertRaisesRegex(AttributeError, msg):
+        _ = lsp_special.bessel_jn
+    else:
+      with self.assertWarnsRegex(DeprecationWarning, msg):
+        self.assertIs(lsp_special.bessel_jn, lsp_special_internal.bessel_jn)
 
   @jtu.sample_product(
     l_max=[1, 2, 3, 6],
