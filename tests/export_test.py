@@ -1537,6 +1537,41 @@ class JaxExportTest(jtu.JaxTestCase):
     a = exp2.in_avals[0].shape[0]
     self.assertEqual(exp2.out_avals[0].shape, output_shape(a))
 
+  def test_poly_dynamic_slice_large_index(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43773:
+    # start indices outside [0, int32_max] must saturate rather than wrap
+    # when lowered through shape_tensor with symbolic slice sizes.
+    def f(x, i):
+      return lax.dynamic_slice(x, (i,), (x.shape[0] - 1,))
+
+    n = export.symbolic_shape("n")
+    x = jnp.arange(4.0, dtype=jnp.float32)
+
+    exp_u32 = get_exported(jax.jit(f))(
+        jax.ShapeDtypeStruct(n, jnp.float32),
+        jax.ShapeDtypeStruct((), jnp.uint32),
+    )
+    for idx in (0, 1, 2**31, 2**32 - 1):
+      i = jnp.uint32(idx)
+      self.assertArraysEqual(exp_u32.call(x, i), f(x, i))
+
+    if config.enable_x64.value:
+      exp_i64 = get_exported(jax.jit(f))(
+          jax.ShapeDtypeStruct(n, jnp.float32),
+          jax.ShapeDtypeStruct((), jnp.int64),
+      )
+      for idx in (-2**32 + 1, -2**31 - 5, -1, 0, 1, 2**31, 2**32):
+        i = jnp.int64(idx)
+        self.assertArraysEqual(exp_i64.call(x, i), f(x, i))
+
+      exp_u64 = get_exported(jax.jit(f))(
+          jax.ShapeDtypeStruct(n, jnp.float32),
+          jax.ShapeDtypeStruct((), jnp.uint64),
+      )
+      for idx in (0, 1, 2**31, 2**32, 2**63):
+        i = jnp.uint64(idx)
+        self.assertArraysEqual(exp_u64.call(x, i), f(x, i))
+
   def test_with_donation(self):
     f = jax.jit(jnp.sin, donate_argnums=(0,))
     x = np.arange(3, dtype=np.float32)
