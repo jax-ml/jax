@@ -2582,6 +2582,38 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     self.assertIn("while(", scan_unrolled_hlo)
     self.assertNotIn("while(", scan_fully_unrolled_hlo)
 
+  @parameterized.parameters(
+      {"length": length, "unroll": unroll, "reverse": reverse}
+      for length, unroll in [(1, 1), (1, 2), (5, 3), (5, 4), (4, 4)]
+      for reverse in [False, True])
+  def test_scan_single_trip_avoids_while(self, length, unroll, reverse):
+    # Regression test for https://github.com/jax-ml/jax/issues/25330
+    def f(c, x):
+      c = jnp.sin(c) * x
+      return c, c + x
+
+    def scan(c, xs):
+      return lax.scan(f, c, xs, reverse=reverse, unroll=unroll)
+
+    def scan_reference(c, xs):
+      ys = [None] * length
+      for i in reversed(range(length)) if reverse else range(length):
+        c, ys[i] = f(c, xs[i])
+      return c, jnp.stack(ys)
+
+    c = jnp.float32(0.5)
+    xs = jnp.arange(1, length + 1, dtype='float32')
+    self.assertNotIn("while(", jax.jit(scan).lower(c, xs).as_text("hlo"))
+    self.assertAllClose(jax.jit(scan)(c, xs), scan_reference(c, xs))
+    self.assertAllClose(
+        jax.jacrev(scan, argnums=(0, 1))(c, xs),
+        jax.jacrev(scan_reference, argnums=(0, 1))(c, xs))
+
+    batched_xs = jnp.stack([xs, 2 * xs])
+    self.assertAllClose(
+        jax.vmap(scan, in_axes=(None, 0))(c, batched_xs),
+        jax.vmap(scan_reference, in_axes=(None, 0))(c, batched_xs))
+
   def test_scan_xs_none(self):
     def f(h, _):
       return h + 1, None

@@ -630,10 +630,11 @@ def _scan_impl(*args, reverse, length, ft_in, ft_out, jaxpr,
     num_trips, remainder = divmod(length, unroll)
 
   xs_rem: tuple[Array, ...] = ()
-  if unroll != 1 and num_trips == 1 and remainder == 0:
-    # In that case, we explicitly want to fully unroll the loop. Put everything
-    # into the remainder block and avoid lowering to a while loop.
-    num_trips, remainder = 0, length
+  if num_trips == 1:
+    # A loop that runs only once doesn't need to be a loop. Fully unroll it by
+    # putting everything into the remainder block, which avoids lowering to a
+    # while loop.
+    unroll, num_trips, remainder = 0, 0, length
   if unroll == 1:
     xss = xs_
     yss = _map(partial(_empty_array, (length,), (None,)), y_avals)
