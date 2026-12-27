@@ -97,6 +97,11 @@ class Config:
     self.use_absl = False
     self._contextmanager_flags = set()
 
+  def __repr__(self):
+    options = "".join(
+        f"  {name}={value!r},\n" for name, value in sorted(self.values.items()))
+    return f"Config(\n{options})"
+
   def update(self, name, val):
     if name not in self._value_holders:
       raise AttributeError(f"Unrecognized config option: {name}")
