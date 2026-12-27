@@ -64,6 +64,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     shard_count = {
         "cpu": 8,
@@ -286,6 +287,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 24,
@@ -319,6 +321,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     tags = [
@@ -341,6 +344,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100_x32",
         "gpu_b200",
+        "gpu_vr200",
     ],
     tags = [],
     deps = [
@@ -517,6 +521,7 @@ jax_multiplatform_test(
         # partitioning.
         "gpu_h100x2_full",
         "gpu_b200x2",
+        # "gpu_vr200x2",  # TODO(b/586216016): Re-enable this.
     ],
     env = {
         "MULTIPROCESS_TEST": "1",
@@ -551,6 +556,7 @@ jax_multiplatform_test(
         "gpu_h100x2_full",
         "gpu_b200x2",
         # "gpu_gb300x2",  # TODO(b/548528820): Re-enable this.
+        # "gpu_vr200x2",  # TODO(b/586216016): Re-enable this.
     ],
     tags = [
         "mosaic_gpu_test",
@@ -937,6 +943,7 @@ jax_multiplatform_test(
         "gpu_h100_x32",
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
@@ -957,7 +964,10 @@ jax_multiplatform_test(
     name = "mgpu_examples_test",
     srcs = ["mgpu_examples_test.py"],
     enable_backends = [],
-    enable_configs = ["gpu_b200"],
+    enable_configs = [
+        "gpu_b200",
+        "gpu_vr200",
+    ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
     tags = [
@@ -980,6 +990,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 8,
@@ -1121,6 +1132,7 @@ jax_multiplatform_test(
     enable_configs = [
         "gpu_h100",
         "gpu_b200",
+        "gpu_vr200",
     ],
     env = {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=0"},
     shard_count = 20,
