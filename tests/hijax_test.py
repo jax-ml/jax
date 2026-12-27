@@ -1177,6 +1177,94 @@ class HijaxTest(jtu.JaxTestCase):
     self.assertEqual(x.sharding, x_.sharding)
     self.assertEqual(y.sharding, y_.sharding)
 
+  @parameterized.parameters([False, True])
+  @jtu.with_explicit_mesh((2, 2), ('i', 'j'))
+  def test_tuple_shmap_eager(self, check_vma, mesh):
+    x = jax.device_put(jnp.arange(4.), jax.P('i'))
+    y = jax.device_put(jnp.arange(3.), jax.P(None))
+    tup = make_tup(x, y)
+
+    fun = jax.shard_map(
+        lambda t: make_tup(get_tuple_element(t, 1), get_tuple_element(t, 0)),
+        in_specs=TupP((jax.P('i'), jax.P(None))),
+        out_specs=TupP((jax.P(None), jax.P('i'))),
+        check_vma=check_vma,
+    )
+    out = fun(tup)
+    x_ = get_tuple_element(out, 1)
+    y_ = get_tuple_element(out, 0)
+    self.assertAllClose(x, x_)
+    self.assertAllClose(y, y_)
+    self.assertEqual(x.sharding, x_.sharding)
+    self.assertEqual(y.sharding, y_.sharding)
+
+    # Regular array input -> HiType output (eager).
+    mk = jax.shard_map(
+        lambda a: make_tup(a, a + 1.0),
+        in_specs=jax.P('i'),
+        out_specs=TupP((jax.P('i'), jax.P('i'))),
+        check_vma=check_vma,
+    )
+    mk_out = mk(x)
+    self.assertAllClose(get_tuple_element(mk_out, 0), x)
+    self.assertAllClose(get_tuple_element(mk_out, 1), x + 1.0)
+
+    # HiType input -> regular array output (eager).
+    ext = jax.shard_map(
+        lambda t: get_tuple_element(t, 0) + 2.0,
+        in_specs=TupP((jax.P('i'), jax.P(None))),
+        out_specs=jax.P('i'),
+        check_vma=check_vma,
+    )
+    self.assertAllClose(ext(tup), x + 2.0)
+
+  @parameterized.parameters([False, True])
+  def test_tuple_shmap_auto_mesh_eager(self, check_vma):
+    mesh = jtu.create_mesh((4,), ('i',), axis_types=(jax.sharding.AxisType.Auto,))
+    tup = make_tup(jnp.arange(4.),)
+    spec = TupP((jax.P('i'),))
+    out = jax.shard_map(
+        lambda t: t, mesh=mesh, in_specs=spec, out_specs=spec,
+        check_vma=check_vma)(tup)
+    self.assertAllClose(get_tuple_element(out, 0), jnp.arange(4.))
+
+  @parameterized.parameters([False, True])
+  @jtu.with_explicit_mesh((2, 2), ('i', 'j'))
+  def test_tuple_shmap_vjp_no_check_vma(self, use_jit, mesh):
+    @dataclass(frozen=True)
+    class DiffTupP(TupP):
+      def to_tangent_spec(self):
+        return self
+      def to_ct_spec(self):
+        return self
+
+    x = jax.device_put(jnp.arange(4., dtype=jnp.float32), jax.P('i'))
+    y = jax.device_put(jnp.arange(3., dtype=jnp.float32), jax.P(None))
+    tup = make_tup(x, y)
+
+    def fun(t):
+      a, b = get_tuple_element(t, 0), get_tuple_element(t, 1)
+      return make_tup(b * 2.0, a * 3.0)
+
+    smap = jax.shard_map(
+        fun,
+        in_specs=DiffTupP((jax.P('i'), jax.P(None))),
+        out_specs=DiffTupP((jax.P(None), jax.P('i'))),
+        check_vma=False,
+    )
+    f = jax.jit(smap) if use_jit else smap
+    out, f_vjp = jax.vjp(f, tup)
+    self.assertAllClose(get_tuple_element(out, 0), y * 2.0)
+    self.assertAllClose(get_tuple_element(out, 1), x * 3.0)
+
+    ct = make_tup(
+        jax.device_put(jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32), jax.P(None)),
+        jax.device_put(jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32), jax.P('i')),
+    )
+    grad_tup, = f_vjp(ct)
+    self.assertAllClose(get_tuple_element(grad_tup, 0), get_tuple_element(ct, 1) * 3.0)
+    self.assertAllClose(get_tuple_element(grad_tup, 1), get_tuple_element(ct, 0) * 2.0)
+
   # @jtu.with_explicit_mesh((2, 2), ('i', 'j'))
   # def test_tuple_shmap_out_specs_error(self, mesh):
   #   x = jax.device_put(jnp.arange(4.), jax.P('i'))
