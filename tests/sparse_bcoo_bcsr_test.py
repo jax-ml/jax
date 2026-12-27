@@ -1693,6 +1693,24 @@ class BCOOTest(sptu.SparseTestCase):
       self._CheckGradsSparse(dense_func, sparse_func, args_maker)
 
   @jtu.sample_product(
+      index_dtypes=[("uint8", "int32"), ("int32", "uint8")],
+      n_batch=[0, 1],
+      dimension=[0, 1],
+  )
+  @jax.numpy_dtype_promotion('standard')
+  def test_bcoo_concatenate_mixed_index_dtypes(self, index_dtypes, n_batch, dimension):
+    # Regression test for https://github.com/jax-ml/jax/issues/22399
+    # With 200 rows, the offset row indices don't fit in uint8.
+    rng = jtu.rand_some_zero(self.rng())
+    mats = [rng((200, 4), "float32") for _ in index_dtypes]
+    sparse_mats = [
+        sparse.BCOO.fromdense(mat, n_batch=n_batch, index_dtype=index_dtype)
+        for mat, index_dtype in zip(mats, index_dtypes)]
+    result = sparse.bcoo_concatenate(sparse_mats, dimension=dimension)
+    self.assertEqual(result.indices.dtype, jnp.int32)
+    self.assertArraysEqual(result.todense(), np.concatenate(mats, axis=dimension))
+
+  @jtu.sample_product(
       lhs_shape=[(1, 1, 5), (1, 1, 10)],
       rhs_shape=[(1, 1, 5), (1, 1, 10)],
       padding=["SAME", "VALID", [(3, 3)]],
