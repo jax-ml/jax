@@ -359,10 +359,9 @@ def scan[Carry, X, Y](
   init_avals, xs_avals = args_avals.unpack()
   length = _infer_scan_length(list(xs_flat), list(xs_avals), length)
 
-  if config.disable_jit.value:
-    if length == 0:
-      raise ValueError("zero-length scan is not supported in disable_jit() "
-                       "mode because the output type is unknown.")
+  # A zero-length scan never calls f, so the only way to find the type of ys is
+  # to trace f. In that case use the primitive version even under disable_jit.
+  if config.disable_jit.value and length != 0:
     carry = init_flat.unflatten()
     ys = []
     maybe_reversed = reversed if reverse else lambda x: x
@@ -2747,7 +2746,7 @@ def fori_loop(lower, upper, body_fun, init_val,
       unroll = False
     length = max(upper_ - lower_, 0)
     if config.disable_jit.value and length == 0:
-      # non-jit implementation of scan does not support length=0
+      # There is nothing to run, so avoid tracing body_fun.
       return init_val
     scan_body = _fori_scan_body_fun(body_fun, body_fun_dbg)
     (_, result), _ = scan(
