@@ -20,6 +20,7 @@ from collections.abc import Callable
 from jax._src import ad_util
 from jax._src import api
 from jax._src import api_util
+from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src.interpreters import ad
@@ -354,13 +355,27 @@ def custom_linear_solve(
 
   matvec_debug = api_util.debug_info("custom_linear_solve",
                                      matvec, (b,), {})
-  # no auxiliary data assumed for matvec
-  args_avals = ft.pack(((b_avals,),{}))
-  matvec_jaxpr, out_avals = pe.trace_to_jaxpr(
-      _shape_checked(matvec, "matvec", False), args_avals,
-      matvec_debug)
+
+  def _trace_matvec(avals):
+    args_avals = ft.pack(((avals,), {}))
+    jaxpr, out_avals = pe.trace_to_jaxpr(
+        _shape_checked(matvec, "matvec", False), args_avals, matvec_debug)
+    _check_tree("matvec", "b", out_avals.tree, tree, False)
+    return jaxpr, args_avals
+
+  matvec_jaxpr, args_avals = _trace_matvec(b_avals)
+  if config._check_vma.value and config.auto_pcast.value:
+    # The solve couples the leaves of b, and matvec may introduce variation
+    # along additional axes. Align b before tracing the solvers, leaving the
+    # closed-over constants at their traced types (matvec may pvary them).
+    axes = frozenset().union(*(
+        a.mat.varying for a in (*b_avals, *matvec_jaxpr.out_avals)))
+    if any(a.mat.varying != axes for a in b_avals):
+      b_flat = b_flat.map(
+          lambda x: core.pvary(x, tuple(axes - core.typeof(x).mat.varying)))
+      b = b_flat.unflatten()
+      matvec_jaxpr, args_avals = _trace_matvec(b_flat.map(core.typeof))
   matvec_jaxpr, matvec_consts = pe.separate_consts(matvec_jaxpr)
-  _check_tree("matvec", "b", out_avals.tree, tree, False)
 
   solve_debug = api_util.debug_info("custom_linear_solve solve",
                                     solve, (matvec, b), {},
@@ -401,7 +416,8 @@ def custom_linear_solve(
       matvec_jaxpr, vecmat_jaxpr, solve_jaxpr, tr_solve_jaxpr)
 
   args = _flatten(all_consts) + list(b_flat)
-  args = core.auto_insert_reshard(*args)
+  if not config._check_vma.value:
+    args = core.auto_insert_reshard(*args)
   out_flat = linear_solve_p.bind(*args, const_lengths=const_lengths, jaxprs=jaxprs)
 
   return out_avals.update(out_flat).unflatten()

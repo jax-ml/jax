@@ -4013,6 +4013,31 @@ class ShardMapTest(jtu.JaxTestCase):
 
     _ = f(a, b)  # don't crash
 
+  @parameterized.named_parameters(
+      ('replicated_coefficient', True), ('replicated_rhs', False))
+  def test_custom_linear_solve_grad(self, shard_rhs):
+    # https://github.com/jax-ml/jax/issues/43749
+    mesh = jtu.create_mesh((4,), ('i',))
+    in_specs = (P('i'), P()) if shard_rhs else (P(), P('i'))
+
+    @jax.jit
+    @partial(shard_map, mesh=mesh, in_specs=in_specs, out_specs=P('i'))
+    def f(b, c):
+      def solve(_, rhs):
+        return rhs / c
+
+      return lax.custom_linear_solve(lambda x: c * x, b, solve, solve)
+
+    def reference(b, c):
+      return (b if shard_rhs else jnp.tile(b, 4)) / c
+
+    b = jnp.arange(8.) if shard_rhs else jnp.arange(2.)
+    c = 2. if shard_rhs else jnp.arange(1., 9.)
+    self.assertAllClose(f(b, c), reference(b, c))
+    actual = jax.grad(lambda b, c: f(b, c).sum(), (0, 1))(b, c)
+    expected = jax.grad(lambda b, c: reference(b, c).sum(), (0, 1))(b, c)
+    self.assertAllClose(actual, expected)
+
   def test_temporary_error_suppression_flag(self):
     mesh = jtu.create_mesh((2,), ('i',))
 
