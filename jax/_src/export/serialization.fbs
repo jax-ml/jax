@@ -1,0 +1,217 @@
+// Copyright 2023 The JAX Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// To regenerate the serialization_generated.py, install flatc (e.g.,
+// from Homebrew) and then:
+//
+//  0.  cd jax/_src/export
+//  1.  Run flatc --python --gen-onefile serialization.fbs
+//  2.  Delete the trailing newlines at the end
+//  3.  Add back the licence comment at the start
+//  4.  Add back the following:
+//        # pyrefly: ignore-errors
+//      before the "# automatically generated ..." comment
+//
+
+namespace jax_export.serialization;
+
+enum PyTreeDefKind: byte {
+  leaf = 0,
+  none = 1,
+  tuple = 2,
+  list = 3,
+  dict = 4,
+  custom = 5,
+}
+
+table PyTreeDef {
+  kind: PyTreeDefKind;
+  children: [PyTreeDef];
+  children_names: [string];  // only for "kind==dict"
+  custom_name: string;  // only for "kind==custom"
+  custom_auxdata: [byte];  // only for "kind==custom"
+}
+
+enum AbstractValueKind: byte {
+  shapedArray = 0,
+  abstractToken = 1,  // unused
+}
+
+enum DType: byte {
+  // Last used id: 29
+  bool = 0,
+  i8 = 1,
+  i16 = 2,
+  i32 = 3,
+  i64 = 4,
+  ui8 = 5,
+  ui16 = 6,
+  ui32 = 7,
+  ui64 = 8,
+  f0 = 22,  // Used in JAX to represent float0
+  f16 = 9,
+  f32 = 10,
+  f64 = 11,
+  c64 = 12,
+  c128 = 13,
+
+  bf16 = 14,
+
+  i4 = 15,
+  ui4 = 16,
+
+  f8_e3m4 = 24,
+  f8_e4m3 = 23,
+  f8_e4m3b11fnuz = 17,
+  f8_e4m3fn = 18,
+  f8_e4m3fnuz = 19,
+  f8_e5m2 = 20,
+  f8_e5m2fnuz = 21,
+  f8_e8m0fnu = 25,
+  f4_e2m1fn = 26,
+
+  key_fry = 27,
+  key_rbg = 28,
+  key_unsafe_rbg = 29,
+}
+
+enum MemorySpace: byte {
+  Missing = 0,  // default if missing (pre 11/25/2025)
+  Device = 1,
+  Host = 2,
+  Any = 3,
+}
+
+enum AxisType: byte {
+  Missing = 0,  // default if missing (pre 1/15/2026)
+  Auto = 1,
+  Explicit = 2,
+  Manual = 3,
+}
+
+table AbstractDevice {
+  device_kind: string;
+  num_cores: uint32 = null;
+  platform: string;  // Added 5/15/2026 (v11)
+}
+
+table AbstractMesh {
+  axis_sizes: [uint32];
+  axis_names: [string];
+  axis_types: [AxisType];
+  abstract_device: AbstractDevice;  // Added 3/12/2026
+}
+
+table PartitionSpecOneAxis {
+  axes: [string];  // [] = None, ['x'] = 'x', ['x', 'y'] = ('x', 'y')
+}
+
+table PartitionSpec {
+  partitions: [PartitionSpecOneAxis];
+  reduced: [string];
+  unreduced: [string];
+}
+
+table NamedSharding {
+  mesh: AbstractMesh;
+  spec: PartitionSpec;
+  memory_kind: string;
+  abstract_mesh_idx: uint32;  // Index in unique_abstract_meshes (added 4/4/2026, v10)
+}
+
+table AbstractValue {
+  kind: AbstractValueKind;
+  shape: [string];  // Support shape polymorphism
+  dtype: DType;
+  memory_space: MemorySpace;
+  weak_type: bool;  // Added 10/30/2026 (v13)
+}
+
+// Deprecated 3/17/2026
+enum ShardingKind: byte {
+  unspecified = 0,
+  hlo_sharding = 1,
+  named_sharding = 2,  // Added 1/15/2026
+}
+
+table Sharding {
+  kind: ShardingKind;  // Deprecated 3/17/2026
+  hlo_sharding_proto: [byte];  // unused for exports created after 3/17/2026
+  named_sharding: NamedSharding;  // added 1/15/2026
+}
+
+table Effect {
+  type_name: string;
+}
+
+enum DisabledSafetyCheckKind: byte {
+  platform,
+  custom_call,
+  shape_assertions,  // unused
+}
+
+table DisabledSafetyCheck {
+  kind: DisabledSafetyCheckKind;
+  custom_call_target: string;
+}
+
+table Exported {
+  /// We increment the serialization version every time we change the
+  /// schema, even if the change is backwards compatible.
+  /// Note that this field has different semantics and purpose from
+  /// `mlir_module_serialization_version`, which encodes
+  /// the calling convention of the `mlir_module_serialized`.
+  /// See comments in serialization.py for more details.
+  serialization_version: uint16;
+
+  function_name: string;
+  in_tree: PyTreeDef;
+  in_avals: [AbstractValue];
+  out_tree: PyTreeDef;
+  out_avals: [AbstractValue];
+  nr_devices_short: short;  // Deprecated as of 11/25/2025
+  in_shardings: [Sharding];
+  out_shardings: [Sharding];
+
+  platforms: [string];
+
+  ordered_effects: [Effect];
+  unordered_effects: [Effect];
+  disabled_checks: [DisabledSafetyCheck];
+
+  mlir_module_serialized: [byte];
+  calling_convention_version: uint16;
+  module_kept_var_idx: [uint16];
+  uses_global_constants: bool;
+
+  vjp: Exported;
+  nr_devices: uint32 = 0;  // Added 11/25/2025
+
+  // Added 4/4/2026, v10
+  unique_avals: [AbstractValue];
+  unique_abstract_meshes: [AbstractMesh];
+  unique_named_shardings: [NamedSharding];
+
+  // Indices into unique_avals (added 4/4/2026, v10)
+  in_avals_idxs: [uint32];
+  out_avals_idxs: [uint32];
+
+  // 1-based indices into unique_named_shardings, or 0 if unspecified (added 4/4/2026, v10)
+  in_shardings_idxs: [uint32];
+  out_shardings_idxs: [uint32];
+
+  jax_version: string;  // Added 7/29/2026
+}
+
+root_type Exported;

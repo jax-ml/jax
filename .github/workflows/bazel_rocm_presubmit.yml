@@ -1,0 +1,94 @@
+name: Bazel ROCm
+
+on:
+  workflow_dispatch:
+    inputs:
+      halt-for-connection:
+        description: 'Should this workflow run wait for a remote connection?'
+        type: choice
+        required: true
+        default: 'no'
+        options:
+        - 'yes'
+        - 'no'
+  pull_request:
+    branches:
+      - main
+      - 'rocm-jaxlib-v*'
+      - 'amd-main'
+  push:
+    branches:
+      - main
+      - 'release/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  # Don't cancel in-progress jobs for main/release branches.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') && github.ref != 'refs/heads/main' }}
+permissions: {}
+jobs:
+  run-tests:
+    if: >-
+      github.repository_owner == 'jax-ml'
+      || (github.repository_owner == 'ROCm'
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == 'ROCm/jax'))
+    uses: ./.github/workflows/bazel_rocm.yml
+# Begin Presubmit Naming Check - name modification requires internal check to be updated
+    strategy:
+        fail-fast: false # don't cancel all jobs on failure
+        matrix:
+          python: ["3.14"]
+          runner: ["amd-do-linux-jax-bzl-gpu-gfx950-1"]
+          jaxlib-version: ["head", "pypi_latest"]
+          enable-x64: [0]
+          rocm-version: ["10"]
+    name: "${{ matrix.runner && 'Test' }}"
+# End Presubmit Naming Check github-rocm-presubmits
+    with:
+      runner: ${{ matrix.runner }}
+      python: ${{ matrix.python }}
+      download-jax-from-gcs: 0
+      skip-download-jaxlib-and-plugins-from-gcs: 0
+      jaxlib-version: ${{ matrix.jaxlib-version }}
+      halt-for-connection: ${{ inputs.halt-for-connection }}
+      rocm-version: ${{ matrix.rocm-version }}
+      rocm-tag: "therock-10.2"
+      rocm-release-version: "10.2.0"
+      enable-x64:  ${{ matrix.enable-x64 }}
+      build_jaxlib: ${{ (matrix.jaxlib-version == 'head' && 'wheel') || 'false' }}
+      build_jax: ${{ 'true' }}
+      gate-targets-file: "build/rocm/ci_test_targets.txt"
+      run_multiaccelerator_tests: ${{ 'false' }}
+      clone_main_xla: 0
+
+  blocking-gate:
+    if: >-
+      github.repository_owner == 'jax-ml'
+      || (github.repository_owner == 'ROCm'
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == 'ROCm/jax'))
+    uses: ./.github/workflows/bazel_rocm.yml
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+        runner: ["amd-do-linux-jax-bzl-gpu-gfx950-1"]
+# Begin Presubmit Naming Check - name modification requires internal check to be updated
+    name: "ROCm blocking gate"
+# End Presubmit Naming Check github-rocm-blocking-presubmits
+    with:
+      runner: ${{ matrix.runner }}
+      python: ${{ matrix.python }}
+      rocm-version: "10"
+      rocm-tag: "therock-10.2"
+      rocm-release-version: "10.2.0"
+      download-jax-from-gcs: 0
+      jaxlib-version: "head"
+      build_jaxlib: ${{ 'true' }}
+      build_jax: ${{ 'true' }}
+      halt-for-connection: ${{ inputs.halt-for-connection }}
+      gate-targets-file: "build/rocm/ci_blocking_test_targets.txt"
+      gpu-config: "single_gpu"
+      run_multiaccelerator_tests: ${{ 'false' }}
+      clone_main_xla: 0

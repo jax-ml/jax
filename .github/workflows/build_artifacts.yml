@@ -1,0 +1,188 @@
+# CI - Build JAX Artifacts
+# This workflow builds JAX wheels (jax, jaxlib, jax-cuda-plugin, and jax-cuda-pjrt) with a set of
+# configuration options (platform, python version, whether to use latest XLA, etc). It can be
+# triggered manually via workflow_dispatch or called by other workflows via workflow_call. When a
+# workflow call is made, this workflow will build the artifacts and upload it to a GCS bucket so
+# that other workflows (e.g. Pytest workflows) can use it.
+name: CI - Build JAX Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Which runner should the workflow run on?"
+        type: choice
+        default: "linux-x86-n4-16"
+        options:
+        - "linux-x86-n4-16"
+        - "linux-arm64-c4a-48"
+        - "linux-arm64-c4a-16"
+        - "windows-x86-n2-16"
+      artifact:
+        description: "Which JAX artifact to build?"
+        type: choice
+        default: "jaxlib"
+        options:
+        - "jax"
+        - "jaxlib"
+        - "jax-cuda-plugin"
+        - "jax-cuda-pjrt"
+      python:
+        description: "Which python version should the artifact be built for?"
+        type: choice
+        default: "3.12"
+        options:
+        - "3.12"
+        - "3.13"
+        - "3.14"
+        - "3.14-ft"
+      cuda-version:
+        description: "Which cuda version should the artifact be built for?"
+        type: choice
+        default: "13"
+        options:
+        - "12"
+        - "13"
+      clone_main_xla:
+        description: "Should latest XLA be used?"
+        type: choice
+        default: "0"
+        options:
+        - "1"
+        - "0"
+      xla_commit:
+        description: "XLA commit SHA to check out after cloning XLA."
+        type: string
+        required: false
+      halt-for-connection:
+        description: 'Should this workflow run wait for a remote connection?'
+        type: choice
+        default: 'no'
+        options:
+        - 'yes'
+        - 'no'
+  workflow_call:
+    inputs:
+      runner:
+        description: "Which runner should the workflow run on?"
+        type: string
+        default: "linux-x86-n4-16"
+      artifact:
+        description: "Which JAX artifact to build?"
+        type: string
+        default: "jaxlib"
+      python:
+        description: "Which python version should the artifact be built for?"
+        type: string
+        default: "3.12"
+      cuda-version:
+        description: "Which cuda version should the artifact be built for?"
+        type: string
+        default: "13"
+      clone_main_xla:
+        description: "Should latest XLA be used?"
+        type: string
+        default: "0"
+      xla_commit:
+        description: "XLA commit SHA to check out after cloning XLA."
+        type: string
+        default: ""
+      upload_artifacts_to_gcs:
+        description: "Should the artifacts be uploaded to a GCS bucket?"
+        default: true
+        type: boolean
+      gcs_upload_uri:
+        description: "GCS location prefix to where the artifacts should be uploaded"
+        default: 'gs://general-ml-ci-transient/jax-github-actions/jax/${{ github.workflow }}/${{ github.run_number }}/${{ github.run_attempt }}'
+        type: string
+      halt-for-connection:
+        description: 'Should this workflow run wait for a remote connection?'
+        type: string
+        default: 'no'
+    outputs:
+      gcs_upload_uri:
+        description: "GCS location prefix to where the artifacts were uploaded"
+        value: ${{ jobs.build-artifacts.outputs.gcs_upload_uri }}
+permissions: {}
+jobs:
+  build-artifacts:
+    defaults:
+      run:
+        # Explicitly set the shell to bash to override Windows's default (cmd)
+        shell: bash
+
+    runs-on: ${{ inputs.runner }}
+    container: ${{ (contains(inputs.runner, 'linux-x86') && 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest') || (contains(inputs.runner, 'linux-arm64') && 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-arm64:latest') || (contains(inputs.runner, 'windows-x86') && null) }}  # zizmor: ignore[unpinned-images]
+
+    env:
+      JAXCI_HERMETIC_PYTHON_VERSION: "${{ inputs.python }}"
+      JAXCI_CUDA_VERSION: "${{ inputs.cuda-version }}"
+      JAXCI_CLONE_MAIN_XLA: "${{ inputs.clone_main_xla }}"
+      JAXCI_XLA_COMMIT: "${{ inputs.xla_commit }}"
+
+    name: "${{ inputs.artifact }},
+            ${{ (contains(inputs.runner, 'linux-x86') && 'linux x86') ||
+            (contains(inputs.runner, 'linux-arm64') && 'linux arm64') ||
+            (contains(inputs.runner, 'windows-x86') && 'windows x86') }}, py ${{ inputs.python }}${{ (contains(inputs.artifact, 'cuda') && format(', cuda {0}', inputs.cuda-version)) || '' }}, clone main XLA=${{ inputs.clone_main_xla }}"
+
+    # Map the job outputs to step outputs
+    outputs:
+      gcs_upload_uri: ${{ steps.store-gcs-upload-uri.outputs.gcs_upload_uri }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure Build Environment
+        shell: bash
+        run: |
+          RUNNER_TYPE="${INPUTS_RUNNER}"
+          ARTIFACT_TYPE="${INPUTS_ARTIFACT}"
+
+          # Enable RBE if building on Linux or Windows x86
+          if [[ "${RUNNER_TYPE}" == *linux-x86* || "${RUNNER_TYPE}" == *windows-x86* || ("${RUNNER_TYPE}" == *linux-arm64* && "${ARTIFACT_TYPE}" == "jaxlib") ]]; then
+            echo "JAXCI_BUILD_ARTIFACT_WITH_RBE=1" >> "$GITHUB_ENV"
+          fi
+
+          # Set bazel output base on Windows runner machine
+          if [[ "${RUNNER_TYPE}" == *windows-x86* ]]; then
+            printf '%s\n' 'JAXCI_BAZEL_OUTPUT_BASE=C:\actions-runner\_work\bazel_output_base' >> "$GITHUB_ENV"
+          fi
+
+          # Enable Bazel remote cache (with writes enabled) if building on Linux Aarch64
+          if [[ "${RUNNER_TYPE}" == *linux-arm64* ]]; then
+            echo "JAXCI_WRITE_TO_BAZEL_REMOTE_CACHE=1" >> "$GITHUB_ENV"
+          fi
+        env:
+          INPUTS_RUNNER: ${{ inputs.runner }}
+          INPUTS_ARTIFACT: ${{ inputs.artifact }}
+      # Halt for testing
+      - name: Wait For Connection
+        uses: google-ml-infra/actions/ci_connection@7f5ca0c263a81ed09ea276524c1b9192f1304e3c
+        with:
+          halt-dispatch-input: ${{ inputs.halt-for-connection }}
+      - name: Build ${{ inputs.artifact }}
+        timeout-minutes: 60
+        run: ./ci/build_artifacts.sh "${INPUTS_ARTIFACT}"
+        env:
+          INPUTS_ARTIFACT: ${{ inputs.artifact }}
+      - name: Upload artifacts to a GCS bucket (non-Windows runs)
+        if: >-
+          ${{ inputs.upload_artifacts_to_gcs && !contains(inputs.runner, 'windows-x86') }}
+        run:  gcloud storage cp -r "$(pwd)/dist/*.whl" "${INPUTS_GCS_UPLOAD_URI}"/
+        env:
+          INPUTS_GCS_UPLOAD_URI: ${{ inputs.gcs_upload_uri }}
+      # Set shell to cmd to avoid path errors when using gcloud commands on Windows
+      - name: Upload artifacts to a GCS bucket (Windows runs)
+        if: >-
+          ${{ inputs.upload_artifacts_to_gcs &&  contains(inputs.runner, 'windows-x86') }}
+        shell: cmd  # zizmor: ignore[misfeature] allow the workflow to use cmd shell
+        run:  gcloud storage cp -r "dist/*.whl" "%INPUTS_GCS_UPLOAD_URI%"/
+        env:
+          INPUTS_GCS_UPLOAD_URI: ${{ inputs.gcs_upload_uri }}
+      - name: Store the GCS upload URI as an output
+        id: store-gcs-upload-uri
+        if: ${{ inputs.upload_artifacts_to_gcs }}
+        run:  echo "gcs_upload_uri=${INPUTS_GCS_UPLOAD_URI}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUTS_GCS_UPLOAD_URI: ${{ inputs.gcs_upload_uri }}

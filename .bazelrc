@@ -1,0 +1,582 @@
+# #############################################################################
+# All default build options below. These apply to all build commands.
+# #############################################################################
+common --enable_bzlmod --noenable_workspace
+## Make sure direct dependencies specified match the resolved version.
+common --check_direct_dependencies=warning
+common --incompatible_disallow_empty_glob=false
+common --incompatible_autoload_externally=+@rules_cc,+@rules_java,+@rules_python,+@rules_shell
+
+
+# Make Bazel print out all options from rc files.
+common --announce_rc
+
+# Use a downloader config to mirror GitHub downloads.
+common --downloader_config=bazel_downloader.cfg
+
+# By default, execute all actions locally.
+common --spawn_strategy=local
+
+# Enable host OS specific configs. For instance, "common:linux" will be used
+# automatically when building on Linux.
+common --enable_platform_specific_config
+
+common --experimental_cc_shared_library
+
+common --incompatible_enable_cc_toolchain_resolution
+common --incompatible_default_to_explicit_init_py
+common --repo_env USE_HERMETIC_CC_TOOLCHAIN=1
+
+# Increase the timeout scaling factor
+common --http_timeout_scaling=3
+
+# TODO: Migrate for https://github.com/bazelbuild/bazel/issues/7260
+common:clang_local --noincompatible_enable_cc_toolchain_resolution
+common:clang_local --@rules_ml_toolchain//common:enable_hermetic_cc=False
+common:clang_local --repo_env USE_HERMETIC_CC_TOOLCHAIN=0
+
+# Toolchains for CUDA non-hermetic builds.
+common:cuda_clang_local --config=clang_local
+common:cuda_clang_local --host_crosstool_top="@local_config_cuda//crosstool:toolchain"
+common:cuda_clang_local --crosstool_top="@local_config_cuda//crosstool:toolchain"
+
+# Do not use C-Ares when building gRPC.
+common --define=grpc_no_ares=true
+
+common --define=tsl_link_protobuf=true
+
+# Enable optimization.
+common -c opt
+
+# Suppress all warning messages.
+common --output_filter=DONT_MATCH_ANYTHING
+
+common --copt=-DMLIR_PYTHON_PACKAGE_PREFIX=jaxlib.mlir.
+common --copt=-DNB_DOMAIN=jax
+
+common --legacy_external_runfiles=false
+
+# #############################################################################
+# Platform Specific configs below. These are automatically picked up by Bazel
+# depending on the platform that is running the build.
+# #############################################################################
+common:linux --config=posix
+common:linux --copt=-Wno-unknown-warning-option
+
+# Workaround for gcc 10+ warnings related to upb.
+# See https://github.com/tensorflow/tensorflow/issues/39467
+common:linux --copt=-Wno-stringop-truncation
+common:linux --copt=-Wno-array-parameter
+common:linux --copt=-Wno-deprecated-register
+common:linux --copt=-Wno-register
+common:linux --repo_env=LLVM_VERSION=22
+common:linux --repo_env=SYSROOT_DIST=linux_glibc_2_27
+common:linux --@rules_ml_toolchain//common:stdlib=libc++
+common:linux --@rules_ml_toolchain//common:static_libcxx=True
+common:linux --cxxopt=-std=c++20
+common:linux --host_cxxopt=-std=c++20
+
+common:macos --config=posix
+common:macos --cxxopt=-std=c++20
+common:macos --host_cxxopt=-std=c++20
+common:macos --apple_platform_type=macos
+
+# Bazel 7.0.0 no longer supports dynamic symbol lookup on macOS. To resolve
+# undefined symbol errors in macOS arm64 builds, explicitly add the necessary
+# linker flags until dependencies are well defined. See
+# https://github.com/bazelbuild/bazel/issues/19730.
+common:macos --linkopt=-Wl,-undefined,dynamic_lookup
+common:macos --host_linkopt=-Wl,-undefined,dynamic_lookup
+
+# Use cc toolchains from apple_support for Apple builds.
+# https://github.com/bazelbuild/apple_support/tree/master?tab=readme-ov-file#bazel-6-setup
+common:macos --config=clang_local
+common:macos --apple_crosstool_top=@local_config_apple_cc//:toolchain
+common:macos --crosstool_top=@local_config_apple_cc//:toolchain
+common:macos --host_crosstool_top=@local_config_apple_cc//:toolchain
+# Disable apple_support's default layering check because dependencies (e.g. absl)
+# have layering check violations.
+common:macos --repo_env=APPLE_SUPPORT_LAYERING_CHECK_BETA=0
+# Required by the hermetic Fortran toolchain (`@rules_ml_toolchain//fortran`).
+# Upstream LLVM 22 macOS ARM64 binaries do not bundle `flang`.
+common:macos --repo_env=LLVM_VERSION=21
+
+# Windows has a relatively short command line limit, which JAX has begun to hit.
+# See https://docs.bazel.build/versions/main/windows.html
+common:windows --features=compiler_param_file
+common:windows --features=archive_param_file
+
+# XLA uses M_* math constants that only get defined by MSVC headers if
+# _USE_MATH_DEFINES is defined.
+common:windows --copt=/D_USE_MATH_DEFINES
+common:windows --host_copt=/D_USE_MATH_DEFINES
+# Make sure to include as little of windows.h as possible
+common:windows --copt=-DWIN32_LEAN_AND_MEAN
+common:windows --host_copt=-DWIN32_LEAN_AND_MEAN
+common:windows --copt=-DNOGDI
+common:windows --host_copt=-DNOGDI
+# https://devblogs.microsoft.com/cppblog/announcing-full-support-for-a-c-c-conformant-preprocessor-in-msvc/
+# otherwise, there will be some compiling error due to preprocessing.
+common:windows --copt=/Zc:preprocessor
+common:windows --cxxopt=/std:c++20
+common:windows --host_cxxopt=/std:c++20
+# Generate PDB files, to generate useful PDBs, in opt compilation_mode
+# --copt /Z7 is needed.
+common:windows --linkopt=/DEBUG
+common:windows --host_linkopt=/DEBUG
+common:windows --linkopt=/OPT:REF
+common:windows --host_linkopt=/OPT:REF
+common:windows --linkopt=/OPT:ICF
+common:windows --host_linkopt=/OPT:ICF
+common:windows --incompatible_strict_action_env=true
+# LLVM for toolchain
+common:windows --repo_env=LLVM_VERSION=22
+# Disable the local repo contents cache on Windows to avoid Permission denied
+# errors when moving external repositories into the cache (matches XLA/TF).
+common:windows --repo_contents_cache=
+
+# #############################################################################
+# Feature-specific configurations. These are used by the CI configs below
+# depending on the type of build. E.g. `ci_linux_x86_64` inherits the Linux x86
+# configs such as `avx_linux` and `mkl_open_source_only`, `ci_linux_x86_64_cuda`
+# inherits `cuda` and `build_cuda_with_nvcc`, etc.
+# #############################################################################
+common --repo_env=USE_PYWRAP_RULES=True
+common --copt=-DGRPC_BAZEL_BUILD
+common --host_copt=-DGRPC_BAZEL_BUILD
+common --action_env=GRPC_BAZEL_RUNTIME=1
+common --repo_env=PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb
+common --action_env=PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb
+
+# Some targets have the same py source file, but use different
+# configurations via `requires-` tags. This results in an action
+# conflict when precompiling. Disable to avoid that problem.
+# See https://github.com/bazel-contrib/rules_python/issues/2445
+common --@rules_python//python/config_settings:precompile=force_disabled
+
+# Do not do this. If enabled protobuf's core internal target
+# @com_google_protobuf//python:protobuf_python will start depending on a bunch
+# of cc_binary shared libraries artifacts, which will mess with how we link
+# protobuf dependencies ourselves. By default this value is false, but some
+# projects enable it, which we don't want here.
+# common --define=use_fast_cpp_protos=true
+
+common:nonccl --define=no_nccl_support=true
+
+common:posix --copt=-fvisibility=hidden
+common:posix --copt=-Wno-sign-compare
+
+common:avx_posix --copt=-march=haswell
+common:avx_posix --host_copt=-march=haswell
+
+common:native_arch_posix --copt=-march=native
+common:native_arch_posix --host_copt=-march=native
+
+common:avx_linux --copt=-march=haswell
+common:avx_linux --host_copt=-march=haswell
+
+common:avx_windows --copt=-march=haswell
+common:avx_windows --host_copt=-march=haswell
+
+common:mkl_open_source_only --define=tensorflow_mkldnn_contraction_kernel=1
+
+# Config setting to build oneDNN with Compute Library for the Arm Architecture (ACL).
+common:mkl_aarch64_threadpool --define=build_with_mkl_aarch64=true
+common:mkl_aarch64_threadpool --@compute_library//:openmp=false
+common:mkl_aarch64_threadpool -c opt
+
+# Disable clang extention that rejects type definitions within offsetof.
+# This was added in clang-16 by https://reviews.llvm.org/D133574.
+# Can be removed once upb is updated, since a type definition is used within
+# offset of in the current version of ubp.
+# See https://github.com/protocolbuffers/upb/blob/9effcbcb27f0a665f9f345030188c0b291e32482/upb/upb.c#L183.
+common:clang --copt=-Wno-gnu-offsetof-extensions
+# Disable clang extention that rejects unknown arguments.
+common:clang --copt=-Qunused-arguments
+# Required when building with clang>=19, see jax-ml/jax#27091
+common:clang --copt=-Wno-error=c23-extensions
+
+# Configs for CUDA
+common:cuda_v12 --repo_env=HERMETIC_CUDA_VERSION="12.9.1"
+common:cuda_v12 --repo_env=HERMETIC_CUDNN_VERSION="9.10.2"
+common:cuda_v12 --repo_env=HERMETIC_NVSHMEM_VERSION="3.3.9"
+common:cuda_v12 --repo_env=HERMETIC_NCCL_VERSION="2.32.7"
+# "sm" means we emit only cubin, which is forward compatible within a GPU generation.
+# "compute" means we emit both cubin and PTX, which is larger but also forward compatible to future GPU generations.
+common:cuda_v12 --repo_env HERMETIC_CUDA_COMPUTE_CAPABILITIES="sm_50,sm_60,sm_70,sm_75"
+
+common:cuda_v13 --repo_env=HERMETIC_CUDA_VERSION="13.4.1"
+common:cuda_v13 --repo_env=HERMETIC_CUDNN_VERSION="9.12.0"
+common:cuda_v13 --repo_env=HERMETIC_NVSHMEM_VERSION="3.3.20"
+common:cuda_v13 --repo_env=HERMETIC_NCCL_VERSION="2.32.7"
+common:cuda_v13 --repo_env HERMETIC_CUDA_COMPUTE_CAPABILITIES="sm_75,sm_80,sm_90,sm_100,sm_110,compute_120"
+
+common:cuda_common --repo_env TF_NEED_CUDA=1
+common:cuda_common --repo_env TF_NCCL_USE_STUB=1
+common:cuda_common --@local_config_cuda//:enable_cuda
+common:cuda_common --@local_config_cuda//cuda:include_cuda_libs=true
+
+# Force the linker to set RPATH, not RUNPATH. When resolving dynamic libraries,
+# ld.so prefers in order: RPATH, LD_LIBRARY_PATH, RUNPATH. JAX sets RPATH to
+# point to the $ORIGIN-relative location of the pip-installed NVIDIA CUDA
+# packages.
+# This has pros and cons:
+# * pro: we'll ignore other CUDA installations, which has frequently confused
+#   users in the past. By setting RPATH, we'll always use the NVIDIA pip
+#   packages if they are installed.
+# * con: the user cannot override the CUDA installation location
+#   via LD_LIBRARY_PATH, if the nvidia-... pip packages are installed. This is
+#   acceptable, because the workaround is "remove the nvidia-..." pip packages.
+# The list of CUDA pip packages that JAX depends on are present in setup.py.
+common:cuda_common --linkopt=-Wl,--disable-new-dtags
+
+common:cuda12 --config=cuda_common
+common:cuda12 --config=cuda_v12
+
+common:cuda13 --config=cuda_common
+common:cuda13 --config=cuda_v13
+
+# This config is used for building targets with CUDA/NVSHMEM libraries from stubs.
+common:cuda_libraries_from_stubs --@local_config_cuda//cuda:include_cuda_libs=false
+
+common:hermetic_cuda_umd --@cuda_driver//:include_cuda_umd_libs=true
+
+# common CUDA and other C++ targets with Clang
+common:build_cuda_with_clang --@local_config_cuda//:cuda_compiler=clang
+# rules_ml_toolchain's split @cuda_nvcc redist omits version.json, causing
+# Clang 22's upper-bounded CUDA version check for sm_101 (Thor) on CUDA 12.9
+# to see an empty version and fail.
+common:build_cuda_with_clang --copt=--no-cuda-version-check
+
+# common CUDA with NVCC and other C++ targets with Clang
+common:build_cuda_with_nvcc --action_env=TF_NVCC_CLANG="1"
+common:build_cuda_with_nvcc --@local_config_cuda//:cuda_compiler=nvcc
+
+# Requires MSVC and LLVM to be installed
+common:win_clang --config=clang_local
+common:win_clang --extra_toolchains=@local_config_cc//:cc-toolchain-x64_windows-clang-cl
+common:win_clang --extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
+common:win_clang --compiler=clang-cl
+# Error on struct/class mismatches, which cause link failures on Windows.
+common:win_clang --copt=-Werror=mismatched-tags
+
+# Sanitizers (work only for Linux x86_64)
+# ASan common config
+common:asan --features=asan
+common:asan --host_features=-asan
+common:asan --strip=never
+common:asan --copt=-fno-omit-frame-pointer
+common:asan --copt -DADDRESS_SANITIZER
+common:asan --copt -O1
+common:asan --copt -g
+# Disables LeakSanitizer (LSan). The core of AddressSanitizer
+# remains active and will still catch memory errors
+common:asan --action_env=ASAN_OPTIONS=detect_leaks=0
+common:asan --host_action_env=ASAN_OPTIONS=detect_leaks=0
+common:asan --@rules_ml_toolchain//common:asan_options=detect_leaks=0
+
+# ASan with shared library config
+common:asan_shared --config=asan
+common:asan_shared --copt=-shared-libasan
+common:asan_shared --linkopt=-shared-libasan
+
+# TSan common config
+# rules_ml_toolchain's prebuilt static libc++ is not TSan-instrumented, so use
+# libstdc++ instead.
+common:tsan --@rules_ml_toolchain//common:stdlib=libstdc++
+common:tsan --@rules_ml_toolchain//common:static_libcxx=False
+# Select the glibc 2.35 hermetic sysroot (which bundles GCC 12 libstdc++);
+# common:linux's linux_glibc_2_27 sysroot only bundles GCC 8 libstdc++, which
+# lacks C++20 headers/features required by --cxxopt=-std=c++20.
+common:tsan --repo_env=SYSROOT_DIST=linux_glibc_2_35
+common:tsan --features=tsan
+common:tsan --strip=never
+common:tsan --copt=-g
+
+# TSan with shared library config
+common:tsan_shared --config=tsan
+common:tsan_shared --copt=-shared-libsan
+common:tsan_shared --linkopt=-shared-libsan
+
+# Build with oneAPI support
+common:oneapi --@rules_ml_toolchain//common:stdlib=libstdc++
+common:oneapi --@rules_ml_toolchain//common:static_libcxx=False
+common:oneapi --@rules_ml_toolchain//common:enable_sycl=True
+common:oneapi --repo_env=TF_NEED_SYCL=1
+common:oneapi --define=tensorflow_mkldnn_contraction_kernel=0
+common:oneapi --repo_env=ENABLE_INTEL_XPU_TRITON=1
+common:oneapi --cxxopt=-std=c++20
+common:oneapi --host_cxxopt=-std=c++20
+# C++20 with GCC 12 libstdc++ from glibc 2.35.
+common:oneapi --repo_env=SYSROOT_DIST=linux_glibc_2_35
+
+# oneAPI Hermetic setup
+common:oneapi --repo_env=SYCL_BUILD_HERMETIC=1
+
+
+# #############################################################################
+# Cache options below.
+# #############################################################################
+# Public read-only cache
+common:public_cache --remote_cache="https://storage.googleapis.com/jax-bazel-cache/" --remote_upload_local_results=false
+# Cache pushes are limited to JAX's CI system.
+common:public_cache_push --config=public_cache --remote_upload_local_results=true --google_default_credentials
+
+# Note: the following cache configs are deprecated and will be removed soon.
+# Public read-only cache for Mac builds. JAX uses a GCS bucket to store cache
+# from JAX's Mac CI build. By applying --config=macos_cache, any local Mac build
+# should be able to read from this cache and potentially see a speedup. The
+# "oct2023" in the URL is just the date when the bucket was created and can be
+# disregarded. It still contains the latest cache that is being used.
+common:macos_cache --remote_cache="https://storage.googleapis.com/tensorflow-macos-bazel-cache/oct2023" --remote_upload_local_results=false
+
+# Cache pushes are limited to JAX's CI system.
+common:macos_cache_push --config=macos_cache --remote_upload_local_results=true --google_default_credentials
+
+# #############################################################################
+# CI Build config options below.
+# JAX uses these configs in CI builds for building artifacts and when running
+# Bazel tests.
+# #############################################################################
+# Linux x86 CI configs
+common:ci_linux_x86_64 --config=avx_linux --config=avx_posix
+common:ci_linux_x86_64 --config=mkl_open_source_only
+common:ci_linux_x86_64 --config=clang --verbose_failures=true
+common:ci_linux_x86_64 --color=yes
+
+# Deprecated CI config with non-hermetic toolchains.
+# TODO(b/356695103): We do not have a CPU only toolchain so we use the CUDA
+# toolchain for both CPU and GPU builds.
+common:ci_linux_x86_64_clang_local --config=ci_linux_x86_64
+common:ci_linux_x86_64_clang_local --config=clang_local
+common:ci_linux_x86_64_clang_local --repo_env=TF_SYSROOT="/dt9"
+
+# Clang path needs to be set for remote toolchain to be configured correctly.
+common:ci_linux_x86_64_clang_local --action_env=CLANG_CUDA_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
+
+# The toolchain in `--config=cuda` needs to be read before the toolchain in
+# `--config=ci_linux_x86_64`. Otherwise, we run into issues with manylinux
+# compliance.
+common:ci_linux_x86_64_cuda12 --config=cuda12
+common:ci_linux_x86_64_cuda12 --config=ci_linux_x86_64
+# Use Clang for CUDA 12 builds since CUDA 12 nvcc does not support libc++.
+common:ci_linux_x86_64_cuda12 --config=build_cuda_with_clang
+
+common:ci_linux_x86_64_cuda13 --config=cuda13
+common:ci_linux_x86_64_cuda13 --config=ci_linux_x86_64
+# Use NVCC for CUDA 13 builds since CUDA 13.4 nvcc supports libc++.
+common:ci_linux_x86_64_cuda13 --config=build_cuda_with_nvcc
+
+# Linux Aarch64 CI configs
+common:ci_linux_aarch64_base --config=clang --verbose_failures=true
+common:ci_linux_aarch64_base --color=yes
+# b/543046203
+common:ci_linux_aarch64_base --define ynn_enable_arm64_neonfp8=false
+
+# This appears to help avoid a timeout in CI for linalg_test.
+common:ci_linux_aarch64_base --test_env=OMP_NUM_THREADS=8
+
+common:ci_linux_aarch64 --config=ci_linux_aarch64_base
+
+common:ci_linux_aarch64_cuda_common --config=ci_linux_aarch64_base
+
+common:ci_linux_aarch64_cuda12 --config=cuda12
+common:ci_linux_aarch64_cuda12 --config=ci_linux_aarch64_cuda_common
+# Use Clang for CUDA 12 builds since CUDA 12 nvcc does not support libc++.
+common:ci_linux_aarch64_cuda12 --config=build_cuda_with_clang
+
+common:ci_linux_aarch64_cuda13 --config=cuda13
+common:ci_linux_aarch64_cuda13 --config=ci_linux_aarch64_cuda_common
+# Use NVCC for CUDA 13 builds since CUDA 13.4 nvcc supports libc++.
+common:ci_linux_aarch64_cuda13 --config=build_cuda_with_nvcc
+
+# Deprecated CI config with non-hermetic toolchains.
+common:ci_linux_aarch64_clang_local --config=clang_local
+common:ci_linux_aarch64_clang_local --config=ci_linux_aarch64_base
+
+common:ci_linux_aarch64_cuda_common_clang_local --config=cuda_clang_local
+common:ci_linux_aarch64_cuda_common_clang_local --config=ci_linux_aarch64_cuda_common
+common:ci_linux_aarch64_cuda_common_clang_local --config=build_cuda_with_nvcc
+common:ci_linux_aarch64_cuda_common_clang_local --action_env=CLANG_CUDA_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
+
+common:ci_linux_aarch64_cuda12_clang_local --config=ci_linux_aarch64_cuda_common_clang_local
+common:ci_linux_aarch64_cuda12_clang_local --config=cuda12
+
+common:ci_linux_aarch64_cuda13_clang_local --config=ci_linux_aarch64_cuda_common_clang_local
+common:ci_linux_aarch64_cuda13_clang_local --config=cuda13
+
+# Mac Arm64 CI configs
+common:ci_darwin_arm64 --config=clang_local
+common:ci_darwin_arm64 --macos_minimum_os=11.0
+common:ci_darwin_arm64 --config=macos_cache_push
+common:ci_darwin_arm64 --verbose_failures=true
+common:ci_darwin_arm64 --color=yes
+
+# Windows x86 CI configs
+common:ci_windows_amd64 --config=avx_windows
+common:ci_windows_amd64 --compiler=clang-cl --config=clang --verbose_failures=true
+# Error on struct/class mismatches, which cause link failures on Windows.
+common:ci_windows_amd64 --copt=-Werror=mismatched-tags
+common:ci_windows_amd64 --host_linkopt=/FORCE:MULTIPLE --linkopt=/FORCE:MULTIPLE
+common:ci_windows_amd64 --color=yes
+
+# Used for rules_python bootstrap 1.8.0+
+build --@rules_python//python/config_settings:bootstrap_impl=script --repo_env=RULES_PYTHON_ENABLE_PIPSTAR=0
+test --@rules_python//python/config_settings:bootstrap_impl=script --repo_env=RULES_PYTHON_ENABLE_PIPSTAR=0
+
+# #############################################################################
+# RBE config options below. These inherit the CI configs above and set the
+# remote execution backend and authentication options required to run builds
+# with RBE. Linux x86 and Windows builds use RBE.
+# #############################################################################
+# Flag to enable remote config
+common --experimental_repo_remote_exec
+
+# Allow creation of resultstore URLs for any bazel invocation
+
+common:resultstore_base --google_default_credentials
+common:resultstore_base --bes_backend=buildeventservice.googleapis.com
+common:resultstore_base --bes_timeout=600s
+common:resultstore_base --bes_results_url="https://source.cloud.google.com/results/invocations"
+
+common:resultstore --config=resultstore_base
+common:resultstore --bes_instance_name="tensorflow-testing"
+
+# Configs for RBE cache. When using resultstore, we need to use these configs
+# as well to ensure that the logs that get uploaded to resultstore can be read
+# without any errors. Write is limited to CI
+common:ci_rbe_cache --config=resultstore_base
+common:ci_rbe_cache --remote_upload_local_results=true
+common:ci_rbe_cache --bes_instance_name="ml-oss-rbe-testing"
+common:ci_rbe_cache --remote_cache="grpcs://remotebuildexecution.googleapis.com"
+common:ci_rbe_cache --remote_instance_name=projects/ml-oss-rbe-testing/instances/default_instance
+common:ci_rbe_cache --host_platform="@ml_build_config_platform//:platform"
+common:ci_rbe_cache --extra_execution_platforms="@ml_build_config_platform//:platform"
+common:ci_rbe_cache --platforms="@ml_build_config_platform//:platform"
+
+common:use_tar_archive_files --repo_env=USE_CUDA_TAR_ARCHIVE_FILES=1
+common:use_tar_archive_files --repo_env=USE_NVSHMEM_TAR_ARCHIVE_FILES=1
+common:use_tar_archive_files --repo_env=USE_LLVM_TAR_ARCHIVE_FILES=1
+common:use_tar_archive_files --repo_env=USE_MIRRORED_TAR_ARCHIVE_FILES=1
+
+common:rbe --config=resultstore
+common:rbe --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+common:rbe --define=EXECUTOR=remote
+common:rbe --jobs=200
+common:rbe --remote_executor=grpcs://remotebuildexecution.googleapis.com
+common:rbe --remote_timeout=3600
+common:rbe --spawn_strategy=remote,worker,standalone,local
+# Attempt to minimize the amount of data transfer between bazel and the remote
+# workers:
+common:rbe --remote_download_toplevel
+test:rbe --test_env=USER=anon
+test:rbe --test_env=IS_JAX_RBE_TESTING=1
+
+common:rbe_cpu_pool --repo_env=REMOTE_GPU_TESTING=0
+common:rbe_gpu_pool --repo_env=REMOTE_GPU_TESTING=1
+
+# RBE configs for Linux x86
+# Set the remote worker pool
+common:rbe_linux_x86_64_base --remote_instance_name=projects/tensorflow-testing/instances/default_instance
+
+common:rbe_linux_x86_64_base --config=rbe
+common:rbe_linux_x86_64_base --action_env=PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/go/bin"
+common:rbe_linux_x86_64_base --linkopt=-lrt
+common:rbe_linux_x86_64_base --host_linkopt=-lrt
+common:rbe_linux_x86_64_base --linkopt=-lm
+common:rbe_linux_x86_64_base --host_linkopt=-lm
+
+# Set the host, execution, and target platform
+common:rbe_linux_x86_64_base --host_platform="@ml_build_config_platform//:platform"
+common:rbe_linux_x86_64_base --extra_execution_platforms="@ml_build_config_platform//:platform"
+common:rbe_linux_x86_64_base --platforms="@ml_build_config_platform//:platform"
+
+common:rbe_linux_x86_64 --config=rbe_linux_x86_64_base
+common:rbe_linux_x86_64 --config=ci_linux_x86_64
+
+common:rbe_linux_x86_64_cuda_common --config=rbe_linux_x86_64_base
+common:rbe_linux_x86_64_cuda_common --config=rbe_gpu_pool
+# Update UMD version when RBE CUDA driver is updated.
+common:rbe_linux_x86_64_cuda_common --repo_env=HERMETIC_CUDA_UMD_VERSION="13.1.1"
+
+common:rbe_linux_x86_64_cuda12 --config=rbe_linux_x86_64_cuda_common
+common:rbe_linux_x86_64_cuda12 --config=ci_linux_x86_64_cuda12
+
+common:rbe_linux_x86_64_cuda13 --config=rbe_linux_x86_64_cuda_common
+common:rbe_linux_x86_64_cuda13 --config=ci_linux_x86_64_cuda13
+
+# RBE configs for Windows
+# Set the remote worker pool
+common:rbe_windows_amd64 --remote_instance_name=projects/tensorflow-testing/instances/windows
+
+common:rbe_windows_amd64 --config=rbe
+
+# Set the host, execution, and target platform
+common:rbe_windows_amd64 --host_platform="//jax/tools/toolchains:rbe_windows_x86_64"
+common:rbe_windows_amd64 --extra_execution_platforms="//jax/tools/toolchains:rbe_windows_x86_64"
+common:rbe_windows_amd64 --platforms="//jax/tools/toolchains:rbe_windows_x86_64"
+common:rbe_windows_amd64 --shell_executable=C:\\tools\\msys64\\usr\\bin\\bash.exe
+common:rbe_windows_amd64 --enable_runfiles
+common:rbe_windows_amd64 --define=override_eigen_strong_inline=true
+
+# Don't build the python zip archive in the RBE build.
+common:rbe_windows_amd64 --nobuild_python_zip
+
+common:rbe_windows_amd64 --config=ci_windows_amd64
+
+# TODO(b/480158261): Move artifact builds to ml-oss-rbe-release
+# Override the remote instance and BES instance names to use the new RBE pools
+common:rbe_windows_amd64 --remote_instance_name=projects/ml-oss-rbe-general/instances/default_instance
+common:rbe_windows_amd64 --bes_instance_name="ml-oss-rbe-general"
+
+# #############################################################################
+# Cross-compile config options below. Native RBE support does not exist for
+# Linux Aarch64. So, we use a cross-compile toolchain to build targets for
+# Linux Aarch64 on the Linux x86 RBE pool.
+# #############################################################################
+# Set execution platform to Linux x86
+# Note: Lot of the "host_" flags such as "host_cpu" and "host_crosstool_top"
+# flags seem to be actually used to specify the execution platform details. It
+# seems it is this way because these flags are old and predate the distinction
+# between host and execution platform.
+
+# Set the target CPU to Aarch64
+common:cross_compile_linux_aarch64 --host_cpu=k8
+common:cross_compile_linux_aarch64 --cpu=aarch64
+common:cross_compile_linux_aarch64 --platforms=//jax/tools/toolchains:linux_aarch64
+common:cross_compile_linux_aarch64 --extra_execution_platforms=//jax/tools/toolchains:rbe_linux_x86_64
+common:cross_compile_linux_aarch64 --define=ynn_enable_arm64_neonfp8=false
+
+common:rbe_cross_compile_base --config=rbe
+common:rbe_cross_compile_base --remote_instance_name=projects/tensorflow-testing/instances/default_instance
+
+# RBE cross-compile configs for Linux Aarch64
+common:rbe_cross_compile_linux_aarch64 --config=cross_compile_linux_aarch64
+common:rbe_cross_compile_linux_aarch64 --config=rbe_cross_compile_base
+
+# Avoids a timeout in linalg_test on ARM.
+common:rbe_cross_compile_linux_aarch64 --test_env=OMP_NUM_THREADS=8
+
+#############################################################################
+# Some configs to make getting some forms of debug builds. In general, the
+# codebase is only regularly built with optimizations. Use 'debug_symbols' to
+# just get symbols for the parts of XLA/PJRT that jaxlib uses.
+# Or try 'debug' to get a build with assertions enabled and minimal
+# optimizations.
+# Include these in a local .bazelrc.user file as:
+#   common --config=debug_symbols
+# Or:
+#   common --config=debug
+#
+# Additional files can be opted in for debug symbols by adding patterns
+# to a per_file_copt similar to below.
+#############################################################################
+
+common:debug_symbols --strip=never --per_file_copt="xla/pjrt|xla/python@-g3"
+common:debug --config=debug_symbols -c fastbuild
+
+# Load `.jax_configure.bazelrc` file written by build.py
+try-import %workspace%/.jax_configure.bazelrc
+
+# Load rc file with user-specific options.
+try-import %workspace%/.bazelrc.user

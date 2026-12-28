@@ -1,0 +1,81 @@
+# Install the pre-commit hooks below with
+# 'pre-commit install'
+
+# Auto-update the version of the hooks with
+# 'pre-commit autoupdate'
+
+# Run the hooks on all files with
+# 'pre-commit run --all'
+
+repos:
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
+  hooks:
+  - id: check-ast
+  - id: check-merge-conflict
+  - id: check-toml
+  - id: check-yaml
+    exclude: |
+      (?x)^(
+          examples/k8s/svc-acct\.yaml |
+          ci/k8s/indexed-job\.yaml
+      )$
+  - id: end-of-file-fixer
+    # only include python files
+    files: \.py$
+  - id: debug-statements
+    # only include python files
+    files: \.py$
+    # this doc deliberately demonstrates pdb.set_trace in a backward pass
+    exclude: ^docs/hijax_custom_derivatives\.py$
+    language_version: python3.12
+  - id: trailing-whitespace
+    # only include python files
+    files: \.py$
+
+- repo: https://github.com/astral-sh/ruff-pre-commit
+  rev: 39d9ac5938dadb73df0564a45f163e25ff9fa6e2  # frozen: v0.16.1
+  hooks:
+  - id: ruff
+
+- repo: https://github.com/pyrefly-org/pyrefly-pre-commit
+  rev: e75cb0d2b7ba6fb6f774954f08f6e2a45dc6cf1d  # frozen: v1.5.3
+  hooks:
+    - id: pyrefly-check
+      name: Pyrefly (type checking)
+      pass_filenames: false
+      additional_dependencies:
+        - absl-py==2.4.0
+        - types-requests~=2.32.0
+        - numpy~=2.4.0
+        - ml_dtypes~=0.7.0
+        - opt-einsum~=3.4.0
+        - tensorstore
+        - scipy-stubs
+        - --pre
+        - --extra-index-url
+        - https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
+        - jaxlib
+
+- repo: https://github.com/mwouts/jupytext
+  rev: 8ed836db64ad5d304f2315e6bfd9049c9142e190  # frozen: v1.16.4
+  hooks:
+  - id: jupytext
+    files: docs/
+    args: [--sync]
+
+- repo: local
+  hooks:
+  - id: check-copyright
+    name: check copyright notice
+    entry: python3 build/check_copyright.py
+    language: python
+    additional_dependencies: [google-re2]
+    files: \.(py|cc|h|c|cu|bzl|sh)$|BUILD|CMakeLists\.txt|cmakelists\.txt
+    exclude: ^(jax/_src/third_party/|tests/third_party/)
+
+- repo: https://github.com/rhysd/actionlint
+  rev: 393031adb9afb225ee52ae2ccd7a5af5525e03e8  # frozen: v1.7.11
+  hooks:
+    - id: actionlint
+      files: .github/workflows/

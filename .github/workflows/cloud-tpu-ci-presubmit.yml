@@ -1,0 +1,48 @@
+# Cloud TPU CI (presubmit)
+
+name: Bazel TPU
+
+on:
+  workflow_dispatch:
+    inputs:
+      halt-for-connection:
+        description: 'Should this workflow run wait for a remote connection?'
+        type: choice
+        required: true
+        default: 'no'
+        options:
+        - 'yes'
+        - 'no'
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - 'release/**'
+
+# This should also be set to read-only in the project settings, but it's nice to
+# document and enforce the permissions here.
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  # Don't cancel in-progress jobs for main/release branches.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') && github.ref != 'refs/heads/main' }}
+
+jobs:
+  run-bazel-test-tpu:
+    if: github.event.repository.fork == false && github.repository_owner == 'jax-ml'
+    uses: ./.github/workflows/bazel_test_tpu.yml
+    # Begin Presubmit Naming Check - name modification requires internal check to be updated
+    name: "Test"
+    with:
+      runner: "linux-x86-ct6e-180-8tpu"
+      cores: "8"
+      tpu-type: "v6e-8"
+      python: "3.14t"
+      libtpu-version-type: "pinned"
+      halt-for-connection: ${{ inputs.halt-for-connection }}
+      build_jaxlib: ${{ 'true' }}
+      build_jax: ${{ 'true' }}
+      clone_main_xla: 0
+    # End Presubmit Naming Check github-tpu-presubmits

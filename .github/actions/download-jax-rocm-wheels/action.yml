@@ -1,0 +1,227 @@
+# Composite action to download the jax, jaxlib, and the ROCm plugin wheels
+name: Download JAX ROCm wheels
+description: "Download the jax, jaxlib, and the ROCm plugin wheels"
+
+inputs:
+  python:
+    description: "Which python version should the artifact be downloaded for?"
+    required: true
+  rocm-version:
+    description: "ROCm version (e.g., 10 or 10.2.0). Major version is extracted for wheel filename matching."
+    default: "10"
+  rocm-release-version:
+    description: "Release version for S3 LATEST pointer resolution (e.g., 10.2.0 or therock-latest). Defaults to rocm-version."
+    default: ""
+  jaxlib-version:
+    description: "Which jaxlib version to download? (head/pypi_latest)"
+    default: "head"
+  download-jax-from-gcs:
+    description: "Whether to download the jax wheel from GCS"
+    default: '1'
+  skip-download-jaxlib-and-plugins-from-gcs:
+    description: "Whether to skip downloading the jaxlib and plugins from GCS (e.g for testing a jax only release)"
+    default: '0'
+  gcs_download_uri:
+    description: "GCS location prefix from where the artifacts should be downloaded"
+    default: 'gs://general-ml-ci-transient/jax-github-actions/jax/${{ github.workflow }}/${{ github.run_number }}/${{ github.run_attempt }}'
+  s3_download_uri:
+    description: "S3 URI for ROCm plugin/PJRT wheels (use 'latest' to resolve via LATEST pointer)"
+    default: 'latest'
+  jax-jaxlib-source:
+    description: >-
+      Where the base jax/jaxlib wheels come from: 'upstream' (the shared nightly bucket in GCS)
+      or 'vendor' (the same store as the ROCm wheels). 'vendor' requires jaxlib-version 'head'.
+    default: 'upstream'
+  vendor-wheels-base-url:
+    description: "Base URL that serves the ROCm wheel store"
+    default: 'https://d22q5eopkfeftw.cloudfront.net'
+permissions: {}
+runs:
+  using: "composite"
+
+  steps:
+    # Note that certain envs such as JAXCI_HERMETIC_PYTHON_VERSION are set by the calling workflow.
+    - name: Set env vars for use in artifact download URL
+      id: set-vars
+      shell: bash
+      run: |
+        os=$(uname -s | awk '{print tolower($0)}')
+        arch=$(uname -m)
+
+        # Get the major and minor version of Python.
+        # E.g if JAXCI_HERMETIC_PYTHON_VERSION=3.11, then python_major_minor=311
+        # E.g if JAXCI_HERMETIC_PYTHON_VERSION=3.13t, then python_major_minor=313t
+        python_major_minor=$(echo "${JAXCI_HERMETIC_PYTHON_VERSION}" | tr -d '.')
+
+        echo "os=${os}" >> $GITHUB_OUTPUT
+        echo "arch=${arch}" >> $GITHUB_OUTPUT
+        # Python wheels follow a naming convention: standard wheels use the pattern
+        # `*-cp<py_version>-cp<py_version>-*`, while free-threaded wheels use
+        # `*-cp<py_version>-cp<py_version>t-*`.
+        echo "python_major_minor=cp${python_major_minor%t}-cp${python_major_minor}-" >> $GITHUB_OUTPUT
+
+        # Get the ROCm major version only
+        full_rocm_version="${INPUTS_ROCM_VERSION}"
+        rocm_major_version="${full_rocm_version%%.*}"
+        if [[ "${rocm_major_version}" == "6" ]]; then
+          rocm_wheel_version="60"
+        else
+          rocm_wheel_version="${rocm_major_version}"
+        fi
+        echo "jaxci_rocm_version=${rocm_wheel_version}" >> $GITHUB_OUTPUT
+      env:
+        INPUTS_ROCM_VERSION: ${{ inputs.rocm-version }}
+    - name: Download wheels
+      shell: bash
+      id: download-wheel-artifacts
+      # Set continue-on-error to true to prevent actions from failing the workflow if this step
+      # fails. Instead, we verify the outcome in the next step so that we can print a more
+      # informative error message.
+      continue-on-error: true
+      run: |
+        mkdir -p $(pwd)/dist
+        # Disable Authentication on the ROCm runners.
+        gcloud config set auth/disable_credentials True
+
+        case "${INPUTS_JAX_JAXLIB_SOURCE}" in
+          upstream|vendor) ;;
+          *)
+            echo "Invalid jax-jaxlib-source: ${INPUTS_JAX_JAXLIB_SOURCE}. Expected 'upstream' or 'vendor'."
+            exit 1
+            ;;
+        esac
+
+        # Only the "head" path below reads the vendor store.
+        if [[ "${INPUTS_JAX_JAXLIB_SOURCE}" == "vendor" ]]; then
+          if [[ "${INPUTS_JAXLIB_VERSION}" != "head" ]]; then
+            echo "jax-jaxlib-source=vendor requires jaxlib-version=head, got ${INPUTS_JAXLIB_VERSION}."
+            exit 1
+          fi
+          if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
+            echo "jax-jaxlib-source=vendor is incompatible with skip-download-jaxlib-and-plugins-from-gcs=1."
+            exit 1
+          fi
+        fi
+
+        if [[ "${INPUTS_JAX_JAXLIB_SOURCE}" == "vendor" && "${INPUTS_DOWNLOAD_JAX_FROM_GCS}" == "1" ]]; then
+          echo "jax wheel will be downloaded from the ROCm wheel store."
+        elif [[ "${INPUTS_JAX_JAXLIB_SOURCE}" != "vendor" && "${INPUTS_DOWNLOAD_JAX_FROM_GCS}" == "1" ]]; then
+          gcloud storage cp -r "${INPUTS_GCS_DOWNLOAD_URI}"/jax*py3*none*any.whl $(pwd)/dist/
+        else
+          echo "JAX wheel won't be downloaded, only jaxlib pre-built wheel is tested."
+        fi
+
+        # Do not download the jaxlib and ROCm plugin artifacts if we are testing a jax only
+        # release.
+        if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
+          echo "JAX only release. Only downloading the jax wheel from the release bucket."
+        else
+          if [[ ${INPUTS_JAXLIB_VERSION} == "head" ]]; then
+            if [[ "${INPUTS_JAX_JAXLIB_SOURCE}" != "vendor" ]]; then
+              gcloud storage cp -r "${INPUTS_GCS_DOWNLOAD_URI}/jaxlib*${PYTHON_MAJOR_MINOR}*${OS}*${ARCH}*.whl" $(pwd)/dist/
+            fi
+
+            # Resolve the ROCm plugin/PJRT wheels path in the vendor store.
+            ROCM_WHEELS_BASE_URL="${INPUTS_VENDOR_WHEELS_BASE_URL%/}"
+            if [[ ! "${ROCM_WHEELS_BASE_URL}" =~ ^https:// ]]; then
+              echo "Invalid vendor-wheels-base-url (must use https://): ${ROCM_WHEELS_BASE_URL}"
+              exit 1
+            fi
+            if [[ "${INPUTS_S3_DOWNLOAD_URI}" == "latest" ]]; then
+              LATEST_KEY="rocm-wheels/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/${INPUTS_ROCM_FULL_VERSION}/LATEST"
+              RESOLVED_S3_URI=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 "${ROCM_WHEELS_BASE_URL}/${LATEST_KEY}" | tr -d '[:space:]')
+              RAW_S3_URI="${RESOLVED_S3_URI}"
+              echo "Resolved LATEST pointer to: ${RAW_S3_URI}"
+            else
+              RAW_S3_URI="${INPUTS_S3_DOWNLOAD_URI}"
+            fi
+
+            if [[ "${RAW_S3_URI}" != s3://jax-ci-amd/* ]]; then
+              echo "Invalid S3 URI (must start with s3://jax-ci-amd/): ${RAW_S3_URI}"
+              exit 1
+            fi
+            WHEELS_PATH="${RAW_S3_URI#s3://jax-ci-amd/}"
+            WHEELS_PATH="${WHEELS_PATH%/}"
+            wheels_path_re='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+            if [[ ! "${WHEELS_PATH}" =~ ${wheels_path_re} ]] || [[ "/${WHEELS_PATH}/" =~ /\.\./ ]]; then
+              echo "Invalid resolved wheels path: ${WHEELS_PATH}"
+              exit 1
+            fi
+
+            WHEELS_URL="${ROCM_WHEELS_BASE_URL}/${WHEELS_PATH}"
+            echo "Downloading ROCm wheels from ${WHEELS_URL}..."
+
+            LISTING=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 "${WHEELS_URL}/")
+            FILES=$(echo "$LISTING" | grep -oE 'href="[^"]+\.whl"' | cut -d'"' -f2 || true)
+            PJRT_FILE=$(echo "$FILES" | grep -E "^jax_rocm${JAXCI_ROCM_VERSION}_pjrt-" | head -n1 || true)
+            PLUGIN_FILE=$(echo "$FILES" | grep -E "^jax_rocm${JAXCI_ROCM_VERSION}_plugin-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
+
+            if [[ -z "${PJRT_FILE}" || -z "${PLUGIN_FILE}" ]]; then
+              echo "Could not find ROCm PJRT or plugin wheels in ${WHEELS_URL}"
+              exit 1
+            fi
+
+            DOWNLOAD_FILES=("${PJRT_FILE}" "${PLUGIN_FILE}")
+
+            # The base wheels were uploaded to this same prefix.
+            if [[ "${INPUTS_JAX_JAXLIB_SOURCE}" == "vendor" ]]; then
+              JAXLIB_FILE=$(echo "$FILES" | grep -E "^jaxlib-" | grep "${PYTHON_MAJOR_MINOR}" | head -n1 || true)
+              if [[ -z "${JAXLIB_FILE}" ]]; then
+                echo "Could not find a jaxlib wheel in ${WHEELS_URL}"
+                exit 1
+              fi
+              DOWNLOAD_FILES+=("${JAXLIB_FILE}")
+
+              if [[ "${INPUTS_DOWNLOAD_JAX_FROM_GCS}" == "1" ]]; then
+                JAX_FILE=$(echo "$FILES" | grep -E '^jax-[0-9].*-py3-none-any\.whl$' | head -n1 || true)
+                if [[ -z "${JAX_FILE}" ]]; then
+                  echo "Could not find a jax wheel in ${WHEELS_URL}"
+                  exit 1
+                fi
+                DOWNLOAD_FILES+=("${JAX_FILE}")
+              fi
+            fi
+
+            DOWNLOAD_URLS=()
+            wheel_re='^[A-Za-z0-9]([A-Za-z0-9._+-]|%2[Bb])*\.whl$'
+            for f in "${DOWNLOAD_FILES[@]}"; do
+              if [[ ! "${f}" =~ ${wheel_re} ]]; then
+                echo "Refusing to download unexpected wheel filename: ${f}"
+                exit 1
+              fi
+              DOWNLOAD_URLS+=("${WHEELS_URL}/${f}")
+            done
+
+            PYTHON_BIN="python${INPUTS_PYTHON}"
+            "${PYTHON_BIN}" -m pip download --no-deps --dest "$(pwd)/dist" -- "${DOWNLOAD_URLS[@]}"
+          elif [[ ${INPUTS_JAXLIB_VERSION} == "pypi_latest" ]]; then
+            PYTHON=python${INPUTS_PYTHON}
+            $PYTHON -m pip download jaxlib jax-rocm${JAXCI_ROCM_VERSION}-pjrt jax-rocm${JAXCI_ROCM_VERSION}-plugin --dest $(pwd)/dist/ --no-deps
+          else
+            echo "Invalid jaxlib version: ${INPUTS_JAXLIB_VERSION}"
+            exit 1
+          fi
+        fi
+      env:
+        OS: ${{ steps.set-vars.outputs.os }}
+        ARCH: ${{ steps.set-vars.outputs.arch }}
+        PYTHON_MAJOR_MINOR: ${{ steps.set-vars.outputs.python_major_minor }}
+        JAXCI_ROCM_VERSION: ${{ steps.set-vars.outputs.jaxci_rocm_version }}
+        INPUTS_DOWNLOAD_JAX_FROM_GCS: ${{ inputs.download-jax-from-gcs }}
+        INPUTS_GCS_DOWNLOAD_URI: ${{ inputs.gcs_download_uri }}
+        INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS: ${{ inputs.skip-download-jaxlib-and-plugins-from-gcs }}
+        INPUTS_JAXLIB_VERSION: ${{ inputs.jaxlib-version }}
+        INPUTS_PYTHON: ${{ inputs.python }}
+        INPUTS_S3_DOWNLOAD_URI: ${{ inputs.s3_download_uri }}
+        INPUTS_ROCM_FULL_VERSION: ${{ inputs.rocm-release-version || inputs.rocm-version }}
+        INPUTS_JAX_JAXLIB_SOURCE: ${{ inputs.jax-jaxlib-source }}
+        INPUTS_VENDOR_WHEELS_BASE_URL: ${{ inputs.vendor-wheels-base-url }}
+    - name: Skip the test run if the wheel artifacts were not downloaded successfully
+      shell: bash
+      if: steps.download-wheel-artifacts.outcome == 'failure'
+      run: |
+        echo "Failed to download wheel artifacts. Please check if the wheels were"
+        echo "built successfully by the artifact build jobs and are available in the GCS bucket if"
+        echo "downloading from GCS."
+        echo "Skipping the test run."
+        exit 1

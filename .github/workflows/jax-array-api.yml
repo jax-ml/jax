@@ -1,0 +1,60 @@
+name: JAX Array API
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  # Don't cancel in-progress jobs for main branches.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions: {}
+
+env:
+  UV_DEFAULT_INDEX: "https://us-python.pkg.dev/ml-oss-artifacts-published/pypi-mirror/simple"
+
+jobs:
+  build:
+    if: github.repository_owner == 'jax-ml'
+    runs-on: linux-x86-n4-16
+    container: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest  # zizmor: ignore[unpinned-images]
+    strategy:
+      matrix:
+        python-version: [3.12]
+    env:
+      PYTHON: "python${{ matrix.python-version }}"
+    steps:
+    - name: Checkout jax
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Checkout array-api-tests
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        repository: data-apis/array-api-tests
+        ref: 41379d15d26d67a1e66c840e775d41a8a7fb1516  # 2026.02.26
+        submodules: 'true'
+        path: 'array-api-tests'
+        persist-credentials: false
+    - name: Install dependencies
+      run: |
+        $PYTHON -m uv pip install --system .[ci] pytest-xdist -r array-api-tests/requirements.txt
+    - name: Run the test suite
+      env:
+        ARRAY_API_TESTS_MODULE: jax.numpy
+        JAX_ENABLE_X64: 'true'
+      run: |
+        cd "${GITHUB_WORKSPACE}/array-api-tests"
+        mkdir -p test-artifacts
+        $PYTHON -m pytest -n auto array_api_tests --derandomize --disable-deadline --skips-file "${GITHUB_WORKSPACE}/tests/array_api_skips.txt" --junitxml=test-artifacts/pytest.xml
+    - name: Upload test artifacts
+      if: always()
+      continue-on-error: true
+      uses: ./.github/actions/upload-test-artifacts
+      with:
+        test-artifacts-dir: 'array-api-tests/test-artifacts'
+        artifact-name: 'jax-array-api-test-artifacts'

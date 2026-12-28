@@ -1,0 +1,1042 @@
+# Copyright 2021 The JAX Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import collections
+import contextlib
+from collections.abc import Mapping, Sequence
+import dataclasses
+import functools
+import math
+import itertools as it
+from typing import Any, cast
+
+from jax._src import core
+from jax._src import sharding as jsharding
+from jax._src import tree_util
+from jax._src import util
+from jax._src import source_info_util
+from jax._src import xla_bridge as xb
+from jax._src import mesh_utils
+from jax._src.mesh import (
+    Mesh, AbstractMesh, AxisType, empty_abstract_mesh, empty_concrete_mesh,
+    get_abstract_mesh, get_concrete_mesh, abstract_mesh_context_manager,
+    device_context)
+from jax._src.lib import _jax
+from jax._src.lib import xla_client as xc
+from jax._src.lib.mlir.dialects import sdy
+from jax._src.named_sharding import (  # noqa: F401
+    SdyArray, SdyDim, UnspecifiedValue, flatten_spec, flatten_spec_no_none,
+    NamedSharding,
+    _check_unique_resources, UNSPECIFIED,
+    ArrayMapping, ArrayMappingOrAutoOrUnspecified, get_array_mapping,
+    array_mapping_to_axis_resources, named_sharding_to_xla_hlo_sharding)
+from jax._src.op_shardings import (
+    are_hlo_shardings_equal, get_num_ways_dim_sharded,
+    is_hlo_sharding_replicated)
+from jax._src.partition_spec import PartitionSpec
+from jax._src.util import use_cpp_class, use_cpp_method
+import numpy as np
+
+
+config_ext = _jax.config
+
+Shape = tuple[int, ...]
+Device = xc.Device
+Index = tuple[slice, ...]
+
+
+def hashed_index(x) -> int:
+  assert all(v.step is None for v in x if isinstance(v, slice))
+  return hash(tuple((v.start, v.stop) if isinstance(v, slice) else v for v in x))
+
+
+@util.cache(max_size=4096, trace_context_in_key=False)
+def device_replica_id_map(sharding, global_shape: Shape) -> Mapping[Device, int]:
+  try:
+    device_indices_map_fn = sharding.devices_indices_map
+  except AttributeError:
+    raise ValueError(
+        f'Cannot calculate replica ids from sharding: {sharding}. Please '
+        'create a device to index mapping for your sharding from which replica '
+        'ids will be calculated.') from None
+
+  index_to_replica: dict[int, int] = collections.Counter()
+  out = {}
+  for device, index in device_indices_map_fn(global_shape).items():
+    h_index = hashed_index(index)
+    replica_id = index_to_replica[h_index]
+    index_to_replica[h_index] += 1
+    out[device] = replica_id
+  return out
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SdyArrayList:
+  shardings: tuple[SdyArray, ...]
+
+  def build(self, cache: dict[SdyArray, sdy.TensorShardingAttr]
+            ) -> sdy.TensorShardingPerValueAttr:
+    return sdy.TensorShardingPerValueAttr.get(
+        [sharding.build(cache) for sharding in self.shardings])
+
+
+replicated_hlo_sharding = xc.HloSharding.replicate()
+
+
+def _unpickle_single_device_sharding(device, memory_kind):
+  return SingleDeviceSharding(device, memory_kind=memory_kind)
+
+
+@use_cpp_class(xc.SingleDeviceSharding)
+class SingleDeviceSharding(jsharding.Sharding):
+  """A :class:`Sharding` that places its data on a single device.
+
+  Args:
+    device: A single :py:class:`Device`.
+
+  Examples:
+
+    >>> single_device_sharding = jax.sharding.SingleDeviceSharding(
+    ...     jax.devices()[0])
+  """
+
+  _device: Device
+  _memory_kind: str | None
+
+  @use_cpp_method()
+  def __init__(self, device: Device, *, memory_kind: str | None = None):
+    self._device = device
+    self._memory_kind = memory_kind
+
+  def __reduce__(self):
+    return (_unpickle_single_device_sharding, (self._device, self._memory_kind))
+
+  def __repr__(self):
+    mem = '' if self._memory_kind is None else f', memory_kind={self._memory_kind}'
+    return f"SingleDeviceSharding(device={self._device!r}{mem})"
+
+  def __hash__(self):
+    if not hasattr(self, '_hash'):
+      self._hash = hash((self._device, self.memory_kind))
+    return self._hash
+
+  def __eq__(self, other):
+    if not isinstance(other, SingleDeviceSharding):
+      return False
+    if self is other:
+      return True
+    return (self._device == other._device and
+            self.memory_kind == other.memory_kind)
+
+  @property
+  def num_devices(self) -> int:
+    return len(self.device_set)
+
+  @property
+  def device_set(self) -> set[Device]:
+    return {self._device}
+
+  @property
+  def memory_kind(self) -> str | None:
+    return self._memory_kind
+
+  def with_memory_kind(self, kind: str) -> SingleDeviceSharding:
+    return SingleDeviceSharding(self._device, memory_kind=kind)
+
+  def devices_indices_map(self, global_shape: Shape) -> Mapping[Device, Index]:
+    return {self._device: (slice(None),) * len(global_shape)}
+
+  def _to_xla_hlo_sharding(self, num_dimensions: int) -> xc.HloSharding:
+    return replicated_hlo_sharding
+
+  def _to_sdy_sharding(self, num_dimensions: int,
+                       modify_wrt_axis_types: bool = False) -> SdyArray:
+    sdy_dim_sharding = (SdyDim(axes=(), is_open=False),) * num_dimensions
+    return SdyArray(mesh_shape=None, dim_shardings=sdy_dim_sharding)
+
+  @property
+  def is_fully_replicated(self) -> bool:
+    return True
+
+  @property
+  def is_fully_addressable(self) -> bool:
+    return xb.process_index(self._device.client) == self._device.process_index
+
+  def check_compatible_aval(self, aval_shape: Shape) -> None:
+    return
+
+SingleDeviceSharding.__module__ = 'jax.sharding'
+
+
+def make_single_device_sharding(device, *, memory_kind=None):
+  return SingleDeviceSharding(device, memory_kind=memory_kind)
+
+
+def is_single_device_sharding(sharding: jsharding.Sharding) -> bool:
+  """
+  Only to replace explicit checks for SingleDeviceSharding to avoid
+  deprecation warnings. Will return False once make_single_device_sharding
+  returns NamedSharding.
+  """
+  return isinstance(sharding, SingleDeviceSharding)
+
+
+def _unpickle_gspmd_sharding(devices, op_sharding, memory_kind):
+  return GSPMDSharding(devices, op_sharding, memory_kind=memory_kind)
+
+@use_cpp_class(xc.GSPMDSharding)
+class GSPMDSharding(jsharding.Sharding):
+  _devices: xc.DeviceList
+  _hlo_sharding: xc.HloSharding
+  _memory_kind: str | None
+  _internal_device_list: xc.DeviceList
+
+  @use_cpp_method()
+  def __init__(self, devices: Sequence[Device] | xc.DeviceList,
+               op_sharding: xc.OpSharding | xc.HloSharding,
+               *, memory_kind: str | None = None):
+    self._devices = (devices if isinstance(devices, xc.DeviceList) else
+                     xc.DeviceList(tuple(devices)))
+    self._hlo_sharding = (xc.HloSharding.from_proto(op_sharding)
+                          if isinstance(op_sharding, xc.OpSharding) else
+                          op_sharding)
+    # Convert HloShardingV3 to V2 as JAX expects tiled sharding for shardings
+    # returned by XLA.
+    self._hlo_sharding = xc.HloSharding.v3_to_v2_sharding(self._hlo_sharding)
+    self._memory_kind = memory_kind
+
+  def __reduce__(self):
+    return (_unpickle_gspmd_sharding,
+            (self._devices, self._hlo_sharding.to_proto(), self._memory_kind))
+
+  @functools.cached_property
+  def _hlo_sharding_hash(self):
+    if self.is_fully_replicated:
+      return hash(replicated_hlo_sharding)
+    return hash(self._hlo_sharding)
+
+  def __eq__(self, other):
+    if not isinstance(other, GSPMDSharding):
+      return False
+    if self is other:
+      return True
+    return (are_hlo_shardings_equal(self._hlo_sharding, other._hlo_sharding)
+            and self.memory_kind == other.memory_kind
+            and self._device_assignment == other._device_assignment)
+
+  def __hash__(self):
+    if not hasattr(self, '_hash'):
+      self._hash = hash((self._device_assignment, self._hlo_sharding_hash,
+                        self.memory_kind))
+    return self._hash
+
+  def __repr__(self):
+    mem = '' if self._memory_kind is None else f', memory_kind={self._memory_kind}'
+    return f'GSPMDSharding({self._hlo_sharding!r}{mem})'
+
+  def check_compatible_aval(self, aval_shape: Shape) -> None:
+    num_ways_dim_sharded, _ = get_num_ways_dim_sharded(self._hlo_sharding)
+    if len(aval_shape) < len(num_ways_dim_sharded):
+      raise ValueError(
+          f"Sharding {self} is only valid for values of rank at least "
+          f"{len(num_ways_dim_sharded)}, but was applied to a value of rank "
+          f"{len(aval_shape)}")
+
+  @property
+  def num_devices(self) -> int:
+    return len(self._device_assignment)
+
+  @functools.cached_property
+  def device_set(self) -> set[Device]:
+    return set(self._devices)
+
+  @property
+  def memory_kind(self) -> str | None:
+    return self._memory_kind
+
+  def with_memory_kind(self, kind: str) -> GSPMDSharding:
+    return GSPMDSharding(self._devices, self._hlo_sharding, memory_kind=kind)
+
+  def _to_xla_hlo_sharding(self, num_dimensions: int) -> xc.HloSharding:
+    return self._hlo_sharding
+
+  def _to_sdy_sharding(self, num_dimensions: int,
+                       modify_wrt_axis_types: bool = False) -> SdyArray:
+    if self._hlo_sharding.tuple_elements():
+      raise TypeError(
+          f'Cannot convert GSPMDSharding {self._hlo_sharding} into SdyArray.')
+    elif self._hlo_sharding.is_replicated():
+      empty_mesh = AbstractMesh((), ())
+      return NamedSharding(empty_mesh, PartitionSpec()
+                           )._to_sdy_sharding(num_dimensions)
+    elif self._hlo_sharding.is_tiled():
+      if not self._hlo_sharding.is_tile_assignment_iota():
+        raise TypeError(
+            f'Cannot convert GSPMDSharding {self._hlo_sharding} into SdyArray.')
+      axis_sizes = tuple(self._hlo_sharding.get_axis_sizes())
+      axis_names = tuple(f'_axis_{i}' for i in range(len(axis_sizes)))
+      mesh = AbstractMesh(axis_sizes, axis_names)
+      return _gspmd_to_named_sharding_via_mesh(
+          self, mesh)._to_sdy_sharding(num_dimensions)
+    else:
+      raise TypeError(
+          f'Cannot convert GSPMDSharding {self._hlo_sharding} into SdyArray.')
+
+  @functools.cached_property
+  def is_fully_replicated(self) -> bool:
+    return is_hlo_sharding_replicated(self._hlo_sharding)
+
+  @functools.cached_property
+  def is_fully_addressable(self) -> bool:
+    return self._device_assignment.is_fully_addressable
+
+  @classmethod
+  def get_replicated(cls, device_assignment, *, memory_kind: str | None = None):
+    return cls(device_assignment, replicated_hlo_sharding,
+               memory_kind=memory_kind)
+
+
+MeshAxisName = Any
+
+
+def prepare_axis_resources(axis_resources, arg_name,
+                           allow_unconstrained_dims=False):
+  entries, treedef = tree_util.tree_flatten(
+      axis_resources, is_leaf=lambda x: x is None)
+  what = f"{arg_name} leaf specifications"
+
+  new_entries: list[Any] = []
+  for entry in entries:
+    if isinstance(entry, UnspecifiedValue) or entry is None:
+      new_entries.append(entry)
+    elif isinstance(entry, jsharding.Sharding):
+      if isinstance(entry, NamedSharding) and entry.mesh.empty:
+        raise ValueError(f'One of {what} got an empty NamedSharding: {entry} '
+                         'which is not allowed.')
+      if (not allow_unconstrained_dims and isinstance(entry, NamedSharding) and
+          PartitionSpec.UNCONSTRAINED in entry.spec.partitions):
+        raise ValueError(
+            f'Unconstrained dims are not allowed when passed to {arg_name}:'
+            f' {entry}')
+      new_entries.append(entry)
+    else:
+      if not isinstance(entry, PartitionSpec):
+        raise TypeError(f"{what} are expected to be "
+                        f"PartitionSpec instances or None, but got {entry}")
+      if (not allow_unconstrained_dims and
+          PartitionSpec.UNCONSTRAINED in entry.partitions):
+        raise ValueError(
+            f'Unconstrained dims are not allowed when passed to {arg_name}:'
+            f' {entry}')
+      _check_unique_resources(entry, arg_name)
+      new_entries.append(entry)
+  return tree_util.tree_unflatten(treedef, new_entries)
+
+
+# Axis environments
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SPMDAxisContext:
+  """A hardware axis context for parallel computations that use the GSPMD partitioner.
+
+  This includes the mesh that will later by used to execute this computation,
+  as well as a set of mesh axes that are currently lowered in the MANUAL
+  sharding mode.
+  """
+  mesh: Mesh
+  manual_axes: frozenset[MeshAxisName] = frozenset()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ShardingContext:
+  """A hardware axis context for parallel computations that use the sharding
+  interface.
+
+  This context also uses the GSPMD partitioner.
+  """
+  num_devices: int
+  device_assignment: tuple[xc.Device, ...] | xc.DeviceList | None = None
+  abstract_mesh: AbstractMesh | None = None
+
+  def __post_init__(self):
+    if self.device_assignment is not None:
+      assert isinstance(self.device_assignment, (tuple, xc.DeviceList))
+      assert self.num_devices == len(self.device_assignment)
+
+
+# -------------------- XLA OpSharding to PartitionSpec --------------------
+# Note that OpSharding is more expressive than PartitionSpecs, so it's not
+# always possible to convert them, but the code below should at least
+# support handle all cases when this is possible.
+
+def strides_for_sizes(sizes):
+  """Returns an array of strides for major-to-minor sizes."""
+  return np.cumprod(sizes[::-1])[::-1] // np.asarray(sizes)
+
+def unflatten_array(named_sizes, assignment):
+  """Recovers the ordering of axis names based on a device assignment.
+
+  The device assignments that this function can convert into axis orders
+  are of the form::
+
+    np.arange(np.prod(named_sizes.values())).transpose(...).flatten()
+
+  for some transposition ``...``. This is satisfied by all OpSharding assignments
+  generated from partition specs.
+
+  Arguments:
+    named_sizes: A dictionary mapping axis names to their sizes.
+    assignment: A permutation of integers between 0 and the product of all
+      named sizes.
+
+  Returns:
+    A major-to-minor list of axis names that corresponds to the given assignment.
+  """
+  named_sizes = {name: size for name, size in named_sizes.items() if size != 1}
+  sizes = np.fromiter(named_sizes.values(), dtype=np.int64)
+  strides = strides_for_sizes(sizes)
+  dims = explode_superdims(sizes, unflatten_superdims(assignment))
+  dim_to_name = {(size, stride): name for size, stride, name in zip(sizes, strides, named_sizes)}
+  return [dim_to_name[d] for d in dims]
+
+def unflatten_superdims(assignment):
+  """Unflatten a list of dimension sizes and their strides that generates assignment.
+
+  If this function succeeds for a given ``assignment``, then the following property
+  should be satisfied::
+
+    dims_with_strides = unflatten_superdims(assignment)
+    base_array = np.arange(map(fst, sorted(dims_with_strides, key=snd, reverse=True)))
+    assignment == base_array.transpose(argsort(dims_with_strides, key=snd, reverse=True)).flatten()
+
+  That is, the returned dimensions list all sizes of the base array (with strides
+  indicating their initial order). The order of dimensions in the list corresponds
+  to the permutation that applied to the base array generates the assignment.
+  """
+  def check(cond):
+    if cond: return
+    raise NotImplementedError("Failed to convert OpSharding into a ShardingSpec. "
+                              "Please open a bug report!")
+  flat_assignment = np.asarray(assignment, dtype=np.int64)
+  check(flat_assignment[0] == 0)
+  dims = []
+  while flat_assignment.size > 1:
+    stride = flat_assignment[1]
+    for i in range(len(flat_assignment)):
+      if flat_assignment[i] != i * stride: break
+    else:
+      # After this loop i should point to an "element after the sequence", so
+      # we have to increment it if the whole array is a strided sequence.
+      i += 1
+    size = i
+    dims.append((size, stride))
+    assert size > 1  # Ensure progress
+    flat_assignment = flat_assignment[::size]
+  return dims
+
+def explode_superdims(sizes, dims):
+  """Explode superdims to fit a known shape.
+
+  The unflattening process might mistakenly generate too few too large dimensions.
+  For example, ``unflatten_superdims(np.arange(n))`` always returns ``[(n, 1)]``.
+  This function takes a list of such contiguous super-dimensions and splits them
+  into smaller dimensions such that::
+
+    set(map(fst, explode_superdims(sizes, dims))) == set(sizes)
+  """
+  strides_to_sizes = {stride: size for size, stride in zip(sizes, strides_for_sizes(sizes))}
+  dims = list(reversed(dims))
+  final_dims = []
+  for size, stride in dims:
+    target_size = strides_to_sizes[stride]
+    new_dims = []
+    while size > target_size:
+      assert target_size > 1  # Ensure progress
+      assert size % target_size == 0
+      new_dims.append((target_size, stride))
+      size //= target_size
+      stride *= target_size
+      target_size = strides_to_sizes[stride]
+    assert size == target_size
+    new_dims.append((size, stride))
+    final_dims += reversed(new_dims)
+  return final_dims
+
+def parse_flatten_op_sharding(
+    hlo_sharding: xc.OpSharding | xc.HloSharding,
+    mesh: Mesh | AbstractMesh) -> Sequence[PartitionSpec]:
+  if isinstance(hlo_sharding, xc.OpSharding):
+    hlo_sharding = xc.HloSharding.from_proto(hlo_sharding)
+  if hlo_sharding.tuple_elements():
+    out: list[PartitionSpec] = []
+    for s in hlo_sharding.tuple_elements():
+      out.extend(parse_flatten_op_sharding(s, mesh))
+    return out
+  elif hlo_sharding.is_replicated():
+    return [PartitionSpec()]
+  elif hlo_sharding.is_maximal() and mesh.size == 1:
+    return [PartitionSpec()]
+  elif hlo_sharding.is_tiled():
+    mesh_shape = mesh.shape
+    mesh_axis_order = unflatten_array(
+        mesh.shape, hlo_sharding.tile_assignment_devices()
+    )
+    mesh_axis = iter(mesh_axis_order)
+    shape = hlo_sharding.tile_assignment_dimensions()
+    partitions = []
+    for dim_size in shape:
+      dim_partitions = []
+      while dim_size > 1:
+        axis = next(mesh_axis)
+        axis_size = mesh_shape[axis]
+        quotient, remainder = divmod(dim_size, axis_size)
+        if remainder != 0:
+          raise jsharding.IndivisibleError(
+              f'{shape=} is incompatible with {mesh_shape=}: '
+              f'{dim_size=} is not divisible by {axis_size=}.')
+        dim_size = quotient
+        dim_partitions.append(axis)
+      partitions.append(tuple(dim_partitions))
+    if len(hlo_sharding.subgroup_types()) > 1:
+      raise NotImplementedError(
+          'Unhandled HloSharding type. Please open a bug report!'
+      )
+    if hlo_sharding.replicate_on_last_tile_dim():
+      partitions = partitions[:-1]
+    while partitions and partitions[-1] == ():
+      partitions.pop()
+    return [PartitionSpec(*partitions)]
+  else:
+    raise AssertionError("Unhandled OpSharding type. Please open a bug report!")
+
+
+def _slice_as_tuple(s: slice):
+  assert s.step is None
+  return (s.start, s.stop)
+
+
+class NonUniformShardingError(ValueError):
+  """Raised when sharding is not uniform across processes."""
+
+
+@util.cache(max_size=4096, trace_context_in_key=False)
+def get_process_index_and_count(
+    tensor_sharding: jsharding.Sharding, dim: int, ndims: int) -> tuple[int, int]:
+  """Get current process index and number of unique processes for given dimension.
+
+  This function facilitates mapping of process-level data to individual
+  devices. Each process can use its index to obtain the data corresponding
+  to that index. If process level data is sharded on multiple dimensions
+  this function can be used to build the cross product of indices in
+  each sharded axis. Processes that need to load the same data will have
+  the same index. For shardings whose per-process data is not distributed
+  on a grid, the number of distinct shards will be such that it is possible to
+  build the target shape while maintaining a "cube" shape of local-process data.
+
+  For example, in case of 4 hosts with sharding distributed like so:
+
+  1234
+  2143
+
+  For dim 0 (rows): all processes need to access all rows, so we return (0, 1)
+  For dim 1 (cols):
+     process 1 and 2 returns index 0 out of 2 (need cols 0 and 1),
+     process 3 and 4 returns index 1 out of 2 (need cols 2 and 3).
+
+  On the other hand, for a sharding like:
+
+  1212
+  3434
+
+  Dim 0 (rows): process 1 and 2 returns (0, 2), process 3 and 4 returns (1, 2)
+  Dim 1 (cols): process 1 and 3 returns (0, 2), process 2 and 4 returns (1, 2)
+
+  Note: This function requires sharding to be process uniform in dimension
+  `dim`:
+   each process has the same number of addressable indices in that
+  dimension and all index sets across processes are either disjoint or the same.
+
+  For sharding to be process uniform the addressable shards doesn't need to
+  form contiguous subtensor, or even a sparse grid  and  in case of
+  interleaved high-dimensional tensor it is possible for sharding to be
+  process uniform only in some dimensions but not others.
+
+  For example:
+    1111 and 12 and 1212 and 1212
+    2222     21     2121     1212
+
+  are all sharding uniform, in both dimensions. However
+
+    1122
+    2121
+    1121
+    1222
+
+  is uniform in dimension 0 (both hosts access all rows), but
+  is not uniform in dimension 1 (host 1 accesses columns: 0, 1, and 3),
+  while host 2 accesses (0, 1, 2, 3).
+
+  Returns:
+    A tuple of (index, num_distinct_shards) for the given dimension.
+    It is guaranteed that `index` will cover 0 to `num_distinct_shards - 1`,
+    across all processes.
+
+  Raises:
+    NonUniformShardingError: if the sharding is not process uniform in dimension
+    `dim`.
+  """
+  # TODO(sandler, yashkatariya): Consider making this function public.
+
+  if (tensor_sharding.is_fully_addressable or
+      tensor_sharding.is_fully_replicated):
+    return (0, 1)
+  # Get device to indices map, we don't care about the concrete
+  # global shape here, only to get the distribution of shards across the tensor
+  # using (num_devices, num_devices, ...)  This is a universal shape that is
+  # compatible with any mesh with num_devices.
+  device_map = tensor_sharding.devices_indices_map(
+      (tensor_sharding.num_devices,) * ndims)
+
+  # Get the slices for 'dim' for all devices.
+  global_slice = {k: v[dim] for k, v in device_map.items()}
+
+  # Contains mapping from process_index to a set of slices for that process.
+  process_to_slice = collections.defaultdict(set)
+  # Contains global set of slices across all processes.
+  all_slices = set()
+
+  # Compute the set of slices for each process and the global set of slices.
+  for d, v in global_slice.items():
+    key = (v.start, v.stop)
+    process_to_slice[d.process_index].add(key)
+    all_slices.add(key)
+
+  # Get the set of slices for the current process which we will use to compute
+  # the index of the current process.
+  current_pid = next(iter(tensor_sharding.addressable_devices)).process_index
+  addressable_slices = frozenset(process_to_slice[current_pid])
+
+  # Verify that all processes have the same number of slices.
+  slices_per_process = len(addressable_slices)
+  if any(len(x) != slices_per_process for x in process_to_slice.values()):
+    raise NonUniformShardingError(
+        f'{tensor_sharding=} is non-uniform on {dim=} as some processes have '
+        'different number of slices.'
+    )
+  unique_processes = list({frozenset(x) for x in process_to_slice.values()})
+
+  # After removing duplicate processes all unique slices should
+  # cover the dimension exactly once. If they don' it means that
+  # the sharding is not uniform.
+  if sum(len(h) for h in unique_processes) != len(all_slices):
+    raise NonUniformShardingError(
+        f'{tensor_sharding=} is non-uniform on {dim=}'
+    )
+  return (unique_processes.index(addressable_slices), len(unique_processes))
+
+
+def local_to_global_shape(
+    sharding: jsharding.Sharding, local_shape: Shape) -> tuple[int | None, ...]:
+  """Computes the global shape given the per process if possible.
+
+  The returned shape will have the size of the global tensor in that dimension
+  or None, if it is not computable. The latter can happen when sharding
+  is not uniform along that dimension, e.g. different hosts require
+  different shapes, or if different processes have partial data overlap.
+
+  If at most one dimension is sharded the shape is always computable.
+  Generally, global shape is computable for most practical meshes (including
+  topology aware such as meshes returned by mesh_utils.create_device_mesh)
+
+  Some examples: Suppose mesh is {'a': 2, 'b': 2, 'c': 2} with 2 devices
+  per host, 4 hosts total. For different specs we get:
+  - P():
+      global_shape = local_shape
+
+  - P(('a', 'b', 'c'), None):
+      global_shape =  (4 * local_shape[0], local_shape[1])
+      Note: per device shape is (local_shape[0] / 2, local_shape[1])
+
+  - P(('a', 'b'), None)
+      global_shape =  (4 * local_shape[0], local_shape[1])
+      # NB: the same global shape as above, since sharding along 'c' dimension
+      # happens to be within process, and thus doesn't affect the global shape.
+      # The underlying difference will be in the per *device* shape, which
+      # would be  (local_shape[0], local_shape[1]) in this case.
+
+  - P(None, ('a', 'c'))
+      global_shape = (local_shape[0], 2 * local_shape[1])
+      # Per device shape is (local_shape[0], local_shape[1] / 2)
+  - P(('a', 'c'), 'b'):
+      global_shape = (2 * local_shape[0], 2 * local_shape[1])
+      # Per device shape is (local_shape[0] / 2, local_shape[1])
+  - If devices in the Mesh are randomly permuted: For any partition spec
+  which shards more than 1 axis:  e.g. P('a', ('b', 'c')):
+      global_shape = (None, None)
+
+  Args:
+    local_shape: global shape of the tensor.
+
+  Returns:
+    global_shape with Nones in non-uniform dimensions.
+  """
+
+  global_shape : list[int | None] = [None] * len(local_shape)
+  for i, local_dim in enumerate(local_shape):
+    try:
+      _, shard_count = get_process_index_and_count(
+          sharding, i, ndims=len(local_shape))
+      global_shape[i] = local_dim * shard_count
+    except NonUniformShardingError:
+      global_shape[i] = None
+      continue
+
+  return tuple(global_shape)
+
+
+def num_addressable_indices(
+    tensor_sharding: jsharding.Sharding, dim: int, global_shape: Shape) -> int:
+  """Returns the number of indices for given dimension this host has access to.
+
+  Each host can have multiple number of devices that are spanning
+  possibly discontiguous slices of data. This function computes the
+  total number of unique indices for dimension `dim` that any of its
+  addressable devices hold.
+
+  In most cases the addressable indices form a sparse grid (and in some
+  cases a subcube), and thus each host will hold the same of number of
+  indices for each dimension.  However, it is possible to design a mesh that
+  addressable shards form a complicated pattern. In that case, the returned
+  value is the number of indices that are addressable by at least one device.
+
+  For example, suppose the sharding looks like this: (number indicates
+  the host index)
+
+    1221
+    1221
+    0000
+
+  Then on host 1 and 2, both dim 0 (rows), and  dim=1 (cols) will have size 2,
+  while on host 0, dim 0  will have size 1, and dim 1 will have size 4.
+
+  Args:
+    tensor_sharding: Sharding of the tensor.
+    dim: dimension along which to compute the number of addressable indices.
+    global_shape: global shape of the tensor.
+
+  Returns:
+    The number of indices for dimension  `dim` that this host holds.
+  """
+  # TODO(sandler, yashkatariya): Consider making this function public.
+  addressables = tensor_sharding.addressable_devices_indices_map(global_shape)
+  addressables = cast(Mapping[jsharding.Device, Index], addressables)
+  num_unique_slices = len({
+      _slice_as_tuple(addressable[dim]) for addressable in addressables.values()
+  })
+  shard_size = tensor_sharding.shard_shape(global_shape)[dim]
+  return shard_size * num_unique_slices
+
+
+def physical_hlo_sharding(aval, hlo_sharding: xc.HloSharding) -> xc.HloSharding:
+  elt_aval = core.physical_element_aval(aval.dtype)
+  new_op_sharding = hlo_sharding.to_proto().clone()
+  partitions, num_replicas = get_num_ways_dim_sharded(hlo_sharding)
+  suffix = [] if num_replicas == 1 else [num_replicas]
+  tad = partitions + [1] * elt_aval.ndim + suffix
+  new_op_sharding.tile_assignment_dimensions = tad
+  return xc.HloSharding.from_proto(new_op_sharding)
+
+
+def make_key_array_phys_sharding(aval, sharding):
+  if sharding.num_devices == 1:
+    return sharding
+  elif isinstance(sharding, NamedSharding):
+    elt_aval = core.physical_element_aval(aval.dtype)
+    trailing_spec = [None] * elt_aval.ndim
+    out_partitions = (*sharding.spec.partitions, *trailing_spec)
+    return sharding.update(spec=sharding.spec.update(partitions=out_partitions))
+  else:
+    hlos = sharding._to_xla_hlo_sharding(aval.ndim)
+    return GSPMDSharding(
+        sharding._device_assignment, physical_hlo_sharding(aval, hlos))
+
+
+def physical_sharding(aval, sharding: jsharding.Sharding) -> jsharding.Sharding:
+  return make_key_array_phys_sharding(aval, sharding)
+
+
+def get_logical_gspmd_sharding(logical_shape, dtype, phys_sharding):
+  elt_aval = core.physical_element_aval(dtype)
+  phys_hlo_sharding = phys_sharding._to_xla_hlo_sharding(
+      len(logical_shape) + elt_aval.ndim)
+  partitions, num_replicas = get_num_ways_dim_sharded(phys_hlo_sharding)
+  suffix = [] if num_replicas == 1 else [num_replicas]
+  # Create logical sharding by cutting off the replicated trailing dims.
+  logical_op_sharding = phys_hlo_sharding.to_proto().clone()
+  tad = partitions[:-elt_aval.ndim] + suffix
+  logical_op_sharding.tile_assignment_dimensions = tad
+  return GSPMDSharding(phys_sharding._device_assignment,
+                       xc.HloSharding.from_proto(logical_op_sharding))
+
+def check_replicated_trailing_dims(sharding: jsharding.Sharding,
+                                   logical_shape, dtype):
+  if isinstance(sharding, NamedSharding) and sharding.mesh._any_axis_manual:
+    return
+  phys_shape = core.physical_shape(logical_shape, dtype)
+  hlo_s = sharding._to_xla_hlo_sharding(len(phys_shape))
+  partitions, _ = get_num_ways_dim_sharded(hlo_s)
+  num_trailing_dims = len(phys_shape) - len(logical_shape)
+  if not all(i == 1 for i in partitions[-num_trailing_dims:]):
+    raise AssertionError(
+        "The trailing dims of extended dtypes should be replicated. Got"
+        f" sharding: {sharding}, partitions: {partitions}, "
+        f"num_trailing_dims: {num_trailing_dims}")
+
+def logical_sharding(logical_shape, dtype, phys_sharding) -> jsharding.Sharding:
+  # The trailing dims should always be replicated.
+  # TODO(yashkatariya): Maybe remove this check or do this at the pxla level?
+  check_replicated_trailing_dims(phys_sharding, logical_shape, dtype)
+
+  if isinstance(phys_sharding, NamedSharding):
+    elt_aval = core.physical_element_aval(dtype)
+    phys_shape = core.physical_shape(logical_shape, dtype)
+    if len(phys_sharding.spec) < len(phys_shape):
+      phys_spec = (*phys_sharding.spec,
+                   *[None] * (len(phys_shape) - len(phys_sharding.spec)))
+    else:
+      phys_spec = phys_sharding.spec
+    return phys_sharding.update(spec=phys_spec[:-elt_aval.ndim])
+  elif phys_sharding.num_devices == 1:
+    return phys_sharding
+  else:
+    return get_logical_gspmd_sharding(logical_shape, dtype, phys_sharding)
+
+
+@util.cache()
+def cached_named_sharding(
+    mesh: Mesh | AbstractMesh, pspec: PartitionSpec,
+    memory_kind: str | None = None) -> NamedSharding:
+  return NamedSharding(mesh, pspec, memory_kind=memory_kind)
+
+
+def _gspmd_to_named_sharding_via_mesh(
+    out_s: GSPMDSharding, mesh: Mesh | AbstractMesh
+) -> NamedSharding:
+  spec = parse_flatten_op_sharding(out_s._hlo_sharding, mesh)[0]
+  return cached_named_sharding(mesh, spec, out_s.memory_kind)
+
+
+@util.cache()
+def canonicalize_sharding(sharding: NamedSharding | PartitionSpec | None,
+                          api_name: str, check_mesh_consistency: bool = True
+                          ) -> NamedSharding | None:
+  if sharding is None:
+    return None
+  if isinstance(sharding, NamedSharding) and sharding.mesh.empty:
+    return None
+  if not isinstance(sharding, (NamedSharding, PartitionSpec)):
+    raise TypeError(
+        f"`out_sharding` argument of {api_name} only supports instances of"
+        f" `NamedSharding` or `PartitionSpec`. Got {sharding} of type:"
+        f" {type(sharding)}")
+
+  cur_mesh = get_abstract_mesh()
+  if isinstance(sharding, PartitionSpec):
+    if cur_mesh.empty:
+      raise ValueError(
+          'Using PartitionSpec when you are not under a mesh context is not'
+          ' allowed. Please pass a NamedSharding instance or enter into a mesh'
+          f' context via `jax.set_mesh`. Got {sharding}')
+    sharding = NamedSharding(cur_mesh, sharding)
+  else:
+    # There are cases when you have multiple meshes set. Allow that for full
+    # auto mode because of existing use cases.
+    # TODO(yashkatariya): Remove this once we disallow different meshes and
+    # fix the existing use cases.
+    if (sharding.mesh.abstract_mesh.are_all_axes_auto and
+        cur_mesh.are_all_axes_auto):
+      check_mesh_consistency = False
+    if (check_mesh_consistency and not cur_mesh.empty and
+        sharding.mesh.abstract_mesh != cur_mesh):
+      raise ValueError(
+          f'Context mesh {cur_mesh} should match the mesh of sharding'
+          f' {sharding.mesh.abstract_mesh} passed to {api_name}.'
+          ' This error occurs at source: '
+          f' {source_info_util.summarize(source_info_util.current())}')
+    # TODO(yashkatariya): Maybe allow concrete mesh at the top level
+    # i.e `core.trace_state_clean()` for APIs like jnp.zeros, etc?
+    if isinstance(sharding.mesh, Mesh):
+      sharding = NamedSharding(sharding.mesh.abstract_mesh, sharding.spec)
+
+  for s in it.chain(flatten_spec(sharding.spec), sharding.spec.unreduced,
+                    sharding.spec.reduced):
+    if s is None:
+      continue
+    if sharding.mesh._name_to_type[s] in {
+        AxisType.Auto, AxisType.Manual}:
+      raise ValueError(
+          f'PartitionSpec passed to {api_name} cannot contain axis'
+          ' names that are of type Auto or Manual. Got PartitionSpec:'
+          f' {sharding.spec} with axis name: {s} of type:'
+          f' {sharding.mesh._name_to_type[s]}. This error occurs at source: '
+          f' {source_info_util.summarize(source_info_util.current())}')
+  return sharding
+
+
+def make_mesh(axis_sizes: Sequence[int], axis_names: Sequence[str],
+              axis_types: tuple[AxisType, ...] | None = None,
+              *, devices: Sequence[xc.Device] | None = None) -> Mesh:
+  """Creates an efficient mesh with the shape and axis names specified.
+
+  This function attempts to automatically compute a good mapping from a set of
+  logical axes to a physical mesh. For example, on a TPU v3 with 8 devices:
+
+  >>> mesh = jax.make_mesh((8,), ('x'))  # doctest: +SKIP
+  >>> [d.id for d in mesh.devices.flat]  # doctest: +SKIP
+  [0, 1, 2, 3, 6, 7, 4, 5]
+
+  The above ordering takes into account the physical topology of TPU v3.
+  It orders the devices into a ring, which yields efficient all-reduces on a
+  TPU v3.
+
+  Now, let's see another example with 16 devices of TPU v3:
+
+  >>> mesh = jax.make_mesh((2, 8), ('x', 'y'))  # doctest: +SKIP
+  >>> [d.id for d in mesh.devices.flat]  # doctest: +SKIP
+  [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11, 14, 15, 12, 13]
+  >>> mesh = jax.make_mesh((4, 4), ('x', 'y'))  # doctest: +SKIP
+  >>> [d.id for d in mesh.devices.flat]  # doctest: +SKIP
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+  As you can see, logical axes (`axis_sizes`) affect the ordering of the
+  devices.
+
+  You can use `jax.experimental.mesh_utils.create_device_mesh` if you want to
+  use the extra arguments it provides like `contiguous_submeshes` and
+  `allow_split_physical_axes`.
+
+  Args:
+    axis_sizes: Shape of the mesh. For example, axis_shape=(4, 2)
+    axis_names: Names of the mesh axes. For example, axis_names=('x', 'y')
+    axis_types: Optional tuple of :class:`jax.sharding.AxisType` entries
+      corresponding to the ``axis_names``. See `Explicit Sharding`_ for more
+      information.
+    devices: Optional keyword only argument, that allows you to specify the
+      devices you want to create a mesh with.
+
+  Returns:
+    A :class:`jax.sharding.Mesh` object.
+
+  .. _Explicit Sharding:  https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time
+  """
+  if devices is None:
+    devices = xb.devices()
+  new_axis_sizes = mesh_utils._canonicalize_axis_sizes(axis_sizes)
+  if new_axis_sizes is None:
+    raise ValueError(
+        '`axis_sizes` passed to `make_mesh` should be a sequence of ints.'
+        f' Got {axis_sizes}')
+  del axis_sizes
+
+  axis_size = math.prod(new_axis_sizes)
+  if axis_size > len(devices):
+    raise ValueError(
+        f'Number of devices {len(devices)} must be >= the product '
+        f'of mesh_shape {new_axis_sizes}')
+  elif axis_size < len(devices):
+    devices = devices[:axis_size]
+  if devices[0].device_kind in (mesh_utils._TPU_V5_LITE, mesh_utils._TPU_V5E):
+    allow_split_physical_axes = True
+  else:
+    allow_split_physical_axes = False
+  mesh_devices = mesh_utils.create_device_mesh(
+      new_axis_sizes, devices,
+      allow_split_physical_axes=allow_split_physical_axes)
+  if (hasattr(mesh_devices.flat[0], 'slice_index') and
+      len({d.slice_index for d in mesh_devices.flat}) > 1):
+    raise ValueError(
+        '`jax.make_mesh` does not support multi-slice topologies. Please use'
+        ' jax.experimental.mesh_utils.create_hybrid_device_mesh')
+  if axis_types is None:
+    axis_types = (AxisType.Explicit,) * len(mesh_devices.shape)
+  return Mesh(mesh_devices, axis_names, axis_types=axis_types)
+
+
+class set_mesh:
+  """Sets a concrete mesh in a thread-local context.
+
+  ``jax.set_mesh`` has dual behavior. You can use it as a global setter or as a
+  context manager.
+
+  When a mesh is in context via ``jax.set_mesh``, you can use pass
+  raw PartitionSpecs to all APIs that accept sharding as an argument.
+  Using ``jax.set_mesh`` is also required for enabling explicit sharding mode:
+  https://docs.jax.dev/en/latest/201/sharding.html#explicit-sharding-mode-makes-sharding-queryable-at-trace-time
+
+  For example::
+
+    mesh = jax.make_mesh((2,), ('x',))
+    jax.set_mesh(mesh)  # use the API as a global setter
+
+    with jax.set_mesh(mesh):  # use the API as a context manager
+      ...
+
+  Note: ``jax.set_mesh`` can only be used outside of ``jax.jit``.
+  """
+  __slots__ = ["prev_abstract_mesh", "prev_mesh"]
+
+  def __init__(self, mesh: Mesh | None):
+    if mesh is not None and not isinstance(mesh, Mesh):
+      raise ValueError(
+          f"Expected mesh of type `jax.sharding.Mesh`. Got {type(mesh)}")
+    if not core.trace_state_clean():
+      raise ValueError('`set_mesh` can only be used outside of `jax.jit`.')
+    if mesh is not None and mesh._any_axis_manual:
+      raise ValueError(
+          f'mesh {mesh} contains manual axes which is not allowed when using'
+          ' `jax.set_mesh`. Please use `jax.shard_map` to enter into `Manual`'
+          ' mode instead.')
+
+    abs_mesh = empty_abstract_mesh if mesh is None else mesh.abstract_mesh
+    conc_mesh = empty_concrete_mesh if mesh is None else mesh
+    self.prev_abstract_mesh = abstract_mesh_context_manager.swap_local(
+        abs_mesh)
+    self.prev_mesh = device_context.swap_local(conc_mesh)
+
+  def __enter__(self):
+    pass
+
+  def __exit__(self, exc_type, exc_value, traceback):
+    abstract_mesh_context_manager.set_local(self.prev_abstract_mesh)
+    device_context.set_local(self.prev_mesh)
+
+
+def get_mesh() -> Mesh:
+  if not core.trace_state_clean():
+    raise ValueError(
+        '`get_mesh` can only be used outside of `jax.jit`. Maybe you want'
+        ' `jax.sharding.get_abstract_mesh()`?')
+  return get_concrete_mesh()
+
+
+@contextlib.contextmanager
+def _internal_use_concrete_mesh(mesh: Mesh):
+  assert isinstance(mesh, Mesh)
+  prev_val = device_context.swap_local(mesh)
+  try:
+    yield
+  finally:
+    device_context.set_local(prev_val)
