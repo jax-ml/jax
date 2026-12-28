@@ -1576,7 +1576,7 @@ def _tmem_layout_cast_constraint_system(
   if not cs.is_valid_assignment(variable, tmem_layout):
     raise ValueError(
         f"Cannot cast to TMEM layout {tmem_layout.value} in {op}: the layout is"
-        f" not compatible with the operand shape {operand.shape}."
+        f" not compatible with the operand type {operand.value.type}."
     )
   return (
       cs.ConstraintSystem(assignments={variable: tmem_layout}),

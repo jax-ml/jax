@@ -1431,11 +1431,11 @@ def _is_valid_smem_layout_assignment(
 
 
 def _is_valid_tmem_layout_assignment(
-    shape: tuple[int, ...], layout: tcgen05.TMEMLayout
+    var: Variable, layout: tcgen05.TMEMLayout
 ) -> bool:
+  bitwidth = utils.bitwidth(var.key.value.type.element_type)
   try:
-    # `layout.tiling.tile_shape` will raise if the shape is not tileable.
-    _ = layout.tiling.tile_shape(shape)
+    layout.check_type(var.shape, bitwidth)
   except ValueError:
     return False
   return True
@@ -1448,7 +1448,7 @@ def is_valid_assignment(var: Variable, layout: Constant) -> bool:
       return _is_valid_register_layout_assignment(var.shape, reg_layout)
     case TMEMLayout(value=tmem_layout):
       assert var.memory_space == MemorySpace.TMEM
-      return _is_valid_tmem_layout_assignment(var.shape, tmem_layout)
+      return _is_valid_tmem_layout_assignment(var, tmem_layout)
     case SMEMTransforms(tiling=tiling, swizzle=swizzle):
       assert var.memory_space == MemorySpace.SMEM
       return _is_valid_smem_layout_assignment(var, swizzle, tiling)
