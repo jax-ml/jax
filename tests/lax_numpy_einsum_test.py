@@ -376,6 +376,15 @@ class EinsumTest(jtu.JaxTestCase):
   ):
     if not jax.config.x64_enabled and '64' in a_dtype + b_dtype + first_dtype:
       self.skipTest('Requires x64')
+    if (
+        jtu.test_device_matches(['cuda'])
+        and not jtu.is_cuda_compute_capability_at_least('8.0')
+        and a_dtype == b_dtype == 'float32'
+        and first_dtype == 'float64'
+    ):
+      self.skipTest(
+          'f32 x f32 -> f64 dot_general is not supported on pre-Ampere CUDA'
+      )
     out_dtype = preferred or 'complex64'
     c = np.full((2, 3), 1 + 2j, 'complex64')
     a, b = np.ones((3, 4), a_dtype), np.ones((4, 2), b_dtype)
