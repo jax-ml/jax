@@ -224,6 +224,7 @@ _OUT_SHARDING_CASES = [
     ('generalized_normal', lambda key, n, s: random.generalized_normal(key, 0.5, shape=(n,), out_sharding=s)),
     ('geometric', lambda key, n, s: random.geometric(key, p=0.5, shape=(n,), out_sharding=s)),
     ('gumbel', lambda key, n, s: random.gumbel(key, shape=(n,), out_sharding=s)),
+    ('gumbel_bf16', lambda key, n, s: random.gumbel(key, shape=(n,), dtype=jnp.bfloat16, out_sharding=s)),
     ('gumbel_highest', lambda key, n, s: random.gumbel(key, shape=(n,), dtype=np.float32, mode='highest', out_sharding=s)),
     ('maxwell', lambda key, n, s: random.maxwell(key, shape=(n,), out_sharding=s)),
     ('multivariate_normal', lambda key, n, s: random.multivariate_normal(key, mean=jnp.zeros((n,)), cov=jnp.eye(n), shape=(n,), out_sharding=s)),
@@ -1413,6 +1414,65 @@ class DistributionsTest(RandomTestBase):
       samples = vmap(f)(random.split(key, 4))
       self.assertEqual(samples.shape, (4, 8))
       self.assertTrue(np.all(np.isfinite(samples)))
+
+  @jtu.sample_product(dtype=[jnp.bfloat16, np.float16])
+  def testGumbel16BitBoundaries(self, dtype):
+    # Deterministically test 0, splice (lz=11/12), 0.5, and 1 boundaries.
+    bits = jnp.array(
+        [0x00000000, 0x00000001, 0x00040000, 0x00080000,
+         0x7FFFFFFF, 0x80000000, 0x80080000, 0xFFFFFFFF],
+        dtype=jnp.uint32,
+    )
+
+    def unused(*_):
+      raise NotImplementedError
+
+    impl = prng_internal.PRNGImpl(
+        key_shape=bits.shape,
+        seed=unused,
+        split=unused,
+        random_bits=lambda k, bit_width, shape: k,
+        fold_in=unused,
+    )
+    key = random.wrap_key_data(bits, impl=impl)
+    samples = random.gumbel(key, bits.shape, dtype=dtype, mode='low')
+    self.assertEqual(samples.dtype, dtype)
+    self.assertTrue(np.all(np.isfinite(samples)))
+
+    # Reference values in float64 from V = ((bits << 1) | 1) * 2^-33.
+    bits_np = np.asarray(bits, dtype=np.uint64)
+    half = bits_np >> 31
+    u = ((bits_np << 1) & 0xFFFFFFFF) | 1
+    v = u.astype(np.float64) * (2.0 ** -33)
+    expected = np.where(
+        half == 0,
+        -np.log(-np.log1p(-v)),
+        -np.log(-np.log(v)),
+    ).astype(dtype)
+    self.assertAllClose(samples, expected, rtol=2e-2, atol=2e-2)
+
+  @jtu.sample_product(dtype=[jnp.bfloat16, np.float16])
+  def testCategoricalLowPrecisionTails(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42209.
+    key = random.key(0)
+
+    # Gap 6: exact P(token 1) = 1 / (1 + exp(6)) ~= 0.002473.
+    s6 = random.categorical(
+        key, jnp.array([6.0, 0.0], dtype=dtype), shape=(200_000,))
+    p6 = float(jnp.mean(s6 == 1))
+    self.assertAllClose(p6, 1.0 / (1.0 + np.exp(6.0)), rtol=0.15)
+
+    # Gap 10: exact P(token 1) = 1 / (1 + exp(10)) ~= 4.54e-5 (~45 hits in 1M).
+    s10 = random.categorical(
+        key, jnp.array([10.0, 0.0], dtype=dtype), shape=(1_000_000,))
+    hits10 = int(jnp.sum(s10 == 1))
+    self.assertBetween(hits10, 20, 80)
+
+    # Uniform over a large vocabulary should not collapse onto low indices.
+    vocab = 4096
+    su = random.categorical(key, jnp.zeros((vocab,), dtype=dtype), shape=(2000,))
+    self.assertBetween(float(jnp.mean(su)), vocab * 0.4, vocab * 0.6)
+    self.assertGreater(int(jnp.max(su)), int(vocab * 0.9))
 
   def testSafeIntToFloat(self):
     dtype = np.float32
