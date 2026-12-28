@@ -18,7 +18,6 @@ from collections.abc import Sequence
 import logging
 import os
 from typing import Any
-import warnings
 
 from jax._src import clusters
 from jax._src import config
@@ -215,17 +214,8 @@ class State:
 
     if partition_index is None:
       jax_partition_index = os.environ.get('JAX_PARTITION_INDEX')
-      jax_slice_index = os.environ.get('JAX_SLICE_INDEX')
       if jax_partition_index is not None:
         partition_index = int(jax_partition_index)
-      elif jax_slice_index is not None:
-        # Deprecation added 2025-08-05. Should be removed after 3 months.
-        warnings.warn(
-            'JAX_SLICE_INDEX has been deprecated. Please use'
-            ' JAX_PARTITION_INDEX instead.',
-            DeprecationWarning,
-        )
-        partition_index = int(jax_slice_index)
     self.partition_index = partition_index
 
   def shutdown(self):
@@ -394,14 +384,12 @@ def initialize(coordinator_address: str | None = None,
     raise RuntimeError("jax.distributed.initialize() must be called before "
                         "any JAX calls that might initialise the XLA backend. "
                         "This includes any computation, but also calls to jax.devices, jax.device_put, and others.")
-  if partition_index is None:
-    if slice_index is not None:
-      # Deprecation added 2025-08-05. Should be removed after 3 months.
-      warnings.warn(
-          '`slice_index` has been deprecated. Please use `partition_index` instead.',
-          DeprecationWarning,
-      )
-    partition_index = slice_index
+  # TODO(jakevdp): remove slice_index argument in JAX v0.14.0.
+  if slice_index is not None:
+    raise ValueError(
+        '`slice_index` was deprecated and removed. Please use'
+        ' `partition_index` instead.'
+    )
   global_state.initialize(coordinator_address, num_processes, process_id,
                           local_device_ids, cluster_detection_method,
                           initialization_timeout, coordinator_bind_address,

@@ -63,6 +63,12 @@ class DistributedInitializeTest(jtu.JaxTestCase):
                                verify_secure_credentials=True)
     self.assertTrue(jax.distributed.is_initialized())
 
+  @jtu.skip_under_pytest("jax.distributed.initialize uses global state.")
+  def test_slice_index_removed(self):
+    port = portpicker.pick_unused_port()
+    with self.assertRaisesRegex(ValueError, "slice_index.*partition_index"):
+      jax.distributed.initialize(f"localhost:{port}", 1, 0, slice_index=0)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
