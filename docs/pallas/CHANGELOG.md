@@ -36,6 +36,8 @@ Remember to align the itemized text with the first line of an item within a list
     JAX v0.12.0). Use `jax.pallas.tpu.bitcast(x, dtype, dim=-1)` instead.
   * Removed the previously deprecated `jax.pallas.tpu.BufferType.MANUAL`
     (deprecated in JAX v0.12.0).
+  * Removed the previously deprecated
+    `jax.experimental.pallas.tpu.BufferedRefBase` (deprecated in JAX v0.12.0).
 
 ### Mosaic GPU
 

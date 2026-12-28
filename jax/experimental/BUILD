@@ -415,8 +415,6 @@ py_library(
     deps = [
         ":pallas",  # build_cleaner: keep
         "//jax/_src:deprecations",
-        "//jax/_src/pallas/mosaic:core",
-        "//jax/_src/pallas/mosaic:pipeline",
         "//jax/pallas:tpu",
     ],
 )

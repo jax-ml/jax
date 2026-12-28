@@ -21,19 +21,18 @@ import typing
 
 from jax.pallas.tpu import *  # noqa: F403
 
-# Deprecated APIs not exported from jax.pallas.tpu.
-from jax._src.pallas.mosaic.pipeline import BufferedRefBase as _deprecated_BufferedRefBase
-
 
 _deprecations = {
-    # Added October 13, 2026
-    "BufferedRefBase": (
-        "pltpu.BufferedRefBase is deprecated. It is internal to the pipeline"
-        " implementation and should not be used.",
-        _deprecated_BufferedRefBase,
-    ),
     # Finalized in JAX v0.13.0
     # TODO(slebedev): remove these for JAX v0.14.0.
+    "BufferedRefBase": (
+        (
+            "pltpu.BufferedRefBase was deprecated in JAX v0.12.0 and removed"
+            " in JAX v0.13.0. It is internal to the pipeline implementation and"
+            " should not be used."
+        ),
+        None,
+    ),
     "create_tensorcore_mesh": (
         "pltpu.create_tensorcore_mesh is deprecated, use pltpu.TensorCoreMesh"
         " instead.",
@@ -41,9 +40,7 @@ _deprecations = {
     ),
 }
 
-if typing.TYPE_CHECKING:
-  BufferedRefBase = _deprecated_BufferedRefBase
-else:
+if not typing.TYPE_CHECKING:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)
   del _deprecation_getattr
