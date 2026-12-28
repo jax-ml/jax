@@ -8580,5 +8580,62 @@ class MpmdMapDCETest(jtu.JaxTestCase):
     self.assertEqual(mpmd_count, expected_count)
 
 
+class MosaicAllocValueRuleTest(jtu.JaxTestCase):
+
+  @jtu.thread_unsafe_test()  # Mutates `_alloc_value_rules`.
+  def test_register_alloc_value_rule(self):
+    class _CustomMemorySpace:
+      pass
+
+    seen_avals = []
+
+    @mosaic_lowering.register_alloc_value_rule(_CustomMemorySpace)
+    def _alloc_custom(ctx, aval):
+      seen_avals.append(aval)
+      return mosaic_lowering._alloc_value(
+          aval.update(memory_space=pltpu.VMEM), ctx=ctx
+      )
+
+    # `addCleanup` runs LIFO, so register cache clear before pop.
+    self.addCleanup(mosaic_lowering._is_cacheable_jaxpr.cache_clear)
+    self.addCleanup(
+        mosaic_lowering._alloc_value_rules.pop, _CustomMemorySpace, None
+    )
+
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind='TPU7x', num_cores=1, platform='tpu'
+    )
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
+    ):
+      x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+      @jax.jit
+      def alloc_via_empty_ref(v):
+        ref = jax.empty_ref(jax.typeof(v), memory_space=_CustomMemorySpace())
+        ref[...] = v
+        return ref[...]
+
+      def kernel(x_ref, y_ref):
+        def scope(custom_ref):
+          custom_ref[...] = x_ref[...]
+          y_ref[...] = alloc_via_empty_ref(alloc_via_empty_ref(custom_ref[...]))
+
+        pl.run_scoped(
+            scope,
+            pl.MemoryRef(
+                jax_core.ShapedArray(x.shape, x.dtype), _CustomMemorySpace()
+            ),
+        )
+
+      jax.jit(pl.pallas_call(kernel, out_shape=x)).trace(x).lower(
+          lowering_platforms=('tpu',)
+      )
+
+    self.assertLen(seen_avals, 3)
+    for aval in seen_avals:
+      self.assertIsInstance(aval.memory_space, _CustomMemorySpace)
+
+
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

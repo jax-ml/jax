@@ -701,6 +701,13 @@ def ir_constant(x: Any, mlir_type: ir.Type | None = None) -> ir.Value:
 lowering_rules: dict[tpu_core.CoreType, dict[jax_core.Primitive, Callable]]
 lowering_rules = {kernel_type: {} for kernel_type in tpu_core.CoreType}
 skip_mlir_conversions = set()
+_alloc_value_rules: dict[
+    type[Any],
+    Callable[
+        [LoweringRuleContext, state.AbstractRef],
+        ir.Value | AccRef | _RefUnionBundle,
+    ],
+] = {}
 
 # TODO(phawkins): currently we are excluding higher-order primitives other
 # than jit_p because we have not yet taught them to propagate the implicit
@@ -728,18 +735,22 @@ _primitives_needing_grid: set[jax_core.Primitive] = {
 }
 
 
-def _is_acc_aval(aval: Any) -> bool:
-  return isinstance(aval, state.AbstractRef) and isinstance(
-      aval.memory_space, tpu_core.AccMemorySpace
+def _has_alloc_value_rule(aval: Any) -> bool:
+  return (
+      isinstance(aval, state.AbstractRef)
+      and type(tpu_core.unwrap_core_memory_space(aval.memory_space))
+      in _alloc_value_rules
   )
 
 
 def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
+  if any(_has_alloc_value_rule(v.aval) for v in eqn.outvars):
+    return False
   if eqn.primitive is pjit.jit_p:
     return _is_cacheable_jaxpr(eqn.params["jaxpr"])
-  # Currently we cannot cache eval_jaxpr_p or custom_fusion_p when a pltpu.ACC
-  # ref is created internally (or when the sub-jaxpr contains other uncacheable
-  # ops), so for the time-being we exclude those cases.
+  # Currently we cannot cache eval_jaxpr_p or custom_fusion_p when a ref with
+  # a custom alloc rule (such as pltpu.ACC) is created internally, or when the
+  # sub-jaxpr contains other uncacheable ops, so we exclude those cases.
   if eqn.primitive is jax_core.eval_jaxpr_p:
     return _is_cacheable_jaxpr(eqn.params["call_jaxpr"])
   if eqn.primitive is custom_fusion_lib.custom_fusion_p:
@@ -747,9 +758,7 @@ def _is_cacheable_eqn(eqn: jax_core.JaxprEqn) -> bool:
     if jaxpr is None:
       jaxpr = eqn.params["jaxpr"]
     return _is_cacheable_jaxpr(jaxpr)
-  return eqn.primitive not in _uncacheable_primitives and not any(
-      _is_acc_aval(v.aval) for v in eqn.outvars
-  )
+  return eqn.primitive not in _uncacheable_primitives
 
 
 @util.weakref_lru_cache(trace_context_in_key=False)
@@ -771,6 +780,26 @@ def register_lowering_rule(
       lowering_rules[kernel_type][prim] = rule
       if not ensure_mlir_values:
         skip_mlir_conversions.add((prim, kernel_type))
+    return rule
+
+  return decorator
+
+
+def register_alloc_value_rule(
+    memory_space_type: type[Any],
+) -> Callable[..., Any]:
+  """Registers a custom value allocator rule for a memory space type.
+
+  The rule is called as ``rule(ctx, aval)`` for all ``CoreType``s (rules
+  restricted to specific core types should check
+  ``ctx.lowering_context.kernel_type``), with ``aval.memory_space`` unwrapped
+  from any enclosing ``CoreMemorySpace``. It must return an ``ir.Value`` or a
+  supported internal Mosaic ref wrapper (such as ``AccRef``).
+  """
+
+  def decorator[T: Callable[..., Any]](rule: T) -> T:
+    _alloc_value_rules[memory_space_type] = rule
+    _is_cacheable_jaxpr.cache_clear()
     return rule
 
   return decorator
@@ -5959,21 +5988,19 @@ def _alloc_value(
     return _RefUnionBundle(tuple(op.results))
   if isinstance(aval, state.AbstractRef):
     kernel_type = ctx.lowering_context.kernel_type
-    memory_space = tpu_core.memory_space_to_tpu_memory_space(
-        aval.memory_space, kernel_type
-    )
+    memory_space = aval.memory_space
     if isinstance(memory_space, pallas_core.CoreMemorySpace):
-      raise ValueError(
-          f"Cannot allocate a Ref in {aval.memory_space!r} on {kernel_type!r}."
-      )
-    if isinstance(memory_space, tpu_core.AccMemorySpace):
-      if kernel_type != tpu_core.CoreType.TC:
+      if memory_space.mesh.core_type is not kernel_type:
         raise ValueError(
-            f"Cannot allocate accumulator memory space on {kernel_type!r}."
+            f"Cannot allocate a Ref in {aval.memory_space!r} on"
+            f" {kernel_type!r}."
         )
-      return ctx.lowering_context.alloc_accumulator(
-          aval.update(memory_space=memory_space)
-      )
+      memory_space = memory_space.memory_space
+    if (alloc_rule := _alloc_value_rules.get(type(memory_space))) is not None:
+      return alloc_rule(ctx, aval.update(memory_space=memory_space))
+    memory_space = tpu_core.memory_space_to_tpu_memory_space(
+        memory_space, kernel_type
+    )
     if jnp.issubdtype(aval.dtype, pallas_core.semaphore_dtype):
       if memory_space != SEMAPHORE:
         raise ValueError(
@@ -5994,6 +6021,18 @@ def _alloc_value(
     memref_type = ctx.aval_to_ir_type(aval, memory_space=SEMAPHORE)
     return tpu.sem_alloc(memref_type)
   raise NotImplementedError(f"Cannot allocate {type(aval)}.")
+
+
+@register_alloc_value_rule(tpu_core.AccMemorySpace)
+def _alloc_acc_value(
+    ctx: LoweringRuleContext, aval: state.AbstractRef
+) -> AccRef:
+  kernel_type = ctx.lowering_context.kernel_type
+  if kernel_type != tpu_core.CoreType.TC:
+    raise ValueError(
+        f"Cannot allocate accumulator memory space on {kernel_type!r}."
+    )
+  return ctx.lowering_context.alloc_accumulator(aval)
 
 
 @register_lowering_rule(
