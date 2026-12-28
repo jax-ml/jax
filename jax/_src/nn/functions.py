@@ -434,7 +434,21 @@ def celu(x: ArrayLike, alpha: ArrayLike = 1.0) -> Array:
   Returns:
     An array.
   """
-  return jnp.maximum(x, 0.0) + alpha * jnp.expm1(jnp.minimum(x, 0.0) / alpha)
+  x_arr, alpha_arr = numpy_util.ensure_arraylike("celu", x, alpha)
+  is_pos = x_arr > 0
+  alpha_is_zero = alpha_arr == 0
+  mask = is_pos | alpha_is_zero
+  safe_x = jnp.where(mask, 0., x_arr)
+  safe_alpha = jnp.where(mask, 1., alpha_arr)
+  return jnp.where(
+      is_pos,
+      x_arr,
+      jnp.where(
+          alpha_is_zero,
+          jnp.where(x_arr <= 0, 0., x_arr),
+          safe_alpha * jnp.expm1(safe_x / safe_alpha),
+      ),
+  )
 
 @api.jit
 def selu(x: ArrayLike) -> Array:

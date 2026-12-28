@@ -774,6 +774,70 @@ class NNFunctionsTest(jtu.JaxTestCase):
     val = nn.elu(1e4)
     self.assertAllClose(val, 1e4, check_dtypes=False)
 
+  def testCeluGrad(self):
+    check_grads(nn.celu, (1e4,), order=4, eps=1., modes=["fwd"])
+    check_grads(nn.celu, (1e4,), order=4, eps=1., modes=["rev"])
+    check_grads(
+        lambda x: nn.celu(x, alpha=2.0),
+        (jnp.array([-2.0, -0.5, 0.5, 2.0]),),
+        order=2,
+        modes=["fwd", "rev"],
+    )
+    check_grads(
+        lambda a: nn.celu(jnp.array([-2.0, -0.5, 0.5, 2.0]), alpha=a),
+        (2.0,),
+        order=2,
+        modes=["fwd", "rev"],
+    )
+    # Continuous derivative at x = 0 for non-zero alpha.
+    self.assertAllClose(
+        jax.grad(lambda x: nn.celu(x, alpha=2.0))(0.0), 1.0, check_dtypes=False
+    )
+
+  def testCeluValue(self):
+    val = nn.celu(1e4)
+    self.assertAllClose(val, 1e4, check_dtypes=False)
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testCeluAlphaZero(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/43782
+    x = jnp.array([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=dtype)
+    expected = jnp.array([0.0, 0.0, 0.0, 0.5, 2.0], dtype=dtype)
+    with jax.debug_nans(True), jax.debug_infs(True):
+      out = nn.celu(x, alpha=0.0)
+      self.assertEqual(out.dtype, dtype)
+      self.assertArraysAllClose(out, expected)
+      out_neg_zero = nn.celu(x, alpha=-0.0)
+      self.assertArraysAllClose(out_neg_zero, expected)
+
+      grad_x = jax.vmap(jax.grad(lambda v: nn.celu(v, alpha=0.0)))(x)
+      self.assertArraysAllClose(
+          grad_x, jnp.array([0.0, 0.0, 0.0, 1.0, 1.0], dtype=dtype)
+      )
+      grad_alpha = jax.vmap(
+          jax.grad(lambda a: nn.celu(jnp.array(2.0, dtype=dtype), alpha=a))
+      )(jnp.array([0.0, 1.0], dtype=dtype))
+      self.assertArraysAllClose(grad_alpha, jnp.zeros((2,), dtype=dtype))
+
+    # Mixed array alpha (zero and non-zero elements) and special values.
+    alpha_arr = jnp.array([0.0, 1.0, 0.0, 0.0, 2.0], dtype=dtype)
+    mixed = nn.celu(x, alpha=alpha_arr)
+    expected_mixed = jnp.array(
+        [0.0, float(jnp.expm1(jnp.array(-0.5, dtype=dtype))), 0.0, 0.5, 2.0],
+        dtype=dtype,
+    )
+    self.assertArraysAllClose(mixed, expected_mixed)
+
+    special = jnp.array([jnp.nan, jnp.inf, -jnp.inf], dtype=dtype)
+    self.assertArraysEqual(
+        nn.celu(special, alpha=0.0),
+        jnp.array([jnp.nan, jnp.inf, 0.0], dtype=dtype),
+    )
+    self.assertArraysEqual(
+        nn.celu(jnp.array([-1.0, 0.0, 2.0], dtype=dtype), alpha=jnp.nan),
+        jnp.array([jnp.nan, jnp.nan, 2.0], dtype=dtype),
+    )
+
   def testGluValue(self):
     val = nn.glu(jnp.array([1.0, 0.0]), axis=0)
     self.assertAllClose(val, jnp.array([0.5]))
@@ -805,7 +869,7 @@ class NNFunctionsTest(jtu.JaxTestCase):
       (jnp.float32, jnp.bfloat16, jnp.float16),
       (partial(nn.gelu, approximate=False),
        partial(nn.gelu, approximate=True),
-       nn.relu, nn.identity, nn.softplus, nn.sparse_plus, nn.sigmoid, nn.squareplus, nn.mish)))
+       nn.relu, nn.identity, nn.softplus, nn.sparse_plus, nn.sigmoid, nn.squareplus, nn.mish, nn.celu)))
   def testDtypeMatchesInput(self, dtype, fn):
     x = jnp.zeros((), dtype=dtype)
     out = fn(x)
@@ -815,6 +879,10 @@ class NNFunctionsTest(jtu.JaxTestCase):
     # see https://github.com/jax-ml/jax/pull/1640
     with jax.enable_checks(False):  # With checks we materialize the array
       jax.make_jaxpr(lambda: nn.elu(jnp.ones((10 ** 12,))))  # don't oom
+
+  def testCeluMemory(self):
+    with jax.enable_checks(False):  # With checks we materialize the array
+      jax.make_jaxpr(lambda: nn.celu(jnp.ones((10 ** 12,))))  # don't oom
 
   def testHardTanhMemory(self):
     # see https://github.com/jax-ml/jax/pull/1640
