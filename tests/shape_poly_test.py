@@ -932,6 +932,12 @@ class DimExprTest(jtu.JaxTestCase):
                                     # Contradicts the default a >= 1
                                     constraints=("a == a + 1",))
 
+    for constraint in ("4 == a", "a + b == 8"):
+      with self.assertRaisesRegex(
+          ValueError,
+          re.escape(f"Invalid equality constraint: {constraint}.")):
+        _ = shape_poly.symbolic_shape("a, b", constraints=(constraint,))
+
   def test_constraints_ge_term(self):
     a, b = shape_poly.symbolic_shape(
         "a, b",
