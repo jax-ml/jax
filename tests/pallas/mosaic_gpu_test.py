@@ -5376,6 +5376,149 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     self.assertArraysEqual(result, x)
     self.assertIn("red.global", ptx())
 
+  @parameterized.named_parameters(
+      ("int32", jnp.int32, 3),
+      ("uint32", jnp.uint32, 3),
+      ("int64", jnp.int64, 3),
+      ("uint64", jnp.uint64, 3),
+      ("float32", jnp.float32, 2.5),
+  )
+  def test_atomic_fetch_add_gmem(self, dtype, inc_val):
+    if dtype in (jnp.int64, jnp.uint64) and not config.enable_x64.value:
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+    num_blocks, num_iters = 4, 2
+
+    @jax.jit
+    def run():
+      counter = jax.new_ref(
+          jnp.asarray(10, dtype=dtype), memory_space=plgpu.GMEM
+      )
+
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct((num_blocks, 4, num_iters), dtype),
+          grid=(num_blocks,),
+          grid_names=("x",),
+      )
+      def kernel(out_ref):
+        blk = lax.axis_index("x")
+
+        @plgpu.warp_map
+        def _(warp):
+          def step(i, _):
+            out_ref[blk, warp, i] = plgpu.atomic_fetch_add(counter, inc_val)
+
+          lax.fori_loop(0, num_iters, step, None)
+
+      return kernel(), counter[...]
+
+    olds, final = run()
+    n = num_blocks * 4 * num_iters
+    np.testing.assert_array_equal(
+        final, np.asarray(10 + n * inc_val, dtype=dtype)
+    )
+    np.testing.assert_array_equal(
+        np.sort(olds.ravel()),
+        np.asarray([10 + i * inc_val for i in range(n)], dtype=dtype),
+    )
+
+  def test_atomic_fetch_add_smem(self):
+    def body(old_ref, final_ref, smem_counter):
+      smem_counter[...] = jnp.int32(0)
+
+      @plgpu.warp_map
+      def _(warp):
+        old_ref[warp] = plgpu.atomic_fetch_add(smem_counter, jnp.int32(1))
+
+      final_ref[...] = smem_counter[...]
+
+    olds, final = self.kernel(
+        body,
+        out_type=(
+            jax.ShapeDtypeStruct((4,), jnp.int32),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        ),
+        scratch_types=[plgpu.SMEM((), jnp.int32)],
+    )()
+    np.testing.assert_array_equal(final, np.int32(4))
+    np.testing.assert_array_equal(np.sort(olds), np.arange(4, dtype=np.int32))
+
+  def test_atomic_fetch_add_warp_to_warpgroup_broadcast(self):
+    num_blocks, num_wgs, num_iters = 4, 2, 3
+
+    @jax.jit
+    def run():
+      counter = jax.new_ref(jnp.int32(10), memory_space=plgpu.GMEM)
+
+      @self.kernel(
+          out_type=jax.ShapeDtypeStruct(
+              (num_blocks * num_wgs, num_iters, 128), jnp.int32
+          ),
+          grid=(num_blocks,),
+          grid_names=("x",),
+          num_threads=num_wgs,
+          thread_name="wg",
+          scratch_types=[plgpu.SMEM((num_wgs,), jnp.int32)],
+      )
+      def kernel(out_ref, slot_smem):
+        wg = lax.axis_index("wg")
+        global_wg = lax.axis_index("x") * num_wgs + wg
+
+        def step(i, _):
+          @plgpu.warp_map
+          def _(warp):
+            @pl.when(warp == 0)
+            def _():
+              slot_smem[wg] = plgpu.atomic_fetch_add(counter, 3)
+
+          out_ref[global_wg, i] = jnp.broadcast_to(slot_smem[wg], (128,))
+
+        lax.fori_loop(0, num_iters, step, None)
+
+      return kernel(), counter[...]
+
+    olds, final = run()
+    n = num_blocks * num_wgs * num_iters
+    np.testing.assert_array_equal(final, jnp.int32(10 + 3 * n))
+    np.testing.assert_array_equal(
+        olds, np.broadcast_to(olds[..., :1], olds.shape)
+    )
+    np.testing.assert_array_equal(
+        np.sort(olds[:, :, 0].ravel()),
+        np.arange(10, 10 + 3 * n, 3, dtype=np.int32),
+    )
+
+  def test_atomic_fetch_add_outside_warp_mesh_raises(self):
+    def body(out_ref):
+      plgpu.atomic_fetch_add(out_ref, 1)
+
+    with self.assertRaises(NotImplementedError):
+      self.kernel(body, out_type=jax.ShapeDtypeStruct((), jnp.int32))()
+
+  def test_atomic_fetch_add_non_scalar_raises(self):
+    def body(out_ref):
+      plgpu.warp_map(lambda _: plgpu.atomic_fetch_add(out_ref, 1))
+
+    with self.assertRaisesRegex(NotImplementedError, "only supports scalar"):
+      self.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.int32))()
+
+  def test_atomic_fetch_add_cluster_smem_raises(self):
+    def body(out_ref, smem):
+      del out_ref
+      plgpu.warp_map(
+          lambda _: plgpu.atomic_fetch_add(plgpu.cluster_ref(smem, {"c": 0}), 1)
+      )
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "Cluster SMEM references are not supported"
+    ):
+      self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((), jnp.int32),
+          cluster=(2,),
+          cluster_names=("c",),
+          scratch_types=[plgpu.SMEM((), jnp.int32)],
+      )()
+
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_griddepcontrol(self):
     @jax.jit
