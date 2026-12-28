@@ -434,7 +434,19 @@ def celu(x: ArrayLike, alpha: ArrayLike = 1.0) -> Array:
   Returns:
     An array.
   """
-  return jnp.maximum(x, 0.0) + alpha * jnp.expm1(jnp.minimum(x, 0.0) / alpha)
+  # For x < 0, alpha * expm1(x / alpha) -> -alpha as alpha -> 0+, so near
+  # alpha == 0 celu behaves like relu(x) - alpha * (x < 0). The formula itself
+  # divides 0 by 0 at alpha == 0, so use that limit there: it gives the right
+  # value and gradients with respect to both x and alpha. The other branch
+  # divides by a nonzero alpha, so that its unused gradient is not NaN either.
+  x_arr = numpy_util.ensure_arraylike("celu", x)
+  safe_alpha = jnp.where(alpha == 0, 1, alpha)
+  return jnp.where(
+      alpha == 0,
+      relu(x_arr) - jnp.where(x_arr < 0, alpha, 0.0),
+      jnp.maximum(x_arr, 0.0)
+      + alpha * jnp.expm1(jnp.minimum(x_arr, 0.0) / safe_alpha),
+  )
 
 @api.jit
 def selu(x: ArrayLike) -> Array:

@@ -774,6 +774,51 @@ class NNFunctionsTest(jtu.JaxTestCase):
     val = nn.elu(1e4)
     self.assertAllClose(val, 1e4, check_dtypes=False)
 
+  def testCeluAlphaZero(self):
+    # https://github.com/jax-ml/jax/issues/43782
+    x = jnp.array([-2.0, -0.5, 0.0, 0.5, 2.0])
+    self.assertAllClose(nn.celu(x, alpha=0.0), nn.relu(x))
+    alpha = jnp.array([0.0, 1.0, 0.0, 2.0, 0.0])
+    self.assertAllClose(
+        nn.celu(x, alpha=alpha),
+        jnp.array([0.0, jnp.expm1(-0.5), 0.0, 0.5, 2.0]))
+
+    # At alpha == 0 the gradients are the limits as alpha -> 0+:
+    # d/dx is 0 for x < 0 and 1 for x > 0, d/dalpha is -1 for x < 0 and 0 for
+    # x > 0.
+    x_nonzero = jnp.array([-2.0, -0.5, 0.5, 2.0])
+    zeros = jnp.zeros_like(x_nonzero)
+    grad_x = jax.vmap(jax.grad(nn.celu, argnums=0))(x_nonzero, zeros)
+    grad_alpha = jax.vmap(jax.grad(nn.celu, argnums=1))(x_nonzero, zeros)
+    self.assertAllClose(grad_x, jnp.array([0.0, 0.0, 1.0, 1.0]))
+    self.assertAllClose(grad_alpha, jnp.array([-1.0, -1.0, 0.0, 0.0]))
+
+  @jtu.sample_product(
+      alpha=[1.0, 1e-1, 1e-2, 1e-4, 1e-8, 1e-20, 1e-100, 0.0],
+      dtype=jtu.dtypes.floating,
+  )
+  def testCeluGradAsAlphaGoesToZero(self, alpha, dtype):
+    # The gradients with respect to x and alpha are finite and match the
+    # analytic derivatives as alpha shrinks, and their limits at alpha == 0.
+    # An alpha too small for dtype rounds to 0, which checks the limit.
+    x = np.array([-2.0, -0.5, -1e-3, 1e-3, 0.5, 2.0], dtype=dtype)
+    alpha = np.array(alpha, dtype=dtype)
+    one, zero = np.ones_like(x), np.zeros_like(x)
+    if alpha == 0:
+      expected_x = np.where(x > 0, one, zero)
+      expected_alpha = np.where(x > 0, zero, -one)
+    else:
+      z = np.minimum(x, 0) / alpha
+      expected_x = np.where(x > 0, one, np.exp(z))
+      expected_alpha = np.where(x > 0, zero, np.expm1(z) - z * np.exp(z))
+    grad_x = jax.vmap(jax.grad(nn.celu, argnums=0), (0, None))(x, alpha)
+    grad_alpha = jax.vmap(jax.grad(nn.celu, argnums=1), (0, None))(x, alpha)
+    self.assertTrue(jnp.isfinite(grad_x).all())
+    self.assertTrue(jnp.isfinite(grad_alpha).all())
+    tol = {np.float64: 1e-12}
+    self.assertAllClose(grad_x, expected_x, atol=tol, rtol=tol)
+    self.assertAllClose(grad_alpha, expected_alpha, atol=tol, rtol=tol)
+
   def testGluValue(self):
     val = nn.glu(jnp.array([1.0, 0.0]), axis=0)
     self.assertAllClose(val, jnp.array([0.5]))
