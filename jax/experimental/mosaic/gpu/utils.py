@@ -2779,3 +2779,44 @@ def reduce_shape(
     else:
       res.append(dim)
   return tuple(res)
+
+
+def atomic_rmw(
+    ref: ir.Value,
+    value: ir.Value,
+    atomic: Literal["add", "max", "min", "and", "or", "xor"],
+    *,
+    is_signed: bool | None = None,
+) -> ir.Value:
+  """Relaxed atomic update of `ref` by each calling thread. Returns the old value."""
+  elem_ty = value.type
+  ref_ty = ir.MemRefType(ref.type)
+  if math.prod(ref_ty.shape) != 1 or ref_ty.element_type != elem_ty:
+    raise ValueError(f"Expected 1-element {elem_ty} memref, got {ref_ty}")
+  if isinstance(elem_ty, ir.F32Type) and atomic == "add":
+    op = "fadd"
+  elif isinstance(elem_ty, ir.IntegerType) and elem_ty.width in (32, 64):
+    if atomic in ("and", "or", "xor"):
+      op = f"_{atomic}"
+    elif atomic in ("min", "max"):
+      if is_signed is None:
+        raise ValueError(f"`is_signed` is required for integer {atomic} atomic")
+      op = atomic if is_signed else f"u{atomic}"
+    else:
+      op = atomic
+  else:
+    raise NotImplementedError(f"Unsupported scalar atomic: {atomic} on {elem_ty}")
+  base_ptr = memref_ptr(ref)
+  if not (is_smem := is_smem_ref(ref)):
+    if base_ptr.type.address_space == 0:
+      base_ptr = llvm.addrspacecast(llvm.PointerType.get(1), base_ptr)
+    elif base_ptr.type.address_space != 1:
+      raise ValueError(f"Unsupported address space: {base_ptr.type.address_space}")
+  return llvm.atomicrmw(
+      llvm.AtomicBinOp[op],
+      base_ptr,
+      value,
+      llvm.AtomicOrdering.monotonic,
+      syncscope="block" if is_smem else "device",
+      ignore_denormal_mode=(op == "fadd"),  # Avoids a CAS loop for f32 add.
+  )
