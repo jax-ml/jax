@@ -21,7 +21,6 @@ import warnings
 
 from absl.testing import absltest, parameterized
 from jax.jaxlib import _jax
-from jax.jaxlib import xla_client
 
 pytree = _jax.pytree
 
@@ -200,9 +199,6 @@ class PyTreeTest(parameterized.TestCase):
     self.assertEqual(c_tree2.unflatten(c_leafs), c)
     self.assertEqual(str(c_tree2), str(c_tree))
 
-    if xla_client._version < 528:
-      self.skipTest("Requires jaxlib_extension_version >= 528")
-
     leaf_td = registry.flatten(0)[1]
 
     # JSON-deserialized metadata arrives as a list rather than a tuple.
@@ -261,9 +257,6 @@ class PyTreeTest(parameterized.TestCase):
         )
 
   def testRegisteredNamedTupleAndEnableNamedTuple(self):
-    if xla_client._version < 528:
-      self.skipTest("Requires jaxlib_extension_version >= 528")
-
     RegisteredNT = collections.namedtuple("RegisteredNT", ["x", "meta"])
     enabled_reg = pytree.PyTreeRegistry(enable_namedtuple=True)
     disabled_reg = pytree.PyTreeRegistry(enable_namedtuple=False)
@@ -300,9 +293,6 @@ class PyTreeTest(parameterized.TestCase):
       self.assertEqual(restored.unflatten(leaves), nt)
 
   def testFromNodeDataValidation(self):
-    if xla_client._version < 528:
-      self.skipTest("Requires jaxlib_extension_version >= 528")
-
     class Unregistered:
       pass
 

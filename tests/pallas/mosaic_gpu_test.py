@@ -422,7 +422,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     if approx_math:
       with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as out:
         y = jax.block_until_ready(kernel(x))
-      self.assertIn("sqrt.approx.f32", out())
+      self.assertIn("sqrt.approx.ftz.f32", out())
     else:
       y = kernel(x)
     np.testing.assert_allclose(y, lax.sqrt(x), rtol=1e-5)

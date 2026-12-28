@@ -906,6 +906,72 @@ class ExtendedDTypeTest(jtu.JaxTestCase):
     x = jnp.ones((10,), dtype=jnp.float32)
     _ = train_step(w_float, x, True)  # don't crash
 
+  def test_primal_tangent_dtype_stop_gradient(self):
+    dt = dtypes.primal_tangent_dtype(jnp.int8, jnp.bfloat16)
+
+    @jax.custom_jvp
+    def to_pt(w):
+      return w.astype(jnp.int8).astype(dt)
+    def to_pt_jvp(primals, tangents):
+      (w,), (t,) = primals, tangents
+      return to_pt(w), t
+    to_pt.defjvp(to_pt_jvp)
+
+    @jax.custom_jvp
+    def from_pt(w_pt):
+      return w_pt.astype(jnp.int8).astype(jnp.bfloat16)
+    def from_pt_jvp(primals, tangents):
+      (w_pt,), (t,) = primals, tangents
+      return from_pt(w_pt), t
+    from_pt.defjvp(from_pt_jvp)
+
+    def loss(w):
+      w_pt = to_pt(w)
+      return jnp.sum(from_pt(w_pt) + 2 * from_pt(jax.lax.stop_gradient(w_pt)))
+
+    w = jnp.arange(1, 4, dtype=jnp.bfloat16)
+    ones = jnp.ones_like(w)
+    self.assertArraysEqual(jax.jit(jax.grad(loss))(w), ones)
+    self.assertArraysEqual(jax.jit(jax.grad(jax.jit(loss)))(w), ones)
+
+    def jvp_fn(w):
+      return jax.jvp(loss, (w,), (ones,))
+    _, y_dot = jax.jit(jvp_fn)(w)
+    self.assertArraysEqual(y_dot, jnp.bfloat16(3))
+
+  def test_stop_gradient_float0_extended_dtype(self):
+    dt = dtypes.primal_tangent_dtype(jnp.int8, dtypes.float0)
+
+    @jax.custom_gradient
+    def f(x):
+      def bwd(_):
+        return (jnp.ones_like(x),)
+      return (x, x.astype(jnp.int8).astype(dt)), bwd
+
+    @jax.jit
+    def g(x):
+      def loss(x):
+        y, q = f(x)
+        y_sg, q_sg = jax.lax.stop_gradient((y, q))
+        self.assertIs(type(y_sg), type(q_sg))
+        return jnp.sum(y)
+      return jax.grad(loss)(x)
+
+    x = jnp.arange(1., 4., dtype=jnp.float32)
+    self.assertArraysEqual(g(x), jnp.ones_like(x))
+
+  def test_stop_gradient_extended_dtype_key_and_no_tangent(self):
+    key = jax.random.key(0)
+    self.assertArraysEqual(
+        jax.random.key_data(jax.jit(jax.lax.stop_gradient)(key)),
+        jax.random.key_data(key),
+    )
+    self.assertEmpty(
+        jax.make_jaxpr(jax.lax.stop_gradient)(
+            jax.ShapeDtypeStruct((), core.bint(4))
+        ).eqns
+    )
+
   @parameterized.parameters(itertools.product([(), (2,), (3, 4)], repeat=2))
   def test_edtype_conversion(self, shape_prefix, shape_suffix):
     class scalar(dtypes.extended): ...

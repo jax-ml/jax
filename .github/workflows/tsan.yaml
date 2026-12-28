@@ -25,7 +25,7 @@ env:
 jobs:
   tsan:
     if: github.repository_owner == 'jax-ml'
-    runs-on: linux-x86-n4-64
+    runs-on: linux-x86-n4-16
     timeout-minutes: 240
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ml-build container (based on Ubuntu 22.04)

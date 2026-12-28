@@ -522,7 +522,7 @@ def _compute_newshape(arr: Array, newshape: DimSize | Shape) -> Shape:
   except TypeError:
     newshape = [newshape]
   else:
-    newshape: Sequence[DimSize]  # pyrefly: ignore[redefinition]
+    newshape: Sequence[DimSize]
   newshape = core.canonicalize_shape(newshape)
   neg1s = [i for i, d in enumerate(newshape) if type(d) is int and d == -1]
   if len(neg1s) > 1:

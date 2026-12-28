@@ -102,6 +102,7 @@ def linearize_subtrace_2(f: Callable, is_vjp: bool,
   out_tangents = tuple(t for t, nz in zip(out_tangents, nzs_out) if nz)
   out_tangents = map(partial(tangent_trace.to_jaxpr_tracer, source_info=source_info), out_tangents)
   jaxpr, consts = tangent_trace.to_jaxpr(out_tangents, debug_info.with_unknown_names(), source_info)
+  tangent_trace.invalidate()
   which_env = [(isinstance(c, pe.DynamicJaxprTracer) and
                 getattr(c._trace, 'tag', None) is tag) for c in consts]
   jaxpr = pe.move_envvars(jaxpr, tuple(which_env))
@@ -176,10 +177,11 @@ def _linearize_jaxpr(
   with core.set_current_trace(lin_trace, check_leaks=True):
     ans = core.eval_jaxpr(jaxpr, jaxpr.consts, *tracers)
     out_primals, out_tangents = unzip2(map(lin_trace.to_primal_tangent_pair, ans))
-    out_tangents = [instantiate_zeros(t) if inst else t
-                    for t, inst in zip(out_tangents, instantiate)]
     structured_residuals = lin_trace.structured_residuals
     del lin_trace, ans, new_arg, tracers
+  with core.set_current_trace(tangent_trace):
+    out_tangents = [instantiate_zeros(t) if inst else t
+                    for t, inst in zip(out_tangents, instantiate)]
 
   # pe._check_no_returned_refs(debug_info, out_tangents)
   nzs_out = [type(t) is not Zero for t in out_tangents]
@@ -1065,8 +1067,9 @@ def instantiate_zeros(tangent):
     if hasattr(tangent.aval, 'sharding'):
       # TODO(dougalm, yashkatariya): Delete this context manager once we figure
       # out how to ensure jaxpr arguments always have the context mesh.
-      ctx = (mesh_lib.use_abstract_mesh(tangent.aval.sharding.mesh)  # type: ignore
-             if isinstance(tangent.aval.sharding, NamedSharding)
+      s = tangent.aval.sharding  # type: ignore
+      ctx = (mesh_lib.use_abstract_mesh(s.mesh)  # type: ignore
+             if isinstance(s, NamedSharding) and not s.mesh.empty
              else contextlib.nullcontext())
       with ctx:
         return zeros_like_aval(tangent.aval)

@@ -70,11 +70,10 @@ nvidia-smi
 local_test_jobs="${JAXCI_LOCAL_TEST_JOBS:-8}"
 
 bazel_args=(
-  --config=ci_linux_x86_64_cuda
+  --config=ci_linux_x86_64_cuda13
   --config=ci_rbe_cache
   --config=hermetic_cuda_umd
   --repo_env=HERMETIC_PYTHON_VERSION="${hermetic_python_version}"
-  --repo_env=HERMETIC_CUDNN_VERSION=9.11.0
   --repo_env=HERMETIC_CUDA_UMD_VERSION=13.1.1
   --test_env=PORTSERVER_ADDRESS=@unittest-portserver
   --test_env=XLA_PYTHON_CLIENT_ALLOCATOR=platform

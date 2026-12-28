@@ -193,10 +193,10 @@ of `jax_enable_x64` for lowering and execution.
 ## Previous implementation and migration hints
 
 Before November 2026, all constants were inlined directly in the HLO code
-as `stablehlo.constant`
-operations. The disadvantages are listed [above](#lowering).
-This behavior can be recovered by setting
-`jax.config.embedded_constants_max_bytes = -1`.
+as `stablehlo.constant` operations. The disadvantages are listed
+[above](#lowering). This behavior can be recovered by setting
+`jax.config.update("jax_embedded_constants_max_bytes", -1)` (or setting the
+`JAX_EMBEDDED_CONSTANTS_MAX_BYTES=-1` environment variable).
 
 Using a positive value for `jax_embedded_constants_max_bytes` (default now is
 1024) can have visible effects
@@ -217,15 +217,24 @@ that all arguments have a consistent device assignment. The solution is to
 either not close over these constants or explicitly bring them to the host
 or reshard them with a compatible device assignment before closing over them.
 
-If you have code that does not executes the result of the lowering, but
+If you have code that does not execute the result of the lowering, but
 processes it and expects constants to be inlined in the HLO, you will have to
-set `mlir.LoweringParameters.hoist_constants_as_args=True` when you invoke
+set `mlir.LoweringParameters.hoist_constants_as_args=False` when you invoke
 the lowering.
 
 If your code depends on the compiler constant-folding some closed-over
 constants, you can adjust the `jax_embedded_constants_max_bytes`
 flag to a larger value via `jax.config.update("jax_embedded_constants_max_bytes", ...)`,
 or set it to `-1` to embed all constants.
+
+Because hoisted constants are uniquified by object `id` rather than by value,
+if a jitted function closes over two distinct array objects with equal values,
+they become separate executable arguments.
+Unlike embedded `stablehlo.constant` literals,
+XLA can no longer deduplicate them or merge downstream computations that depend
+on them, which can silently duplicate work. To avoid this, construct the array
+once and reuse the same object across calls, or set
+`jax_embedded_constants_max_bytes` appropriately so the array is embedded.
 
 To enforce that code does not close over large constants (or any constants at
 all), you can set `jax_allowed_constants_max_bytes` to an integer
@@ -236,4 +245,5 @@ limit will raise a `ValueError` indicating their size, the limit, and the source
 location where they were first used.
 
 As a last resort, you can recover the previous behavior of embedding all
-constants by setting `jax.config.embedded_constants_max_bytes = -1`.
+constants by setting `jax.config.update("jax_embedded_constants_max_bytes", -1)`
+(or the `JAX_EMBEDDED_CONSTANTS_MAX_BYTES=-1` environment variable).

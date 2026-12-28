@@ -268,6 +268,15 @@ def _flash_attention_bwd(
         "Program is being differentiated, but not all backward blocks are"
         " specified"
     )
+  assert (
+      block_sizes.block_q_major_dkv is not None
+      and block_sizes.block_k_major_dkv is not None
+      and block_sizes.block_k_dkv is not None
+      and block_sizes.block_q_dkv is not None
+      and block_sizes.block_q_dq is not None
+      and block_sizes.block_k_major_dq is not None
+      and block_sizes.block_k_dq is not None
+  )
 
   di = jnp.sum(
       o.astype(jnp.float32) * do.astype(jnp.float32), axis=-1
@@ -283,10 +292,10 @@ def _flash_attention_bwd(
       m,
       do,
       di,
-      block_q_major=block_sizes.block_q_major_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_k_major=block_sizes.block_k_major_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_k=block_sizes.block_k_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_q=block_sizes.block_q_dkv,  # pyrefly: ignore[bad-argument-type]
+      block_q_major=block_sizes.block_q_major_dkv,
+      block_k_major=block_sizes.block_k_major_dkv,
+      block_k=block_sizes.block_k_dkv,
+      block_q=block_sizes.block_q_dkv,
       sm_scale=sm_scale,
       causal=causal,
       mask_value=DEFAULT_MASK_VALUE,
@@ -303,9 +312,9 @@ def _flash_attention_bwd(
       m,
       do,
       di,
-      block_q_major=block_sizes.block_q_dq,  # pyrefly: ignore[bad-argument-type]
-      block_k_major=block_sizes.block_k_major_dq,  # pyrefly: ignore[bad-argument-type]
-      block_k=block_sizes.block_k_dq,  # pyrefly: ignore[bad-argument-type]
+      block_q_major=block_sizes.block_q_dq,
+      block_k_major=block_sizes.block_k_major_dq,
+      block_k=block_sizes.block_k_dq,
       sm_scale=sm_scale,
       causal=causal,
       mask_value=DEFAULT_MASK_VALUE,

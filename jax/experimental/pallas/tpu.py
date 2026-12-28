@@ -39,13 +39,6 @@ _deprecations = {
         " instead.",
         None,
     ),
-    # Finalized in JAX v0.12.0
-    # TODO(slebedev): remove these for JAX v0.13.0.
-    "HOST": (
-        "pltpu.HOST was deprecated in JAX v0.10.0, and removed in JAX v0.12.0."
-        " Use pl.HOST instead.",
-        None,
-    ),
 }
 
 if typing.TYPE_CHECKING:

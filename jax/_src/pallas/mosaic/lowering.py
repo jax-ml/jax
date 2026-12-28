@@ -15,7 +15,7 @@
 """Module for lowering JAX to Mosaic-compatible MLIR dialects."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Hashable, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 import contextlib
 import dataclasses
 import functools
@@ -40,6 +40,7 @@ from jax._src import pjit
 from jax._src import random as jax_random
 from jax._src import source_info_util
 from jax._src import state
+from jax._src import tpu_custom_call
 from jax._src import traceback_util
 from jax._src import tree_util
 from jax._src import util
@@ -53,7 +54,6 @@ from jax._src.lax import ann
 from jax._src.lax import control_flow
 from jax._src.lax import lax as lax_internal
 from jax._src.lax.control_flow import BranchesPlatforms
-from jax._src.lib import xla_version
 from jax._src.lib import jax_mlir_ext
 from jax._src.lib import xla_client
 from jax._src.lib.mlir import ir
@@ -102,6 +102,7 @@ TPUMemorySpace = (
 )
 VMEM = tpu_core.MemorySpace.VMEM
 SMEM = tpu_core.MemorySpace.SMEM
+HBM = tpu_core.MemorySpace.HBM
 HOST = jax_core.MemorySpace.Host
 SEMAPHORE = tpu_core.MemorySpace.SEMAPHORE
 ANY = pallas_core.MemorySpace.ANY
@@ -227,6 +228,7 @@ class LoweringContext:
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   core_axis_names: tuple[Hashable, ...] = ()
+  ir_version: int | None = None
 
   replace = dataclasses.replace
 
@@ -321,6 +323,7 @@ class PipelinedLoweringContext(LoweringContext):
       fuse_transposed_lhs_in_matmul: bool,
       lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
       dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+      ir_version: int | None = None,
   ):
     arg_block_shapes = [
         *mgm.scalar_prefetch_block_shapes,
@@ -354,6 +357,7 @@ class PipelinedLoweringContext(LoweringContext):
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
         core_axis_names=core_axis_names,
+        ir_version=ir_version,
     )
 
 
@@ -373,6 +377,7 @@ class UnpipelinedLoweringContext(LoweringContext):
       needs_layout_passes: bool = False,
       mesh_indices: Sequence[ir.Value] = (),
       fuse_transposed_lhs_in_matmul: bool = False,
+      ir_version: int | None = None,
   ):
     mesh_size = tuple(mesh_shape[i][1] for i in range(len(mesh_shape)))
     mesh_names = tuple(mesh_shape[i][0] for i in range(len(mesh_shape)))
@@ -404,6 +409,7 @@ class UnpipelinedLoweringContext(LoweringContext):
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=lowering_cache,
         core_axis_names=mesh_names,
+        ir_version=ir_version,
     )
 
 
@@ -423,6 +429,7 @@ class PallasLoweringCacheKey:
   block_shapes: tuple[tuple[int | pallas_core.Squeezed, ...] | None, ...]
   grid_arity: int
   forward_compatible: bool = False
+  ir_version: int | None = None
   needs_layout_passes: bool = False
   fuse_transposed_lhs_in_matmul: bool = False
   grid_sizes: tuple[int, ...] = ()
@@ -822,7 +829,6 @@ class MosaicGridMapping:
     )
     if dimension_semantics is None:
       dimension_semantics = ("arbitrary",) * len(user_grid)
-    # pyrefly: ignore[redefinition]
     dimension_semantics: tuple[str, ...] = tuple(
         _canonicalize_dimension_semantic(s) for s in dimension_semantics
     )
@@ -1201,6 +1207,7 @@ def lower_jaxpr_into_pipelined_module(
     )
 
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   sym_tab = ir.SymbolTable(module.operation)
 
   def ctx_factory(jaxpr_indices):
@@ -1214,6 +1221,7 @@ def lower_jaxpr_into_pipelined_module(
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
         dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1274,6 +1282,7 @@ def lower_jaxpr_into_pipelined_module(
             backend=backend,
             lowering_cache=cache,
             dynamic_shape_env=_mosaic_lowering_dynamic_shape_env,
+            ir_version=ir_version,
         )
       assert mlir_func.verify(), mlir_func
       block_shape = list(pallas_core._get_block_shape(bm.block_shape))
@@ -1506,12 +1515,41 @@ def _get_mesh_shape_and_semantics(
   return mesh_shape, dimension_semantics
 
 
+_ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES = frozenset({
+    (ANY, ANY),
+    (ANY, HBM),
+    (ANY, VMEM),
+    (ANY, SMEM),
+    (HBM, ANY),
+    (HBM, HBM),
+    (HBM, VMEM),
+    (HBM, SMEM),
+    (VMEM, VMEM),
+    (VMEM, ANY),
+    (SMEM, SMEM),
+    (SMEM, ANY),
+    (SEMAPHORE, SEMAPHORE),
+})
+
+
+def _has_unpadded_trivial_window(bm: pallas_core.BlockMapping) -> bool:
+  return (
+      bm.has_trivial_window()
+      and bm.block_aval.shape == bm.array_aval.shape
+      and not any(
+          isinstance(bd, pallas_core.Element) and bd.padding != (0, 0)
+          for bd in bm.block_shape
+      )
+  )
+
+
 def _match_emit_pipeline_eqn(
     jaxpr: jax_core.Jaxpr,
     *,
     num_inputs: int,
     num_scratch: int,
     pallas_mesh: pallas_core.Mesh,
+    input_output_aliases: Mapping[int, int],
 ) -> tuple[dict[str, Any], Any, pallas_core.GridMapping, list[jax_core.Var]]:
   if len(jaxpr.eqns) != 1 or jaxpr.eqns[0].primitive.name != "emit_pipeline":
     raise ValueError(
@@ -1569,14 +1607,22 @@ def _match_emit_pipeline_eqn(
     )
 
   io_invars = jaxpr.invars[grid_mapping.slice_block_ops]
-  scratch_invars = jaxpr.invars[grid_mapping.slice_scratch_ops]
+  scratch_invars = jaxpr.invars[-num_scratch:] if num_scratch else []
+  num_aliased = (
+      len(jaxpr.invars) - num_scratch - len(grid_mapping.block_mappings)
+  )
+  out_to_in = {o: i for i, o in input_output_aliases.items()}
+  aliased_in_idxs = [
+      out_to_in.get(grid_mapping.num_outputs + k, -1)
+      for k in range(max(num_aliased, 0))
+  ]
   refs, _ = tree_util.tracing_registry.flatten(
       params["refs_tree"].unflatten(prim_args.refs_flat),
       lambda x: isinstance(x, state.TransformedRef),
   )
   if (
-      len(jaxpr.invars)
-      != len(grid_mapping.block_mappings) + grid_mapping.num_scratch_operands
+      num_aliased < 0
+      or any(not 0 <= i < grid_mapping.num_inputs for i in aliased_in_idxs)
       or grid_mapping.num_inputs != num_inputs
       or tuple(refs) != tuple(io_invars)
   ):
@@ -1585,15 +1631,59 @@ def _match_emit_pipeline_eqn(
         " input/output Refs positionally without slicing, transforms, or"
         " omission when use_compiler_pipeline_emitter=True."
     )
-  for v in io_invars:
+  num_grid = len(grid_mapping.static_grid)
+  body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
+  body_in_vars = {
+      v: i
+      for i, v in enumerate(
+          body_jaxpr.invars[
+              2 * num_grid + 1 : 2 * num_grid + 1 + grid_mapping.num_inputs
+          ]
+      )
+  }
+  mutated_in_set = set(aliased_in_idxs) | {
+      body_in_vars[e.input]
+      for e in body_jaxpr.effects
+      if isinstance(e, (state.WriteEffect, state.AccumEffect))
+      and e.input in body_in_vars
+  }
+  for idx, (v, bm) in enumerate(zip(io_invars, grid_mapping.block_mappings)):
     ms = tpu_core.memory_space_to_tpu_memory_space(
         pallas_core.get_memory_space_aval(v.aval), tpu_core.CoreType.TC
     )
-    if ms not in (ANY, tpu_core.MemorySpace.HBM):
+    bm_ms = tpu_core.memory_space_to_tpu_memory_space(
+        bm.block_aval.memory_space or pallas_core.MemorySpace.DEFAULT,
+        tpu_core.CoreType.TC,
+    )
+    if (ms, bm_ms) not in _ALLOWED_COMPILER_PIPELINE_MEMORY_SPACES:
       raise ValueError(
-          "Expected kernel input/output Refs in HBM or ANY for"
-          f" use_compiler_pipeline_emitter, got {ms}."
+          "Unsupported kernel/BlockSpec memory space pair"
+          f" ({ms}, {bm_ms}) for use_compiler_pipeline_emitter."
       )
+    if idx in mutated_in_set and bm_ms not in (ANY, HBM, ms):
+      raise ValueError(
+          "Mutated input Refs with use_compiler_pipeline_emitter require a"
+          " BlockSpec in ANY, HBM, or a matching memory_space; got ref in"
+          f" {ms} with BlockSpec in {bm_ms}."
+      )
+    if (
+        idx in mutated_in_set
+        or bm_ms == SEMAPHORE
+        or (idx >= grid_mapping.num_inputs and ms == SMEM)
+    ) and not _has_unpadded_trivial_window(bm):
+      raise ValueError(
+          "Non-trivial or padded windows are not supported for mutated input"
+          " Refs, SEMAPHORE refs, or SMEM outputs with"
+          " use_compiler_pipeline_emitter."
+      )
+  if aliased_in_idxs:
+    grid_mapping = grid_mapping.replace(
+        block_mappings=(
+            *grid_mapping.block_mappings,
+            *(grid_mapping.block_mappings[i] for i in aliased_in_idxs),
+        ),
+        num_outputs=grid_mapping.num_outputs + len(aliased_in_idxs),
+    )
   if not set(prim_args.body_consts).issubset(scratch_invars):
     raise ValueError(
         "pltpu.emit_pipeline body may only close over top-level kernel"
@@ -1624,6 +1714,7 @@ def lower_emit_pipeline_into_pipelined_module(
     dynamic_shape_replacement_enabled: bool = False,
     num_inputs: int,
     num_scratch: int,
+    input_output_aliases: Mapping[int, int],
     fuse_transposed_lhs_in_matmul: bool = False,
 ) -> None:
   if pallas_mesh is None:
@@ -1645,15 +1736,19 @@ def lower_emit_pipeline_into_pipelined_module(
       num_inputs=num_inputs,
       num_scratch=num_scratch,
       pallas_mesh=pallas_mesh,
+      input_output_aliases=input_output_aliases,
   )
 
   num_grid = len(grid_mapping.static_grid)
   body_jaxpr: jax_core.Jaxpr = params["body_jaxpr"]
   io_vars = body_jaxpr.invars[2 * num_grid + 1 :]
-  assert len(io_vars) == len(grid_mapping.block_mappings)
+  num_aliased_outs = len(grid_mapping.block_mappings) - len(io_vars)
+  assert num_aliased_outs >= 0
 
   def new_body(*args):
-    io_args, scratch_args = split_list(args, [len(io_vars)])
+    io_args, _, scratch_args = split_list(
+        args, [len(io_vars), num_aliased_outs]
+    )
     scratch_by_invar = dict(zip(scratch_invars, scratch_args))
     consts = [scratch_by_invar[v] for v in prim_args.body_consts]
     idx = [primitives.program_id(i) for i in range(num_grid)]
@@ -1666,7 +1761,11 @@ def lower_emit_pipeline_into_pipelined_module(
         body_jaxpr, consts, *idx, local_idx, *sizes, *io_args
     )
 
-  in_avals = [*(v.aval for v in io_vars), *grid_mapping.scratch_avals]
+  in_avals = [
+      *(v.aval for v in io_vars),
+      *(bm.block_aval for bm in grid_mapping.block_mappings[len(io_vars) :]),
+      *grid_mapping.scratch_avals,
+  ]
   with grid_mapping.trace_env():
     pipelined_jaxpr, _ = pe.trace_to_jaxpr_nocache(
         new_body,
@@ -1719,6 +1818,7 @@ def lower_jaxpr_into_unpipelined_module(
     )
   sym_tab = ir.SymbolTable(module.operation)
   cache = lowering_context.module_context.pallas_lowering_cache
+  ir_version = tpu_custom_call.get_ir_version(lowering_context)
   mesh_shape, dimension_semantics = _get_mesh_shape_and_semantics(pallas_mesh)
   num_grid = len(mesh_shape)
   mesh_index_types = [jax_core.ShapedArray((), jnp.int32)] * len(mesh_shape)
@@ -1740,6 +1840,7 @@ def lower_jaxpr_into_unpipelined_module(
         mesh_indices=mesh_indices,
         fuse_transposed_lhs_in_matmul=fuse_transposed_lhs_in_matmul,
         lowering_cache=cache,
+        ir_version=ir_version,
     )
 
   with ir.InsertionPoint(module.body):
@@ -1820,6 +1921,7 @@ def lower_jaxpr_to_transform_func(
     dynamic_shape_replacement_fn: DynamicShapeReplacementFn,
     lowering_cache: dict[PallasLoweringCacheKey, func.FuncOp],
     dynamic_shape_env: LoweringDynamicShapeEnv | None = None,
+    ir_version: int | None = None,
 ) -> func.FuncOp:
   num_grid = len(mosaic_grid_mapping.grid_types)
   arg_types = [
@@ -1851,6 +1953,7 @@ def lower_jaxpr_to_transform_func(
         dynamic_shape_replacement_fn=dynamic_shape_replacement_fn,
         lowering_cache=lowering_cache,
         dynamic_shape_env=dynamic_shape_env,
+        ir_version=ir_version,
     )
     out = jaxpr_subcomp(lowering_context, jaxpr, *jaxpr_indices,
                         *scalar_prefetch)
@@ -2093,6 +2196,7 @@ def jaxpr_subcomp(
               block_shapes=block_shapes,
               grid_arity=grid_arity,
               forward_compatible=ctx.forward_compatible,
+              ir_version=ctx.ir_version,
               needs_layout_passes=ctx.needs_layout_passes,
               fuse_transposed_lhs_in_matmul=ctx.fuse_transposed_lhs_in_matmul,
               grid_sizes=ctx.grid_sizes,
@@ -2223,8 +2327,8 @@ def _get_lowering_rule(
   indexers_avals = tree_util.tree_unflatten(tree, ctx.avals_in[1:])
   # Call _load_lowering_rule (since it's more general)
   ref_aval, *_ = ctx.avals_in
-  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None, None))
-  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None, None))
+  args_flat, args_tree = tree_util.tree_flatten((ref, indexers, None))
+  avals_flat = tree_util.tree_leaves((ref_aval, indexers_avals, None))
   ctx = ctx.replace(
       avals_in=avals_flat,
       block_shapes=[ctx.block_shapes[0], *[None] * (len(avals_flat) - 1)],
@@ -2703,9 +2807,9 @@ def _canonicalize_transforms_to_indexer(
 
 
 @register_lowering_rule(primitives.load_p, ensure_mlir_values=False)
-def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree, **_):
-  ref, transforms, mask, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(ctx.avals_in)
+def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, mask = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -2812,10 +2916,8 @@ def _prng_key_load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree
   We store these scalars in a bundle type called KeyScalarBundle, which has
   special case handling for functions that consume the key such as set_seed.
   """
-  ref, transforms, _, _ = args_tree.unflatten(args_flat)
-  ref_aval, transforms_avals, _, _ = args_tree.unflatten(
-      ctx.avals_in
-  )
+  ref, transforms, _ = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, _ = args_tree.unflatten(ctx.avals_in)
   prev_transforms, idx = _canonicalize_transforms_to_indexer(
       ref_aval, transforms, transforms_avals
   )
@@ -2903,7 +3005,7 @@ def _maybe_cast_store_to_memref_type(
 
 @register_lowering_rule(primitives.swap_p, ensure_mlir_values=False)
 def _masked_swap_lowering_rule(
-    ctx: LoweringRuleContext, *args_flat, args_tree, **_
+    ctx: LoweringRuleContext, *args_flat, args_tree
 ):
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, val_aval, mask_aval = args_tree.unflatten(
@@ -3286,16 +3388,11 @@ def _parse_dot_precision_attr(
     case lax.Precision.HIGHEST | lax.DotAlgorithmPreset.BF16_BF16_F32_X6:
       attr = "#tpu.contract_precision<fp32>"
     case lax.DotAlgorithmPreset.BF16_BF16_F32_X9:
-      # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
-      if (
-          ctx.forward_compatible
-          or xla_version < 97
-          or not ctx.is_libtpu_at_least("0.0.55")
-      ):
+      # TODO(ivyzheng): Remove once the libtpu version is rolled up.
+      if ctx.forward_compatible or not ctx.is_libtpu_at_least("0.0.55"):
         raise NotImplementedError(
             "BF16_BF16_F32_X9 dot precision is not supported in"
-            " forward-compatible mode and requires a newer jaxlib"
-            f" (xla_version >= 97, got {xla_version}) and libtpu >= 0.0.55."
+            " forward-compatible mode and requires libtpu >= 0.0.55."
         )
       attr = "#tpu.contract_precision<bf16x9>"
     case _:
@@ -4034,14 +4131,9 @@ def _reduce_index_helper(
     raise NotImplementedError("Only single axis reduction supported")
 
   axis = axes[0]
-  # Mosaic natively supports 1D inputs to tpu.reduce_index since XLA version
-  # 89. Older versions (and the forward compatible serialization format, which
-  # drops the reduced dimension) require reshaping the input to 2D first.
-  supports_1d = (
-      xla_version >= 89
-      and ctx.is_libtpu_at_least("0.0.54")
-      and not ctx.forward_compatible
-  )
+  # Older libtpu versions (and the forward compatible serialization format,
+  # which drops the reduced dimension) require reshaping 1D inputs to 2D first.
+  supports_1d = ctx.is_libtpu_at_least("0.0.54") and not ctx.forward_compatible
   is_1d = len(x_aval.shape) == 1
   reshape_1d = is_1d and not supports_1d
   if reshape_1d:
@@ -4100,8 +4192,9 @@ def _top_k_impl(operand, *, k: int, axis: int = -1, carried_idx=None):
   # Note: This iterative argmax implementation assumes the input has at least k
   # values distinct from -inf. If the input contains fewer than k values
   # distinct from -inf, all remaining elements will be tied at -inf after
-  # masking, which may cause repeated indices in the output. We keep this
-  # behavior to avoid adding expensive defensive masking logic.
+  # masking, which may cause repeated indices in the output. NaN handling is
+  # also unspecified in Pallas top_k. We keep this behavior to avoid adding
+  # expensive defensive masking logic.
   axis = axis % operand.ndim
   index_dtype = jnp.int16 if operand.dtype == jnp.bfloat16 else jnp.int32
   iota = lax.broadcasted_iota(index_dtype, operand.shape, axis)
@@ -4151,6 +4244,26 @@ def _top_k_lowering_rule(
     raise NotImplementedError(
         "is_stable=True is not supported in Pallas top_k. For efficiency, only"
         " is_stable=False is supported"
+    )
+
+  ir_version = ctx.lowering_context.ir_version
+  if (
+      hasattr(tpu, "top_k")
+      and (ir_version is None or ir_version >= 24)
+      and k >= 1
+  ):
+    x_val = _ensure_mlir_value(x, ctx.avals_in[0])
+    val_aval, idx_aval = ctx.avals_out
+    axis_norm = axis % len(ctx.avals_in[0].shape)
+    return list(
+        tpu.top_k(
+            ctx.aval_to_ir_type(val_aval),
+            ctx.aval_to_ir_type(idx_aval),
+            x_val,
+            axis=axis_norm,
+            largest=True,
+            is_stable=False,
+        )
     )
 
   return lower_fun(_top_k_impl)(ctx, x, k=k, axis=axis)
@@ -5004,9 +5117,8 @@ def _lower_jaxpr_to_for_loop(ctx: LoweringRuleContext,
     has_static_remainder = False
     has_dynamic_remainder = False
   elif is_static_steps:
-    num_steps_int = cast(int, num_steps)
-    main_steps = num_steps_int // unroll
-    remainder = num_steps_int % unroll
+    main_steps = num_steps // unroll
+    remainder = num_steps % unroll
 
     main_range = main_steps * unroll
     main_ubd = arith.addi(
@@ -5422,6 +5534,93 @@ def _roll_lowering_rule(
       stride=stride,
       stride_dimension=stride_axis,
   )
+
+
+@register_lowering_rule(lax.rev_p)
+def _rev_lowering_rule(ctx: LoweringRuleContext, x, *, dimensions):
+  x_aval, = ctx.avals_in
+  shape = x_aval.shape
+  dims = tuple(axis for axis in dimensions if shape[axis] > 1)
+  if not dims:
+    return x
+
+  def _rev(val):
+    rank = val.ndim
+    for axis in dims:
+      if axis < rank - 2:
+        parts = lax.split(val, (1,) * shape[axis], axis)[::-1]
+        val = lax.concatenate(parts, axis)
+    minor_dims = tuple(axis for axis in dims if axis >= rank - 2)
+    if not minor_dims:
+      return val
+
+    is_bool = val.dtype == jnp.bool_
+    bitwidth = 32 if is_bool else dtypes.itemsize_bits(val.dtype)
+    if bitwidth not in (8, 16, 32):
+      raise NotImplementedError(
+          "lax.rev on Mosaic TPU only supports bool and 8-, 16-, or 32-bit"
+          f" types, got {val.dtype}")
+    info = tpu_info.get_tpu_info()
+    tpu_gen, lanes = info.generation, info.num_lanes
+    lane_min_gen = (
+        6 if bitwidth == 16 else (5 if rank == 1 and bitwidth == 8 else 4))
+    sublane_min_gen = 5 if bitwidth == 32 else 6
+    min_gen = max(
+        lane_min_gen if axis == rank - 1 else sublane_min_gen
+        for axis in minor_dims)
+    if tpu_gen < min_gen:
+      raise NotImplementedError(
+          f"lax.rev of {val.dtype}{list(shape)} along dimensions={dimensions}"
+          f" requires TPU v{min_gen}+, got TPU v{tpu_gen}")
+    idx_dtype = {8: jnp.uint8, 16: jnp.uint16, 32: jnp.uint32}[bitwidth]
+    sub_tile = info.num_sublanes * (32 // bitwidth)
+
+    def rev_minor(arr, axis):
+      axis_size = arr.shape[axis]
+      tile = lanes if axis == arr.ndim - 1 else sub_tile
+      # arith.xori lowers natively for i8/i16/i32; arith.subi needs i16/i32.
+      fits_tile = axis_size <= tile and (
+          bitwidth != 8 or axis_size & (axis_size - 1) == 0)
+      chunk_size = axis_size if fits_tile else tile
+      idx = lax.broadcasted_iota(
+          idx_dtype, (*arr.shape[:axis], chunk_size, *arr.shape[axis + 1:]),
+          axis)
+      last = idx_dtype(chunk_size - 1)
+      rev_idx = (
+          last - idx if chunk_size & (chunk_size - 1)
+          else lax.bitwise_xor(idx, last))[..., None]
+      batch = tuple(i for i in range(arr.ndim) if i != axis)
+      dnums = lax.GatherDimensionNumbers((), (axis,), (axis,), batch, batch)
+      rem = axis_size % chunk_size
+      sizes = (
+          *[chunk_size] * (axis_size // chunk_size), *([rem] if rem else []))
+      chunks = [lax.gather(chunk, rev_idx, dnums, (1,) * arr.ndim)
+                for chunk in lax.split(arr, sizes, axis)]
+      if not rem:
+        return lax.concatenate(chunks[::-1], axis)
+      else:
+        # Reversed tail sits in `[chunk_size - rem, chunk_size)`; roll to 0.
+        arr = lax.concatenate([*chunks[-2::-1], chunks[-1]], axis)
+        arr = tpu_primitives.roll(arr, jnp.int32(rem), axis)
+        return lax.slice_in_dim(arr, 0, axis_size, axis=axis)
+
+    if is_bool:
+      val = val.astype(jnp.int32)
+    if rank == 1:
+      axis_size, = shape
+      if axis_size > lanes and tpu_gen >= sublane_min_gen:
+        if pad := (-axis_size) % lanes:
+          val = lax.concatenate([val[:pad], val], 0)
+        folded = rev_minor(rev_minor(val.reshape(-1, lanes), 0), 1)
+        val = folded.reshape(-1)[:axis_size]
+      else:
+        val = rev_minor(val.reshape(1, axis_size), 1).reshape(axis_size)
+    else:
+      for axis in minor_dims:
+        val = rev_minor(val, axis)
+    return val.astype(jnp.bool_) if is_bool else val
+
+  return lower_fun(_rev)(ctx, x)
 
 
 @register_lowering_rule(lax.slice_p, kernel_types=[*tpu_core.CoreType])

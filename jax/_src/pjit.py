@@ -22,7 +22,7 @@ import inspect
 import logging
 import math
 import weakref
-from typing import NamedTuple, Any
+from typing import NamedTuple, Any, Concatenate, overload
 import warnings
 
 import numpy as np
@@ -691,7 +691,7 @@ def _infer_input_type(fun: Callable, dbg_fn: Callable[[], core.DebugInfo],
   return tuple(avals)
 
 
-class JitWrapped(stages.Wrapped):
+class JitWrapped[**P, R](stages.Wrapped[P, R]):
 
   def eval_shape(self, *args, **kwargs):
     """See ``jax.eval_shape``."""
@@ -700,12 +700,32 @@ class JitWrapped(stages.Wrapped):
   def trace(self, *args, **kwargs) -> stages.Traced:
     raise NotImplementedError
 
+  @overload
+  def __get__(
+      self, instance: None, owner: type | None = None
+  ) -> JitWrapped[P, R]: ...
+
+  @overload
+  def __get__[**P2](
+      self: JitWrapped[Concatenate[Any, P2], R],
+      instance: object,
+      owner: type | None = None,
+  ) -> Callable[P2, R]: ...
+
+  @overload
+  def __get__(
+      self, instance: object, owner: type | None = None
+  ) -> Callable[..., R]: ...
+
+  def __get__(self, instance: object | None, owner: type | None = None):
+    raise NotImplementedError
+
 
 # in_shardings and out_shardings can't be None as the default value
 # because `None` means that the input is fully replicated.
 @partial(api_boundary, repro_api_name="pjit.pjit")
-def pjit(
-    fun: Callable,
+def pjit[**P, R](
+    fun: Callable[P, R],
     in_shardings: Any = UNSPECIFIED,
     out_shardings: Any = UNSPECIFIED,
     static_argnums: int | Sequence[int] | None = None,
@@ -717,7 +737,7 @@ def pjit(
     backend: str | None = None,
     inline: bool = False,
     compiler_options: dict[str, Any] | None = None,
-) -> JitWrapped:
+) -> JitWrapped[P, R]:
   """`jax.experimental.pjit.pjit` has been deprecated. Please use `jax.jit`."""
   return make_jit(
       fun, in_shardings=in_shardings, out_shardings=out_shardings,
@@ -1647,6 +1667,15 @@ def _pjit_jvp(primals_in, tangents_in,
 ad.primitive_jvps[jit_p] = _pjit_jvp
 
 
+def _clear_forwarded_donations(donated, num_consts, in_fwd_res, in_fwd_sres=()):
+  if not any(donated):
+    return donated
+  saved = {i - num_consts for i in in_fwd_res
+           if i is not None and i >= num_consts}
+  saved.update(i for i in in_fwd_sres if i is not None)
+  return tuple(d and i not in saved for i, d in enumerate(donated))
+
+
 def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings,
                     in_layouts, out_layouts, donated_invars, ctx_mesh, name,
                     keep_unused, inline, compiler_options_kvs):
@@ -1670,8 +1699,11 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
   in_fwd_primal, in_fwd_ures, in_fwd_sres = \
       split_list(in_fwd, [len(primal_out_avals), len(ures_out_avals)])
   assert all(f is None for f in in_fwd_ures)
+  fwd_donated_invars = _clear_forwarded_donations(
+      donated_invars, len(jaxpr.consts), in_fwd_res, in_fwd_sres)
   in_fwd = [
-      fwd if isinstance(os, UnspecifiedValue) and ol is None else None
+      fwd if (fwd is not None and isinstance(os, UnspecifiedValue)
+              and ol is None and not fwd_donated_invars[fwd]) else None
       for os, ol, fwd in zip(out_shardings, out_layouts, in_fwd_primal)
   ] + in_fwd_ures + in_fwd_sres
   del in_fwd_primal, in_fwd_ures, in_fwd_sres
@@ -1728,7 +1760,7 @@ def _pjit_linearize(is_vjp, nzs, *primals_in, jaxpr, in_shardings, out_shardings
                    out_shardings=primal_out_shardings,
                    in_layouts=in_layouts,
                    out_layouts=primal_out_layouts,
-                   donated_invars=donated_invars,
+                   donated_invars=fwd_donated_invars,
                    ctx_mesh=ctx_mesh,
                    name=name,
                    keep_unused=keep_unused,
@@ -1802,8 +1834,11 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
   in_fwd: list[int | None] = pe._jaxpr_forwarding(known_jaxpr)
   in_fwd_primal, in_fwd_res_ = split_list(in_fwd, [num_out_primals])
   assert all(f is None for f in in_fwd_res_)
+  known_donated_invars = _clear_forwarded_donations(
+      keep_where(donated_invars, known_ins), len(jaxpr.consts), in_fwd_res)
   in_fwd = [
-      fwd if isinstance(os, UnspecifiedValue) and ol is None else None
+      fwd if (fwd is not None and isinstance(os, UnspecifiedValue)
+              and ol is None and not known_donated_invars[fwd]) else None
       for os, ol, fwd in zip(
           keep_where(out_shardings, known_outs),
           keep_where(out_layouts, known_outs), in_fwd_primal)
@@ -1835,7 +1870,7 @@ def _pjit_partial_eval(trace: pe.JaxprTrace,
       out_shardings=known_out_shardings,
       in_layouts=keep_where(in_layouts, known_ins),
       out_layouts=known_out_layouts,
-      donated_invars=keep_where(donated_invars, known_ins),
+      donated_invars=known_donated_invars,
       ctx_mesh=ctx_mesh,
       name=name, keep_unused=keep_unused, inline=inline,
       compiler_options_kvs=compiler_options_kvs)
@@ -2009,18 +2044,20 @@ def _pjit_transpose_fancy(
 
 @weakref_lru_cache
 def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs):
-  cell = lambda: None
+  out_tree: PyTreeDef | None = None
   def transposed(*in_flat):
+    nonlocal out_tree
     primals_ctrefs, cts_in = tree_unflatten(in_tree, in_flat)
     args = ad.unproject_accums(specs, primals_ctrefs)
     logs = ad.backward_pass3(jaxpr, False, jaxpr.consts, args, cts_in)
     cts_out = [x.freeze() if isinstance(x, ad.ValAccum) else None for x in args]
-    outs, cell.out_tree = tree_flatten((cts_out, logs))  # pyrefly: ignore[missing-attribute]
+    outs, out_tree = tree_flatten((cts_out, logs))
     return outs
   dbg = jaxpr.debug_info.with_unknown_names()
   trans_jaxpr, _ = pe.trace_to_jaxpr(
       transposed, ft.flatten_args(*in_avals), dbg)
-  return trans_jaxpr, cell.out_tree  # pyrefly: ignore[missing-attribute]
+  assert out_tree is not None
+  return trans_jaxpr, out_tree
 ad.fancy_transposes[jit_p] = _pjit_transpose_fancy
 
 def _dce_jaxpr_pjit(

@@ -15,19 +15,13 @@
 """Tests for the config state backing per-execution options."""
 
 from concurrent import futures
-import unittest
 
 from absl.testing import absltest
 
 import jax
 from jax._src import execution_options
-from jax._src.lib import jaxlib_extension_version
 
 
-@unittest.skipIf(
-    jaxlib_extension_version < 533,
-    "Requires jaxlib_extension_version >= 533",
-)
 class ExecutionOptionsTest(absltest.TestCase):
 
   def test_nested_context_restores_state(self):

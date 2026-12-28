@@ -68,7 +68,7 @@ absl::StatusOr<ThunkSequence> LowerThunkyModuleToThunkSequence(
     absl::Span<const BufferAllocation::Slice> scratch_slices,
     absl::FunctionRef<Thunk::ThunkInfo()> make_thunk_info,
     const se::GpuComputeCapability& gpu_compute_capability =
-        se::CudaComputeCapability{9, 0}) {
+        se::GpuComputeCapability(se::CudaComputeCapability{9, 0})) {
   ABSL_ASSIGN_OR_RETURN(GpuExecutableProto gpu_proto,
                         LowerThunkyModuleToGpuExecutableProto(module));
   return LowerGpuExecutableProtoToThunkSequence(gpu_proto, input_slices,
@@ -726,11 +726,12 @@ TEST_F(MlirToThunksTest, RebasesRngGetAndUpdateStateThunkSlice) {
       BufferAllocation::Slice(&physical_allocs[1], /*offset=*/32, /*size=*/32),
   };
 
-  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks,
-                       LowerGpuExecutableProtoToThunkSequence(
-                           gpu_proto, input_slices, /*scratch_slices=*/{},
-                           []() { return Thunk::ThunkInfo{}; },
-                           se::CudaComputeCapability{9, 0}));
+  ASSERT_OK_AND_ASSIGN(
+      ThunkSequence thunks,
+      LowerGpuExecutableProtoToThunkSequence(
+          gpu_proto, input_slices, /*scratch_slices=*/{},
+          []() { return Thunk::ThunkInfo{}; },
+          se::GpuComputeCapability(se::CudaComputeCapability{9, 0})));
   ASSERT_EQ(thunks.size(), 1);
   const auto* rng_thunk =
       dynamic_cast<const RngGetAndUpdateStateThunk*>(thunks[0].get());

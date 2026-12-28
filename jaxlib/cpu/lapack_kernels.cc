@@ -48,8 +48,6 @@ XLA_FFI_REGISTER_ENUM_ATTR_DECODING(jax::schur::Sort);
 
 namespace jax {
 
-bool lapack_kernels_initialized = false;
-
 template <typename T>
 inline T CastNoOverflow(int64_t value, std::string_view source = __FILE__) {
   auto result = MaybeCastNoOverflow<T>(value, source);
@@ -137,11 +135,10 @@ ffi::Error TriMatrixEquationSolver<dtype, IntType>::Kernel(
         auto* local_y_out_data = y_out_data + i * y_out_step;
         const auto* local_x_data = x_data + i * x_step;
         for (int64_t j = 0; j < count; ++j) {
-          CallLapackFn(TriMatrixEquationSolver<dtype, IntType>::fn, &side_v,
-                       &uplo_v, &trans_x_v, &diag_v, &y_rows_v, &y_cols_v,
-                       &alpha,
-                       const_cast<ffi::NativeType<dtype>*>(local_x_data),
-                       &x_leading_dim_v, local_y_out_data, &y_leading_dim_v);
+          LapackFn<TriMatrixEquationSolver<dtype, IntType>>::Call(
+              &side_v, &uplo_v, &trans_x_v, &diag_v, &y_rows_v, &y_cols_v,
+              &alpha, const_cast<ffi::NativeType<dtype>*>(local_x_data),
+              &x_leading_dim_v, local_y_out_data, &y_leading_dim_v);
           local_y_out_data += y_out_step;
           local_x_data += x_step;
         }
@@ -154,21 +151,13 @@ ffi::Error TriMatrixEquationSolverKernel(
     ffi::ResultBuffer<dtype> y_out, MatrixParams::Side side,
     MatrixParams::UpLo uplo, MatrixParams::Transpose trans_x,
     MatrixParams::Diag diag) {
-  if (TriMatrixEquationSolver<dtype, int64_t>::fn != nullptr) {
-    return TriMatrixEquationSolver<dtype, int64_t>::Kernel(
-        thread_pool, x, y, y_out, side, uplo, trans_x, diag);
-  }
-  return TriMatrixEquationSolver<dtype, int32_t>::Kernel(
+  return TriMatrixEquationSolver<dtype, int64_t>::Kernel(
       thread_pool, x, y, y_out, side, uplo, trans_x, diag);
 }
 
-template struct TriMatrixEquationSolver<ffi::DataType::F32, int32_t>;
 template struct TriMatrixEquationSolver<ffi::DataType::F32, int64_t>;
-template struct TriMatrixEquationSolver<ffi::DataType::F64, int32_t>;
 template struct TriMatrixEquationSolver<ffi::DataType::F64, int64_t>;
-template struct TriMatrixEquationSolver<ffi::DataType::C64, int32_t>;
 template struct TriMatrixEquationSolver<ffi::DataType::C64, int64_t>;
-template struct TriMatrixEquationSolver<ffi::DataType::C128, int32_t>;
 template struct TriMatrixEquationSolver<ffi::DataType::C128, int64_t>;
 
 //== LU Decomposition ==//
@@ -213,13 +202,13 @@ ffi::Error LuDecomposition<dtype, IntType>::Kernel(
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
           if constexpr (std::is_same_v<IntType, int32_t>) {
-            CallLapackFn(LuDecomposition<dtype, IntType>::fn, &x_rows_v,
-                         &x_cols_v, local_x_out_data, &x_leading_dim_v,
-                         local_ipiv_data, &info_v);
+            LapackFn<LuDecomposition<dtype, IntType>>::Call(
+                &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                local_ipiv_data, &info_v);
           } else {
-            CallLapackFn(LuDecomposition<dtype, IntType>::fn, &x_rows_v,
-                         &x_cols_v, local_x_out_data, &x_leading_dim_v,
-                         ipiv_tmp.get(), &info_v);
+            LapackFn<LuDecomposition<dtype, IntType>>::Call(
+                &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                ipiv_tmp.get(), &info_v);
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(ipiv_tmp.get(),
                                                 ipiv_step * sizeof(IntType));
             for (int64_t k = 0; k < ipiv_step; ++k) {
@@ -250,21 +239,13 @@ ffi::Error LuDecompositionKernel(ffi::ThreadPool thread_pool,
                                  ffi::ResultBuffer<dtype> x_out,
                                  ffi::ResultBuffer<LapackIntDtype> ipiv,
                                  ffi::ResultBuffer<LapackIntDtype> info) {
-  if (LuDecomposition<dtype, int64_t>::fn != nullptr) {
-    return LuDecomposition<dtype, int64_t>::Kernel(thread_pool, x, x_out, ipiv,
-                                                   info);
-  }
-  return LuDecomposition<dtype, int32_t>::Kernel(thread_pool, x, x_out, ipiv,
+  return LuDecomposition<dtype, int64_t>::Kernel(thread_pool, x, x_out, ipiv,
                                                  info);
 }
 
-template struct LuDecomposition<ffi::DataType::F32, int32_t>;
 template struct LuDecomposition<ffi::DataType::F32, int64_t>;
-template struct LuDecomposition<ffi::DataType::F64, int32_t>;
 template struct LuDecomposition<ffi::DataType::F64, int64_t>;
-template struct LuDecomposition<ffi::DataType::C64, int32_t>;
 template struct LuDecomposition<ffi::DataType::C64, int64_t>;
-template struct LuDecomposition<ffi::DataType::C128, int32_t>;
 template struct LuDecomposition<ffi::DataType::C128, int64_t>;
 
 //== QR Factorization ==//
@@ -309,10 +290,9 @@ ffi::Error QrFactorization<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info;
-          CallLapackFn(QrFactorization<dtype, IntType>::fn, &x_rows_v,
-                       &x_cols_v, local_x_out_data, &x_leading_dim_v,
-                       local_tau_data, work_data.get(), &workspace_dim_v,
-                       &info);
+          LapackFn<QrFactorization<dtype, IntType>>::Call(
+              &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+              local_tau_data, work_data.get(), &workspace_dim_v, &info);
           using T = ffi::NativeType<dtype>;
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(local_x_out_data,
                                               x_rows * x_cols * sizeof(T));
@@ -329,10 +309,7 @@ ffi::Error QrFactorizationKernel(ffi::ThreadPool thread_pool,
                                  ffi::Buffer<dtype> x,
                                  ffi::ResultBuffer<dtype> x_out,
                                  ffi::ResultBuffer<dtype> tau) {
-  if (QrFactorization<dtype, int64_t>::fn != nullptr) {
-    return QrFactorization<dtype, int64_t>::Kernel(thread_pool, x, x_out, tau);
-  }
-  return QrFactorization<dtype, int32_t>::Kernel(thread_pool, x, x_out, tau);
+  return QrFactorization<dtype, int64_t>::Kernel(thread_pool, x, x_out, tau);
 }
 
 template <ffi::DataType dtype, typename IntType>
@@ -342,18 +319,15 @@ int64_t QrFactorization<dtype, IntType>::GetWorkspaceSize(IntType x_rows,
   IntType x_leading_dim_v = x_rows;
   IntType info = 0;
   IntType workspace_query = -1;
-  CallLapackFn(fn, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr,
-               &optimal_size, &workspace_query, &info);
+  LapackFn<QrFactorization<dtype, IntType>>::Call(
+      &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr, &optimal_size,
+      &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct QrFactorization<ffi::DataType::F32, int32_t>;
 template struct QrFactorization<ffi::DataType::F32, int64_t>;
-template struct QrFactorization<ffi::DataType::F64, int32_t>;
 template struct QrFactorization<ffi::DataType::F64, int64_t>;
-template struct QrFactorization<ffi::DataType::C64, int32_t>;
 template struct QrFactorization<ffi::DataType::C64, int64_t>;
-template struct QrFactorization<ffi::DataType::C128, int32_t>;
 template struct QrFactorization<ffi::DataType::C128, int64_t>;
 
 //== Column Pivoting QR Factorization ==//
@@ -417,17 +391,15 @@ ffi::Error PivotingQrFactorization<dtype, IntType>::Kernel(
           IntType info_v;
           if constexpr (std::is_same_v<IntType, int32_t>) {
             if constexpr (is_complex_dtype) {
-              CallLapackFn(PivotingQrFactorization<dtype, IntType>::fn,
-                           &x_rows_v, &x_cols_v, local_x_out_data,
-                           &x_leading_dim_v, local_jpvt_out_data,
-                           local_tau_data, work_data.get(), &workspace_dim_v,
-                           rwork_data.get(), &info_v);
+              LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+                  &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                  local_jpvt_out_data, local_tau_data, work_data.get(),
+                  &workspace_dim_v, rwork_data.get(), &info_v);
             } else {
-              CallLapackFn(PivotingQrFactorization<dtype, IntType>::fn,
-                           &x_rows_v, &x_cols_v, local_x_out_data,
-                           &x_leading_dim_v, local_jpvt_out_data,
-                           local_tau_data, work_data.get(), &workspace_dim_v,
-                           &info_v);
+              LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+                  &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                  local_jpvt_out_data, local_tau_data, work_data.get(),
+                  &workspace_dim_v, &info_v);
             }
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(local_jpvt_out_data,
                                                 jpvt_step * sizeof(int32_t));
@@ -441,16 +413,15 @@ ffi::Error PivotingQrFactorization<dtype, IntType>::Kernel(
               jpvt_tmp[k] = static_cast<IntType>(local_jpvt_out_data[k]);
             }
             if constexpr (is_complex_dtype) {
-              CallLapackFn(PivotingQrFactorization<dtype, IntType>::fn,
-                           &x_rows_v, &x_cols_v, local_x_out_data,
-                           &x_leading_dim_v, jpvt_tmp.get(), local_tau_data,
-                           work_data.get(), &workspace_dim_v, rwork_data.get(),
-                           &info_v);
+              LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+                  &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                  jpvt_tmp.get(), local_tau_data, work_data.get(),
+                  &workspace_dim_v, rwork_data.get(), &info_v);
             } else {
-              CallLapackFn(PivotingQrFactorization<dtype, IntType>::fn,
-                           &x_rows_v, &x_cols_v, local_x_out_data,
-                           &x_leading_dim_v, jpvt_tmp.get(), local_tau_data,
-                           work_data.get(), &workspace_dim_v, &info_v);
+              LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+                  &x_rows_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+                  jpvt_tmp.get(), local_tau_data, work_data.get(),
+                  &workspace_dim_v, &info_v);
             }
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(jpvt_tmp.get(),
                                                 jpvt_step * sizeof(IntType));
@@ -475,11 +446,7 @@ ffi::Error PivotingQrFactorizationKernel(
     ffi::ThreadPool thread_pool, ffi::Buffer<dtype> x,
     ffi::Buffer<LapackIntDtype> jpvt, ffi::ResultBuffer<dtype> x_out,
     ffi::ResultBuffer<LapackIntDtype> jpvt_out, ffi::ResultBuffer<dtype> tau) {
-  if (PivotingQrFactorization<dtype, int64_t>::fn != nullptr) {
-    return PivotingQrFactorization<dtype, int64_t>::Kernel(
-        thread_pool, x, jpvt, x_out, jpvt_out, tau);
-  }
-  return PivotingQrFactorization<dtype, int32_t>::Kernel(thread_pool, x, jpvt,
+  return PivotingQrFactorization<dtype, int64_t>::Kernel(thread_pool, x, jpvt,
                                                          x_out, jpvt_out, tau);
 }
 
@@ -491,22 +458,20 @@ int64_t PivotingQrFactorization<dtype, IntType>::GetWorkspaceSize(
   IntType info = 0;
   IntType workspace_query = -1;
   if constexpr (ffi::IsComplexType<dtype>()) {
-    CallLapackFn(fn, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr,
-                 nullptr, &optimal_size, &workspace_query, nullptr, &info);
+    LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+        &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
+        &optimal_size, &workspace_query, nullptr, &info);
   } else {
-    CallLapackFn(fn, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr,
-                 nullptr, &optimal_size, &workspace_query, &info);
+    LapackFn<PivotingQrFactorization<dtype, IntType>>::Call(
+        &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
+        &optimal_size, &workspace_query, &info);
   }
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct PivotingQrFactorization<ffi::DataType::F32, int32_t>;
 template struct PivotingQrFactorization<ffi::DataType::F32, int64_t>;
-template struct PivotingQrFactorization<ffi::DataType::F64, int32_t>;
 template struct PivotingQrFactorization<ffi::DataType::F64, int64_t>;
-template struct PivotingQrFactorization<ffi::DataType::C64, int32_t>;
 template struct PivotingQrFactorization<ffi::DataType::C64, int64_t>;
-template struct PivotingQrFactorization<ffi::DataType::C128, int32_t>;
 template struct PivotingQrFactorization<ffi::DataType::C128, int64_t>;
 
 //== Orthogonal QR                                      ==//
@@ -556,9 +521,10 @@ ffi::Error OrthogonalQr<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info;
-          CallLapackFn(OrthogonalQr<dtype, IntType>::fn, &x_rows_v, &x_cols_v,
-                       &tau_size_v, local_x_out_data, &x_leading_dim_v,
-                       local_tau_data, work_data.get(), &work_size_v, &info);
+          LapackFn<OrthogonalQr<dtype, IntType>>::Call(
+              &x_rows_v, &x_cols_v, &tau_size_v, local_x_out_data,
+              &x_leading_dim_v, local_tau_data, work_data.get(), &work_size_v,
+              &info);
           local_x_out_data += x_out_step;
           local_tau_data += tau_step;
         }
@@ -569,10 +535,7 @@ template <ffi::DataType dtype>
 ffi::Error OrthogonalQrKernel(ffi::ThreadPool thread_pool, ffi::Buffer<dtype> x,
                               ffi::Buffer<dtype> tau,
                               ffi::ResultBuffer<dtype> x_out) {
-  if (OrthogonalQr<dtype, int64_t>::fn != nullptr) {
-    return OrthogonalQr<dtype, int64_t>::Kernel(thread_pool, x, tau, x_out);
-  }
-  return OrthogonalQr<dtype, int32_t>::Kernel(thread_pool, x, tau, x_out);
+  return OrthogonalQr<dtype, int64_t>::Kernel(thread_pool, x, tau, x_out);
 }
 
 template <ffi::DataType dtype, typename IntType>
@@ -583,18 +546,15 @@ int64_t OrthogonalQr<dtype, IntType>::GetWorkspaceSize(IntType x_rows,
   IntType x_leading_dim_v = x_rows;
   IntType info = 0;
   IntType workspace_query = -1;
-  CallLapackFn(fn, &x_rows, &x_cols, &tau_size, nullptr, &x_leading_dim_v,
-               nullptr, &optimal_size, &workspace_query, &info);
+  LapackFn<OrthogonalQr<dtype, IntType>>::Call(
+      &x_rows, &x_cols, &tau_size, nullptr, &x_leading_dim_v, nullptr,
+      &optimal_size, &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct OrthogonalQr<ffi::DataType::F32, int32_t>;
 template struct OrthogonalQr<ffi::DataType::F32, int64_t>;
-template struct OrthogonalQr<ffi::DataType::F64, int32_t>;
 template struct OrthogonalQr<ffi::DataType::F64, int64_t>;
-template struct OrthogonalQr<ffi::DataType::C64, int32_t>;
 template struct OrthogonalQr<ffi::DataType::C64, int64_t>;
-template struct OrthogonalQr<ffi::DataType::C128, int32_t>;
 template struct OrthogonalQr<ffi::DataType::C128, int64_t>;
 
 //== Orthogonal QR Multiply ==//
@@ -663,10 +623,11 @@ ffi::Error OrthogonalQrMultiply<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info;
-          CallLapackFn(fn, &side_v, &trans_v, &c_rows_v, &c_cols_v, &k_v,
-                       const_cast<ValueType*>(local_a_data), &lda_v,
-                       const_cast<ValueType*>(local_tau_data), local_c_out_data,
-                       &c_leading_dim_v, work_data.get(), &work_size_v, &info);
+          LapackFn<OrthogonalQrMultiply<dtype, IntType>>::Call(
+              &side_v, &trans_v, &c_rows_v, &c_cols_v, &k_v,
+              const_cast<ValueType*>(local_a_data), &lda_v,
+              const_cast<ValueType*>(local_tau_data), local_c_out_data,
+              &c_leading_dim_v, work_data.get(), &work_size_v, &info);
           local_c_out_data += c_out_step;
           local_a_data += a_step;
           local_tau_data += tau_step;
@@ -681,18 +642,15 @@ int64_t OrthogonalQrMultiply<dtype, IntType>::GetWorkspaceSize(
   IntType c_leading_dim = m;
   IntType info = 0;
   IntType workspace_query = -1;
-  CallLapackFn(fn, &side, &trans, &m, &n, &k, nullptr, &lda, nullptr, nullptr,
-               &c_leading_dim, &optimal_size, &workspace_query, &info);
+  LapackFn<OrthogonalQrMultiply<dtype, IntType>>::Call(
+      &side, &trans, &m, &n, &k, nullptr, &lda, nullptr, nullptr,
+      &c_leading_dim, &optimal_size, &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct OrthogonalQrMultiply<ffi::DataType::F32, int32_t>;
 template struct OrthogonalQrMultiply<ffi::DataType::F32, int64_t>;
-template struct OrthogonalQrMultiply<ffi::DataType::F64, int32_t>;
 template struct OrthogonalQrMultiply<ffi::DataType::F64, int64_t>;
-template struct OrthogonalQrMultiply<ffi::DataType::C64, int32_t>;
 template struct OrthogonalQrMultiply<ffi::DataType::C64, int64_t>;
-template struct OrthogonalQrMultiply<ffi::DataType::C128, int32_t>;
 template struct OrthogonalQrMultiply<ffi::DataType::C128, int64_t>;
 template <ffi::DataType dtype>
 ffi::Error OrthogonalQrMultiplyKernel(ffi::ThreadPool thread_pool,
@@ -701,11 +659,7 @@ ffi::Error OrthogonalQrMultiplyKernel(ffi::ThreadPool thread_pool,
                                       ffi::Buffer<dtype> c, bool left,
                                       bool transpose,
                                       ffi::ResultBuffer<dtype> c_out) {
-  if (OrthogonalQrMultiply<dtype, int64_t>::fn != nullptr) {
-    return OrthogonalQrMultiply<dtype, int64_t>::Kernel(thread_pool, a, tau, c,
-                                                        left, transpose, c_out);
-  }
-  return OrthogonalQrMultiply<dtype, int32_t>::Kernel(thread_pool, a, tau, c,
+  return OrthogonalQrMultiply<dtype, int64_t>::Kernel(thread_pool, a, tau, c,
                                                       left, transpose, c_out);
 }
 
@@ -741,8 +695,8 @@ ffi::Error CholeskyFactorization<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(CholeskyFactorization<dtype, IntType>::fn, &uplo_v, &n_v,
-                       local_x_out_data, &lda_v, &info_v);
+          LapackFn<CholeskyFactorization<dtype, IntType>>::Call(
+              &uplo_v, &n_v, local_x_out_data, &lda_v, &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
 
@@ -762,21 +716,13 @@ ffi::Error CholeskyFactorizationKernel(ffi::ThreadPool thread_pool,
                                        MatrixParams::UpLo uplo,
                                        ffi::ResultBuffer<dtype> x_out,
                                        ffi::ResultBuffer<LapackIntDtype> info) {
-  if (CholeskyFactorization<dtype, int64_t>::fn != nullptr) {
-    return CholeskyFactorization<dtype, int64_t>::Kernel(thread_pool, x, uplo,
-                                                         x_out, info);
-  }
-  return CholeskyFactorization<dtype, int32_t>::Kernel(thread_pool, x, uplo,
+  return CholeskyFactorization<dtype, int64_t>::Kernel(thread_pool, x, uplo,
                                                        x_out, info);
 }
 
-template struct CholeskyFactorization<ffi::DataType::F32, int32_t>;
 template struct CholeskyFactorization<ffi::DataType::F32, int64_t>;
-template struct CholeskyFactorization<ffi::DataType::F64, int32_t>;
 template struct CholeskyFactorization<ffi::DataType::F64, int64_t>;
-template struct CholeskyFactorization<ffi::DataType::C64, int32_t>;
 template struct CholeskyFactorization<ffi::DataType::C64, int64_t>;
-template struct CholeskyFactorization<ffi::DataType::C128, int32_t>;
 template struct CholeskyFactorization<ffi::DataType::C128, int64_t>;
 
 //== Singular Value Decomposition (SVD) ==//
@@ -873,19 +819,18 @@ static ffi::Error SvdKernel(
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
           if constexpr (ffi::IsComplexType<dtype>()) {
-            CallLapackFn(svd::SVDType<dtype, IntType>::fn, &mode_v, &x_rows_v,
-                         &x_cols_v, local_x_out_data, &x_leading_dim_v,
-                         local_singular_values_data, local_u_data,
-                         &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
-                         work_data.get(), &workspace_dim_v, rwork.get(),
-                         iwork_data.get(), &info_v);
+            LapackFn<svd::SVDType<dtype, IntType>>::Call(
+                &mode_v, &x_rows_v, &x_cols_v, local_x_out_data,
+                &x_leading_dim_v, local_singular_values_data, local_u_data,
+                &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
+                work_data.get(), &workspace_dim_v, rwork.get(),
+                iwork_data.get(), &info_v);
           } else {
-            CallLapackFn(svd::SVDType<dtype, IntType>::fn, &mode_v, &x_rows_v,
-                         &x_cols_v, local_x_out_data, &x_leading_dim_v,
-                         local_singular_values_data, local_u_data,
-                         &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
-                         work_data.get(), &workspace_dim_v, iwork_data.get(),
-                         &info_v);
+            LapackFn<svd::SVDType<dtype, IntType>>::Call(
+                &mode_v, &x_rows_v, &x_cols_v, local_x_out_data,
+                &x_leading_dim_v, local_singular_values_data, local_u_data,
+                &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
+                work_data.get(), &workspace_dim_v, iwork_data.get(), &info_v);
           }
 
           // Suppress MSAN warnings when using a copy of LAPACK uninstrumented
@@ -944,15 +889,15 @@ static int64_t SvdGetWorkspaceSize(IntType x_rows, IntType x_cols,
                               ? x_cols
                               : std::min(x_rows, x_cols);
   if constexpr (ffi::IsComplexType<dtype>()) {
-    CallLapackFn(svd::SVDType<dtype, IntType>::fn, &mode_v, &x_rows, &x_cols,
-                 nullptr, &x_leading_dim_v, nullptr, nullptr, &u_leading_dim_v,
-                 nullptr, &vt_leading_dim_v, &optimal_size, &workspace_query,
-                 nullptr, nullptr, &info);
+    LapackFn<svd::SVDType<dtype, IntType>>::Call(
+        &mode_v, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
+        &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
+        &workspace_query, nullptr, nullptr, &info);
   } else {
-    CallLapackFn(svd::SVDType<dtype, IntType>::fn, &mode_v, &x_rows, &x_cols,
-                 nullptr, &x_leading_dim_v, nullptr, nullptr, &u_leading_dim_v,
-                 nullptr, &vt_leading_dim_v, &optimal_size, &workspace_query,
-                 nullptr, &info);
+    LapackFn<svd::SVDType<dtype, IntType>>::Call(
+        &mode_v, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
+        &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
+        &workspace_query, nullptr, &info);
   }
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
@@ -1027,19 +972,17 @@ static ffi::Error SvdQRKernel(
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
           if constexpr (ffi::IsComplexType<dtype>()) {
-            CallLapackFn(svd::SVDQRType<dtype, IntType>::fn, &mode_v, &mode_v,
-                         &x_rows_v, &x_cols_v, local_x_out_data,
-                         &x_leading_dim_v, local_singular_values_data,
-                         local_u_data, &u_leading_dim_v, local_vt_data,
-                         &vt_leading_dim_v, work_data.get(), &workspace_dim_v,
-                         rwork.get(), &info_v);
+            LapackFn<svd::SVDQRType<dtype, IntType>>::Call(
+                &mode_v, &mode_v, &x_rows_v, &x_cols_v, local_x_out_data,
+                &x_leading_dim_v, local_singular_values_data, local_u_data,
+                &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
+                work_data.get(), &workspace_dim_v, rwork.get(), &info_v);
           } else {
-            CallLapackFn(svd::SVDQRType<dtype, IntType>::fn, &mode_v, &mode_v,
-                         &x_rows_v, &x_cols_v, local_x_out_data,
-                         &x_leading_dim_v, local_singular_values_data,
-                         local_u_data, &u_leading_dim_v, local_vt_data,
-                         &vt_leading_dim_v, work_data.get(), &workspace_dim_v,
-                         &info_v);
+            LapackFn<svd::SVDQRType<dtype, IntType>>::Call(
+                &mode_v, &mode_v, &x_rows_v, &x_cols_v, local_x_out_data,
+                &x_leading_dim_v, local_singular_values_data, local_u_data,
+                &u_leading_dim_v, local_vt_data, &vt_leading_dim_v,
+                work_data.get(), &workspace_dim_v, &info_v);
           }
 
           using T [[maybe_unused]] =
@@ -1096,15 +1039,15 @@ static absl::StatusOr<IntType> SvdQRGetWorkspaceSize(
                               ? x_cols
                               : std::min(x_rows, x_cols);
   if constexpr (ffi::IsComplexType<dtype>()) {
-    CallLapackFn(svd::SVDQRType<dtype, IntType>::fn, &mode_v, &mode_v, &x_rows,
-                 &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
-                 &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
-                 &workspace_query, nullptr, &info);
+    LapackFn<svd::SVDQRType<dtype, IntType>>::Call(
+        &mode_v, &mode_v, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr,
+        nullptr, &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
+        &workspace_query, nullptr, &info);
   } else {
-    CallLapackFn(svd::SVDQRType<dtype, IntType>::fn, &mode_v, &mode_v, &x_rows,
-                 &x_cols, nullptr, &x_leading_dim_v, nullptr, nullptr,
-                 &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
-                 &workspace_query, &info);
+    LapackFn<svd::SVDQRType<dtype, IntType>>::Call(
+        &mode_v, &mode_v, &x_rows, &x_cols, nullptr, &x_leading_dim_v, nullptr,
+        nullptr, &u_leading_dim_v, nullptr, &vt_leading_dim_v, &optimal_size,
+        &workspace_query, &info);
   }
   return info == 0 ? MaybeCastNoOverflow<IntType>(std::real(optimal_size)) : -1;
 }
@@ -1117,11 +1060,7 @@ ffi::Error SingularValueDecompositionKernel(
     ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> singular_values,
     ffi::ResultBuffer<dtype> u, ffi::ResultBuffer<dtype> vt,
     ffi::ResultBuffer<LapackIntDtype> info, svd::ComputationMode mode) {
-  if (svd::SVDType<dtype, int64_t>::fn != nullptr) {
-    return internal::SvdKernel<dtype, int64_t>(
-        thread_pool, x, x_out, singular_values, u, vt, info, mode);
-  }
-  return internal::SvdKernel<dtype, int32_t>(
+  return internal::SvdKernel<dtype, int64_t>(
       thread_pool, x, x_out, singular_values, u, vt, info, mode);
 }
 
@@ -1132,11 +1071,7 @@ ffi::Error SingularValueDecompositionComplexKernel(
     ffi::ResultBuffer<ffi::ToReal(dtype)> singular_values,
     ffi::ResultBuffer<dtype> u, ffi::ResultBuffer<dtype> vt,
     ffi::ResultBuffer<LapackIntDtype> info, svd::ComputationMode mode) {
-  if (svd::SVDType<dtype, int64_t>::fn != nullptr) {
-    return internal::SvdKernel<dtype, int64_t>(
-        thread_pool, x, x_out, singular_values, u, vt, info, mode);
-  }
-  return internal::SvdKernel<dtype, int32_t>(
+  return internal::SvdKernel<dtype, int64_t>(
       thread_pool, x, x_out, singular_values, u, vt, info, mode);
 }
 
@@ -1160,11 +1095,7 @@ ffi::Error SingularValueDecompositionQRKernel(
     ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> singular_values,
     ffi::ResultBuffer<dtype> u, ffi::ResultBuffer<dtype> vt,
     ffi::ResultBuffer<LapackIntDtype> info, svd::ComputationMode mode) {
-  if (svd::SVDQRType<dtype, int64_t>::fn != nullptr) {
-    return internal::SvdQRKernel<dtype, int64_t>(
-        thread_pool, x, x_out, singular_values, u, vt, info, mode);
-  }
-  return internal::SvdQRKernel<dtype, int32_t>(
+  return internal::SvdQRKernel<dtype, int64_t>(
       thread_pool, x, x_out, singular_values, u, vt, info, mode);
 }
 
@@ -1175,11 +1106,7 @@ ffi::Error SingularValueDecompositionQRComplexKernel(
     ffi::ResultBuffer<ffi::ToReal(dtype)> singular_values,
     ffi::ResultBuffer<dtype> u, ffi::ResultBuffer<dtype> vt,
     ffi::ResultBuffer<LapackIntDtype> info, svd::ComputationMode mode) {
-  if (svd::SVDQRType<dtype, int64_t>::fn != nullptr) {
-    return internal::SvdQRKernel<dtype, int64_t>(
-        thread_pool, x, x_out, singular_values, u, vt, info, mode);
-  }
-  return internal::SvdQRKernel<dtype, int32_t>(
+  return internal::SvdQRKernel<dtype, int64_t>(
       thread_pool, x, x_out, singular_values, u, vt, info, mode);
 }
 
@@ -1216,25 +1143,15 @@ int64_t svd::GetIntWorkspaceSize(int64_t x_rows, int64_t x_cols) {
   return 8 * std::min(x_rows, x_cols);
 }
 
-template struct SingularValueDecomposition<ffi::DataType::F32, int32_t>;
 template struct SingularValueDecomposition<ffi::DataType::F32, int64_t>;
-template struct SingularValueDecomposition<ffi::DataType::F64, int32_t>;
 template struct SingularValueDecomposition<ffi::DataType::F64, int64_t>;
-template struct SingularValueDecompositionComplex<ffi::DataType::C64, int32_t>;
 template struct SingularValueDecompositionComplex<ffi::DataType::C64, int64_t>;
-template struct SingularValueDecompositionComplex<ffi::DataType::C128, int32_t>;
 template struct SingularValueDecompositionComplex<ffi::DataType::C128, int64_t>;
 
-template struct SingularValueDecompositionQR<ffi::DataType::F32, int32_t>;
 template struct SingularValueDecompositionQR<ffi::DataType::F32, int64_t>;
-template struct SingularValueDecompositionQR<ffi::DataType::F64, int32_t>;
 template struct SingularValueDecompositionQR<ffi::DataType::F64, int64_t>;
 template struct SingularValueDecompositionQRComplex<ffi::DataType::C64,
-                                                    int32_t>;
-template struct SingularValueDecompositionQRComplex<ffi::DataType::C64,
                                                     int64_t>;
-template struct SingularValueDecompositionQRComplex<ffi::DataType::C128,
-                                                    int32_t>;
 template struct SingularValueDecompositionQRComplex<ffi::DataType::C128,
                                                     int64_t>;
 
@@ -1303,11 +1220,10 @@ ffi::Error EigenvalueDecompositionSymmetric<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(EigenvalueDecompositionSymmetric<dtype, IntType>::fn,
-                       &mode_v, &uplo_v, &x_cols_v, local_x_out_data,
-                       &x_leading_dim_v, local_eigenvalues_data,
-                       work_data.get(), &work_size_v, iwork_data.get(),
-                       &iwork_size_v, &info_v);
+          LapackFn<EigenvalueDecompositionSymmetric<dtype, IntType>>::Call(
+              &mode_v, &uplo_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+              local_eigenvalues_data, work_data.get(), &work_size_v,
+              iwork_data.get(), &iwork_size_v, &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(
@@ -1327,11 +1243,7 @@ ffi::Error EigenvalueDecompositionSymmetricKernel(
     ffi::ThreadPool thread_pool, ffi::Buffer<dtype> x, MatrixParams::UpLo uplo,
     ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> eigenvalues,
     ffi::ResultBuffer<LapackIntDtype> info, eig::ComputationMode mode) {
-  if (EigenvalueDecompositionSymmetric<dtype, int64_t>::fn != nullptr) {
-    return EigenvalueDecompositionSymmetric<dtype, int64_t>::Kernel(
-        thread_pool, x, uplo, x_out, eigenvalues, info, mode);
-  }
-  return EigenvalueDecompositionSymmetric<dtype, int32_t>::Kernel(
+  return EigenvalueDecompositionSymmetric<dtype, int64_t>::Kernel(
       thread_pool, x, uplo, x_out, eigenvalues, info, mode);
 }
 
@@ -1410,11 +1322,11 @@ ffi::Error EigenvalueDecompositionHermitian<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(EigenvalueDecompositionHermitian<dtype, IntType>::fn,
-                       &mode_v, &uplo_v, &x_cols_v, local_x_out_data,
-                       &x_leading_dim_v, local_eigenvalues_data,
-                       work_data.get(), &work_size_v, rwork_data.get(),
-                       &rwork_size_v, iwork_data.get(), &iwork_size_v, &info_v);
+          LapackFn<EigenvalueDecompositionHermitian<dtype, IntType>>::Call(
+              &mode_v, &uplo_v, &x_cols_v, local_x_out_data, &x_leading_dim_v,
+              local_eigenvalues_data, work_data.get(), &work_size_v,
+              rwork_data.get(), &rwork_size_v, iwork_data.get(), &iwork_size_v,
+              &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(
@@ -1434,21 +1346,13 @@ ffi::Error EigenvalueDecompositionHermitianKernel(
     ffi::ResultBuffer<dtype> x_out,
     ffi::ResultBuffer<ffi::ToReal(dtype)> eigenvalues,
     ffi::ResultBuffer<LapackIntDtype> info, eig::ComputationMode mode) {
-  if (EigenvalueDecompositionHermitian<dtype, int64_t>::fn != nullptr) {
-    return EigenvalueDecompositionHermitian<dtype, int64_t>::Kernel(
-        thread_pool, x, uplo, x_out, eigenvalues, info, mode);
-  }
-  return EigenvalueDecompositionHermitian<dtype, int32_t>::Kernel(
+  return EigenvalueDecompositionHermitian<dtype, int64_t>::Kernel(
       thread_pool, x, uplo, x_out, eigenvalues, info, mode);
 }
 
-template struct EigenvalueDecompositionSymmetric<ffi::DataType::F32, int32_t>;
 template struct EigenvalueDecompositionSymmetric<ffi::DataType::F32, int64_t>;
-template struct EigenvalueDecompositionSymmetric<ffi::DataType::F64, int32_t>;
 template struct EigenvalueDecompositionSymmetric<ffi::DataType::F64, int64_t>;
-template struct EigenvalueDecompositionHermitian<ffi::DataType::C64, int32_t>;
 template struct EigenvalueDecompositionHermitian<ffi::DataType::C64, int64_t>;
-template struct EigenvalueDecompositionHermitian<ffi::DataType::C128, int32_t>;
 template struct EigenvalueDecompositionHermitian<ffi::DataType::C128, int64_t>;
 
 template <ffi::DataType dtype, typename IntType>
@@ -1514,12 +1418,11 @@ ffi::Error EigenvalueDecomposition<dtype, IntType>::Kernel(
           std::copy_n(local_x_data, x_size, x_copy.get());
           if (is_finite(x_copy.get(), x_size)) {
             IntType info_v;
-            CallLapackFn(EigenvalueDecomposition<dtype, IntType>::fn,
-                         &compute_left_v, &compute_right_v, &x_cols_v,
-                         x_copy.get(), &x_cols_v, local_eigvals_real_data,
-                         local_eigvals_imag_data, work_eigvecs_left.get(),
-                         &x_cols_v, work_eigvecs_right.get(), &x_cols_v,
-                         work_data.get(), &work_size_v, &info_v);
+            LapackFn<EigenvalueDecomposition<dtype, IntType>>::Call(
+                &compute_left_v, &compute_right_v, &x_cols_v, x_copy.get(),
+                &x_cols_v, local_eigvals_real_data, local_eigvals_imag_data,
+                work_eigvecs_left.get(), &x_cols_v, work_eigvecs_right.get(),
+                &x_cols_v, work_data.get(), &work_size_v, &info_v);
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
             *local_info_data = static_cast<int32_t>(info_v);
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(x_copy.get(), x_size_bytes);
@@ -1562,12 +1465,7 @@ ffi::Error EigenvalueDecompositionKernel(
     ffi::ResultBuffer<ffi::ToComplex(dtype)> eigvecs_left,
     ffi::ResultBuffer<ffi::ToComplex(dtype)> eigvecs_right,
     ffi::ResultBuffer<LapackIntDtype> info) {
-  if (EigenvalueDecomposition<dtype, int64_t>::fn != nullptr) {
-    return EigenvalueDecomposition<dtype, int64_t>::Kernel(
-        thread_pool, x, compute_left, compute_right, eigvals_real, eigvals_imag,
-        eigvecs_left, eigvecs_right, info);
-  }
-  return EigenvalueDecomposition<dtype, int32_t>::Kernel(
+  return EigenvalueDecomposition<dtype, int64_t>::Kernel(
       thread_pool, x, compute_left, compute_right, eigvals_real, eigvals_imag,
       eigvecs_left, eigvecs_right, info);
 }
@@ -1630,12 +1528,11 @@ ffi::Error EigenvalueDecompositionComplex<dtype, IntType>::Kernel(
           std::copy_n(local_x_data, x_size, x_copy.get());
           if (is_finite(x_copy.get(), x_size)) {
             IntType info_v;
-            CallLapackFn(EigenvalueDecompositionComplex<dtype, IntType>::fn,
-                         &compute_left_v, &compute_right_v, &x_cols_v,
-                         x_copy.get(), &x_cols_v, local_eigvals_data,
-                         local_eigvecs_left_data, &x_cols_v,
-                         local_eigvecs_right_data, &x_cols_v, work_data.get(),
-                         &work_size_v, rwork_data.get(), &info_v);
+            LapackFn<EigenvalueDecompositionComplex<dtype, IntType>>::Call(
+                &compute_left_v, &compute_right_v, &x_cols_v, x_copy.get(),
+                &x_cols_v, local_eigvals_data, local_eigvecs_left_data,
+                &x_cols_v, local_eigvecs_right_data, &x_cols_v, work_data.get(),
+                &work_size_v, rwork_data.get(), &info_v);
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
             *local_info_data = static_cast<int32_t>(info_v);
             ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(x_copy.get(), x_size_bytes);
@@ -1664,12 +1561,7 @@ ffi::Error EigenvalueDecompositionComplexKernel(
     ffi::ResultBuffer<dtype> eigvals, ffi::ResultBuffer<dtype> eigvecs_left,
     ffi::ResultBuffer<dtype> eigvecs_right,
     ffi::ResultBuffer<LapackIntDtype> info) {
-  if (EigenvalueDecompositionComplex<dtype, int64_t>::fn != nullptr) {
-    return EigenvalueDecompositionComplex<dtype, int64_t>::Kernel(
-        thread_pool, x, compute_left, compute_right, eigvals, eigvecs_left,
-        eigvecs_right, info);
-  }
-  return EigenvalueDecompositionComplex<dtype, int32_t>::Kernel(
+  return EigenvalueDecompositionComplex<dtype, int64_t>::Kernel(
       thread_pool, x, compute_left, compute_right, eigvals, eigvecs_left,
       eigvecs_right, info);
 }
@@ -1684,9 +1576,10 @@ int64_t EigenvalueDecomposition<dtype, IntType>::GetWorkspaceSize(
 
   auto compute_left_v = static_cast<char>(compute_left);
   auto compute_right_v = static_cast<char>(compute_right);
-  CallLapackFn(fn, &compute_left_v, &compute_right_v, &x_cols, nullptr, &x_cols,
-               nullptr, nullptr, nullptr, &x_cols, nullptr, &x_cols,
-               &optimal_size, &workspace_query, &info);
+  LapackFn<EigenvalueDecomposition<dtype, IntType>>::Call(
+      &compute_left_v, &compute_right_v, &x_cols, nullptr, &x_cols, nullptr,
+      nullptr, nullptr, &x_cols, nullptr, &x_cols, &optimal_size,
+      &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 };
 
@@ -1701,19 +1594,16 @@ int64_t EigenvalueDecompositionComplex<dtype, IntType>::GetWorkspaceSize(
   RealType rwork[1];
   auto compute_left_v = static_cast<char>(compute_left);
   auto compute_right_v = static_cast<char>(compute_right);
-  CallLapackFn(fn, &compute_left_v, &compute_right_v, &x_cols, nullptr, &x_cols,
-               nullptr, nullptr, &x_cols, nullptr, &x_cols, &optimal_size,
-               &workspace_query, rwork, &info);
+  LapackFn<EigenvalueDecompositionComplex<dtype, IntType>>::Call(
+      &compute_left_v, &compute_right_v, &x_cols, nullptr, &x_cols, nullptr,
+      nullptr, &x_cols, nullptr, &x_cols, &optimal_size, &workspace_query,
+      rwork, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 };
 
-template struct EigenvalueDecomposition<ffi::DataType::F32, int32_t>;
 template struct EigenvalueDecomposition<ffi::DataType::F32, int64_t>;
-template struct EigenvalueDecomposition<ffi::DataType::F64, int32_t>;
 template struct EigenvalueDecomposition<ffi::DataType::F64, int64_t>;
-template struct EigenvalueDecompositionComplex<ffi::DataType::C64, int32_t>;
 template struct EigenvalueDecompositionComplex<ffi::DataType::C64, int64_t>;
-template struct EigenvalueDecompositionComplex<ffi::DataType::C128, int32_t>;
 template struct EigenvalueDecompositionComplex<ffi::DataType::C128, int64_t>;
 
 //== Schur Decomposition ==//
@@ -1785,12 +1675,11 @@ ffi::Error SchurDecomposition<dtype, IntType>::Kernel(
         for (int64_t j = 0; j < count; ++j) {
           IntType selected_v;
           IntType info_v;
-          CallLapackFn(SchurDecomposition<dtype, IntType>::fn, &mode_v, &sort_v,
-                       select, &x_cols_v, local_x_out_data, &x_cols_v,
-                       &selected_v, local_eigvals_real_data,
-                       local_eigvals_imag_data, local_schur_vectors_data,
-                       &x_cols_v, work_data.get(), &work_size_v, bwork.get(),
-                       &info_v);
+          LapackFn<SchurDecomposition<dtype, IntType>>::Call(
+              &mode_v, &sort_v, select, &x_cols_v, local_x_out_data, &x_cols_v,
+              &selected_v, local_eigvals_real_data, local_eigvals_imag_data,
+              local_schur_vectors_data, &x_cols_v, work_data.get(),
+              &work_size_v, bwork.get(), &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&selected_v, sizeof(IntType));
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(IntType));
           *local_selected_data = static_cast<int32_t>(selected_v);
@@ -1824,12 +1713,7 @@ ffi::Error SchurDecompositionKernel(
     // supplied. For that reason, this parameter will always be zero!
     ffi::ResultBuffer<LapackIntDtype> selected_eigvals,
     ffi::ResultBuffer<LapackIntDtype> info) {
-  if (SchurDecomposition<dtype, int64_t>::fn != nullptr) {
-    return SchurDecomposition<dtype, int64_t>::Kernel(
-        thread_pool, x, mode, sort, x_out, schur_vectors, eigvals_real,
-        eigvals_imag, selected_eigvals, info);
-  }
-  return SchurDecomposition<dtype, int32_t>::Kernel(
+  return SchurDecomposition<dtype, int64_t>::Kernel(
       thread_pool, x, mode, sort, x_out, schur_vectors, eigvals_real,
       eigvals_imag, selected_eigvals, info);
 }
@@ -1898,11 +1782,11 @@ ffi::Error SchurDecompositionComplex<dtype, IntType>::Kernel(
         for (int64_t j = 0; j < count; ++j) {
           IntType selected_v;
           IntType info_v;
-          CallLapackFn(SchurDecompositionComplex<dtype, IntType>::fn, &mode_v,
-                       &sort_v, select, &x_cols_v, local_x_out_data, &x_cols_v,
-                       &selected_v, local_eigvals_data,
-                       local_schur_vectors_data, &x_cols_v, work_data.get(),
-                       &work_size_v, rwork_data.get(), bwork.get(), &info_v);
+          LapackFn<SchurDecompositionComplex<dtype, IntType>>::Call(
+              &mode_v, &sort_v, select, &x_cols_v, local_x_out_data, &x_cols_v,
+              &selected_v, local_eigvals_data, local_schur_vectors_data,
+              &x_cols_v, work_data.get(), &work_size_v, rwork_data.get(),
+              bwork.get(), &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&selected_v, sizeof(IntType));
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(IntType));
           *local_selected_data = static_cast<int32_t>(selected_v);
@@ -1928,12 +1812,7 @@ ffi::Error SchurDecompositionComplexKernel(
     ffi::ResultBuffer<dtype> eigvals,
     ffi::ResultBuffer<LapackIntDtype> selected_eigvals,
     ffi::ResultBuffer<LapackIntDtype> info) {
-  if (SchurDecompositionComplex<dtype, int64_t>::fn != nullptr) {
-    return SchurDecompositionComplex<dtype, int64_t>::Kernel(
-        thread_pool, x, mode, sort, x_out, schur_vectors, eigvals,
-        selected_eigvals, info);
-  }
-  return SchurDecompositionComplex<dtype, int32_t>::Kernel(
+  return SchurDecompositionComplex<dtype, int64_t>::Kernel(
       thread_pool, x, mode, sort, x_out, schur_vectors, eigvals,
       selected_eigvals, info);
 }
@@ -1947,9 +1826,10 @@ int64_t SchurDecomposition<dtype, IntType>::GetWorkspaceSize(
 
   auto mode_v = static_cast<char>(mode);
   auto sort_v = static_cast<char>(sort);
-  CallLapackFn(fn, &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols,
-               nullptr, nullptr, nullptr, nullptr, &x_cols, &optimal_size,
-               &workspace_query, nullptr, &info);
+  LapackFn<SchurDecomposition<dtype, IntType>>::Call(
+      &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols, nullptr, nullptr,
+      nullptr, nullptr, &x_cols, &optimal_size, &workspace_query, nullptr,
+      &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 };
 
@@ -1962,19 +1842,16 @@ int64_t SchurDecompositionComplex<dtype, IntType>::GetWorkspaceSize(
 
   auto mode_v = static_cast<char>(mode);
   auto sort_v = static_cast<char>(sort);
-  CallLapackFn(fn, &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols,
-               nullptr, nullptr, nullptr, &x_cols, &optimal_size,
-               &workspace_query, nullptr, nullptr, &info);
+  LapackFn<SchurDecompositionComplex<dtype, IntType>>::Call(
+      &mode_v, &sort_v, nullptr, &x_cols, nullptr, &x_cols, nullptr, nullptr,
+      nullptr, &x_cols, &optimal_size, &workspace_query, nullptr, nullptr,
+      &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 };
 
-template struct SchurDecomposition<ffi::DataType::F32, int32_t>;
 template struct SchurDecomposition<ffi::DataType::F32, int64_t>;
-template struct SchurDecomposition<ffi::DataType::F64, int32_t>;
 template struct SchurDecomposition<ffi::DataType::F64, int64_t>;
-template struct SchurDecompositionComplex<ffi::DataType::C64, int32_t>;
 template struct SchurDecompositionComplex<ffi::DataType::C64, int64_t>;
-template struct SchurDecompositionComplex<ffi::DataType::C128, int32_t>;
 template struct SchurDecompositionComplex<ffi::DataType::C128, int64_t>;
 
 //== Hessenberg Decomposition ==//
@@ -2021,9 +1898,9 @@ ffi::Error HessenbergDecomposition<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(HessenbergDecomposition<dtype, IntType>::fn, &x_cols_v,
-                       &low_v, &high_v, local_x_out_data, &x_leading_dim_v,
-                       local_tau_data, work_data.get(), &work_size_v, &info_v);
+          LapackFn<HessenbergDecomposition<dtype, IntType>>::Call(
+              &x_cols_v, &low_v, &high_v, local_x_out_data, &x_leading_dim_v,
+              local_tau_data, work_data.get(), &work_size_v, &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
           local_x_out_data += x_size;
@@ -2038,11 +1915,7 @@ ffi::Error HessenbergDecompositionKernel(
     ffi::ThreadPool thread_pool, ffi::Buffer<dtype> x, int32_t low,
     int32_t high, ffi::ResultBuffer<dtype> x_out, ffi::ResultBuffer<dtype> tau,
     ffi::ResultBuffer<LapackIntDtype> info) {
-  if (HessenbergDecomposition<dtype, int64_t>::fn != nullptr) {
-    return HessenbergDecomposition<dtype, int64_t>::Kernel(
-        thread_pool, x, low, high, x_out, tau, info);
-  }
-  return HessenbergDecomposition<dtype, int32_t>::Kernel(
+  return HessenbergDecomposition<dtype, int64_t>::Kernel(
       thread_pool, x, low, high, x_out, tau, info);
 }
 
@@ -2052,18 +1925,15 @@ int64_t HessenbergDecomposition<dtype, IntType>::GetWorkspaceSize(
   ValueType optimal_size = {};
   IntType workspace_query = -1;
   IntType info = 0;
-  CallLapackFn(fn, &x_cols, &low, &high, nullptr, &x_rows, nullptr,
-               &optimal_size, &workspace_query, &info);
+  LapackFn<HessenbergDecomposition<dtype, IntType>>::Call(
+      &x_cols, &low, &high, nullptr, &x_rows, nullptr, &optimal_size,
+      &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct HessenbergDecomposition<ffi::DataType::F32, int32_t>;
 template struct HessenbergDecomposition<ffi::DataType::F32, int64_t>;
-template struct HessenbergDecomposition<ffi::DataType::F64, int32_t>;
 template struct HessenbergDecomposition<ffi::DataType::F64, int64_t>;
-template struct HessenbergDecomposition<ffi::DataType::C64, int32_t>;
 template struct HessenbergDecomposition<ffi::DataType::C64, int64_t>;
-template struct HessenbergDecomposition<ffi::DataType::C128, int32_t>;
 template struct HessenbergDecomposition<ffi::DataType::C128, int64_t>;
 
 //== Tridiagonal Reduction ==//
@@ -2118,10 +1988,10 @@ ffi::Error TridiagonalReduction<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(TridiagonalReduction<dtype, IntType>::fn, &uplo_v,
-                       &x_order_v, local_x_out_data, &x_leading_dim_v,
-                       local_diagonal_data, local_off_diagonal_data,
-                       local_tau_data, work_data.get(), &work_size_v, &info_v);
+          LapackFn<TridiagonalReduction<dtype, IntType>>::Call(
+              &uplo_v, &x_order_v, local_x_out_data, &x_leading_dim_v,
+              local_diagonal_data, local_off_diagonal_data, local_tau_data,
+              work_data.get(), &work_size_v, &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
           local_x_out_data += x_size;
@@ -2140,11 +2010,7 @@ ffi::Error TridiagonalReductionKernel(
     ffi::ResultBuffer<ffi::ToReal(dtype)> diagonal,
     ffi::ResultBuffer<ffi::ToReal(dtype)> off_diagonal,
     ffi::ResultBuffer<dtype> tau, ffi::ResultBuffer<LapackIntDtype> info) {
-  if (TridiagonalReduction<dtype, int64_t>::fn != nullptr) {
-    return TridiagonalReduction<dtype, int64_t>::Kernel(
-        thread_pool, x, uplo, x_out, diagonal, off_diagonal, tau, info);
-  }
-  return TridiagonalReduction<dtype, int32_t>::Kernel(
+  return TridiagonalReduction<dtype, int64_t>::Kernel(
       thread_pool, x, uplo, x_out, diagonal, off_diagonal, tau, info);
 }
 
@@ -2155,18 +2021,15 @@ int64_t TridiagonalReduction<dtype, IntType>::GetWorkspaceSize(IntType x_rows,
   IntType workspace_query = -1;
   IntType info = 0;
   char uplo_v = 'L';
-  CallLapackFn(fn, &uplo_v, &x_cols, nullptr, &x_rows, nullptr, nullptr,
-               nullptr, &optimal_size, &workspace_query, &info);
+  LapackFn<TridiagonalReduction<dtype, IntType>>::Call(
+      &uplo_v, &x_cols, nullptr, &x_rows, nullptr, nullptr, nullptr,
+      &optimal_size, &workspace_query, &info);
   return info == 0 ? static_cast<int64_t>(std::real(optimal_size)) : -1;
 }
 
-template struct TridiagonalReduction<ffi::DataType::F32, int32_t>;
 template struct TridiagonalReduction<ffi::DataType::F32, int64_t>;
-template struct TridiagonalReduction<ffi::DataType::F64, int32_t>;
 template struct TridiagonalReduction<ffi::DataType::F64, int64_t>;
-template struct TridiagonalReduction<ffi::DataType::C64, int32_t>;
 template struct TridiagonalReduction<ffi::DataType::C64, int64_t>;
-template struct TridiagonalReduction<ffi::DataType::C128, int32_t>;
 template struct TridiagonalReduction<ffi::DataType::C128, int64_t>;
 
 //== General Tridiagonal System Solver ==//
@@ -2216,9 +2079,9 @@ ffi::Error TridiagonalSolver<dtype, IntType>::Kernel(
 
         for (int64_t j = 0; j < count; ++j) {
           IntType info_v;
-          CallLapackFn(TridiagonalSolver<dtype, IntType>::fn, &b_rows_v,
-                       &b_cols_v, local_dl_out_data + 1, local_d_out_data,
-                       local_du_out_data, local_b_out_data, &b_rows_v, &info_v);
+          LapackFn<TridiagonalSolver<dtype, IntType>>::Call(
+              &b_rows_v, &b_cols_v, local_dl_out_data + 1, local_d_out_data,
+              local_du_out_data, local_b_out_data, &b_rows_v, &info_v);
           ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&info_v, sizeof(info_v));
           *local_info_data = static_cast<int32_t>(info_v);
           local_b_out_data += b_out_step;
@@ -2239,21 +2102,13 @@ ffi::Error TridiagonalSolverKernel(ffi::ThreadPool thread_pool,
                                    ffi::ResultBuffer<dtype> du_out,
                                    ffi::ResultBuffer<dtype> b_out,
                                    ffi::ResultBuffer<LapackIntDtype> info) {
-  if (TridiagonalSolver<dtype, int64_t>::fn != nullptr) {
-    return TridiagonalSolver<dtype, int64_t>::Kernel(
-        thread_pool, dl, d, du, b, dl_out, d_out, du_out, b_out, info);
-  }
-  return TridiagonalSolver<dtype, int32_t>::Kernel(
+  return TridiagonalSolver<dtype, int64_t>::Kernel(
       thread_pool, dl, d, du, b, dl_out, d_out, du_out, b_out, info);
 }
 
-template struct TridiagonalSolver<ffi::DataType::F32, int32_t>;
 template struct TridiagonalSolver<ffi::DataType::F32, int64_t>;
-template struct TridiagonalSolver<ffi::DataType::F64, int32_t>;
 template struct TridiagonalSolver<ffi::DataType::F64, int64_t>;
-template struct TridiagonalSolver<ffi::DataType::C64, int32_t>;
 template struct TridiagonalSolver<ffi::DataType::C64, int64_t>;
-template struct TridiagonalSolver<ffi::DataType::C128, int32_t>;
 template struct TridiagonalSolver<ffi::DataType::C128, int64_t>;
 
 // FFI Definition Macros (by DataType)

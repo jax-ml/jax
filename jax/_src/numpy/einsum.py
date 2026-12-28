@@ -445,6 +445,9 @@ def _einsum(
     out_sharding=None,
     reduction_order=None,
 ):
+  has_complex_operand = any(
+      dtypes.issubdtype(x.dtype, np.complexfloating) for x in operands
+  )
   if preferred_element_type is None:
     preferred_element_type, output_weak_type = dtypes.result_type(
         *operands, return_weak_type_flag=True)
@@ -578,13 +581,25 @@ def _einsum(
       # don't need an explicit transpose. opt_einsum likes to contract from
       # right to left, so we expect (rhs,lhs) to have the best chance of not
       # needing a transpose.
+      dot_preferred_element_type = preferred_element_type
+      if (has_complex_operand and
+          dtypes.issubdtype(preferred_element_type, np.complexfloating) and
+          not dtypes.issubdtype(lhs.dtype, np.complexfloating) and
+          not dtypes.issubdtype(rhs.dtype, np.complexfloating)):
+        dot_preferred_element_type = dtypes.finfo(preferred_element_type).dtype
+        input_bits = max(dtypes.itemsize_bits(lhs.dtype),
+                         dtypes.itemsize_bits(rhs.dtype))
+        if (not dtypes.issubdtype(lhs.dtype, np.floating) and
+            not dtypes.issubdtype(rhs.dtype, np.floating) and
+            dtypes.itemsize_bits(dot_preferred_element_type) < input_bits):
+          dot_preferred_element_type = dtypes.result_type(lhs, rhs)
       names = batch_names_str + remaining_rhs_names + remaining_lhs_names
       if reduction_order is None and names == result_names:
         dimension_numbers = ((rhs_cont, lhs_cont), (rhs_batch, lhs_batch))
         dot_out_sharding = ({} if out_sharding is None else
                             {'out_sharding': out_sharding})
         operand = _dot_general(rhs, lhs, dimension_numbers, precision,
-                               preferred_element_type=preferred_element_type,
+                               preferred_element_type=dot_preferred_element_type,
                                **dot_out_sharding)
       else:
         names = batch_names_str + remaining_lhs_names + remaining_rhs_names
@@ -595,7 +610,7 @@ def _einsum(
         dot_out_sharding = ({} if out_sharding is None else
                             {'out_sharding': out_sharding})
         operand = _dot_general(lhs, rhs, dimension_numbers, precision,
-                                preferred_element_type=preferred_element_type,
+                                preferred_element_type=dot_preferred_element_type,
                                 **dot_out_sharding,
                                 **({} if reduction_order is None else {'reduction_order': reduction_order}))
     else:

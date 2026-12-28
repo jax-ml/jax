@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Sequence
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -1876,7 +1877,7 @@ def _convert_element_type(
       if sharding is None:
         return operand
       if (isinstance(operand, core.Tracer) and
-          operand.aval.sharding == sharding):  # pyrefly: ignore[missing-attribute]
+          getattr(operand.aval, 'sharding', None) == sharding):
         return operand
     if sharding is not None or weak_type:
       raise NotImplementedError
@@ -4507,7 +4508,8 @@ ad_util.aval_zeros_likers[ShapedArray] = zeros_like_shaped_array
 def empty_like_shaped_array(aval):
   out = core.pvary(empty2(aval.dtype, memory_space=aval.memory_space),
                    tuple(aval.mat.varying))
-  with use_abstract_mesh(aval.sharding.mesh):
+  mesh = aval.sharding.mesh
+  with contextlib.nullcontext() if mesh.empty else use_abstract_mesh(mesh):
     out = broadcast(out, aval.shape, out_sharding=aval.sharding)
   if core.typeof(out).layout != aval.layout:
     out = pjit.relayout(out, aval.layout)
@@ -4574,7 +4576,9 @@ def _tri(dtype: DTypeLike, shape: Shape, offset: DimSize) -> Array:
                                      sharding=None)
 
 def _stop_gradient(x):
-  if dtypes.issubdtype(core.typeof(x).dtype, dtypes.extended):
+  dtype = core.typeof(x).dtype
+  if (isinstance(dtype, dtypes.ExtendedDType) and
+      not hasattr(dtype._rules, 'tangent_dtype')):
     return x
   elif isinstance(x, ad.JVPTracer):
     return _stop_gradient(x.primal)
@@ -4728,26 +4732,27 @@ def full_like(x: ArrayLike | DuckTypedArray,
     return dtype_._rules.full(fill_shape, fill_value, dtype_)
 
   if sharding is None and shape is None and isinstance(x, core.Tracer):
-    sharding = x.aval.sharding  # pyrefly: ignore[missing-attribute]
+    sharding = getattr(x.aval, 'sharding', None)
   else:
     # If `x` has a sharding but no `_committed` attribute
     # (in case of ShapeDtypeStruct), default it to True.
+    # Tracer has special logic in handling sharding and even though
+    # hasattr(x, 'sharding') returns False, it is very slow.
+    # This bypasses the check.
+    x_sharding = (
+        None if isinstance(x, core.Tracer) else getattr(x, 'sharding', None)
+    )
     use_x_sharding = (
         sharding is None
-        # Tracer have special logic in handling sharding and even
-        # though hasattr(x, 'sharding') returns False, it is very slow.
-        # This bypasses the check.
-        and not isinstance(x, core.Tracer)
-        and hasattr(x, 'sharding')
-        and x.sharding is not None
-        and (x.sharding._is_concrete or not get_concrete_mesh().empty or
-             (isinstance(x.sharding, NamedSharding) and x.sharding.mesh._any_axis_explicit))
+        and x_sharding is not None
+        and (x_sharding._is_concrete or not get_concrete_mesh().empty or
+             (isinstance(x_sharding, NamedSharding) and x_sharding.mesh._any_axis_explicit))
         and getattr(x, '_committed', True)
         and not weak_type
-        and (fill_shape == np.shape(x) or x.sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
+        and (fill_shape == np.shape(x) or x_sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
     )
     if use_x_sharding:
-      sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      sharding = x_sharding
   val = full(fill_shape, _convert_element_type(fill_value, dtype_, weak_type),
              sharding=sharding)
   val = _full_like_insert_pvary(val, x)
@@ -4799,21 +4804,22 @@ def empty_like(x: ArrayLike | DuckTypedArray, *,
   dtype = _dtype(dtype) if dtype is not None else _dtype(x)
 
   if out_sharding is None and shape is None and isinstance(x, core.Tracer):
-    out_sharding = x.aval.sharding  # pyrefly: ignore[missing-attribute]
+    out_sharding = getattr(x.aval, 'sharding', None)
   else:
+    x_sharding = (
+        None if isinstance(x, core.Tracer) else getattr(x, 'sharding', None)
+    )
     use_x_sharding = (
         out_sharding is None
-        and not isinstance(x, core.Tracer)
-        and hasattr(x, 'sharding')
-        and x.sharding is not None
-        and (x.sharding._is_concrete or not get_concrete_mesh().empty or
-             (isinstance(x.sharding, NamedSharding) and x.sharding.mesh._any_axis_explicit))
+        and x_sharding is not None
+        and (x_sharding._is_concrete or not get_concrete_mesh().empty or
+             (isinstance(x_sharding, NamedSharding) and x_sharding.mesh._any_axis_explicit))
         and getattr(x, '_committed', True)
         and not weak_type
-        and (fill_shape == np.shape(x) or x.sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
+        and (fill_shape == np.shape(x) or x_sharding.is_fully_replicated)  # pyrefly: ignore[no-matching-overload]
     )
     if use_x_sharding:
-      out_sharding = x.sharding  # pyrefly: ignore[missing-attribute]
+      out_sharding = x_sharding
 
   if (out_sharding is not None and out_sharding._is_concrete):
     broadcast_shape = out_sharding.shard_shape(fill_shape)
@@ -11371,20 +11377,33 @@ def _reduce_val_and_idx_jvp(
       t_out, SymbolicZero(core.typeof(arg_idx).to_tangent_aval()))
 
 
-def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_order=None):
+def _reduce_chooser_jvp_rule(prim, primals, tangents, **params):
   # TODO(mattjj): an alternative is to use variadic reduce to compute the chosen
   # locations in a single pass (rather than comparing equality) and use a
   # gather, and/or even push along the chosen elements of g (b/112040122)
+  (operand,), (g,) = primals, tangents
+  if type(g) is ad_util.Zero:
+    ans = prim.bind(operand, **params)
+    return ans, ad_util.p2tz(ans)
+  axes = params['axes']
   shape = [1 if i in axes else d for i, d in enumerate(operand.shape)]
+  if config.fix_reduce_chooser_jvp.value:
+    # Fix operand so the reduction and equality check see bitwise-equivalent values.
+    operand = fix_value_p.bind(operand)
+    ans = prim.bind(operand, **params)
+    # Fix the bool mask so remat saves it rather than recomputing against ans.
+    mask = fix_value_p.bind(_eq_meet(operand, reshape(ans, shape)))
+    counts = reduce_sum(convert_element_type(mask, g.dtype), axes)
+    return ans, div(reduce_sum(select(mask, g, full_like(g, 0)), axes), counts)
+  ans = prim.bind(operand, **params)
   location_indicators = convert_element_type(
       _eq_meet(operand, reshape(ans, shape)), g.dtype)
   counts = reduce_sum(location_indicators, axes)
-  return div(reduce_sum(mul(g, location_indicators), axes), counts)
+  return ans, div(reduce_sum(mul(g, location_indicators), axes), counts)
 
 
 def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
-  ad.defjvp2(prim, _reduce_chooser_jvp_rule)
-  distribute_jvp = ad.primitive_jvps[prim]
+  distribute_jvp = partial(_reduce_chooser_jvp_rule, prim)
 
   def jvp_rule(primals, tangents, *, axes, out_sharding,
                reduction_order=None, gradient_convention='distribute'):
@@ -11399,13 +11418,12 @@ def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
         **_gradient_convention_kw(gradient_convention),
     )
     operand_aval = core.typeof(operand)
-    out_aval, _ = prim.abstract_eval(operand_aval, **bind_kwargs)
     if dtypes.issubdtype(operand_aval.dtype, np.complexfloating):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           f"complex dtypes under autodiff; got {operand_aval.dtype}.")
-    if (out_aval.sharding.spec.unreduced or getu(operand_aval, kind=None)[0] or
-        getr(operand_aval)):
+    if ((out_sharding is not None and out_sharding.spec.unreduced) or
+        getu(operand_aval, kind=None)[0] or getr(operand_aval)):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           "unreduced or reduced sharding under autodiff.")
@@ -11413,6 +11431,7 @@ def _def_reduce_chooser_jvp(prim, value_comparator, get_identity):
       raise NotImplementedError(
           f"{prim.name} with gradient_convention='first' does not support "
           "reduction_order under autodiff.")
+    prim.abstract_eval(operand_aval, **bind_kwargs)
     if not axes or any(core.definitely_equal(operand.shape[a], 0) for a in axes):
       ans = prim.bind(operand, **bind_kwargs)
       if not axes:
@@ -12328,7 +12347,7 @@ def _rng_bit_generator_sharding_rule(key, *, shape, dtype, algorithm,
   return (key.sharding, out_sharding)
 
 def _rng_bit_generator_vma_rule(key, *, shape, dtype, algorithm, out_sharding):
-  return (key.mat.varying, frozenset())
+  return (core.standard_vma_rule('rng_bit_generator', key),) * 2
 
 def _rng_bit_generator_dtype_rule(key, *, shape, dtype, algorithm, out_sharding):
   del shape, algorithm
@@ -13099,11 +13118,16 @@ def _optimization_barrier_abstract_eval(*args):
 optimization_barrier_p.def_effectful_abstract_eval(
     _optimization_barrier_abstract_eval)
 
-def _optimization_barrier_lowering_rule(ctx, *args):
+def _optimization_barrier_lowering_rule(ctx, *args, frontend_attributes=None):
   barrier_types = map(partial(mlir._aval_to_ir_types, ctx.module_context),
                       ctx.avals_in)
   flat_args, _ = mlir.ir_tree_registry.flatten(args)
   barrier_op = hlo.OptimizationBarrierOp(flat_args)
+  if frontend_attributes:
+    mlir._update_frontend_attributes(
+        barrier_op.operation,
+        {k: ir.StringAttr.get(v) for k, v in frontend_attributes.items()},
+    )
   _, treedef = mlir.ir_tree_registry.flatten(barrier_types)
   out = [mlir.lower_with_sharding_in_types(ctx, op, aval)
          if isinstance(aval, core.ShapedArray) else op
@@ -13173,6 +13197,43 @@ def _optimization_barrier_to_lojax(*hi_args):
   assert next(lo_outs, None) is None
   return hi_outs
 optimization_barrier_p.to_lojax = _optimization_barrier_to_lojax  # type: ignore
+
+
+def fix_value(operand: Any) -> Any:
+  """Fix ``operand`` so all consumers observe bitwise-equivalent values."""
+  return tree_util.tree_map(fix_value_p.bind, operand)
+
+
+fix_value_p = core.Primitive('fix_value')
+fix_value_p.def_impl(lambda x: x)
+fix_value_p.def_abstract_eval(lambda x: x)
+mlir.register_lowering(
+    fix_value_p,
+    partial(
+        _optimization_barrier_lowering_rule,
+        frontend_attributes={"xla_fix_value": "true"},
+    ),
+)
+core.collective_rules[fix_value_p] = _optimization_barrier_collective_rule
+batching.defvectorized(fix_value_p)
+ad.defjvp(fix_value_p, lambda g, x: g)
+ad.primitive_transposes[fix_value_p] = lambda ct, x: [ct]
+pe.partial_eval_jaxpr_custom_rules[fix_value_p] = (
+    lambda saveable, unks_in, inst_in, eqn:
+    (None, eqn, [True], [True], []) if unks_in[0] else (eqn, None, [False], [False], []))
+
+def _fix_value_remat(trace, x):
+  del trace
+  from jax._src.ad_checkpoint import primal_left_tangent_right
+  out = remat.reduce_precision(fix_value_p.bind(x))
+  return out, out, primal_left_tangent_right
+remat.rules[fix_value_p] = _fix_value_remat
+
+fix_value_p.is_high = lambda aval: aval.is_high  # type: ignore
+def _fix_value_to_lojax(hi_x):
+  aval = core.typeof(hi_x)
+  return aval.raise_val(*(fix_value_p.bind(x) for x in aval.lower_val(hi_x)))
+fix_value_p.to_lojax = _fix_value_to_lojax  # type: ignore
 
 
 def _array_reduce_precision_handler(t, x):

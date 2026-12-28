@@ -43,7 +43,10 @@ jax_multiplatform_test(
             "//tests/config:is_tsan": 12,
             "//conditions:default": 5,
         }),
-        "gpu": 10,
+        "gpu": if_oss(
+            20,
+            google_value = 10,
+        ),
         "tpu": 5,
     },
     deps = [
@@ -292,6 +295,15 @@ jax_multiplatform_test(
 jax_py_test(
     name = "cloud_tpu_cluster_test",
     srcs = ["cloud_tpu_cluster_test.py"],
+    deps = [
+        "//jax",
+        "//jax/_src:test_util",
+    ] + py_deps("absl/testing"),
+)
+
+jax_py_test(
+    name = "k8s_cluster_test",
+    srcs = ["k8s_cluster_test.py"],
     deps = [
         "//jax",
         "//jax/_src:test_util",
@@ -1053,6 +1065,7 @@ jax_multiplatform_test(
     srcs = ["lax_scipy_special_functions_test.py"],
     backend_tags = {
         "cpu": [
+            "cpu:4",
             "nomsan",  # Times out.
             "notsan",  # Times out.
         ],

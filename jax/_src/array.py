@@ -1000,14 +1000,16 @@ def _array_from_process_local_data(
         f" {processed_sharding} of type {type(processed_sharding)}")
   local_shape = local_data.shape
   if global_shape is None:
-    global_shape = local_to_global_shape(  # pyrefly: ignore[bad-assignment]
+    resolved_global_shape = local_to_global_shape(
         processed_sharding, local_shape)
-    assert global_shape is not None
-    if None in global_shape:
+    assert resolved_global_shape is not None
+    if None in resolved_global_shape:
       raise ValueError(
           "Unable to compute global_shape due to non-uniform sharding."
-          f" Specify global shape directly. Partially computed {global_shape=}."
+          f" Specify global shape directly. Partially computed"
+          f" global_shape={resolved_global_shape!r}."
       )
+    global_shape = tuple(d for d in resolved_global_shape if d is not None)
   elif None in global_shape:
     raise ValueError(f"{global_shape=} has Nones. This is not supported.")
   full_dim = []

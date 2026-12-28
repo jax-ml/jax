@@ -18,6 +18,7 @@ import unittest
 
 import jax
 from jax._src import test_multiprocess as jt_multiprocess
+from jax._src import test_util as jtu
 
 
 class TpuDeviceTest(jt_multiprocess.MultiProcessTest):
@@ -43,9 +44,13 @@ class TpuDeviceTest(jt_multiprocess.MultiProcessTest):
         device.gpu_type
 
   def test_memory(self):
+    expected_memory_kinds = ['device', 'pinned_host', 'unpinned_host']
+    if jtu.is_libtpu_at_least('0.0.56'):
+      expected_memory_kinds.append('swap')
+    expected_memory_kinds_str = ', '.join(expected_memory_kinds)
     for device in jax.devices():
       device_is_local = device.process_index == jax.process_index()
-      self.assertLen(device.addressable_memories(), 4)
+      self.assertLen(device.addressable_memories(), len(expected_memory_kinds))
       hbm = device.addressable_memories()[0]
       self.assertEqual(
           hbm.process_index == device.process_index, device_is_local)
@@ -65,8 +70,8 @@ class TpuDeviceTest(jt_multiprocess.MultiProcessTest):
       with self.assertRaisesRegex(
           jax.errors.JaxRuntimeError,
           'INVALID_ARGUMENT: Could not find memory addressable by device TPU.*'
-          ' Device TPU.* can address the following memory kinds: device,'
-          ' pinned_host, unpinned_host, swap. Got memory kind: gpu_hbm',
+          ' Device TPU.* can address the following memory kinds:'
+          f' {expected_memory_kinds_str}. Got memory kind: gpu_hbm',
       ):
         device.memory('gpu_hbm')
 

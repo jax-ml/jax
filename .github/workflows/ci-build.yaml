@@ -14,7 +14,7 @@ permissions: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   # Don't cancel in-progress jobs for main branches.
-  cancel-in-progress: ${{ github.ref != 'main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   UV_DEFAULT_INDEX: "https://us-python.pkg.dev/ml-oss-artifacts-published/pypi-mirror/simple"
@@ -117,7 +117,7 @@ jobs:
         CMAKE_ARGS: -DCMAKE_CXX_COMPILER=g++ -DJAX_FFI_EXAMPLE_ENABLE_CUDA=ON
       run: |
         PKG_INSTALL_START_TIME=$(date +%s)
-        uv pip install --python "$PYTHON_BIN" '.[cuda12]'
+        uv pip install --python "$PYTHON_BIN" '.[cuda13]'
         uv pip install --python "$PYTHON_BIN" './examples/ffi[test]'
         echo "### ffi dependency install" >> "$GITHUB_STEP_SUMMARY"
         echo "- duration: $(( $(date +%s) - PKG_INSTALL_START_TIME ))s" >> "$GITHUB_STEP_SUMMARY"

@@ -779,6 +779,7 @@ def _launch(
   user_smem_bytes = _smem_tree_size(smem_buffers)
 
   smem_bytes = user_smem_bytes
+  profiler_start: int | None = None
   if profiler_spec is not None:
     # Profiler array stores values in 64 bit chunks (vectors of size 2
     # of 32-bit elements), and so the starting address needs to be 64
@@ -832,6 +833,7 @@ def _launch(
     )
 
     if profiler_spec:
+      assert profiler_start is not None
       prof_smem = _slice_smem(
           ir.MemRefType.get(
               (profiler_spec.smem_i32_elements(block=block),),
@@ -839,7 +841,7 @@ def _launch(
               memory_space=utils.smem(),
           ),
           dynamic_smem,
-          profiler_start,  # pyrefly: ignore[unbound-name]
+          profiler_start,
           lowering_semantics,
       )
       if lowering_semantics == LoweringSemantics.Warpgroup:
@@ -895,6 +897,7 @@ def _launch(
       if math.prod(cluster) != 1:
         _cluster_arrive_relaxed_aligned()
         _cluster_wait_aligned()
+      is_init_warp: ir.Value | None = None
       if tmem_allocs:
         init_warp_ctx: contextlib.AbstractContextManager
         if lowering_semantics == LoweringSemantics.Warpgroup:
@@ -954,7 +957,8 @@ def _launch(
       if lowering_semantics == LoweringSemantics.Warpgroup:
         init_warp_ctx = contextlib.nullcontext()
       else:
-        init_warp_ctx = utils.when(is_init_warp)  # pyrefly: ignore[unbound-name]
+        assert is_init_warp is not None
+        init_warp_ctx = utils.when(is_init_warp)
       with init_warp_ctx:
         for alloc in tmem_allocs:
           alloc.dealloc()

@@ -65,7 +65,7 @@ data must be immutable, because it will be stored in function memoization tables
 from __future__ import annotations
 
 from collections import ChainMap
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Generator, Hashable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -160,7 +160,7 @@ _store_scope: ContextVar[ChainMap[Store, Any] | None] = ContextVar(
 def store_scope(
     vals: Sequence[tuple[Store, Any]] = (),
     fresh: Sequence[Store | EqualStore | None] = (),
-) -> Iterator[dict[Store, Any]]:
+) -> Generator[dict[Store, Any], None, None]:
   """Context-local Store values; yields the dict of values set in this scope."""
   local: dict[Store, Any] = dict(vals)
   for s in fresh:

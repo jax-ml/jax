@@ -84,8 +84,6 @@ class GpuInfoStaticTest(jtu.JaxTestCase):
   def test_get_gpu_info_abstract_device(
       self, device_kind, expected, platform="gpu"
   ):
-    if gpu_info._gpu_spec is None:
-      self.skipTest("jaxlib._gpu_spec is not available")
     with (
         jax.default_device(jax.devices("cpu")[0]),
         jax.sharding.use_abstract_mesh(_abstract_mesh(device_kind, platform)),
@@ -144,8 +142,6 @@ class GpuInfoStaticTest(jtu.JaxTestCase):
 
   @jtu.thread_unsafe_test()  # Uses mock.patch.
   def test_get_gpu_info_spec_device(self):
-    if gpu_info._gpu_spec is None:
-      self.skipTest("jaxlib._gpu_spec is not available")
     self.addCleanup(gpu_info.get_gpu_info.cache_clear)
     device = types.SimpleNamespace(platform="gpu", device_kind="NVIDIA H200")
     with mock.patch.object(

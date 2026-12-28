@@ -215,7 +215,7 @@ def array(object: Any, dtype: DTypeLike | None = None, *, copy: bool = True,
   # Use device_put to avoid a copy for ndarray inputs.
   if (not copy and isinstance(object, np.ndarray) and
       (dtype is None or dtype == object.dtype) and (ndmin <= object.ndim) and
-      device is None):
+      sharding is None):
     if dtype is not None:
       # If there is an explicit dtype, we've already canonicalized things and
       # device_put should not canonicalize again.

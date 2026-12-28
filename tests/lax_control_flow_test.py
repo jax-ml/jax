@@ -3847,6 +3847,26 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     # which should merge into 1 shared residual rather than 2.
     self.assertLen(cond_res, 1)
 
+  def test_zero_tangent_instantiate_no_residual(self):
+    x = jnp.ones(4, dtype=jnp.float32)
+
+    def f(z):
+      step = lambda c, _: ((c[0] + c[1], jnp.zeros_like(c[1])), None)
+      return lax.scan(step, (z, z), length=3)[0][0].sum()
+
+    _, f_vjp = jax.vjp(f, x)
+    self.assertEmpty(jax.tree.leaves(f_vjp))
+    self.assertAllClose(f_vjp(jnp.float32(1.0))[0], jnp.full_like(x, 2.0))
+
+    preds = jnp.array([True, False, True])
+    def g(z):
+      step = lambda c, p: (c, lax.cond(p, lambda u: u * 2.0, jnp.zeros_like, c))
+      return lax.scan(step, z, preds)[1].sum()
+
+    _, g_vjp = jax.vjp(g, x)
+    self.assertEqual([r.dtype for r in jax.tree.leaves(g_vjp)], [jnp.int32])
+    self.assertAllClose(g_vjp(jnp.float32(1.0))[0], jnp.full_like(x, 4.0))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

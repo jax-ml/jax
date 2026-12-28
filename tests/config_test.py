@@ -28,6 +28,12 @@ jax_test_bool_config = config.bool_state(
     help='Configuration only used for tests.',
 )
 
+jax_test_optional_bool_config = config.optional_bool_state(
+    name='jax_test_optional_bool_config',
+    default=None,
+    help='Configuration only used for tests.',
+)
+
 jax_test_enum_config = config.enum_state(
     name='jax_test_enum_config',
     enum_values=['default', 'xxx', 'yyy'],
@@ -96,19 +102,36 @@ class ConfigTest(jtu.JaxTestCase):
         pass
     self.assertEqual(jax_test_enum_config.value, 'default')
 
-  def test_bool_config_update_validation(self):
-    self.assertEqual(jax_test_bool_config.value, True)
-    with self.assertRaisesRegex(ValueError, "invalid bool"):
-      jax.config.update('jax_test_bool_config', InvalidBool())
-    # Error should raise before changing the value
-    self.assertEqual(jax_test_bool_config.value, True)
+  @parameterized.parameters(
+      (jax_test_bool_config, InvalidBool(), TypeError),
+      (jax_test_bool_config, 0, TypeError),
+      (jax_test_bool_config, None, TypeError),
+      (jax_test_bool_config, 'maybe', ValueError),
+      (jax_test_optional_bool_config, InvalidBool(), TypeError),
+      (jax_test_optional_bool_config, 0, TypeError),
+      (jax_test_optional_bool_config, 'maybe', ValueError),
+  )
+  def test_bool_config_validation(self, cfg, bad_val, expected_exc):
+    default = cfg.value
+    with self.assertRaises(expected_exc):
+      jax.config.update(cfg.name, bad_val)
+    with self.assertRaises(expected_exc), cfg(bad_val):
+      pass
+    self.assertEqual(cfg.value, default)
 
-  def test_bool_config_context_validation(self):
-    self.assertEqual(jax_test_bool_config.value, True)
-    with self.assertRaisesRegex(ValueError, "invalid bool"):
-      with jax_test_bool_config(InvalidBool()):
-        pass
-    self.assertEqual(jax_test_bool_config.value, True)
+  @parameterized.parameters(
+      (jax_test_bool_config, 'false', False),
+      (jax_test_bool_config, '0', False),
+      (jax_test_bool_config, 'TRUE', True),
+      (jax_test_optional_bool_config, 'no', False),
+      (jax_test_optional_bool_config, 'true', True),
+      (jax_test_optional_bool_config, None, None),
+  )
+  def test_bool_config_parsing(self, cfg, val, expected):
+    with jtu.global_config_context(**{cfg.name: val}):
+      self.assertIs(cfg.value, expected)
+    with cfg(val):
+      self.assertIs(cfg.value, expected)
 
   def test_cloud_tpu_init(self):
     if not jtu.is_cloud_tpu():

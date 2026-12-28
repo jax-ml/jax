@@ -20,7 +20,6 @@ from typing import Any
 
 from jax._src import tree_util
 from jax._src.lib import donation_recovery as _donation_recovery
-from jax._src.lib import xla_version
 
 
 class RecoveryFuture:
@@ -59,11 +58,6 @@ class DonationRecovery:
   """Context manager for recovering donated argument buffers on failure."""
 
   def __init__(self):
-    if _donation_recovery is None or xla_version < 91:
-      raise RuntimeError(
-          "DonationRecovery requires jaxlib_extension_version >= 527 and "
-          "xla_version >= 91."
-      )
     self._scope = _donation_recovery.DonationRecoveryScope()
 
   def __enter__(self) -> DonationRecovery:

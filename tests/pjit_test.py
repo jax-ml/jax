@@ -40,7 +40,6 @@ from jax._src import pretty_printer as pp
 from jax import stages
 from jax import lax
 from jax._src.lax import lax as lax_internal
-from jax._src.lib import xla_version
 from jax.lax import with_sharding_constraint
 from jax._src.xla_metadata import set_xla_metadata
 from jax._src.random import prng
@@ -434,10 +433,7 @@ class PJitTest(jtu.BufferDonationTestCase):
 
     x = jax.device_put(np.arange(16).reshape(8, 2), s)
     f(x)
-    if xla_version >= 94:
-      self.assertDeleted(x)
-    else:
-      self.assertNotDeleted(x)
+    self.assertDeleted(x)
 
   @jtu.run_on_devices('tpu', 'cpu', 'gpu')
   def testBufferDonationDifferentIOShapes(self):
@@ -5271,6 +5267,19 @@ class ShardingInTypesTest(jtu.JaxTestCase):
 
     out = jnp.asarray(np_inp, dtype=jnp.int32, out_sharding=P('x'))
     self.assertEqual(out.sharding, NamedSharding(mesh, P('x', None)))
+
+  @jtu.with_explicit_mesh((2, 1), ('x', 'y'))
+  def test_jnp_asarray_ndarray_out_sharding(self, mesh):
+    np_inp = np.arange(16, dtype=np.float32).reshape(8, 2)
+    expected = NamedSharding(mesh, P('x', None))
+
+    out = jnp.asarray(np_inp, out_sharding=P('x'))
+    self.assertEqual(out.sharding, expected)
+    self.assertArraysEqual(out, np_inp)
+
+    out = jnp.array(np_inp, copy=False, out_sharding=P('x'))
+    self.assertEqual(out.sharding, expected)
+    self.assertArraysEqual(out, np_inp)
 
   @parameterized.named_parameters(
       ('all', None, P('x', 'y'), P(), True),

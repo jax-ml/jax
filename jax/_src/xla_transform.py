@@ -22,7 +22,6 @@ import enum
 from jax._src import xla_bridge
 from jax._src.lib import _jax
 from jax._src.lib import _xla
-from jax._src.lib import jaxlib_extension_version
 
 
 class PipelineStage(enum.Enum):
@@ -129,13 +128,7 @@ def register_hlo_module_transformation2(
     platforms: The list of platforms to register the pass for (e.g. ``"cpu"``,
       ``"tpu"``). If ``None``, the pass is registered for all known backends by
       default. Can be a single platform string or a sequence of strings.
-
-  Raises:
-    NotImplementedError: if the installed jaxlib cannot pass the module config.
   """
-  if jaxlib_extension_version < 530:
-    raise NotImplementedError(
-        "register_hlo_module_transformation2 requires a newer jaxlib.")
   _register(callback, name, stage, platforms, pass_module_config=True)
 
 

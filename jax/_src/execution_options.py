@@ -20,7 +20,6 @@ from collections.abc import Generator, Mapping, Sequence
 import contextlib
 
 from jax._src.lib import _jax
-from jax._src.lib import jaxlib_extension_version
 
 CustomOptionValue = bool | int | float | str | Sequence[int]
 
@@ -33,8 +32,7 @@ execution_options_context_manager = _jax.config.Config[
     include_in_jit_key=False,
     include_in_trace_context=False,
 )
-if jaxlib_extension_version >= 533:
-  _jax.set_execution_options_state(execution_options_context_manager)
+_jax.set_execution_options_state(execution_options_context_manager)
 
 
 @contextlib.contextmanager

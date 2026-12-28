@@ -133,7 +133,6 @@ bazel ${bazel_startup_options[@]+"${bazel_startup_options[@]}"} $JAXCI_BAZEL_CPU
     --test_env=JAX_SKIP_SLOW_TESTS=true \
     --test_env=JAX_ENABLE_X64="$JAXCI_ENABLE_X64" \
     --test_output=errors \
-    --nocache_test_results \
     --remote_download_regex='.*test\.xml$' \
     --color=yes \
     -- \

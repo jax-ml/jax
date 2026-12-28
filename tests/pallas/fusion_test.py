@@ -1222,6 +1222,308 @@ class FusionTest(jtu.JaxTestCase):
           jax.jit(lambda a: lax.cond(a.sum() > 0, lambda y: y, lambda y: -y, a))
       )(x)
 
+  def test_lazy_fusible_traces_once_in_fuse(self):
+    x = jnp.arange(16, dtype=jnp.float32).reshape((4, 4))
+    counts = {"eager": 0, "pytree": 0, "standalone": 0}
+    seen_lazy = []
+
+    @fuser.fusible
+    def eager_fn(x_fn, out_fn):
+      counts["eager"] += 1
+      return (out_fn or (lambda v: v))(x_fn() * 2.0)
+
+    y_eager = jax.jit(fuser.fuse(lambda a: eager_fn(a + 1.0) + 3.0))(x)
+    self.assertEqual(counts["eager"], 2)
+
+    def run_lazy(a, *, scale=1.0):
+      def inner(x_fn, out_fn, *, scale=1.0):
+        seen_lazy.append(disable_nested_fuse.value)
+        return (out_fn or (lambda v: v))(x_fn() * scale)
+
+      return fuser.fusible(
+          inner, out_type=jax.ShapeDtypeStruct(a.shape, a.dtype)
+      )(a, scale=scale)
+
+    y_lazy = jax.jit(
+        fuser.fuse(lambda a: run_lazy(a + 1.0, scale=2.0) + 3.0)
+    )(x)
+    self.assertEqual(seen_lazy, [False])
+    np.testing.assert_allclose(y_lazy, y_eager)
+
+    # AbstractValue leaves are also accepted directly.
+    y_aval = jax.jit(
+        fuser.fuse(
+            lambda a: fuser.fusible(
+                lambda x_fn, out_fn: (out_fn or (lambda v: v))(x_fn() * 2.0),
+                out_type=jax.typeof(a),
+            )(a + 1.0)
+            + 3.0
+        )
+    )(x)
+    np.testing.assert_allclose(y_aval, y_eager)
+
+    # Callable out_type is not supported (matching pl.kernel).
+    @fuser.fusible(out_type=lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype))
+    def callable_out_type(x_fn, out_fn):
+      return (out_fn or (lambda v: v))(x_fn())
+
+    with self.assertRaises(TypeError):
+      jax.jit(fuser.fuse(callable_out_type))(x)
+
+    def run_inline(a):
+      sds = jax.ShapeDtypeStruct(a.shape, a.dtype)
+
+      def inner(x_fn, out_fns):
+        counts["pytree"] += 1
+        v, (o0, o1) = x_fn(), out_fns
+        return (o0(v) if o0 else v), (o1(v * 2.0) if o1 else v * 2.0)
+
+      return fuser.fusible(
+          inner, output_fusion_prefix=(True, True), out_type=(sds, sds)
+      )(a)
+
+    o0, o1 = jax.jit(
+        fuser.fuse(
+            lambda a: ((r := run_inline(a + 1.0)), (r[0] + 3.0, r[1] - 1.0))[1]
+        )
+    )(x)
+    self.assertEqual(counts["pytree"], 1)
+    np.testing.assert_allclose(o0, x + 4.0)
+    np.testing.assert_allclose(o1, (x + 1.0) * 2.0 - 1.0)
+
+    # Standalone eager + jit calls outside fuser.fuse still work with consts.
+    bias = jnp.full((4, 4), 5.0, dtype=jnp.float32)
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct(x.shape, x.dtype))
+    def standalone(x_fn, out_fn):
+      counts["standalone"] += 1
+      return (out_fn or (lambda v: v))(x_fn() + bias)
+
+    np.testing.assert_allclose(standalone(x), x + bias)
+    np.testing.assert_allclose(jax.jit(standalone)(x), x + bias)
+    self.assertEqual(counts["standalone"], 2)
+
+  def test_lazy_fusible_shard_map_traces_once(self):
+    mesh = jax.make_mesh((jax.device_count(),), ("data",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.P("data"))
+    x = jax.device_put(
+        jnp.ones(jax.device_count() * 8, dtype=jnp.float32), sharding
+    )
+    varying_mat = jax.sharding.ManualAxisType(varying=frozenset({"data"}))
+
+    for check_vma, mat in (
+        (True, varying_mat),
+        (False, None),
+        # manual_axis_type is dropped when check_vma=False.
+        (False, varying_mat),
+    ):
+      traces = 0
+
+      def kernel(a):
+        def inner(x_fn, out_fn):
+          nonlocal traces
+          traces += 1
+          return (out_fn or (lambda v: v))(x_fn() * 2.0)
+
+        out_type = jax.ShapeDtypeStruct(
+            a.shape, a.dtype, manual_axis_type=mat
+        )
+        return fuser.fusible(inner, out_type=out_type)(a)
+
+      @jax.jit
+      @fuser.fuse
+      def f(x):
+        z = jax.shard_map(
+            kernel,
+            mesh=mesh,
+            in_specs=jax.P("data"),
+            out_specs=jax.P("data"),
+            check_vma=check_vma,
+        )(x + 1.0)
+        return z + 3.0
+
+      np.testing.assert_allclose(f(x), (x + 1.0) * 2.0 + 3.0)
+      self.assertEqual(traces, 1)
+
+    def missing_mat_kernel(a):
+      return fuser.fusible(
+          lambda x_fn, out_fn: (out_fn or (lambda v: v))(x_fn() * 2.0),
+          out_type=jax.ShapeDtypeStruct(a.shape, a.dtype),
+      )(a)
+
+    with self.assertRaisesRegex(ValueError, "manual_axis_type"):
+      jax.jit(
+          fuser.fuse(
+              lambda a: jax.shard_map(
+                  missing_mat_kernel,
+                  mesh=mesh,
+                  in_specs=jax.P("data"),
+                  out_specs=jax.P("data"),
+                  check_vma=True,
+              )(a)
+          )
+      )(x)
+
+  def test_lazy_fusible_out_type_validation(self):
+    x = jnp.ones((4, 4), dtype=jnp.float32)
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct((4, 8), jnp.float32))
+    def wrong_shape(x_fn, out_fn):
+      return (out_fn or (lambda v: v))(x_fn())
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: wrong_shape(a)))(x)
+
+    # Shape-reducing epilogue must not mask a wrong out_type.
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: wrong_shape(a).mean(axis=-1)))(x)
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      with disable_nested_fuse(True):
+        jax.jit(lambda a: wrong_shape(a))(x)
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct((4, 4), jnp.int32))
+    def wrong_dtype(x_fn, out_fn):
+      return (out_fn or (lambda v: v))(x_fn())
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: wrong_dtype(a)))(x)
+
+    # Dtype-casting epilogue must not mask a wrong out_type.
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: wrong_dtype(a).astype(jnp.bfloat16)))(x)
+
+    # Also caught when unpacking the output fusion via get_fusion_values.
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct((4, 4), jnp.int32))
+    def wrong_dtype_via_get_values(x_fn, out_fn):
+      v = x_fn()
+      if out_fn is None:
+        return v
+      fn, vals, _ = fuser.get_fusion_values(
+          out_fn, jax.ShapeDtypeStruct(v.shape, v.dtype)
+      )
+      return fn(vals, v)
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(
+          fuser.fuse(
+              lambda a: wrong_dtype_via_get_values(a).astype(jnp.bfloat16)
+          )
+      )(x)
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct((4, 4), jnp.float32))
+    def extra_leaf(x_fn, out_fn):
+      v = x_fn()
+      return (v, v * 2.0) if out_fn is None else out_fn((v, v * 2.0))
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: extra_leaf(a)))(x)
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: extra_leaf(a) + 1.0))(x)
+
+    sds = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+
+    @fuser.fusible(out_type=(sds, sds))
+    def wrong_pytree(x_fn, out_fn):
+      v = x_fn()
+      return [v, v] if out_fn is None else out_fn([v, v])
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: wrong_pytree(a)))(x)
+
+    with self.assertRaisesRegex(TypeError, "out_type"):
+      jax.jit(fuser.fuse(lambda a: (r := wrong_pytree(a))[0] + r[1]))(x)
+
+    # Tuple output fusions accept both a single tuple arg and unpacked args.
+    for unpack in (False, True):
+      @fuser.fusible(out_type=(sds, sds))
+      def tuple_out(x_fn, out_fn, *, _unpack=unpack):
+        v = x_fn()
+        if out_fn is None:
+          return (v, v * 2.0)
+        return out_fn(v, v * 2.0) if _unpack else out_fn((v, v * 2.0))
+
+      res = jax.jit(fuser.fuse(lambda a: (r := tuple_out(a))[0] + r[1]))(x)
+      np.testing.assert_allclose(res, x * 3.0)
+
+    # Weak-typed Python scalars match declared ShapeDtypeStruct via typematch.
+    scalar_dtype = jnp.asarray(1.0).dtype
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct((), scalar_dtype))
+    def weak_scalar(x_fn, out_fn):
+      _ = x_fn()
+      return 1.0 if out_fn is None else out_fn(1.0)
+
+    np.testing.assert_allclose(jax.jit(fuser.fuse(weak_scalar))(x), 1.0)
+    np.testing.assert_allclose(
+        jax.jit(fuser.fuse(lambda a: weak_scalar(a) + 2.0))(x), 3.0
+    )
+    with disable_nested_fuse(True):
+      np.testing.assert_allclose(jax.jit(weak_scalar)(x), 1.0)
+
+  def test_eager_fusible_skips_out_type_validation(self):
+    x = jnp.ones((4, 4), dtype=jnp.float32)
+
+    @fuser.fusible
+    def eager_extra_leaf(x_fn, out_fn):
+      v = x_fn()
+      return v if out_fn is None else (out_fn(v)[0], v)
+
+    # Eager fusibles have no out_type, so they must not raise an out_type
+    # mismatch TypeError when fused outputs differ from the trivial trace.
+    np.testing.assert_allclose(
+        jax.jit(fuser.fuse(lambda a: eager_extra_leaf(a) + 1.0))(x), x + 1.0
+    )
+
+    @fuser.fusible
+    def eager_cast_on_fuse(x_fn, out_fn):
+      v = x_fn()
+      return v if out_fn is None else out_fn(v)[0].astype(jnp.bfloat16)
+
+    out = jax.jit(fuser.fuse(lambda a: eager_cast_on_fuse(a) + 1.0))(x)
+    self.assertEqual(out.dtype, jnp.bfloat16)
+
+  def test_lazy_fusible_ref_input_falls_back_to_eager(self):
+    x = jnp.ones((4, 4), dtype=jnp.float32)
+    traces = 0
+
+    @fuser.fusible(out_type=jax.ShapeDtypeStruct(x.shape, x.dtype))
+    def write_ref(x_fn, ref_fn, out_fn):
+      nonlocal traces
+      traces += 1
+      v = x_fn()
+      ref_fn()[...] = v * 2.0
+      return (out_fn or (lambda y: y))(v)
+
+    @jax.jit
+    def f(a):
+      r = jax.new_ref(jnp.zeros_like(a))
+      with disable_nested_fuse(True):
+        _ = write_ref(a, r)
+      return r[...]
+
+    np.testing.assert_allclose(f(x), x * 2.0)
+    self.assertEqual(traces, 1)
+
+  def test_lazy_fusible_closed_tracer_unfused_raises(self):
+    x = jnp.ones((4, 4), dtype=jnp.float32)
+    y = jnp.ones((4, 4), dtype=jnp.float32)
+
+    def f(a, b):
+      @fuser.fusible(out_type=jax.ShapeDtypeStruct(a.shape, a.dtype))
+      def inner(x_fn, out_fn):
+        return (out_fn or (lambda v: v))(x_fn() + b)
+
+      with disable_nested_fuse(True):
+        return inner(a).sum()
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "cannot capture traced JAX values.*explicit arguments.*omit `out_type`",
+    ):
+      jax.grad(f, argnums=1)(x, y)
+
 
 @dataclasses.dataclass(frozen=True)
 class ArrayTuple:

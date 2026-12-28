@@ -74,9 +74,11 @@ class AllGatherTest(htu.HypothesisShardedTestCase):
   def setUp(self):
     if not jtu.test_device_matches(["tpu"]):
       self.skipTest("Need TPU devices")
-    if not jtu.is_device_tpu(version=5, variant="e"):
+    if not jtu.is_device_tpu(
+        version=5, variant="e"
+    ) and not jtu.is_device_tpu_at_least(6):
       # TODO(sharadmv,apaszke): expand support to more versions
-      self.skipTest("Currently only supported on TPU v5e")
+      self.skipTest("Currently only supported on TPU v5e and v6+")
 
     super().setUp()
 

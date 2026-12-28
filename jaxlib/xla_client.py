@@ -45,7 +45,7 @@ ifrt_programs = _xla.ifrt_programs
 # Please suffix the version number with a brief description of your change
 # in a comment. The goal here is to force a merge conflict if two changes
 # attempt to grab the same version number.
-_version = 539  # Custom layout in batched_device_put
+_version = 541  # Bind the new autotune cache DebugOptions fields
 
 # An internal increasing version number for protecting jaxlib code against
 # xla changes.
@@ -365,7 +365,7 @@ def LoadedExecutable_execute_with_token(self, arguments, device=None):
   results = self.execute_sharded(arguments, with_tokens=True)
   return (
       [x[0] for x in results.disassemble_into_single_device_arrays()],
-      results.consume_token().get_token(0),
+      results.consume_token(),
   )
 
 

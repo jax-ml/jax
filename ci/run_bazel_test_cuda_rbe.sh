@@ -68,6 +68,7 @@ INVOCATION_ID=$(python3 ci/utilities/generate_invocation_id.py)
 bazel test --invocation_id="$INVOCATION_ID" \
       --config=rbe_linux_x86_64_cuda${JAXCI_CUDA_VERSION} \
       --profile="$TEST_ARTIFACTS_DIR/bazel_profile.json.gz" \
+      --build_runfile_links=false \
       --repo_env=HERMETIC_PYTHON_VERSION="$JAXCI_HERMETIC_PYTHON_VERSION" \
       --@rules_python//python/config_settings:py_freethreaded="$FREETHREADED_FLAG_VALUE" \
       $OVERRIDE_XLA_REPO \

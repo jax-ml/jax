@@ -24,9 +24,7 @@ https://docs.jax.dev/en/latest/pallas/index.html.
 from jax.pallas import *  # noqa: F403
 
 # Deprecated APIs not exported from jax.pallas.
-from jax._src.pallas.core import core_map as _deprecated_core_map
 from jax._src.pallas.primitives import DeviceIdType as _deprecated_DeviceIdType
-from jax._src.pallas.primitives import reciprocal as _deprecated_reciprocal
 
 
 import jax.pallas as _pallas
@@ -42,37 +40,20 @@ _deprecations = {
         ),
         _deprecated_DeviceIdType,
     ),
-    # Added August 17, 2026
+    # Finalized in JAX v0.13.0
+    # TODO(jakevdp): remove these for JAX v0.14.0.
     "reciprocal": (
         (
-            "jax.experimental.pallas.reciprocal was moved to"
-            " jax.experimental.pallas.tpu. Accessing it via"
-            " jax.experimental.pallas is deprecated."
-        ),
-        _deprecated_reciprocal,
-    ),
-    # Added August 11, 2026
-    "core_map": (
-        (
-            "jax.experimental.pallas.core_map is deprecated, use"
-            " jax.experimental.pallas.kernel instead."
-        ),
-        _deprecated_core_map,
-    ),
-    # Finalized in JAX v0.12.0
-    # TODO(slebedev): remove these for JAX v0.13.0.
-    "dot": (
-        (
-            "pl.dot was deprecated in JAX v0.11.0, and removed in JAX v0.12.0."
-            " Use jax.numpy.dot, jax.numpy.einsum or the @ operator instead in"
-            " TPU or MGPU kernels."
+            "jax.experimental.pallas.reciprocal was deprecated in JAX v0.11.2"
+            " and removed in JAX v0.13.0. Use jax.pallas.tpu.reciprocal"
+            " instead."
         ),
         None,
     ),
-    "debug_checks_enabled": (
+    "core_map": (
         (
-            "pl.debug_checks_enabled was deprecated in JAX v0.11.0, and removed"
-            " in JAX v0.12.0. Use pl.enable_debug_checks instead."
+            "jax.experimental.pallas.core_map was deprecated in JAX v0.11.1"
+            " and removed in JAX v0.13.0. Use jax.pallas.kernel instead."
         ),
         None,
     ),
@@ -82,8 +63,6 @@ del _pallas
 import typing
 if typing.TYPE_CHECKING:
   DeviceIdType = _deprecated_DeviceIdType
-  core_map = _deprecated_core_map
-  reciprocal = _deprecated_reciprocal
 else:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)

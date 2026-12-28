@@ -39,7 +39,7 @@ repos:
   - id: ruff
 
 - repo: https://github.com/pyrefly-org/pyrefly-pre-commit
-  rev: ee836aa738199a6a83ad47c99870f0762ba12759  # frozen: v1.5.2
+  rev: e75cb0d2b7ba6fb6f774954f08f6e2a45dc6cf1d  # frozen: v1.5.3
   hooks:
     - id: pyrefly-check
       name: Pyrefly (type checking)

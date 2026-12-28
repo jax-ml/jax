@@ -24,19 +24,7 @@ from jax.pallas.mosaic_gpu import *  # noqa: F403
 
 import jax.pallas.mosaic_gpu as _mosaic_gpu
 
-_deprecations = {
-    **_mosaic_gpu._deprecations,
-    # Finalized in JAX v0.12.1
-    # TODO(allanrenucci): remove for JAX v0.13.0.
-    "transpose_ref": (
-        (
-            "jax.experimental.pallas.mosaic_gpu.transpose_ref was deprecated in"
-            " JAX v0.11.2, and removed in JAX v0.12.1. Use ref.transpose(...)"
-            " directly instead."
-        ),
-        None,
-    ),
-}
+_deprecations = {**_mosaic_gpu._deprecations}
 del _mosaic_gpu
 
 import typing

@@ -19,12 +19,12 @@ from setuptools import setup, find_packages
 
 project_name = 'jax'
 
-_current_jaxlib_version = '0.12.1'
+_current_jaxlib_version = '0.12.2'
 
 # The following should be updated after each new jaxlib release.
-_latest_jaxlib_version_on_pypi = '0.12.1'
+_latest_jaxlib_version_on_pypi = '0.12.2'
 
-_libtpu_version = '0.0.53.*'
+_libtpu_version = '0.0.55.*'
 
 def load_version_module(pkg_path):
   spec = importlib.util.spec_from_file_location(
@@ -76,7 +76,7 @@ setup(
     install_requires=[
         f'jaxlib >={_minimum_jaxlib_version}, <={_jax_version}',
         'ml_dtypes>=0.7.0',
-        'numpy>=2.2',
+        'numpy>=2.3',
         'opt_einsum',
     ],
     extras_require={
@@ -100,7 +100,7 @@ setup(
 
         'cuda': [
           f"jaxlib>={_current_jaxlib_version},<={_jax_version}",
-          f"jax-cuda12-plugin[with-cuda]>={_current_jaxlib_version},<={_jax_version}",
+          f"jax-cuda13-plugin[with-cuda]>={_current_jaxlib_version},<={_jax_version}",
         ],
 
         'cuda12': [

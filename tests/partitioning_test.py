@@ -3831,6 +3831,30 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(out_g, exp_g)
     self.assertArraysEqual(out_p, exp_p)
 
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_partition_jaxpr_reverse_scan_keeps_mesh(self, mesh):
+    def rev_scan(a):
+      def step(c, v):
+        return c + v, None
+      return lax.scan(step, np.float32(0.0), a, reverse=True)[0]
+
+    z = jax.device_put(np.array([1.0, 2.0, 3.0], dtype=np.float32), P())
+    rs = jax.jit(rev_scan)
+    self.assertEqual(rs.lower(z).as_text().count('sdy.manual_computation'), 7)
+    self.assertArraysEqual(rs(z), np.float32(6.0))
+
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_partition_jaxpr_vmap_where_keeps_mesh(self, mesh):
+    def masked(a):
+      return jnp.where(a > 0.0, a, 1.0)
+
+    vmapped = jax.jit(jax.vmap(masked))
+    y = jax.device_put(np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32), P())
+    self.assertEqual(
+        vmapped.lower(y).as_text().count('sdy.manual_computation'), 4)
+    self.assertArraysEqual(
+        vmapped(y), np.array([1.0, 1.0, 3.0, 1.0], dtype=np.float32))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

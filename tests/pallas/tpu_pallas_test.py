@@ -36,6 +36,7 @@ from jax import pallas as pl
 from jax._src import compilation_cache
 from jax._src import config
 from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import flattree as ft
 from jax._src import shard_map
 from jax._src import state
@@ -69,25 +70,6 @@ P = jax.sharding.PartitionSpec
 partial = functools.partial
 
 _count_pjit_lowerings = jtu.count_events('pallas_mosaic_pjit_lowering')
-
-
-def only_passes_in_interpret(
-    unless_generation: int | None = None, *args, **kwargs
-):
-  def decorator(f, *args, **kwargs):
-    def wrapper(self, *args, **kwargs):
-      if self.INTERPRET or (
-          unless_generation is not None
-          and jtu.is_device_tpu_at_least(unless_generation)
-      ):
-        f(self, *args, **kwargs)
-      else:
-        with self.assertRaises(Exception):
-          f(self, *args, **kwargs)
-
-    return wrapper
-
-  return decorator
 
 
 def trace_to_jaxpr(f: Callable, *args: Any):
@@ -2026,7 +2008,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     expected = jnp.arange(nrows)[:, None] + jnp.arange(ncols)[None, :]
     np.testing.assert_array_equal(y, expected)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2049,7 +2036,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(*xs)
     np.testing.assert_array_equal(y, x)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_smem_index(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[
@@ -2072,7 +2064,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(idx, x0, x1)
     np.testing.assert_allclose(y, [x0, x1][idx][0:8])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_nested(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2107,8 +2104,13 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       ("annotate", lambda r: pltpu.annotate(r.at[8:], no_hazard=True),
        pltpu.VMEM),
       ("memory_space_cast", lambda r: r.at[8:].memory_space_cast(pltpu.HBM)))
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_transformed(
       self, transform, mem_space=pltpu.HBM, cols=128):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
@@ -2127,7 +2129,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       out = kernel(jnp.int32(idx), x0, x1)
       np.testing.assert_array_equal(out[:, :cols], x[8:])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_nested_imbalanced(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * 2
@@ -2145,7 +2152,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       out = kernel(jnp.int32(i), jnp.int32(j), a, b, c)
       np.testing.assert_array_equal(out, expected[8:])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_dst(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     @jax.jit
@@ -4053,8 +4065,9 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     else:
       with self.assertRaisesRegex(
           error_handling.MosaicError,
-          r'Not implemented: (Only i1 and i32 scalars are supported|Only i32'
-          r' arith\..* is supported)',
+          r'Not implemented: (Only i1 and i32 scalars are supported'
+          r'|Only i32 arith\..* is supported'
+          r'|Unsupported type( .*)? for arith\..*)',
       ):
         _ = pl.pallas_call(
             kernel,
@@ -5391,10 +5404,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     def kernel(x_ref, y_ref):
       y_ref[...] = x_ref[...].reshape(output_shape)
 
-    key = jax.random.key(42)
-    x = jax.random.uniform(
-        key, shape=input_shape, minval=-10.0, maxval=10.0
-    ).astype(dtype)
+    x = (
+        np.random.default_rng(42)
+        .uniform(-10.0, 10.0, size=input_shape)
+        .astype(dtype)
+    )
     out = self.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(output_shape, dtype),
@@ -5732,10 +5746,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       def kernel(x_ref, y_ref):
         y_ref[...] = x_ref[...].reshape(out_shape)
 
-      key = jax.random.key(42)
-      x = jax.random.uniform(
-          key, shape=in_shape, minval=-10.0, maxval=10.0
-      ).astype(dtype)
+      x = (
+          np.random.default_rng(42)
+          .uniform(-10.0, 10.0, size=in_shape)
+          .astype(dtype)
+      )
       out = self.pallas_call(
           kernel,
           out_shape=jax.ShapeDtypeStruct(out_shape, dtype),

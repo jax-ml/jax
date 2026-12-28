@@ -250,8 +250,6 @@ Parallel operators
     pswapaxes
     axis_index
     axis_size
-    psend
-    precv
     pbroadcast
 
 Sharding-related operators

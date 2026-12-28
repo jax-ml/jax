@@ -398,8 +398,6 @@ from jax._src.lax.parallel import (
   pmin_p as pmin_p,
   ppermute as ppermute,
   ppermute_p as ppermute_p,
-  psend as _deprecated_psend,
-  precv as _deprecated_precv,
   pshuffle as pshuffle,
   psum as psum,
   psum_p as psum_p,
@@ -449,25 +447,26 @@ from jax._src.lax.trig import (
 )
 
 _deprecations = {
-    # Added Oct 1, 2026
+    # Added Oct 1, 2026; finalized in JAX v0.13.0 (remove after v0.14.0).
     "psend": (
-        "jax.lax.psend is deprecated.",
-        _deprecated_psend,
+        (
+            "jax.lax.psend was deprecated in JAX v0.12.0 and removed in JAX"
+            " v0.13.0."
+        ),
+        None,
     ),
     "precv": (
-        "jax.lax.precv is deprecated.",
-        _deprecated_precv,
+        (
+            "jax.lax.precv was deprecated in JAX v0.12.0 and removed in JAX"
+            " v0.13.0."
+        ),
+        None,
     ),
 }
 
 import typing as _typing
-if _typing.TYPE_CHECKING:
-  psend = _deprecated_psend
-  precv = _deprecated_precv
-else:
+if not _typing.TYPE_CHECKING:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)
   del _deprecation_getattr
-  del _deprecated_psend
-  del _deprecated_precv
 del _typing

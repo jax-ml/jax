@@ -695,7 +695,6 @@ NB_MODULE(_jax, m) {
   PyLoadedExecutable::Register(m);
   PyExecuteResults::Register(m);
   PyToken::Register(m);
-  PyShardedToken::Register(m);
   PyExecutable::Register(m);
   PyRelocatable::Register(m);
 

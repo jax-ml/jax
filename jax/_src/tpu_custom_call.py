@@ -75,6 +75,7 @@ ir_version_override: Callable[[], int | None] | None = None
 # TODO(praveenbatra): Bump to 21 after 2026-12-30.
 # TODO(slebedev): Bump to 22 after 2027-01-09.
 # TODO(b/553486062): Bump to 23 after 2027-01-15.
+# TODO(b/542678892): Bump to 24 after 2027-01-19.
 _FWD_COMPAT_VERSION = 15
 def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
   backend = ctx.module_context.get_backend(optional=True)
@@ -1118,7 +1119,7 @@ def lowered_as_tpu_kernel(
     # We hardcode a specific version both here and below, since this path is
     # only used by some internal tests that don't need serialization, but we do
     # need a concrete version on the module.
-    current_ir_version = 23
+    current_ir_version = 24
     try:
       pipeline = PassManager.parse(
           "builtin.module(mosaic-serde{serialize=true"

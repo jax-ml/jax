@@ -14,7 +14,6 @@
 
 import dataclasses
 from typing import Any
-import unittest
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -22,7 +21,6 @@ import jax
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src import xla_bridge
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax.experimental import donation_recovery as jax_dr
 import jax.numpy as jnp
 import numpy as np
@@ -57,10 +55,6 @@ jax.tree_util.register_pytree_node(
 )
 
 
-@unittest.skipIf(
-    jaxlib_extension_version < 527 or xla_version < 91,
-    'Requires jaxlib_extension_version >= 527 and xla_version >= 91',
-)
 class DonationRecoveryTest(jtu.JaxTestCase):
 
   def setUp(self):

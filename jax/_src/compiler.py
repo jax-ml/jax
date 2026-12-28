@@ -228,18 +228,9 @@ def get_compile_options(
             f' match num_replicas ({num_replicas}) * num_partitions'
             f' ({num_partitions}).'
         )
-      if lib.jaxlib_extension_version >= 526:
-        device_assignment = xc.DeviceAssignment.create(
-            device_assignment, num_replicas, num_partitions
-        )
-      else:
-        device_assignment = xc.DeviceAssignment.create(
-            np.fromiter(
-                (d.id for d in device_assignment),
-                dtype=np.int32,
-                count=len(device_assignment),
-            ).reshape((num_replicas, num_partitions))
-        )
+      device_assignment = xc.DeviceAssignment.create(
+          device_assignment, num_replicas, num_partitions
+      )
     else:
       device_assignment = np.array(device_assignment)
 
@@ -290,12 +281,6 @@ def get_compile_options(
 
   debug_options = compile_options.executable_build_options.debug_options
   if not config.cpu_flush_subnormals.value:
-    if lib.jaxlib_extension_version < 529 or lib.xla_version < 92:
-      raise RuntimeError(
-          "jax_cpu_flush_subnormals=False requires jaxlib_extension_version >="
-          f" 529 and xla_version >= 92 (got {lib.jaxlib_extension_version} and"
-          f" {lib.xla_version})."
-      )
     debug_options.xla_cpu_ftz = False
   if lib.cuda_path is not None:
     debug_options.xla_gpu_cuda_data_dir = lib.cuda_path
@@ -353,15 +338,25 @@ def get_compile_options(
       logger.debug("Enabling XLA kernel cache at '%s'", kernel_cache_path)
 
     if enabled_flags == "all" or "xla_gpu_per_fusion_autotune_cache_dir" in enabled_flags:
+      # The subdirectory keeps its historical name so that existing caches are
+      # reused.
       autotune_cache_path = path / "xla_gpu_per_fusion_autotune_cache_dir"
-      debug_options.xla_gpu_per_fusion_autotune_cache_dir = str(autotune_cache_path)
-      logger.debug("Enabling XLA autotuning cache at '%s'", autotune_cache_path)
-
       # Set caching mode so that only process 0 can write to the cache.
       if distributed.global_state.process_id == 0:
-        debug_options.xla_gpu_experimental_autotune_cache_mode = xc.AutotuneCacheMode.UPDATE
+        autotune_cache_mode = xc.AutotuneCacheMode.UPDATE
       else:
-        debug_options.xla_gpu_experimental_autotune_cache_mode = xc.AutotuneCacheMode.READ
+        autotune_cache_mode = xc.AutotuneCacheMode.READ
+      if lib.jaxlib_extension_version >= 541:
+        debug_options.xla_autotune_cache_dir = str(autotune_cache_path)
+        debug_options.xla_autotune_cache_mode = autotune_cache_mode
+      else:
+        debug_options.xla_gpu_per_fusion_autotune_cache_dir = str(
+            autotune_cache_path
+        )
+        debug_options.xla_gpu_experimental_autotune_cache_mode = (
+            autotune_cache_mode
+        )
+      logger.debug("Enabling XLA autotuning cache at '%s'", autotune_cache_path)
 
   return compile_options
 

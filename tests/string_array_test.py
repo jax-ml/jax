@@ -24,7 +24,6 @@ from jax._src import config
 from jax._src import core
 from jax._src import test_util as jtu
 from jax._src.interpreters import pxla
-from jax._src.lib import jaxlib_extension_version
 import jax.extend.dtypes as jex_dtypes
 import numpy as np
 
@@ -259,8 +258,6 @@ class BytesArrayTest(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
-    if jaxlib_extension_version < 535:
-      self.skipTest("Requires jaxlib_extension_version >= 535")
     self.bytes_dtype = jex_dtypes.bytes_dtype
     self.assertIsNotNone(self.bytes_dtype)
 

@@ -1009,8 +1009,8 @@ def histogram2d(x: ArrayLike, y: ArrayLike, bins: ArrayLike | list[ArrayLike] = 
     N = 1
 
   if N != 1 and N != 2:
-    x_edges = y_edges = asarray(bins)
-    bins = [x_edges, y_edges]  # pyrefly: ignore[bad-assignment]
+    x_edges: ArrayLike = asarray(bins)
+    bins = [x_edges, x_edges]
 
   sample = transpose(asarray([x, y]))
   hist, edges = histogramdd(sample, bins, range, weights, density)
@@ -1092,7 +1092,8 @@ def histogramdd(sample: ArrayLike, bins: ArrayLike | list[ArrayLike] = 10,
     bins_per_dimension: Sequence[ArrayLike] = list(bins)  # pyrefly: ignore[bad-argument-type]
   except TypeError:
     # when bin_size is integer, the same bin is used for each dimension
-    bins_per_dimension = D * [bins]  # pyrefly: ignore[bad-assignment]
+    assert not isinstance(bins, list)
+    bins_per_dimension = D * [bins]
   else:
     if len(bins_per_dimension) != D:
       raise ValueError("should be a bin for each dimension.")

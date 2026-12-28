@@ -49,7 +49,7 @@ from jax._src.pallas.helpers import empty_like as empty_like
 from jax._src.pallas.helpers import empty_ref_like as empty_ref_like
 from jax._src.pallas.helpers import kernel as kernel
 from jax._src.pallas.helpers import loop as loop
-from jax._src.pallas.helpers import select_ref as select_ref
+from jax._src.pallas.helpers import select_ref as _deprecated_select_ref
 from jax._src.pallas.helpers import when as when
 from jax._src.pallas.helpers import with_scoped as with_scoped
 from jax._src.pallas.pallas_call import pallas_call as pallas_call
@@ -82,6 +82,14 @@ del _jax_core
 
 
 _deprecations = {
+    # Added December 18, 2026
+    "select_ref": (
+        (
+            "jax.pallas.select_ref is deprecated; use jax.lax.cond or"
+            " jax.lax.switch instead."
+        ),
+        _deprecated_select_ref,
+    ),
     # Added November 9th, 2026
     "GridSpec": (
         (
@@ -105,6 +113,7 @@ import typing
 if typing.TYPE_CHECKING:
   pallas_call_p = _deprecated_pallas_call_p
   GridSpec = _deprecated_GridSpec
+  select_ref = _deprecated_select_ref
 else:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
 

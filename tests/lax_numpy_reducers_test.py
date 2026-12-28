@@ -358,6 +358,16 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, rtol=tol, atol=tol)
 
+  @jtu.sample_product(name=["any", "all"], dtype=complex_dtypes)
+  def testAnyAllImaginary(self, name, dtype):
+    # Values whose real part is zero are still truthy.
+    x = np.array([[0, 0], [0, 1j], [1j, 1j]], dtype=dtype)
+    np_fun = partial(getattr(np, name), axis=1)
+    jnp_fun = partial(getattr(jnp, name), axis=1)
+    args_maker = lambda: [x]
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
+
   @jtu.sample_product(rec = JAX_REDUCER_INITIAL_RECORDS)
   def testReducerBadInitial(self, rec):
     jnp_op = get_jnp_op(rec.name, rec.use_method)

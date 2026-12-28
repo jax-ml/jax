@@ -197,7 +197,12 @@ def _odeint(func, rtol, atol, mxstep, hmax, y0, ts, *args):
       i, y, f, t, dt, last_t, interp_coeff = state
       next_y, next_f, next_y_error, k = runge_kutta_step(func_, y, f, t, dt)
       next_t = t + dt
-      error_ratio = mean_error_ratio(next_y_error, rtol, atol, y, next_y)
+      # Prevent XLA from duplicating the error_ratio reduction into separate
+      # independently autotuned fusions, which can disagree on
+      # error_ratio <= 1. near 1.0 and tear the state update.
+      error_ratio = lax.optimization_barrier(
+          mean_error_ratio(next_y_error, rtol, atol, y, next_y)
+      )
       new_interp_coeff = interp_fit_dopri(y, next_y, k, dt)
       dt = jnp.clip(optimal_step_size(dt, error_ratio), min=0., max=hmax)
 

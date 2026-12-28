@@ -118,10 +118,9 @@ numerical computing tools; the following is just a small sample of what is out t
        - `TensorFlow Datasets`_
        - `Hugging Face Datasets`_
 
-    .. grid-item:: :material-regular:`construction;2em` **Miscellaneous tools**
+    .. grid-item:: :material-outlined:`save;2em` **Checkpointing**
 
        - Orbax_
-       - Chex_
 
     .. grid-item:: :material-regular:`lan;2em` **Probabilistic programming**
 
@@ -146,6 +145,10 @@ numerical computing tools; the following is just a small sample of what is out t
        - Levanter_
        - EasyLM_
        - Marin_
+
+    .. grid-item:: :material-regular:`construction;2em` **Miscellaneous tools**
+
+       - Chex_
 
 
 Many more JAX-based libraries have been developed; the community-run `Awesome JAX`_ page

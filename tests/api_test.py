@@ -66,7 +66,6 @@ from jax._src.interpreters import ad as ad_internal
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax.eval_jaxpr import eval_jaxpr_p
-from jax._src.lib import jaxlib_extension_version, xla_version
 from jax._src.compilation_cache import is_persistent_cache_enabled
 from jax._src.sharding_impls import make_single_device_sharding
 import jax._src.util as jax_util
@@ -875,6 +874,27 @@ class JitTest(jtu.BufferDonationTestCase):
 
     jit_fun(a)  # doesn't crash
 
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_vjp(self):
+    c, x, y = jnp.array(1.), jnp.array(2.), jnp.array(3.)
+    f = jit(lambda x, y: (x * x + y + c, y), donate_argnums=(0, 1))
+    (_, z), pullback = jax.vjp(f, x, y)
+    self.assertNotDeleted(x)
+    self.assertDeleted(y)
+    self.assertEqual(z, 3.)
+    self.assertAllClose(pullback((1., 1.)), (4., 2.))
+
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_partial_eval(self):
+    f = jit(lambda t, x, y: (x + y, y, x * t), donate_argnums=(1, 2))
+    x, y = jnp.array(2.), jnp.array(3.)
+    def g(t):
+      _, z, xt = f(t, x, y)
+      return xt + z * t
+    transpose = jax.linear_transpose(g, 1.)
+    self.assertDeleted(y)
+    self.assertEqual(transpose(1.)[0], 5.)
+
   def test_jit_reference_dropping(self):
     x = jnp.ones(10)
     f = (lambda x: lambda: x)(x)  # reference to x in f's closure
@@ -1595,10 +1615,6 @@ class JitTest(jtu.BufferDonationTestCase):
     self.assertEqual(f._cache_size(), 1)
 
   @jtu.sample_product(dtype=jtu.dtypes.numeric)
-  @unittest.skipIf(
-      xla_version < 96,
-      "Requires xla_version >= 96",
-  )
   def test_jit_non_native_byte_order(self, dtype):
     # Regression test for https://github.com/jax-ml/jax/issues/42712
     native = np.array([1, 3], dtype=dtype)
@@ -1660,11 +1676,45 @@ class JitTest(jtu.BufferDonationTestCase):
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
 
+  def test_jit_large_fusion_intrinsic_lowering(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43054:
+    # XLA:CPU LowerXlaIntrinsicLibPass previously ran greedy region
+    # simplification on fusions with many control-flow blocks, causing
+    # compilation hangs on large modules with math intrinsics.
+    n = 64
+    perm = [(i * 7) % n for i in range(n)]
 
-  @unittest.skipIf(
-      jaxlib_extension_version < 533,
-      "Requires jaxlib_extension_version >= 533",
-  )
+    @jit
+    def f(x):
+      y = jnp.exp(x)
+      parts = [y[p : p + 1] for p in perm]
+      z = jnp.concatenate(parts, axis=0)
+      return lax.while_loop(
+          lambda state: state[0] < 3,
+          lambda state: (
+              state[0] + 1,
+              lax.cond(
+                  state[0] % 2 == 0,
+                  lambda v: jnp.log1p(jnp.exp(v)),
+                  lambda v: jnp.exp(jnp.log1p(v)),
+                  state[1],
+              ),
+          ),
+          (jnp.int32(0), z),
+      )[1]
+
+    x = jnp.linspace(-0.5, 0.5, n)
+    out = f(x)
+
+    expected = np.exp(np.asarray(x))[perm]
+    for step in range(3):
+      if step % 2 == 0:
+        expected = np.log1p(np.exp(expected))
+      else:
+        expected = np.exp(np.log1p(expected))
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    self.assertAllClose(out, expected, rtol=tol, atol=tol)
+
   def test_execution_options_custom_options(self):
     traces = 0
 
@@ -6158,7 +6208,8 @@ class APITest(jtu.JaxTestCase):
       fwd_eqn = next(e for e in jaxpr.eqns if e.primitive.name == 'shard_map')
       self.assertLen(fwd_eqn.outvars, 2)
 
-  def test_structured_residuals_input_forwarded_by_jit(self):
+  @parameterized.parameters(False, True)
+  def test_structured_residuals_input_forwarded_by_jit(self, donate):
     # An sres leaf that is a forwarded input shouldn't be returned from the
     # jit fwd call; it's restored from the caller's argument.
     def my_sin_lin(_is_vjp, nzs, x):
@@ -6173,9 +6224,11 @@ class APITest(jtu.JaxTestCase):
                            mlir.lower_fun(lax.sin, multiple_results=False))
     ad_internal.primitive_linearizations[my_sin_p] = my_sin_lin
 
-    f = jax.jit(my_sin_p.bind)
+    c = jnp.array(1.)
+    f = jax.jit(lambda x: my_sin_p.bind(x) + c,
+                donate_argnums=0 if donate else None)
     with config.use_direct_linearize(True):
-      _, f_vjp = jax.vjp(f, 1.0)
+      _, f_vjp = jax.vjp(f, jnp.array(1.))
       x_ct, = f_vjp(1.0)
       self.assertAllClose(x_ct, jnp.cos(1.0))
 

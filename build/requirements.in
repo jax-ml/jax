@@ -1,15 +1,10 @@
 #
 # runtime deps
 #
-
-# Windows ARM64 requires newer NumPy and SciPy versions.
-numpy~=2.2.0; python_version<="3.13" and (sys_platform != "win32" or platform_machine != "ARM64")
-numpy>=2.3.2; python_version>="3.14" and (sys_platform != "win32" or platform_machine != "ARM64")
-numpy>=2.3.3; sys_platform == "win32" and platform_machine == "ARM64"
-
-scipy>=1.15.0; python_version<="3.12" and (sys_platform != "win32" or platform_machine != "ARM64")
-scipy>=1.15.2; python_version>="3.13" and (sys_platform != "win32" or platform_machine != "ARM64")
-scipy>=1.16.2; sys_platform == "win32" and platform_machine == "ARM64"
+numpy~=2.3.0; python_version<="3.13"
+numpy>=2.3.2; python_version>="3.14"
+scipy>=1.15.0; python_version<="3.12"
+scipy>=1.15.2; python_version>="3.13"
 
 ml_dtypes>=0.7.0
 etils[epath]
@@ -32,7 +27,7 @@ setuptools
 wheel
 
 # JAX's own libraries. We include these in the requirements so you can
-# bazel test without building jaxlib and without manually updating
+# bazel test without building jaxlib and without manually updating the
 # the requirements files.
 jax; sys_platform != "win32" or platform_machine != "ARM64"
 jaxlib; sys_platform != "win32" or platform_machine != "ARM64"

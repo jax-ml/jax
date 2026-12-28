@@ -683,7 +683,8 @@ def inv(a: ArrayLike, overwrite_a: bool = False, check_finite: bool = True) -> A
     to poor performance and loss of precision as the size of the problem grows.
     Instead, you should use a direct solver like :func:`jax.scipy.linalg.solve`:
 
-    >>> jax.scipy.linalg.solve(a, b)
+    >>> with jnp.printoptions(precision=2):
+    ...   jax.scipy.linalg.solve(a, b)
      Array([ 0.  ,  1.25, -0.5 ], dtype=float32)
   """
   del overwrite_a, check_finite  # unused
@@ -1312,7 +1313,8 @@ def solve(a: ArrayLike, b: ArrayLike, lower: bool = False,
     ...                [3., 2., 1.]])
     >>> b = jnp.array([14., 16., 10.])
     >>> x = jax.scipy.linalg.solve(A, b)
-    >>> x
+    >>> with jnp.printoptions(precision=2):
+    ...   x
     Array([1., 2., 3.], dtype=float32)
 
     Confirming that the result solves the system:

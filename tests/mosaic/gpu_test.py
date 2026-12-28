@@ -830,11 +830,24 @@ class WGMMALayoutTest(TestCase):
 
   @parameterized.product(
       op=["add", "min", "max", "and", "or", "xor"],
-      dtype=[jnp.float32, jnp.float16, jnp.bfloat16, jnp.int32, jnp.uint32],
+      dtype=[
+          jnp.float32,
+          jnp.float16,
+          jnp.bfloat16,
+          jnp.int32,
+          jnp.uint32,
+          jnp.int64,
+          jnp.uint64,
+      ],
       gmem=[False, True],
       vec_len=[2, 4, 8],
   )
   def test_atomic_store(self, op, dtype, gmem, vec_len):
+    if dtype in (jnp.int64, jnp.uint64):
+      if not config.enable_x64.value:
+        self.skipTest(f"{dtype} requires x64 to be enabled")
+      if vec_len > 2:
+        self.skipTest("64-bit atomic store test restricted to vec_len <= 2")
     is_float = jnp.issubdtype(dtype, jnp.floating)
     is_16bit_float = jnp.finfo(dtype).bits == 16 if is_float else False
     if is_float and op in ("and", "or", "xor"):
@@ -844,14 +857,20 @@ class WGMMALayoutTest(TestCase):
     if is_16bit_float and op in ("min", "max") and not gmem:
       self.skipTest("f16/bf16 min/max only supported on GMEM (vectorized)")
     m, n = 128, 64
-    if op == "add" or op == "or" or op == "xor":
+    if op in ("add", "or", "xor"):
       identity = 0
-    elif op == "min":
-      identity = jnp.finfo(dtype).max if is_float else np.iinfo(dtype).max
+    elif op in ("min", "and"):
+      if dtype == jnp.uint64:
+        # We want the all-1s bit pattern (uint64 max = 2**64 - 1), which -1
+        # represents in 64-bit two's complement.
+        # TODO: Fix ir.IntegerAttr.get in MLIR's Python bindings
+        # (IRAttributes.cpp) to accept uint64 values in [2**63, 2**64) instead
+        # of casting to int64_t.
+        identity = -1
+      else:
+        identity = jnp.finfo(dtype).max if is_float else np.iinfo(dtype).max
     elif op == "max":
       identity = jnp.finfo(dtype).min if is_float else np.iinfo(dtype).min
-    elif op == "and":
-      identity = np.iinfo(dtype).max
     def kernel(ctx, inp_ref, out, smem):
       del ctx
       index = ir.IndexType.get()
@@ -892,18 +911,32 @@ class WGMMALayoutTest(TestCase):
 
   @parameterized.product(
       op=["add", "min", "max"],
-      dtype=[jnp.float32, jnp.float16, jnp.bfloat16],
+      dtype=[jnp.float32, jnp.int64, jnp.uint64, jnp.float16, jnp.bfloat16],
   )
   def test_atomic_store_strided(self, op, dtype):
+    if dtype in (jnp.int64, jnp.uint64) and not config.enable_x64.value:
+      self.skipTest(f"{dtype} requires x64 to be enabled")
     if dtype == jnp.float32 and op != "add":
       self.skipTest("f32 only supports add with red instruction")
     m, n = 128, 64
+    if jnp.issubdtype(dtype, jnp.integer):
+      info = jnp.iinfo(dtype)
+    else:
+      info = jnp.finfo(dtype)
     if op == "add":
       identity = 0
     elif op == "min":
-      identity = jnp.finfo(dtype).max
+      if dtype == jnp.uint64:
+        # We want the all-1s bit pattern (uint64 max = 2**64 - 1), which -1
+        # represents in 64-bit two's complement.
+        # TODO: Fix ir.IntegerAttr.get in MLIR's Python bindings
+        # (IRAttributes.cpp) to accept uint64 values in [2**63, 2**64) instead
+        # of casting to int64_t.
+        identity = -1
+      else:
+        identity = info.max
     elif op == "max":
-      identity = jnp.finfo(dtype).min
+      identity = info.min
     def kernel(ctx, inp_ref, out, _):
       del ctx
       index = ir.IndexType.get()

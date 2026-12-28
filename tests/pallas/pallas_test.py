@@ -35,7 +35,6 @@ from jax._src import dtypes
 from jax._src import hijax
 from jax._src import test_util as jtu
 from jax._src.interpreters import partial_eval as pe
-from jax._src.lib import xla_version
 from jax._src.pallas import pallas_test_util as ptu
 import jax.experimental.mosaic.gpu as mgpu
 import jax.numpy as jnp
@@ -115,8 +114,14 @@ class PallasTest(ptu.PallasTest):
     np.testing.assert_array_equal(add_one(x), x + 1.0)
 
   def test_add_one_1d(self):
-    if jtu.test_device_matches(["tpu"]) and not self.INTERPRET:
-      self.skipTest("On TPU the test works only in interpret mode")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and not self.INTERPRET
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest(
+          "TPU v3 or older requires at least 128*packing*2 block size"
+      )
 
     num_steps = 8
     x = jnp.ones((num_steps * 128), floatx)
@@ -432,7 +437,10 @@ class PallasCallTest(ptu.PallasTPUTest):
 
   def test_block_spec_mapped_dimension(self):
     if jtu.test_device_matches(["tpu"]) and not self.INTERPRET:
-      self.skipTest("On TPU the test works only in interpret mode")
+      if not jtu.is_device_tpu_at_least(4):
+        self.skipTest("1-row VMEM block retiling requires TPU v4 or newer.")
+      if not jtu.is_libtpu_at_least("0.0.54"):
+        self.skipTest("1-row VMEM block retiling requires libtpu >= 0.0.54.")
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct((4,), jnp.float32),
@@ -652,8 +660,6 @@ class PallasCallTest(ptu.PallasTPUTest):
     np.testing.assert_allclose(dummy(x), jnp.ones_like(x), atol=1e-5, rtol=1e-5)
 
   def test_using_pallas_slice(self):
-    if jtu.test_device_matches(["tpu"]) and not self.INTERPRET:
-      self.skipTest("On TPU the test works only in interpret mode")
     m, n = 32, 4
     out_shape = jax.ShapeDtypeStruct((4, n), floatx)
     @functools.partial(
@@ -766,15 +772,13 @@ class PallasCallTest(ptu.PallasTPUTest):
         )
     ):
       self.skipTest(f"{precision} is not supported on TPU.")
-    # TODO(ivyzheng): Remove once jaxlib and libtpu versions are rolled up.
+    # TODO(ivyzheng): Remove once the libtpu version is rolled up.
     if (
         jtu.test_device_matches(["tpu"])
         and precision == jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X9
-        and (xla_version < 97 or not jtu.is_libtpu_at_least("0.0.55"))
+        and not jtu.is_libtpu_at_least("0.0.55")
     ):
-      self.skipTest(
-          "BF16_BF16_F32_X9 requires xla_version >= 97 and libtpu >= 0.0.55."
-      )
+      self.skipTest("BF16_BF16_F32_X9 requires libtpu >= 0.0.55.")
 
     @functools.partial(
         self.pallas_call,
@@ -889,8 +893,10 @@ class PallasCallTest(ptu.PallasTPUTest):
   def test_float8_e4m3b11fnuz_dot(self, transpose):
     if not jtu.test_device_matches(["tpu"]) or not jtu.is_device_tpu_at_least(5):
       self.skipTest("`float8_e4m3b11fnuz` dot only supported on TPU.")
-    if jtu.is_device_tpu(7, "x"):
-      self.skipTest("Unsupported type for matmul.")
+    if jtu.is_device_tpu_at_least(7) and not jtu.is_libtpu_at_least("0.0.55"):
+      self.skipTest(
+          "`float8_e4m3b11fnuz` matmul on TPU v7+ requires libtpu >= 0.0.55."
+      )
 
     dtype = jnp.float8_e4m3b11fnuz
     x = jax.random.normal(jax.random.key(0), (2048, 1024), dtype=jnp.bfloat16)
@@ -919,9 +925,6 @@ class PallasCallTest(ptu.PallasTPUTest):
       ((32,), 2, 0), ((32, 64), 4, 0), ((32, 16), 8, 1), ((32, 16, 2), 16, 1)
   )
   def test_split(self, shape, num_parts, axis):
-    if jtu.test_device_matches(["tpu"]) and shape[axis] == num_parts:
-      self.skipTest("TPU doesn't support fully split axis.")
-
     x = jax.random.normal(jax.random.key(0), shape)
     expected = jnp.split(x, num_parts, axis)
 
@@ -2263,10 +2266,6 @@ class PallasControlFlowTest(ptu.PallasTPUTest):
   )
   def test_while_loop_carry_memref(self, shape):
     """Tests a while loop carrying a memref."""
-
-    # TODO(hmckenzie): Investigate further why this occurs.
-    if shape == (1, 128):
-      self.skipTest('memref<1x128> inexplicably doubles to 2x128.')
 
     def kernel(out_ref, bound):
       def cond(i):

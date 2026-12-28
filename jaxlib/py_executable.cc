@@ -120,8 +120,14 @@ namespace jax {
 
 // PyToken
 
-absl::Status PyToken::Await() {
+PyToken::PyToken(xla::Future<> future) : future_(std::move(future)) {
   CHECK(future_.IsValid());
+}
+
+absl::Status PyToken::Await() const {
+  if (!future_.IsValid()) {
+    return absl::OkStatus();
+  }
   absl::Status status;
   {
     nb::gil_scoped_release gil_release;
@@ -138,35 +144,7 @@ absl::Status PyToken::Await() {
 void PyToken::Register(nb::module_& m) {
   nb::class_<PyToken> token(m, "Token");
   token.def("block_until_ready",
-            [](PyToken& self) { xla::ThrowIfError(self.Await()); });
-}
-
-// PyShardedToken
-
-absl::Status PyShardedToken::Await() {
-  absl::Status status = absl::OkStatus();
-  {
-    nb::gil_scoped_release gil_release;
-    for (auto& future : futures_) {
-      auto s = future.Await();
-      if (!s.ok()) status = std::move(s);
-    }
-  }
-  // `status` combines the statuses originating from
-  // `ifrt::ExecuteResult::status`, which can reference an asynchronously
-  // propagated `ifrt::UserContext` representing the context of an error. We
-  // expand this future result right before returning it to Python (outside of
-  // `nb::gil_scoped_release`) so that any attached user context is appended to
-  // the status message.
-  return xla::ifrt::ExpandUserContexts(std::move(status));
-}
-
-void PyShardedToken::Register(nb::module_& m) {
-  nb::class_<PyShardedToken> sharded_token(m, "ShardedToken");
-  sharded_token.def("block_until_ready", [](PyShardedToken& self) {
-    xla::ThrowIfError(self.Await());
-  });
-  sharded_token.def("get_token", &PyShardedToken::GetPyToken);
+            [](const PyToken& self) { xla::ThrowIfError(self.Await()); });
 }
 
 // PyExecuteResults
@@ -201,12 +179,11 @@ void PopulateExecuteShardedResults(const nb_class_ptr<PyClient>& client,
 
 PyExecuteResults::PyExecuteResults(const nb_class_ptr<PyClient>& client,
                                    std::vector<ifrt::ArrayRef> ifrt_arrays,
-                                   int num_computations, PyShardedToken token,
+                                   int num_computations,
                                    xla::Future<> result_status)
     : client_(client),
       ifrt_arrays_(std::move(ifrt_arrays)),
       num_computations_(num_computations),
-      token_(std::move(token)),
       result_status_(std::move(result_status)) {}
 
 void PyExecuteResults::CheckNotDisassembled() const {
@@ -221,12 +198,12 @@ std::vector<ifrt::ArrayRef> PyExecuteResults::Consume() {
   return std::move(ifrt_arrays_);
 }
 
-PyShardedToken PyExecuteResults::ConsumeToken() {
+PyToken PyExecuteResults::ConsumeToken() {
   if (token_consumed_) {
     throw nb::value_error("ExecuteResults token already consumed.");
   }
   token_consumed_ = true;
-  return std::move(token_);
+  return result_status_.IsValid() ? PyToken(result_status_) : PyToken();
 }
 
 std::vector<std::vector<PyArray>>
@@ -435,8 +412,7 @@ namespace {
 absl::StatusOr<PyExecuteResults> ExecuteShardedOnLocalDevicesInternal(
     const ifrt::ExecuteOptions& options, const nb_class_ptr<PyClient>& client,
     ifrt::LoadedExecutable* ifrt_loaded_executable,
-    absl::Span<const PyArray> args,
-    std::optional<std::vector<xla::Future<>>>& returned_futures) {
+    absl::Span<const PyArray> args) {
   std::vector<ifrt::ArrayRef> output_arrays;
   std::optional<ifrt::DeviceListRef> devices =
       ifrt_loaded_executable->devices();
@@ -485,10 +461,8 @@ absl::StatusOr<PyExecuteResults> ExecuteShardedOnLocalDevicesInternal(
                                                 /*devices=*/std::nullopt));
     output_arrays = std::move(result.outputs);
     if (execute_options.fill_status) {
-      result_status = result.status;
-      if (returned_futures.has_value()) {
-        returned_futures->resize(num_computations, std::move(result.status));
-      }
+      CHECK(result.status.IsValid());
+      result_status = std::move(result.status);
     }
   }
 
@@ -504,16 +478,8 @@ absl::StatusOr<PyExecuteResults> ExecuteShardedOnLocalDevicesInternal(
   }
 #endif
 
-  // TODO(b/240696624): Although the PjRt interface require `returned_futures`
-  // to be resized correctly if it is not nullopt, some implementation does not
-  // implement this. So we have to check whether returned_futures is empty.
-  // Remove this check once the implementation is fixed.
-  auto py_sharded_token = returned_futures.has_value()
-                              ? PyShardedToken(std::move(*returned_futures))
-                              : PyShardedToken();
-
   return PyExecuteResults(client, std::move(output_arrays), num_computations,
-                          std::move(py_sharded_token), result_status);
+                          std::move(result_status));
 }
 
 }  // namespace
@@ -545,14 +511,9 @@ absl::StatusOr<PyExecuteResults> PyLoadedExecutable::ExecuteSharded(
   PyUserContextScope user_context_scope;
   PopulateCallLocation(options, xla::ifrt::UserContextScope::current().get());
   PopulateExecutionOptions(options);
-  std::optional<std::vector<xla::Future<>>> returned_futures;
-  if (with_tokens) {
-    returned_futures.emplace();
-  }
   absl::Span<const PyArray> span_args = args;
-  return ExecuteShardedOnLocalDevicesInternal(options, client_,
-                                              ifrt_loaded_executable_.get(),
-                                              span_args, returned_futures);
+  return ExecuteShardedOnLocalDevicesInternal(
+      options, client_, ifrt_loaded_executable_.get(), span_args);
 }
 
 absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>>

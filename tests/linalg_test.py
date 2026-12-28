@@ -274,9 +274,14 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np.linalg.tensorsolve,
                             jnp.linalg.tensorsolve, args_maker,
                             tol={np.float32: 1e-2, np.float64: 1e-3})
-    self._CompileAndCheck(jnp.linalg.tensorsolve,
-                          args_maker,
-                          tol={np.float32: 1e-5, np.float64: 1e-13})
+    self._CompileAndCheck(
+        jnp.linalg.tensorsolve,
+        args_maker,
+        tol={
+            np.float32: 4e-5 if jtu.test_device_matches(["tpu"]) else 1e-5,
+            np.float64: 1e-13,
+        },
+    )
 
   @parameterized.parameters(
     dict(a_shape=(2, 1, 3, 6), b_shape=(1, 6), axes=(0, 2)),

@@ -23,7 +23,6 @@ import jax
 from jax import api_util
 from jax import lax
 from jax._src import core as jax_core
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
@@ -37,7 +36,6 @@ from jax._src.pallas import core as pallas_core
 from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import lowering as tc_lowering
-from jax._src.pallas.mosaic import primitives as tpu_primitives
 from jax._src.pallas.mosaic import sc_core
 from jax._src.pallas.mosaic import sc_lowering
 from jax._src.state import indexing
@@ -460,28 +458,6 @@ def addupdate_scatter(
   )
   flat_args, tree = jax.tree.flatten((ref, transforms, indices, x, mask))
   _ = scatter_p.bind(*flat_args, tree=tree, add=True)
-
-
-def bitcast(x: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
-  """Bitcasts an array to a different dtype along the minormost dimension.
-
-  Equivalent to ``pltpu.bitcast(x, dtype, dim=-1)``.
-
-  Args:
-    x: The array to bitcast.
-    dtype: The target dtype.
-
-  Returns:
-    The bitcast array.
-  """
-  # TODO(b/562994815): Delete once all callers use pltpu.bitcast(dim=-1).
-  deprecations.warn(
-      "jax-pallas-sc-bitcast",
-      "plsc.bitcast is deprecated and will be removed in a future release. "
-      "Use pltpu.bitcast(x, dtype, dim=-1) instead.",
-      stacklevel=2,
-  )
-  return tpu_primitives.bitcast(x, dtype, dim=-1)
 
 
 class MemoryEffect(jax_core.Effect):

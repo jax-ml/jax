@@ -38,7 +38,10 @@ permissions:
 
 on:
   schedule:
-    - cron: "0 */3 * * *" # Run once every 3 hours
+    # Run 8 times daily, shifting the 12:00 UTC slot to 13:00 UTC (and later
+    # slots by +1h) to avoid overlapping the typical
+    # wheel_tests_nightly_release.yml 4xL4 burst on shared GPU runners.
+    - cron: "0 0,3,6,9,13,16,19,22 * * *"
   workflow_dispatch: # allows triggering the workflow run manually
     inputs:
       halt-for-connection:
@@ -289,7 +292,7 @@ jobs:
         matrix:
           # Python values need to match the matrix stategy in the artifact build jobs above
           # See exlusions for what is fully tested
-          runner: ["linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
           python: ["3.12",]
           cuda: [
             {version: "12.1", use-nvidia-pip-wheels: false},
@@ -298,16 +301,32 @@ jobs:
             ]
           enable-x64: [1, 0]
           exclude:
-            # H100 runs only a single config, CUDA 12.9 Enable x64 1
+            # CUDA 12 is scoped to pre-Ampere GPUs (T4); Ampere+ runs CUDA 13 only.
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda:
+                version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.1"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.9"
+            # H100 runs only a single config, CUDA 13 Enable x64 1
             - runner: "linux-x86-a3-8g-h100-8gpu"
               cuda:
                 version: "12.1"
             - runner: "linux-x86-a3-8g-h100-8gpu"
+              cuda:
+                version: "12.9"
+            - runner: "linux-x86-a3-8g-h100-8gpu"
               enable-x64: "0"
-            # B200 runs only a single config, CUDA 12.9 Enable x64 1
+            # B200 runs only a single config, CUDA 13 Enable x64 1
             - runner: "linux-x86-a4-224-b200-1gpu"
               cuda:
                 version: "12.1"
+            - runner: "linux-x86-a4-224-b200-1gpu"
+              cuda:
+                version: "12.9"
             - runner: "linux-x86-a4-224-b200-1gpu"
               enable-x64: "0"
 
@@ -364,11 +383,16 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12",]
           cuda-version: ["12", "13"]
           jaxlib-version: ["head", "pypi_latest"]
           enable-x64: [1, 0]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with build_jaxlib=false, (jax version = ${{ format('{0}', 'head') }})"
     with:
       runner: ${{ matrix.runner }}
@@ -402,10 +426,15 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12"]
           cuda-version: ["12", "13"]
           enable-x64: [1]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with ${{ format('{0}', 'build_jaxlib=wheel') }}"
     with:
       runner: ${{ matrix.runner }}

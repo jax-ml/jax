@@ -22,6 +22,11 @@ from jax._src import dtypes as _dtypes
 from jax._src.tree_util import tree_map, tree_reduce
 
 import numpy as np
+# Eagerly import numpy.testing before multi-threaded tests run; otherwise
+# concurrent first access to np.testing can hit a CPython importlib /
+# numpy.__getattr__ recursion race (importlib clears spec._initializing before
+# calling setattr on the parent module).
+import numpy.testing as np_testing
 
 
 # The only functions intended to be exported are these; they should be used via
@@ -112,7 +117,7 @@ def is_python_scalar(val: Any) -> bool:
 
 def _assert_numpy_allclose(a, b, atol=None, rtol=None, err_msg=''):
   if a.dtype == b.dtype == _dtypes.float0:
-    np.testing.assert_array_equal(a, b, err_msg=err_msg)
+    np_testing.assert_array_equal(a, b, err_msg=err_msg)
     return
 
   custom_float_dtypes = [
@@ -145,7 +150,7 @@ def _assert_numpy_allclose(a, b, atol=None, rtol=None, err_msg=''):
   with np.errstate(invalid='ignore'):
     # TODO(phawkins): surprisingly, assert_allclose sometimes reports invalid
     # value errors. It should not do that.
-    np.testing.assert_allclose(a, b, **kw, err_msg=err_msg)
+    np_testing.assert_allclose(a, b, **kw, err_msg=err_msg)
 
 
 def tolerance(dtype: np.dtype, tol: int | float | ToleranceDict | None = None) -> int | float:
