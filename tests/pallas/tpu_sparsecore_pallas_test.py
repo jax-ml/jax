@@ -4421,6 +4421,28 @@ class LoweringCacheTest(jtu.JaxTestCase):
           lowering_platforms=("tpu",)
       )
 
+  def test_parallel_loop_uncacheable(self):
+    sc_mesh = plsc.ScalarSubcoreMesh(axis_name="core", num_cores=2)
+
+    @jax.jit
+    def helper(scratch_ref):
+      @plsc.parallel_loop(0, 2)
+      def _(i):
+        scratch_ref[i] = lax.axis_index("core")
+
+    @pl.kernel(
+        mesh=sc_mesh,
+        scratch_types=(pltpu.SMEM((2,), jnp.int32),),
+        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+    )
+    def kernel(scratch_ref):
+      helper(scratch_ref)
+      helper(scratch_ref)
+
+    with jtu.count_events("pallas_mosaic_pjit_lowering")() as count:
+      jax.jit(kernel).trace().lower(lowering_platforms=("tpu",))
+    self.assertEqual(count(), 2)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
