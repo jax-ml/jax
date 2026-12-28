@@ -1757,9 +1757,6 @@ ir.MLIRError,
         mgpu.dialect.vector_concat([x, y], 0)
 
   def test_mulf_mixed_dtypes(self):
-    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-    if not hasattr(mgpu.dialect, "mulf"):
-      self.skipTest("Test requires jaxlib >= 0.12.2")
     with ir.InsertionPoint(self.module.body):
       x, y = undefs(
           ir.VectorType.get([128], ir.Float4E2M1FNType.get()),
@@ -1770,9 +1767,6 @@ ir.MLIRError,
     self.assertTrue(self.module.operation.verify())
 
   def test_mulf_shape_mismatch(self):
-    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-    if not hasattr(mgpu.dialect, "mulf"):
-      self.skipTest("Test requires jaxlib >= 0.12.2")
     with ir.InsertionPoint(self.module.body):
       x, y = undefs(
           ir.VectorType.get([128], ir.Float4E2M1FNType.get()),

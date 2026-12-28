@@ -1538,21 +1538,19 @@ for _op, _binary_impl, _is_signed in [
   )
 
 
-# TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-if (_mulf_op := getattr(mgpu, "MulFOp", None)) is not None:
-  @_register_lowering(_mulf_op)
-  def _mgpu_mulf_lowering_rule(
-      _: LoweringContext, op: Any
-  ) -> Sequence[ir.Value]:
-    in_layouts = inference_utils.in_layouts(op)
-    [layout] = inference_utils.out_layouts(op)
-    if any(in_layout != layout for in_layout in in_layouts):
-      raise ValueError("Layout mismatch")
-    lhs = _fragmented_array_from_ir(op.lhs, layout)
-    rhs = _fragmented_array_from_ir(op.rhs, layout)
-    out_el_ty = ir.VectorType(op.result.type).element_type
-    res = fa.mul(lhs, rhs, out_dtype=out_el_ty)
-    return [fragmented_array_to_ir(res, op.result.type)]
+@_register_lowering(mgpu.MulFOp)
+def _mgpu_mulf_lowering_rule(
+    _: LoweringContext, op: mgpu.MulFOp
+) -> Sequence[ir.Value]:
+  in_layouts = inference_utils.in_layouts(op)
+  [layout] = inference_utils.out_layouts(op)
+  if any(in_layout != layout for in_layout in in_layouts):
+    raise ValueError("Layout mismatch")
+  lhs = _fragmented_array_from_ir(op.lhs, layout)
+  rhs = _fragmented_array_from_ir(op.rhs, layout)
+  out_el_ty = ir.VectorType(op.result.type).element_type
+  res = fa.mul(lhs, rhs, out_dtype=out_el_ty)
+  return [fragmented_array_to_ir(res, op.result.type)]
 
 
 def _divf_lowering_rule(

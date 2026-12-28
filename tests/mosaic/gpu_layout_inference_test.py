@@ -195,9 +195,6 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutLayouts(op, [layout])
 
   def test_infer_mulf_layout(self):
-    # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-    if not hasattr(mgpu.dialect, "MulFOp"):
-      self.skipTest("Test requires jaxlib >= 0.12.2")
     shape = (128, 8)
     lhs_ty = ir.VectorType.get(shape, ir.Float4E2M1FNType.get())
     rhs_ty = ir.VectorType.get(shape, ir.Float8E4M3FNType.get())

@@ -2738,16 +2738,10 @@ def _mul_lowering_rule_wg(ctx: LoweringRuleContext, x, y, *, out_dtype=None):
             f"lax.mul with mixed dtypes ({x_aval.dtype}, {y_aval.dtype}) ->"
             f" {out_aval.dtype} is not supported."
         )
-      # TODO(olechwierowicz): Remove once minimum jaxlib version is >= 0.12.2.
-      if (mulf := getattr(mgpu.dialect, "mulf", None)) is None:
-        raise NotImplementedError(
-            "lax.mul with mixed dtypes in Warpgroup lowering requires"
-            " jaxlib >= 0.12.2."
-        )
       out_ty = ir.VectorType.get(
           out_aval.shape, mgpu_utils.dtype_to_ir_type(out_aval.dtype)
       )
-      f_impl = partial(mulf, out_ty)
+      f_impl = partial(mgpu.dialect.mulf, out_ty)
   return _binary_op_lowering_rule_wg(
       ctx,
       x,
