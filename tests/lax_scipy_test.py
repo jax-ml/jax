@@ -592,6 +592,22 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
       actual = lsp_special.spence(x)
       self.assertArraysEqual(actual, nan_array, check_dtypes=False)
 
+  @jtu.sample_product(dtype=float_dtypes)
+  def test_spence_grad(self, dtype):
+    # d/dx spence(x) = log(x) / (1 - x), with limit -1 at x = 1.
+    # Regression test: the gradient used to be 0 at x = 1 and NaN for
+    # 1 < x <= 2.
+    x = jnp.array([0.25, 0.5, 1.0, 1.25, 1.5, 2.0, 4.0], dtype=dtype)
+    grad = jax.grad(lambda x: jnp.sum(lsp_special.spence(x)))(x)
+    expected = jnp.where(x == 1.0, -1.0, jnp.log(x) / (1.0 - x))
+    self.assertAllClose(
+        grad, expected,
+        rtol={
+            np.float32: 1e-3 if jtu.test_device_matches(["tpu"]) else 1e-6,
+            np.float64: 1e-12,
+        },
+        check_dtypes=False)
+
   @jtu.sample_product(
     [dict(yshape=yshape, xshape=xshape, dx=dx, axis=axis)
       for yshape, xshape, dx, axis in [

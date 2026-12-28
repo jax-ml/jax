@@ -4393,16 +4393,24 @@ def _spence_calc(x: Array) -> Array:
                       lambda x: x - 1.0])
 
   y = _spence_poly(w)
-  y_flag_one = np.pi ** 2 / 6.0 - jnp.log(x) * jnp.log(1.0 - x) - y
+  # Guard the logarithm arguments so that branches not selected by the
+  # where() calls below do not produce NaNs that poison gradients
+  # (e.g. log(1 - x) for 1 < x <= 2).
+  x_flag_one = jnp.where(x_5_bool, x, 0.5)
+  y_flag_one = (np.pi ** 2 / 6.0
+                - jnp.log(x_flag_one) * jnp.log(1.0 - x_flag_one) - y)
   y = jnp.where(x_5_bool, y_flag_one, y)
-  y_flag_two = -0.5 * jnp.log(x) ** 2 - y
+  x_flag_two = jnp.where(x2_bool, x, 1.0)
+  y_flag_two = -0.5 * jnp.log(x_flag_two) ** 2 - y
   return jnp.where(x2_bool, y_flag_two, y)
 
 
 def _spence(x: Array) -> Array:
+  # x == 1 needs no special case: _spence_calc(1) is 0, and routing it
+  # through the calculation gives the correct gradient of -1 there.
   return jnp.piecewise(x,
-                       [x < 0.0, x == 1.0, x == 0.0],
-                       [np.nan, 0, np.pi ** 2 / 6, _spence_calc])
+                       [x < 0.0, x == 0.0],
+                       [np.nan, np.pi ** 2 / 6, _spence_calc])
 
 
 def spence(x: Array) -> Array:
