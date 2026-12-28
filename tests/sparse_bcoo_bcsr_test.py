@@ -1766,6 +1766,11 @@ class BCOOTest(sptu.SparseTestCase):
     self.assertEqual(mat_new.n_dense, n_dense_out)
     self.assertArraysEqual(mat.todense(), mat_new.todense())
 
+  def test_bcoo_update_layout_bad_on_inefficient(self):
+    mat = sparse.BCOO.fromdense(jnp.arange(6).reshape(2, 3))
+    with self.assertRaisesRegex(ValueError, "on_inefficient='raise'"):
+      sparse.bcoo_update_layout(mat, n_batch=1, on_inefficient='raise')
+
   def test_bcoo_update_layout_method(self, shape=(2, 3, 4)):
     # simple test to make sure update_layout method properly forwards.
     rng = sptu.rand_sparse(self.rng())

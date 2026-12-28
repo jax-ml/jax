@@ -587,7 +587,7 @@ def _call_tf_lowering(
   elif platform == "cuda":
     tf_platform = "GPU"
   else:
-    raise ValueError("platform {platform} not supported")
+    raise ValueError(f"platform {platform} not supported")
 
   concrete_function_flat_tf = _get_concrete_function_tf(function_flat_tf, args_flat_sig_tf)
 

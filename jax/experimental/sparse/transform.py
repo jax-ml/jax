@@ -461,7 +461,7 @@ def sparsify_raw(f):
     result = eval_sparse(jaxpr, jaxpr.consts, spvalues_flat, spenv)
     if len(out_avals) != len(result):
       raise Exception("Internal: eval_sparse does not return expected number of arguments. "
-                      "Got {result} for avals {out_avals}")
+                      f"Got {result} for avals {out_avals}")
     return result, out_avals.tree
 
   return wrapped

@@ -1613,7 +1613,7 @@ def bcoo_update_layout(mat: BCOO, *, n_batch: int | None = None, n_dense: int | 
 
   n_sparse = mat.ndim - n_batch - n_dense
   if on_inefficient not in ['error', 'warn', None]:
-    raise ValueError("on_inefficent={on_inefficient!r}; expected one of ['error', 'warn', None].")
+    raise ValueError(f"on_inefficient={on_inefficient!r}; expected one of ['error', 'warn', None].")
 
   if n_batch < 0:
     raise ValueError(f"n_batch must be non-negative; got {n_batch}")
