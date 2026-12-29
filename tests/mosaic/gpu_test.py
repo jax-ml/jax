@@ -1041,6 +1041,29 @@ class WGMMALayoutTest(TestCase):
     np.testing.assert_array_equal(final, jnp.float32(11.0))
     self.assertIn("atom.relaxed.gpu.global.add.f32", ptx())
 
+  @parameterized.parameters(
+      jnp.int16, jnp.int32, jnp.float32, jnp.int64, jnp.uint64, jnp.float64
+  )
+  def test_warp_bcast(self, dtype):
+    if (
+        dtype in (jnp.int64, jnp.uint64, jnp.float64)
+        and not config.enable_x64.value
+    ):
+      self.skipTest(f"{dtype} requires x64 to be enabled")
+
+    def kernel(_, inp, out, _smem):
+      tid = arith.index_cast(ir.IndexType.get(), utils.thread_idx())
+      val = utils._warp_bcast(memref.load(inp, [tid]), lane_idx=3)
+      memref.store(val, out, [tid])
+
+    x = jnp.arange(128, dtype=dtype)
+    if dtype in (jnp.int64, jnp.uint64):
+      x = x * ((1 << 32) + 1)  # Both 32-bit words differ across lanes.
+    elif dtype == jnp.float64:
+      x = x + 1.0 / (x + 3.0)  # Both 32-bit words differ across lanes.
+    y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
+    np.testing.assert_array_equal(y, jnp.repeat(x[3::32], 32))
+
   @parameterized.product(
       dtype=[jnp.float8_e5m2fnuz, jnp.float8_e5m2, jnp.float8_e4m3b11fnuz,
              jnp.float8_e4m3fn, jnp.float8_e4m3fnuz],
