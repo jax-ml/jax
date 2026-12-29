@@ -1184,6 +1184,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     # `TMEMRef.load` and `TMEMRef.store` only lower these layout pairs for
     # 16- and 32-bit types.
     tmem_layout, reg_layout = tmem_and_reg_layouts
+    if tmem_layout.vector_length not in (1, 32 // bitwidth):
+      self.skipTest("TMEM must be either unpacked or fully packed.")
     shape = (128, 128)
     constraint = cs.IsTransferableTmemRegisters(
         cs.TMEMLayout(tmem_layout),
