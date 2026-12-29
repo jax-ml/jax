@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-import enum
 import functools
 from functools import partial
 import math
@@ -450,7 +449,7 @@ class ArrayImpl(basearray.Array):
                      dl_device=dl_device,
                      copy=copy)
 
-  def __dlpack_device__(self) -> tuple[enum.Enum, int]:
+  def __dlpack_device__(self) -> tuple[DLDeviceType, int]:
     if len(self._arrays) != 1:
       raise BufferError("__dlpack__ only supported for unsharded arrays.")
 
