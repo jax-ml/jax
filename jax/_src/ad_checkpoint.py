@@ -948,6 +948,12 @@ def checkpoint_name_fwd(x, name):
 
 name_p.def_impl(lambda x, *, name: x)
 name_p.def_abstract_eval(lambda x, *, name: x)
+name_p.is_high = lambda aval, **_: aval.is_high  # type: ignore
+
+def _name_to_lojax(hi_x, *, name):
+  aval = typeof(hi_x)
+  return aval.raise_val(*(name_p.bind(x, name=name) for x in aval.lower_val(hi_x)))
+name_p.to_lojax = _name_to_lojax  # type: ignore
 
 def name_jvp(primals, tangents, *, name):
   (x,), (xdot,) = primals, tangents
