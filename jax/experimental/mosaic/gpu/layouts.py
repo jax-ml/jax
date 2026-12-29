@@ -151,6 +151,8 @@ def pprint_layout(layout: fa.FragmentedLayout) -> str:
       return "WGMMA_TRANSPOSED"
     case fa.TCGEN05_LAYOUT:
       return "TCGEN05"
+    case fa.TCGEN05_LAYOUT_8BIT:
+      return "TCGEN05_8BIT"
     case fa.TCGEN05_TRANSPOSED_LAYOUT:
       return "TCGEN05_TRANSPOSED"
     case fa.TMEM_NATIVE_LAYOUT:

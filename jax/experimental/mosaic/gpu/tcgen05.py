@@ -41,6 +41,7 @@ TMEM_MAX_COLS = 512
 # exists at any point in time.
 TMEM_EXCLUSIVE_MAX_COLS = 576
 LAYOUT = fa.TCGEN05_LAYOUT
+LAYOUT_8BIT = fa.TCGEN05_LAYOUT_8BIT
 TRANSPOSED_LAYOUT = fa.TCGEN05_TRANSPOSED_LAYOUT
 ROW_LAYOUT = fa.TCGEN05_ROW_LAYOUT
 COL_LAYOUT = fa.TCGEN05_COL_LAYOUT
@@ -1438,7 +1439,10 @@ def plan_tmem_transfer(
   # transferred. When a row is split across 4 lanes, each lane holds 4 groups of
   # registers, 8 rows apart. Otherwise, there is only one.
   vregs = np.arange(math.prod(regs_shape)).reshape(regs_shape)
-  if reg_layout == LAYOUT and has_default_layout and is_at_least_16b:
+  if has_default_layout and (
+      (reg_layout == LAYOUT and is_at_least_16b)
+      or (reg_layout == LAYOUT_8BIT and bitwidth == 8 and packing == 4)
+  ):
     vregs = vregs.T.reshape(4, -1)
   elif reg_layout == tmem_layout.as_tiled_layout() and packing * bitwidth == 32:
     vregs = vregs.reshape(1, -1)
