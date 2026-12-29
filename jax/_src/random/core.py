@@ -4819,8 +4819,7 @@ dispatch.simple_impl(random_clone_p)
 random_clone_p.def_abstract_eval(lambda x: x)
 batching.defvectorized(random_clone_p)
 mlir.register_lowering(random_clone_p, lambda _, k: [k])
-core.collective_rules[random_clone_p] = (
-    lambda *_, **__: core.PartitioningRule())
+core.noop_partition_primitives.add(random_clone_p)
 
 
 def multinomial(

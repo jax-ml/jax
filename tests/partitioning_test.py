@@ -2200,7 +2200,8 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertNotIn('sdy.manual_computation', f.lower(x).as_text())
       expected = f(x)
 
-    self.assertIn('sdy.manual_computation', f.lower(x).as_text())
+    self.assertEmpty(pxla.partition_jaxpr(jax.make_jaxpr(jnp.copy)(x)).eqns)
+    self.assertNotIn('sdy.manual_computation', f.lower(x).as_text())
     out = f(x)
     self.assertEqual(out.sharding, expected.sharding)
     self.assertArraysEqual(out, expected)
@@ -3252,7 +3253,7 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
       self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
       expected = f_jit(arg)
 
-    if arg_kind == 'float_arr':
+    if arg_kind == 'float_arr' or fn is jax.random.clone:
       self.assertNotIn('sdy.manual_computation', f_jit.lower(arg).as_text())
     else:
       self.assertIn('sdy.manual_computation', f_jit.lower(arg).as_text())
@@ -3470,6 +3471,19 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(v, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
     self.assertArraysEqual(r, np.array([0.0, 1.0], dtype=np.float32))
     self.assertArraysEqual(rv, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32))
+
+    k = jax.random.key(0)
+    self.assertEmpty(
+        pxla.partition_jaxpr(jax.make_jaxpr(jax.random.clone)(k)).eqns)
+
+    @jax.jit
+    def clone_twice(key):
+      g = jax.jit(jax.random.bits)
+      return g(key), g(jax.random.clone(key))
+
+    with jax.debug_key_reuse(True), jax.enable_checks(True):
+      b0, b1 = clone_twice(jax.random.key(0))
+    self.assertArraysEqual(b0, b1)
 
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_partition_jaxpr_drops_noop_primitives_partial_manual(self, mesh):

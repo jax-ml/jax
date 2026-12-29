@@ -1096,6 +1096,7 @@ def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
   # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
   # instead of dropping it.
   with (_partitioning_cache.ctx(), config._check_vma(False),
+        config.debug_key_reuse(False),
         config.UserContext(config.xla_metadata_context_manager, None)):
     out, _ = pe.trace_to_jaxpr_nocache(f, in_avals, jaxpr.debug_info)
   return out.replace(debug_info=jaxpr.debug_info)

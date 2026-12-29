@@ -7219,6 +7219,7 @@ stage_p.def_impl(_stage_impl)
 batching.defvectorized(stage_p)
 ad.deflinear2(stage_p, lambda ct, _: [ct])
 mlir.register_lowering(stage_p, lambda ctx, operand: [operand])
+core.noop_partition_primitives.add(stage_p)
 pe.const_fold_rules[stage_p] = lambda consts, params, out_avals: consts
 
 def _stage_bind_with_trace(trace, args, avals, params):
@@ -12482,8 +12483,7 @@ def _copy_lowering(ctx, x):
   return [mlir.lower_with_sharding_in_types(ctx, x, out_aval)]
 mlir.register_lowering(
     copy_p, _copy_lowering)
-core.collective_rules[copy_p] = (
-    lambda *_, **__: core.PartitioningRule())
+core.noop_partition_primitives.add(copy_p)
 ad.deflinear(copy_p, lambda t: [copy_p.bind(t)])
 batching.defvectorized(copy_p)
 copy_p.is_high = lambda x: x.is_high  # type: ignore

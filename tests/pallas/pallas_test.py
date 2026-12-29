@@ -3187,6 +3187,15 @@ class PallasDeviceIdTest(jtu.JaxTestCase):
     self.assertEqual(union.update(), union)
     self.assertEqual(union.update_weak_type(False), union)
 
+  @jtu.with_explicit_mesh((2,), ("x",))
+  def test_multiple_of_dropped_in_partition_jaxpr(self, mesh):
+    def f(a):
+      return pl.multiple_of(a, 8)
+
+    x = jax.device_put(jnp.arange(16, dtype=jnp.int32), jax.P("x"))
+    self.assertNotIn("sdy.manual_computation", jax.jit(f).lower(x).as_text())
+    self.assertArraysEqual(jax.jit(f)(x), x)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

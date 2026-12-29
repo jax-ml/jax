@@ -118,6 +118,7 @@ multiple_of_p = jax_core.Primitive("multiple_of")
 
 multiple_of_p.def_impl(lambda x, **_: x)
 mlir.register_lowering(multiple_of_p, lambda _, x, **__: [x])
+jax_core.noop_partition_primitives.add(multiple_of_p)
 
 def multiple_of(x: jax_typing.Array, values: Sequence[int] | int) -> jax_typing.Array:
   """A compiler hint that asserts a value is a static multiple of another.
