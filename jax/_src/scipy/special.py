@@ -1856,7 +1856,6 @@ def expit(x: ArrayLike) -> Array:
 logsumexp = ops_special.logsumexp
 
 
-@custom_derivatives.custom_jvp
 def xlogy(x: ArrayLike, y: ArrayLike) -> Array:
   """Compute x*log(y), returning 0 for x=0.
 
@@ -1875,26 +1874,30 @@ def xlogy(x: ArrayLike, y: ArrayLike) -> Array:
   See also:
     :func:`jax.scipy.special.xlog1py`
   """
+  x, y = promote_args_inexact("xlogy", x, y)
+  return _xlogy(x, y)
+
+
+@custom_derivatives.custom_jvp
+def _xlogy(x: Array, y: Array) -> Array:
   # Note: xlogy(0, 0) should return 0 according to the function documentation.
   # NaN in y is propagated even when x == 0, to match scipy.special.xlogy.
-  x, y = promote_args_inexact("xlogy", x, y)
   x_ok = x != 0.
   return jnp.where(x_ok | jnp.isnan(y), lax.mul(x, lax.log(y)), jnp.zeros_like(x))
 
 def _xlogy_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
-  result = xlogy(x, y)
+  result = _xlogy(x, y)
   # Note: the parentheses around x / y are load-bearing. Transposition reverses
   # the order of the linear operations, so `y_dot * x / y` pulls back as
   # `(cotangent / y) * x`, which overflows whenever cotangent / y does even when
   # the pullback itself is representable. Dividing the primals keeps a single
   # multiplication to transpose, so the pullback agrees with the tangent.
   return result, (x_dot * lax.log(y) + y_dot * (x / y)).astype(result.dtype)
-xlogy.defjvp(_xlogy_jvp)
+_xlogy.defjvp(_xlogy_jvp)
 
 
-@custom_derivatives.custom_jvp
 def xlog1py(x: ArrayLike, y: ArrayLike) -> Array:
   """Compute x*log(1 + y), returning 0 for x=0.
 
@@ -1913,21 +1916,26 @@ def xlog1py(x: ArrayLike, y: ArrayLike) -> Array:
   See also:
     :func:`jax.scipy.special.xlogy`
   """
+  x, y = promote_args_inexact("xlog1py", x, y)
+  return _xlog1py(x, y)
+
+
+@custom_derivatives.custom_jvp
+def _xlog1py(x: Array, y: Array) -> Array:
   # Note: xlog1py(0, -1) should return 0 according to the function documentation.
   # NaN in y is propagated even when x == 0, to match scipy.special.xlog1py.
-  x, y = promote_args_inexact("xlog1py", x, y)
   x_ok = x != 0.
   return jnp.where(x_ok | jnp.isnan(y), lax.mul(x, lax.log1p(y)), jnp.zeros_like(x))
 
 def _xlog1py_jvp(primals, tangents):
   (x, y) = primals
   (x_dot, y_dot) = tangents
-  result = xlog1py(x, y)
+  result = _xlog1py(x, y)
   # See the note in _xlogy_jvp: x / (1 + y) is grouped so that the transpose
   # scales the cotangent once instead of dividing it first.
   tangent = x_dot * lax.log1p(y) + y_dot * (x / (1 + y))
   return result, tangent.astype(result.dtype)
-xlog1py.defjvp(_xlog1py_jvp)
+_xlog1py.defjvp(_xlog1py_jvp)
 
 @custom_derivatives.custom_jvp
 def _xlogx(x):

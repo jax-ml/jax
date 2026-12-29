@@ -327,6 +327,20 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
                          (jnp.zeros_like(x), cotangent))
     self.assertAllClose(d_xlog1py_dy, tangent)
 
+  @jtu.sample_product(
+      [dict(name="xlogy", y0=0.0), dict(name="xlog1py", y0=-1.0)],
+      scalar_type=[float, np.float32],
+  )
+  def testGradOfXlogyAtBoundaryScalar(self, name, y0, scalar_type):
+    # Regression test for https://github.com/jax-ml/jax/pull/43260.
+    fn = getattr(lsp_special, name)
+    x, y = scalar_type(0.0), scalar_type(y0)
+    x_arr, y_arr = jnp.array(x), jnp.array(y)
+    for argnum in (0, 1):
+      with self.assertNoWarnings():
+        actual = jax.grad(fn, argnums=argnum)(x, y)
+      self.assertAllClose(actual, jax.grad(fn, argnums=argnum)(x_arr, y_arr))
+
   def testXLogX(self):
     scipy_op = lambda x: osp_special.xlogy(x, x)
     lax_op = lsp_special_internal._xlogx
