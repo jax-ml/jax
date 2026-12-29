@@ -370,6 +370,13 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     self.assertAllClose(lsp_special.polygamma(np.array([1, 2]), q[:2]),
                         np.zeros(2, dtype))
 
+  def testZetaWeakScalarGrad(self):
+    # Regression test for https://github.com/jax-ml/jax/pull/43166.
+    self.assertAllClose(
+        jax.grad(lsp_special.zeta)(2.0, 1.0),
+        jax.grad(lsp_special.zeta)(np.array(2.0), np.array(1.0)),
+    )
+
   @jtu.sample_product(dtype=float_dtypes)
   def testPochLargeZ(self, dtype):
     # gamma(z) and gamma(z + m) overflow for these z, but poch(z, m) does not.
@@ -411,6 +418,11 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
     # and region 3: [6.25, inf)) and at the odd-symmetry boundaries.
     x = np.array([-10., -6.25, -3.25, 0., 3.25, 6.25, 10., 100.], dtype=float)
     self.assertAllClose(lsp_special.dawsn(x), osp_special.dawsn(x))
+
+  def testDawsnWeakScalar(self):
+    # Regression test for https://github.com/jax-ml/jax/pull/43166.
+    self.assertAllClose(
+        lsp_special.dawsn(0.5), lsp_special.dawsn(np.array(0.5)))
 
   @jtu.sample_product(
       n=[0, 1, 2, 3, 4, 8, 9, 10, 50]
