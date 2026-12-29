@@ -7756,7 +7756,8 @@ def _dot_general_transpose_rhs(g, x, y, *, dimension_numbers, precision,
   (x_contract, y_contract), (x_batch, y_batch) = dimension_numbers
   swapped_dimension_numbers = ((y_contract, x_contract), (y_batch, x_batch))
   return _dot_general_transpose_lhs(
-    g, y, x, dimension_numbers=swapped_dimension_numbers, precision=precision,
+    g, y, x, dimension_numbers=swapped_dimension_numbers,
+    precision=_swap_precision(precision),
     preferred_element_type=preferred_element_type, out_sharding=out_sharding,
     swap_ans=True)
 
@@ -12917,6 +12918,20 @@ def canonicalize_precision(precision: PrecisionLike) -> CanonicalPrecision:
       "- a lax.DotAlgorithmPreset or the name of one of these presets, or\n"
       "- a lax.DotAlgorithm value;\n"
       f"but got {precision}.")
+
+
+def _swap_precision(precision: PrecisionLike) -> PrecisionLike:
+  """Swaps the LHS and RHS operand precisions of a dot precision spec."""
+  if isinstance(precision, DotAlgorithm):
+    return precision._replace(
+        lhs_precision_type=precision.rhs_precision_type,
+        rhs_precision_type=precision.lhs_precision_type,
+        lhs_component_count=precision.rhs_component_count,
+        rhs_component_count=precision.lhs_component_count,
+    )
+  if isinstance(precision, (list, tuple)) and len(precision) == 2:
+    return type_cast(PrecisionLike, (precision[1], precision[0]))
+  return precision
 
 
 def _balanced_cmp(x, y):

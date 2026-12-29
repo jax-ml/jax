@@ -96,7 +96,9 @@ def einsum(
       be a pre-computed path (see :func:`~jax.numpy.einsum_path`).
     precision: either ``None`` (default), which means the default precision for
       the backend, a :class:`~jax.lax.Precision` enum value (``Precision.DEFAULT``,
-      ``Precision.HIGH`` or ``Precision.HIGHEST``).
+      ``Precision.HIGH`` or ``Precision.HIGHEST``), or, for a two-operand
+      contraction, a tuple of two such values indicating the precision of each
+      operand.
     preferred_element_type: either ``None`` (default), which means the default
       accumulation type for the input types, or a datatype, indicating to
       accumulate results to and return a result with that datatype.
@@ -521,8 +523,10 @@ def _einsum(
     elif len(operand_indices) == 2:
       lhs, rhs = map(operands.pop, operand_indices)
       lhs_names, rhs_names = input_names
-      if reduction_order is not None and tuple(operand_indices) == (1, 0):
+      swapped = operand_indices[0] > operand_indices[1]
+      if reduction_order is not None and swapped:
         lhs, rhs, lhs_names, rhs_names = rhs, lhs, rhs_names, lhs_names
+        swapped = False
 
       # handle cases where one side of a contracting or batch dimension is 1
       # but its counterpart is not.
@@ -596,20 +600,26 @@ def _einsum(
       names = batch_names_str + remaining_rhs_names + remaining_lhs_names
       if reduction_order is None and names == result_names:
         dimension_numbers = ((rhs_cont, lhs_cont), (rhs_batch, lhs_batch))
+        dot_precision = (
+            lax._swap_precision(precision)
+            if len(contractions) == 1 and not swapped else precision)
         dot_out_sharding = ({} if out_sharding is None else
                             {'out_sharding': out_sharding})
-        operand = _dot_general(rhs, lhs, dimension_numbers, precision,
+        operand = _dot_general(rhs, lhs, dimension_numbers, dot_precision,
                                preferred_element_type=dot_preferred_element_type,
                                **dot_out_sharding)
       else:
         names = batch_names_str + remaining_lhs_names + remaining_rhs_names
         dimension_numbers = ((lhs_cont, rhs_cont), (lhs_batch, rhs_batch))
+        dot_precision = (
+            lax._swap_precision(precision)
+            if len(contractions) == 1 and swapped else precision)
         out_sharding = (_get_inverse_sharding(out_sharding, names, result_names)
                         if out_sharding is not None and names != result_names
                         else out_sharding)
         dot_out_sharding = ({} if out_sharding is None else
                             {'out_sharding': out_sharding})
-        operand = _dot_general(lhs, rhs, dimension_numbers, precision,
+        operand = _dot_general(lhs, rhs, dimension_numbers, dot_precision,
                                 preferred_element_type=dot_preferred_element_type,
                                 **dot_out_sharding,
                                 **({} if reduction_order is None else {'reduction_order': reduction_order}))

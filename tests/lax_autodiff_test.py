@@ -528,6 +528,27 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     s = str(jax.make_jaxpr(pullback)(result))
     assert "Precision.HIGHEST" in s
 
+  @parameterized.parameters(
+      ((lax.Precision.DEFAULT, lax.Precision.HIGHEST),
+       (lax.Precision.HIGHEST, lax.Precision.DEFAULT)),
+      (lax.DotAlgorithm(jnp.bfloat16, np.float32, np.float32, 1, 3, 3),
+       lax.DotAlgorithm(np.float32, jnp.bfloat16, np.float32, 3, 1, 3)),
+  )
+  def testDotGeneralAsymmetricPrecisionTranspose(self, fwd, rev):
+    x = jax.ShapeDtypeStruct((2, 3), jnp.float32)
+    y = jax.ShapeDtypeStruct((3, 4), jnp.float32)
+    g = jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    dims = (((1,), (0,)), ((), ()))
+    def vjp_both(x, y, g):
+      _, pb = jax.vjp(
+          lambda a, b: lax.dot_general(a, b, dims, precision=fwd), x, y)
+      return pb(g)
+    jaxpr = jax.make_jaxpr(vjp_both)(x, y, g)
+    xv, yv, gv = jaxpr.jaxpr.invars
+    by_invars = {tuple(e.invars): e.params['precision']
+                 for e in jaxpr.eqns if e.primitive.name == 'dot_general'}
+    self.assertEqual(by_invars, {(xv, yv): fwd, (gv, yv): fwd, (gv, xv): rev})
+
   def testDotPreferredElementType(self):
     # https://github.com/jax-ml/jax/issues/10818
     x = jax.numpy.ones((), jax.numpy.float16)

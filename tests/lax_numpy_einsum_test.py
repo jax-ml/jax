@@ -510,6 +510,30 @@ class EinsumTest(jtu.JaxTestCase):
     self.assertAllClose(jax.vmap(jax.jit(f))(bx, bw), expected, rtol=rtol)
     self.assertAllClose(jax.jit(jax.vmap(f))(bx, bw), expected, rtol=rtol)
 
+  @parameterized.parameters(
+      ('ij,jk->ik', None),
+      ('ij,jk->ki', None),
+      ('ij,jk->ki', 'linear'),
+  )
+  def test_asymmetric_precision_order(self, subscripts, reduction_order):
+    a = jax.ShapeDtypeStruct((2, 3), jnp.float32)
+    b = jax.ShapeDtypeStruct((3, 4), jnp.float32)
+    fwd = (lax.Precision.DEFAULT, lax.Precision.HIGHEST)
+    rev = (lax.Precision.HIGHEST, lax.Precision.DEFAULT)
+    alg = lax.DotAlgorithm(jnp.bfloat16, np.float32, np.float32, 1, 3, 3)
+    alg_rev = lax.DotAlgorithm(np.float32, jnp.bfloat16, np.float32, 3, 1, 3)
+    for precision, p_fwd, p_rev in [(('bfloat16', 'highest'), fwd, rev),
+                                    (alg, alg, alg_rev)]:
+      fn = partial(jnp.einsum, subscripts, precision=precision,
+                   reduction_order=reduction_order)
+      jaxpr = jax.make_jaxpr(fn)(a, b)
+      av, bv = jaxpr.jaxpr.invars
+      [eqn] = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
+      invars = list(eqn.invars)
+      self.assertIn(invars, ([av, bv], [bv, av]))
+      self.assertEqual(eqn.params['precision'],
+                       p_fwd if invars == [av, bv] else p_rev)
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
