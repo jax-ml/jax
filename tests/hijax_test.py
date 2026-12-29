@@ -2220,6 +2220,28 @@ class HijaxTest(jtu.JaxTestCase):
     for log in glogss.values():
       self.assertArraysEqual(log['x'], xs)
 
+  def test_hiprim_vjp_zero_input_tangents(self):
+    class Probe(HiPrim):
+      def __init__(self, aval):
+        self.in_avals, self.out_aval, self.params = (aval,), aval, {}
+        super().__init__()
+      def expand(self, x): return x
+      def vjp_fwd(self, nzs_in, x): return x, (), True
+      def vjp_bwd_retval_logs(self, res, ct): return (ct,), {'ct': ct}
+
+    c = jnp.array(2.0)
+    f = lambda x: x + Probe(jax.typeof(c))(c)
+    self.assertAllClose(jax.grad(f)(1.0), 1.0)
+    self.assertAllClose(jax.jit(jax.grad(f, with_logs=True))(1.0),
+                        (1.0, {'ct': 1.0}), check_dtypes=False)
+
+    r = jax.new_ref(2.0)
+    @jax.custom_vjp
+    def h(y): return y + r[...]
+    h.defvjp(lambda y: (y + r[...], ()), lambda _, ct: (ct,))
+    with config.custom_vjp3(True):
+      self.assertAllClose(jax.grad(lambda x: x + h(jnp.array(3.0)))(1.0), 1.0)
+
   @parameterized.product(
       transform=['eager', 'jit', 'jit_pullback', 'checkpoint', 'scan',
                  'jit_boundary', 'scan_boundary', 'cond_boundary'],
