@@ -733,8 +733,20 @@ class LinearizeTrace(Trace):
       new_tangent = self.tangent_trace.stage_value(tangent)
       return LinearizeTracer(self, new_primal, new_tangent)
 
+  def _clear_residual_donations(self, donated_invars, primals_in):
+    # Values that earlier operations saved as residuals are still needed to
+    # evaluate the linearized function, so later operations can't donate them.
+    residuals = (*self.tangent_trace.frame.constvar_to_val.copy().values(),
+                 *tree_leaves(self.structured_residuals))
+    saved = {id(core.get_referent(r)) for r in residuals}
+    return tuple(d and id(core.get_referent(x)) not in saved
+                 for d, x in zip(donated_invars, primals_in))
+
   def process_primitive(self, primitive, tracers, params, /):
     primals_in, tangents_in = unzip2(map(self.to_primal_tangent_pair, tracers))
+    if any(donated_invars := params.get('donated_invars', ())):
+      params = dict(params, donated_invars=self._clear_residual_donations(
+          donated_invars, primals_in))
     tangent_nzs = [type(t) is not Zero for t in tangents_in]
     if (not any(tangent_nzs) and
         primitive not in linearize_on_zero_tangents and

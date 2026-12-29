@@ -885,6 +885,24 @@ class JitTest(jtu.BufferDonationTestCase):
     self.assertAllClose(pullback((1., 1.)), (4., 2.))
 
   @jtu.device_supports_buffer_donation()
+  def test_jit_donate_earlier_residual(self):
+    x, y = jnp.array(2.), jnp.array(3.)
+    f = jit(lambda x, y: (2. * x, 5. * y), donate_argnums=(0, 1))
+    _, pullback = jax.vjp(lambda x, y: (x * x, f(x, y)), x, y)
+    self.assertNotDeleted(x)  # saved by x * x
+    self.assertDeleted(y)
+    self.assertAllClose(pullback((1., (1., 1.))), (6., 5.))
+
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_earlier_residual_higher_order(self):
+    f = jit(lambda y: 2. * y + 1., donate_argnums=0)
+    jtu.check_grads(lambda x: f(jnp.exp(x)), (1.,), order=2)
+    # The inner grad saves a tracer for y, while f gets the underlying array.
+    inner = lambda w, y: w * y + f(jax.lax.stop_gradient(y))
+    self.assertAllClose(grad(lambda x: grad(inner)(1., jnp.sin(x)))(1.),
+                        jnp.cos(1.))
+
+  @jtu.device_supports_buffer_donation()
   def test_jit_donate_partial_eval(self):
     f = jit(lambda t, x, y: (x + y, y, x * t), donate_argnums=(1, 2))
     x, y = jnp.array(2.), jnp.array(3.)
@@ -6231,6 +6249,11 @@ class APITest(jtu.JaxTestCase):
       _, f_vjp = jax.vjp(f, jnp.array(1.))
       x_ct, = f_vjp(1.0)
       self.assertAllClose(x_ct, jnp.cos(1.0))
+      # Nor should a later jit donate an sres leaf.
+      g = jax.jit(lambda x: 2. * x, donate_argnums=0 if donate else None)
+      _, g_vjp = jax.vjp(lambda x: my_sin_p.bind(x) + g(x), jnp.array(1.))
+      x_ct, = g_vjp(1.0)
+      self.assertAllClose(x_ct, jnp.cos(1.0) + 2.)
 
       jaxpr = jax.make_jaxpr(lambda x: jax.vjp(f, x)[1](1.0))(1.0)
       fwd_eqn = next(e for e in jaxpr.eqns if e.primitive.name == 'jit')
