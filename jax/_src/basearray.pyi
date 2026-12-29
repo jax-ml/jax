@@ -20,6 +20,7 @@ import numpy as np
 from jax._src.partition_spec import PartitionSpec as P
 from jax._src.named_sharding import NamedSharding
 from jax._src.sharding import Sharding
+from jax._src.typing import DLDeviceType
 
 
 # TODO(jakevdp) de-duplicate this with the DTypeLike definition in typing.py.
@@ -236,6 +237,7 @@ class Array:
                 context: None = ...,
                 copy: bool | None = ...) -> np.ndarray: ...
   def __dlpack__(self) -> Any: ...
+  def __dlpack_device__(self) -> tuple[DLDeviceType, int]: ...
 
   # JAX extensions
   @property
