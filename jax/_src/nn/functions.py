@@ -434,7 +434,10 @@ def celu(x: ArrayLike, alpha: ArrayLike = 1.0) -> Array:
   Returns:
     An array.
   """
-  return jnp.maximum(x, 0.0) + alpha * jnp.expm1(jnp.minimum(x, 0.0) / alpha)
+  positive = jnp.maximum(x, 0.0)
+  safe_alpha = jnp.where(alpha == 0, 1.0, alpha)
+  value = positive + safe_alpha * jnp.expm1(jnp.minimum(x, 0.0) / safe_alpha)
+  return jnp.where(alpha == 0, positive, value)
 
 @api.jit
 def selu(x: ArrayLike) -> Array:

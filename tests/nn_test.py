@@ -774,6 +774,10 @@ class NNFunctionsTest(jtu.JaxTestCase):
     val = nn.elu(1e4)
     self.assertAllClose(val, 1e4, check_dtypes=False)
 
+  def testCeluWithZeroAlpha(self):
+    val = nn.celu(jnp.array([-2.0, -0.5, 0.5, 2.0]), alpha=0.0)
+    self.assertAllClose(val, jnp.array([0.0, 0.0, 0.5, 2.0]))
+
   def testGluValue(self):
     val = nn.glu(jnp.array([1.0, 0.0]), axis=0)
     self.assertAllClose(val, jnp.array([0.5]))
