@@ -63,6 +63,7 @@ from jax._src.pallas.mosaic_gpu.primitives import async_store_smem as async_stor
 from jax._src.pallas.mosaic_gpu.primitives import async_store_tmem as async_store_tmem
 from jax._src.pallas.mosaic_gpu.primitives import atomic_add as atomic_add
 from jax._src.pallas.mosaic_gpu.primitives import atomic_and as atomic_and
+from jax._src.pallas.mosaic_gpu.primitives import atomic_fetch_add as atomic_fetch_add
 from jax._src.pallas.mosaic_gpu.primitives import atomic_max as atomic_max
 from jax._src.pallas.mosaic_gpu.primitives import atomic_min as atomic_min
 from jax._src.pallas.mosaic_gpu.primitives import atomic_or as atomic_or

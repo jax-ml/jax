@@ -43,6 +43,7 @@ from jax._src.lib.mlir.dialects import arith as arith_dialect
 from jax._src.lib.mlir.dialects import builtin as builtin_dialect
 from jax._src.lib.mlir.dialects import gpu as gpu_dialect
 from jax._src.lib.mlir.dialects import llvm as llvm_dialect
+from jax._src.lib.mlir.dialects import scf as scf_dialect
 from jax._src.lib.mlir.dialects import vector as vector_dialect
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas import primitives as pallas_primitives
@@ -5452,6 +5453,130 @@ def _atomic_store_lowering_rule(
           f"Unsupported transforms for atomic_store: {remaining_transforms}"
       )
   return ()
+
+
+atomic_fetch_add_p = jax_core.Primitive("mgpu_atomic_fetch_add")
+
+
+@atomic_fetch_add_p.def_effectful_abstract_eval
+def _atomic_fetch_add_abstract_eval(*avals_flat, args_tree):
+  ref, transforms, val = args_tree.unflatten(avals_flat)
+  if any(isinstance(t, gpu_core.ClusterRefTransform) for t in transforms):
+    raise NotImplementedError(
+        "Cluster SMEM references are not supported for atomic_fetch_add."
+    )
+  ref = state.transform_type(transforms, ref)
+  assert isinstance(ref, state_types.AbstractRef)
+  if ref.memory_space not in (
+      None,
+      pallas_core.MemorySpace.DEFAULT,
+      gpu_core.GMEM,
+      gpu_core.SMEM,
+  ):
+    raise ValueError(
+        f"atomic_fetch_add only supports GMEM and SMEM references, got {ref}"
+    )
+  if ref.shape:
+    raise NotImplementedError(
+        "`atomic_fetch_add` only supports scalar (shape == ()) references,"
+        f" got shape {ref.shape}."
+    )
+  if ref.shape != val.shape or ref.dtype != val.dtype:
+    raise ValueError(
+        f"Mismatched ref ({ref.shape}, {ref.dtype}) and value"
+        f" ({val.shape}, {val.dtype}) for `atomic_fetch_add`."
+    )
+  return jax_core.ShapedArray((), ref.dtype), {
+      state.ReadEffect(0),
+      state.WriteEffect(0),
+  }
+
+
+@lowering.register_lowering_rule(
+    atomic_fetch_add_p, *gpu_core.WGxWARP_SEMANTICS
+)
+@lowering.register_lowering_rule(
+    atomic_fetch_add_p, *gpu_core.LANExWARP_SEMANTICS
+)
+def _atomic_fetch_add_lowering_rule(
+    ctx: lowering.LoweringRuleContext, *args_flat, args_tree
+):
+  ref, transforms, value = args_tree.unflatten(args_flat)
+  ref_aval, transforms_avals, value_aval = args_tree.unflatten(ctx.avals_in)
+  assert isinstance(ref_aval, state_types.AbstractRef)
+  ref, _, remaining_transforms = lowering._handle_transforms(
+      ctx, ref_aval, ref, transforms_avals, transforms
+  )
+  if remaining_transforms:
+    raise NotImplementedError(
+        f"Unsupported transforms for atomic_fetch_add: {remaining_transforms}"
+    )
+  scalar_val = lowering._ensure_ir_value(value, value_aval.dtype)
+
+  def emit(ref_arg, val_arg):
+    if ctx.module_ctx.auto_barriers:
+      mgpu_utils.warp_barrier()
+    is_lane0 = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
+    if_op = scf_dialect.IfOp(is_lane0, results_=[val_arg.type], has_else=True)
+    with ir.InsertionPoint(if_op.then_block):
+      scf_dialect.YieldOp([mgpu_utils.atomic_rmw(ref_arg, val_arg, "add")])
+    assert if_op.else_block is not None
+    with ir.InsertionPoint(if_op.else_block):
+      scf_dialect.YieldOp([llvm_dialect.mlir_undef(val_arg.type)])
+    result = mgpu_utils._warp_bcast(if_op.results[0], lane_idx=0)
+    if ctx.module_ctx.auto_barriers:
+      mgpu_utils.warp_barrier()  # shfl.sync does not order memory ops.
+    return result
+
+  if ctx.module_ctx.lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
+    in_transforms = (
+        [ir.ArrayAttr.get([])] if mgpu_utils.is_smem_ref(ref) else []
+    )
+    custom_op = mgpu.dialect.CustomPrimitiveOp(
+        result=[scalar_val.type],
+        operands_=[ref, scalar_val],
+        in_layouts=[],
+        in_transforms=in_transforms,
+        out_layouts=[],
+    )
+    block = custom_op.body.blocks.append(ref.type, scalar_val.type)
+    with ir.InsertionPoint(block):
+      mgpu.dialect.ReturnOp(operands_=[emit(*block.arguments)])
+    return custom_op.results[0]
+  return lowering._ensure_fa(emit(ref, scalar_val), value_aval.dtype)
+
+
+def atomic_fetch_add(ref: _Ref, val) -> jax.Array:
+  """Performs a relaxed warp-level atomic fetch-and-add on a scalar ref.
+
+  Must be called under warp-level semantics (e.g., :func:`warp_map` or
+  :class:`WarpMesh`). Lane 0 issues the ``.relaxed`` atomic and broadcasts the
+  previous value across the warp via ``shfl.sync`` with no SMEM scratch.
+  Because the ordering is relaxed, this op cannot publish surrounding memory
+  writes on its own.
+
+  Args:
+    ref: A scalar (``shape == ()``) GMEM or SMEM reference with dtype in
+      ``{int32, uint32, int64, uint64, float32}``.
+    val: The scalar value to add, matching ``ref.dtype`` (weakly-typed scalars
+      are cast to ``ref.dtype``).
+
+  Returns:
+    The value stored in ``ref`` prior to the atomic addition.
+  """
+  x_ref, transforms = state_primitives.get_ref_and_transforms(
+      ref, None, "atomic_fetch_add"
+  )
+  val_aval = jax_core.typeof(val)
+  if (
+      isinstance(ref_dtype := getattr(ref, "dtype", None), np.dtype)
+      and isinstance(val_aval, jax_core.ShapedArray)
+      and val_aval.weak_type
+      and dtypes.result_type(ref_dtype, val) == ref_dtype
+  ):
+    val = lax.convert_element_type(val, ref_dtype)
+  args_flat, args_tree = tree_util.tree_flatten((x_ref, transforms, val))
+  return atomic_fetch_add_p.bind(*args_flat, args_tree=args_tree)
 
 
 def atomic_add(ref: _Ref, val, *, optimized: bool = True) -> None:

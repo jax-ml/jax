@@ -41,6 +41,13 @@ Remember to align the itemized text with the first line of an item within a list
 
 ### Mosaic GPU
 
+* New features
+
+  * Added {func}`jax.pallas.mosaic_gpu.atomic_fetch_add`, which performs a
+    relaxed warp-level atomic fetch-and-add on a scalar GMEM or SMEM reference
+    (e.g., inside {func}`jax.pallas.mosaic_gpu.warp_map`) and returns the
+    previous value.
+
 * Removals
 
   * Using {func}`jax.pallas.program_id` in Mosaic GPU kernels now raises a

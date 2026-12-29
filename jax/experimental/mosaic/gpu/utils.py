@@ -607,12 +607,8 @@ thread_idx = functools.partial(_3d_to_1d_idx, gpu.thread_id, gpu.block_dim)
 block_idx = functools.partial(_3d_to_1d_idx, gpu.block_id, gpu.grid_dim)
 
 
-def _warp_bcast(val, lane_idx=0):
-  i32 = ir.IntegerType.get_signless(32)
-  mask = c(0xFFFFFFFF, i32)
-  return nvvm.shfl_sync(
-      mask, val, c(lane_idx, i32), c(0x1F, i32), nvvm.ShflKind.idx
-  )
+def _warp_bcast(val: ir.Value, lane_idx: int = 0) -> ir.Value:
+  return _shfl_sync(val, lane_idx, nvvm.ShflKind.idx)
 
 
 def warp_idx(sync=True):
@@ -2243,10 +2239,12 @@ def dyn_dot(x, y):
   return functools.reduce(arith.addi, (arith.muli(a, b) for a, b in zip(x, y)))
 
 
-def shfl_bfly(x: ir.Value, distance: int | ir.Value):
+def _shfl_sync(
+    x: ir.Value, offset: int | ir.Value, kind: nvvm.ShflKind
+) -> ir.Value:
   i32 = ir.IntegerType.get_signless(32)
-  if isinstance(distance, int):
-    distance = c(distance, i32)
+  if isinstance(offset, int):
+    offset = c(offset, i32)
   if (result_type := x.type) != i32:
     if (x_bitwidth := bitwidth(x.type)) < 32:  # Pad to 32-bits if necessary.
       assert 32 % x_bitwidth == 0
@@ -2269,7 +2267,7 @@ def shfl_bfly(x: ir.Value, distance: int | ir.Value):
             dynamic_position=[],
             static_position=ir.DenseI64ArrayAttr.get([i]),
         )
-        y_elem = shfl_bfly(x_elem, distance)
+        y_elem = _shfl_sync(x_elem, offset, kind)
         y = vector.insert(
             y_elem,
             y,
@@ -2281,9 +2279,9 @@ def shfl_bfly(x: ir.Value, distance: int | ir.Value):
   y = nvvm.shfl_sync(
       c(0xFFFFFFFF, i32),
       x,
-      distance,
+      offset,
       c(0x1F, i32),
-      nvvm.ShflKind.bfly
+      kind,
   )
   if (x_bitwidth := bitwidth(result_type)) < 32:
     bits_ty = ir.IntegerType.get_signless(x_bitwidth)
@@ -2294,6 +2292,10 @@ def shfl_bfly(x: ir.Value, distance: int | ir.Value):
         static_position=ir.DenseI64ArrayAttr.get([0]),
     )
   return bitcast(y, result_type)
+
+
+def shfl_bfly(x: ir.Value, distance: int | ir.Value):
+  return _shfl_sync(x, distance, nvvm.ShflKind.bfly)
 
 
 ReductionKind = nvvm.ReductionKind

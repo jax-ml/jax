@@ -75,6 +75,7 @@ Atomic operations
 
    atomic_add
    atomic_and
+   atomic_fetch_add
    atomic_max
    atomic_min
    atomic_or
