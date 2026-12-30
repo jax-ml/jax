@@ -626,6 +626,18 @@ attribute does not require any communication, so any subset of processes can do
 it without needing the others. That attribute is not available under a
 {func}`jax.jit`.
 
+### Pickling process-local shards
+
+For debugging, a process-spanning array with a non-replicated
+`NamedSharding` can be pickled independently on each process. Each pickle
+contains the global array metadata and that process's addressable shards.
+Pickling does not gather data from other processes.
+
+Restore each pickle on its original process with the same device topology.
+Loading a pickle from another process, or loading it with missing devices,
+raises an error. This is intended for same-topology replay. It does not
+support resharding onto a different mesh.
+
 ### Running on a subset of devices
 
 In the above examples, we used global meshes over all devices. Multi-controller
