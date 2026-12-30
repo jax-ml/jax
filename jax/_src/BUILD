@@ -273,6 +273,7 @@ py_library(
         ":api_util",
         ":basearray",
         ":batching",
+        ":compilation_cache_internal",
         ":compiler",
         ":config",
         ":core",
@@ -1299,6 +1300,7 @@ py_library(
         ":tree_util",
         ":typing",
         ":util",
+        "//jax:version",
         "//jax/_src/lib",
     ],
 )
