@@ -23,25 +23,19 @@ https://docs.jax.dev/en/latest/pallas/index.html.
 
 from jax.pallas import *  # noqa: F403
 
-# Deprecated APIs not exported from jax.pallas.
-from jax._src.pallas.primitives import DeviceIdType as _deprecated_DeviceIdType
-
-
 import jax.pallas as _pallas
 _deprecations = {
     **_pallas._deprecations,
 
-    # Added September 28, 2026
-    "DeviceIdType": (
-        (
-            "jax.experimental.pallas.DeviceIdType is deprecated and will be"
-            " removed along with the device_id_type= parameter in semaphore and"
-            " DMA operations."
-        ),
-        _deprecated_DeviceIdType,
-    ),
     # Finalized in JAX v0.13.0
     # TODO(jakevdp): remove these for JAX v0.14.0.
+    "DeviceIdType": (
+        (
+            "jax.experimental.pallas.DeviceIdType was deprecated in JAX v0.12.0"
+            " and removed in JAX v0.13.0."
+        ),
+        None,
+    ),
     "reciprocal": (
         (
             "jax.experimental.pallas.reciprocal was deprecated in JAX v0.11.2"
@@ -61,9 +55,7 @@ _deprecations = {
 del _pallas
 
 import typing
-if typing.TYPE_CHECKING:
-  DeviceIdType = _deprecated_DeviceIdType
-else:
+if not typing.TYPE_CHECKING:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)
   del _deprecation_getattr

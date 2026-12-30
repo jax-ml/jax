@@ -360,7 +360,6 @@ py_library(
     deps = [
         "//jax/_src:deprecations",
         "//jax/_src:source_info_util",
-        "//jax/_src/pallas",
         "//jax/pallas",
         "//jax/pallas:tpu_sc",
     ] + py_deps("numpy"),
