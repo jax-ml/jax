@@ -554,9 +554,8 @@ def _all_to_all_is_async(x, axis_name, split_axis, concat_axis, *,
     x = insert_collective_pvary(axis_name, x)
     prim = all_to_all_start_p if is_async else all_to_all_p
     result = prim.bind(x, split_axis=split_axis, concat_axis=concat_axis,
-                               axis_name=axis_name,
-                               axis_index_groups=axis_index_groups,
-                               tiled=tiled)
+                       axis_name=axis_name,
+                       axis_index_groups=axis_index_groups)
     if not tiled and split_axis != concat_axis:
       result = lax.squeeze(result, (split_axis,))
     return result
@@ -1114,10 +1113,10 @@ def _reduce_scatter_collective_rule(
   return core.PartitioningRule()
 
 def _all_to_all_collective_rule(
-    in_avals, out_avals, *, split_axis, concat_axis, tiled, **params):
+    in_avals, out_avals, *, split_axis, concat_axis, **params):
   in_aval, = in_avals
-  if (_is_dim_sharded(in_aval, split_axis, tiled) or
-      _is_dim_sharded(in_aval, concat_axis, tiled)):
+  if (_is_dim_sharded(in_aval, split_axis, True) or
+      _is_dim_sharded(in_aval, concat_axis, True)):
     raise NotImplementedError
   return core.PartitioningRule()
 
@@ -1472,10 +1471,9 @@ def _foldaxis(axis, x):
   return x.reshape(new_shape)
 
 def _all_to_all_lowering(
-    ctx, x, *, split_axis, concat_axis, axis_name, axis_index_groups, tiled,
+    ctx, x, *, split_axis, concat_axis, axis_name, axis_index_groups,
     is_async=False
 ):
-  del tiled  # expand_dims and squeeze is done in `all_to_all` if `True`
   # Workaround for AllToAll not being implemented on CPU.
   replica_groups = _replica_groups(ctx.module_context.axis_context, axis_name,
                                    axis_index_groups)
@@ -1527,7 +1525,7 @@ def _all_to_all_lowering(
 
 
 def _all_to_all_transpose_rule(
-    cts, x, axis_name, split_axis, concat_axis, axis_index_groups, tiled
+    cts, x, axis_name, split_axis, concat_axis, axis_index_groups
 ):
   return (all_to_all(
       cts,
@@ -1535,10 +1533,10 @@ def _all_to_all_transpose_rule(
       split_axis=concat_axis,
       concat_axis=split_axis,
       axis_index_groups=axis_index_groups,
-      tiled=tiled),)
+      tiled=True),)
 
-def _all_to_all_batcher(vals_in, dims_in, *, axis_name, split_axis, concat_axis, axis_index_groups,
-                        tiled):
+def _all_to_all_batcher(vals_in, dims_in, *, axis_name, split_axis, concat_axis,
+                        axis_index_groups):
   x, = vals_in
   d, = dims_in
   result = all_to_all_p.bind(
@@ -1547,13 +1545,12 @@ def _all_to_all_batcher(vals_in, dims_in, *, axis_name, split_axis, concat_axis,
       split_axis=split_axis + (d <= split_axis),
       concat_axis=concat_axis + (d <= concat_axis),
       axis_index_groups=axis_index_groups,
-      tiled=tiled,
   )
   return result, d
 
 def _all_to_all_batched_collective(axis_data, vals_in, dims_in,
                                    axis_name, split_axis, concat_axis,
-                                   axis_index_groups, tiled):
+                                   axis_index_groups):
   x, = vals_in
   d, = dims_in
   axis_size, frame_name = axis_data.size, axis_data.name
@@ -1561,12 +1558,12 @@ def _all_to_all_batched_collective(axis_data, vals_in, dims_in,
   if d is None and frame_name not in axes_names:
     out = all_to_all_p.bind(
         x, axis_name=axis_name, split_axis=split_axis, concat_axis=concat_axis,
-        axis_index_groups=axis_index_groups, tiled=tiled)
+        axis_index_groups=axis_index_groups)
     return out, None
   if frame_name not in axes_names:
     return _all_to_all_batcher(
       vals_in, dims_in, axis_name=axis_name, split_axis=split_axis,
-      concat_axis=concat_axis, axis_index_groups=axis_index_groups, tiled=tiled)
+      concat_axis=concat_axis, axis_index_groups=axis_index_groups)
   if axis_index_groups is not None:
     raise NotImplementedError("Please open a feature request!")
 
@@ -1600,8 +1597,7 @@ def _all_to_all_batched_collective(axis_data, vals_in, dims_in,
   if major_axes:
     x = all_to_all_p.bind(x, axis_name=major_axes,
                           split_axis=split_axis, concat_axis=0,
-                          axis_index_groups=axis_index_groups,
-                          tiled=tiled)
+                          axis_index_groups=axis_index_groups)
   # Split out the local part into axis new_d (NOTE: d is already in axis 1)
   assert d == 1
   x = _splitaxis(split_axis, axis_size, x)
@@ -1611,8 +1607,7 @@ def _all_to_all_batched_collective(axis_data, vals_in, dims_in,
   if minor_axes:
     x = all_to_all_p.bind(x, axis_name=minor_axes,
                           split_axis=split_axis, concat_axis=2,
-                          axis_index_groups=axis_index_groups,
-                          tiled=tiled)
+                          axis_index_groups=axis_index_groups)
 
   # Fold the chunk axes into a single one
   x = _foldaxis(0, _foldaxis(0, x))
@@ -1624,9 +1619,8 @@ def _all_to_all_batched_collective(axis_data, vals_in, dims_in,
 
 
 def _all_to_all_effectful_abstract_eval(
-    input_aval, axis_name, split_axis, concat_axis, axis_index_groups, tiled
+    input_aval, axis_name, split_axis, concat_axis, axis_index_groups
 ):
-  del tiled  # expand_dims and squeeze is done in `all_to_all` if `True`
   if isinstance(axis_name, list):
     axis_name = tuple(axis_name)
   elif not isinstance(axis_name, tuple):

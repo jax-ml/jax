@@ -413,6 +413,24 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     with self.assertRaises(NotImplementedError):
       f_ag_sharded_dim.lower(arr)
 
+  @jtu.with_explicit_mesh((2, 2), ('m', 'e'))
+  def test_untiled_all_to_all_partial_shard_map(self, mesh):
+    np_x = np.arange(16, dtype=np.float32).reshape(4, 4)
+    arr = jax.device_put(np_x, P('m', 'e'))
+
+    @jax.jit
+    @jax.shard_map(out_specs=(P('m', None), P(None, 'm')), axis_names={'m'})
+    def f(x):
+      same = lax.all_to_all(x, 'm', split_axis=0, concat_axis=0, tiled=False)
+      cross = lax.all_to_all(x, 'm', split_axis=0, concat_axis=1, tiled=False)
+      return same, cross
+
+    with mesh.jax_partitioning(False):
+      exp_same, exp_cross = f(arr)
+    out_same, out_cross = f(arr)
+    self.assertArraysEqual(out_same, exp_same)
+    self.assertArraysEqual(out_cross, exp_cross)
+
   @parameterized.product(
       jnp_op=(jnp.sin, jnp.exp, jnp.negative, jnp.round, lax.erf),
       in_spec=(P('x', 'y'), P(('x', 'y'), None), P(None, None)),

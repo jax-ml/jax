@@ -720,6 +720,19 @@ class ShardMapTest(jtu.JaxTestCase):
     self.assertEqual(loss, 2 * sum(range(64)))
     self.assertAllClose(grad, 2 * np.ones_like(a))
 
+  def test_all_to_all_untiled_grad(self):
+    mesh = jtu.create_mesh((4,), ('x',))
+    x = np.arange(16 * 3 * 2, dtype=np.float32).reshape(16, 3, 2) * 0.01
+
+    @jax.shard_map(
+        mesh=mesh, in_specs=P('x', None, None), out_specs=P('x', None, None))
+    def f(x):
+      y = lax.all_to_all(x, 'x', split_axis=0, concat_axis=1, tiled=False)
+      return lax.all_to_all(y, 'x', split_axis=1, concat_axis=0, tiled=False)
+
+    self.assertArraysEqual(f(x), x)
+    jtu.check_grads(f, (x,), order=2, modes=['fwd', 'rev'])
+
   def test_eager_repr(self):
     mesh = jtu.create_mesh((2, 2), ('x', 'y'))
     s = None
