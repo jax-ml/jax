@@ -1710,6 +1710,37 @@ class BCOOTest(sptu.SparseTestCase):
     self.assertEqual(result.indices.dtype, jnp.int32)
     self.assertArraysEqual(result.todense(), np.concatenate(mats, axis=dimension))
 
+  def test_bcoo_concatenate_index_dtype_overflow_promotes(self):
+    # Same-dtype operands whose concatenated sparse dimension exceeds the
+    # index dtype range: offsets must not wrap. 200 + 200 rows do not fit
+    # in uint8 indices.
+    rng = jtu.rand_some_zero(self.rng())
+    mats = [rng((200, 4), "float32") for _ in range(2)]
+    sparse_mats = [
+        sparse.BCOO.fromdense(mat, index_dtype="uint8") for mat in mats]
+    result = sparse.bcoo_concatenate(sparse_mats, dimension=0)
+    self.assertEqual(result.indices.dtype, jnp.int32)
+    self.assertArraysEqual(result.todense(), np.concatenate(mats, axis=0))
+
+  def test_bcoo_concatenate_index_dtype_overflow_int32(self):
+    # Shape is metadata, so a huge sparse dimension is cheap to construct.
+    # Concatenating two int32-index operands of size 2**31 - 1 must not
+    # wrap offsets to negative indices: it promotes to int64 when x64 is
+    # enabled and raises otherwise.
+    def make():
+      return sparse.BCOO(
+          (jnp.ones((1,), dtype=jnp.float32),
+           jnp.zeros((1, 1), dtype=jnp.int32)),
+          shape=(2**31 - 1,))
+    if jax.config.x64_enabled:
+      result = sparse.bcoo_concatenate([make(), make()], dimension=0)
+      self.assertEqual(result.indices.dtype, jnp.int64)
+      self.assertArraysEqual(
+          result.indices, np.array([[0], [2**31 - 1]], dtype=np.int64))
+    else:
+      with self.assertRaisesRegex(ValueError, "jax_enable_x64"):
+        sparse.bcoo_concatenate([make(), make()], dimension=0)
+
   @jtu.sample_product(
       lhs_shape=[(1, 1, 5), (1, 1, 10)],
       rhs_shape=[(1, 1, 5), (1, 1, 10)],
