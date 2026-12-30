@@ -299,14 +299,26 @@ bool PyTreeDef::operator==(const PyTreeDef& other) const {
         (a.sorted_dict_keys.size() != b.sorted_dict_keys.size())) {
       return false;
     }
-    if (a.kind == PyTreeKind::kCustom) {
+    if (a.kind == PyTreeKind::kCustom || a.kind == PyTreeKind::kDataclass) {
       if ((a.custom != nullptr) != (b.custom != nullptr)) {
         return false;
       }
-      if (a.custom != nullptr &&
-          (a.custom->from_iterable.ptr() != b.custom->from_iterable.ptr() ||
-           a.custom->type.ptr() != b.custom->type.ptr())) {
-        return false;
+      if (a.custom != nullptr && a.custom != b.custom) {
+        if (a.custom->from_iterable.ptr() != b.custom->from_iterable.ptr() ||
+            a.custom->type.ptr() != b.custom->type.ptr()) {
+          return false;
+        }
+        if (a.kind == PyTreeKind::kDataclass) {
+          auto str_eq = [](const nb::str& x, const nb::str& y) {
+            return x.equal(y);
+          };
+          if (!absl::c_equal(a.custom->data_fields, b.custom->data_fields,
+                             str_eq) ||
+              !absl::c_equal(a.custom->meta_fields, b.custom->meta_fields,
+                             str_eq)) {
+            return false;
+          }
+        }
       }
     }
     try {

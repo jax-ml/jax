@@ -29,6 +29,7 @@ from jax import flatten_util
 from jax import tree_util
 from jax._src import flattree as ft
 from jax._src import test_util as jtu
+from jax._src.lib import jaxlib_extension_version
 from jax._src.tree_util import (
     prefix_errors, broadcast_flattened_prefix_with_treedef,
     default_registry, dispatch_registry)
@@ -2049,6 +2050,33 @@ class RegistrationTest(jtu.JaxTestCase):
 
     # ``y`` is missing, but no validation is done for plain classes.
     tree_util.register_dataclass(Foo, data_fields=["x"], meta_fields=[])
+
+  def test_register_dataclass_distinct_types_jit(self):
+    if jaxlib_extension_version < 542:
+      self.skipTest("Requires jaxlib_extension_version >= 542")
+    @tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class LossAndGrad:
+      loss: jax.Array
+      grad: jax.Array
+
+    @tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class GradAndLoss:
+      grad: jax.Array
+      loss: jax.Array
+
+    x = jnp.zeros((), dtype=jnp.int32)
+    _, td1 = tree_util.tree_flatten(LossAndGrad(x, x))
+    _, td2 = tree_util.tree_flatten(GradAndLoss(x, x))
+    self.assertNotEqual(td1, td2)
+
+    @jax.jit
+    def get_loss(obj):
+      return obj.loss
+
+    self.assertEqual(int(get_loss(LossAndGrad(loss=jnp.int32(1), grad=jnp.int32(10)))), 1)
+    self.assertEqual(int(get_loss(GradAndLoss(grad=jnp.int32(1), loss=jnp.int32(10)))), 10)
 
   def test_static(self):
     with self.subTest("simple static"):

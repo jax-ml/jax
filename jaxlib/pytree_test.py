@@ -466,6 +466,42 @@ class PyTreeTest(parameterized.TestCase):
     del obj, cycle
     gc.collect()
 
+  def testDataclassDistinctTypesNotEqual(self):
+    @dataclasses.dataclass
+    class A:
+      x: int
+      y: int
+
+    @dataclasses.dataclass
+    class B:
+      y: int
+      x: int
+
+    reg = pytree.PyTreeRegistry()
+    reg.register_dataclass_node(A, ["x", "y"], [])
+    reg.register_dataclass_node(B, ["y", "x"], [])
+
+    _, td_a = reg.flatten(A(1, 2))
+    _, td_b = reg.flatten(B(1, 2))
+    self.assertNotEqual(td_a, td_b)
+    self.assertNotEqual(td_b, td_a)
+    self.assertEqual(td_a, td_a)
+    with self.assertRaises(ValueError):
+      td_a.flatten_up_to(B(1, 2))
+
+    # Same dataclass registered in a different registry compares equal and
+    # hashes equal.
+    reg2 = pytree.PyTreeRegistry()
+    reg2.register_dataclass_node(A, ["x", "y"], [])
+    _, td_a2 = reg2.flatten(A(1, 2))
+    self.assertEqual(td_a, td_a2)
+    self.assertEqual(hash(td_a), hash(td_a2))
+
+    reg3 = pytree.PyTreeRegistry()
+    reg3.register_dataclass_node(A, ["y", "x"], [])
+    _, td_a3 = reg3.flatten(A(1, 2))
+    self.assertNotEqual(td_a, td_a3)
+
 
 if __name__ == "__main__":
   absltest.main()

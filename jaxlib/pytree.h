@@ -405,7 +405,8 @@ class PyTreeDef {
 
 template <typename H>
 H AbslHashValue(H h, const PyTreeDef::Node& n) {
-  if (n.kind == PyTreeKind::kCustom && n.custom != nullptr) {
+  if ((n.kind == PyTreeKind::kCustom || n.kind == PyTreeKind::kDataclass) &&
+      n.custom != nullptr) {
     return H::combine(std::move(h), n.kind, n.arity, n.custom->type.ptr(),
                       n.custom->from_iterable.ptr());
   }

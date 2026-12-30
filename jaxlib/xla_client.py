@@ -45,7 +45,7 @@ ifrt_programs = _xla.ifrt_programs
 # Please suffix the version number with a brief description of your change
 # in a comment. The goal here is to force a merge conflict if two changes
 # attempt to grab the same version number.
-_version = 541  # Bind the new autotune cache DebugOptions fields
+_version = 542  # Check dataclass type and fields in PyTreeDef equality
 
 # An internal increasing version number for protecting jaxlib code against
 # xla changes.
