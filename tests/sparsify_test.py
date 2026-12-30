@@ -307,6 +307,20 @@ class SparsifyTest(jtu.JaxTestCase):
 
     self.assertAllClose(out.todense(), x.todense() - y.todense())
 
+  @jtu.sample_product(
+      op=[operator.add, operator.sub],
+      index_dtypes=[("uint8", "int32"), ("int32", "uint8")],
+  )
+  @jax.numpy_dtype_promotion('standard')
+  def testSparseAddMixedIndexDtypes(self, op, index_dtypes):
+    # Regression test for https://github.com/jax-ml/jax/issues/22399
+    x_dtype, y_dtype = index_dtypes
+    x = BCOO.fromdense(jnp.arange(5), index_dtype=x_dtype)
+    y = BCOO.fromdense(2 * jnp.arange(5), index_dtype=y_dtype)
+    out = self.sparsify(op)(x, y)
+    self.assertEqual(out.indices.dtype, jnp.int32)
+    self.assertArraysEqual(out.todense(), op(x.todense(), y.todense()))
+
   def testSparseComplex(self):
     x = BCOO.fromdense(jnp.array([0.0, 1.0, 0.0, 3.0], dtype='float32'))
     y = BCOO.fromdense(jnp.array([0.0, 0.0, 2.0, 4.0], dtype='float32'))
