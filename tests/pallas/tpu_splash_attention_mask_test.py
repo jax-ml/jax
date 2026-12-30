@@ -598,6 +598,18 @@ class SplashAttentionMaskTest(jtu.JaxTestCase):
     self.assertIn(mask_diff_chunk, mask_set)
     self.assertNotIn(mask_diff_shape, mask_set)
 
+  def test_make_random_mask_does_not_clobber_global_rng(self):
+    np.random.seed(12345)
+    expected = np.random.rand(3)
+    np.random.seed(12345)
+    mask = mask_lib.make_random_mask((16, 16), 0.5, seed=7)
+    self.assertEqual(mask.dtype, np.bool_)
+    # Global NumPy RNG state must be untouched by make_random_mask.
+    self.assertArraysEqual(np.random.rand(3), expected)
+    # Same seed gives the same mask.
+    self.assertArraysEqual(
+        mask, mask_lib.make_random_mask((16, 16), 0.5, seed=7))
+
   def test_using_logical_operators_raises_exception(self):
     if sys.version_info == (3, 14, 0, "candidate", 1):
       # Fails due to Python bug on 3.14.0rc1
