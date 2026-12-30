@@ -213,11 +213,13 @@ class ProfileSession:
       if not self._is_running or self._raw_session is None:
         raise RuntimeError("No profile started")
 
-      self._profile_data = self._raw_session.stop_and_get_profile_data()
-      self._is_running = False
-      self._raw_session = None
-      _profile_state.reset()
-      clear_metadata()
+      try:
+        self._profile_data = self._raw_session.stop_and_get_profile_data()
+      finally:
+        self._is_running = False
+        self._raw_session = None
+        _profile_state.reset()
+        clear_metadata()
 
     if self.log_dir is not None:
       self.export_profile_data(
@@ -445,12 +447,14 @@ def stop_and_get_fdo_profile() -> bytes | str:
     session = _profile_state.session
     if session is None or session._raw_session is None:
       raise RuntimeError("No profile started")
-    xspace = session._raw_session.stop()
-    fdo_profile = _profiler.get_fdo_profile(xspace)
-    session._is_running = False
-    session._raw_session = None
-    _profile_state.reset()
-    clear_metadata()
+    try:
+      xspace = session._raw_session.stop()
+      fdo_profile = _profiler.get_fdo_profile(xspace)
+    finally:
+      session._is_running = False
+      session._raw_session = None
+      _profile_state.reset()
+      clear_metadata()
     return fdo_profile
 
 
@@ -681,13 +685,15 @@ class PGLEProfiler:
           barrier()
         yield
       finally:
-        xspace = runner.current_session.stop()
-        # Insist that XLA prefixes the cost of each instruction with the
-        # fingerprint of its module to avoid pollution by `barrier`.
-        runner.fdo_profiles.append(
-            _profiler.get_fdo_profile(xspace, require_fingerprints=True)
-        )
-        runner.current_session = None
+        try:
+          xspace = runner.current_session.stop()
+          # Insist that XLA prefixes the cost of each instruction with the
+          # fingerprint of its module to avoid pollution by `barrier`.
+          runner.fdo_profiles.append(
+              _profiler.get_fdo_profile(xspace, require_fingerprints=True)
+          )
+        finally:
+          runner.current_session = None
 
         runner.called_times += 1
         if runner.fdo_profiles[-1] == b'':
