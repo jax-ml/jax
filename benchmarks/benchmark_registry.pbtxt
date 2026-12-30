@@ -1,0 +1,66 @@
+# proto-file: https://github.com/google-ml-infra/bap/blob/main/bap_proto/benchmark_registry.proto
+# proto-message: BenchmarkSuite
+
+benchmarks {
+  name: "api_benchmark"
+  description: "JAX CPU API microbenchmarks (dispatch, jit, pjit, device_put, pytrees) from benchmarks/api_benchmark.py."
+  owner: "jax-dev@google.com"
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs {
+      key: "python_version"
+      value: "3.12"
+    }
+    action_inputs {
+      key: "benchmark_script"
+      value: "benchmarks/api_benchmark.py"
+    }
+    action_inputs {
+      key: "metric_prefix"
+      value: "api_benchmark"
+    }
+    action_inputs {
+      key: "repetitions"
+      value: "5"
+    }
+    action_inputs {
+      key: "min_time"
+      value: "0.05s"
+    }
+    action_inputs {
+      key: "benchmark_filter"
+      value: "-bench_addressable_shards_replica_id|pjit_.*_4000_device"
+    }
+    action_inputs {
+      key: "xla_flags"
+      value: "--xla_force_host_platform_device_count=8"
+    }
+    action_inputs {
+      key: "teardown"
+      value: "true"
+    }
+  }
+  ab_strategy: COLOCATED
+  tags: "presubmit"
+  tags: "nightly"
+  tags: "cpu"
+  environment_configs {
+    id: "cpu_linux_x86"
+    runner_label: "linux-x86-n4-16"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
+  }
+  metrics {
+    pattern: ".*/real_time_us$"
+    unit: "us"
+    stats {
+      stat: MEDIAN
+    }
+  }
+  metrics {
+    pattern: ".*/cpu_time_us$"
+    unit: "us"
+    stats {
+      stat: MEDIAN
+    }
+  }
+}
