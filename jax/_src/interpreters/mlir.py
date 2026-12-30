@@ -764,7 +764,7 @@ class TracebackCaches:
 @util.immutable
 class LoweringCacheKey:
   __slots__ = ("primitive", "eqn_ctx", "avals_in", "effects", "params",
-               "platforms", "__weakref__")
+               "platforms", "axis_context", "__weakref__")
 
   primitive: core.Primitive
   eqn_ctx: core.JaxprEqnContext
@@ -772,10 +772,12 @@ class LoweringCacheKey:
   effects: effects_lib.Effects
   params: tuple[tuple[str, Any], ...]
   platforms: tuple[str, ...]
+  axis_context: AxisContext
 
   @staticmethod
   @util.weak_value_interner
-  def _create(primitive, eqn_ctx, avals_in, effects, params, platforms):
+  def _create(primitive, eqn_ctx, avals_in, effects, params, platforms,
+              axis_context):
     obj = object.__new__(LoweringCacheKey)
     object.__setattr__(obj, "primitive", primitive)
     object.__setattr__(obj, "eqn_ctx", eqn_ctx)
@@ -783,17 +785,20 @@ class LoweringCacheKey:
     object.__setattr__(obj, "effects", effects)
     object.__setattr__(obj, "params", params)
     object.__setattr__(obj, "platforms", platforms)
+    object.__setattr__(obj, "axis_context", axis_context)
     return obj
 
-  def __new__(cls, primitive, eqn_ctx, avals_in, effects, params, platforms):
-    return cls._create(primitive, eqn_ctx, avals_in, effects, params, platforms)
+  def __new__(cls, primitive, eqn_ctx, avals_in, effects, params, platforms,
+              axis_context):
+    return cls._create(primitive, eqn_ctx, avals_in, effects, params, platforms,
+                       axis_context)
 
   def __repr__(self) -> str:
     return (
         f"LoweringCacheKey(primitive={self.primitive}, "
         f"eqn_ctx={self.eqn_ctx}, avals_in={self.avals_in}, "
         f"effects={self.effects}, params={self.params}, "
-        f"platforms={self.platforms})"
+        f"platforms={self.platforms}, axis_context={self.axis_context})"
     )
 
 
@@ -2243,6 +2248,7 @@ def jaxpr_subcomp(
           effects=frozenset(eqn.effects),
           params=tuple(sorted(eqn.params.items())),
           platforms=tuple(ctx.platforms),
+          axis_context=ctx.axis_context,
       )
       cache_entry = ctx.lowering_cache.get(cache_key, None)
       loc = source_info_to_location(ctx, None, eqn_name_stack, traceback)

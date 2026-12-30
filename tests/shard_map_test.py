@@ -7391,6 +7391,52 @@ class SdyIntegrationTest(jtu.JaxTestCase):
 
     self.assertIn('sdy.manual_computation', jax.jit(fwd).lower(a).as_text())
 
+  def test_lowering_cache_includes_axis_context(self):
+    mesh = jtu.create_mesh((2,), ('x',))
+    unit_x_mesh = jax.sharding.AbstractMesh(
+        (1, 2),
+        ('x', 'y'),
+        axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+    )
+    manual_x_mesh = jax.sharding.AbstractMesh(
+        (2,),
+        ('x',),
+        axis_types=(jax.sharding.AxisType.Manual,),
+        abstract_device=mesh.abstract_mesh.abstract_device,
+    )
+    empty_mesh = jax.sharding.AbstractMesh((), ())
+
+    @jax.jit
+    def f(x, y):
+      def _zero_axis_index():
+        with jax.sharding.use_abstract_mesh(manual_x_mesh):
+          return lax.axis_index('x')
+
+      with jax.sharding.use_abstract_mesh(empty_mesh):
+        idx0 = shard_map(
+            _zero_axis_index,
+            mesh=unit_x_mesh,
+            in_specs=(),
+            out_specs=P(),
+            axis_names=frozenset({'x'}),
+            check_vma=False,
+        )()
+
+      idx1 = shard_map(
+          lambda b: b + lax.axis_index('x'),
+          mesh=mesh,
+          in_specs=P('x'),
+          out_specs=P('x'),
+      )(y)
+      return x + idx0, idx1
+
+    out0, out1 = f(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jax.device_put(jnp.zeros((2,), dtype=jnp.int32), NamedSharding(mesh, P('x'))),
+    )
+    self.assertArraysEqual(out0, jnp.zeros((2,), dtype=jnp.int32))
+    self.assertArraysEqual(out1, jnp.array([0, 1], dtype=jnp.int32))
+
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())
