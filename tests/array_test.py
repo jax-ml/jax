@@ -236,6 +236,64 @@ class JaxArrayTest(jtu.JaxTestCase):
     for z_s in z.addressable_shards:
       self.assertArraysEqual(z_s.data, x[z_s.index])
 
+  def test_device_put_reshard(self):
+    if jax.device_count() < 8:
+      self.skipTest('Requires >= 8 devices')
+    devs = jax.devices()[:8]
+    s1 = NamedSharding(
+        Mesh(np.array(devs).reshape(2, 4), ('x', 'y')), P('x', 'y'))
+    s2 = NamedSharding(
+        Mesh(np.array(devs).reshape(4, 2), ('x', 'y')), P('x', 'y'))
+    s1_compat = NamedSharding(
+        Mesh(np.array(devs).reshape(1, 2, 4), ('r', 'x', 'y')), P('x', 'y'))
+    np_inp = np.arange(32, dtype=np.int32).reshape(4, 8)
+
+    # Multi-device reshard (2, 4) -> (4, 2).
+    x = jax.device_put(np_inp, s1)
+    out = jax.device_put(x, s2)
+    self.assertEqual(out.sharding, s2)
+    self.assertArraysEqual(out, np_inp)
+
+    # Replicated subset with may_alias=True reuses existing shards with no
+    # host or D2D transfer.
+    s_rep_8 = NamedSharding(Mesh(np.array(devs), ('x',)), P())
+    s_rep_4 = NamedSharding(Mesh(np.array(devs[:4]), ('x',)), P())
+    x_rep = jax.device_put(np_inp, s_rep_8)
+    with (
+        jax.transfer_guard_device_to_host('disallow'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+        jax.transfer_guard_device_to_device('disallow_explicit'),
+    ):
+      out_reuse = jax.device_put(x_rep, s_rep_4, may_alias=True)
+    self.assertEqual(out_reuse.sharding, s_rep_4)
+    self.assertArraysEqual(out_reuse, np_inp)
+    out_copy = jax.device_put(x_rep, s_rep_4, may_alias=False)
+    self.assertEqual(out_copy.sharding, s_rep_4)
+    self.assertArraysEqual(out_copy, np_inp)
+
+    # Shared and aliased inputs across copy/reshard batches with donation.
+    for dst_shardings, donate in (
+        ((s1, s2), (True, False)),
+        ((s2, s2), True),
+        ((s1_compat, s2), (False, True)),
+    ):
+      src = jax.device_put(np_inp, s1)
+      out0, out1 = jax.device_put((src, src), dst_shardings, donate=donate)
+      self.assertFalse(out0.is_deleted())
+      self.assertFalse(out1.is_deleted())
+      self.assertArraysEqual(out0, np_inp)
+      self.assertArraysEqual(out1, np_inp)
+
+    src = jax.device_put(np_inp, s1)
+    src_alias = jax.device_put(src, s1_compat, may_alias=True)
+    out_alias, out_reshard = jax.device_put(
+        (src, src_alias), (s1_compat, s2),
+        donate=(False, True), may_alias=(True, False))
+    self.assertFalse(out_alias.is_deleted())
+    self.assertFalse(out_reshard.is_deleted())
+    self.assertArraysEqual(out_alias, np_inp)
+    self.assertArraysEqual(out_reshard, np_inp)
+
   def test_array_device_get(self):
     global_mesh = jtu.create_mesh((4, 2), ('x', 'y'))
     input_shape = (8, 2)
