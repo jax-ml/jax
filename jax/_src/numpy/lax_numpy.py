@@ -6268,7 +6268,7 @@ def _i1_maclaurin_jvp(k: int, primals: tuple[Array], tangents: tuple[Array]) -> 
   return _i1_maclaurin(k, x), lax.mul(_i1_maclaurin(k + 1, x), t)
 
 
-def _exp_mul_bessel_ie(abs_x: Array, ie: Array) -> Array:
+def _exp_mul_bessel_ie(abs_x: Array, ie: Array, inf_value: Array) -> Array:
   # For |x| <= max_log, evaluate ie * exp(|x|) directly so low-precision dtypes
   # (e.g. bfloat16) do not accumulate extra rounding error from squaring
   # exp(|x|/2). For |x| > max_log, exp(|x|) overflows, so split the exponent
@@ -6276,11 +6276,13 @@ def _exp_mul_bessel_ie(abs_x: Array, ie: Array) -> Array:
   max_log = lax._const(abs_x, math.floor(math.log(dtypes.finfo(abs_x.dtype).max)))
   use_half = lax.gt(abs_x, max_log)
   e = lax.exp(where(use_half, lax.mul(abs_x, lax._const(abs_x, 0.5)), abs_x))
-  return lax.mul(where(use_half, lax.mul(e, ie), ie), e)
+  out = lax.mul(where(use_half, lax.mul(e, ie), ie), e)
+  # At |x| = inf, exp(|x|) is inf and ie is 0, so the product above is nan.
+  return where(lax.eq(abs_x, lax._const(abs_x, np.inf)), inf_value, out)
 
 
 def _i1(x: Array) -> Array:
-  return _exp_mul_bessel_ie(lax.abs(x), lax_special.bessel_i1e(x))
+  return _exp_mul_bessel_ie(lax.abs(x), lax_special.bessel_i1e(x), x)
 i1_impl = custom_jvp(_i1)
 
 @i1_impl.defjvp
@@ -6297,11 +6299,20 @@ def i1_impl_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, A
   primal_out = i1_impl(x)
   cutoff = math.sqrt(dtypes.finfo(x.dtype).eps)
   use_series = lax.le(lax.abs(x), lax._const(x, cutoff))
-  safe_x = where(use_series, lax._const(x, 1.0), x)
+  # Where i1(x) is infinite (|x| = inf, or overflow for large finite |x|), the
+  # recurrence gives inf - inf. i1'(x) ~ |i1(x)| for large |x|, so it is +inf
+  # there too: evaluate the recurrence at a safe point and select inf instead.
+  is_inf = lax.eq(lax.abs(primal_out), lax._const(x, np.inf))
+  safe_x = where(lax.bitwise_or(use_series, is_inf), lax._const(x, 1.0), x)
+  safe_primal_out = where(is_inf, lax._const(x, 0.0), primal_out)
   deriv = where(
       use_series,
       _i1_maclaurin(1, x),
-      lax.sub(i0_impl(safe_x), lax.div(primal_out, safe_x)),
+      where(
+          is_inf,
+          lax._const(x, np.inf),
+          lax.sub(i0_impl(safe_x), lax.div(safe_primal_out, safe_x)),
+      ),
   )
   return primal_out, lax.mul(deriv, t)
 
@@ -6309,7 +6320,7 @@ def i1_impl_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, A
 @custom_jvp
 def i0_impl(x: Array) -> Array:
   abs_x = lax.abs(x)
-  return _exp_mul_bessel_ie(abs_x, lax_special.bessel_i0e(abs_x))
+  return _exp_mul_bessel_ie(abs_x, lax_special.bessel_i0e(abs_x), abs_x)
 
 @i0_impl.defjvp
 def i0_impl_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Array]:

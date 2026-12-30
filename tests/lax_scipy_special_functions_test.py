@@ -1397,6 +1397,25 @@ class LaxScipySpecialFunctionsTest(jtu.JaxTestCase):
         lsp_special.i1(x_overflow), np.array([-np.inf, np.inf], dtype=dtype)
     )
 
+  @jtu.sample_product(dtype=float_dtypes)
+  def test_i0_i1_infinite_inputs(self, dtype):
+    x = np.array([-np.inf, np.inf], dtype=dtype)
+    inf = np.array([np.inf, np.inf], dtype=dtype)
+    self.assertArraysEqual(jnp.i0(x), inf)
+    self.assertArraysEqual(lsp_special.i0(x), inf)
+    self.assertArraysEqual(lsp_special.i1(x), x)
+    self.assertArraysEqual(jax.jit(jnp.i0)(x), inf)
+    self.assertArraysEqual(jax.jit(lsp_special.i1)(x), x)
+    # i0' = i1, and i1' = i0 - i1 / x tends to +inf as |x| grows.
+    self.assertArraysEqual(jax.vmap(jax.grad(jnp.i0))(x), x)
+    self.assertArraysEqual(jax.vmap(jax.grad(lsp_special.i1))(x), inf)
+    self.assertArraysEqual(jax.vmap(jax.grad(jax.grad(jnp.i0)))(x), inf)
+    # i1 overflows for large finite |x|, and its derivative should too.
+    x_overflow = np.array([-800.0, 800.0], dtype=dtype)
+    self.assertArraysEqual(
+        jax.vmap(jax.grad(lsp_special.i1))(x_overflow), inf
+    )
+
   def testBetalnHessianAtZero(self):
     # Regression test for https://github.com/jax-ml/jax/issues/34353
     def f(log_a, log_b):

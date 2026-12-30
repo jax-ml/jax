@@ -32,6 +32,10 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 * Bug fixes
   * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
     returning exact zeros for large `p` ({jax-issue}`#43694`).
+  * Fixed {func}`jax.scipy.special.i0` ({func}`jax.numpy.i0`) and
+    {func}`jax.scipy.special.i1` returning `NaN` instead of `inf` at
+    `+/-inf`, and the derivative of {func}`jax.scipy.special.i1` returning
+    `NaN` where `i1` is infinite ({jax-issue}`#43818`).
 
 ## JAX 0.12.2 (December 21, 2026)
 
