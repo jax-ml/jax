@@ -34,6 +34,18 @@ jax_test_optional_bool_config = config.optional_bool_state(
     help='Configuration only used for tests.',
 )
 
+jax_test_int_config = config.int_state(
+    name='jax_test_int_config',
+    default=1,
+    help='Configuration only used for tests.',
+)
+
+jax_test_float_config = config.float_state(
+    name='jax_test_float_config',
+    default=1.0,
+    help='Configuration only used for tests.',
+)
+
 jax_test_enum_config = config.enum_state(
     name='jax_test_enum_config',
     enum_values=['default', 'xxx', 'yyy'],
@@ -132,6 +144,22 @@ class ConfigTest(jtu.JaxTestCase):
       self.assertIs(cfg.value, expected)
     with cfg(val):
       self.assertIs(cfg.value, expected)
+
+  @parameterized.parameters(
+      jax_test_int_config,
+      jax_test_float_config,
+  )
+  def test_numeric_config_rejects_bool(self, cfg):
+    # bool is a subclass of int, but True/False are not valid int/float
+    # config values and must not be silently accepted as 1/0.
+    default = cfg.value
+    for bad_val in (True, False):
+      with self.assertRaisesRegex(ValueError, 'must be None or of type'):
+        jax.config.update(cfg.name, bad_val)
+      with self.assertRaisesRegex(ValueError, 'must be None or of type'):
+        with cfg(bad_val):
+          pass
+    self.assertEqual(cfg.value, default)
 
   def test_cloud_tpu_init(self):
     if not jtu.is_cloud_tpu():
