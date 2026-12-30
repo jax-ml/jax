@@ -2180,6 +2180,37 @@ class InterpretTest(jtu.JaxTestCase):
       y = kernel(x)
       np.testing.assert_array_equal(y, x)
 
+  @jtu.parameterized.parameters(False, True)
+  def test_copy_gmem_to_smem_eviction_policy(self, dynamic):
+    x = jnp.arange(16, dtype=jnp.int32).reshape((2, 8))
+
+    def _kernel(in_gmem, cond_gmem, out_gmem, barrier, smem):
+      policy = (
+          jnp.where(
+              cond_gmem[0] != 0,
+              plgpu.L2EvictionPolicy.EVICT_FIRST,
+              plgpu.L2EvictionPolicy.EVICT_NORMAL,
+          )
+          if dynamic
+          else plgpu.L2EvictionPolicy.EVICT_FIRST
+      )
+      plgpu.copy_gmem_to_smem(
+          in_gmem, smem, barrier, eviction_policy=policy
+      )
+      plgpu.barrier_wait(barrier)
+      out_gmem[...] = smem[...]
+
+    kernel = plgpu.kernel(
+        _kernel,
+        out_type=jax.ShapeDtypeStruct.like(x),
+        interpret=InterpretParams(detect_races=True),
+        scratch_types=dict(
+            barrier=plgpu.Barrier(), smem=plgpu.SMEM(x.shape, x.dtype)
+        ),
+    )
+    y = kernel(x, jnp.array([1], dtype=jnp.int32))
+    np.testing.assert_array_equal(y, x)
+
   @jtu.parameterized.product(with_race=[True, False])
   def test_copy_gmem_to_smem_two_threads(self, with_race):
     x = jnp.arange(16, dtype=jnp.int32).reshape((2, 8))

@@ -59,6 +59,7 @@ from jax.experimental.mosaic.gpu import tcgen05
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.mosaic.gpu.launch_context import AsyncCopyImplementation
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
+from jax.experimental.mosaic.gpu.launch_context import L2EvictionPolicy
 from jax.experimental.mosaic.gpu.launch_context import OOBFillMode
 from jax.experimental.mosaic.gpu.launch_context import TileTransform
 import jax.numpy as jnp
@@ -840,6 +841,17 @@ def _copy_gmem_to_smem_abstract_eval(src, dst, *args, has_barrier, **params):
   if has_barrier:
     barrier, *args = args
     _check_ref(barrier, "barrier", gpu_core.SMEM)
+  if params.get("has_dynamic_eviction_policy", False):
+    *args, eviction_policy_aval = args
+    if (
+        not isinstance(eviction_policy_aval, jax_core.ShapedArray)
+        or eviction_policy_aval.shape != ()
+        or not jnp.issubdtype(eviction_policy_aval.dtype, jnp.integer)
+    ):
+      raise ValueError(
+          "Dynamic `eviction_policy` must be a scalar integer array, got"
+          f" {eviction_policy_aval}."
+      )
   src_transforms_treedef = params["src_transforms_treedef"]
   dst_transforms_treedef = params["dst_transforms_treedef"]
   flat_src_transforms, flat_dst_transforms = util.split_list(
@@ -924,6 +936,11 @@ def _copy_gmem_to_smem_pp_eqn(
   pp_params = {}
   if collective_axes := eqn.params["collective_axes"]:
     pp_params["collective_axes"] = collective_axes
+  if eqn.params["has_dynamic_eviction_policy"]:
+    flat_args, dynamic_eviction_policy = flat_args[:-1], flat_args[-1]
+    pp_params["eviction_policy"] = dynamic_eviction_policy.pretty_print(context)
+  elif (eviction_policy := eqn.params["eviction_policy"]) is not None:
+    pp_params["eviction_policy"] = eviction_policy.name
   if eqn.params["has_user_predicate"]:
     flat_args, user_predicate = flat_args[:-1], flat_args[-1]
     pp_params["user_predicate"] = user_predicate.pretty_print(context)
@@ -986,6 +1003,8 @@ def _copy_gmem_to_smem_lowering(
     oob_mode,
     has_barrier,
     has_user_predicate,
+    eviction_policy,
+    has_dynamic_eviction_policy,
 ):
   if has_barrier:
     barrier, *flat_args = flat_args
@@ -994,6 +1013,13 @@ def _copy_gmem_to_smem_lowering(
     barrier = None
     num_non_transform_args = 2  # src, dst
   del has_barrier
+  if has_dynamic_eviction_policy:
+    flat_args, dynamic_eviction_policy = flat_args[:-1], flat_args[-1]
+    dynamic_eviction_policy_aval = ctx.avals_in[-1]
+  else:
+    dynamic_eviction_policy = None
+    dynamic_eviction_policy_aval = None
+  del has_dynamic_eviction_policy
   if has_user_predicate:
     flat_args, user_predicate = flat_args[:-1], flat_args[-1]
     predicate = lowering._ensure_ir_value(user_predicate, jnp.bool)
@@ -1120,6 +1146,10 @@ def _copy_gmem_to_smem_lowering(
       raise NotImplementedError(
           "The cp.async implementation does not support user-defined predicates"
       )
+    if eviction_policy is not None or dynamic_eviction_policy is not None:
+      raise NotImplementedError(
+          "The cp.async implementation does not support eviction_policy"
+      )
   else:
     if oob_mode is None:
       oob_mode = OOBFillMode.ZEROS
@@ -1135,6 +1165,10 @@ def _copy_gmem_to_smem_lowering(
       if collective_axes is not None:
         raise NotImplementedError(
             "im2col copies do not support collective_axes or leader_tracked."
+        )
+      if eviction_policy is not None or dynamic_eviction_policy is not None:
+        raise NotImplementedError(
+            "im2col copies do not support eviction_policy."
         )
       match gmem_transforms:
         case ():
@@ -1156,6 +1190,18 @@ def _copy_gmem_to_smem_lowering(
       copy_params = _extract_gmem_copy_params(
           ctx, src_transforms, src_transform_avals
       )
+
+  if eviction_policy is not None:
+    l2_cache_hint = mgpu.create_l2_cache_hint(eviction_policy)
+  elif dynamic_eviction_policy is not None:
+    assert isinstance(dynamic_eviction_policy_aval, jax_core.ShapedArray)
+    l2_cache_hint = mgpu.create_l2_cache_hint(
+        lowering._ensure_ir_value(
+            dynamic_eviction_policy, dynamic_eviction_policy_aval.dtype
+        )
+    )
+  else:
+    l2_cache_hint = None
 
   i32 = ir.IntegerType.get_signless(32)
   arrive_predicate = predicate
@@ -1260,6 +1306,7 @@ def _copy_gmem_to_smem_lowering(
         ),
         swizzle=swizzle,
         gmem_transform=gmem_transforms,
+        l2_cache_hint=l2_cache_hint,
         **copy_params,
         **predicate_kwarg,  # pyrefly: ignore[bad-argument-type]
     )
@@ -1328,6 +1375,10 @@ def _copy_gmem_to_smem_lowering(
     )
     return ()
 
+  # Pass l2_cache_hint conditionally for compatibility with older jaxlib builds.
+  l2_cache_hint_kwarg = (
+      {} if l2_cache_hint is None else dict(l2_cache_hint=l2_cache_hint)
+  )
   mgpu.dialect.async_load(
       src,
       dst,
@@ -1341,6 +1392,7 @@ def _copy_gmem_to_smem_lowering(
       leader_tracked=leader_tracked_attr,
       oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
       gmem_peer_id=copy_params.get("gmem_peer_id"),
+      **l2_cache_hint_kwarg,  # pyrefly: ignore[bad-argument-type]
   )
   return ()
 
@@ -1353,6 +1405,7 @@ def copy_gmem_to_smem(
     leader_tracked: CopyPartition | None = None,
     oob_mode: OOBFillMode | None = None,
     predicate: bool | jax.Array | None = None,
+    eviction_policy: L2EvictionPolicy | jax.Array | None = None,
 ) -> None:
   """Asynchronously copies a GMEM reference to a SMEM reference.
 
@@ -1406,6 +1459,14 @@ def copy_gmem_to_smem(
     predicate: A boolean indicating whether the copy should be performed. If
       ``None``, the copy is always performed. If ``False``, neither the copy nor
       the barrier arrival is performed.
+    eviction_policy: Optional L2 cache eviction priority hint for the TMA copy.
+      Can be a static :class:`L2EvictionPolicy` enum value, a dynamic scalar
+      integer ``jax.Array`` holding an :class:`L2EvictionPolicy` value (for
+      example produced via ``jnp.where``), or ``None`` to omit ``.L2::cache_hint``.
+      Dynamic values outside :class:`L2EvictionPolicy` fall back to
+      :attr:`L2EvictionPolicy.EVICT_NORMAL`. Only supported with the TMA
+      implementation (Hopper and newer) and non-im2col copies; pre-Hopper
+      ``cp.async`` copies raise ``NotImplementedError`` when set.
 
   See also:
     :func:`jax.pallas.mosaic_gpu.barrier_arrive`
@@ -1442,6 +1503,28 @@ def copy_gmem_to_smem(
     raise ValueError(
         "`collective_axes` must be specified when `leader_tracked` is set"
     )
+  if eviction_policy is None:
+    static_eviction_policy = None
+    eviction_policy_operands = []
+  elif isinstance(eviction_policy, L2EvictionPolicy):
+    static_eviction_policy = eviction_policy
+    eviction_policy_operands = []
+  elif isinstance(eviction_policy, jax.Array):
+    if eviction_policy.ndim != 0 or not jnp.issubdtype(
+        eviction_policy.dtype, jnp.integer
+    ):
+      raise ValueError(
+          "Dynamic `eviction_policy` must be a scalar integer array, got "
+          f"shape={eviction_policy.shape}, dtype={eviction_policy.dtype}."
+      )
+    static_eviction_policy = None
+    eviction_policy_operands = [eviction_policy]
+  else:
+    raise TypeError(
+        "`eviction_policy` must be an `L2EvictionPolicy`, a scalar integer"
+        f" jax.Array, or None, got {type(eviction_policy).__name__}:"
+        f" {eviction_policy!r}."
+    )
   copy_gmem_to_smem_p.bind(
       src,
       dst,
@@ -1450,6 +1533,7 @@ def copy_gmem_to_smem(
       *flat_dst_transforms,
       *flat_barrier_transforms,
       *[] if predicate is None else [predicate],
+      *eviction_policy_operands,
       src_transforms_treedef=src_transforms_treedef,
       dst_transforms_treedef=dst_transforms_treedef,
       barrier_transforms_treedef=barrier_transforms_treedef,
@@ -1458,6 +1542,8 @@ def copy_gmem_to_smem(
       oob_mode=oob_mode,
       has_barrier=has_barrier,
       has_user_predicate=predicate is not None,
+      eviction_policy=static_eviction_policy,
+      has_dynamic_eviction_policy=bool(eviction_policy_operands),
   )
   return None
 

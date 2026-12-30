@@ -355,6 +355,9 @@ llvm::LogicalResult AsyncLoadOp::verify() {
     if (getLeaderTracked()) {
       return emitOpError("`leader_tracked` requires a `barrier`.");
     }
+    if (getL2CacheHint()) {
+      return emitOpError("`l2_cache_hint` requires a `barrier`.");
+    }
     if (getOobFillMode() != OOBFillMode::kPromiseInBounds) {
       return emitOpError(
           "Only the `promise_in_bounds` out-of-bounds fill mode is supported "

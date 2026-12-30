@@ -815,6 +815,74 @@ class OOBFillMode(enum.IntEnum):
   ZEROS = 2
 
 
+class L2EvictionPolicy(enum.IntEnum):
+  """L2 cache eviction priority hint for TMA GMEM -> SMEM copies."""
+
+  EVICT_NORMAL = 0
+  """Default L2 cache eviction priority (``L2::evict_normal``)."""
+  EVICT_FIRST = 1
+  """Prefer evicting loaded lines first; ideal for streaming data (``L2::evict_first``)."""
+  EVICT_LAST = 2
+  """Prefer retaining loaded lines in L2; ideal for reused data (``L2::evict_last``)."""
+  EVICT_UNCHANGED = 3
+  """Do not modify the L2 eviction priority of existing cache lines (``L2::evict_unchanged``)."""
+
+
+def _emit_static_l2_cache_hint(policy: L2EvictionPolicy) -> ir.Value:
+  return utils.inline_ptx(
+      f"createpolicy.fractional.L2::{policy.name.lower()}.b64 $0;",
+      result_types=ir.IntegerType.get_signless(64),
+  )
+
+
+def create_l2_cache_hint(policy: L2EvictionPolicy | ir.Value) -> ir.Value:
+  """Creates a 64-bit PTX L2 cache policy descriptor.
+
+  Args:
+    policy: Either a static :class:`L2EvictionPolicy` enum value or a dynamic
+      signless scalar integer ``ir.Value`` encoding an :class:`L2EvictionPolicy`
+      value. Runtime values outside :class:`L2EvictionPolicy` fall back to
+      :attr:`L2EvictionPolicy.EVICT_NORMAL`.
+
+  Returns:
+    An ``i64`` MLIR value suitable for passing as ``l2_cache_hint`` to
+    :meth:`LaunchContext.async_copy` or ``mosaic_gpu.async_load``.
+  """
+  if isinstance(policy, L2EvictionPolicy):
+    return _emit_static_l2_cache_hint(policy)
+  if (
+      not isinstance(policy, ir.Value)
+      or not isinstance(policy.type, ir.IntegerType)
+      or not ir.IntegerType(policy.type).is_signless
+  ):
+    raise TypeError(
+        "Expected `policy` to be an `L2EvictionPolicy` or a signless scalar"
+        f" integer MLIR value, got {policy!r}."
+    )
+
+  policy_ty = ir.IntegerType(policy.type)
+  if policy_ty.width < 32:
+    cmp_ty = ir.IntegerType.get_signless(32)
+    policy_val = arith.extui(cmp_ty, policy)
+  else:
+    cmp_ty = policy_ty
+    policy_val = policy
+
+  hint = _emit_static_l2_cache_hint(L2EvictionPolicy.EVICT_NORMAL)
+  for candidate in (
+      L2EvictionPolicy.EVICT_FIRST,
+      L2EvictionPolicy.EVICT_LAST,
+      L2EvictionPolicy.EVICT_UNCHANGED,
+  ):
+    is_candidate = arith.cmpi(
+        arith.CmpIPredicate.eq, policy_val, c(int(candidate), cmp_ty)
+    )
+    hint = arith.select(
+        is_candidate, _emit_static_l2_cache_hint(candidate), hint
+    )
+  return hint
+
+
 @dataclasses.dataclass()
 class LaunchContext:
   module: ir.Module
@@ -1499,6 +1567,7 @@ class LaunchContext:
       reduction_op: TMAReductionOp | None = None,
       implementation: AsyncCopyImplementation = AsyncCopyImplementation.TMA,
       oob_mode: OOBFillMode = OOBFillMode.ZEROS,
+      l2_cache_hint: ir.Value | None = None,
   ):
     """Initiates an async copy between GMEM and SMEM.
 
@@ -1528,6 +1597,10 @@ class LaunchContext:
     - If ``leader_tracked`` is ``CopyPartition.REPLICATED``, all blocks load the
       same data into their SMEM but only the first block in the collective
       tracks progress via barrier arrivals. This uses the ``cta_group::2`` mode.
+
+    When ``l2_cache_hint`` is specified (an ``i64`` descriptor created by
+    :func:`create_l2_cache_hint`), the TMA GMEM -> SMEM transfer emits the
+    ``.L2::cache_hint`` modifier. Only supported for TMA GMEM -> SMEM copies.
     """
     index = ir.IndexType.get()
     i8 = ir.IntegerType.get_signless(8)
@@ -1580,6 +1653,20 @@ class LaunchContext:
 
     if collective and untransformed_gmem_ref is dst_ref:
       raise ValueError("Only GMEM -> SMEM copies can be collective")
+
+    if l2_cache_hint is not None:
+      if not isinstance(l2_cache_hint, ir.Value) or l2_cache_hint.type != i64:
+        raise TypeError(
+            f"Expected l2_cache_hint to be an i64, got {l2_cache_hint!r}"
+        )
+      if implementation != AsyncCopyImplementation.TMA:
+        raise NotImplementedError(
+            "Only the TMA implementation supports l2_cache_hint"
+        )
+      if untransformed_gmem_ref is dst_ref:
+        raise NotImplementedError(
+            "Only GMEM -> SMEM copies support l2_cache_hint"
+        )
 
     (
         slice_shape,
@@ -2030,14 +2117,19 @@ class LaunchContext:
             )
           else:
             assert barrier is not None
+            hint_mod = ".L2::cache_hint" if l2_cache_hint is not None else ""
+            hint_operand = ", $8" if l2_cache_hint is not None else ""
+            hint_args = (l2_cache_hint,) if l2_cache_hint is not None else ()
             utils.inline_ptx(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes"
-                " [$0], [$1, {$3, $4, $5, $6, $7}], [$2];",
+                "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4"
+                f".mbarrier::complete_tx::bytes{hint_mod}"
+                f" [$0], [$1, {{$3, $4, $5, $6, $7}}], [$2]{hint_operand};",
                 smem_ptr,
                 tma_desc,
                 barrier.get_ptr(),
                 col_offset,
                 *gather_rows,
+                *hint_args,
                 predicate=predicate,
             )
       if untransformed_gmem_ref is dst_ref and arrive:
@@ -2134,13 +2226,17 @@ class LaunchContext:
             left_to_complete = arith.subi(transfer_bytes, clamped_transfer_bytes)
             barrier.complete_tx(left_to_complete, predicate=predicate)
 
+        hint_mod = ".L2::cache_hint" if l2_cache_hint is not None else ""
+        hint_operand = ", $4" if l2_cache_hint is not None else ""
+        hint_args = (l2_cache_hint,) if l2_cache_hint is not None else ()
         utils.inline_ptx(
             "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
-            " [$0], [$1], $2, [$3];",
+            f"{hint_mod} [$0], [$1], $2, [$3]{hint_operand};",
             smem_ptr,
             gmem_base_ptr,
             clamped_transfer_bytes,
             barrier_ptr,
+            *hint_args,
             predicate=predicate,
         )
       else:
@@ -2186,18 +2282,26 @@ class LaunchContext:
           nvvm.mbarrier_arrive_expect_tx(
               barrier_ptr, transfer_bytes, predicate=arrive_predicate
           )
+        extra_operands: list[ir.Value] = []
+        extra_suffix = ""
+        next_op = 4 + rank
         if isinstance(leader_tracked, _Replicated):
-          multicast_mask = (arith.trunci(
+          multicast_mask = arith.trunci(
               i16, utils.cluster_collective_mask(self.cluster_size, collective)
-          ),)
+          )
           smem_space = "shared::cluster"
           multicast_mod = ".multicast::cluster"
-          multicast_operand = f", ${4 + rank}"
+          extra_operands.append(multicast_mask)
+          extra_suffix += f", ${next_op}"
+          next_op += 1
         else:
-          multicast_mask = ()
           smem_space = "shared::cta"
           multicast_mod = ""
-          multicast_operand = ""
+        hint_mod = ""
+        if l2_cache_hint is not None:
+          hint_mod = ".L2::cache_hint"
+          extra_operands.append(l2_cache_hint)
+          extra_suffix += f", ${next_op}"
         # Map the leader barrier inside the asm block to avoid LICM/CSE
         # coalescing the rank operand with TMA coordinates (ptxas bug).
         if math.prod(self.cluster_size) == 2:
@@ -2213,8 +2317,8 @@ class LaunchContext:
             {{
             .reg .b32 mapped_addr;
             {map_leader_ptx}
-            @$0 cp.async.bulk.tensor.{rank}d.{smem_space}.global.tile.mbarrier::complete_tx::bytes{multicast_mod}.cta_group::2
-                                  [$1], [$2, {{{idx_operands}}}], [mapped_addr]{multicast_operand};
+            @$0 cp.async.bulk.tensor.{rank}d.{smem_space}.global.tile.mbarrier::complete_tx::bytes.cta_group::2{multicast_mod}{hint_mod}
+                                  [$1], [$2, {{{idx_operands}}}], [mapped_addr]{extra_suffix};
             }}
             """,
             predicate,
@@ -2222,35 +2326,43 @@ class LaunchContext:
             tma_desc,
             barrier_ptr,
             *rev_dyn_base_indices,
-            *multicast_mask,
+            *extra_operands,
         )
       else:
         if arrive:
           nvvm.mbarrier_arrive_expect_tx(
               barrier_ptr, transfer_bytes, predicate=predicate
           )
+        extra_operands = []
+        extra_suffix = ""
+        next_op = 3 + rank
         if collective_size > 1:
-          multicast_mask = (arith.trunci(
+          multicast_mask = arith.trunci(
               i16, utils.cluster_collective_mask(self.cluster_size, collective)
-          ),)
+          )
           smem_space = "shared::cluster"
           multicast_mod = ".multicast::cluster"
-          multicast_operand = f", ${3 + rank}"
+          extra_operands.append(multicast_mask)
+          extra_suffix += f", ${next_op}"
+          next_op += 1
         else:
-          multicast_mask = ()
           smem_space = "shared::cta"
           multicast_mod = ""
-          multicast_operand = ""
+        hint_mod = ""
+        if l2_cache_hint is not None:
+          hint_mod = ".L2::cache_hint"
+          extra_operands.append(l2_cache_hint)
+          extra_suffix += f", ${next_op}"
         idx_operands = ",".join(f"${i}" for i in range(3, 3 + rank))
         utils.inline_ptx(
             f"cp.async.bulk.tensor.{rank}d"
-            f".{smem_space}.global.mbarrier::complete_tx::bytes{multicast_mod} "
-            f"[$0], [$1, {{{idx_operands}}}], [$2]{multicast_operand};",
+            f".{smem_space}.global.mbarrier::complete_tx::bytes{multicast_mod}{hint_mod} "
+            f"[$0], [$1, {{{idx_operands}}}], [$2]{extra_suffix};",
             smem_ptr,
             tma_desc,
             barrier_ptr,
             *rev_dyn_base_indices,
-            *multicast_mask,
+            *extra_operands,
             predicate=predicate,
         )
     else:
