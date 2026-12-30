@@ -308,13 +308,7 @@ def reduce_reduce_expression(
       # TODO(allanrenucci): Add support for reducing tiled layouts when keep_dims=True.
       if expr.keep_dims:
         return default()
-      num_untiled_dims = expr.rank - len(layout.base_tile_shape)
-      reduced_tiling_axes = [
-          a - num_untiled_dims for a in expr.axes if a >= num_untiled_dims
-      ]
-      if reduced_tiling_axes:
-        return RegisterLayout(layout.reduce(reduced_tiling_axes))
-      return RegisterLayout(layout)
+      return RegisterLayout(layout.reduce_array_axes(expr.axes, expr.rank))
     case RegisterLayout(value=fa.WGStridedFragLayout() as layout):
       # We don't support cross-lane and non vec_size preserving reductions.
       trailing_dims = layout.shape[expr.axes[-1] + 1 :]
