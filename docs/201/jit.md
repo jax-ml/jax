@@ -562,6 +562,23 @@ Donation comes with rules and sharp edges:
   # >> RuntimeError: Array has been deleted with shape=float32[2,3].
   ```
 
+- **Eager autodiff can still hold a donated buffer as a residual.** Under
+  {func}`jax.grad`, {func}`jax.vjp`, or {func}`jax.linearize`, an earlier
+  operation may save an input or output buffer to compute derivatives later,
+  even if your code only uses that array once. For example, `jnp.exp` saves
+  its output, so passing it into a donating `jit` eagerly deletes the saved
+  buffer before the backward pass runs:
+
+  ```python
+  step = jax.jit(lambda y: 2.0 * y + 1.0, donate_argnums=(0,))
+  jax.grad(lambda z: step(jnp.exp(z)).sum())(jnp.ones(4))
+  # >> RuntimeError: Array has been deleted with shape=float32[4].
+  ```
+
+  To avoid this, wrap the differentiation itself in `jax.jit` (where inner
+  donations are ignored and XLA manages buffer reuse), stop donating that
+  argument, or copy the buffer before donating it.
+
 - **Mixing `donate_argnums` and `donate_argnames` turns off name matching.**
   On its own, `donate_argnums` also donates those parameters when they're
   passed by keyword (JAX matches positions to names with
