@@ -139,21 +139,17 @@ def _parse_version(v: str) -> tuple[int, ...]:
 
 
 def is_libtpu_at_least(version_str: str) -> bool:
-  """Returns True if not running on Cloud TPU.
+  """Returns whether the installed libtpu is at least `version_str`.
 
-  If running on Cloud TPU, returns True if the installed libtpu version
-  is at least `version_str`.
-
-  Note: This checks the version of the installed `libtpu` Python package.
-  If `TPU_LIBRARY_PATH` is set to a different path than the installed
-  package's default, a warning will be issued as the loaded library
-  might not match the package version we are checking.
+  Ahead-of-time compilation also uses libtpu on hosts without TPU chips.
+  Assume the latest version if the package is missing or TPU_LIBRARY_PATH
+  points to a different library.
   """
-  if not running_in_cloud_tpu_vm:
+  libtpu = maybe_import_libtpu()
+  if libtpu is None and not running_in_cloud_tpu_vm:
     return True
 
   tpu_library_path = get_tpu_library_path()
-  libtpu = maybe_import_libtpu()
   if libtpu is None:
     if tpu_library_path:
       warnings.warn(

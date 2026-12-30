@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax._src import cloud_tpu_init
 from jax._src import config
 from jax._src import test_util as jtu
-from jax._src.cloud_tpu_init import cloud_tpu_init
 
 jax.config.parse_flags_with_absl()
 
@@ -139,12 +141,30 @@ class ConfigTest(jtu.JaxTestCase):
 
     # Context manager resets the jax_platforms config to its original value.
     with jtu.global_config_context(jax_platforms=None):
-      cloud_tpu_init()
+      cloud_tpu_init.cloud_tpu_init()
       self.assertEqual(config.jax_platforms.value, 'tpu,cpu')
 
     with jtu.global_config_context(jax_platforms='platform_A'):
-      cloud_tpu_init()
+      cloud_tpu_init.cloud_tpu_init()
       self.assertEqual(config.jax_platforms.value, 'platform_A')
+
+  def test_libtpu_version_without_tpu(self):
+    with (
+        mock.patch.object(cloud_tpu_init, 'running_in_cloud_tpu_vm', False),
+        mock.patch.object(cloud_tpu_init, 'maybe_import_libtpu') as import_libtpu,
+        mock.patch.object(cloud_tpu_init, 'get_tpu_library_path') as get_path,
+    ):
+      libtpu = import_libtpu.return_value
+      libtpu.__version__ = '0.0.55'
+      get_path.return_value = libtpu.get_library_path()
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least('0.0.55'))
+      self.assertFalse(cloud_tpu_init.is_libtpu_at_least('0.0.56'))
+
+      get_path.return_value = '/custom/libtpu.so'
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least('0.0.56'))
+      import_libtpu.return_value = None
+      get_path.return_value = None
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least('0.0.56'))
 
   def test_trace_context_names(self):
     self.assertLen(config.trace_context_names(), len(config.trace_context()))
