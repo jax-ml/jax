@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -76,6 +77,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/pjrt/status_casters.h"
+#include "xla/primitive_util.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/client.h"
@@ -99,11 +101,13 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_host_callback.h"
 #include "xla/python/pjrt_ifrt/pjrt_topology.h"
 #include "xla/python/pjrt_ifrt/xla_compiler.h"
+#include "xla/python/strides.h"
 #include "xla/python/types.h"
 #include "xla/python/version.h"
 #include "xla/service/platform_util.h"  // IWYU pragma: keep
 #include "xla/service/spmd/shardy/utils.h"  // IWYU pragma: keep
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/status.h"
@@ -906,6 +910,69 @@ absl::StatusOr<nb::object> PyClient::MakePythonCallbackUsingHostSendAndRecv(
   return callback_capsule;
 }
 
+namespace {
+
+bool IsPythonFinalizing() {
+#if PY_VERSION_HEX >= 0x030D0000
+  return Py_IsFinalizing() != 0;
+#else
+  return _Py_IsFinalizing() != 0;
+#endif
+}
+
+absl::StatusOr<nb::object> ConstLiteralSubshapeToReadOnlyPython(
+    const std::shared_ptr<const xla::Literal>& literal,
+    const xla::Shape& subshape, xla::ShapeIndex& index) {
+  if (subshape.IsTuple()) {
+    const int tuple_size = xla::ShapeUtil::TupleElementCount(subshape);
+    nb::tuple_builder result(tuple_size);
+    for (int i = 0; i < tuple_size; ++i) {
+      index.push_back(i);
+      ABSL_ASSIGN_OR_RETURN(
+          nb::object elem,
+          ConstLiteralSubshapeToReadOnlyPython(
+              literal, xla::ShapeUtil::GetTupleElementShape(subshape, i),
+              index));
+      index.pop_back();
+      result.put(std::move(elem));
+    }
+    return result.commit();
+  }
+  if (!subshape.IsArray()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unsupported literal shape in HloOutputCallback: ",
+                     subshape.ToString()));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(xla::nb_dtype dtype,
+                        xla::PrimitiveTypeToNbDtype(subshape.element_type()));
+  std::optional<std::vector<int64_t>> strides_storage;
+  std::optional<absl::Span<const int64_t>> strides;
+  if (subshape.has_layout()) {
+    if (xla::primitive_util::IsSubByteNonPredType(subshape.element_type())) {
+      // `xla::Literal` stores sub-byte types unpacked at 1 byte per element.
+      strides_storage = xla::StridesForShape(
+          subshape.element_type(), subshape.dimensions(), subshape.layout());
+    } else {
+      strides_storage = xla::ByteStridesForShape(subshape);
+    }
+    strides = *strides_storage;
+  }
+
+  auto hold = std::make_unique<std::shared_ptr<const xla::Literal>>(literal);
+  nb::capsule owner(hold.get(), [](void* h) noexcept {
+    delete static_cast<std::shared_ptr<const xla::Literal>*>(h);
+  });
+  hold.release();
+
+  xla::nb_numpy_ndarray array(dtype, subshape.dimensions(), strides,
+                              literal->untyped_data(index), owner);
+  array.attr("flags").attr("writeable") = nb::bool_(false);
+  return std::move(array);
+}
+
+}  // namespace
+
 absl::StatusOr<nb::object> PyClient::CreateHloOutputCallback(
     int64_t callback_id, int64_t num_operands, nb::callable callable) {
   auto xla_cb = std::make_unique<xla::HloOutputCallback>();
@@ -923,23 +990,42 @@ absl::StatusOr<nb::object> PyClient::CreateHloOutputCallback(
        managed_callable = std::move(managed_callable)](
           int64_t replica_id, int64_t partition_id,
           absl::Span<std::shared_ptr<const xla::Literal> const> literals) {
-        nb::gil_scoped_acquire acquire;
-        nb::callable callable = nb::borrow<nb::callable>(callable_ref);
-        nb::list_builder py_list(literals.size());
-        for (size_t i = 0; i < literals.size(); ++i) {
-          if (literals[i] != nullptr) {
-            absl::StatusOr<nb::object> nbobj = xla::LiteralToPython(
-                std::const_pointer_cast<xla::Literal>(literals[i]));
-            if (!nbobj.ok()) {
-              LOG(ERROR) << "LiteralToPython failed: " << nbobj.status();
-              return;
-            }
-            py_list.put(std::move(*nbobj));
-          } else {
-            py_list.put(nb::none());
-          }
+        if (!Py_IsInitialized() || IsPythonFinalizing()) {
+          return;
         }
-        callable(replica_id, partition_id, py_list.commit());
+        nb::gil_scoped_acquire acquire;
+        try {
+          nb::callable callable = nb::borrow<nb::callable>(callable_ref);
+          nb::list_builder py_list(literals.size());
+          for (size_t i = 0; i < literals.size(); ++i) {
+            if (literals[i] != nullptr) {
+              xla::ShapeIndex index;
+              absl::StatusOr<nb::object> nbobj =
+                  ConstLiteralSubshapeToReadOnlyPython(
+                      literals[i], literals[i]->shape(), index);
+              if (!nbobj.ok()) {
+                LOG(ERROR) << "Literal conversion failed in HloOutputCallback: "
+                           << nbobj.status();
+                return;
+              }
+              py_list.put(std::move(*nbobj));
+            } else {
+              py_list.put(nb::none());
+            }
+          }
+          callable(replica_id, partition_id, py_list.commit());
+        } catch (nb::python_error& e) {
+          LOG(ERROR) << "Exception raised in HloOutputCallback: " << e.what();
+          try {
+            e.discard_as_unraisable(nb::handle(callable_ref));
+          } catch (...) {
+            PyErr_Clear();
+          }
+        } catch (const std::exception& e) {
+          LOG(ERROR) << "C++ exception in HloOutputCallback: " << e.what();
+        } catch (...) {
+          LOG(ERROR) << "Unknown exception in HloOutputCallback.";
+        }
       };
   tsl::RCReference<ifrt::PjRtHloOutputLoadedHostCallback> loaded_host_callback =
       tsl::MakeRef<ifrt::PjRtHloOutputLoadedHostCallback>(ifrt_client(),
