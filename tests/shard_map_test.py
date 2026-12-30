@@ -2637,6 +2637,37 @@ class ShardMapTest(jtu.JaxTestCase):
           ValueError, 'requires varying manual axes to match'):
         jax.jit(f)(x, c)
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_ldexp_mixed_vma(self, mesh):
+    x = jax.device_put(np.array([1.0, 3.0]), P('x'))
+    n = jax.device_put(np.array([2, 4]), P('y'))
+
+    @jax.jit
+    @shard_map(in_specs=(P('x'), P('y')), out_specs=P(('x', 'y')))
+    def f(x, n):
+      return jnp.ldexp(x, n)
+
+    self.assertAllClose(f(x, n), np.array([4.0, 16.0, 12.0, 48.0]))
+    dx = jax.grad(lambda x: f(x, n).sum())(x)
+    self.assertAllClose(dx, np.array([20.0, 20.0]))
+    with config.auto_pcast(False):
+      with self.assertRaisesRegex(
+          ValueError, 'requires varying manual axes to match'):
+        f(x, n)
+
+  @jtu.with_explicit_mesh((2,), 'i')
+  def test_frexp_exponent_type(self, mesh):
+    x = jax.device_put(np.array([1.0, 8.0]), P('i'))
+
+    def f(x):
+      _, e = jnp.frexp(x)
+      self.assertEqual(jax.typeof(e), jax.typeof(x).update(dtype=np.int32))
+      return e
+
+    self.assertAllClose(jax.jit(f)(x), np.array([1, 4], np.int32))
+    with self.assertRaisesRegex(ValueError, 'out_specs'):
+      shard_map(f, in_specs=P('i'), out_specs=P())(x)
+
   @parameterized.named_parameters(('erf', lax.erf), ('erfc', lax.erfc))
   @jtu.with_explicit_mesh((2,), 'i')
   def test_erf_derivatives_vma(self, op, mesh):

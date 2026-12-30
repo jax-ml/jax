@@ -3112,7 +3112,11 @@ class Ldexp(HiPrim):
 
   def __init__(self, x1_aval: core.ShapedArray, x2_aval: core.ShapedArray):
     self.in_avals = (x1_aval, x2_aval)
-    self.out_aval = x1_aval.update(weak_type=False)
+    out_vma = core.standard_vma_rule("ldexp", x1_aval, x2_aval)
+    self.out_aval = x1_aval.update(
+        weak_type=False,
+        manual_axis_type=x1_aval.mat.update(varying=out_vma),
+    )
     self.params = dict(x1_aval=x1_aval, x2_aval=x2_aval)
     super().__init__()
 
@@ -3200,6 +3204,7 @@ def ldexp(x1: ArrayLike, x2: ArrayLike, /) -> Array:
   x1, x2 = _broadcast_arrays(x1, x2)
   x1 = lax._convert_element_type(x1, x1.dtype, weak_type=False)
   x2 = lax._convert_element_type(x2, x2.dtype, weak_type=False)
+  x1, x2 = core.auto_insert_reshard(x1, x2)
   return Ldexp(core.typeof(x1), core.typeof(x2))(x1, x2)
 
 
@@ -3251,7 +3256,7 @@ class Frexp(HiPrim):
     self.in_avals = (x_aval,)
     self.out_aval = (
         x_aval.update(weak_type=False),
-        core.ShapedArray(x_aval.shape, np.dtype(np.int32), weak_type=False),
+        x_aval.update(dtype=np.dtype(np.int32), weak_type=False),
     )
     self.params = dict(x_aval=x_aval)
     super().__init__()
