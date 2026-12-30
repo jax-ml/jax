@@ -582,8 +582,6 @@ class IndexerOpsTest(PallasBaseTest):
 
   @hp.given(hps.data())
   def test_load_and_broadcast_with_stride_0(self, data):
-    if self.INTERPRET:
-      self.skipTest("TODO: fails in interpret mode.")
     dtype = jnp.float32
     rank = data.draw(hps.integers(min_value=2, max_value=4))
     shape = data.draw(hps.tuples(
