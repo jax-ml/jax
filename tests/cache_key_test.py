@@ -71,6 +71,7 @@ class CacheKeyTest(jtu.JaxTestCase):
     debug_options.xla_dump_disable_metadata = True
     debug_options.xla_dump_hlo_pipeline_re = "xyzzy"
     debug_options.xla_gpu_experimental_autotune_cache_mode = 2
+    debug_options.xla_gpu_kernel_cache_file = "/cache/xla_gpu_kernel_cache_file"
     if jaxlib_extension_version >= 541:
       debug_options.xla_autotune_cache_mode = 2
       debug_options.xla_autotune_cache_dir = "/tmp/autotune_cache"
