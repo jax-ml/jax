@@ -728,13 +728,26 @@ class LaxControlFlowTest(jtu.JaxTestCase):
       y = lax.fori_loop(lower=0, upper=0, body_fun=lambda x, i: x + i, init_val=1.)
     self.assertAllClose(y, 1., check_dtypes=False)
 
-    # scan with length 0 should work with jit, but raise an error without
-    def should_raise_wo_jit():
-      carry, out = lax.scan(lambda c, x: (c + x, x), 0., np.array([]))
-      return carry
-    self.assertAllClose(should_raise_wo_jit(), 0., check_dtypes=False)
+  @parameterized.parameters(False, True)
+  def test_scan_zero_length_disable_jit(self, reverse):
+    # Regression test for https://github.com/jax-ml/jax/issues/4668
+    def f(c, x):
+      return c + 1, {"a": jnp.sin(x), "b": c}
+
+    def scan(c, xs):
+      return lax.scan(f, c, xs, reverse=reverse)
+
+    c = jnp.int32(3)
+    xs = jnp.zeros((0, 2), dtype='float32')
+    expected = scan(c, xs)
+    self.assertEqual(expected[1]["a"].shape, (0, 2))
+    self.assertEqual(expected[1]["b"].shape, (0,))
     with jax.disable_jit():
-      self.assertRaises(ValueError, should_raise_wo_jit)
+      self.assertAllClose(scan(c, xs), expected)
+      self.assertAllClose(lax.map(jnp.sin, xs), xs)
+      c_out, ys = lax.scan(lambda c, _: (c + 1, None), c, None, length=0)
+    self.assertAllClose(c_out, c)
+    self.assertIsNone(ys)
 
   def testCond(self):
     def fun(x):
