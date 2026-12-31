@@ -1448,7 +1448,9 @@ legacy_prng_key = enum_class_state(
     enum_class=LegacyPrngKeyState,
     default=LegacyPrngKeyState.ALLOW,
     help=('Specify the behavior when raw PRNG keys are passed to '
-          'jax.random APIs.')
+          'jax.random APIs.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
 )
 
 enable_custom_prng = bool_state(
@@ -1456,14 +1458,18 @@ enable_custom_prng = bool_state(
     default=False,
     upgrade=True,
     help=('Enables an internal upgrade that allows one to define custom '
-          'pseudo-random number generator implementations.'))
+          'pseudo-random number generator implementations.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
 
 default_prng_impl = enum_state(
     name='jax_default_prng_impl',
     enum_values=['threefry2x32', 'threefry4x32', 'rbg', 'unsafe_rbg', 'philox2x32', 'philox4x32'],
     default='threefry2x32',
     help=('Select the default PRNG implementation, used when one is not '
-          'explicitly provided at seeding time.'))
+          'explicitly provided at seeding time.'),
+    include_in_jit_key=True,
+    include_in_trace_context=True)
 
 threefry_partitionable = bool_state(
     name='jax_threefry_partitionable',
