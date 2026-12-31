@@ -15,6 +15,7 @@
 
 import pathlib
 import tempfile
+from unittest import mock
 
 from absl.testing import absltest, parameterized
 import jax
@@ -173,6 +174,35 @@ class ProfilerCuptiTest(parameterized.TestCase):
     )(self.x)
     self.assertEqual(len(timings), 5)
     self.assertTrue(all(isinstance(t, float) for t in timings))
+
+  def test_measure_without_warmup(self):
+    f_compiled = jax.jit(self.f).lower(self.x).compile()
+    jax.block_until_ready(f_compiled(self.x))
+    ext = mosaic_gpu_lib._mosaic_gpu_ext
+
+    # Verify warmup=False synchronizes pending input work and device kernels
+    # before enabling CUPTI, without running an extra warmup of f.
+    prior_kernel = jax.jit(lambda a: a + 1)
+    jax.block_until_ready(prior_kernel(self.x))
+    pending_x = prior_kernel(self.x)
+
+    with mock.patch.object(
+        ext, "_sync_all_devices", wraps=ext._sync_all_devices
+    ) as sync_mock:
+      _, timings = profiler.measure(
+          f_compiled, aggregate=False, warmup=False
+      )(pending_x)
+    sync_mock.assert_called_once()
+    self.assertLen(timings, 1)
+    self.assertGreater(timings[0][1], 0.0)
+
+    _, multi_timings = profiler.measure(
+        f_compiled, aggregate=True, iterations=3, warmup=False
+    )(self.x)
+    self.assertLen(multi_timings, 3)
+    self.assertTrue(
+        all(isinstance(t, float) and t > 0.0 for t in multi_timings)
+    )
 
   def test_measure_double_subscription(self):
     # This needs to run in a separate process, otherwise it affects the

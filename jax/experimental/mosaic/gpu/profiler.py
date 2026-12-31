@@ -50,7 +50,12 @@ class Cupti:
   finalize: bool = True
 
   def measure(
-      self, f, *, aggregate: bool = True, iterations: int = 1,
+      self,
+      f,
+      *,
+      aggregate: bool = True,
+      iterations: int = 1,
+      warmup: bool = True,
   ):
     if not isinstance(f, (stages.Wrapped, stages.Compiled)):
       f = jax.jit(f)
@@ -59,8 +64,12 @@ class Cupti:
       if mosaic_gpu_lib is None:
         raise RuntimeError("CUPTI profiling is not supported on this platform")
 
-      jax.block_until_ready(f(*args, **kwargs))  # Warmup.
       ext = mosaic_gpu_lib._mosaic_gpu_ext
+      if warmup:
+        jax.block_until_ready(f(*args, **kwargs))  # Warmup.
+      else:
+        jax.block_until_ready((args, kwargs))
+        ext._sync_all_devices()
       ext._cupti_init()
       try:
         all_results = [f(*args, **kwargs) for _ in range(iterations)]
@@ -101,6 +110,7 @@ def measure[T, **P](
     *,
     aggregate: Literal[True] = ...,
     iterations: Literal[1] = ...,
+    warmup: bool = ...,
 ) -> Callable[P, tuple[T, float | None]]:
   ...
 
@@ -110,6 +120,7 @@ def measure[T, **P](
     *,
     aggregate: Literal[False] = ...,
     iterations: Literal[1] = ...,
+    warmup: bool = ...,
 ) -> Callable[P, tuple[T, list[tuple[str, float]] | None]]:
   ...
 
@@ -119,6 +130,7 @@ def measure[T, **P](
     *,
     aggregate: Literal[True] = ...,
     iterations: int = ...,
+    warmup: bool = ...,
 ) -> Callable[P, tuple[T, list[float] | None]]:
   ...
 
@@ -128,12 +140,13 @@ def measure[T, **P](
     *,
     aggregate: Literal[False] = ...,
     iterations: int = ...,
+    warmup: bool = ...,
 ) -> Callable[P, tuple[T, list[list[tuple[str, float]]] | None]]:
   ...
 
 
 def measure(
-    f, *, aggregate: bool = True, iterations: int = 1,
+    f, *, aggregate: bool = True, iterations: int = 1, warmup: bool = True,
 ):
   """Measures the GPU runtime of a function using CUPTI.
 
@@ -148,6 +161,9 @@ def measure(
     iterations: How many times to run the function. Only supported by
       ``mode="cupti"``. When greater than 1, the return type will become a list
       of measurements.
+    warmup: Whether to run ``f`` once before enabling CUPTI. Set to ``False``
+      when ``f`` is already compiled/warmed up and you want to control device
+      cache state (for example, flushing L2 cache) before timing.
 
   Returns:
     A function that accepts the same inputs as ``f`` and returns
@@ -167,7 +183,9 @@ def measure(
   """  # fmt: skip
   if iterations < 1:
     raise ValueError(f"{iterations=} must be positive")
-  return Cupti().measure(f, aggregate=aggregate, iterations=iterations)
+  return Cupti().measure(
+      f, aggregate=aggregate, iterations=iterations, warmup=warmup
+  )
 
 
 class ProfilerSpec:
