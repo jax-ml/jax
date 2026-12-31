@@ -8645,6 +8645,18 @@ class RematTest(jtu.JaxTestCase):
     )
     self.assertTrue(any(src.startswith("named 'c'") for _, src in res), res)
 
+  @jtu.sample_product(dtype=jtu.dtypes.complex)
+  def test_saved_complex_residual(self, dtype):
+    def f(x):
+      c = checkpoint_name(x + 1j, 'c')
+      return jnp.sum(jnp.real(c * x))
+
+    x = jnp.array([1.0, 2.0], dtype=dtypes.finfo(dtype).dtype)
+    g = jax.checkpoint(
+        f, policy=jax.checkpoint_policies.save_only_these_names('c'))
+    self.assertAllClose(
+        jax.jit(jax.value_and_grad(g))(x), jax.value_and_grad(f)(x))
+
   def test_concreteness_error_includes_user_code(self):
     @jax.remat
     def f(x):

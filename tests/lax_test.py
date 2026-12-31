@@ -3196,7 +3196,7 @@ class LaxTest(jtu.JaxTestCase):
 
   @jtu.sample_product(
     shape=[(), (3,), (3, 4)],
-    dtype=lax_test_util.float_dtypes,
+    dtype=lax_test_util.inexact_dtypes,
     out_dtype=lax_test_util.float_dtypes,
   )
   def testReducePrecision(self, shape, dtype, out_dtype):
@@ -3204,15 +3204,29 @@ class LaxTest(jtu.JaxTestCase):
     args_maker = lambda: [rng(shape, dtype)]
     info = dtypes.finfo(out_dtype)
     fun = lambda x: lax.reduce_precision(x, info.nexp, info.nmant)
-    np_fun = lambda x: np.asarray(x).astype(out_dtype).astype(dtype)
+    if dtypes.issubdtype(dtype, np.complexfloating):
+      real_dtype = dtypes.finfo(dtype).dtype
+      def np_fun(x):
+        x = np.asarray(x)
+        out = np.empty(x.shape, dtype=dtype)
+        out.real = x.real.astype(out_dtype).astype(real_dtype)
+        out.imag = x.imag.astype(out_dtype).astype(real_dtype)
+        return out
+    else:
+      np_fun = lambda x: np.asarray(x).astype(out_dtype).astype(dtype)
     self._CheckAgainstNumpy(np_fun, fun, args_maker)
     self._CompileAndCheck(fun, args_maker)
 
-  def testReducePrecisionGrad(self):
+  @jtu.sample_product(dtype=lax_test_util.inexact_dtypes)
+  def testReducePrecisionGrad(self, dtype):
     info = dtypes.finfo(jnp.dtype('bfloat16'))
-    y, f_vjp = jax.vjp(lambda x: lax.reduce_precision(x, info.nexp, info.nmant), jnp.pi)
-    y2 = f_vjp(jnp.pi)
-    y3 = lax.reduce_precision(jnp.pi, info.nexp, info.nmant)
+    val = (np.pi - 1j * np.e
+           if dtypes.issubdtype(dtype, np.complexfloating) else np.pi)
+    x = jnp.asarray(val, dtype=dtype)
+    fun = lambda x: lax.reduce_precision(x, info.nexp, info.nmant)
+    y, f_vjp = jax.vjp(fun, x)
+    y2, = f_vjp(x)
+    y3 = fun(x)
     self.assertArraysEqual(y, y2)
     self.assertArraysEqual(y, y3)
 

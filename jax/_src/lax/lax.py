@@ -4638,6 +4638,9 @@ def reduce_precision(operand: float | ArrayLike,
   """Wraps XLA's `ReducePrecision
   <https://www.openxla.org/xla/operation_semantics#reduceprecision>`_
   operator.
+
+  For complex operands, precision reduction is applied independently to the
+  real and imaginary parts.
   """
   exponent_bits = core.concrete_or_error(
     operator.index, exponent_bits, "exponent_bits argument of lax.reduce_precision")
@@ -11844,7 +11847,7 @@ def _reduce_precision_layout_rule(out_aval, operand, *, exponent_bits,
 
 reduce_precision_p = standard_primitive(
     _reduce_precision_shape_rule,
-    partial(unop_dtype_rule, _identity, _float, 'reduce_precision'),
+    partial(unop_dtype_rule, _identity, _float | _complex, 'reduce_precision'),
     name='reduce_precision', sharding_rule=_reduce_precision_sharding_rule,
     vma_rule=partial(core.standard_vma_rule, 'reduce_precision'),
     ur_rule=_reduce_precision_ur_rule,
@@ -11855,8 +11858,14 @@ batching.defvectorized(reduce_precision_p)
 
 def _reduce_precision_lower(ctx, operand, *, exponent_bits, mantissa_bits):
   aval_out, = ctx.avals_out
-  out = hlo.reduce_precision(operand, mlir.i32_attr(exponent_bits),
-                             mlir.i32_attr(mantissa_bits))
+  exp_bits = mlir.i32_attr(exponent_bits)
+  mant_bits = mlir.i32_attr(mantissa_bits)
+  if dtypes.issubdtype(aval_out.dtype, np.complexfloating):
+    re = hlo.reduce_precision(hlo.real(operand), exp_bits, mant_bits)
+    im = hlo.reduce_precision(hlo.imag(operand), exp_bits, mant_bits)
+    out = hlo.complex(re, im)
+  else:
+    out = hlo.reduce_precision(operand, exp_bits, mant_bits)
   return [mlir.lower_with_explicit_types(ctx, out, aval_out)]
 
 mlir.register_lowering(
