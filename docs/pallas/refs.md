@@ -23,6 +23,12 @@ registers in Pallas), compute on those `jax.Array`s, and write the result back
 to an output `Ref` (or exchange values via `old_val = o_ref.swap(new_val)`,
 which lowers to a regular non-atomic load followed by a store).
 
+The dtype of the value being written to a `Ref` must match the `Ref`'s dtype
+(aside from weakly-typed floating-point or integer values of the same kind).
+This avoids hidden precision loss or conversion instructions in kernels.
+Requiring an explicit `.astype(...)` ensures the kernel author is aware of both
+the precision truncation and the conversion instruction.
+
 `Ref`s are a general JAX feature—for how `Ref`s work outside of kernels, see:
 * {ref}`Refs: mutable arrays <jax-101-refs>` for creating `Ref`s
   (`jax.new_ref`, `jax.freeze`), NumPy-style indexed reads and writes
