@@ -15,7 +15,7 @@
 from functools import partial
 
 import numpy as np
-from scipy.sparse import csgraph, csr_matrix
+from scipy.sparse import csgraph, csr_array
 
 from absl.testing import absltest
 
@@ -61,7 +61,7 @@ class TestPolynomial(jtu.JaxTestCase):
 
     pairwise = np.isclose(x[:, None], x[None, :],
                           atol=atol, rtol=rtol, equal_nan=True)
-    rank = csgraph.structural_rank(csr_matrix(pairwise))
+    rank = csgraph.structural_rank(csr_array(pairwise))
     self.assertEqual(rank, x.size)
 
 

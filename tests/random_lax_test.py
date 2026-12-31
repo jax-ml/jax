@@ -77,7 +77,8 @@ class RandomTestBase(jtu.JaxTestCase):
     # kstest does not understand bfloat16 input, so cast to float32.
     if samples.dtype == jnp.bfloat16:
       samples = samples.astype('float32')
-    self.assertGreater(scipy.stats.kstest(samples, cdf).pvalue, fail_prob)
+    self.assertGreater(
+        scipy.stats.kstest(np.asarray(samples), cdf).pvalue, fail_prob)
 
   def _CheckChiSquared(self, samples, pmf, *, pval=None):
     if samples.dtype == bool:

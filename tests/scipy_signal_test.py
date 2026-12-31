@@ -426,7 +426,7 @@ class LaxBackedScipySignalTests(jtu.JaxTestCase):
     if use_nperseg:
       kwargs['nperseg'] = nperseg
     if use_window:
-      kwargs['window'] = jnp.array(osp_signal.get_window('hann', nperseg))
+      kwargs['window'] = osp_signal.get_window('hann', nperseg)
     if use_noverlap:
       kwargs['noverlap'] = noverlap
 

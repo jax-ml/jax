@@ -2804,7 +2804,7 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
       # Manually casting to numpy in order to avoid type promotion error
       return np.array(result)
 
-    self.assertGreater(osp_stats.kstest(samples, cdf).pvalue, 0.01)
+    self.assertGreater(osp_stats.kstest(np.asarray(samples), cdf).pvalue, 0.01)
 
   def testKdePyTree(self):
     @jax.jit
