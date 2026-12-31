@@ -1826,6 +1826,7 @@ def vector_norm(x: ArrayLike, /, *, axis: int | tuple[int, ...] | None = None, k
     Array([3.7416575, 9.486833 ], dtype=float32)
   """
   x = ensure_arraylike('jnp.linalg.vector_norm', x)
+  x, = promote_dtypes_inexact(x)
   if ord is None or ord == 2:
     return ufuncs.sqrt(reductions.sum(ufuncs.real(x * ufuncs.conj(x)), axis=axis,
                                       keepdims=keepdims))

@@ -640,14 +640,16 @@ class NumpyLinalgTest(jtu.JaxTestCase):
         for shape in [(3,), (3, 4), (2, 3, 4, 5)]
         for axis in _axis_for_ndim(len(shape))
       ],
-      dtype=float_types + complex_types,
+      dtype=float_types + complex_types + int_types + jtu.dtypes.all_unsigned,
       keepdims=[True, False],
-      ord=[1, -1, 2, -2, np.inf, -np.inf],
+      ord=[0, 1, -1, 2, -2, 3, np.inf, -np.inf],
   )
+  @jtu.ignore_warning(category=RuntimeWarning, message="divide by zero")
   def testVectorNorm(self, shape, dtype, keepdims, axis, ord):
     rng = jtu.rand_default(self.rng())
     args_maker = lambda: [rng(shape, dtype)]
     np_fn = partial(np.linalg.vector_norm, ord=ord, keepdims=keepdims, axis=axis)
+    np_fn = jtu.promote_like_jnp(np_fn, inexact=True)
     jnp_fn = partial(jnp.linalg.vector_norm, ord=ord, keepdims=keepdims, axis=axis)
     tol = 1E-3 if jtu.test_device_matches(['tpu']) else None
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, tol=tol)
