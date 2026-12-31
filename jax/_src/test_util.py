@@ -1182,7 +1182,7 @@ def promote_like_jnp(fun, inexact=False):
   _promote = promote_dtypes_inexact if inexact else promote_dtypes
   def wrapper(*args, **kw):
     flat_args, tree = tree_flatten(args)
-    args = tree_unflatten(tree, _promote(*flat_args))
+    args = tree_unflatten(tree, [np.asarray(x) for x in _promote(*flat_args)])
     return fun(*args, **kw)
   return wrapper
 

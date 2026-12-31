@@ -91,9 +91,42 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      issues: write  # for failed-build-issue
+      issues: write
     steps:
       - name: Notify failed build
-        uses: drivendataorg/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b  # v1.2.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TITLE="Failed build: ${WORKFLOW_NAME}"
+          LABEL="build failed"
+          BODY=$(cat <<EOF
+          GitHub Actions workflow [${WORKFLOW_NAME} #${RUN_NUMBER}](${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}) failed.
+          Event: ${EVENT_NAME}
+          Branch: [${REF_NAME}](${SERVER_URL}/${REPO}/tree/${REF_NAME})
+          Commit: [${SHA}](${SERVER_URL}/${REPO}/commit/${SHA})
+          EOF
+          )
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "${REPO}" \
+            --state open \
+            --label "${LABEL}" \
+            --limit 100 \
+            --json number,title \
+            | jq -r --arg title "${TITLE}" '[.[] | select(.title == $title)] | first | .number // empty')
+
+          if [ -n "${ISSUE_NUMBER}" ]; then
+            gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body "${BODY}"
+          else
+            gh label create "${LABEL}" --repo "${REPO}" --color "CB2431" --description "Automated issue for failed builds" 2>/dev/null || true
+            gh issue create --repo "${REPO}" --title "${TITLE}" --label "${LABEL}" --body "${BODY}"
+          fi

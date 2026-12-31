@@ -108,11 +108,6 @@ runs:
         SAFE_WF_NAME="${WF_NAME//\//-}"
         REAL_URI="${GCS_UPLOAD_URI//$WF_NAME/$SAFE_WF_NAME}"
 
-        # Zip the artifacts locally first
-        cd "$TEST_ARTIFACTS_DIR"
-        zip -r "$GITHUB_WORKSPACE/test-artifacts.zip" .
-        cd -
-
         # On Windows MSYS2 runners, non-interactive bash invokes the POSIX
         # `gcloud` wrapper instead of `gcloud.cmd`, passing MSYS paths to
         # Windows Python. Call `gcloud.cmd` directly and convert the zip path.
@@ -123,6 +118,11 @@ runs:
           ZIP_PATH="$(cygpath -w "$ZIP_PATH")"
         fi
 
+        if ! command -v "$GCLOUD_BIN" >/dev/null 2>&1; then
+          echo "Skipping GCS upload: $GCLOUD_BIN not found on this runner."
+          exit 0
+        fi
+
         # Reset gcloud authentication config in case it was disabled by previous steps
         "$GCLOUD_BIN" config unset auth/disable_credentials || true
 
@@ -131,6 +131,15 @@ runs:
         if ! "$GCLOUD_BIN" auth list --filter=status:ACTIVE --format="value(account)" 2>/dev/null | grep -q "@"; then
           echo "Skipping GCS upload: No active Google Cloud account authenticated on this runner."
         else
+          # Zip the artifacts locally first (using Python so `zip` is not required)
+          python3 -c '
+        import os, shutil
+        shutil.make_archive(
+            os.path.join(os.environ["GITHUB_WORKSPACE"], "test-artifacts"),
+            "zip",
+            root_dir=os.environ["TEST_ARTIFACTS_DIR"],
+        )
+        '
           # Upload the single zip file instead of many small files
           "$GCLOUD_BIN" storage cp "$ZIP_PATH" "$REAL_URI/$artifact_name/test-artifacts.zip"
         fi

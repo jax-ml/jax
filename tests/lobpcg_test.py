@@ -150,7 +150,7 @@ def _make_sparse_fn(n, fill):
   pos = rng.choice(slots, size=filled, replace=False)
   posx, posy = divmod(pos, n)
   data = rng.standard_normal(len(pos))
-  coo = sps.coo_matrix((data, (posx, posy)), shape=(n, n))
+  coo = sps.coo_array((data, (posx, posy)), shape=(n, n))
 
   def sparse_action(x):
     coo_typed = coo.astype(np.dtype(x.dtype))

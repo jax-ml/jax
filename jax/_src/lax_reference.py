@@ -186,18 +186,26 @@ def atan2pi(x, y):
     )
     return res.astype(x.dtype)
 
-def logistic(x): return (1 / (1 + np.exp(-x))).astype(x.dtype)
-def betainc(a, b, x): return scipy.special.betainc(a, b, x).astype(x.dtype)
-def lgamma(x): return scipy.special.gammaln(x).astype(x.dtype)
-def digamma(x): return scipy.special.digamma(x).astype(x.dtype)
-igamma = scipy.special.gammainc
-igammac = scipy.special.gammaincc
-def erf(x): return scipy.special.erf(x).astype(x.dtype)
-def erfc(x): return scipy.special.erfc(x).astype(x.dtype)
-def erf_inv(x): return scipy.special.erfinv(x).astype(x.dtype)
+def _scipy_special(fn, *args):
+  out_dtype = np.asarray(args[-1]).dtype
+  args = [
+      np.asarray(a, dtype=np.float32) if np.asarray(a).dtype == dtypes.bfloat16 else a
+      for a in args
+  ]
+  return fn(*args).astype(out_dtype)
 
-def bessel_i0e(x): return scipy.special.i0e(x).astype(x.dtype)
-def bessel_i1e(x): return scipy.special.i1e(x).astype(x.dtype)
+def logistic(x): return (1 / (1 + np.exp(-x))).astype(x.dtype)
+def betainc(a, b, x): return _scipy_special(scipy.special.betainc, a, b, x)
+def lgamma(x): return _scipy_special(scipy.special.gammaln, x)
+def digamma(x): return _scipy_special(scipy.special.digamma, x)
+def igamma(a, x): return _scipy_special(scipy.special.gammainc, a, x)
+def igammac(a, x): return _scipy_special(scipy.special.gammaincc, a, x)
+def erf(x): return _scipy_special(scipy.special.erf, x)
+def erfc(x): return _scipy_special(scipy.special.erfc, x)
+def erf_inv(x): return _scipy_special(scipy.special.erfinv, x)
+
+def bessel_i0e(x): return _scipy_special(scipy.special.i0e, x)
+def bessel_i1e(x): return _scipy_special(scipy.special.i1e, x)
 
 real = np.real
 imag = np.imag

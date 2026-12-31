@@ -60,7 +60,7 @@ class cuSparseTest(sptu.SparseTestCase):
       dtype=all_dtypes,
   )
   def test_csr_todense(self, shape, dtype):
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
 
     args = (M.data, M.indices, M.indptr)
@@ -222,7 +222,7 @@ class cuSparseTest(sptu.SparseTestCase):
   def test_csr_fromdense(self, shape, dtype):
     rng = sptu.rand_sparse(self.rng())
     M = rng(shape, dtype)
-    M_csr = scipy.sparse.csr_matrix(M)
+    M_csr = scipy.sparse.csr_array(M)
 
     nse = M_csr.nnz
     index_dtype = jnp.int32
@@ -249,7 +249,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     v_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
     v = v_rng(op(M).shape[1], dtype)
 
@@ -269,7 +269,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     B_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
     B = B_rng((op(M).shape[1], 4), dtype)
 
@@ -285,7 +285,7 @@ class cuSparseTest(sptu.SparseTestCase):
       dtype=all_dtypes,
   )
   def test_coo_todense(self, shape, dtype):
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
 
     args = (M.data, M.row, M.col)
@@ -302,7 +302,7 @@ class cuSparseTest(sptu.SparseTestCase):
   def test_coo_fromdense(self, shape, dtype):
     rng = sptu.rand_sparse(self.rng())
     M = rng(shape, dtype)
-    M_coo = scipy.sparse.coo_matrix(M)
+    M_coo = scipy.sparse.coo_array(M)
 
     nse = M_coo.nnz
     index_dtype = jnp.int32
@@ -346,7 +346,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     v_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
     v = v_rng(op(M).shape[1], dtype)
 
@@ -366,7 +366,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     B_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
     B = B_rng((op(M).shape[1], 4), dtype)
 
@@ -1159,8 +1159,8 @@ class SparseObjectTest(sptu.SparseTestCase):
 
   @jtu.sample_product(
     cls=[sparse.BCOO, sparse.BCSR],
-    input_type=[scipy.sparse.coo_matrix, scipy.sparse.csr_matrix,
-                scipy.sparse.csc_matrix],
+    input_type=[scipy.sparse.coo_array, scipy.sparse.csr_array,
+                scipy.sparse.csc_array],
     shape=[(5, 8), (8, 5), (5, 5), (8, 8)],
     dtype=jtu.dtypes.floating + jtu.dtypes.complex,
   )
