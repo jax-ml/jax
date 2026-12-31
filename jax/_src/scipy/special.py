@@ -45,7 +45,9 @@ from jax._src.lax.erf import (
     ndtri_exp_core,
 )
 from jax._src.lax.lax import AccuracyMode, _const as _lax_const
-from jax._src.lax.special import random_gamma_grad
+from jax._src.lax.special import (
+    igamma_grad_a, log_igamma_impl, random_gamma_grad,
+    regularized_incomplete_beta_impl)
 from jax._src.numpy import einsum as jnp_einsum
 from jax._src.numpy import lax_numpy
 from jax._src.numpy import vectorize as jnp_vectorize
@@ -810,6 +812,92 @@ def gammaincc(a: ArrayLike, x: ArrayLike) -> Array:
   """
   a, x = promote_args_inexact("gammaincc", a, x)
   return lax.igammac(a, x)
+
+
+@partial(custom_derivatives.custom_jvp, nondiff_argnums=(2,))
+def _log_gammainc(a: Array, x: Array, complement: bool) -> Array:
+  """log(gammainc(a, x)), or log(gammaincc(a, x)) if complement is True.
+
+  Unlike lax.log(gammainc(a, x)), this does not underflow to -inf in the tails.
+  ``a`` and ``x`` must have the same floating point dtype.
+  """
+  return _log_gammainc_impl(a, x, complement)
+
+
+@jit(static_argnums=(2,))
+def _log_gammainc_impl(a: Array, x: Array, complement: bool) -> Array:
+  a, x = jnp.broadcast_arrays(a, x)
+  if dtypes.finfo(a.dtype).bits < 32:
+    return log_igamma_impl(
+        a.astype(np.float32), x.astype(np.float32), dtype=np.float32,
+        complement=complement).astype(a.dtype)
+  return log_igamma_impl(a, x, dtype=a.dtype, complement=complement)
+
+
+@partial(_log_gammainc.defjvp, symbolic_zeros=True)
+def _log_gammainc_jvp(complement, primals, tangents):
+  (a, x), (a_dot, x_dot) = primals, tangents
+  out = _log_gammainc(a, x, complement)
+  out_dot = jnp.zeros_like(out)
+  sign = -1 if complement else 1
+  # The derivatives below hold on the open support 0 < x < inf. At x = 0 and
+  # x = inf, where gamma and chi2 clamp their out-of-support inputs, they are
+  # inf or NaN, and would make the tangent NaN even with a zero x_dot. The
+  # result is constant in x and a there, so both derivatives are set to 0.
+  valid = (x > 0) & jnp.isfinite(x)
+  safe_x = jnp.where(valid, x, 1)
+  safe_out = jnp.where(valid, out, 0)
+  if type(x_dot) is not custom_derivatives.SymbolicZero:
+    # d/dx gammainc(a, x) is the pdf of the gamma distribution. Dividing by
+    # gammainc in log space keeps this finite in the tails.
+    log_pdf = xlogy(a - 1, safe_x) - safe_x - gammaln(a)
+    dx = jnp.where(valid, sign * jnp.exp(log_pdf - safe_out), 0)
+    out_dot = out_dot + dx * x_dot
+  if type(a_dot) is not custom_derivatives.SymbolicZero:
+    grad_a = igamma_grad_a(*jnp.broadcast_arrays(a, safe_x))
+    da = jnp.where(valid, sign * grad_a / jnp.exp(safe_out), 0)
+    out_dot = out_dot + da * a_dot
+  return out, out_dot
+
+
+@custom_derivatives.custom_jvp
+def _log_betainc(a: Array, b: Array, x: Array) -> Array:
+  """log(betainc(a, b, x)), without underflow to -inf in the lower tail.
+
+  ``a``, ``b`` and ``x`` must have the same floating point dtype.
+  """
+  return _log_betainc_impl(a, b, x)
+
+
+@jit
+def _log_betainc_impl(a: Array, b: Array, x: Array) -> Array:
+  a, b, x = jnp.broadcast_arrays(a, b, x)
+  if dtypes.finfo(a.dtype).bits < 32:
+    return regularized_incomplete_beta_impl(
+        a.astype(np.float32), b.astype(np.float32), x.astype(np.float32),
+        dtype=np.float32, log_output=True).astype(a.dtype)
+  return regularized_incomplete_beta_impl(a, b, x, dtype=a.dtype,
+                                          log_output=True)
+
+
+@partial(_log_betainc.defjvp, symbolic_zeros=True)
+def _log_betainc_jvp(primals, tangents):
+  (a, b, x), (a_dot, b_dot, x_dot) = primals, tangents
+  if (type(a_dot) is not custom_derivatives.SymbolicZero or
+      type(b_dot) is not custom_derivatives.SymbolicZero):
+    raise ValueError("Betainc gradient with respect to a and b not supported.")
+  out = _log_betainc(a, b, x)
+  out_dot = jnp.zeros_like(out)
+  if type(x_dot) is not custom_derivatives.SymbolicZero:
+    # As for _log_gammainc, restrict the derivative to the open support
+    # 0 < x < 1, so that x = 0 and x = 1 from beta's clamping give 0, not NaN.
+    valid = (x > 0) & (x < 1)
+    safe_x = jnp.where(valid, x, 0.5)
+    safe_out = jnp.where(valid, out, 0)
+    log_pdf = xlogy(a - 1, safe_x) + xlog1py(b - 1, -safe_x) - betaln(a, b)
+    dx = jnp.where(valid, jnp.exp(log_pdf - safe_out), 0)
+    out_dot = out_dot + dx * x_dot
+  return out, out_dot
 
 
 def gammaincinv(a: ArrayLike, y: ArrayLike) -> Array:

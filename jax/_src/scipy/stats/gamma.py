@@ -18,7 +18,9 @@ from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact
-from jax._src.scipy.special import gammaln, xlogy, gammainc, gammaincc
+from jax._src.scipy.special import (
+    gammaln, xlogy, gammainc, gammaincc, _log_gammainc)
+from jax._src.scipy.stats._core import _clamp_to_support
 from jax._src.typing import Array, ArrayLike
 
 
@@ -166,7 +168,8 @@ def logcdf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1)
     - :func:`jax.scipy.stats.gamma.logpdf`
     - :func:`jax.scipy.stats.gamma.logsf`
   """
-  return lax.log(cdf(x, a, loc, scale))
+  x, a, loc, scale = promote_args_inexact("gamma.logcdf", x, a, loc, scale)
+  return _log_gammainc(a, _clamp_to_support(x, loc, scale, np.inf), False)
 
 
 def sf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) -> Array:
@@ -234,4 +237,5 @@ def logsf(x: ArrayLike, a: ArrayLike, loc: ArrayLike = 0, scale: ArrayLike = 1) 
     - :func:`jax.scipy.stats.gamma.logcdf`
     - :func:`jax.scipy.stats.gamma.logpdf`
   """
-  return lax.log(sf(x, a, loc, scale))
+  x, a, loc, scale = promote_args_inexact("gamma.logsf", x, a, loc, scale)
+  return _log_gammainc(a, _clamp_to_support(x, loc, scale, np.inf), True)
