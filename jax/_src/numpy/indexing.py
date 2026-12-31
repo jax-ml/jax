@@ -954,7 +954,7 @@ def take_along_axis(
   index_dtype = lax_utils.index_dtype_for_axis_size(
       dtypes.dtype(indices), axis_size, wrap_negative_indices
   )
-  indices = lax.convert_element_type(indices, index_dtype)
+  indices = lax._clamp_and_cast_index(indices, index_dtype)
 
   if wrap_negative_indices:
     indices = _normalize_index(indices, axis_size)
