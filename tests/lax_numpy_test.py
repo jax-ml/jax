@@ -5460,6 +5460,100 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     np.testing.assert_equal(q0, q1)
 
   @parameterized.named_parameters(
+      dict(
+          testcase_name='singleton_after_batch',
+          arr_shape=(2, 4, 3, 8),
+          idx_shape=(2, 1, 1, 1),
+          axis=1,
+          expected_unique=True,
+      ),
+      dict(
+          testcase_name='singleton_before_batch',
+          arr_shape=(4, 2, 3),
+          idx_shape=(1, 2, 1),
+          axis=0,
+          expected_unique=True,
+      ),
+      dict(
+          testcase_name='singleton_with_squeezed_operand_dim',
+          arr_shape=(1, 4, 3),
+          idx_shape=(2, 1, 1),
+          axis=1,
+          expected_unique=False,
+      ),
+      dict(
+          testcase_name='multi_index',
+          arr_shape=(2, 4, 3),
+          idx_shape=(2, 2, 1),
+          axis=1,
+          expected_unique=False,
+      ),
+  )
+  def testTakeAlongAxisSingletonUniqueIndices(
+      self, arr_shape, idx_shape, axis, expected_unique
+  ):
+    arr = jnp.arange(math.prod(arr_shape), dtype=jnp.float32).reshape(arr_shape)
+    idx = jnp.zeros(idx_shape, dtype=jnp.int32)
+
+    def _find_eqns(jaxpr, prim):
+      found = []
+      for eqn in jaxpr.eqns:
+        if eqn.primitive == prim:
+          found.append(eqn)
+        for sub in eqn.params.values():
+          if hasattr(sub, 'eqns'):
+            found.extend(_find_eqns(sub, prim))
+      return found
+
+    fwd_jaxpr = jax.make_jaxpr(
+        lambda x, i: jnp.take_along_axis(x, i, axis=axis)
+    )(arr, idx)
+    [gather_eqn] = _find_eqns(fwd_jaxpr.jaxpr, lax.gather_p)
+    self.assertEqual(gather_eqn.params['unique_indices'], expected_unique)
+    self.assertEqual(gather_eqn.params['indices_are_sorted'], expected_unique)
+
+    bwd_jaxpr = jax.make_jaxpr(
+        jax.grad(lambda x, i: jnp.take_along_axis(x, i, axis=axis).sum())
+    )(arr, idx)
+    [scatter_eqn] = _find_eqns(bwd_jaxpr.jaxpr, lax.scatter_add_p)
+    self.assertEqual(scatter_eqn.params['unique_indices'], expected_unique)
+    self.assertEqual(scatter_eqn.params['indices_are_sorted'], expected_unique)
+
+  def testTakeAlongAxisSingletonGradAndVmap(self):
+    # Covers duplicate cross-batch values, OOB fill/clip, and vmap (None, 0)
+    # where _gather_batching_rule must clear unique_indices.
+    x = jnp.arange(2 * 4 * 3, dtype=jnp.float32).reshape(2, 4, 3)
+    idx_dup = jnp.array([1, 1], dtype=jnp.int32).reshape(2, 1, 1)
+    idx_oob = jnp.array([1, 9], dtype=jnp.int32).reshape(2, 1, 1)
+    w = jnp.arange(2 * 1 * 3, dtype=jnp.float32).reshape(2, 1, 3) + 1.0
+
+    for mode in ('fill', 'clip'):
+      for idx in (idx_dup, idx_oob):
+        got = jax.grad(
+            lambda a: (
+                jnp.take_along_axis(a, idx, axis=1, mode=mode) * w
+            ).sum()
+        )(x)
+        expected = jnp.zeros_like(x)
+        for b in range(2):
+          k = int(idx[b, 0, 0])
+          if mode == 'clip':
+            k = min(max(k, 0), 3)
+          if 0 <= k < 4:
+            expected = expected.at[b, k].add(w[b, 0])
+        self.assertArraysEqual(got, expected)
+
+    # vmap over indices only (None, 0): multiple vmapped calls collide on x[b, 1].
+    idx_vmap = jnp.broadcast_to(idx_dup, (3, 2, 1, 1))
+    got_vmap = jax.grad(
+        lambda a: jax.vmap(
+            lambda a_, i: jnp.take_along_axis(a_, i, axis=1), in_axes=(None, 0)
+        )(a, idx_vmap).sum()
+    )(x)
+    expected_vmap = jnp.zeros_like(x).at[:, 1, :].set(3.0)
+    self.assertArraysEqual(got_vmap, expected_vmap)
+
+  @parameterized.named_parameters(
       ('default', None, None),
       ('clip', 'clip', True),
       ('promise_in_bounds', 'promise_in_bounds', True),
