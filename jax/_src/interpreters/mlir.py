@@ -3043,11 +3043,10 @@ def slice_op(ctx: LoweringRuleContext, x, aval_out, *,
 
 def dynamic_slice(ctx: LoweringRuleContext, aval_out, x, *,
                   start_indices) -> ir.Value:
-  x_aval = ctx.avals_in[0]
-  index_avals = ctx.avals_in[1:]
+  x_aval, *index_avals = ctx.avals_in
+  dtype = index_avals[0].dtype if index_avals else np.int32  # pyrefly: ignore[missing-attribute]
   if dtypes.issubdtype(aval_out.dtype, dtypes.extended):
     elt_shape = core.physical_element_aval(aval_out.dtype).shape
-    dtype = index_avals[0].dtype if index_avals else np.int32  # pyrefly: ignore[missing-attribute]
     trailing_zeros = [ir_constant(np.array(0, dtype))] * len(elt_shape)
     start_indices = (*start_indices, *trailing_zeros)
     aval_out = core.physical_aval(aval_out)
@@ -3057,28 +3056,17 @@ def dynamic_slice(ctx: LoweringRuleContext, aval_out, x, *,
   if not core.is_constant_shape(slice_sizes):
     # lax.dynamic_slice clamps the start indices, but we are going to
     # lower to RealDynamicSliceOp, which is a version of SliceOp, and does
-    # not have the clamping behavior. We clamp start ourselves.
-    # shape_tensor converts start_indices to signed int32, which wraps values
-    # outside [0, int32_max] for wider/unsigned integer dtypes (e.g. uint32,
-    # int64, uint64). Saturate each original start index to [0, int32_max] in
-    # its own dtype before conversion; trailing zeros appended above for
-    # extended dtypes are already 0 and have no entry in ctx.avals_in[1:].
-    int32_max = np.iinfo(np.int32).max
-    saturated_indices = []
-    for i, idx in enumerate(start_indices):
-      if i < len(index_avals):
-        idx_dtype = index_avals[i].dtype  # pyrefly: ignore[missing-attribute]
-        if (dtypes.issubdtype(idx_dtype, np.integer) and
-            dtypes.iinfo(idx_dtype).max > int32_max):
-          idx = hlo.clamp(
-              ir_constant(np.array(0, idx_dtype)),
-              idx,
-              ir_constant(np.array(int32_max, idx_dtype)))
-      saturated_indices.append(idx)
+    # not have the clamping behavior. We clamp start ourselves, saturating
+    # first so shape_tensor's cast to int32 cannot wrap.
+    i32_max = np.iinfo(np.int32).max
+    if dtypes.iinfo(dtype).max > i32_max:
+      lo = ir_constant(np.array(0, dtype))
+      hi = ir_constant(np.array(i32_max, dtype))
+      start_indices = [hlo.clamp(lo, i, hi) for i in start_indices]
     slice_sizes = eval_dynamic_shape_as_tensor(ctx, slice_sizes)
     clamped_start = hlo.clamp(
-      shape_tensor(ctx.module_context, [0] * len(saturated_indices)),
-      shape_tensor(ctx.module_context, saturated_indices),
+      shape_tensor(ctx.module_context, [0] * len(start_indices)),
+      shape_tensor(ctx.module_context, start_indices),
       hlo.subtract(
         eval_dynamic_shape_as_tensor(ctx, x_aval.shape),  # pyrefly: ignore[missing-attribute]
         slice_sizes))
@@ -3087,7 +3075,7 @@ def dynamic_slice(ctx: LoweringRuleContext, aval_out, x, *,
         result_type, x,
         clamped_start,
         hlo.add(clamped_start, slice_sizes),
-        shape_tensor(ctx.module_context, [1] * len(saturated_indices))
+        shape_tensor(ctx.module_context, [1] * len(start_indices))
     )
   else:
     return hlo.dynamic_slice(x, start_indices, dense_int_array(slice_sizes))
