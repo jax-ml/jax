@@ -199,6 +199,14 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
                               tol=1e-3)
       self._CompileAndCheck(lax_fun, args_maker)
 
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def testPoissonCdfIntegerBoundaries(self, dtype):
+    integers = np.array([1, 2, 4], dtype=dtype)
+    k = np.concatenate([np.nextafter(integers, dtype(0)), integers])
+    expected = osp_stats.poisson.cdf(k, mu=2.)
+    result = lsp_stats.poisson.cdf(k, mu=2.)
+    self.assertAllClose(result, expected, check_dtypes=False, rtol=1e-5)
+
   @genNamedParametersNArgs(3)
   def testBernoulliLogPmf(self, shapes, dtypes):
     rng = jtu.rand_default(self.rng())
