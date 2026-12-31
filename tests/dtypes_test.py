@@ -33,6 +33,7 @@ from jax._src import literals
 from jax._src import test_util as jtu
 from jax._src.interpreters import mlir
 from jax._src.lax import lax as lax_internal
+from jax._src.lib import jaxlib_extension_version
 import numpy as np
 
 config.parse_flags_with_absl()
@@ -173,6 +174,30 @@ class DtypesTest(jtu.JaxTestCase):
     float0_array = np.zeros((2, 3), dtype=dtypes.float0)
     canonicalized = dtypes.canonicalize_value(float0_array)
     self.assertEqual(dtypes.float0, canonicalized.dtype)
+
+  def testCanonicalizeNumpyArrayX64Toggle(self):
+    if jaxlib_extension_version < 543:
+      self.skipTest("Requires jaxlib_extension_version >= 543")
+    c1 = np.array(16777217.0, dtype=np.float64)
+    c2 = np.array(16777216.0, dtype=np.float64)
+
+    @jax.jit
+    def diff_fn(x):
+      return x + (jnp.asarray(c1) - jnp.asarray(c2)).astype(jnp.float32)
+
+    with jax.enable_x64(True):
+      v_x64 = dtypes.canonicalize_value(c1)
+      self.assertEqual(v_x64.dtype, np.float64)
+      out_x64 = diff_fn(jnp.float32(0.0))
+      self.assertEqual(float(out_x64), 1.0)
+
+    # Keep a strong reference to v_x64 so the x64 weak cache entry stays alive.
+    with jax.enable_x64(False):
+      v_x32 = dtypes.canonicalize_value(c1)
+      self.assertEqual(v_x32.dtype, np.float32)
+      out_x32 = diff_fn(jnp.float32(0.0))
+      self.assertEqual(float(out_x32), 0.0)
+    del v_x64
 
   @parameterized.named_parameters(
     {"testcase_name": f"_type={type_.__name__}", "type_": type_}

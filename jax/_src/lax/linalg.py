@@ -1229,7 +1229,8 @@ def _eig_vec_jvp(dot, w, v, da):
   n = w.shape[-1]
   eye_n = lax._eye(w.dtype, (n, n))
   with config.numpy_rank_promotion('allow'):
-    Fmat = lax.reciprocal(eye_n + w[..., None, :] - w[..., None]) - eye_n
+    delta_w = w[..., None, :] - w[..., None]
+    Fmat = lax.reciprocal(delta_w + eye_n) - eye_n
   P = dot(_solve(v, da), v)
   dw = _extract_diagonal(P)
   U = dot(v, Fmat * P)

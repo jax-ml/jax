@@ -727,6 +727,24 @@ class PrngTest(jtu.JaxTestCase):
     self.assertArraysEqual(high, random.gumbel(key, (4,), mode='high'))
     self.assertFalse(jnp.array_equal(low, high))
 
+  def test_default_prng_impl_jit_and_trace_cache(self):
+    @jax.jit
+    def draw(x):
+      return x ^ jax.random.bits(jax.random.key(0), (), dtype=jnp.uint32)
+
+    x = jnp.zeros((4,), dtype=jnp.uint32)
+    expected_2x32 = x ^ jax.random.bits(
+        jax.random.key(0, dtype='threefry2x32'), (), dtype=jnp.uint32)
+    expected_4x32 = x ^ jax.random.bits(
+        jax.random.key(0, dtype='threefry4x32'), (), dtype=jnp.uint32)
+
+    with jax.default_prng_impl('threefry4x32'):
+      self.assertArraysEqual(draw(x), expected_4x32)
+
+    with jax.default_prng_impl('threefry2x32'):
+      self.assertArraysEqual(draw(x), expected_2x32)
+      self.assertArraysEqual(jax.jit(lambda a: draw(a))(x), expected_2x32)
+
 
 class ThreefryPrngTest(jtu.JaxTestCase):
   @parameterized.parameters([{'make_key': ctor} for ctor in [

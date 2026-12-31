@@ -1020,8 +1020,8 @@ nb::object IdentityHandler(nb::handle x) {
   return nb::borrow<nb::object>(x.ptr());
 }
 
-xla::nb_dtype CanonicalizeDtype(xla::nb_dtype dtype) {
-  if (GetEnableX64()) {
+xla::nb_dtype CanonicalizeDtype(xla::nb_dtype dtype, bool enable_x64) {
+  if (enable_x64) {
     return dtype;
   }
   char kind = dtype.kind();
@@ -1090,11 +1090,11 @@ void CheckValidDtype(nb::handle dtype) {
   }
 }
 
-nb::object CanonicalizeNumpyArray(nb::handle x) {
+nb::object CanonicalizeNumpyArray(nb::handle x, bool enable_x64) {
   auto array = nb::borrow<xla::nb_numpy_ndarray>(x);
   xla::nb_dtype raw_dtype = array.dtype();
   CheckValidDtype(raw_dtype);
-  xla::nb_dtype canonical_dtype = CanonicalizeDtype(raw_dtype);
+  xla::nb_dtype canonical_dtype = CanonicalizeDtype(raw_dtype, enable_x64);
   if (raw_dtype.ptr() == canonical_dtype.ptr()) {
     return typed_ndarray_type(x);
   }
@@ -1118,7 +1118,7 @@ nb::object CanonicalizeNumpyScalar(nb::handle x) {
   xla::nb_dtype raw_dtype =
       nb::steal<xla::nb_dtype>(reinterpret_cast<PyObject*>(descr));
   CheckValidDtype(raw_dtype);
-  xla::nb_dtype canonical_dtype = CanonicalizeDtype(raw_dtype);
+  xla::nb_dtype canonical_dtype = CanonicalizeDtype(raw_dtype, GetEnableX64());
   if (raw_dtype.ptr() == canonical_dtype.ptr()) {
     return typed_ndarray_type(x);
   }
@@ -1169,11 +1169,18 @@ void SetTypedComplexType(nb::object t) {
 
 void SetTypedNdArrayType(nb::object t) {
   typed_ndarray_type = t;
-  auto cache = WeakKeyWeakValueCache::Create(CanonicalizeNumpyArray);
-  RegisterCanonicalizeValueHandler(reinterpret_cast<PyObject*>(&PyArray_Type),
-                                   [cache](nb::handle x) -> nb::object {
-                                     return cache->Call(cache.ptr(), x);
-                                   });
+  auto cache_x32 = WeakKeyWeakValueCache::Create([](nb::handle x) {
+    return CanonicalizeNumpyArray(x, /*enable_x64=*/false);
+  });
+  auto cache_x64 = WeakKeyWeakValueCache::Create([](nb::handle x) {
+    return CanonicalizeNumpyArray(x, /*enable_x64=*/true);
+  });
+  RegisterCanonicalizeValueHandler(
+      reinterpret_cast<PyObject*>(&PyArray_Type),
+      [cache_x32, cache_x64](nb::handle x) -> nb::object {
+        const auto& cache = GetEnableX64() ? cache_x64 : cache_x32;
+        return cache->Call(cache.ptr(), x);
+      });
   RegisterCanonicalizeValueHandler(t.ptr(), IdentityHandler);
   RegisterCanonicalizeValueHandler(NumpyTypes::Get().numpy_generic.ptr(),
                                    CanonicalizeNumpyScalar);
