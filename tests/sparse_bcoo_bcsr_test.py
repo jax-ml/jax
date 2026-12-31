@@ -331,6 +331,53 @@ class BCOOTest(sptu.SparseTestCase):
   @jtu.sample_product(
       [
           dict(shape=shape, n_batch=layout.n_batch, n_dense=layout.n_dense)
+          for shape in [(3,), (3, 4), (3, 3), (3, 4, 2)]
+          for layout in sptu.iter_sparse_layouts(shape)
+      ],
+      in_axes=[(0, None), (None, 0), (0, 0), (1, 0), (2, 1), (None, 1)],
+      batch_size=[1, 2, 3],
+      assume_unique=[True, False],
+  )
+  def test_bcoo_extract_batching_layouts(
+      self, shape, n_batch, n_dense, in_axes, batch_size, assume_unique):
+    # batch_size == shape[0] is included because a misplaced batch axis can then
+    # give wrong values instead of a shape error.
+    nse = 2
+    n_sparse = len(shape) - n_batch - n_dense
+    rng = self.rng()
+    sparse_shape = shape[n_batch:n_batch + n_sparse]
+    indices = jnp.asarray(rng.randint(
+        0, sparse_shape, (batch_size, *shape[:n_batch], nse, n_sparse)))
+    mat = jnp.asarray(rng.randn(batch_size, *shape), dtype='float32')
+
+    args = [x if ax is not None else x[0] for x, ax in zip((indices, mat), in_axes)]
+    extract = partial(sparse_bcoo._bcoo_extract, assume_unique=assume_unique)
+    expected = jnp.stack([
+        extract(*(x if ax is None else x[i] for x, ax in zip(args, in_axes)))
+        for i in range(batch_size)])
+    args = [x if ax is None else jnp.moveaxis(x, 0, ax) for x, ax in zip(args, in_axes)]
+    actual = vmap(extract, in_axes=in_axes)(*args)
+    self.assertArraysEqual(expected, actual)
+
+  @jtu.sample_product(shape=[(3,), (3, 4)], batch_size=[1, 2, 3])
+  def test_bcoo_todense_vmap_of_grad(self, shape, batch_size):
+    rng = self.rng()
+    nse = 2
+    data = jnp.asarray(rng.randn(batch_size, nse), dtype='float32')
+    indices = jnp.asarray(rng.randint(0, shape, (batch_size, nse, len(shape))))
+    weights = jnp.asarray(rng.randn(*shape), dtype='float32')
+
+    def f(data, indices):
+      return (sparse.BCOO((data, indices), shape=shape).todense() * weights).sum()
+
+    # The gradient with respect to each stored value is the weight at its index.
+    expected = weights[tuple(jnp.moveaxis(indices, -1, 0))]
+    actual = vmap(jax.grad(f))(data, indices)
+    self.assertArraysAllClose(expected, actual)
+
+  @jtu.sample_product(
+      [
+          dict(shape=shape, n_batch=layout.n_batch, n_dense=layout.n_dense)
           for shape in [(5,), (5, 8), (8, 5), (3, 4, 5), (3, 4, 3, 2)]
           for layout in sptu.iter_sparse_layouts(shape)
       ],
@@ -1913,6 +1960,54 @@ class BCSRTest(sptu.SparseTestCase):
     self.assertArraysEqual(data, data2)
     args_maker_bcsr_extract = lambda: [indices, indptr, M]
     self._CompileAndCheck(sparse.bcsr_extract, args_maker_bcsr_extract)
+
+  @jtu.sample_product(
+      in_axes=[axes for axes in itertools.product([0, 1, None], repeat=3)
+               if axes != (None, None, None)],
+      batch_size=[1, 2, 3],
+  )
+  def test_bcsr_extract_batching(self, in_axes, batch_size):
+    # batch_size == mat.shape[0] is included because a misplaced batch axis can
+    # then give wrong values instead of a shape error.
+    rng = self.rng()
+    indices = jnp.asarray(rng.randint(0, 4, (batch_size, 5)))
+    indptr = jnp.tile(jnp.array([0, 2, 3, 5]), (batch_size, 1))
+    mat = jnp.asarray(rng.randn(batch_size, 3, 4), dtype='float32')
+
+    args = [x if ax is not None else x[0]
+            for x, ax in zip((indices, indptr, mat), in_axes)]
+    expected = jnp.stack([
+        sparse.bcsr_extract(*(x if ax is None else x[i] for x, ax in zip(args, in_axes)))
+        for i in range(batch_size)])
+    args = [x if ax is None else jnp.moveaxis(x, 0, ax) for x, ax in zip(args, in_axes)]
+    actual = vmap(sparse.bcsr_extract, in_axes=in_axes)(*args)
+    self.assertArraysEqual(expected, actual)
+
+  @jtu.sample_product(
+      [
+          dict(shape=shape, n_batch=layout.n_batch, n_dense=layout.n_dense)
+          for shape in [(3, 4), (3, 3), (3, 4, 2), (3, 3, 3)]
+          for layout in sptu.iter_bcsr_layouts(shape)
+      ],
+      batch_size=[1, 2, 3],
+  )
+  def test_bcsr_todense_vmap_of_grad(self, shape, n_batch, n_dense, batch_size):
+    rng = self.rng()
+    mats = jnp.asarray(rng.randn(batch_size, *shape), dtype='float32')
+    mats = jnp.where(rng.rand(*mats.shape) < 0.5, mats, 0)
+    nse = shape[n_batch] * shape[n_batch + 1]
+    data, indices, indptr = vmap(partial(
+        sparse_bcsr._bcsr_fromdense, nse=nse, n_batch=n_batch, n_dense=n_dense))(mats)
+    weights = jnp.asarray(rng.randn(*shape), dtype='float32')
+
+    def f(data, indices, indptr):
+      mat = sparse.BCSR((data, indices, indptr), shape=shape)
+      return (mat.todense() * weights).sum()
+
+    grad = jax.grad(f)
+    expected = jnp.stack([grad(*args) for args in zip(data, indices, indptr)])
+    actual = vmap(grad)(data, indices, indptr)
+    self.assertArraysAllClose(expected, actual)
 
   @jtu.sample_product(
       props=_generate_batched_dot_general_properties(
