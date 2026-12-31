@@ -4054,6 +4054,38 @@ class ShardMapTest(jtu.JaxTestCase):
 
     _ = f(a, b)  # don't crash
 
+  def test_custom_linear_solve_replicated_const_varying_b(self):
+    # https://github.com/jax-ml/jax/issues/43749
+    mesh = jtu.create_mesh((4,), ('x',))
+    a = jnp.arange(8.0)
+    c = 2.0
+
+    def solve_fn(a, c):
+      return lax.custom_linear_solve(
+          lambda t: c * t, a, lambda mv, r: r / c, lambda mv, r: r / c)
+
+    g = jax.jit(shard_map(solve_fn, mesh=mesh, in_specs=(P('x'), P()),
+                          out_specs=P('x')))
+    self.assertAllClose(g(a, c), solve_fn(a, c))
+    self.assertAllClose(
+        jax.grad(lambda a, c: g(a, c).sum(), argnums=(0, 1))(a, c),
+        jax.grad(lambda a, c: solve_fn(a, c).sum(), argnums=(0, 1))(a, c))
+
+    cg_fn = lambda a, c: jax.scipy.sparse.linalg.cg(lambda u: c * u, a)[0]
+    g_cg = jax.jit(shard_map(cg_fn, mesh=mesh, in_specs=(P('x'), P()),
+                             out_specs=P('x')))
+    self.assertAllClose(g_cg(a, c), cg_fn(a, c))
+    self.assertAllClose(
+        jax.grad(lambda c: g_cg(a, c).sum())(c),
+        jax.grad(lambda c: cg_fn(a, c).sum())(c))
+
+    # Varying solve output with replicated b must not be typed as replicated.
+    fwd = lambda b, x0: lax.custom_linear_solve(
+        lambda t: t, b, lambda mv, r: r + x0)
+    with self.assertRaisesRegex(ValueError, 'require replication'):
+      jax.jit(shard_map(fwd, mesh=mesh, in_specs=(P(), P('x')),
+                        out_specs=P()))(jnp.arange(2.0), a)
+
   def test_temporary_error_suppression_flag(self):
     mesh = jtu.create_mesh((2,), ('i',))
 
