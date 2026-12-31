@@ -3540,6 +3540,46 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(r, x)
     self.assertArraysEqual(rv, expected_v)
 
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_partition_jaxpr_rewrites_vma_collectives(self, mesh):
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
+
+    @jax.shard_map(out_specs=(P(None), P(None, reduced={'x'}), P(None)))
+    def f(a):
+      return (lax.all_gather(a, 'x', tiled=True, to='invarying'),
+              lax.all_gather(a, 'x', tiled=True, to='reduced'),
+              lax.psum(a, 'x'))
+
+    jaxpr = pxla.partition_jaxpr(jax.make_jaxpr(f)(x))
+    e0, e1, e2 = jaxpr.eqns[0].params['jaxpr'].eqns
+    self.assertEqual((e0.primitive.name, e1.primitive.name, e2.primitive.name),
+                     ('all_gather', 'all_gather', 'psum'))
+    inv, red, s = jax.jit(f)(x)
+    self.assertArraysEqual(inv, x)
+    self.assertArraysEqual(red, x)
+    self.assertArraysEqual(s, np.array([2., 4.], dtype=np.float32))
+
+  @jtu.with_explicit_mesh((2, 2), ('m', 'e'))
+  def test_partition_jaxpr_rewrites_vma_collectives_partial_manual(self, mesh):
+    x = jax.device_put(np.arange(8, dtype=np.float32).reshape(4, 2), P('m', 'e'))
+
+    @jax.shard_map(
+        out_specs=(P(None, None), P(None, None, reduced={'m'}), P(None, None)),
+        axis_names=frozenset({'m'}))
+    def f(a):
+      return (lax.all_gather(a, 'm', tiled=True, to='invarying'),
+              lax.all_gather(a, 'm', tiled=True, to='reduced'),
+              lax.psum(a, 'm'))
+
+    jaxpr_str = str(pxla.partition_jaxpr(jax.make_jaxpr(f)(x)))
+    self.assertNotIn('all_gather_invariant', jaxpr_str)
+    self.assertNotIn('all_gather_reduced', jaxpr_str)
+    self.assertNotIn('psum_invariant', jaxpr_str)
+    inv, red, s = jax.jit(f)(x)
+    self.assertArraysEqual(inv, x)
+    self.assertArraysEqual(red, x)
+    self.assertArraysEqual(s, np.array([[4., 6.], [8., 10.]], dtype=np.float32))
+
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_result_info_and_xla_metadata_isolation(self, mesh):
     x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))

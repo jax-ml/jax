@@ -2158,12 +2158,19 @@ def _all_gather_invariant_lowering(
 
 mlir.register_lowering(
     all_gather_invariant_p, _all_gather_invariant_lowering)
-core.collective_rules[all_gather_invariant_p] = (
-    _all_gather_collective_rule)
 for p in ("cuda", "rocm", "tpu"):
   mlir.register_lowering(all_gather_invariant_p,
                          partial(_all_gather_invariant_lowering, platform=p),
                          platform=p)
+
+def _all_gather_ir_partition_rule(x, *, all_gather_dimension, axis_name,
+                                  axis_size, tiled):
+  return all_gather_p.bind(
+      x, all_gather_dimension=all_gather_dimension, axis_name=axis_name,
+      axis_index_groups=None, axis_size=axis_size, tiled=tiled)
+
+core.decompose_partition_rules[all_gather_invariant_p] = mlir.partition_fun(
+    _all_gather_ir_partition_rule, multiple_results=False)
 
 def _all_gather_invariant_transpose_rule(
     cts, x, *, all_gather_dimension, axis_name, axis_size, tiled):
@@ -2632,10 +2639,11 @@ psum_invariant_p.def_effectful_abstract_eval(
 def _psum_invariant_lowering_rule(ctx, arg, *, axes):
   return _all_reduce_lowering(lax.add_p, lax.reduce_sum, ctx, arg, axes=axes,
                               axis_index_groups=None)
-mlir.register_lowering(
-    psum_invariant_p, _psum_invariant_lowering_rule)
-core.collective_rules[psum_invariant_p] = (
-    _local_manual_collective_rule)
+mlir.register_lowering(psum_invariant_p, _psum_invariant_lowering_rule)
+
+core.decompose_partition_rules[psum_invariant_p] = mlir.partition_fun(
+    lambda x, *, axes: psum_p.bind(x, axes=axes, axis_index_groups=None),
+    multiple_results=False)
 
 def _psum_invariant_batching_rule(axis_data, vals_in, dims_in, axes):
   return _batched_reduction_collective(
@@ -2764,8 +2772,9 @@ def _all_gather_reduced_lowering(
 
 mlir.register_lowering(
     all_gather_reduced_p, _all_gather_reduced_lowering)
-core.collective_rules[all_gather_reduced_p] = (
-    _all_gather_collective_rule)
+core.decompose_partition_rules[all_gather_reduced_p] = mlir.partition_fun(
+    _all_gather_ir_partition_rule, multiple_results=False)
+
 for p in ("cuda", "rocm", "tpu"):
   mlir.register_lowering(all_gather_reduced_p,
                          partial(_all_gather_reduced_lowering, platform=p),
