@@ -153,6 +153,14 @@ class StaxTest(jtu.JaxTestCase):
     init_fun, apply_fun = stax.Dropout(0.9)
     _CheckShapeAgreement(self, init_fun, apply_fun, input_shape)
 
+  def testDropoutTestMode(self):
+    _, apply_fun = stax.Dropout(0.5, mode='test')
+    inputs = np.ones((3, 4), dtype=np.float32)
+    self.assertArraysEqual(apply_fun((), inputs), inputs)
+    _, bad_apply_fun = stax.Dropout(0.5, mode='invalid')
+    with self.assertRaisesRegex(ValueError, "either `'train'` or `'test'`"):
+      bad_apply_fun((), inputs)
+
   @jtu.sample_product(input_shape=[(3, 4), (2, 5, 6, 1)])
   def testFanInSum(self, input_shape):
     init_fun, apply_fun = stax.FanInSum
