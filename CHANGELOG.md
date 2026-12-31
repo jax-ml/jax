@@ -123,6 +123,12 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     will raise a `TypeError` in a future release ({jax-issue}`#42951`,
     {jax-issue}`#43455`).
 
+* Breaking changes
+  * Fixed a numerical issue in the gradients produced by `jax.remat`. This may
+    cause ``f(x) != jax.value_and_grad(f)(x)[0]`` (due to numerical differences)
+    for more functions f than previously. See
+    https://github.com/google/jax/pull/22244 for more information.
+
 * Changes
   * Bumped the pinned `libtpu` dependency for `jax[tpu]` from `0.0.53.*` to
     `0.0.55.*`.
