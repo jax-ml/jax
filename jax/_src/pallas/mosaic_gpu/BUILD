@@ -17,7 +17,7 @@
 load(
     "//jaxlib:jax.bzl",
     "py_deps",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -27,7 +27,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "mosaic_gpu",
     srcs = ["__init__.py"],
     deps = [
@@ -37,7 +37,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
     deps = [
@@ -55,7 +55,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "lowering",
     srcs = ["lowering.py"],
     deps = [
@@ -67,7 +67,6 @@ pytype_strict_library(
         "//jax/_src:core",
         "//jax/_src:custom_derivatives",
         "//jax/_src:debugging",
-        "//jax/_src:deprecations",
         "//jax/_src:dtypes",
         "//jax/_src:flattree",
         "//jax/_src:lax",
@@ -83,11 +82,11 @@ pytype_strict_library(
         "//jax/_src/lib",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "core",
     srcs = ["core.py"],
     tags = [
@@ -100,7 +99,6 @@ pytype_strict_library(
         "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:custom_batching",
-        "//jax/_src:deprecations",
         "//jax/_src:dtypes",
         "//jax/_src:effects",
         "//jax/_src:frozen_dict",
@@ -116,7 +114,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "layout_rules",
     srcs = ["layout_rules.py"],
     deps = [
@@ -133,7 +131,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "primitives",
     srcs = ["primitives.py"],
     deps = [
@@ -142,6 +140,7 @@ pytype_strict_library(
         "//jax",
         "//jax/_src:api",
         "//jax/_src:batching",
+        "//jax/_src:config",
         "//jax/_src:core",
         "//jax/_src:debugging",
         "//jax/_src:deprecations",
@@ -159,7 +158,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pipeline",
     srcs = ["pipeline.py"],
     deps = [
@@ -173,11 +172,11 @@ pytype_strict_library(
         "//jax/_src:util",
         "//jax/_src/pallas",
         "//jax/experimental:mosaic_gpu",
-        "//jax/experimental:pallas",
+        "//jax/pallas",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "helpers",
     srcs = ["helpers.py"],
     deps = [
@@ -195,7 +194,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "torch",
     srcs = ["torch.py"],
     deps = [
@@ -207,7 +206,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "pallas_call",
     srcs = ["pallas_call.py"],
     deps = [

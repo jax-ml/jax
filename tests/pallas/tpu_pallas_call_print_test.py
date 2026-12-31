@@ -15,14 +15,14 @@
 """Test TPU-specific extensions to pallas print call."""
 
 import functools
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
 import re
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import test_util as jtu
 from jax._src.pallas import pallas_test_util as ptu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 

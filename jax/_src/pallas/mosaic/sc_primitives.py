@@ -28,7 +28,6 @@ from jax._src import effects
 from jax._src import flattree as ft
 from jax._src.api_util import check_no_transformed_refs_args
 from jax._src.interpreters import partial_eval as pe
-from jax._src.lib import ifrt_version
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import arith
 from jax._src.lib.mlir.dialects import scf
@@ -298,21 +297,27 @@ def _gather_lowering_rule(
 ):
   ref, transforms, indices, mask = tree.unflatten(flat_args)
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
-  if ref_aval.memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  tref_aval = state_types.transform_type(transforms, ref_aval)
+  assert isinstance(tref_aval, state_types.AbstractRef)
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
-        f"Gather only supports loading from VMEM, got {ref_aval.memory_space}"
+        f"Gather only supports loading from VMEM, got {memory_space}"
     )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
     ref, _ = tc_lowering._transform_ref(
-        ref, ref_aval, ref_block_shape, transforms
+        ref,
+        ref_aval,
+        ref_block_shape,
+        transforms,
+        kernel_type=ctx.lowering_context.kernel_type,
     )
   [out_aval] = ctx.avals_out
   vec_type = ir.VectorType.get(
-      out_aval.shape, sc_lowering._dtype_to_ir_type(ref_aval.dtype)
+      out_aval.shape, sc_lowering._dtype_to_ir_type(tref_aval.dtype)
   )
   return tpu.vector_load_idx(vec_type, ref, indices, mask=mask)
 
@@ -378,26 +383,23 @@ def _scatter_lowering_rule(
 ):
   ref, transforms, indices, x, mask = jax.tree.unflatten(tree, flat_args)
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
-  if isinstance(ref_aval.memory_space, pallas_core.CoreMemorySpace):
-    if not isinstance(ref_aval.memory_space.mesh, sc_core.VectorSubcoreMesh):
-      raise ValueError(
-          "Scatter only supports VectorSubcoreMesh, got"
-          f" {type(ref_aval.memory_space.mesh)}"
-      )
-    memory_space = ref_aval.memory_space.memory_space
-  else:
-    memory_space = ref_aval.memory_space
-  if memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
+  tref_aval = state_types.transform_type(transforms, ref_aval)
+  assert isinstance(tref_aval, state_types.AbstractRef)
+  memory_space = tpu_core.memory_space_to_tpu_memory_space(
+      tref_aval.memory_space, ctx.lowering_context.kernel_type
+  )
+  if memory_space is not tpu_core.MemorySpace.VMEM:
     raise ValueError(
         f"Scatter only supports storing to VMEM, got {memory_space}"
     )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
     ref, _ = tc_lowering._transform_ref(
-        ref, ref_aval, ref_block_shape, transforms
+        ref,
+        ref_aval,
+        ref_block_shape,
+        transforms,
+        kernel_type=ctx.lowering_context.kernel_type,
     )
   tpu.vector_store_idx(x, ref, indices, mask=mask, add=add)
   return ()
@@ -458,61 +460,6 @@ def addupdate_scatter(
   _ = scatter_p.bind(*flat_args, tree=tree, add=True)
 
 
-bitcast_p = jax_core.Primitive("bitcast")
-
-
-@bitcast_p.def_abstract_eval
-def _bitcast_abstract_eval(x, dtype):
-  old_bitwidth = dtypes.itemsize_bits(x.dtype)
-  new_bitwidth = dtypes.itemsize_bits(dtype)
-  if old_bitwidth == new_bitwidth:
-    return jax_core.ShapedArray(x.shape, dtype)
-  if x.ndim == 0:
-    raise ValueError(
-        "Cannot bitcast a ()-shaped array to a dtype with a different bitwidth:"
-        f" {old_bitwidth=} vs {new_bitwidth=}"
-    )
-  new_last_dim, rem = divmod(x.shape[-1] * old_bitwidth, new_bitwidth)
-  if rem:
-    raise ValueError(
-        f"Cannot bitcast from {x.dtype} ({old_bitwidth} bits) to"
-        f" {dtype} ({new_bitwidth} bits), because {x.shape[-1]=} *"
-        f" {old_bitwidth} is not divisible by {new_bitwidth}"
-    )
-  return jax_core.ShapedArray((*x.shape[:-1], new_last_dim), dtype)
-
-
-@sc_lowering.register_lowering_rule(bitcast_p)
-def _bitcast_lowering_rule(ctx: sc_lowering.LoweringRuleContext, x, *, dtype):
-  del dtype  # Unused.
-  [out_aval] = ctx.avals_out
-  out_type = ctx.aval_to_ir_type(out_aval)
-  return vector.bitcast(out_type, x)
-
-
-def bitcast(x: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
-  """Bitcasts an array to a different dtype.
-
-  Unlike ``lax.bitcast_convert_type``, this function returns an array of the
-  same rank as the input. The minormost dimension is expanded/shrunk to
-  account for the difference in the element bitwidth.
-
-  When the target dtype has a different bitwidth, the size of the minormost
-  dimension in bits (``x.shape[-1] * old_bitwidth``) must be divisible by the
-  target bitwidth.
-
-  Args:
-    x: The array to bitcast.
-    dtype: The target dtype.
-
-  Returns:
-    The bitcast array.
-  """
-  if x.dtype == dtype:
-    return x
-  return bitcast_p.bind(x, dtype=jnp.dtype(dtype))
-
-
 class MemoryEffect(jax_core.Effect):
   pass
 
@@ -541,7 +488,7 @@ def subcore_barrier():
   """Blocks until all subcores on the same core reach this instruction.
 
   The barrier must be used with
-  :class:`jax.experimental.pallas.tpu_sc.VectorSubcoreMesh`.
+  :class:`jax.pallas.tpu_sc.VectorSubcoreMesh`.
   """
   barrier_p.bind()
 
@@ -651,20 +598,12 @@ def _masked_cumop_lowering_rule(ctx: sc_lowering.LoweringRuleContext, x, mask,
     x = arith.xori(x, sign_bit_vec)
     tpu_reduction_kind = "maxui" if tpu_reduction_kind == "maxsi" else "minui"
 
-  if ifrt_version < 76:
-    # Switch to the old enum names
-    match tpu_reduction_kind:
-      case "maxf" | "maxui":
-        tpu_reduction_kind = "max"
-      case "minf" | "minui":
-        tpu_reduction_kind = "min"
-
   result = tpu.scan(
       x.type,
       x,
       ir.Attribute.parse(f"#tpu.reduction_kind<{tpu_reduction_kind}>"),
       mask=mask,
-      dimension=x.type.rank - 1,  # pyrefly: ignore[unexpected-keyword]
+      dimension=x.type.rank - 1,
   )
   if sign_bit_vec is not None:  # Flip the sign bit back
     return arith.xori(result, sign_bit_vec)
@@ -762,7 +701,7 @@ def _cumsum_lowering_rule(ctx: sc_lowering.LoweringRuleContext, x, axis,
       x,
       ir.Attribute.parse("#tpu.reduction_kind<sum>"),
       mask=c1v,
-      dimension=x.type.rank - 1,  # pyrefly: ignore[unexpected-keyword]
+      dimension=x.type.rank - 1,
   )
 
 
@@ -1148,6 +1087,7 @@ def _pack_lowering_rule(
       [a, b],
       [0, 1],
       _format_to_ir_attribute(format),
+      unsigned_integers=jnp.issubdtype(out_aval.dtype, jnp.unsignedinteger),
   )
 
 
@@ -1236,11 +1176,18 @@ def _unpack_lowering_rule(
         "plsc.unpack is not supported with needs_layout_passes=True. Use"
         " jax.lax.convert_element_type or jax.Array.astype instead."
     )
+  [in_aval] = ctx.avals_in
   out_aval, _ = ctx.avals_out
   out_type = ctx.aval_to_ir_type(out_aval)
+  ir_format = _format_to_ir_attribute(format)
+  is_unsigned = jnp.issubdtype(in_aval.dtype, jnp.unsignedinteger)
   return (
-      tpu.unpack_subelements(out_type, ab, 0, _format_to_ir_attribute(format)),
-      tpu.unpack_subelements(out_type, ab, 1, _format_to_ir_attribute(format)),
+      tpu.unpack_subelements(
+          out_type, ab, 0, ir_format, unsigned_integers=is_unsigned
+      ),
+      tpu.unpack_subelements(
+          out_type, ab, 1, ir_format, unsigned_integers=is_unsigned
+      ),
   )
 
 
@@ -1299,15 +1246,23 @@ def _mask_all_reduce_lowering_rule(
     ctx: sc_lowering.LoweringRuleContext, x, *, reduce, kind: str
 ):
   [out_aval] = ctx.avals_out
-  return tpu.all_reduce(
-      ir.VectorType.get(
-          out_aval.shape,
-          ir.IntegerType.get_signless(32),
-      ),
-      x,
-      0,
-      ir.Attribute.parse(f"#tpu.reduction_kind<{kind}>"),
-  )
+  i32 = ir.IntegerType.get_signless(32)
+  out_type = ir.VectorType.get(out_aval.shape, i32)
+  kind_attr = ir.Attribute.parse(f"#tpu.reduction_kind<{kind}>")
+  # tpu.all_reduce only supports single-vreg 1D masks without layout passes.
+  if kind == "find_first_set" and ctx.lowering_context.needs_layout_passes:
+    if not ctx.forward_compatible and ctx.lowering_context.backend is not None:
+      res = tpu.reduce_index(ir.VectorType.get((1,), i32), x, 0, kind_attr)
+    else:
+      # Reshape to 2D because Mosaic IR serialization versions < 20 drop the
+      # reduced axis, which would yield a 0D vector.
+      [x_aval] = ctx.avals_in
+      i1 = ir.IntegerType.get_signless(1)
+      x_2d = vector.shape_cast(ir.VectorType.get((1, *x_aval.shape), i1), x)
+      res = tpu.reduce_index(ir.VectorType.get((1, 1), i32), x_2d, 1, kind_attr)
+      res = vector.shape_cast(ir.VectorType.get((1,), i32), res)
+    return vector.broadcast(out_type, res)
+  return tpu.all_reduce(out_type, x, 0, kind_attr)
 
 
 all_reduce_population_count_p = jax_core.Primitive(
@@ -1433,3 +1388,17 @@ def fetch_and_add(
           f" indexer, but got {transforms}"
       )
   return fetch_and_add_p.bind(x_ref, value, *indices, subcore_id)
+
+
+def slice_subcore_vmem_from_shared(
+    ref: jax.Ref | state_types.TransformedRef,
+) -> state_types.TransformedRef:
+  """Slices the current vector subcore's local VMEM from a VMEM_SHARED ref."""
+  ref, transforms = state_primitives.get_ref_and_transforms(
+      ref, None, "slice_subcore_vmem_from_shared"
+  )
+  tref = state_types.TransformedRef(
+      ref, (*transforms, sc_core.SharedMemRefSliceTransform())
+  )
+  _ = tref.type  # Runs validation.
+  return tref

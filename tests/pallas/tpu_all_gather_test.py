@@ -17,14 +17,14 @@ from __future__ import annotations
 
 from absl.testing import absltest
 import jax
+from jax import pallas as pl
 from jax import random
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax.experimental import mesh_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu import all_gather
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 import hypothesis as hp
@@ -74,9 +74,11 @@ class AllGatherTest(htu.HypothesisShardedTestCase):
   def setUp(self):
     if not jtu.test_device_matches(["tpu"]):
       self.skipTest("Need TPU devices")
-    if not jtu.is_device_tpu(version=5, variant="e"):
+    if not jtu.is_device_tpu(
+        version=5, variant="e"
+    ) and not jtu.is_device_tpu_at_least(6):
       # TODO(sharadmv,apaszke): expand support to more versions
-      self.skipTest("Currently only supported on TPU v5e")
+      self.skipTest("Currently only supported on TPU v5e and v6+")
 
     super().setUp()
 

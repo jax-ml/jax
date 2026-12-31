@@ -38,7 +38,7 @@ from jax._src.lax import slicing as lax_slicing
 from jax._src.typing import Array, ArrayLike, DType, DTypeLike
 from jax._src.sharding_impls import (canonicalize_sharding, NamedSharding,
                                      PartitionSpec as P)
-from jax._src.pjit import auto_axes
+from jax._src.pjit import reshard
 from jax._src.util import canonicalize_axis, canonicalize_axis_tuple, maybe_named_axis, set_module
 from jax._src.numpy import indexing
 
@@ -106,7 +106,9 @@ def _reduction(a: ArrayLike, name: str, op: ReductionOp, init_val: ArrayLike,
                keepdims: bool = False, initial: ArrayLike | None = None,
                where_: ArrayLike | None = None,
                parallel_reduce: Callable[..., Array] | None = None,
-               promote_integers: bool = False) -> Array:
+               promote_integers: bool = False,
+               out_sharding: NamedSharding | P | None = None,
+               reduction_order: Any = None) -> Array:
   bool_op = bool_op or op
   # Note: we must accept out=None as an argument, because numpy reductions delegate to
   # object methods. For example `np.sum(x)` will call `x.sum()` if the `sum()` method
@@ -116,6 +118,7 @@ def _reduction(a: ArrayLike, name: str, op: ReductionOp, init_val: ArrayLike,
   a = ensure_arraylike(name, a)
   where_ = check_where(name, where_)
   axis = core.concrete_or_error(None, axis, f"axis argument to jnp.{name}().")
+  out_s = canonicalize_sharding(out_sharding, f"jnp.{name}")
 
   if initial is None and not has_identity and where_ is not None:
     raise ValueError(f"reduction operation {name} does not have an identity, so to use a "
@@ -148,12 +151,31 @@ def _reduction(a: ArrayLike, name: str, op: ReductionOp, init_val: ArrayLike,
   init_val = _reduction_init_val(a, init_val)
   if where_ is not None:
     a = _where(where_, a, init_val)
+  # `out_sharding` specifies the final output sharding; `lax.reduce*` drops
+  # `pos_dims` before `lax.expand_dims` re-inserts size-1 `None` dims below.
+  red_out_s = out_s
+  if out_s is not None and keepdims:
+    parts = out_s.spec.partitions
+    if builtins.any(d < len(parts) and parts[d] is not None for d in pos_dims):
+      raise core.ShardingTypeError(
+          f"jnp.{name} with keepdims=True cannot shard reduced axes;"
+          f" got {out_s}.")
+    red_out_s = out_s.update(
+        spec=out_s.spec.update(partitions=lax.tuple_delete(parts, pos_dims)))
   if pos_dims is not dims:
-    if parallel_reduce is None:
+    if (parallel_reduce is None or reduction_order is not None
+        or red_out_s is not None):
       raise NotImplementedError(f"Named reductions not implemented for jnp.{name}()")
     result = parallel_reduce(a, dims)
+  elif reduction_order is not None or (
+      red_out_s is not None and name in ("sum", "max")
+      and (name == "max" or computation_dtype != np.bool_)
+  ):
+    fn = lax.reduce_sum if name == "sum" else lax.reduce_max
+    result = fn(
+        a, dims, out_sharding=red_out_s, reduction_order=reduction_order)
   else:
-    result = lax.reduce(a, init_val, op, dims)
+    result = lax.reduce(a, init_val, op, dims, out_sharding=red_out_s)
   if initial is not None:
     initial_arr = lax.convert_element_type(initial, lax.asarray(a).dtype)
     if initial_arr.shape != ():
@@ -204,7 +226,8 @@ def _reduction_init_val(a: Array, init_val: Any) -> np.ndarray:
 
 def _cast_to_bool(operand: Array) -> Array:
   if dtypes.issubdtype(operand.dtype, np.complexfloating):
-    operand = operand.real
+    # convert_element_type(complex, bool) discards the imaginary part.
+    return lax.ne(operand, lax._const(operand, 0))
   return lax.convert_element_type(operand, np.bool_)
 
 def _cast_to_numeric(operand: Array) -> Array:
@@ -215,7 +238,7 @@ def _require_integer(arr: Array) -> Array:
     raise ValueError(f"integer argument required; got dtype={arr.dtype}")
   return arr
 
-def _ensure_optional_axes(x: Axis) -> Axis:
+def _ensure_optional_axes(name: str, x: Axis) -> Axis:
   def force(x):
     if x is None:
       return None
@@ -224,25 +247,34 @@ def _ensure_optional_axes(x: Axis) -> Axis:
     except TypeError:
       return tuple(i if isinstance(i, str) else operator.index(i) for i in x)
   return core.concrete_or_error(
-    force, x, "The axis argument must be known statically.")
+    force, x, f"The axis argument to {name}() must be known statically.")
 
 
-@api.jit(static_argnames=('axis', 'dtype', 'keepdims', 'promote_integers'), inline=api.Inline.JAX_EARLY)
+@api.jit(
+    static_argnames=(
+        'axis', 'dtype', 'keepdims', 'promote_integers', 'out_sharding',
+        'reduction_order'),
+    inline=api.Inline.JAX_EARLY)
 def _reduce_sum(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
                 out: None = None, keepdims: bool = False,
                 initial: ArrayLike | None = None, where: ArrayLike | None = None,
-                promote_integers: bool = True) -> Array:
-  return _reduction(a, "sum", lax.add, 0, preproc=_cast_to_numeric,
-                    bool_op=lax.bitwise_or, upcast_f16_for_computation=(dtype is None),
-                    axis=axis, dtype=dtype, out=out, keepdims=keepdims,
-                    initial=initial, where_=where, parallel_reduce=lax_parallel.psum,
-                    promote_integers=promote_integers)
+                promote_integers: bool = True,
+                out_sharding: NamedSharding | P | None = None,
+                reduction_order: Any = None) -> Array:
+  return _reduction(
+      a, "sum", lax.add, 0, preproc=_cast_to_numeric, bool_op=lax.bitwise_or,
+      upcast_f16_for_computation=(dtype is None), axis=axis, dtype=dtype,
+      out=out, keepdims=keepdims, initial=initial, where_=where,
+      parallel_reduce=lax_parallel.psum, promote_integers=promote_integers,
+      out_sharding=out_sharding, reduction_order=reduction_order)
 
 
 @export
 def sum(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
         out: None = None, keepdims: bool = False, initial: ArrayLike | None = None,
-        where: ArrayLike | None = None, promote_integers: bool = True) -> Array:
+        where: ArrayLike | None = None, promote_integers: bool = True,
+        *, out_sharding: NamedSharding | P | None = None,
+        reduction_order: Any = None) -> Array:
   r"""Sum of the elements of the array over a given axis.
 
   JAX implementation of :func:`numpy.sum`.
@@ -309,9 +341,11 @@ def sum(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
     >>> jnp.sum(x, axis=0, keepdims=True, where=where)
     Array([[0, 0, 0, 0]], dtype=int32)
   """
-  return _reduce_sum(a, axis=_ensure_optional_axes(axis), dtype=dtype, out=out,
-                     keepdims=keepdims, initial=initial, where=where,
-                     promote_integers=promote_integers)
+  return _reduce_sum(
+      a, axis=_ensure_optional_axes("jnp.sum", axis), dtype=dtype, out=out,
+      keepdims=keepdims, initial=initial, where=where,
+      promote_integers=promote_integers, out_sharding=out_sharding,
+      reduction_order=reduction_order)
 
 
 @api.jit(static_argnames=('axis', 'dtype', 'keepdims', 'promote_integers'), inline=api.Inline.JAX_EARLY)
@@ -396,24 +430,32 @@ def prod(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
            [1],
            [1]], dtype=int32)
   """
-  return _reduce_prod(a, axis=_ensure_optional_axes(axis), dtype=dtype,
-                      out=out, keepdims=keepdims, initial=initial, where=where,
-                      promote_integers=promote_integers)
+  return _reduce_prod(a, axis=_ensure_optional_axes("jnp.prod", axis),
+                      dtype=dtype, out=out, keepdims=keepdims, initial=initial,
+                      where=where, promote_integers=promote_integers)
 
 
-@api.jit(static_argnames=('axis', 'keepdims'), inline=api.Inline.JAX_EARLY)
+@api.jit(
+    static_argnames=('axis', 'keepdims', 'out_sharding', 'reduction_order'),
+    inline=api.Inline.JAX_EARLY)
 def _reduce_max(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
                 out: None = None, keepdims: bool = False,
-                initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
-  return _reduction(a, "max", lax.max, -np.inf, has_identity=False,
-                    axis=axis, dtype=dtype, out=out, keepdims=keepdims,
-                    initial=initial, where_=where, parallel_reduce=lax_parallel.pmax)
+                initial: ArrayLike | None = None, where: ArrayLike | None = None,
+                out_sharding: NamedSharding | P | None = None,
+                reduction_order: Any = None) -> Array:
+  return _reduction(
+      a, "max", lax.max, -np.inf, has_identity=False, axis=axis, dtype=dtype,
+      out=out, keepdims=keepdims, initial=initial, where_=where,
+      parallel_reduce=lax_parallel.pmax, out_sharding=out_sharding,
+      reduction_order=reduction_order)
 
 
 @export
 def max(a: ArrayLike, axis: Axis = None, out: None = None,
         keepdims: bool = False, initial: ArrayLike | None = None,
-        where: ArrayLike | None = None) -> Array:
+        where: ArrayLike | None = None, *,
+        out_sharding: NamedSharding | P | None = None,
+        reduction_order: Any = None) -> Array:
   r"""Return the maximum of the array elements along a given axis.
 
   JAX implementation of :func:`numpy.max`.
@@ -481,8 +523,11 @@ def max(a: ArrayLike, axis: Axis = None, out: None = None,
     >>> jnp.max(x, axis=0, keepdims=True, initial=0, where=where)
     Array([[0, 0, 0, 0]], dtype=int32)
   """
-  return _reduce_max(a, axis=_ensure_optional_axes(axis), out=out,
-                     keepdims=keepdims, initial=initial, where=where)
+  return _reduce_max(
+      a, axis=_ensure_optional_axes("jnp.max", axis), out=out,
+      keepdims=keepdims, initial=initial, where=where,
+      out_sharding=out_sharding,
+      reduction_order=reduction_order)
 
 @api.jit(static_argnames=('axis', 'keepdims', 'dtype'), inline=api.Inline.JAX_EARLY)
 def _reduce_min(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
@@ -563,7 +608,7 @@ def min(a: ArrayLike, axis: Axis = None, out: None = None,
     >>> jnp.min(x, axis=0, keepdims=True, initial=0, where=where)
     Array([[0, 0, 0, 0]], dtype=int32)
   """
-  return _reduce_min(a, axis=_ensure_optional_axes(axis), out=out,
+  return _reduce_min(a, axis=_ensure_optional_axes("jnp.min", axis), out=out,
                      keepdims=keepdims, initial=initial, where=where)
 
 def _minmax_op(
@@ -681,9 +726,9 @@ def minmax(a: ArrayLike, axis: Axis = None, out: None = None,
     init_min, init_max = initial
   else:
     init_min = init_max = initial
-  return _reduce_minmax(a, axis=_ensure_optional_axes(axis), out=out,
-                        keepdims=keepdims, init_min=init_min, init_max=init_max,
-                        where=where)
+  return _reduce_minmax(a, axis=_ensure_optional_axes("jnp.minmax", axis),
+                        out=out, keepdims=keepdims, init_min=init_min,
+                        init_max=init_max, where=where)
 
 
 @api.jit(static_argnames=('axis', 'keepdims'), inline=api.Inline.JAX_EARLY)
@@ -740,7 +785,7 @@ def all(a: ArrayLike, axis: Axis = None, out: None = None,
     >>> jnp.all(x, axis=0, keepdims=True, where=where)
     Array([[ True,  True, False, False]], dtype=bool)
   """
-  return _reduce_all(a, axis=_ensure_optional_axes(axis), out=out,
+  return _reduce_all(a, axis=_ensure_optional_axes("jnp.all", axis), out=out,
                      keepdims=keepdims, where=where)
 
 @api.jit(static_argnames=('axis', 'keepdims'), inline=api.Inline.JAX_EARLY)
@@ -797,7 +842,7 @@ def any(a: ArrayLike, axis: Axis = None, out: None = None,
     >>> jnp.any(x, axis=0, keepdims=True, where=where)
     Array([[ True, False,  True, False]], dtype=bool)
   """
-  return _reduce_any(a, axis=_ensure_optional_axes(axis), out=out,
+  return _reduce_any(a, axis=_ensure_optional_axes("jnp.any", axis), out=out,
                      keepdims=keepdims, where=where)
 
 
@@ -808,7 +853,7 @@ def _reduce_bitwise_and(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None
   arr = lax.asarray(a)
   init_val = np.array(-1).astype(dtype or arr.dtype)
   return _reduction(arr, name="reduce_bitwise_and", op=lax.bitwise_and, init_val=init_val, preproc=_require_integer,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.bitwise_and.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -817,7 +862,7 @@ def _reduce_bitwise_or(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None 
                         out: None = None, keepdims: bool = False,
                         initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
   return _reduction(a, name="reduce_bitwise_or", op=lax.bitwise_or, init_val=0, preproc=_require_integer,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.bitwise_or.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -826,7 +871,7 @@ def _reduce_bitwise_xor(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None
                         out: None = None, keepdims: bool = False,
                         initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
   return _reduction(a, name="reduce_bitwise_xor", op=lax.bitwise_xor, init_val=0, preproc=_require_integer,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.bitwise_xor.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -835,7 +880,7 @@ def _reduce_logical_and(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None
                         out: None = None, keepdims: bool = False,
                         initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
   return _reduction(a, name="reduce_logical_and", op=lax.bitwise_and, init_val=True, preproc=_cast_to_bool,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.logical_and.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -844,7 +889,7 @@ def _reduce_logical_or(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None 
                        out: None = None, keepdims: bool = False,
                        initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
   return _reduction(a, name="reduce_logical_or", op=lax.bitwise_or, init_val=False, preproc=_cast_to_bool,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.logical_or.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -853,7 +898,7 @@ def _reduce_logical_xor(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None
                         out: None = None, keepdims: bool = False,
                         initial: ArrayLike | None = None, where: ArrayLike | None = None) -> Array:
   return _reduction(a, name="reduce_logical_xor", op=lax.bitwise_xor, init_val=False, preproc=_cast_to_bool,
-                    axis=_ensure_optional_axes(axis), dtype=dtype, out=out, keepdims=keepdims,
+                    axis=_ensure_optional_axes("jnp.logical_xor.reduce", axis), dtype=dtype, out=out, keepdims=keepdims,
                     initial=initial, where_=where)
 
 
@@ -989,7 +1034,7 @@ def mean(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
            [2.5],
            [6. ]], dtype=float32)
   """
-  return _mean(a, _ensure_optional_axes(axis), dtype, out, keepdims,
+  return _mean(a, _ensure_optional_axes("jnp.mean", axis), dtype, out, keepdims,
                where=where, upcast_f16_for_computation=(dtype is None))
 
 def _count(
@@ -1113,7 +1158,8 @@ def average(a: ArrayLike, axis: Axis = None, weights: ArrayLike | None = None,
     >>> jnp.average(x, weights=weights, axis=1)
     Array([5.5, 4.5], dtype=float32)
   """
-  return _average(a, _ensure_optional_axes(axis), weights, returned, keepdims)
+  return _average(a, _ensure_optional_axes("jnp.average", axis), weights,
+                  returned, keepdims)
 
 @api.jit(static_argnames=('axis', 'returned', 'keepdims'), inline=api.Inline.JAX_EARLY)
 def _average(a: ArrayLike, axis: Axis = None, weights: ArrayLike | None = None,
@@ -1240,7 +1286,7 @@ def var(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
   elif not isinstance(ddof, int) or ddof != 0:
     raise ValueError("ddof and correction can't be provided simultaneously.")
   a = ensure_arraylike("var", a)
-  return _var(a, axis=_ensure_optional_axes(axis), dtype=dtype, out=out, correction=correction, keepdims=keepdims,
+  return _var(a, axis=_ensure_optional_axes("jnp.var", axis), dtype=dtype, out=out, correction=correction, keepdims=keepdims,
               where=where, a_mean=mean)
 
 @api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
@@ -1388,7 +1434,7 @@ def std(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None,
   elif not isinstance(ddof, int) or ddof != 0:
     raise ValueError("ddof and correction can't be provided simultaneously.")
   a = ensure_arraylike("std", a)
-  return _std(a, axis=_ensure_optional_axes(axis), dtype=dtype, out=out, correction=correction, keepdims=keepdims,
+  return _std(a, axis=_ensure_optional_axes("jnp.std", axis), dtype=dtype, out=out, correction=correction, keepdims=keepdims,
               where=where, mean=mean)
 
 @api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
@@ -1446,7 +1492,7 @@ def ptp(a: ArrayLike, axis: Axis = None, out: None = None,
            [6]], dtype=int32)
   """
   a = ensure_arraylike("ptp", a)
-  return _ptp(a, _ensure_optional_axes(axis), out, keepdims)
+  return _ptp(a, _ensure_optional_axes("jnp.ptp", axis), out, keepdims)
 
 @api.jit(static_argnames=('axis', 'keepdims'))
 def _ptp(a: Array, axis: Axis = None, out: None = None,
@@ -1950,10 +1996,10 @@ def nanmean(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out
 
 
 @export
-@api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
 def nanvar(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out: None = None,
-           ddof: int = 0, keepdims: bool = False,
-           where: ArrayLike | None = None, mean: ArrayLike | None = None) -> Array:
+           ddof: int | None = None, keepdims: bool = False,
+           where: ArrayLike | None = None, mean: ArrayLike | None = None, *,
+           correction: int | float | None = None) -> Array:
   r"""Compute the variance of array elements along a given axis, ignoring NaNs.
 
   JAX implementation of :func:`numpy.nanvar`.
@@ -1974,6 +2020,8 @@ def nanvar(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out:
       computing it from the input array. If specified, mean must be broadcast-compatible
       with the input array. In the general case, this can be achieved by computing the mean with
       ``keepdims=True`` and ``axis`` matching this function's ``axis`` argument.
+    correction: int or float, default=None. Alternative name for ``ddof``.
+      Both ddof and correction can't be provided simultaneously.
     out: Unused by JAX.
 
   Returns:
@@ -2031,16 +2079,22 @@ def nanvar(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out:
            [0.  ],
            [4.  ]], dtype=float32)
   """
+  if ddof is not None and correction is not None:
+    raise ValueError("ddof and correction can't be provided simultaneously.")
+  if correction is None:
+    correction = 0 if ddof is None else ddof
   a = ensure_arraylike("nanvar", a)
   where = check_where("nanvar", where)
   if dtype is not None:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanvar")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanvar is not supported.")
-  return _nanvar(a, axis=axis, dtype=dtype, out=out, ddof=ddof, keepdims=keepdims, where=where, a_mean=mean)
+  return _nanvar(a, axis=_ensure_optional_axes("jnp.nanvar", axis), dtype=dtype, out=out, correction=correction,
+                 keepdims=keepdims, where=where, a_mean=mean)
 
+@api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
 def _nanvar(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out: None = None,
-           ddof: int = 0, keepdims: bool = False,
+           correction: int | float = 0, keepdims: bool = False,
            where: ArrayLike | None = None, a_mean: ArrayLike | None = None) -> Array:
   computation_dtype, dtype = _var_promote_types(a.dtype, dtype)
   a = lax.asarray(a).astype(computation_dtype)
@@ -2057,7 +2111,7 @@ def _nanvar(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
 
   normalizer = sum(lax.bitwise_not(lax._isnan(a)),
                    axis=axis, keepdims=keepdims, where=where)
-  normalizer = normalizer - ddof
+  normalizer = normalizer - correction
   normalizer_mask = lax.le(normalizer, lax._zero(normalizer))
   result = sum(centered, axis, keepdims=keepdims, where=where)
   result = _where(normalizer_mask, np.nan, result)
@@ -2067,10 +2121,10 @@ def _nanvar(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out:
 
 
 @export
-@api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
 def nanstd(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out: None = None,
-           ddof: int = 0, keepdims: bool = False,
-           where: ArrayLike | None = None, mean: ArrayLike | None = None) -> Array:
+           ddof: int | None = None, keepdims: bool = False,
+           where: ArrayLike | None = None, mean: ArrayLike | None = None, *,
+           correction: int | float | None = None) -> Array:
   r"""Compute the standard deviation along a given axis, ignoring NaNs.
 
   JAX implementation of :func:`numpy.nanstd`.
@@ -2092,6 +2146,8 @@ def nanstd(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out:
       computing it from the input array. If specified, mean must be broadcast-compatible
       with the input array. In the general case, this can be achieved by computing the mean with
       ``keepdims=True`` and ``axis`` matching this function's ``axis`` argument.
+    correction: int or float, default=None. Alternative name for ``ddof``.
+      Both ddof and correction can't be provided simultaneously.
     out: Unused by JAX.
 
   Returns:
@@ -2140,13 +2196,24 @@ def nanstd(a: ArrayLike, axis: Axis = None, dtype: DTypeLike | None = None, out:
     >>> jnp.nanstd(x, axis=0, keepdims=True, where=where)
     Array([[0.5, 0.5, 0. , 0. ]], dtype=float32)
   """
+  if ddof is not None and correction is not None:
+    raise ValueError("ddof and correction can't be provided simultaneously.")
+  if correction is None:
+    correction = 0 if ddof is None else ddof
   a = ensure_arraylike("nanstd", a)
+  return _nanstd(a, axis=_ensure_optional_axes("jnp.nanstd", axis), dtype=dtype, out=out, correction=correction,
+                 keepdims=keepdims, where=where, mean=mean)
+
+@api.jit(static_argnames=('axis', 'dtype', 'keepdims'))
+def _nanstd(a: Array, *, axis: Axis = None, dtype: DTypeLike | None = None, out: None = None,
+            correction: int | float = 0, keepdims: bool = False,
+            where: ArrayLike | None = None, mean: ArrayLike | None = None) -> Array:
   where = check_where("nanstd", where)
   if dtype is not None:
     dtype = dtypes.check_and_canonicalize_user_dtype(dtype, "nanstd")
   if out is not None:
     raise NotImplementedError("The 'out' argument to jnp.nanstd is not supported.")
-  return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, ddof=ddof,
+  return lax.sqrt(nanvar(a, axis=axis, dtype=dtype, correction=correction,
                          keepdims=keepdims, where=where, mean=mean))
 
 
@@ -2507,10 +2574,12 @@ def cumulative_prod(
 # Quantiles
 
 @export
-@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method'))
+@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method',
+                          'out_sharding'))
 def quantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None = None,
              out: None = None, overwrite_input: bool = False, method: str = "linear",
-             keepdims: bool = False, *, weights: ArrayLike | None = None) -> Array:
+             keepdims: bool = False, *, weights: ArrayLike | None = None,
+             out_sharding: NamedSharding | P | None = None) -> Array:
   """Compute the quantile of the data along the specified axis.
 
   JAX implementation of :func:`numpy.quantile`.
@@ -2531,6 +2600,8 @@ def quantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None = No
       Each value in ``a`` contributes to the quantile according to its
       associated weight. The weights array must be broadcastable to the same
       shape as ``a``. Only works with ``method="inverted_cdf"``.
+    out_sharding: optional sharding specification for the output. If not
+      specified, it will be determined automatically by the compiler.
 
   Returns:
     An array containing the specified quantiles along the specified axes.
@@ -2565,14 +2636,18 @@ def quantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None = No
   if overwrite_input or out is not None:
     raise ValueError("jax.numpy.quantile does not support overwrite_input=True "
                      "or out != None")
-  return _quantile(a, q, axis, method, keepdims, False, weights)
+  sharding = canonicalize_sharding(out_sharding, "jnp.quantile")
+  return _quantile(a, q, axis, method, keepdims, False, weights,
+                   out_sharding=sharding)
 
 
 @export
-@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method'))
+@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method',
+                          'out_sharding'))
 def nanquantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None = None,
                 out: None = None, overwrite_input: bool = False, method: str = "linear",
-                keepdims: bool = False, *, weights: ArrayLike | None = None) -> Array:
+                keepdims: bool = False, *, weights: ArrayLike | None = None,
+                out_sharding: NamedSharding | P | None = None) -> Array:
   """Compute the quantile of the data along the specified axis, ignoring NaNs.
 
   JAX implementation of :func:`numpy.nanquantile`.
@@ -2594,6 +2669,8 @@ def nanquantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None =
       The weights array must be broadcastable to the shape of `a` along the specified axis.
       NaN values in `a` are ignored when computing the quantiles.
       Weighted quantiles are currently only supported when `method="inverted_cdf"`.
+    out_sharding: optional sharding specification for the output. If not
+      specified, it will be determined automatically by the compiler.
 
   Returns:
     An array containing the specified quantiles along the specified axes.
@@ -2630,12 +2707,30 @@ def nanquantile(a: ArrayLike, q: ArrayLike, axis: int | tuple[int, ...] | None =
     msg = ("jax.numpy.nanquantile does not support overwrite_input=True or "
            "out != None")
     raise ValueError(msg)
-  return _quantile(a, q, axis, method, keepdims, True, weights)
+  sharding = canonicalize_sharding(out_sharding, "jnp.nanquantile")
+  return _quantile(a, q, axis, method, keepdims, True, weights,
+                   out_sharding=sharding)
+
+def _unshard_axes(x: Array, axes: tuple[int, ...]) -> Array:
+  s = core.typeof(x).sharding
+  if builtins.any(s.spec.partitions[i] is not None for i in axes):
+    parts = tuple(None if i in axes else p
+                  for i, p in enumerate(s.spec.partitions))
+    return reshard(x, s.update(spec=s.spec.update(partitions=parts)))
+  return x
 
 def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
-              method: str, keepdims: bool, squash_nans: bool, weights: Array | None = None) -> Array:
+              method: str, keepdims: bool, squash_nans: bool,
+              weights: Array | None = None,
+              out_sharding: NamedSharding | None = None) -> Array:
   if method not in ["linear", "lower", "higher", "midpoint", "nearest", "inverted_cdf"]:
     raise ValueError("method can only be 'linear', 'lower', 'higher', 'midpoint', 'nearest' or 'inverted_cdf'")
+  if out_sharding is not None:
+    if out_sharding.spec.unreduced:
+      raise ValueError(f"out_sharding cannot be unreduced. Got {out_sharding}")
+    q_s = core.typeof(q).sharding
+    if not q_s.is_fully_replicated or q_s.spec.reduced:
+      q = reshard(q, out_sharding.update(spec=P()))
   if weights is not None:
     if dtypes.issubdtype(weights.dtype, np.complexfloating):
       raise ValueError("Weights cannot be complex types.")
@@ -2652,9 +2747,26 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
       weights = lax.broadcast_in_dim(weights, a.shape, broadcast_dimensions=ax_tuple)
   else:
     a, = promote_dtypes_inexact(a)
-  keepdim = []
+  keepdim: list[int] | None = None
   if dtypes.issubdtype(a.dtype, np.complexfloating):
     raise ValueError("quantile does not support complex input, as the operation is poorly defined.")
+  if not dtypes.issubdtype(q.dtype, np.floating):
+    raise TypeError(
+        f"quantile requires q to be a floating-point value in the range [0, 1], "
+        f"got q with dtype {q.dtype}. If q is a percentile, use jnp.percentile "
+        "instead, or convert q to a floating-point array first.")
+  if out_sharding is not None:
+    red_axes = canonicalize_axis_tuple(axis, a.ndim)
+    a = _unshard_axes(a, red_axes)
+    if weights is not None:
+      weights = _unshard_axes(weights, red_axes)
+      a_s, w_s = core.typeof(a).sharding, core.typeof(weights).sharding
+      if not a_s.mesh.empty and w_s != a_s:
+        if a_s.spec.reduced - w_s.spec.reduced:
+          a_s = a_s.update(spec=a_s.spec.update(
+              reduced=a_s.spec.reduced & w_s.spec.reduced))
+          a = reshard(a, a_s)
+        weights = reshard(weights, a_s)
   if axis is None:
     if keepdims:
       keepdim = [1] * a.ndim
@@ -2678,14 +2790,14 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
       dimensions[i], dimensions[s] = dimensions[s], dimensions[i]
     do_not_touch_shape = tuple(x for idx,x in enumerate(a.shape) if idx not in axis)
     touch_shape = tuple(x for idx,x in enumerate(a.shape) if idx in axis)
-    a = lax.reshape(a, do_not_touch_shape + (math.prod(touch_shape),), dimensions)
+    new_shape = do_not_touch_shape + (math.prod(touch_shape),)
+    a = lax.reshape(lax.transpose(a, dimensions), new_shape)
     if weights is not None:
-      weights = lax.reshape(weights, do_not_touch_shape + (math.prod(touch_shape),), dimensions)
+      weights = lax.reshape(lax.transpose(weights, dimensions), new_shape)
     axis = canonicalize_axis(-1, a.ndim)
   else:
     axis = canonicalize_axis(axis, a.ndim)
 
-  q_shape = q.shape
   q_ndim = q.ndim
   if q_ndim > 1:
     raise ValueError(f"q must be have rank <= 1, got shape {q.shape}")
@@ -2696,7 +2808,7 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
   if squash_nans and core.definitely_equal(a_shape[axis], 0):
     # NumPy handles empty nanquantile inputs via nanmean, so q does not
     # contribute a leading dimension to the result shape.
-    if keepdims and keepdim:
+    if keepdims and keepdim is not None:
       result_shape = keepdim
     else:
       result_shape = list(a_shape)
@@ -2704,14 +2816,15 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
         result_shape[axis] = 1
       else:
         result_shape.pop(axis)
-    return lax.full(tuple(result_shape), np.nan, dtype=a.dtype)
+    return lax.full(tuple(result_shape), np.nan, dtype=a.dtype,
+                    sharding=out_sharding)
 
   if squash_nans:
     a = _where(lax._isnan(a), np.nan, a) # Ensure nans are positive so they sort to the end.
     if weights is not None:
       a, weights = lax.sort_key_val(a, weights, dimension=axis)
     else:
-      a = lax.sort(a, dimension=axis)
+      a = lax.sort(a, dimension=axis, is_stable=False)
     counts = sum(lax.bitwise_not(lax._isnan(a)), axis=axis, dtype=q.dtype, keepdims=keepdims)
     shape_after_reduction = counts.shape
     q = lax.expand_dims(
@@ -2727,23 +2840,26 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
     high = lax.max(lax._const(high, 0), lax.min(high, counts - 1))
     low = lax.convert_element_type(low, int)
     high = lax.convert_element_type(high, int)
-    out_shape = q_shape + shape_after_reduction
-    index = [lax.broadcasted_iota(int, out_shape, dim + q_ndim)
-             for dim in range(len(shape_after_reduction))]
-    if keepdims:
-      index[axis] = low
-    else:
-      index.insert(axis, low)
-    low_value = a[tuple(index)]
-    index[axis] = high
-    high_value = a[tuple(index)]
+    dnums = lax_slicing.GatherDimensionNumbers(
+      offset_dims=(),
+      collapsed_slice_dims=(axis,),
+      start_index_map=(axis,),
+      operand_batching_dims=(*range(axis), *range(axis + 1, len(a_shape))),
+      start_indices_batching_dims=(
+        (*range(q_ndim, q_ndim + axis), *range(q_ndim + axis + 1, low.ndim))
+        if keepdims else tuple(range(q_ndim, low.ndim))))
+    slice_sizes = tuple(builtins.min(1, d) for d in a_shape)
+    low_value = lax_slicing.gather(a, low[..., None], dimension_numbers=dnums,
+                                   slice_sizes=slice_sizes)
+    high_value = lax_slicing.gather(a, high[..., None], dimension_numbers=dnums,
+                                    slice_sizes=slice_sizes)
   else:
     with config.debug_nans(False):
       a = _where(any(lax._isnan(a), axis=axis, keepdims=True), np.nan, a)
     if weights is not None:
       a, weights = lax.sort_key_val(a, weights, dimension=axis)
     else:
-      a = lax.sort(a, dimension=axis)
+      a = lax.sort(a, dimension=axis, is_stable=False)
     n = lax.convert_element_type(a_shape[axis], lax._dtype(q))
     q = lax.mul(q, n - 1)
     low = lax.floor(q)
@@ -2800,7 +2916,9 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
     target_w = lax.mul(q_f, tw_f)
     target_w_aligned = target_w if keepdims else lax.expand_dims(target_w, (axis + q_ndim,))
     cw_f = lax.expand_dims(cum_weights, tuple(range(q_ndim)))
-    is_less = lax.lt(cw_f, target_w_aligned)
+    is_less = lax.bitwise_or(
+        lax.lt(cw_f, target_w_aligned),
+        lax.eq(cw_f, lax._const(cw_f, 0)))
     idx = sum(lax.convert_element_type(is_less, dtypes.default_int_dtype()), axis=axis + q_ndim, keepdims=keepdims)
     if squash_nans:
       valid_counts = sum(lax.bitwise_not(nan_data), axis=axis, dtype=q.dtype, keepdims=keepdims)
@@ -2839,11 +2957,14 @@ def _quantile(a: Array, q: Array, axis: int | tuple[int, ...] | None,
     result = _where(force_nan_f, lax.full_like(result, np.nan), result)
   else:
     raise ValueError(f"{method=!r} not recognized")
-  if keepdims and keepdim:
+  if keepdims and keepdim is not None:
     if q_ndim > 0:
       keepdim = [np.shape(q)[0], *keepdim]
     result = result.reshape(keepdim)
-  return lax.convert_element_type(result, a.dtype)
+  result = lax.convert_element_type(result, a.dtype)
+  if out_sharding is not None:
+    result = reshard(result, out_sharding)
+  return result
 
 
 @export
@@ -2908,24 +3029,21 @@ def percentile(a: ArrayLike, q: ArrayLike,
   if weights is not None:
     weights = ensure_arraylike("percentile", weights)
   q, = promote_dtypes_inexact(q)
-  def internal_quantile(x, y, w):
-    return quantile(x, y, axis=axis, out=out, overwrite_input=overwrite_input,
-                    method=method, keepdims=keepdims, weights=w)
-  if out_sharding is not None:
-    assert isinstance(out_sharding, (NamedSharding, P))
-    out_sharding = canonicalize_sharding(out_sharding, 'jnp.percentile')
-    return auto_axes(internal_quantile, out_sharding=out_sharding,
-                     axes=out_sharding.mesh.explicit_axes
-                     )(a, q / 100, weights)
-  return internal_quantile(a, q / 100, weights)
+  out_sharding = canonicalize_sharding(out_sharding, 'jnp.percentile')
+  return quantile(a, q / 100, axis=axis, out=out,
+                  overwrite_input=overwrite_input, method=method,
+                  keepdims=keepdims, weights=weights,
+                  out_sharding=out_sharding)
 
 
 @export
-@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method'))
+@api.jit(static_argnames=('axis', 'overwrite_input', 'keepdims', 'method',
+                          'out_sharding'))
 def nanpercentile(a: ArrayLike, q: ArrayLike,
                   axis: int | tuple[int, ...] | None = None,
                   out: None = None, overwrite_input: bool = False, method: str = "linear",
-                  keepdims: bool = False, *, weights: ArrayLike | None = None) -> Array:
+                  keepdims: bool = False, *, weights: ArrayLike | None = None,
+                  out_sharding: NamedSharding | P | None = None) -> Array:
   """Compute the percentile of the data along the specified axis, ignoring NaN values.
 
   JAX implementation of :func:`numpy.nanpercentile`.
@@ -2946,6 +3064,8 @@ def nanpercentile(a: ArrayLike, q: ArrayLike,
       Values with higher weights contribute more to the percentile calculation.
       The weights array must be broadcastable to the shape of `a` along the specified axis.
       NaN values in `a` are ignored. Weighted percentiles are currently only supported when `method="inverted_cdf"`.
+    out_sharding: optional sharding specification for the output. If not
+      specified, it will be determined automatically by the compiler.
   Returns:
     An array containing the specified percentiles along the specified axes.
 
@@ -2980,8 +3100,10 @@ def nanpercentile(a: ArrayLike, q: ArrayLike,
     weights = ensure_arraylike("nanpercentile", weights)
   q, = promote_dtypes_inexact(q)
   q = q / 100
+  out_sharding = canonicalize_sharding(out_sharding, "jnp.nanpercentile")
   return nanquantile(a, q, axis=axis, out=out, overwrite_input=overwrite_input,
-                     method=method, weights=weights, keepdims=keepdims)
+                     method=method, weights=weights, keepdims=keepdims,
+                     out_sharding=out_sharding)
 
 
 @export

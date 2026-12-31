@@ -331,6 +331,48 @@ class PrngTest(jtu.JaxTestCase):
         self.assertEqual(bits64.shape, (3,))
         self.assertEqual(bits64.dtype, expected_dtype)
 
+  @jtu.sample_product(
+      mode=["low", "high", "highest"],
+      dtype=[np.float64, np.complex128],
+  )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
+  def testNormalExplicitX64DtypeAllow(self, mode, dtype):
+    # https://github.com/jax-ml/jax/issues/42818
+    # https://github.com/jax-ml/jax/issues/42925
+    key = jax.random.key(0)
+    with config.enable_x64(True):
+      expected = jax.random.normal(key, (4,), dtype=dtype, mode=mode)
+    with config.enable_x64(False), config.explicit_x64_dtypes("allow"):
+      actual = jax.random.normal(key, (4,), dtype=dtype, mode=mode)
+    self.assertEqual(actual.dtype, np.dtype(dtype))
+    self.assertArraysEqual(actual, expected)
+
+  @jtu.sample_product(
+      mode=["low", "high"],
+  )
+  @jtu.skip_on_devices("tpu")  # Emulated 64-bit compilations time out on TPU.
+  def testTruncatedNormalExplicitX64DtypeAllow(self, mode):
+    # https://github.com/jax-ml/jax/issues/42925
+    key = jax.random.key(0)
+    with config.enable_x64(True):
+      expected_scalar = jax.random.truncated_normal(
+          key, -2.0, 2.0, (4,), dtype=np.float64, mode=mode)
+      lower = jnp.array([[-2.0, 0.5, 8.0]], dtype=np.float64)
+      upper = jnp.array([[2.0, 0.5 + 1e-12, 10.0]], dtype=np.float64)
+      expected_array = jax.random.truncated_normal(
+          key, lower, upper, (4, 3), dtype=np.float64, mode=mode)
+    with config.enable_x64(False), config.explicit_x64_dtypes("allow"):
+      actual_scalar = jax.random.truncated_normal(
+          key, -2.0, 2.0, (4,), dtype=np.float64, mode=mode)
+      lower = jnp.array([[-2.0, 0.5, 8.0]], dtype=np.float64)
+      upper = jnp.array([[2.0, 0.5 + 1e-12, 10.0]], dtype=np.float64)
+      actual_array = jax.random.truncated_normal(
+          key, lower, upper, (4, 3), dtype=np.float64, mode=mode)
+    self.assertEqual(actual_scalar.dtype, np.dtype("float64"))
+    self.assertArraysEqual(actual_scalar, expected_scalar)
+    self.assertEqual(actual_array.dtype, np.dtype("float64"))
+    self.assertArraysEqual(actual_array, expected_array)
+
   @skipIf(config.threefry_partitionable.value, 'changed random bit values')
   @parameterized.parameters([{'make_key': ctor} for ctor in KEY_CTORS])
   def testRngRandomBitsViewProperty(self, make_key):
@@ -443,6 +485,46 @@ class PrngTest(jtu.JaxTestCase):
       random.bits(make_key(0), (3, 4), np.dtype('int8'))
     with self.assertRaisesRegex(ValueError, msg):
       random.bits(make_key(0), (3, 4), np.dtype('float16'))
+    for bad_streams in [0, 3, 8, -1, True, False, '2']:
+      with self.assertRaisesRegex(
+          ValueError, 'num_streams must be None, 1, 2, or 4'
+      ):
+        random.bits(make_key(0), (3, 4), num_streams=bad_streams)  # type: ignore[arg-type]
+    for bad_streams in [None, 0, 3, 8, -1, True, False, '2']:
+      with self.assertRaisesRegex(ValueError, 'num_streams must be 1, 2, or 4'):
+        prng_internal.random_bits(
+            random.key(0), 32, (3, 4), num_streams=bad_streams  # type: ignore[arg-type]
+        )
+
+  @parameterized.parameters([{'make_key': ctor} for ctor in KEY_CTORS])
+  def test_random_bits_num_streams_threefry_partitionable(self, make_key):
+    for partitionable in [False, True]:
+      with config.threefry_partitionable(partitionable):
+        for num_streams in [1, 2, 4]:
+          streams = random.bits(
+              make_key(0), (10,), dtype='uint32', num_streams=num_streams
+          )
+          self.assertIsInstance(streams, tuple)
+          self.assertLen(streams, num_streams)
+          for i, s in enumerate(streams):
+            self.assertEqual(s.shape, (10,))
+            self.assertEqual(s.dtype, np.uint32)
+            for j in range(i + 1, num_streams):
+              self.assertFalse(np.array_equal(s, streams[j]))
+
+  def test_random_bits_num_streams_custom_prng(self):
+    for num_streams in [1, 2, 4]:
+      key = prng_internal.random_seed(0, impl=double_threefry_prng_impl)
+      streams = random.bits(
+          key, (10,), dtype='uint32', num_streams=num_streams
+      )
+      self.assertIsInstance(streams, tuple)
+      self.assertLen(streams, num_streams)
+      for i, s in enumerate(streams):
+        self.assertEqual(s.shape, (10,))
+        self.assertEqual(s.dtype, np.uint32)
+        for j in range(i + 1, num_streams):
+          self.assertFalse(np.array_equal(s, streams[j]))
 
   @skipIf(not config.threefry_partitionable.value, 'enable after upgrade')
   @parameterized.parameters([{'make_key': ctor} for ctor in KEY_CTORS])
@@ -632,6 +714,18 @@ class PrngTest(jtu.JaxTestCase):
       # Invalid key error should take precedence.
       with self.assertRaisesRegex(TypeError, "JAX encountered invalid PRNG key data"):
         random.uniform(invalid_key)
+
+  def test_high_dynamic_range_gumbel_jit_key(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/40609
+    key = random.key(0)
+    f = jax.jit(lambda k: random.gumbel(k, (4,)))
+    with config.use_high_dynamic_range_gumbel(False):
+      low = f(key)
+    with config.use_high_dynamic_range_gumbel(True):
+      high = f(key)
+    self.assertArraysEqual(low, random.gumbel(key, (4,), mode='low'))
+    self.assertArraysEqual(high, random.gumbel(key, (4,), mode='high'))
+    self.assertFalse(jnp.array_equal(low, high))
 
 
 class ThreefryPrngTest(jtu.JaxTestCase):
@@ -889,13 +983,13 @@ class KeyArrayTest(jtu.JaxTestCase):
   def test_eval_shape_keys_in(self):
     def f(key):
       return prng_internal.random_bits(key, bit_width=32, shape=(5,))
-    out = jax.eval_shape(f, self.make_keys())
+    out, = jax.eval_shape(f, self.make_keys())
     self.assertEqual(out.shape, (5,))
     self.assertEqual(out.dtype, np.dtype('uint32'))
 
     def f(key):
       return prng_internal.random_bits(key, bit_width=16, shape=(5,))
-    out = jax.eval_shape(f, self.make_keys())
+    out, = jax.eval_shape(f, self.make_keys())
     self.assertEqual(out.shape, (5,))
     self.assertEqual(out.dtype, np.dtype('uint16'))
 

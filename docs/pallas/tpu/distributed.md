@@ -40,8 +40,8 @@ import functools
 import jax
 from jax import lax
 from jax import numpy as jnp
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
+from jax.pallas import tpu as pltpu
 
 P = jax.sharding.PartitionSpec
 
@@ -80,7 +80,7 @@ The `pltpu.make_async_remote_copy` function is used to create a remote DMA descr
      dst_ref: Ref,
      send_sem: Ref[SemaphoreType],
      recv_sem: Ref[SemaphoreType],
-     device_id: int | tuple[int, ...]
+     device_id: dict[AxisName | tuple[AxisName, ...], int] | int | tuple[int, ...]
  ) -> AsyncCopyDescriptor:
 ```
 
@@ -122,21 +122,21 @@ def example_kernel(input_ref, output_ref, send_sem, recv_sem):
         dst_ref=output_ref,
         send_sem=send_sem,
         recv_sem=recv_sem,
-        device_id=1,
+        device_id={'x': 1},
     )
     copy_2_to_3 = pltpu.make_async_remote_copy(
         src_ref=input_ref,
         dst_ref=output_ref,
         send_sem=send_sem,
         recv_sem=recv_sem,
-        device_id=3,
+        device_id={'x': 3},
     )
     copy_3_to_2 = pltpu.make_async_remote_copy(
         src_ref=input_ref,
         dst_ref=output_ref,
         send_sem=send_sem,
         recv_sem=recv_sem,
-        device_id=2,
+        device_id={'x': 2},
     )
     @pl.when(device_id == 0)
     def _():
@@ -204,7 +204,7 @@ id: YkyIKN2thZ-V
 outputId: 26719bb9-87ff-46dd-af90-a114ce332417
 ---
 partition = P(None, 'x')
-mesh = jax.make_mesh((num_devices,), ('x',))
+mesh = jax.make_mesh((num_devices,), ('x',), axis_types=(jax.sharding.AxisType.Auto,))
 sharding = jax.sharding.NamedSharding(mesh, partition)
 
 # Create an input array that shards the last dimension across
@@ -221,7 +221,7 @@ def right_permute_kernel(input_ref, output_ref, send_sem, recv_sem):
       dst_ref=output_ref,
       send_sem=send_sem,
       recv_sem=recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
   remote_copy_op.start()
   remote_copy_op.wait()
@@ -304,7 +304,7 @@ id: ojQEZB5mBRqM
 outputId: 3a4373f8-1fb5-4a6b-b88e-3461c2609021
 ---
 partition = P('x', None)
-mesh = jax.make_mesh((num_devices,), ('x',))
+mesh = jax.make_mesh((num_devices,), ('x',), axis_types=(jax.sharding.AxisType.Auto,))
 sharding = jax.sharding.NamedSharding(mesh, partition)
 
 # Create an input array that shards the first dimension across
@@ -343,7 +343,7 @@ def all_gather_kernel(input_ref,
       dst_ref=output_ref.at[copy_slot],
       send_sem=send_sem,
       recv_sem=recv_sems.at[outer_step],
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
   remote_copy_op.start()
   remote_copy_op.wait()
@@ -428,7 +428,7 @@ The three main operations that can be used on regular semaphores are signal, wai
 def semaphore_signal(
     sem: Ref[SemaphoreType],
     inc: int,
-    device_id: int | tuple[int, ...],
+    device_id: dict[AxisName | tuple[AxisName, ...], int] | int | tuple[int, ...],
 ) -> None:
   ... # Increments the semaphore `sem` on the target device `device_id` by `inc`.
 
@@ -459,7 +459,7 @@ If a Pallas kernel is executed within the context of a larger XLA program, we ne
 By default, if you do not specify a barrier semaphore, Pallas will automatically insert a barrier semaphore at the beginning of your program. However, it can be more efficient to write your own. Barrier semaphores are similar to regular semaphores in that they are counters that can be incremented via `semaphore_signal` and can be decremented via `semaphore_wait`. They are created by calling `get_barrier_semaphore()` within a kernel. Typically, we use barriers once at the beginning of a kernel to synchronize with all devices we are communicating with.
 
 ```python
-from jax.experimental.pallas import tpu as pltpu
+from jax.pallas import tpu as pltpu
 
 def example_kernel(...):
   # Use barrier semaphores at the beginning of a kernel.
@@ -564,7 +564,7 @@ id: XrY5bMlvBroQ
 outputId: 9216e749-48d2-43ff-d64b-bd419acf3e11
 ---
 partition = P(None, 'x')
-mesh = jax.make_mesh((num_devices,), ('x',))
+mesh = jax.make_mesh((num_devices,), ('x',), axis_types=(jax.sharding.AxisType.Auto,))
 sharding = jax.sharding.NamedSharding(mesh, partition)
 
 input_arr = jax.random.uniform(jax.random.key(0), shape=(8, 128 * num_devices))
@@ -582,7 +582,7 @@ def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
     pl.semaphore_signal(
       barrier_sem,
       inc=1,
-      device_id=(neighbor,),
+      device_id={'x': neighbor},
     )
   pl.semaphore_wait(barrier_sem, 2)
   if double_barrier:
@@ -599,7 +599,7 @@ def local_barrier(left_neighbor, right_neighbor, double_barrier=True):
         pl.semaphore_signal(
           second_barrier,
           inc=1,
-          device_id=(neighbor,),
+          device_id={'x': neighbor},
         )
       pl.semaphore_wait(second_barrier, 2)
 
@@ -636,7 +636,7 @@ def all_reduce_kernel(
         dst_ref=hbm_scratch.at[working_slot],
         send_sem=remote_send_sem,
         recv_sem=remote_recv_sem,
-        device_id=(right_neighbor,),
+        device_id={'x': right_neighbor},
     )
     initial_copy.start()
     initial_copy.wait()
@@ -644,7 +644,7 @@ def all_reduce_kernel(
   # Signal to our left neighbor that we are ready to receive.
   # Without this signal, our left neighbor can be >=1 iteration ahead,
   # meaning it could write into our working slot.
-  pl.semaphore_signal(capacity_sem, inc=1, device_id=(left_neighbor,))
+  pl.semaphore_signal(capacity_sem, inc=1, device_id={'x': left_neighbor})
 
   # Copy the partial result our left neighbor sent to us into VMEM for
   # computation.
@@ -663,7 +663,7 @@ def all_reduce_kernel(
       dst_ref=hbm_scratch.at[receiving_slot],
       send_sem=remote_send_sem,
       recv_sem=remote_recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
   remote_copy.start()
   # Finish local copy and accumulate while remote_copy is happening.
@@ -785,7 +785,7 @@ executionInfo:
 id: nRauUAxNHg28
 ---
 partition = P(None, 'x')
-mesh = jax.make_mesh((num_devices,), ('x',))
+mesh = jax.make_mesh((num_devices,), ('x',), axis_types=(jax.sharding.AxisType.Auto,))
 sharding = jax.sharding.NamedSharding(mesh, partition)
 
 # We need a block size of (16, 128) to ensure that a half-slice is at least
@@ -815,7 +815,7 @@ def signal(left_or_right, semaphore):
   pl.semaphore_signal(
       semaphore,
       inc=1,
-      device_id=(neighbor,),
+      device_id={'x': neighbor},
   )
 
 
@@ -855,7 +855,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[working_slot, left_copy_slice],
       send_sem=left_send_sem,
       recv_sem=left_recv_sem,
-      device_id=(left_neighbor,),
+      device_id={'x': left_neighbor},
   )
 
   initial_right_copy = pltpu.make_async_remote_copy(
@@ -863,7 +863,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[working_slot, right_copy_slice],
       send_sem=right_send_sem,
       recv_sem=right_recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
 
   left_copy = pltpu.make_async_remote_copy(
@@ -871,7 +871,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[receiving_slot, left_copy_slice],
       send_sem=left_send_sem,
       recv_sem=left_recv_sem,
-      device_id=(left_neighbor,),
+      device_id={'x': left_neighbor},
   )
   right_copy = pltpu.make_async_remote_copy(
       # Note: Right copy is flipped with regards to slots since we are copying
@@ -880,7 +880,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[working_slot, right_copy_slice],
       send_sem=right_send_sem,
       recv_sem=right_recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
 
   # --- Prologue ---
@@ -1142,13 +1142,10 @@ local_copy.wait()
 Our new kernel replaces it with the following `emit_pipeline` call:
 
 ```python
-def inner_kernel(input_ref, accum_ref):
-  @pl.when(pl.program_id(1) == 0)
-  def _():
-    accum_ref[...] = jnp.zeros_like(accum_ref)
-  accum_ref[...] += input_ref[...]
+def inner_kernel(input_ref, accum_in_ref, accum_out_ref):
+  accum_out_ref[...] = accum_in_ref[...] + input_ref[...]
 accum_pipeline = pltpu.emit_pipeline(inner_kernel,
-                                     in_specs=[inner_block_spec],
+                                     in_specs=[inner_block_spec, inner_block_spec],
                                      out_specs=inner_block_spec,
                                      grid=inner_grid)
 @pl.when(~last_iteration)
@@ -1157,13 +1154,17 @@ def _():
   def _():
     accum_pipeline(x_ref.at[left_copy_device, left_copy_slice],
                    hbm_scratch.at[working_slot, left_copy_slice],
+                   hbm_scratch.at[working_slot, left_copy_slice],
     )
   @pl.when(phase == RIGHT)
   def _():
     accum_pipeline(x_ref.at[right_copy_device, right_copy_slice],
                    hbm_scratch.at[working_slot, right_copy_slice],
+                   hbm_scratch.at[working_slot, right_copy_slice],
     )
 ```
+
+The accumulator in `hbm_scratch` is passed twice, as an input and as the output, so the pipeline reads each of its blocks into VMEM, adds the matching block of `x_ref`, and writes the sum back to the same block.
 
 The full kernel is as follows:
 
@@ -1180,7 +1181,7 @@ executionInfo:
 id: 27jni-pSartL
 ---
 partition = P(None, 'x')
-mesh = jax.make_mesh((num_devices,), ('x',))
+mesh = jax.make_mesh((num_devices,), ('x',), axis_types=(jax.sharding.AxisType.Auto,))
 sharding = jax.sharding.NamedSharding(mesh, partition)
 
 # We pick a large outer kernel block size that we do not want to place
@@ -1206,7 +1207,7 @@ inner_grid = (
 inner_block_spec = pl.BlockSpec(
     index_map=lambda i, j: (i, j),
     block_shape=inner_block_size,
-    memory_space=pltpu.TPUMemorySpace.VMEM,
+    memory_space=pltpu.VMEM,
 )
 
 
@@ -1246,7 +1247,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[working_slot, left_copy_slice],
       send_sem=left_send_sem,
       recv_sem=left_recv_sem,
-      device_id=(left_neighbor,),
+      device_id={'x': left_neighbor},
   )
 
   initial_right_copy = pltpu.make_async_remote_copy(
@@ -1254,7 +1255,7 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[working_slot, right_copy_slice],
       send_sem=right_send_sem,
       recv_sem=right_recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
 
   left_copy = pltpu.make_async_remote_copy(
@@ -1262,14 +1263,14 @@ def reduce_scatter_kernel(
       dst_ref=hbm_scratch.at[receiving_slot, left_copy_slice],
       send_sem=left_send_sem,
       recv_sem=left_recv_sem,
-      device_id=(left_neighbor,),
+      device_id={'x': left_neighbor},
   )
   right_copy = pltpu.make_async_remote_copy(
       src_ref=hbm_scratch.at[receiving_slot, right_copy_slice],
       dst_ref=hbm_scratch.at[working_slot, right_copy_slice],
       send_sem=right_send_sem,
       recv_sem=right_recv_sem,
-      device_id=(right_neighbor,),
+      device_id={'x': right_neighbor},
   )
 
   # --- Prologue ---
@@ -1305,15 +1306,12 @@ def reduce_scatter_kernel(
       left_copy.start()
 
   # --- Body ---
-  def inner_kernel(input_ref, accum_ref):
-    @pl.when(pl.program_id(1) == 0)
-    def _():
-      accum_ref[...] = jnp.zeros_like(accum_ref)
-    accum_ref[...] += input_ref[...]
+  def inner_kernel(input_ref, accum_in_ref, accum_out_ref):
+    accum_out_ref[...] = accum_in_ref[...] + input_ref[...]
 
   accum_pipeline = pltpu.emit_pipeline(
       inner_kernel,
-      in_specs=[inner_block_spec],
+      in_specs=[inner_block_spec, inner_block_spec],
       out_specs=inner_block_spec,
       grid=inner_grid,
   )
@@ -1325,12 +1323,14 @@ def reduce_scatter_kernel(
       accum_pipeline(
           x_ref.at[left_copy_device, left_copy_slice],
           hbm_scratch.at[working_slot, left_copy_slice],
+          hbm_scratch.at[working_slot, left_copy_slice],
       )
 
     @pl.when(phase == RIGHT)
     def _():
       accum_pipeline(
           x_ref.at[right_copy_device, right_copy_slice],
+          hbm_scratch.at[working_slot, right_copy_slice],
           hbm_scratch.at[working_slot, right_copy_slice],
       )
 

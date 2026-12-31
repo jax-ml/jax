@@ -155,11 +155,20 @@ class FftTest(jtu.JaxTestCase):
     jnp_op = _get_fftn_func(jnp.fft, inverse, real)
     np_op = _get_fftn_func(np.fft, inverse, real)
     jnp_fn = lambda a: jnp_op(a, s=s, axes=axes, norm=norm)
-    np_fn = lambda a: np_op(a, s=s, axes=axes, norm=norm) if axes is None or axes else a
+    np_fn = lambda a: (
+        np_op(a, s=s, axes=axes, norm=norm)
+        if axes is None or axes
+        else (np.real(a) if inverse and real else a)
+    )
     # Numpy promotes to complex128 aggressively.
     self._CheckAgainstNumpy(np_fn, jnp_fn, args_maker, check_dtypes=False,
                             tol=1e-4)
-    self._CompileAndCheck(jnp_fn, args_maker, atol={np.complex64: 3e-6},
+    atol = (
+        {np.float32: 2.2e-5, np.complex64: 1.7e-5}
+        if jtu.test_device_matches(["tpu"])
+        else {np.complex64: 3e-6}
+    )
+    self._CompileAndCheck(jnp_fn, args_maker, atol=atol,
                           rtol={np.float32: 2e-6, np.complex64: 3e-6})
     # Test gradient for differentiable types.
     if (config.enable_x64.value and
@@ -169,9 +178,14 @@ class FftTest(jtu.JaxTestCase):
       jtu.check_grads(jnp_fn, args_maker(), order=2, atol=tol, rtol=tol)
 
     # check dtypes
-    dtype = jnp_fn(rng(shape, dtype)).dtype
-    expected_dtype = jnp.promote_types(float if inverse and real else complex, dtype)
-    self.assertEqual(dtype, expected_dtype)
+    x = rng(shape, dtype)
+    if inverse and real:
+      expected_dtype = dtypes.to_floating_dtype(dtypes.canonicalize_dtype(dtype))
+    else:
+      expected_dtype = dtypes.to_complex_dtype(dtypes.canonicalize_dtype(dtype))
+    self.assertEqual(jnp_fn(x).dtype, expected_dtype)
+    self.assertEqual(jnp_op(x, axes=(), norm=norm).dtype, expected_dtype)
+    self.assertEqual(jnp_op(x, s=(), axes=None, norm=norm).dtype, expected_dtype)
 
   def testIrfftnNonSymmetricOuterAxes(self):
     # https://github.com/jax-ml/jax/issues/29325
@@ -433,6 +447,20 @@ class FftTest(jtu.JaxTestCase):
       "Got d = \\[0, 1, 2\\].".format(name),
       lambda: func(n=10, d=n)
     )
+    self.assertRaisesRegex(
+      ValueError,
+      f"The n argument of jax.numpy.fft.{name} must be non-negative. "
+      "Got n = -1.",
+      func,
+      n=-1,
+    )
+
+  def testFftfreqZero(self):
+    out = jnp.fft.fftfreq(0)
+    self.assertEqual(out.shape, (0,))
+    self.assertEqual(out.dtype, jnp.fft.fftfreq(1).dtype)
+    grad = jax.grad(lambda d: jnp.fft.fftfreq(0, d=d).sum())(1.0)
+    self.assertEqual(grad, 0.0)
 
   @jtu.sample_product(
     dtype=all_dtypes,
@@ -478,6 +506,14 @@ class FftTest(jtu.JaxTestCase):
       "Got d = \\[0, 1, 2\\].".format(name),
       lambda: func(n=10, d=n)
     )
+    for bad_n in [0, -1]:
+      self.assertRaisesRegex(
+        ValueError,
+        f"The n argument of jax.numpy.fft.{name} must be positive. "
+        f"Got n = {bad_n}.",
+        func,
+        n=bad_n,
+      )
 
   @jtu.sample_product(
     [dict(shape=shape, axes=axes)

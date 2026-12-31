@@ -14,12 +14,12 @@
 
 load(
     "//jaxlib:jax.bzl",
+    "if_oss",
     "jax_generate_backend_suites",
     "jax_multiplatform_test",
     "jax_py_test",
     "jax_test_file_visibility",
     "py_deps",
-    "pytype_test",
 )
 
 licenses(["notice"])
@@ -34,13 +34,19 @@ jax_generate_backend_suites()
 jax_multiplatform_test(
     name = "api_test",
     srcs = ["api_test.py"],
+    backend_tags = {
+        "cpu": ["noasan"],  # Times out.
+    },
     enable_configs = ["tpu_v3_x4"],
     shard_count = {
         "cpu": select({
             "//tests/config:is_tsan": 12,
             "//conditions:default": 5,
         }),
-        "gpu": 10,
+        "gpu": if_oss(
+            20,
+            google_value = 10,
+        ),
         "tpu": 5,
     },
     deps = [
@@ -53,10 +59,24 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "donation_recovery_test",
+    srcs = ["donation_recovery_test.py"],
+    deps = [
+        "//jax/experimental:donation_recovery",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "custom_api_test",
     srcs = ["custom_api_test.py"],
     backend_tags = {
-        "cpu": ["notsan"],
+        "cpu": [
+            "noasan",
+            "notsan",
+        ],
         "gpu": ["noasan"],  # Times out.
         "tpu": [
             "noasan",
@@ -64,10 +84,13 @@ jax_multiplatform_test(
         ],  # Times out.
     },
     shard_count = {
-        "cpu": select({
-            "//tests/config:tsan_freethreading_rbe": 2,
-            "//conditions:default": 1,
-        }),
+        "cpu": if_oss(
+            2,
+            google_value = select({
+                "//tools/cpp:msan_build": 8,  # Too slow under msan.
+                "//conditions:default": 2,
+            }),
+        ),
         "gpu": 4,
     },
     deps = [
@@ -85,11 +108,9 @@ jax_multiplatform_test(
     deps = [
         "//jax/_src:shard_map",
         "//jax/experimental:checkify",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_gpu_ops",
-        "//jax/experimental:pallas_tpu",
         "//jax/experimental:pallas_tpu_ops",
-        "//jax/experimental:pallas_triton",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps([
         "numpy",
         "absl/testing",
@@ -157,6 +178,26 @@ jax_multiplatform_test(
         "absl/testing",
         "numpy",
         "tensorflow_core",
+    ]),
+)
+
+jax_py_test(
+    name = "avals_test",
+    srcs = ["avals_test.py"],
+    deps = [
+        "//jax",
+        "//jax/_src:test_util",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "async_dus_test",
+    srcs = ["async_dus_test.py"],
+    deps = ["//jax/experimental:overlap"] + py_deps([
+        "absl/testing",
     ]),
 )
 
@@ -261,6 +302,15 @@ jax_py_test(
 )
 
 jax_py_test(
+    name = "k8s_cluster_test",
+    srcs = ["k8s_cluster_test.py"],
+    deps = [
+        "//jax",
+        "//jax/_src:test_util",
+    ] + py_deps("absl/testing"),
+)
+
+jax_py_test(
     name = "multiprocess_gpu_test",
     srcs = ["multiprocess_gpu_test.py"],
     args = [
@@ -273,6 +323,15 @@ jax_py_test(
     ] + py_deps([
         "portpicker",
         "absl/testing",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "double_word_test",
+    srcs = ["double_word_test.py"],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
     ]),
 )
 
@@ -338,6 +397,7 @@ jax_multiplatform_test(
     name = "fft_test",
     srcs = ["fft_test.py"],
     backend_tags = {
+        "cpu": ["notsan"],  # Times out on CPU with tsan.
         "gpu": ["noasan"],
         "tpu": [
             "noasan",
@@ -350,7 +410,7 @@ jax_multiplatform_test(
     shard_count = {
         "tpu": 5,
         "cpu": 5,
-        "gpu": 5,
+        "gpu": 10,
     },
     deps = py_deps([
         "absl/testing",
@@ -389,11 +449,24 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "gpu_memory_flags_test_fixed_fraction",
+    srcs = ["gpu_memory_flags_test.py"],
+    enable_backends = ["gpu"],
+    env = {
+        "XLA_CLIENT_MEM_FRACTION": "0.75",
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "1",
+    },
+    main = "gpu_memory_flags_test.py",
+    deps = py_deps("absl/testing"),
+)
+
+jax_multiplatform_test(
     name = "lobpcg_test",
     srcs = ["lobpcg_test.py"],
     backend_tags = {
         "cpu": [
             "noasan",
+            "notsan",
         ],
     },
     # Set LOBPCG_EMIT_DEBUG_PLOTS=1 to debug
@@ -413,6 +486,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "svd_test",
     srcs = ["svd_test.py"],
+    backend_tags = {
+        "cpu": [
+            "noasan",
+        ],
+    },
     shard_count = {
         "cpu": 20,
         "gpu": 10,
@@ -440,7 +518,7 @@ jax_multiplatform_test(
     tags = ["multiaccelerator"],
     deps = [
         "//jax/experimental:compute_on",
-        "//jax/experimental:pallas_mosaic_gpu",
+        "//jax/pallas:mosaic_gpu",
     ] + py_deps([
         "absl/testing",
         "numpy",
@@ -468,12 +546,41 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "partitioning_test",
+    srcs = ["partitioning_test.py"],
+    backend_tags = {
+        "cpu": ["noasan"],  # Times out.
+        "tpu": ["noasan"],  # Times out.
+    },
+    enable_configs = [
+        "tpu_v3_x4",
+        "gpu_h100x2_full",
+    ],
+    shard_count = {
+        "cpu": 5,
+        "gpu": 5,
+        "tpu": 5,
+    },
+    tags = ["multiaccelerator"],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "pjit_test",
     srcs = ["pjit_test.py"],
     backend_tags = {
+        "cpu": [
+            "noasan",  # Times out.
+            "nomsan",  # Times out.
+            "notsan",  # Times out.
+        ],
         "tpu": [
             "notsan",  # Times out.
             "noasan",  # Times out.
+            "nomsan",  # Times out.
         ],
         "gpu": ["noasan"],  # Memory leaks in NCCL, see https://github.com/NVIDIA/nccl/pull/1143
     },
@@ -483,7 +590,7 @@ jax_multiplatform_test(
     ],
     shard_count = {
         "cpu": 10,
-        "gpu": 2,
+        "gpu": 10,
         "tpu": 5,
     },
     tags = ["multiaccelerator"],
@@ -582,9 +689,18 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "aot_test",
     srcs = ["aot_test.py"],
+    config_tags_overrides = {
+        "tpu_v4_libtpu": {"ondemand": True},
+        "tpu_v5p_libtpu": {"ondemand": True},
+        "tpu_v6e_libtpu": {"ondemand": True},
+    },
+    enable_configs = [
+        "tpu_v4_libtpu",
+        "tpu_v5p_libtpu",
+        "tpu_v6e_libtpu",
+    ],
     tags = ["multiaccelerator"],
     deps = [
-        "//jax/experimental:pjit",
         "//jax/experimental:serialize_executable",
         "//jax/experimental:topologies",
     ] + py_deps([
@@ -598,6 +714,9 @@ jax_multiplatform_test(
     srcs = ["image_test.py"],
     backend_deps = {
         "cpu": py_deps(["torch"]),
+    },
+    backend_tags = {
+        "cpu": ["notsan"],
     },
     shard_count = {
         "cpu": 10,
@@ -655,7 +774,7 @@ jax_multiplatform_test(
         "cpu": ["notsan"],
     },
     shard_count = {
-        "gpu": 4,
+        "gpu": 10,
         "cpu": select({
             "//tests/config:tsan_freethreading_rbe": 8,
             "//conditions:default": 1,
@@ -674,6 +793,13 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "lax_control_flow_test",
     srcs = ["lax_control_flow_test.py"],
+    backend_tags = {
+        "cpu": [
+            "noasan",  # Test times out.
+            "nomsan",  # Test times out.
+            "notsan",  # Test times out.
+        ],
+    },
     shard_count = {
         "cpu": 15,
         "gpu": 15,
@@ -708,7 +834,10 @@ jax_multiplatform_test(
     srcs = ["lax_numpy_test.py"],
     backend_tags = {
         "tpu": ["notsan"],  # Test times out.
-        "cpu": ["notsan"],  # Test times out.
+        "cpu": [
+            "nomsan",  # Test times out.
+            "notsan",  # Test times out.
+        ],
     },
     shard_count = {
         "cpu": 45,
@@ -738,6 +867,10 @@ jax_multiplatform_test(
             "//tests/config:is_tsan": 5,
             "//conditions:default": 1,
         }),
+        "tpu": select({
+            "//tests/config:is_tsan": 4,
+            "//conditions:default": 1,
+        }),
     },
     deps = py_deps([
         "absl/testing",
@@ -748,6 +881,13 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "lax_numpy_operators_test",
     srcs = ["lax_numpy_operators_test.py"],
+    backend_tags = {
+        "cpu": [
+            "noasan",  # Test times out.
+            "notsan",  # Test times out.
+        ],
+        "gpu": ["noasan"],  # Test times out.
+    },
     shard_count = {
         "cpu": 30,
         "gpu": 30,
@@ -762,6 +902,9 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "lax_numpy_reducers_test",
     srcs = ["lax_numpy_reducers_test.py"],
+    backend_tags = {
+        "gpu": ["noasan"],  # Test times out.
+    },
     shard_count = {
         "cpu": 20,
         "gpu": 20,
@@ -777,6 +920,8 @@ jax_multiplatform_test(
     name = "lax_numpy_indexing_test",
     srcs = ["lax_numpy_indexing_test.py"],
     backend_tags = {
+        "cpu": ["noasan"],  # Times out.
+        "gpu": ["noasan"],  # Times out.
         "tpu": ["noasan"],  # Times out.
     },
     shard_count = {
@@ -802,11 +947,42 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "reduction_order_test",
+    srcs = ["reduction_order_test.py"],
+    deps = [
+        "//jax/_src:reduction_order",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "rng_order_test",
+    srcs = ["rng_order_test.py"],
+    deps = [
+        "//jax/_src:random",
+        "//jax/_src:rng_order",
+        "//jax/_src/pallas/fuser:block_spec",
+        "//jax/_src/pallas/mosaic:core",
+        "//jax/_src/pallas/mosaic:lowering",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "lax_numpy_setops_test",
     srcs = ["lax_numpy_setops_test.py"],
     backend_tags = {
         "tpu": ["notsan"],  # Test times out.
-        "cpu": ["notsan"],  # Test times out.
+        "cpu": [
+            "nomsan",  # Test times out.
+            "notsan",  # Test times out.
+        ],
     },
     shard_count = {
         "cpu": 5,
@@ -825,6 +1001,9 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "lax_numpy_ufuncs_test",
     srcs = ["lax_numpy_ufuncs_test.py"],
+    backend_tags = {
+        "gpu": ["noasan"],  # Test times out.
+    },
     shard_count = {
         "cpu": 5,
         "gpu": 4,
@@ -886,6 +1065,7 @@ jax_multiplatform_test(
     srcs = ["lax_scipy_special_functions_test.py"],
     backend_tags = {
         "cpu": [
+            "cpu:4",
             "nomsan",  # Times out.
             "notsan",  # Times out.
         ],
@@ -894,12 +1074,19 @@ jax_multiplatform_test(
             "notsan",  # Times out.
         ],
     },
+    minimal_shard_count = {
+        "tpu": 8,
+    },
     shard_count = {
-        "cpu": 30,
-        "gpu": 30,
+        "cpu": 50,
+        "gpu": 50,
         "tpu": 20,
     },
-    tags = ["noasan"],  # Times out under asan.
+    tags = [
+        "noasan",  # Times out under asan.
+        "noassert",  # Times out.
+        "nodebug",  # Times out.
+    ],
     deps = py_deps([
         "numpy",
         "scipy",
@@ -932,7 +1119,13 @@ jax_multiplatform_test(
     name = "lax_test",
     srcs = ["lax_test.py"],
     backend_tags = {
-        "cpu": ["not_run:arm"],  # Numerical issues, including https://github.com/jax-ml/jax/issues/24787
+        "cpu": [
+            "noasan",  # Times out.
+            "nomsan",  # Times out.
+            "not_run:arm",  # Numerical issues, including https://github.com/jax-ml/jax/issues/24787
+            "notsan",  # Times out.
+        ],
+        "gpu": ["noasan"],  # Times out.
         "tpu": ["noasan"],  # Times out.
     },
     shard_count = {
@@ -953,9 +1146,19 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "lax_autodiff_test",
     srcs = ["lax_autodiff_test.py"],
+    backend_tags = {
+        "cpu": [
+            "noasan",  # Times out.
+            "notsan",  # Times out.
+        ],
+        "gpu": ["noasan"],  # Times out.
+    },
     shard_count = {
         "cpu": 20,
-        "gpu": 20,
+        "gpu": if_oss(
+            40,
+            google_value = 20,
+        ),
         "tpu": 20,
     },
     deps = py_deps([
@@ -985,7 +1188,11 @@ jax_multiplatform_test(
     name = "lax_vmap_op_test",
     srcs = ["lax_vmap_op_test.py"],
     backend_tags = {
-        "cpu": ["noasan"],
+        "cpu": [
+            "noasan",
+            "notsan",  # Times out under tsan.
+        ],
+        "gpu": ["noasan"],  # Times out.
     },
     shard_count = {
         "cpu": 20,
@@ -1031,6 +1238,12 @@ jax_py_test(
         "//jax/_src:internal_test_util",
         "//jax/_src:test_util",
         # "//jax/docs",
+        "//jax/executor",
+        "//jax/pallas",
+        "//jax/pallas:fuser",
+        "//jax/pallas:mosaic_gpu",
+        "//jax/pallas:tpu",
+        "//jax/pallas:tpu_sc",
     ] + py_deps("absl/testing"),
 )
 
@@ -1046,6 +1259,7 @@ jax_multiplatform_test(
             "notsan",  # Times out.
         ],
         "cpu": [
+            "cpu:4",
             "noasan",
             "nomsan",
             "notsan",  # Times out.
@@ -1069,6 +1283,10 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "eigh_test",
     srcs = ["eigh_test.py"],
+    backend_tags = {
+        "cpu": ["nomsan"],  # Times out under msan.
+        "tpu": ["nomsan"],  # Times out under msan.
+    },
     shard_count = 10,
     tags = [
         "noasan",  # Times out under asan.
@@ -1084,6 +1302,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "linalg_sharding_test",
     srcs = ["linalg_sharding_test.py"],
+    backend_tags = {
+        "cpu": [
+            "notsan",  # Times out.
+        ],
+    },
     enable_backends = [
         "cpu",
     ],
@@ -1161,6 +1384,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",
+            "nomsan",  # Times out under msan.
         ],
         "gpu": [
             "noasan",  # Times out under asan.
@@ -1168,6 +1392,9 @@ jax_multiplatform_test(
         "tpu": [
             "noasan",  # Times out under asan.
         ],
+    },
+    env = {
+        "XLA_FLAGS": "--xla_gpu_autotune_level=0",
     },
     shard_count = {
         "cpu": 10,
@@ -1213,10 +1440,7 @@ jax_multiplatform_test(
             "noasan",  # Times out under asan.
         ],
     },
-    enable_configs = [
-        "gpu_v100",
-        "tpu_v3_x4",
-    ],
+    enable_configs = ["tpu_v3_x4"],
     minimal_shard_count = {
         "tpu": 8,
     },
@@ -1328,6 +1552,9 @@ jax_multiplatform_test(
     name = "qdwh_test",
     srcs = ["qdwh_test.py"],
     backend_tags = {
+        "cpu": [
+            "noasan",  # Times out
+        ],
         "gpu": [
             "noasan",  # Times out
         ],
@@ -1380,7 +1607,7 @@ jax_multiplatform_test(
         "gpu": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
-        "cpu": 30,
+        "cpu": 50,
         "gpu": 50,
         "tpu": 40,
     },
@@ -1405,6 +1632,8 @@ jax_multiplatform_test(
     name = "scipy_fft_test",
     srcs = ["scipy_fft_test.py"],
     backend_tags = {
+        "cpu": ["noasan"],  # Times out on CPU with asan.
+        "gpu": ["noasan"],  # Times out on GPU with asan.
         "tpu": [
             "noasan",
             "notsan",
@@ -1455,6 +1684,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Test times out under asan.
+            "notsan",  # Test times out under tsan.
         ],
         # TPU test times out under asan/msan/tsan (b/260710050)
         "tpu": [
@@ -1468,7 +1698,7 @@ jax_multiplatform_test(
         "gpu_h100",  # TODO(phawkins): numerical failure on h100
     ],
     env = {
-        "XLA_PYTHON_CLIENT_ALLOCATOR": "platform",
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
     },
     shard_count = {
         "cpu": 20,
@@ -1485,9 +1715,12 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "scipy_spatial_test",
     srcs = ["scipy_spatial_test.py"],
+    backend_tags = {
+        "cpu": ["notsan"],  # Times out
+    },
     shard_count = {
         "cpu": 2,
-        "gpu": 2,
+        "gpu": 5,
     },
     deps = py_deps([
         "absl/testing",
@@ -1500,8 +1733,17 @@ jax_multiplatform_test(
     name = "scipy_stats_test",
     srcs = ["scipy_stats_test.py"],
     backend_tags = {
-        "cpu": ["nomsan"],  # Times out
+        "cpu": [
+            "cpu:4",
+            "nomsan",  # Times out
+        ],
         "tpu": ["nomsan"],  # Times out
+    },
+    # Use fewer cases to prevent timeouts.
+    backend_variant_args = {
+        "cpu": ["--jax_num_generated_cases=40"],
+        "cpu_x32": ["--jax_num_generated_cases=40"],
+        "gpu_a100": ["--jax_num_generated_cases=40"],
     },
     shard_count = {
         "cpu": 50,
@@ -1606,6 +1848,7 @@ jax_multiplatform_test(
     backend_tags = {
         "cpu": [
             "noasan",  # Times out under asan
+            "nomsan",  # Times out under msan
             "notsan",  # Times out under tsan
         ],
         "tpu": [
@@ -1615,7 +1858,13 @@ jax_multiplatform_test(
     },
     shard_count = {
         "cpu": 5,
-        "gpu": 20,
+        "gpu": if_oss(
+            20,
+            google_value = select({
+                "//tools/cpp:asan_build": 40,  # Too slow under asan.
+                "//conditions:default": 20,
+            }),
+        ),
         "tpu": 10,
     },
     deps = [
@@ -1721,9 +1970,10 @@ jax_py_test(
     ]),
 )
 
-pytype_test(
+jax_py_test(
     name = "typing_test",
     srcs = ["typing_test.py"],
+    type_checking = True,
     deps = [
         "//jax",
         "//jax/_src:test_util",
@@ -1806,8 +2056,8 @@ jax_multiplatform_test(
         "//jax/_src:cache_key",
         "//jax/_src:compiler",
         "//jax/_src:custom_partitioning",
-        "//jax/experimental:pallas",
-        "//jax/experimental:pallas_tpu",
+        "//jax/pallas",
+        "//jax/pallas:tpu",
     ] + py_deps("absl/testing"),
 )
 
@@ -1971,11 +2221,15 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "mutable_array_test",
     srcs = ["mutable_array_test.py"],
+    backend_tags = {
+        "cpu": [
+            "noasan",  # Test times out.
+            "nomsan",  # Test times out.
+            "notsan",  # Test times out.
+        ],
+    },
     shard_count = {
-        "cpu": select({
-            "//tests/config:is_tsan": 20,
-            "//conditions:default": 10,
-        }),
+        "cpu": 10,
     },
     deps = py_deps([
         "absl/testing",
@@ -1997,10 +2251,18 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "ragged_collective_test",
     srcs = ["ragged_collective_test.py"],
+    backend_tags = {
+        "gpu": ["noasan"],  # Times out.
+        "tpu": [
+            "noasan",
+            "notsan",
+        ],  # Times out.
+    },
     enable_backends = [
         "gpu",
         "tpu",
     ],
+    shard_count = 4,
     tags = [
         "multiaccelerator",
     ],
@@ -2176,6 +2438,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "export_harnesses_multi_platform_test",
     srcs = ["export_harnesses_multi_platform_test.py"],
+    backend_tags = {
+        "cpu": [
+            "notsan",  # Times out
+        ],
+    },
     disable_configs = [
         "gpu_h100",  # Scarce resources.
     ],
@@ -2236,8 +2503,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "fused_attention_stablehlo_test",
     srcs = ["fused_attention_stablehlo_test.py"],
+    backend_tags = {
+        "gpu": ["noasan"],  # Times out.
+    },
     enable_backends = ["gpu"],
-    shard_count = 2,
+    shard_count = 4,
     deps = py_deps([
         "absl/testing",
         "numpy",
@@ -2253,6 +2523,12 @@ jax_multiplatform_test(
         "absl/testing",
         "numpy",
     ]),
+)
+
+jax_py_test(
+    name = "execution_options_test",
+    srcs = ["execution_options_test.py"],
+    deps = ["//jax"] + py_deps("absl/testing"),
 )
 
 jax_multiplatform_test(
@@ -2308,7 +2584,9 @@ jax_py_test(
 jax_multiplatform_test(
     name = "string_array_test",
     srcs = ["string_array_test.py"],
-    deps = py_deps([
+    deps = [
+        "//jax/extend",
+    ] + py_deps([
         "absl/testing",
         "numpy",
     ]),
@@ -2331,7 +2609,13 @@ jax_multiplatform_test(
     srcs = ["scaled_matmul_stablehlo_test.py"],
     enable_backends = ["gpu"],
     shard_count = {
-        "gpu": 4,
+        "gpu": if_oss(
+            4,
+            google_value = select({
+                "//tools/cpp:asan_build": 10,  # Too slow under asan.
+                "//conditions:default": 4,
+            }),
+        ),
     },
     tags = [
         "multiaccelerator",
@@ -2411,6 +2695,7 @@ exports_files(
         "colocated_python_test.py",
         "compilation_cache_test.py",
         "custom_api_test.py",
+        "donation_recovery_test.py",
         "layout_test.py",
         "memories_test.py",
         "pjit_test.py",
@@ -2463,5 +2748,33 @@ jax_py_test(
         "//jax/_src:test_util",
     ] + py_deps([
         "absl/testing",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "gpu_info_test",
+    srcs = ["gpu_info_test.py"],
+    enable_backends = [
+        "cpu",
+        "gpu",
+    ],
+    shard_count = 1,
+    deps = [
+        "//jax/_src:gpu_info",
+    ] + py_deps([
+        "absl/testing",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "lax_nd_loop_test",
+    srcs = ["lax_nd_loop_test.py"],
+    enable_backends = [
+        "cpu",
+        "tpu",
+    ],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
     ]),
 )

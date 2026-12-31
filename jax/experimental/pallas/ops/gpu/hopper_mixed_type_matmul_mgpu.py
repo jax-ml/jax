@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Matrix Multiplication kernel for Hopper GPUs."""
+import jax.pallas as pl
+import jax.pallas.mosaic_gpu as plgpu
 import statistics
 import dataclasses
 import enum
@@ -22,8 +24,6 @@ from jax._src import dtypes
 from jax import lax
 from jax._src import test_util as jtu  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-import jax.experimental.pallas as pl
-import jax.experimental.pallas.mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
 import numpy as np

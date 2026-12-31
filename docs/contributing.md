@@ -282,7 +282,7 @@ rule target with `__init__.py` in sources, add it to `py_srcs` list.
    The content of the file `jax/test_package/BUILD`:
 
    ```
-   pytype_strict_library(
+   py_library(
       name = "init",
       srcs = ["__init__.py"],
       visibility = ["//visibility:public"],
@@ -309,7 +309,7 @@ rule target with the new file in sources, add it to `py_srcs` list.
    The content of the file `jax/test_package/BUILD`:
 
    ```
-   pytype_strict_library(
+   py_library(
       name = "example",
       srcs = ["__init__.py",
                "example.py"],

@@ -39,6 +39,16 @@ logger = logging.getLogger(__name__)
 _T = TypeVar('_T')
 
 
+def _parse_bool_str(val: str, name: str) -> bool:
+  val_lower = val.lower()
+  if val_lower in ('y', 'yes', 't', 'true', 'on', '1'):
+    return True
+  elif val_lower in ('n', 'no', 'f', 'false', 'off', '0'):
+    return False
+  else:
+    raise ValueError(f"invalid truth value {val!r} for {name!r}")
+
+
 def bool_env(varname: str, default: bool) -> bool:
   """Read an environment variable and interpret it as a boolean.
 
@@ -51,13 +61,7 @@ def bool_env(varname: str, default: bool) -> bool:
   Raises: ValueError if the environment variable is anything else.
   """
   val = os.getenv(varname, str(default))
-  val = val.lower()
-  if val in ('y', 'yes', 't', 'true', 'on', '1'):
-    return True
-  elif val in ('n', 'no', 'f', 'false', 'off', '0'):
-    return False
-  else:
-    raise ValueError(f"invalid truth value {val!r} for environment {varname!r}")
+  return _parse_bool_str(val, varname)
 
 def int_env(varname: str, default: int) -> int:
   """Read an environment variable and interpret it as an integer."""
@@ -209,6 +213,12 @@ register_trace_context_callback = []
 trace_context = config_ext.trace_context
 trace_context_names = config_ext.trace_context_names
 
+jaxpr_eqn_ctx_vals = config_ext.jaxpr_eqn_ctx_vals
+jaxpr_eqn_ctx_names = config_ext.jaxpr_eqn_ctx_names
+swap_local_jaxpr_eqn_ctx = config_ext.swap_local_jaxpr_eqn_ctx
+set_local_jaxpr_eqn_ctx = config_ext.set_local_jaxpr_eqn_ctx
+
+
 config = Config()
 
 _read = config._read
@@ -240,11 +250,14 @@ class State(config_ext.Config[_T]):
       default_context_manager_value: Any = no_default,
       include_in_jit_key: bool = False,
       include_in_trace_context: bool = False,
+      include_in_jaxpr_eqn_ctx: bool = False,
   ):
     if parser is not None:
       default = parser(default)
-    super().__init__(name, default, include_in_jit_key=include_in_jit_key,
-                     include_in_trace_context=include_in_trace_context)
+    super().__init__(
+        name, default, include_in_jit_key=include_in_jit_key,
+        include_in_trace_context=include_in_trace_context,
+        include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
     self._name = name
     self.__name__ = name[4:] if name.startswith('jax_') else name
     self.__doc__ = (f"Context manager for `{name}` config option"
@@ -347,6 +360,7 @@ def bool_state(
     extra_description: str = '',
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
     validator: Callable[[str], None] | None = None,
 ) -> State[bool]:
   """Set up thread-local state and return a contextmanager for managing it.
@@ -379,6 +393,8 @@ def bool_state(
       JIT cache key.
     include_in_trace_context: bool, optional: whether to include the state in
       the trace context.
+    include_in_jaxpr_eqn_ctx: bool, optional: whether to include the state in
+      the jaxpr equation context.
     validator: optional function to validate the value of the config option.
 
   Returns:
@@ -417,14 +433,22 @@ def bool_state(
   def parser(val):
     if validator:
       validator(val)
-    return bool(val)
+    if isinstance(val, bool):
+      return val
+    if isinstance(val, str):
+      return _parse_bool_str(val, name)
+    raise TypeError(
+        f"Value for bool config option {name!r} must be a bool or str, got "
+        f"{val!r} of type {getattr(type(val), '__name__', type(val))}"
+    )
 
   s = State[bool](
       name, default, help, update_global_hook=update_global_hook,
       update_thread_local_hook=update_thread_local_hook,
       extra_description=extra_description, default_context_manager_value=True,
       parser=parser, include_in_jit_key=include_in_jit_key,
-      include_in_trace_context=include_in_trace_context)
+      include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
   config.add_option(name, s, bool, meta_args=[], meta_kwargs={"help": help})
   setattr(Config, name, property(lambda _: s.value))
   return s
@@ -440,6 +464,7 @@ def optional_bool_state(
     extra_description: str = '',
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
     validator: Callable[[str], None] | None = None):
   if default is not None and not isinstance(default, bool):
     raise TypeError(f"Default value must be of type bool, got {default} "
@@ -454,14 +479,23 @@ def optional_bool_state(
   def parser(val):
     if validator is not None:
       validator(val)
-    return None if val is None else bool(val)
+    if val is None or isinstance(val, bool):
+      return val
+    if isinstance(val, str):
+      return _parse_bool_str(val, name)
+    raise TypeError(
+        f"Value for optional bool config option {name!r} must be a bool, str, "
+        f"or None, got {val!r} of type "
+        f"{getattr(type(val), '__name__', type(val))}"
+    )
 
   s = State[bool | None](
       name, default, help, update_global_hook=update_global_hook,  # type: ignore
       update_thread_local_hook=update_thread_local_hook,
       extra_description=extra_description, default_context_manager_value=True,
       parser=parser, include_in_jit_key=include_in_jit_key,
-      include_in_trace_context=include_in_trace_context)
+      include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
   config.add_option(name, s, bool, meta_args=[], meta_kwargs={"help": help})
   setattr(Config, name, property(lambda _: s.value))
   return s
@@ -477,6 +511,7 @@ def enum_state(
     update_thread_local_hook: Callable[[str | None], None] | None = None,
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
     extra_validator: Callable[[str], None] | None = None,
 ) -> State[str]:
   """Set up thread-local state and return a contextmanager for managing it.
@@ -526,6 +561,7 @@ def enum_state(
       parser=parser,
       include_in_jit_key=include_in_jit_key,
       include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx,
   )
   config.add_option(
       name, s, 'enum',
@@ -546,6 +582,7 @@ def optional_enum_state(
     update_thread_local_hook: Callable[[str | None], None] | None = None,
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
 ) -> State[str | None]:
   """Set up thread-local state and return a contextmanager for managing it.
 
@@ -584,6 +621,7 @@ def optional_enum_state(
       name, default, help, update_global_hook, update_thread_local_hook,
       parser, include_in_jit_key=include_in_jit_key,
       include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx,
   )
   config.add_option(
       name, s, 'enum',
@@ -604,6 +642,7 @@ def enum_class_state[EnumType: enum.Enum](
     update_thread_local_hook: Callable[[EnumType | None], None] | None = None,
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
     extra_validator: Callable[[EnumType], None] | None = None,
 ) -> State[EnumType]:
   """Set up thread-local state and return a contextmanager for managing it.
@@ -622,6 +661,8 @@ def enum_class_state[EnumType: enum.Enum](
       JIT cache key.
     include_in_trace_context: bool, optional: whether to include the state in
       the trace context.
+    include_in_jaxpr_eqn_ctx: bool, optional: whether to include the state in
+      the jaxpr equation context.
     extra_validator: optional function to validate the value of the config
       option.
 
@@ -663,6 +704,7 @@ def enum_class_state[EnumType: enum.Enum](
       parser=parser,
       include_in_jit_key=include_in_jit_key,
       include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx,
   )
   config.add_option(
       name, s, 'enum_class',
@@ -682,6 +724,7 @@ def int_state(
     update_thread_local_hook: Callable[[int | None], None] | None = None,
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
     validator: Callable[[Any], None] | None = None,
 ) -> State[int]:
   """Set up thread-local state and return a contextmanager for managing it.
@@ -722,7 +765,8 @@ def int_state(
   s = State[int](name, default, help, update_global_hook,
                  update_thread_local_hook, parser,
                  include_in_jit_key=include_in_jit_key,
-                 include_in_trace_context=include_in_trace_context)
+                 include_in_trace_context=include_in_trace_context,
+                 include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
   config.add_option(name, s, int, meta_args=[], meta_kwargs={"help": help})
   setattr(Config, name, property(lambda _: s.value))
   return s
@@ -829,6 +873,7 @@ def optional_string_state(
     update_global_hook: Callable[[str], None] | None = None,
     update_thread_local_hook: Callable[[str | None], None] | None = None,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
 ) -> State[str | None]:
   """Set up thread-local state and return a contextmanager for managing it.
 
@@ -864,7 +909,8 @@ def optional_string_state(
       update_global_hook=update_global_hook,
       update_thread_local_hook=update_thread_local_hook,
       validator=validator,
-      include_in_trace_context=include_in_trace_context)
+      include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
 
 def string_or_object_state(
     name: str,
@@ -876,6 +922,7 @@ def string_or_object_state(
     validator: Callable[[Any], None] | None = None,
     include_in_jit_key: bool = False,
     include_in_trace_context: bool = False,
+    include_in_jaxpr_eqn_ctx: bool = False,
 ) -> State[Any]:
   """Set up thread-local state and return a contextmanager for managing it.
 
@@ -914,7 +961,8 @@ def string_or_object_state(
   s = State[Any](
       name, default, help, update_global_hook, update_thread_local_hook,
       parser, include_in_jit_key=include_in_jit_key,
-      include_in_trace_context=include_in_trace_context)
+      include_in_trace_context=include_in_trace_context,
+      include_in_jaxpr_eqn_ctx=include_in_jaxpr_eqn_ctx)
   setattr(Config, name, property(lambda _: s.value))
   config.add_option(name, s, str, meta_args=[], meta_kwargs={"help": help})
   return s
@@ -994,6 +1042,7 @@ compute_on_context_manager = config_ext.Config[Any](
     None,
     include_in_jit_key=True,
     include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
 )
 xla_metadata_context_manager = config_ext.Config[Any](
     'xla_metadata_context_manager',
@@ -1097,6 +1146,24 @@ jax2tf_default_native_serialization = bool_state(
         'the flag may be removed in the future. '
         'Starting with JAX 0.4.31 non-native serialization is deprecated.'
     )
+)
+
+# TODO(b/593224548): Canonicalize unconditionally and remove this flag by
+# 2027-03-31.
+jax2tf_call_tf_canonicalize_symbol_names = bool_state(
+    name='jax2tf_call_tf_canonicalize_symbol_names',
+    default=bool_env('JAX2TF_CALL_TF_CANONICALIZE_SYMBOL_NAMES', False),
+    help=(
+        'If True, call_tf renames the functions of the lowered TF function '
+        'deterministically (e.g. `layer_1_while_cond_1686285_const_0__.3` -> '
+        '`layer_while_cond_const____0__`). TF names generated '
+        'functions with a process-global counter, so without renaming the '
+        'same jitted function can lower to different symbol names, and '
+        'different compilation cache keys, in different processes. Off by '
+        'default to keep the lowered names unchanged for existing users.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
 )
 
 jax_serialization_version = int_state(
@@ -1225,10 +1292,9 @@ check_static_indices = bool_state(
 
 captured_constants_warn_bytes = int_state(
     name='jax_captured_constants_warn_bytes',
-    default=2 * 10 ** 9,
+    default=-1,
     help=('The number of bytes of parameters that may be captured as constants '
-          'before a warning is issued. Defaults to approximately 2GB. '
-          'Set to -1 to disable issuing a warning.'
+          'before a warning is issued. Set to -1 to disable issuing a warning.'
     )
 )
 
@@ -1410,7 +1476,8 @@ threefry_partitionable = bool_state(
           'computation. With this flag, the communication overheads disappear '
           'in some cases.'),
     include_in_jit_key=True,
-    include_in_trace_context=True)
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True)
 
 threefry_gpu_kernel_lowering = bool_state(
     name='jax_threefry_gpu_kernel_lowering',
@@ -1428,23 +1495,27 @@ use_direct_linearize = bool_state(
     include_in_jit_key=True,
     include_in_trace_context=True)
 
-use_simplified_jaxpr_constants = bool_state(
-    name='jax_use_simplified_jaxpr_constants',
-    default=False,
-    help=('Enable a simplification of the handling of closed-over constants '
-          'in Jaxpr. The value `True` enables the new behavior. '
-          'This flag will exist only briefly, while we transition '
-          'users. See https://docs.jax.dev/en/latest/internals/constants.html.'
-          'DO NOT RELY ON THIS FLAG.'),
+allowed_constants_max_bytes = int_state(
+    name='jax_allowed_constants_max_bytes',
+    default=-1,
+    help=('Maximum size in bytes of a constant that is allowed to be '
+          'closed over. Closed-over constants larger than this result in an '
+          'error citing their first use site. Closed-over constants at most '
+          'this size are handled according to jax_embedded_constants_max_bytes.'
+          ' A special value of -1 indicates no limit, allowing constants of '
+          'any size. '
+          'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
 embedded_constants_max_bytes = int_state(
     name='jax_embedded_constants_max_bytes',
-    default=32,
+    default=1024,
     help=('Maximum size in bytes of a constant that is allowed to be '
           'embedded in the lowered HLO. Constants larger than this '
           'are hoisted as additional arguments to the executable. '
+          'A special value of -1 indicates no limit, embedding all '
+          'closed-over constants. '
           'See https://docs.jax.dev/en/latest/internals/constants.html.'),
     include_in_jit_key=True,
     include_in_trace_context=True)
@@ -1458,7 +1529,26 @@ remove_size_one_mesh_axis_from_type = bool_state(
     default=False,
     help="Removes mesh axes of size 1 from ShapedArray.sharding and vma",
     include_in_jit_key=True,
-    include_in_trace_context=True)
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True)
+
+
+def _parse_no_collectives(val):
+  if not isinstance(val, (set, frozenset)):
+    raise TypeError(
+        f"Expected axis name(s) as set or frozenset, got {val} of type {type(val)}")
+  return frozenset(val)
+
+
+no_collectives = State[frozenset[Any]](
+    'jax_no_collectives',
+    frozenset(),
+    help='Forbid collectives across the specified mesh axes in Explicit mode.',
+    parser=_parse_no_collectives,
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
 
 # TODO make it so people don't use this, this is internal...
 _check_vma = bool_state(
@@ -1470,7 +1560,7 @@ _check_vma = bool_state(
 
 softmax_custom_jvp = bool_state(
     name='jax_softmax_custom_jvp',
-    default=False,
+    default=True,
     upgrade=True,
     help=('Use a new custom_jvp rule for jax.nn.softmax. The new rule should '
           'improve memory usage and stability. Set True to use new '
@@ -1707,7 +1797,9 @@ numpy_dtype_promotion = enum_class_state(
     help=('Specify the rules used for implicit type promotion in operations '
           'between arrays. Options are "standard" or "strict"; in strict-mode, '
           'binary operations between arrays of differing strongly-specified '
-          'dtypes will result in an error.'),
+          'dtypes will result in an error, except for promotions between '
+          'floating-point and complex dtypes of matching element precision '
+          '(float32 with complex64, or float64 with complex128).'),
     include_in_jit_key=True,
     include_in_trace_context=True)
 
@@ -1834,8 +1926,9 @@ default_matmul_precision = optional_enum_state(
         'ANY_F8_ANY_F8_F32', 'ANY_F8_ANY_F8_F32_FAST_ACCUM', 'ANY_F8_ANY_F8_ANY',
         'ANY_F8_ANY_F8_ANY_FAST_ACCUM', 'F16_F16_F16', 'F16_F16_F32',
         'BF16_BF16_BF16', 'BF16_BF16_F32', 'BF16_BF16_F32_X3',
-        'BF16_BF16_F32_X6', 'BF16_BF16_F32_X9', 'TF32_TF32_F32',
-        'TF32_TF32_F32_X3', 'F32_F32_F32', 'F64_F64_F64',
+        'BF16_BF16_F32_X6', 'BF16_BF16_F32_X9', 'F8E4M3FN_F8E4M3FN_F32_X3',
+        'F8E4M3FN_F8E4M3FN_F32_X4', 'TF32_TF32_F32', 'TF32_TF32_F32_X3',
+        'F32_F32_F32', 'F64_F64_F64',
     ],
     default=None,
     help=('Control the default matmul and conv precision for 32bit inputs.\n\n'
@@ -1868,7 +1961,8 @@ allow_f16_reductions = bool_state(
     help=('If False, `reduce_sum` on `f16` or `bf16` inputs will raise an error.'
           'Defaults to True.'),
     include_in_jit_key=True,
-    include_in_trace_context=True)
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True)
 
 
 traceback_filtering = enum_state(
@@ -1895,6 +1989,17 @@ use_emit_pipeline_primitive = bool_state(
     help="Controls whether to use the emit_pipeline primitive.",
     include_in_jit_key=True,
     include_in_trace_context=True)
+
+pallas_tpu_pipeline_explicit_indices = bool_state(
+    name='jax_pallas_tpu_pipeline_explicit_indices',
+    default=False,
+    help=(
+        'If True, pltpu.emit_pipeline* passes a pltpu.PipelineStep as the '
+        'first argument to `body` by default.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
 
 
 # This flag is for internal use.
@@ -2225,12 +2330,7 @@ use_shardy_partitioner = bool_state(
     name='jax_use_shardy_partitioner',
     default=True,
     upgrade=True,
-    help=(
-        'Whether to lower to Shardy. See the migration guide for more '
-        'information: https://docs.jax.dev/en/latest/shardy_jax_migration.html.'
-    ),
-    include_in_jit_key=True,
-    include_in_trace_context=True,
+    help='DEPRECATED: Shardy is now always enabled; this flag has no effect.',
 )
 
 use_cpp_shard_args = bool_state(
@@ -2297,6 +2397,28 @@ use_high_dynamic_range_gumbel = bool_state(
     default=False,
     help='If True, gumbel noise draws two samples to cover low probability '
          'events with more precision.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+random_normal_mode = enum_state(
+    name='jax_random_normal_mode',
+    enum_values=['low', 'high', 'highest'],
+    default='low',
+    help='Default precision mode for jax.random.normal.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+legacy_random_uniform = bool_state(
+    name='jax_legacy_random_uniform',
+    default=True,
+    help=(
+        'If True, jax.random.uniform uses the legacy nmant-bit mantissa '
+        'bitcast conversion. If False, it uses the (nmant + 1)-bit '
+        'shift-and-scale conversion.'
+    ),
+    include_in_jit_key=True,
     include_in_trace_context=True,
 )
 
@@ -2335,18 +2457,6 @@ jax_ragged_dot_use_ragged_dot_instruction = bool_state(
     ),
 )
 
-jax_ragged_dot_use_gpu_pallas_triton_lowering = bool_state(
-    name='jax_ragged_dot_use_gpu_pallas_triton_lowering',
-    default=False,
-    help=(
-        '(GPU only) If True, use Pallas Triton lowering for ragged_dot()'
-        ' lowering. Otherwise, rely on the default lowering for'
-        ' ragged_dot_general_p.'
-    ),
-    include_in_jit_key=True,
-    include_in_trace_context=True,
-)
-
 jax_pallas_verbose_errors = bool_flag(
     'jax_pallas_verbose_errors',
     default=bool_env('JAX_PALLAS_VERBOSE_ERRORS', False),
@@ -2370,10 +2480,9 @@ jax_mosaic_allow_hlo = bool_state(
     help='Allow hlo dialects in Mosaic',
 )
 
-# TODO(b/565931093): Remove this flag once the feature is enabled by default.
 jax_mosaic_unzip_debug_locations = bool_state(
     name='jax_mosaic_unzip_debug_locations',
-    default=False,
+    default=True,
     help='Whether to unzip debug locations from Mosaic kernel bytecode.',
 )
 
@@ -2436,3 +2545,77 @@ distributed_verify_secure_credentials = bool_state(
     default=False,
     help=('If true, jax.distributed.initialize() aborts instead of using '
           'insecure channels.'))
+
+jax_accurate_erf_inv = bool_state(
+    name='jax_accurate_erf_inv',
+    default=True,
+    help=(
+        'Temporary flag enabling more accurate erf_inv lowering near'
+        ' ``|x| = 1``.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+jax_tanh_sech_jvp = bool_state(
+    name='jax_tanh_sech_jvp',
+    default=False,
+    help=(
+        'Temporary flag enabling closed ``(tanh, sech^2)`` JVP for'
+        ' ``AccuracyMode.HIGHEST`` ``tanh`` and ``logistic``.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+jax_accurate_logistic = bool_state(
+    name='jax_accurate_logistic',
+    default=False,
+    help=(
+        'Temporary flag enabling ``exp(-|x|)`` lowering for'
+        ' ``AccuracyMode.HIGHEST`` ``lax.logistic``.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+jax_partitioning = bool_state(
+    name='jax_partitioning',
+    default=False,
+    help='Lower explicit-mesh collectives via shard_map instead of Shardy.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
+
+jax_to_pallas = bool_state(
+    name='jax_to_pallas',
+    default=False,
+    help='Lower per-shard TPU primitives to Pallas via jaxpr passes.',
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
+)
+
+cpu_flush_subnormals = bool_state(
+    name='jax_cpu_flush_subnormals',
+    default=True,
+    help=(
+        'If True (the default), flushes subnormal floating-point inputs and'
+        ' outputs to zero on CPU.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)
+
+fix_reduce_chooser_jvp = bool_state(
+    name='jax_fix_reduce_chooser_jvp',
+    default=False,
+    help=(
+        'If True, use fix_value_p in reduce_max/reduce_min JVP rules to '
+        'ensure bitwise-equivalent values across reductions and equality '
+        'comparisons.'
+    ),
+    include_in_jit_key=True,
+    include_in_trace_context=True,
+)

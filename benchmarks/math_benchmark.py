@@ -37,6 +37,7 @@ _SET_ENV = flags.DEFINE_multi_string(
 
 def math_benchmark(*args):
   def decorator(func):
+    last_wrapper = func
     for test_case in args[0]:
 
       @benchmark.register(name=f"{func.__name__}_{test_case['name']}")
@@ -44,7 +45,9 @@ def math_benchmark(*args):
       def wrapper(state, test_case=test_case):
         return func(state, **test_case)
 
-    return wrapper
+      last_wrapper = wrapper
+
+    return last_wrapper
 
   return decorator
 

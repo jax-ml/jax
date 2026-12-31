@@ -13,10 +13,8 @@
 # limitations under the License.
 
 
-from functools import partial
+from functools import partial, reduce
 import operator
-
-import numpy as np
 
 from jax._src import api
 from jax._src import dtypes
@@ -24,11 +22,18 @@ from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.lax import lax as lax_internal
 from jax._src.numpy import einsum as jnp_einsum
+from jax._src.numpy import ufuncs
 from jax._src.scipy import linalg as jsp_linalg
-from jax._src.tree_util import (tree_leaves, tree_map, tree_structure,
-                                tree_reduce, Partial)
+from jax._src.tree_util import (
+    Partial,
+    tree_leaves,
+    tree_map,
+    tree_reduce,
+    tree_structure,
+)
 from jax._src.typing import Array, ArrayLike
 from jax._src.util import safe_map as map
+import numpy as np
 
 
 _dot = partial(jnp.dot, precision=lax.Precision.HIGHEST)
@@ -100,10 +105,54 @@ def _normalize_matvec(f):
         f'linear operator must be either a function or ndarray: {f}')
 
 
+def _max_abs_exponent(tree):
+  leaves = [x for x in tree_leaves(tree) if np.size(x) > 0]
+  if not leaves:
+    return np.int32(0)
+  min_i32 = np.int32(np.iinfo(np.int32).min)
+  exps = []
+  finites = []
+  for x in leaves:
+    leaf_max = jnp.max(jnp.abs(x.real))
+    if jnp.iscomplexobj(x):
+      leaf_max = jnp.maximum(leaf_max, jnp.max(jnp.abs(x.imag)))
+    m, e = ufuncs.frexp(leaf_max)
+    finites.append(jnp.isfinite(m))
+    exps.append(jnp.where(m > 0, e, min_i32))
+  exp = reduce(jnp.maximum, exps)
+  finite = reduce(jnp.logical_and, finites)
+  return jnp.where(finite & (exp > min_i32), exp, np.int32(0))
+
+
+def _ldexp_tree(tree, exp):
+  def scale_leaf(x):
+    dtype = dtypes.dtype(x)
+    weak_type = dtypes.is_weakly_typed(x)
+    if dtypes.issubdtype(dtype, np.complexfloating):
+      out = lax.complex(ufuncs.ldexp(x.real, exp), ufuncs.ldexp(x.imag, exp))
+    else:
+      out = ufuncs.ldexp(x, exp)
+    return lax_internal._convert_element_type(out, dtype, weak_type)
+
+  return tree_map(scale_leaf, tree)
+
+
 def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
+  # Rescale by a power of two so inner products do not underflow or overflow
+  # for extreme right-hand side or initial-guess magnitudes (e.g. reverse-mode
+  # cotangents), while keeping normal-range arithmetic bitwise identical.
+  exp = _max_abs_exponent((b, x0))
+  b = _ldexp_tree(b, -exp)
+  x0 = _ldexp_tree(x0, -exp)
 
   # tolerance handling uses the "non-legacy" behavior of scipy.sparse.linalg.cg
   bs = _vdot_real_tree(b, b)
+  if isinstance(atol, (int, float, np.floating, np.integer)):
+    atol_m, atol_e = np.frexp(atol)
+    atol = ufuncs.ldexp(atol_m, atol_e - exp)
+  else:
+    atol = ufuncs.ldexp(atol, -exp)
+  atol = lax_internal._convert_element_type(atol, dtypes.dtype(bs))
   atol2 = jnp.maximum(jnp.square(tol) * bs, jnp.square(atol))
 
   # https://en.wikipedia.org/wiki/Conjugate_gradient_method#The_preconditioned_conjugate_gradient_method
@@ -111,29 +160,37 @@ def _cg_solve(A, b, x0=None, *, maxiter, tol=1e-5, atol=0.0, M=_identity):
   def cond_fun(value):
     _, r, gamma, _, k = value
     rs = gamma.real if M is _identity else _vdot_real_tree(r, r)
-    return (rs > atol2) & (k < maxiter)
+    return (rs > atol2) & (gamma.real > 0) & (k < maxiter)
 
   def body_fun(value):
     x, r, gamma, p, k = value
     Ap = A(p)
-    alpha = gamma / _vdot_real_tree(p, Ap).astype(dtype)
+    pAp = lax_internal._convert_element_type(
+        _vdot_real_tree(p, Ap), dtype, weak_type
+    )
+    alpha = jnp.where(pAp.real > 0, gamma / pAp, 0)
     x_ = _add(x, _mul(alpha, p))
     r_ = _sub(r, _mul(alpha, Ap))
     z_ = M(r_)
-    gamma_ = _vdot_real_tree(r_, z_).astype(dtype)
+    gamma_ = lax_internal._convert_element_type(
+        _vdot_real_tree(r_, z_), dtype, weak_type
+    )
+    gamma_ = jnp.where(pAp.real > 0, gamma_, 0)
     beta_ = gamma_ / gamma
     p_ = _add(z_, _mul(beta_, p))
     return x_, r_, gamma_, p_, k + 1
 
   r0 = _sub(b, A(x0))
   p0 = z0 = M(r0)
-  dtype = dtypes.result_type(*tree_leaves(p0))
-  gamma0 = _vdot_real_tree(r0, z0).astype(dtype)
+  dtype, weak_type = dtypes.lattice_result_type(*tree_leaves(p0))
+  gamma0 = lax_internal._convert_element_type(
+      _vdot_real_tree(r0, z0), dtype, weak_type
+  )
   initial_value = (x0, r0, gamma0, p0, 0)
 
   x_final, *_ = lax.while_loop(cond_fun, body_fun, initial_value)
 
-  return x_final
+  return _ldexp_tree(x_final, exp)
 
 
 # aliases for working with pytrees
@@ -194,7 +251,9 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
   if x0 is None:
     x0 = tree_map(jnp.zeros_like, b)
 
-  b, x0 = api.device_put((b, x0))
+  # Separate calls keep x0 independent of b under jax.linear_transpose.
+  b = api.device_put(b)
+  x0 = api.device_put(x0)
 
   if maxiter is None:
     size = sum(bi.size for bi in tree_leaves(b))
@@ -217,6 +276,14 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
 
   isolve_solve = partial(
       _isolve_solve, x0=x0, tol=tol, atol=atol, maxiter=maxiter, M=M)
+  transpose_solve = partial(
+      _isolve_solve,
+      x0=tree_map(jnp.zeros_like, x0),
+      tol=tol,
+      atol=atol,
+      maxiter=maxiter,
+      M=M,
+  )
 
   # real-valued positive-definite linear operators are symmetric
   def real_valued(x):
@@ -224,8 +291,12 @@ def _isolve(_isolve_solve, A, b, x0=None, *, tol=1e-5, atol=0.0,
   symmetric = all(map(real_valued, tree_leaves(b))) \
     if check_symmetric else False
   x = lax.custom_linear_solve(
-      A, b, solve=isolve_solve, transpose_solve=isolve_solve,
-      symmetric=symmetric)
+      A,
+      b,
+      solve=isolve_solve,
+      transpose_solve=transpose_solve,
+      symmetric=symmetric,
+  )
   info = None
   return x, info
 
@@ -493,8 +564,10 @@ def _gmres_incremental(A, b, x0, unit_residual, residual_norm, ptol, restart, M)
   carry = (0, residual_norm, V, R, beta_vec, givens)
   carry = lax.while_loop(loop_cond, arnoldi_qr_step, carry)
   k, residual_norm, V, R, beta_vec, _ = carry
-  del k  # Until we figure out how to pass this to the user.
 
+  # beta_vec[k] is the residual estimate, not a solution coefficient.
+  # If we stopped early, zero it before solving the padded system.
+  beta_vec = beta_vec.at[k].set(0)
   y = jsp_linalg.solve_triangular(R[:, :-1].T, beta_vec[:-1])
   dx = tree_map(lambda X: _dot(X[..., :-1], y), V)
 
@@ -665,7 +738,9 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
   A = _normalize_matvec(A)
   M = _normalize_matvec(M)
 
-  b, x0 = api.device_put((b, x0))
+  # Separate calls keep x0 independent of b under jax.linear_transpose.
+  b = api.device_put(b)
+  x0 = api.device_put(x0)
   size = sum(bi.size for bi in tree_leaves(b))
 
   if maxiter is None:
@@ -677,13 +752,6 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
         'x0 and b must have matching tree structure: '
         f'{tree_structure(x0)} vs {tree_structure(b)}')
 
-  b_norm = _norm(b)
-  atol = jnp.maximum(tol * b_norm, atol)
-
-  Mb = M(b)
-  Mb_norm = _norm(Mb)
-  ptol = Mb_norm * jnp.minimum(1.0, atol / b_norm)
-
   if solve_method == 'incremental':
     gmres_func = _gmres_incremental
   elif solve_method == 'batched':
@@ -692,8 +760,17 @@ def gmres(A, b, x0=None, *, tol=1e-5, atol=0.0, restart=20, maxiter=None,
     raise ValueError(f"invalid solve_method {solve_method}, must be either "
                      "'incremental' or 'batched'")
 
+  # Tolerances are computed from each solve's own right-hand side so that the
+  # solve can be transposed with respect to `b`.
   def _solve(A, b):
-    return _gmres_solve(A, b, x0, atol, ptol, restart, maxiter, M, gmres_func)
+    b_norm = _norm(b)
+    solve_atol = jnp.maximum(tol * b_norm, atol)
+    safe_b_norm = jnp.where(b_norm == 0, 1, b_norm)
+    ptol = jnp.where(
+        b_norm == 0, 0,
+        _norm(M(b)) * jnp.minimum(1.0, solve_atol / safe_b_norm))
+    return _gmres_solve(A, b, x0, solve_atol, ptol, restart, maxiter, M,
+                        gmres_func)
   x = lax.custom_linear_solve(A, b, solve=_solve, transpose_solve=_solve)
 
   failed = jnp.isnan(_norm(x))

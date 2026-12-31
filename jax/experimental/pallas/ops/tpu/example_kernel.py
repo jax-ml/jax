@@ -14,7 +14,7 @@
 
 """Kernels used for testing pallas_call."""
 
-from jax.experimental import pallas as pl
+from jax import pallas as pl
 
 
 def double_kernel(x_ref, y_ref):

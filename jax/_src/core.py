@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import builtins
 from collections import Counter, defaultdict, deque, namedtuple
 from collections.abc import (Callable, Collection, Hashable, Iterable, Iterator,
                              Sequence, MutableSet, MutableMapping)
@@ -48,20 +49,18 @@ from jax._src.errors import (
     ConcretizationTypeError, TracerArrayConversionError, TracerBoolConversionError,
     TracerIntegerConversionError, UnexpectedTracerError)
 from jax._src import flattree as ft
-from jax._src import linear_util as lu
-from jax._src.tree_util import tree_map
+from jax._src.tree_util import KeyPath, keystr, tracing_registry, tree_map
 from jax._src import source_info_util
 from jax._src.util import (safe_zip, safe_map, curry, tuple_insert,
                            tuple_delete, cache, HashableWrapper,
                            weakref_lru_cache, partition_list, StrictABCMeta,
                            foreach, weakref_cache_key_types, set_module,
-                           weak_value_interner, immutable)
+                           weak_value_interner, immutable, pprint_bytes)
 import jax._src.pretty_printer as pp
 from jax._src.named_sharding import NamedSharding, get_replicated_axes
 from jax._src import named_sharding as ns
 from jax._src.sharding import Sharding
-from jax._src.layout import (Format, AutoLayout, AutoLayoutSingleton,
-                             get_layout_mode, LayoutMode, layout_tracing_mode)
+from jax._src.layout import Format, Layout, AutoLayout, AutoLayoutSingleton
 from jax._src.lib import _jax
 from jax._src import traceback_util
 from jax._src.typing import Array, ArrayLike, DimSize, Shape
@@ -93,9 +92,135 @@ EffectTypeSet = effects.EffectTypeSet
 no_effects: Effects = effects.no_effects
 
 
-DebugInfo = lu.DebugInfo
-InitialResultPaths = lu.InitialResultPaths
-initial_result_paths = lu.initial_result_paths
+class InitialResultPaths:
+  pass
+initial_result_paths = InitialResultPaths()
+
+class DebugInfo(NamedTuple):
+  """Debugging info about a func, its arguments, and results."""
+  traced_for: str             # e.g. 'jit', 'scan', etc
+
+  # e.g. `f'{fun.__name__} at {filename}:{lineno}'` or `'{fun.__name__}'` if
+  # we have no source location information. The first word is always the
+  # function name, which may be '<unknown>'.
+  func_src_info: str
+
+  # The paths of the flattened non-static argnames, for example
+  # `('x', 'dict_arg["a"]', ...)`. Uses the empty string for the args that do
+  # not correspond to user-named arguments, e.g., tangent args in `jax.jvp`, or
+  # for arguments that we are not yet tracking properly. The value `None`
+  # denotes unknown argument names.
+  #
+  # At the moment, `arg_names` accuracy is best-effort. Use `safe_arg_names` to
+  # detect and handle an unexpected number of elements in `arg_names`.
+  arg_names: tuple[str, ...] | None
+
+  # The paths to the flattened results, e.g., `('result[0]', 'result[1]')` for a
+  # function that returns a tuple of arrays, or `('result',)` for a function
+  # that returns a single array. The value `None` denotes unknown paths.
+  #
+  # When we first create a `DebugInfo`, we may use the value
+  # `initial_result_paths`, which we replace with a thunk before we start
+  # tracing or populate via `set_result_paths`. After tracing, we call
+  # `self.resolve_result_paths()` to execute the thunk and replace the result
+  # paths with a tuple.
+  #
+  # Use `safe_result_paths` to detect and handle an unexpected number of
+  # elements in `result_paths`.
+  result_paths: tuple[str, ...] | InitialResultPaths | Callable[[], tuple[str, ...]] | None
+
+  def resolve_result_paths(self) -> DebugInfo:
+    """Return a debug info with resolved result paths."""
+    assert self.result_paths is not initial_result_paths
+    if callable(self.result_paths):
+      paths = tuple(self.result_paths())
+      return self._replace(result_paths=paths)
+    return self
+
+  @property
+  def func_name(self) -> str:
+    return self.func_src_info.split(" ")[0]
+
+  def replace_func_name(self, name: str) -> DebugInfo:
+    func_src_comps = self.func_src_info.split(" ")
+    func_src_comps[0] = name
+    return self._replace(func_src_info=" ".join(func_src_comps))
+
+  def set_result_paths(self, ans):
+    result_paths = tuple(f"result{_clean_keystr_arg_names(path)}"
+                         for path, _ in tracing_registry.flatten_with_path(ans)[0])
+    return self._replace(result_paths=result_paths)
+
+  @property
+  def func_filename(self) -> str | None:
+    m = _re_func_src_info.match(self.func_src_info)
+    if not m: return None
+    return m.group(3)
+
+  @property
+  def func_lineno(self) -> int | None:
+    m = _re_func_src_info.match(self.func_src_info)
+    if not m or m.group(4) is None: return None
+    return int(m.group(4))
+
+  def safe_arg_names(self, expected_count: int) -> tuple[str, ...]:
+    """Get the arg_names with a safety check."""
+    self.assert_arg_names(expected_count)
+    if self.arg_names is not None:
+      return self.arg_names
+    return ("",) * expected_count
+
+  def assert_arg_names(self, expected_count: int):
+    assert self.arg_names is None or len(self.arg_names) == expected_count, (
+        expected_count, self)
+
+  def filter_arg_names(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
+    """Keep only the arg_names for which `keep` is True."""
+    if self.arg_names is None:
+      return None
+    return tuple(v for v, b in zip(self.safe_arg_names(len(keep)), keep) if b)
+
+  def safe_result_paths(self, expected_count: int) -> tuple[str, ...]:
+    """Get the result paths with a safety check. Empty paths mean unknown."""
+    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
+    self.assert_result_paths(expected_count)
+    if self.result_paths is not None:
+      return self.result_paths
+
+    return ("",) * expected_count
+
+  def assert_result_paths(self, expected_count: int):
+    if self.result_paths is None:
+      return
+    assert isinstance(self.result_paths, tuple), self
+    assert len(self.result_paths) == expected_count, (expected_count, self)
+
+  def filter_result_paths(self, keep: Sequence[bool]) -> tuple[str, ...] | None:
+    """Keep only the result_paths for which `keep` is True."""
+    assert not isinstance(self.result_paths, InitialResultPaths) and not callable(self.result_paths), self
+    if self.result_paths is None: return None
+    return tuple(v for v, b in zip(self.result_paths, keep) if b)
+
+  def with_unknown_names(self) -> DebugInfo:
+    return self._replace(arg_names=None, result_paths=None)
+
+
+_re_func_src_info = re.compile(r"([^ ]+)( at (.+):(\d+))?$")
+
+def _missing_debug_info(for_what: str) -> DebugInfo:
+  warnings.warn(
+      f"{for_what} is missing a DebugInfo object. "
+      "This behavior is deprecated, use api_util.debug_info() to "
+      "construct a proper DebugInfo object and propagate it to this function. "
+      "See https://github.com/jax-ml/jax/issues/26480 for more details.",
+      DeprecationWarning, stacklevel=2)
+  return DebugInfo("missing_debug_info", "<missing_debug_info>", None, None)
+
+# We replace <flat index 0> with 0
+_re_clean_keystr_arg_names = re.compile(r"<flat index ([^>]+)>")
+def _clean_keystr_arg_names(k: KeyPath) -> str:
+  res = keystr(k)
+  return _re_clean_keystr_arg_names.sub(r"\1", res)
 
 class Jaxpr:
   __slots__ = [
@@ -219,7 +344,7 @@ class Jaxpr:
     self._eqns = list(eqns)
     self._effects = effects
     # TODO(https://github.com/jax-ml/jax/issues/26480)
-    debug_info = debug_info or lu._missing_debug_info("core.Jaxpr")
+    debug_info = debug_info or _missing_debug_info("core.Jaxpr")
     debug_info = debug_info.resolve_result_paths()
     if constvars and not self._consts:
       # Constvars without attached values are plain leading invars.
@@ -330,14 +455,6 @@ def subjaxprs(jaxpr: Jaxpr) -> Iterator[Jaxpr]:
     yield from jaxprs_in_params(eqn.params)
 
 
-# ClosedJaxpr and Jaxpr have been merged into a single class: a Jaxpr carries
-# a possibly-empty list of constant argument values, `consts`. The name
-# ClosedJaxpr remains as an alias for callers that construct closed jaxprs via
-# ClosedJaxpr(jaxpr, consts) or use it in isinstance checks and annotations.
-# TODO(dougalm): migrate users and remove the alias.
-ClosedJaxpr = Jaxpr
-
-
 @curry
 def jaxpr_as_fun(closed_jaxpr: Jaxpr, *args):
   # TODO(dougalm): remove this hack when we add contexts to jaxpr.
@@ -357,9 +474,7 @@ def jaxpr_as_fun(closed_jaxpr: Jaxpr, *args):
 # We also in effect fuse four other context managers into one, mostly to
 # save allocations.
 class JaxprEqnContextManager:
-  __slots__ = ['context', 'prev_compute_type', 'prev_threefry_partitionable',
-               'prev_xla_metadata', 'prev_abstract_mesh', 'prev_layout_mode',
-               'prev_remove_size_one_mesh_axis']
+  __slots__ = ['context', 'prev_xla_metadata', 'prev_configs']
 
   def __init__(self, context):
     self.context = context
@@ -374,65 +489,34 @@ class JaxprEqnContextManager:
           self.prev_xla_metadata, self.context.xla_metadata)
       config.xla_metadata_context_manager.set_local(updated)
 
-    self.prev_threefry_partitionable = config.threefry_partitionable.swap_local(
-        self.context.threefry_partitionable)
-    self.prev_compute_type = config.compute_on_context_manager.swap_local(
-        self.context.compute_type)
-    self.prev_abstract_mesh = mesh_lib.abstract_mesh_context_manager.swap_local(
-        self.context.cur_abstract_mesh)
-    self.prev_layout_mode = layout_tracing_mode.swap_local(
-        self.context.cur_layout_mode)
-    self.prev_remove_size_one_mesh_axis = config.remove_size_one_mesh_axis_from_type.swap_local(
-        self.context.remove_size_one_mesh_axis)
+    self.prev_configs = config.swap_local_jaxpr_eqn_ctx(self.context.configs)
 
   def __exit__(self, exc_type, exc_value, traceback):
     config.xla_metadata_context_manager.set_local(self.prev_xla_metadata)
-    config.threefry_partitionable.set_local(self.prev_threefry_partitionable)
-    config.compute_on_context_manager.set_local(self.prev_compute_type)
-    mesh_lib.abstract_mesh_context_manager.set_local(self.prev_abstract_mesh)
-    layout_tracing_mode.set_local(self.prev_layout_mode)
-    config.remove_size_one_mesh_axis_from_type.set_local(self.prev_remove_size_one_mesh_axis)
+    config.set_local_jaxpr_eqn_ctx(self.prev_configs)
 
 
 @immutable
 class JaxprEqnContext:
 
-  __slots__ = ['compute_type', 'threefry_partitionable', 'cur_abstract_mesh',
-               'cur_layout_mode', 'remove_size_one_mesh_axis', 'xla_metadata',
-               'configs', '__weakref__']
+  __slots__ = ['xla_metadata', 'configs', '__weakref__']
 
-  compute_type: str | None
-  threefry_partitionable: bool
   xla_metadata: dict[str, Any] | None
-  cur_abstract_mesh: mesh_lib.AbstractMesh
-  cur_layout_mode: LayoutMode
-  remove_size_one_mesh_axis: bool
+  configs: tuple[Any, ...]
 
   @staticmethod
   @weak_value_interner
-  def _create(compute_type, threefry_partitionable, cur_abstract_mesh,
-              cur_layout_mode, remove_size_one_mesh_axis, xla_metadata):
+  def _create(xla_metadata, configs):
     obj = object.__new__(JaxprEqnContext)
-    object.__setattr__(obj, 'compute_type', compute_type)
-    object.__setattr__(obj, 'threefry_partitionable', threefry_partitionable)
-    object.__setattr__(obj, 'cur_abstract_mesh', cur_abstract_mesh)
-    object.__setattr__(obj, 'cur_layout_mode', cur_layout_mode)
-    object.__setattr__(obj, 'remove_size_one_mesh_axis', remove_size_one_mesh_axis)
     object.__setattr__(obj, 'xla_metadata',
                        None if xla_metadata is None else dict(xla_metadata))
+    object.__setattr__(obj, 'configs', configs)
     return obj
 
   def __new__(cls):
-    compute_type = config.compute_on_context_manager.value
-    threefry_partitionable = config.threefry_partitionable.value
-    cur_abstract_mesh = mesh_lib.get_abstract_mesh()
-    cur_layout_mode = get_layout_mode()
-    remove_size_one_mesh_axis = config.remove_size_one_mesh_axis_from_type.value
     xla_metadata = (None if (xm := current_xla_metadata()) is None
                     else tuple(sorted(xm.items())))
-    return JaxprEqnContext._create(
-        compute_type, threefry_partitionable, cur_abstract_mesh,
-        cur_layout_mode, remove_size_one_mesh_axis, xla_metadata)
+    return JaxprEqnContext._create(xla_metadata, config.jaxpr_eqn_ctx_vals())
 
   # No __eq__ or __hash__: interned classes use object identity.
 
@@ -441,12 +525,9 @@ class JaxprEqnContext:
     return JaxprEqnContextManager(self)
 
   def __repr__(self):
-    return (f"JaxprEqnContext(compute_type={self.compute_type}, "
-            f"threefry_partitionable={self.threefry_partitionable}, "
-            f"cur_abstract_mesh={self.cur_abstract_mesh}, "
-            f"cur_layout_mode={self.cur_layout_mode}, "
-            f"remove_size_one_mesh_axis={self.remove_size_one_mesh_axis}, "
-            f"xla_metadata={self.xla_metadata})")
+    s = ', '.join(f"{name}={val}" for name, val in
+                  zip(config.jaxpr_eqn_ctx_names(), self.configs))
+    return f"JaxprEqnContext({s}, xla_metadata={self.xla_metadata})"
 
 
 @cache()  # Everything in the context is a trace cache key also.
@@ -608,47 +689,64 @@ class Literal:
 literalable_types: set[type] = set()
 literalable_scalar_types: set[type] = set()
 
-def is_literalable(x: Any, for_ad: bool = False) -> bool:
+def is_literalable(x: Any) -> bool:
   x_type = type(x)
   # Faster path for scalar types, which avoids an np.ndarray conversion.
   if x_type in literalable_scalar_types:
     return True
 
-  # See https://docs.jax.dev/en/latest/internals/constants.html
-  # for_ad: we want to preserve under AD
-  if config.use_simplified_jaxpr_constants.value:
-    from jax._src.array import ArrayImpl  # pyrefly: ignore[missing-import]
-    do_lit_array = not for_ad
-    if isinstance(x, ArrayImpl):
-      return do_lit_array
-  else:
-    do_lit_array = False
   for t in x_type.__mro__:
     if t in literalable_types:
-      return (do_lit_array or not np.ndim(x))
+      return not np.ndim(x)
   return False
 
-def is_hoistable(v: Literal) -> bool:
-  return (np.ndim(v.val) > 0 and
-          getattr(v.val, "nbytes", 4) > config.embedded_constants_max_bytes.value)
+def _find_first_use_loc(jaxpr: Jaxpr, var: Var) -> str | None:
+  for eqn in jaxpr.eqns:
+    if var in eqn.invars:
+      loc = source_info_util.summarize(eqn.source_info)
+      if loc:
+        return loc
+      break
+  if jaxpr.debug_info and jaxpr.debug_info.func_src_info:
+    return jaxpr.debug_info.func_src_info
+  return None
 
-@partial(weakref_lru_cache, trace_context_in_key=False)
+def is_hoistable(val: Any, var: Var, jaxpr: Jaxpr) -> bool:
+  if isinstance(val, Tracer) or np.ndim(val) == 0:
+    return False
+  nbytes = getattr(val, "nbytes", 4)
+  max_allowed = config.allowed_constants_max_bytes.value
+  if max_allowed >= 0 and nbytes > max_allowed:
+    loc = _find_first_use_loc(jaxpr, var)
+    loc_msg = f" First used at:\n  {loc}" if loc is not None else ""
+    raise ValueError(
+        f"Constant of size {nbytes} bytes ({pprint_bytes(nbytes)}) exceeds "
+        f"jax_allowed_constants_max_bytes limit of {max_allowed} bytes ({pprint_bytes(max_allowed)})."
+        f"{loc_msg}"
+    )
+  max_embedded = config.embedded_constants_max_bytes.value
+  if max_embedded < 0:
+    return False
+  return nbytes > max_embedded
+
+@partial(weakref_lru_cache,
+         trace_context_in_key=(
+             lambda: (config.embedded_constants_max_bytes.value,
+                      config.allowed_constants_max_bytes.value)))
 def jaxpr_const_args(jaxpr: Jaxpr) -> list[tuple[ArrayLike, AbstractValue]]:
-  # The non-scalar constants in core.Literal, in the entire Jaxpr,
-  # uniquified by id. These will be hoisted as const arguments to the functions
-  # in which they appear.
+  # The non-scalar constants in jaxpr.consts, to be hoisted as const arguments
+  # in the entire Jaxpr, uniquified by id.
   # See https://docs.jax.dev/en/latest/internals/constants.html
-  if not config.use_simplified_jaxpr_constants.value:
+  if (config.embedded_constants_max_bytes.value < 0 and
+      config.allowed_constants_max_bytes.value < 0):
     return []
   consts_by_id: dict[int, tuple[ArrayLike, AbstractValue]] = {}
-  for v in jaxpr.outvars:
-    if type(v) is Literal and is_hoistable(v):
-      consts_by_id[id(v)] = (v.val, v.aval)
+
+  for c, var in zip(jaxpr.consts, jaxpr.constvars):
+    if is_hoistable(c, var, jaxpr):
+      consts_by_id[id(c)] = (c, var.aval)
 
   for eqn in jaxpr.eqns:
-    for v in eqn.invars:
-      if type(v) is Literal and is_hoistable(v):
-        consts_by_id[id(v)] = (v.val, v.aval)
     consts_by_id.update({id(v_aval[0]): v_aval
                          for v_aval in eqn_params_const_args(eqn.params)})
   return list(consts_by_id.values())
@@ -811,8 +909,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
 
   env: dict[Var, Any] = {}
   foreach(write, jaxpr.all_invars, [*consts, *args])
-  lu = last_used(jaxpr)
-  for eqn in jaxpr.eqns:
+  for eqn, dead in zip(jaxpr.eqns, dead_vars(jaxpr)):
     bind_params = eqn.primitive.get_bind_params(eqn.params)
     name_stack = source_info_util.current_name_stack() + eqn.source_info.name_stack
     traceback = eqn.source_info.traceback if propagate_source_info else None
@@ -823,7 +920,7 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
       foreach(write, eqn.outvars, ans)
     else:
       write(eqn.outvars[0], ans)
-    clean_up_dead_vars(eqn, env, lu)
+    for v in dead: del env[v]
   return map(read, jaxpr.outvars)
 
 def check_avals_context_mesh(avals, prim_name):
@@ -925,7 +1022,7 @@ def escaped_tracer_error(tracer, detail=None):
           'JAX_CHECK_TRACER_LEAKS or using the `jax.checking_leaks` context '
           'manager.')
   if detail:
-    msg += f'Detail: {detail}'
+    msg += f'\nDetail: {detail}'
   return UnexpectedTracerError(msg)
 
 
@@ -1900,15 +1997,18 @@ class AbstractValue:
   def unshard(self, mesh, check_vma, spec):
     return unshard_aval(mesh, check_vma, spec, self)
 
+  def reshard(self, sharding):
+    return reshard_aval(self, sharding)
+
   def vspace_add(self, x, y):
     from jax._src.ad_util import add_jaxvals  # pyrefly: ignore[missing-import]
     return add_jaxvals(x, y)
 
   def raise_val2(self, lo_vals_ft):
-    return self.raise_val(*lo_vals_ft.unflatten())  # pyrefly: ignore[missing-attribute]
+    return self.raise_val(*lo_vals_ft.unflatten())
 
   def lower_val2(self, hi_val):
-    return ft.flatten(self.lower_val(hi_val))  # pyrefly: ignore[missing-attribute]
+    return ft.flatten(self.lower_val(hi_val))
 
 InputType = tuple[AbstractValue, ...]
 OutputType = tuple[AbstractValue, ...]
@@ -1922,7 +2022,7 @@ def valid_jaxtype(x) -> bool:
   except TypeError:
     return False
   else:
-    if hasattr(aval, "dtype") and aval.dtype == dtypes.string_dtype:
+    if hasattr(aval, "dtype") and dtypes.is_string_or_bytes_dtype(aval.dtype):
       return False
     else:
       return True
@@ -1952,13 +2052,15 @@ def mem_space_to_kind(mem_space: Any) -> str:
 
 @cache(max_size=4096,
        trace_context_in_key=lambda: config.remove_size_one_mesh_axis_from_type.value)
-def update_aval_with_sharding(aval, sharding, mat=None):
+def update_aval_with_sharding(aval, sharding, mat=None, memory_space=None):
   if isinstance(sharding, NamedSharding):
     s = NamedSharding(sharding.mesh.abstract_mesh,
                       sharding.spec._normalized_spec_for_aval(aval.ndim))
+    mem_space = (mem_kind_to_space(sharding.memory_kind)
+                 if memory_space is None else memory_space)
     return aval.update(
         sharding=s, manual_axis_type=(aval.mat if mat is None else mat),
-        memory_space=mem_kind_to_space(sharding.memory_kind))
+        memory_space=mem_space)
   return aval if mat is None else aval.update(manual_axis_type=mat)
 
 
@@ -2171,6 +2273,10 @@ class ShardingTypeError(Exception):
   pass
 
 
+class ForbiddenCollectiveError(Exception):
+  pass
+
+
 class MemorySpace(enum.Enum):
   Device = enum.auto()
   Host = enum.auto()
@@ -2188,22 +2294,18 @@ def get_cur_mesh_sharding(spec=None):
   spec = P() if spec is None else spec
   return NamedSharding(mesh_lib.get_abstract_mesh(), spec)
 
-def getu(aval, kind=UnreducedKind.sum):
+def getu(aval, kind: UnreducedKind | None = UnreducedKind.sum):
   if aval.sharding.mesh.are_all_axes_manual:
-    out_u = aval.mat.unreduced
-    if out_u:
-      if (aval_k := aval.mat.unreduced_kind) is not kind:
-        raise ValueError(f'Expected unreduced_kind={kind} but got {aval_k}')
-    return out_u
-  if aval.sharding.mesh.are_all_axes_explicit:
-    out_u = aval.sharding.spec.unreduced
-    if out_u:
-      if (aval_k := aval.sharding.spec.unreduced_kind) is not kind:
-        raise ValueError(f'Expected unreduced_kind={kind} but got {aval_k}')
-    return out_u
-  # Revise this after partial manual unreduced is supported
-  assert not aval.mat.unreduced
-  return aval.sharding.spec.unreduced
+    out_u, aval_k = aval.mat.unreduced, aval.mat.unreduced_kind
+  elif aval.sharding.mesh.are_all_axes_explicit:
+    out_u, aval_k = aval.sharding.spec.unreduced, aval.sharding.spec.unreduced_kind
+  else:
+    # Revise this after partial manual unreduced is supported
+    assert not aval.mat.unreduced
+    out_u, aval_k = aval.sharding.spec.unreduced, aval.sharding.spec.unreduced_kind
+  if out_u and kind is not None and aval_k is not kind:
+    raise ValueError(f'Expected unreduced_kind={kind} but got {aval_k}')
+  return out_u, aval_k
 
 def getr(aval):
   if aval.sharding.mesh.are_all_axes_manual:
@@ -2347,7 +2449,10 @@ def _check_mat(varying, unreduced, reduced, unreduced_kind):
     raise ValueError(
         "varying and reduced cannot have common mesh axes. Got"
         f" varying={varying} and reduced={reduced}")
-  assert not (varying & unreduced & reduced)
+  if unreduced & reduced:
+    raise ValueError(
+        "`unreduced` and `reduced` argument to ManualAxisType cannot overlap. "
+        f"Got unreduced: {unreduced} and reduced: {reduced}")
 
   if unreduced_kind is not None and not isinstance(unreduced_kind, UnreducedKind):
     raise TypeError(
@@ -2541,7 +2646,8 @@ class ShapedArray(AbstractValue):
   def str_short(self, short_dtypes=False, mesh_axis_types=False):
     return str_short_aval(
         self.shape, self.dtype, self.sharding.mesh, self.sharding.spec,
-        self.mat, self.memory_space, short_dtypes, mesh_axis_types)
+        self.mat, self.memory_space, short_dtypes, mesh_axis_types,
+        self.layout)
 
   def __repr__(self):
     wt_str = ", weak_type=True" if self.weak_type else ""
@@ -2565,7 +2671,7 @@ class ShapedArray(AbstractValue):
         self.shape, dtype, self.weak_type, sharding, ct_mat, self.memory_space,
         self.layout)
 
-  def _len(self, ignored_tracer):
+  def _len(self, ignored_tracer, /):
     try:
       return self.shape[0]
     except IndexError as err:
@@ -2609,6 +2715,49 @@ class ShapedArray(AbstractValue):
             if sh_names else
             P(unreduced=u_names, reduced=r_names, unreduced_kind=u_kind))
 
+  @property
+  def is_high(self) -> bool:
+    return bool(self.sharding.spec.unreduced or self.mat.unreduced)
+
+  def lo_ty(self) -> list[AbstractValue]:
+    if not self.is_high:
+      return [self]
+    shape, sharding, mat, layout = self.shape, self.sharding, self.mat, self.layout
+    if sharding.spec.unreduced:
+      mesh, spec = sharding.mesh, sharding.spec
+      u_axes = order_wrt_mesh(mesh, spec.unreduced)
+      u_shape = tuple(mesh.shape[a] for a in u_axes)
+      shape = (*u_shape, *shape)
+      lo_spec = P(*u_axes, *spec.partitions, reduced=spec.reduced)
+      sharding = self.sharding.update(spec=lo_spec)
+      if isinstance(layout, Layout):
+        k = len(u_axes)
+        layout = layout.update(
+            major_to_minor=(*range(k), *(m + k for m in layout.major_to_minor)))
+    if mat.unreduced:
+      mat = ManualAxisType(varying=mat.varying | mat.unreduced,
+                           reduced=mat.reduced)
+    out = self.update(shape=shape, sharding=sharding, manual_axis_type=mat,
+                      layout=layout)
+    assert not out.sharding.spec.unreduced and not out.mat.unreduced
+    assert out.sharding.spec.unreduced_kind is None
+    return [out]
+
+  def lower_val(self, hi_val: Any, /) -> list[Any]:
+    if not self.is_high:
+      return [hi_val]
+    from jax._src.array import UnreducedArray  # pyrefly: ignore[missing-import]
+    assert isinstance(hi_val, UnreducedArray)
+    return [hi_val._lo_val]
+
+  def raise_val(self, *lo_vals) -> Any:
+    lo_val, = lo_vals
+    if not self.is_high:
+      return lo_val
+    from jax._src.array import UnreducedArray  # pyrefly: ignore[missing-import]
+    assert not isinstance(lo_val, UnreducedArray)
+    return UnreducedArray(self, lo_val)
+
   _bool    = concretization_function_error(bool)
   _int     = concretization_function_error(int, True)
   _float   = concretization_function_error(float, True)
@@ -2639,17 +2788,32 @@ def _axis_types_dict(mesh):
     d[t].append(n)
   return {t: tuple(n) for t, n in d.items()}
 
+def _layout_str(layout) -> str:
+  if not isinstance(layout, Layout):
+    return ''
+  m2m = ','.join(str(d) for d in layout.major_to_minor)
+  out = f'L({m2m})'
+  if layout.tiling:
+    tiles = ','.join(f"({','.join(str(t) for t in tile)})"
+                     for tile in layout.tiling)
+    out += f'T({tiles})'
+  if layout.sub_byte_element_size_in_bits != 0:
+    out += f'E({layout.sub_byte_element_size_in_bits})'
+  return out
+
 def str_short_aval(shape, dtype, mesh, spec, mat, memory_space,
-                   short_dtypes=False, mesh_axis_types=False) -> str:
+                   short_dtypes=False, mesh_axis_types=False,
+                   layout=AutoLayout) -> str:
   dt_str = dtypes.short_dtype_name(dtype) if short_dtypes else dtype.name
   dt_str = dt_str.replace('void', 'float0')
   shapestr = _get_shape_sharding_str(shape, spec)
   mesh_axes = f'({_axis_types_dict(mesh)})' if mesh_axis_types else ''
   vma_ur = _vma_ur_str(mat, spec.unreduced, spec.reduced, spec.unreduced_kind,
                        mesh)
+  layout_s = _layout_str(layout)
   ms_str = ("" if memory_space == MemorySpace.Device else
             f"<{memory_space.name.lower()}>")
-  return f'{dt_str}{ms_str}[{shapestr}]{vma_ur}{mesh_axes}'
+  return f'{dt_str}{ms_str}[{shapestr}]{vma_ur}{layout_s}{mesh_axes}'
 
 def _create_str(x, prefix):
   x_str = f"{','.join(i for i in x)}"
@@ -2817,7 +2981,7 @@ class bint(dtypes.ExtendedDType):
   bound: int
 
   @property
-  def type(self) -> type:
+  def type(self) -> builtins.type:
     return dtypes.extended
 
   @property
@@ -2879,7 +3043,7 @@ class Ref(metaclass=RefMeta):
   def unsafe_buffer_pointer(self): return self._refs._buf.unsafe_buffer_pointer()
 
   @property
-  def at(self): raise NotImplementedError()  # TODO(mattjj)
+  def at(self): return self._aval.at.fget(self)  # pyrefly: ignore[missing-attribute]
 
 class ArrayRefImpl:
   _aval: AbstractValue
@@ -2900,8 +3064,28 @@ class InternalMutableArrayEffect(effects.Effect):
 array_ref_effect = internal_mutable_array_effect = InternalMutableArrayEffect()
 effects.control_flow_allowed_effects.add_type(InternalMutableArrayEffect)
 effects.remat_allowed_effects.add_type(InternalMutableArrayEffect)
-def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
-            pin: bool = False):
+@dataclass(frozen=True)
+class RefKind:
+  grad: bool = True
+  reread: bool = False
+
+  def __repr__(self) -> str:
+    args = ([*([] if self.grad else ['grad=False']),
+             *(['reread=True'] if self.reread else [])])
+    return f"RefKind({', '.join(args)})"
+
+def _normalize_ref_kind(kind: Any) -> RefKind:
+  if kind is None:
+    return RefKind()
+  if isinstance(kind, RefKind):
+    return kind
+  if kind == 'no_grad_no_remat':
+    return RefKind(grad=False)
+  raise ValueError(f"Unsupported Ref kind: {kind!r}")
+
+def new_ref(init_val: Any, *, memory_space: Any = None,
+            grad: bool | None = None, reread: bool | None = None,
+            pin: bool = False, kind: Any = None):
   """Create a mutable array reference with initial value ``init_val``.
 
   For more discussion, see the `Ref guide`_.
@@ -2910,16 +3094,28 @@ def new_ref(init_val: Any, *, memory_space: Any = None, kind: Any = None,
     init_val: A :class:`jax.Array` representing the initial state
       of the buffer.
     memory_space: An optional memory space attribute for the Ref.
-    kind: An optional string indicating the mutation semantics under
-      rematerialization.
+    grad: If False, the Ref carries no derivatives (operations on it stop
+      gradients and no tangent Ref is allocated). Defaults to True.
+    reread: If True, promises nothing writes the Ref during or between a
+      rematted computation's forward and backward passes, allowing ``jax.remat``
+      to re-read the live Ref instead of saving an entry snapshot. Defaults to
+      False.
     pin: Whether to lower the ref to a pinned buffer in HLO.
+    kind: Legacy compatibility option; ``'no_grad_no_remat'`` aliases
+      ``grad=False``. Cannot be passed together with ``grad`` or ``reread``.
 
   Returns:
     A :class:`jax.ref.Ref` containing a reference to a mutable buffer.
 
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
-  return ref_p.bind(init_val, memory_space=memory_space, kind=kind, pin=pin)
+  if kind is not None:
+    if grad is not None or reread is not None:
+      raise ValueError("Cannot pass `kind` together with `grad` or `reread`.")
+    ref_kind = _normalize_ref_kind(kind)
+  else:
+    ref_kind = RefKind(True if grad is None else grad, bool(reread))
+  return ref_p.bind(init_val, memory_space=memory_space, kind=ref_kind, pin=pin)
 ref_p = Primitive('new_ref')
 ref_p.is_effectful = lambda params: True
 ref_p.ref_primitive = True
@@ -2929,8 +3125,10 @@ ref_p.is_high = lambda aval, *, memory_space, kind, pin: aval.is_high
 def _ref_to_lojax(init_val, *, memory_space, kind, pin):
   from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   val_ty = typeof(init_val)
-  hival_of_refs = val_ty.raise_val(*map(new_ref, val_ty.lower_val(init_val)))
-  return Ref(AbstractRef(val_ty), hival_of_refs)
+  mk = partial(ref_p.bind, memory_space=memory_space, kind=kind, pin=pin)
+  hival_of_refs = val_ty.raise_val(*map(mk, val_ty.lower_val(init_val)))
+  return Ref(AbstractRef(val_ty, memory_space=memory_space, kind=kind),
+             hival_of_refs)
 ref_p.to_lojax = _ref_to_lojax
 
 @ref_p.def_effectful_abstract_eval
@@ -2938,34 +3136,40 @@ def _ref_abstract_eval(init_aval, *, memory_space: Any, kind: Any, pin: bool):
   from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   # If no memory space is specified, use the memory space of the initial value
   # but we make sure to reset it to Device because the Ref owns the memory space
-  if (memory_space is None
-      and isinstance(init_aval, ShapedArray)):
-    if init_aval.memory_space is not MemorySpace.Device:
+  if isinstance(init_aval, ShapedArray):
+    if (
+        memory_space is None
+        and init_aval.memory_space is not MemorySpace.Device
+    ):
       memory_space = init_aval.memory_space
-    init_aval = init_aval.update(memory_space=MemorySpace.Device)
-  if isinstance(init_aval, ShapedArray) and init_aval.weak_type:
-    init_aval = init_aval.update(weak_type=False)
+    init_aval = init_aval.update(
+        memory_space=MemorySpace.Device, weak_type=False
+    )
   return (AbstractRef(init_aval, memory_space=memory_space, kind=kind),
           {internal_mutable_array_effect})
 
 @ref_p.def_impl
 def _ref_impl(init_val, *, memory_space: Any, kind: Any, pin: bool):
-  if memory_space is not None:
+  if memory_space not in (None, MemorySpace.Device, MemorySpace.Host):
     raise NotImplementedError(
         "array ref with memory space only works inside of a `jit`.")
   if pin:
     raise NotImplementedError(
         "pinned array ref only works inside of a `jit`.")
   from jax._src.api import device_put  # pyrefly: ignore[missing-import]
-  from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
   from jax._src.lax.lax import _array_copy, _convert_element_type  # pyrefly: ignore[missing-import]
+
+  if memory_space is not None:
+    init_val = device_put(init_val, memory_space)
   if dtypes.is_weakly_typed(init_val):
     buf = _convert_element_type(
         init_val, dtypes.dtype(init_val), weak_type=False
     )
   else:
     buf = _array_copy(init_val)
-  aval = AbstractRef(typeof(buf), kind=kind)
+  aval, _ = _ref_abstract_eval(
+      typeof(buf), memory_space=memory_space, kind=kind, pin=pin
+  )
   if not buf.committed:
     buf = device_put(buf, buf.sharding)
   return Ref(aval, ArrayRefImpl(aval, buf))
@@ -3063,7 +3267,7 @@ def freeze_abstract_eval(ref_aval):
 
 @freeze_p.def_impl
 def _freeze_impl(ref):
-  return ref[()]
+  return ref._refs._buf
 
 def accum_grad_in_ref(x):
   return accum_grad_in_ref_p.bind(x)
@@ -3409,6 +3613,21 @@ def dim_constant(ct: int):
 def dim_value_aval() -> AbstractValue:
   return ShapedArray((), dim_value_dtype(), weak_type=True, sharding=None)
 
+# ------------------- Partitioning -------------------
+
+@dataclass(frozen=True, slots=True)
+class PartitioningRule:
+  in_collective: Callable | None = None
+  out_collective: Callable | None = None
+  per_shard_params: dict[str, Any] | None = None
+  # If False, the operands after in_collective are already the local results.
+  bind_prim: bool = True
+
+collective_rules: dict[Primitive, Callable[..., PartitioningRule | None]] = {}
+decompose_partition_rules: dict[Primitive, Callable[..., Any]] = {}
+noop_partition_primitives: set[Primitive] = set()
+
+
 # ------------------- Call -------------------
 
 # eval_jaxpr_p is a call-like primitive parameterized by a jaxpr rather than a
@@ -3591,7 +3810,8 @@ def cmp_shape_shd_mat_memsp(t1, t2):
   else:
     shd_eq = True
   return (shd_eq and definitely_equal_shape(t1.shape, t2.shape) and
-          t1.mat == t2.mat and t1.memory_space == t2.memory_space)
+          t1.mat == t2.mat and t1.memory_space == t2.memory_space and
+          t1.layout == t2.layout)
 
 def aval_mismatch_extra(a1: AbstractValue, a2: AbstractValue) -> str:
   assert not typematch(a1, a2)
@@ -3603,6 +3823,8 @@ def aval_mismatch_extra(a1: AbstractValue, a2: AbstractValue) -> str:
       mismatches.append('the shapes do not match')
     if a1.mat != a2.mat:
       mismatches.append('the manual axis types do not match')
+    if a1.layout != a2.layout:
+      mismatches.append('the layouts do not match')
     # TODO(yashkatariya,mattjj): add check for sharding-in-types mismatch
 
     if len(mismatches) == 0:
@@ -3619,7 +3841,14 @@ class JaxprTypeError(TypeError):
 
 custom_typechecks: dict[Primitive, Callable] = {}
 
+def check_distinct_refs(prim, atoms) -> None:
+  from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
+  refs = [id(x) for x in atoms if isinstance(x.aval, AbstractRef)]
+  if len(set(refs)) < len(refs):
+    raise JaxprTypeError(f"{prim} passes the same Ref as more than one operand")
+
 def _check_closed_call(_, *in_atoms, call_jaxpr, **__):
+  check_distinct_refs(eval_jaxpr_p, in_atoms)
   in_avals = [x.aval for x in in_atoms]
   if not all(map(typecompat, call_jaxpr.in_avals, in_avals)):
     raise JaxprTypeError("Closed call in_avals mismatch")
@@ -3837,6 +4066,7 @@ def _check_call(ctx_factory, prim, in_atoms, params):
                            f"{x.aval} to jaxpr expecting type "
                            f"{v.aval}")
     env[v] = x.val if type(x) is Literal else x
+  check_distinct_refs(prim, in_atoms)
 
   check_jaxpr(call_jaxpr)
 
@@ -3863,6 +4093,26 @@ def positional_effects(jaxpr) -> Effects:
       eff = eff.replace(i)
     out_effs.add(eff)
   return out_effs
+
+
+# ------------------- Inline -------------------
+
+@set_module("jax")
+class Inline(enum.Enum):
+  """Enumeration specifying inlining behavior for nested jitted functions.
+
+  Values:
+    JAX_EARLY: Inlined during JAX tracing into enclosing JAXPRs.
+    JAX_LATE: Inlined during JAX to MLIR lowering.
+    XLA_EARLY: Preserved in MLIR and marked for early inlining by the XLA compiler.
+    XLA_LATE: Preserved in MLIR and marked for late inlining by the XLA compiler.
+    AUTO: Automatic inlining policy determined by JAX and XLA.
+  """
+  JAX_EARLY = "jax_early"
+  JAX_LATE = "jax_late"
+  XLA_EARLY = "xla_early"
+  XLA_LATE = "xla_late"
+  AUTO = "auto"
 
 
 # ------------------- ShapeDtypeStruct -------------------
@@ -4049,10 +4299,15 @@ class ShapeDtypeStruct:
 def _sds_aval_mapping(x):
   dtype = dtypes.check_and_canonicalize_user_dtype(
       x.dtype, "ShapeDtypeStruct", allow_non_jax_dtypes=True)
-  memory_space = getattr(x, "_memory_space", None) or MemorySpace.Device
+  memory_space = getattr(x, "_memory_space", None)
+  if memory_space is None:
+    memory_space = (mem_kind_to_space(x.sharding.memory_kind)
+                    if isinstance(x.sharding, NamedSharding) else
+                    MemorySpace.Device)
   aval = ShapedArray(x.shape, dtype, weak_type=x.weak_type,
                      memory_space=memory_space)
-  aval = update_aval_with_sharding(aval, x.sharding, mat=x.manual_axis_type)
+  aval = update_aval_with_sharding(aval, x.sharding, mat=x.manual_axis_type,
+                                   memory_space=memory_space)
   if x.is_ref:
     from jax._src.state.types import AbstractRef  # pyrefly: ignore[missing-import]
     return AbstractRef(aval)
@@ -4377,27 +4632,17 @@ def pp_effect(effect: Effect, context: JaxprPpContext) -> pp.Doc:
 
 # ------------------- Jaxpr util -------------------
 
-def last_used(jaxpr: Jaxpr) -> dict[Var, JaxprEqn | None]:
-  """Returns a mapping from every var in jaxpr to what equation uses it last."""
-  last_used: dict[Var, JaxprEqn | None] = {
-      v: None for v in jaxpr.outvars if not isinstance(v, Literal)}
-  for eqn in reversed(jaxpr.eqns):
-    for v in eqn.invars:
-      if not isinstance(v, Literal) and v not in last_used:
-        last_used[v] = eqn
-  return last_used
+def dead_vars(jaxpr: Jaxpr) -> list[list[Var]]:
+  """For each eqn in jaxpr, the invars for which that eqn is the last use."""
+  seen = {v for v in jaxpr.outvars if isinstance(v, Var)}
+  return [[v for v in eqn.invars
+           if isinstance(v, Var) and v not in seen and not seen.add(v)]
+          for eqn in reversed(jaxpr.eqns)][::-1]
 
-def clean_up_dead_vars(eqn: JaxprEqn, env: dict[Var, Any],
-                       last_used: dict[Var, JaxprEqn | None]):
-  """Remove all eqn.invars from env if eqn is the last time they were used."""
-  for v in {v for v in eqn.invars if not isinstance(v, Literal)}:
-    if last_used[v] is eqn:
-      # Delete ref to variable when it is no longer needed by next equations.
-      del env[v]
-
-# Used in shard_map for converting avals
+# Used in shard_map and reshard for converting avals
 shard_aval_handlers = {}
 unshard_aval_handlers = {}
+reshard_aval_handlers = {}
 
 def shard_aval(mesh, manual_axes, check_vma, spec, aval: AbstractValue
                ) -> AbstractValue:
@@ -4415,6 +4660,14 @@ def unshard_aval(mesh, check_vma, spec, aval: AbstractValue
     return aval.unshard(mesh, check_vma, spec)
   if (handler := unshard_aval_handlers.get(type(aval))):
     return handler(mesh, check_vma, spec, aval)
+  raise NotImplementedError(f"Unsupported aval type: {type(aval)}")
+
+def reshard_aval(aval: AbstractValue, dst_sharding) -> AbstractValue:
+  from jax._src.hijax import HiType  # pyrefly: ignore[missing-import]
+  if isinstance(aval, HiType):
+    return aval.reshard(dst_sharding)
+  if (handler := reshard_aval_handlers.get(type(aval))):
+    return handler(aval, dst_sharding)
   raise NotImplementedError(f"Unsupported aval type: {type(aval)}")
 
 

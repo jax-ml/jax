@@ -41,7 +41,6 @@ from jax._src import stages
 from jax._src import test_util as jtu
 from jax._src.internal_test_util import lax_test_util
 from jax._src.lax import parallel
-from jax._src.lib import jaxlib_extension_version
 from jax._src.lib.mlir.dialects import hlo
 from jax._src.sharding import IndivisibleError
 from jax._src.util import safe_map, safe_zip
@@ -819,6 +818,29 @@ class PythonPmapTest(jtu.JaxTestCase):
     ans = f(x)
     self.assertAllClose(ans, expected, check_dtypes=False)
 
+  @jtu.skip_on_devices("tpu")
+  def testPmeanUnevenReplicaGroups(self):
+    replicas = jax.device_count()
+    if replicas <= 2:
+      raise SkipTest("Test expected devices greater than 2.")
+    axis_index_groups = [[0, 1], np.arange(2, replicas)]
+    f = lambda x: x - lax.pmean(x, 'i', axis_index_groups=axis_index_groups)
+    f = pmap(f, 'i')
+
+    shape = (replicas, 4)
+    x = np.arange(math.prod(shape), dtype=np.float32).reshape(shape)
+    def mean_helper(a):
+      return np.broadcast_to(a.mean(0, keepdims=True),
+                             (len(a), x.shape[1]))
+    expected_pmean_1 = mean_helper(x[0:2])
+    expected_pmean_2 = mean_helper(x[2:])
+    expected_pmean = np.concatenate([expected_pmean_1, expected_pmean_2], 0)
+    expected = x - expected_pmean
+
+    ans = f(x)
+    self.assertAllClose(ans, expected)
+    jtu.check_grads(f, (x,), 2, ["fwd", "rev"], 1e-2, 1e-2, eps=1.)
+
   def testPsumReplicaGroups(self):
     replicas = jax.device_count()
     if replicas % 2 != 0:
@@ -960,8 +982,6 @@ class PythonPmapTest(jtu.JaxTestCase):
 
   @jtu.run_on_devices("gpu")
   def testCollectiveBroadcastDynamicRootNonzeroSource(self):
-    if jaxlib_extension_version < 502:
-      raise SkipTest("Requires jaxlib_extension_version >= 502")
     # Dynamic source selects a non-zero device.
     device_count = jax.device_count()
     if device_count < 2:
@@ -1083,7 +1103,7 @@ class PythonPmapTest(jtu.JaxTestCase):
     expected = np.roll(np.pi + np.arange(device_count), -1)
     self.assertAllClose(ans, expected, check_dtypes=False)
 
-    jtu.check_grads(g, (x,), 2, ["fwd", "rev"], 1e-2, 1e-2)
+    jtu.check_grads(g, (x,), 2, ["fwd", "rev"], 1e-2, 1e-2, eps=1.)
 
   def testCollectivePermuteCyclicWithPShuffle(self):
     device_count = jax.device_count()
@@ -1142,7 +1162,7 @@ class PythonPmapTest(jtu.JaxTestCase):
       enlarged_board_slice = jnp.concatenate([left, board_slice, right])
       return update_board(enlarged_board_slice)
 
-    board = np.zeros(40, dtype=bool)
+    board = np.zeros(math.lcm(40, device_count), dtype=bool)
     board[board.shape[0] // 2] = True
     reshaped_board = board.reshape((device_count, -1))
 
@@ -1156,7 +1176,8 @@ class PythonPmapTest(jtu.JaxTestCase):
       print_board(reshaped_board)
 
     ans = '\n'.join(boards)
-    expected = '\n'.join((
+    pad = ' ' * ((board.shape[0] - 40) // 2)
+    expected = '\n'.join(pad + row + pad for row in (
         '                    *                   ',
         '                   ***                  ',
         '                  **  *                 ',
@@ -1229,6 +1250,18 @@ class PythonPmapTest(jtu.JaxTestCase):
         ans = f(x)
       self.assertAllClose(ans, expected, check_dtypes=False)
 
+  def testPmapConstantDifferentDevice(self):
+    const_sds = jax.device_put(
+        np.arange(16, dtype=np.int32), jax.devices()[0]
+    )
+    f_sds = pmap(
+        jax.jit(lambda x: x + const_sds[15]), devices=jax.devices()[:1]
+    )
+    x_sds = jnp.arange(1, dtype=np.int32)
+    self.assertAllClose(
+        f_sds(x_sds), x_sds + np.int32(15), check_dtypes=False
+    )
+
   def testPmapConstantDevices(self):
     if jax.device_count() == 1:
       raise SkipTest("this test requires multiple devices")
@@ -1247,7 +1280,7 @@ class PythonPmapTest(jtu.JaxTestCase):
     ans_devices = ans.sharding._device_assignment
     # TODO(mattjj,sharadmv): fix physical layout with eager pmap, remove 'if'
     if not config.disable_jit.value:
-      self.assertEqual(ans_devices, tuple(devices))
+      self.assertEqual(tuple(ans_devices), tuple(devices))
 
   def testPmapConstantError(self):
 
@@ -1589,7 +1622,7 @@ class PythonPmapTest(jtu.JaxTestCase):
         res = fv(x)
       return res
 
-    x = random.normal(random.PRNGKey(1), (40, 5))
+    x = random.normal(random.PRNGKey(1), (5 * jax.device_count(), 5))
     y = random.normal(random.PRNGKey(1), (5, 5))
 
     result1 = vmap(lambda b: matrix_vector(x, b, True))(y)       # vmap + pmap

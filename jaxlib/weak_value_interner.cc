@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "nanobind/nanobind.h"
 #include "jaxlib/nb_class_ptr.h"
+#include "jaxlib/py_compat.h"
 
 namespace nb = nanobind;
 
@@ -82,7 +83,7 @@ bool WeakValueInterner::KeyEqual::operator()(Key a, KeyView b) const {
   return true;
 }
 
-bool WeakValueInterner::KeyEqual::operator()(Key a, PointerKey b) const {
+bool WeakValueInterner::KeyEqual::operator()(const Key& a, PointerKey b) const {
   if (a.cached_hash != b.cached_hash) return false;
   if (a.kwnames.size() != b.kwnames.size()) return false;
   for (size_t i = 0; i < a.kwnames.size(); ++i) {
@@ -118,6 +119,10 @@ PyObject* WeakValueInterner::VectorCall(PyObject* self_obj,
                                         PyObject* const* args,
                                         Py_ssize_t nargsf, PyObject* kwnames) {
   try {
+    if (!nb::inst_ready(self_obj)) {
+      PyErr_SetString(PyExc_TypeError, "Uninitialized WeakValueInterner");
+      return nullptr;
+    }
     WeakValueInterner* self = nb::inst_ptr<WeakValueInterner>(self_obj);
 
     Py_ssize_t num_pos_args = PyVectorcall_NARGS(nargsf);
@@ -164,8 +169,8 @@ PyObject* WeakValueInterner::VectorCall(PyObject* self_obj,
       nb::ft_object_guard lock(shard.lock);
       auto it = shard.entries.find(ptr_key);
       if (it != shard.entries.end()) {
-        nb::object ans = it->second->value_weakref();
-        if (!ans.is_none()) {
+        nb::object ans = WeakrefGetRef(it->second->value_weakref);
+        if (ans.is_valid()) {
           return ans.release().ptr();
         }
       }
@@ -183,21 +188,22 @@ PyObject* WeakValueInterner::VectorCall(PyObject* self_obj,
         Key{std::move(sorted_kwnames), std::move(strong_args), hash},
         std::move(value_weakref));
 
+    nb::object old_weakref;
     {
       nb::ft_object_guard lock(shard.lock);
       auto [inserted_ptr, inserted] =
-          shard.entries.insert(entry_ptr->key, entry_ptr);
+          shard.entries.try_emplace(entry_ptr->key, entry_ptr);
       if (inserted) {
         shard.reverse_index[weakref_ptr] = entry_ptr.get();
       } else {
-        nb::object ans = inserted_ptr->second->value_weakref();
-        if (!ans.is_none()) {
+        nb::object ans = WeakrefGetRef(inserted_ptr->second->value_weakref);
+        if (ans.is_valid()) {
           return ans.release().ptr();
         }
         // Entry exists but value is dead. Update it.
         PyObject* old_weakref_ptr = inserted_ptr->second->value_weakref.ptr();
         shard.reverse_index.erase(old_weakref_ptr);
-
+        old_weakref = std::move(inserted_ptr->second->value_weakref);
         inserted_ptr->second->value_weakref =
             std::move(entry_ptr->value_weakref);
         shard.reverse_index[weakref_ptr] = inserted_ptr->second.get();
@@ -254,6 +260,9 @@ int WeakValueInterner::tp_traverse(PyObject* self_obj, visitproc visit,
 }
 
 int WeakValueInterner::tp_clear(PyObject* self_obj) {
+  if (!nb::inst_ready(self_obj)) {
+    return 0;
+  }
   WeakValueInterner* self = nb::inst_ptr<WeakValueInterner>(self_obj);
   self->fn_.reset();
   for (auto& shard : self->shards_) {

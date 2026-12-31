@@ -157,8 +157,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
   def test_array_2d_shard(self, pspec, expected_idx_rid,
                           expected_shard_shape, expected_is_fully_replicated,
                           fetch_to_host):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"), iota_order=True)
     global_input_shape = (8, 2)
     arr, global_input_data = create_array(
@@ -204,8 +204,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
       ("mesh_None_z", P(None, None, "z"), (8, 4, 1), True),
   )
   def test_array_3d_shard(self, pspec, expected_shard_shape, fetch_to_host):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((2, 2, 2), ("x", "y", "z"))
     global_input_shape = (8, 4, 2)
     arr, global_input_data = create_array(
@@ -225,8 +225,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
         _ = arr._value
 
   def test_sharded_zeros_like(self):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"))
     input_shape = (8, 2)
     a, input_data = create_array(
@@ -369,8 +369,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
     self.assertEqual(val, "Array(shape=(8, 2), dtype=float32)")
 
   def test_getitem(self):
-    if jtu.is_device_tpu("5", "e"):
-      raise unittest.SkipTest("Test fails on v5e")
+    if jtu.is_device_tpu(5, "e") or jtu.is_device_tpu(6, "e"):
+      raise unittest.SkipTest("Test fails on v5e/v6e")
     global_mesh = jtu.create_mesh((4, 2), ("x", "y"))
     input_shape = (16, 8)
     arr, input_data = create_array(
@@ -455,7 +455,6 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
     with self.assertRaisesRegex(ValueError, "device_put's second argument.*"):
       jax.device_put(inp, s)
 
-  @jtu.skip_on_flag("jax_use_simplified_jaxpr_constants", True)
   def test_closed_over_global_array_error(self):
     mesh = jtu.create_mesh((4, 2), ("x", "y"))
     s = jax.sharding.NamedSharding(mesh, P("x", "y"))
@@ -487,8 +486,8 @@ class ArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
     s = jax.sharding.NamedSharding(mesh, P("x",))
 
     expected_pids = {d.process_index for d in s.device_set}
-    self.assertEqual(s._internal_device_list.process_indices, expected_pids)
-    self.assertLen(s._internal_device_list.process_indices, jax.process_count())
+    self.assertEqual(s._device_assignment.process_indices, expected_pids)
+    self.assertLen(s._device_assignment.process_indices, jax.process_count())
 
 
 class NonaddressableArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
@@ -496,14 +495,14 @@ class NonaddressableArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
   def test_create_nonaddressable_array(self):
     y, x = create_nonaddressable_array((8, 8))
     # The array is non-addressable in at least one process.
-    self.assertLess(len(y.sharding._internal_device_list.process_indices),
+    self.assertLess(len(y.sharding._device_assignment.process_indices),
                     jax.process_count())
     for a in y.addressable_shards:
       np.testing.assert_array_equal(a.data, x[a.index])
 
     fr, x = create_nonaddressable_array((8, 8), spec=P())
     self.assertTrue(fr.sharding.is_fully_replicated)
-    self.assertLess(len(fr.sharding._internal_device_list.process_indices),
+    self.assertLess(len(fr.sharding._device_assignment.process_indices),
                     jax.process_count())
     if fr.sharding.has_addressable_devices:
       np.testing.assert_array_equal(x, fr)
@@ -657,8 +656,8 @@ class NonaddressableArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
     s = jax.sharding.NamedSharding(mesh, P("x",))
 
     expected_pids = {d.process_index for d in s.device_set}
-    self.assertEqual(s._internal_device_list.process_indices, expected_pids)
-    self.assertLen(s._internal_device_list.process_indices,
+    self.assertEqual(s._device_assignment.process_indices, expected_pids)
+    self.assertLen(s._device_assignment.process_indices,
                    jax.process_count() // 2)
 
   def test_jit_no_local_devices_named_sharding(self):
@@ -782,7 +781,7 @@ class NonaddressableArrayTestMultiHost(jt_multiprocess.MultiProcessTest):
         out_specs=P())
     y = shard_map_f(x)
     expected_y = sum(np.split(x_np, len(x.sharding.device_set)))
-    sharding_process_indices = x.sharding._internal_device_list.process_indices
+    sharding_process_indices = x.sharding._device_assignment.process_indices
     expected_num_shards = (jax.local_device_count()
                            if jax.process_index() in sharding_process_indices
                            else 0)

@@ -14,7 +14,11 @@
 
 # Package for Pallas GPU Interpret Mode
 
-load("//jaxlib:jax.bzl", "py_deps", "pytype_strict_library")
+load(
+    "//jaxlib:jax.bzl",
+    "py_deps",
+    "py_library",
+)
 
 package(
     default_applicable_licenses = [],
@@ -23,7 +27,7 @@ package(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "params",
     srcs = ["params.py"],
     deps = [
@@ -35,7 +39,7 @@ pytype_strict_library(
     ] + py_deps("numpy"),
 )
 
-pytype_strict_library(
+py_library(
     name = "interpret_pallas_call",
     srcs = [
         "__init__.py",
@@ -60,7 +64,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "gpu_callbacks",
     srcs = ["gpu_callbacks.py"],
     deps = [
@@ -85,7 +89,7 @@ pytype_strict_library(
     ]),
 )
 
-pytype_strict_library(
+py_library(
     name = "jaxpr_interpret",
     srcs = ["jaxpr_interpret.py"],
     deps = [
@@ -106,7 +110,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "race_detection_state",
     srcs = ["race_detection_state.py"],
     deps = [
@@ -117,7 +121,7 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "shared_memory",
     srcs = ["shared_memory.py"],
     deps = [

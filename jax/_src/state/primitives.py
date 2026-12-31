@@ -14,6 +14,7 @@
 """Module for state primitives."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import partial
 import json
 import types
@@ -22,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from jax._src import ad_util
+from jax._src import config
 from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
@@ -33,7 +35,6 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
-from jax._src.interpreters import remat
 from jax._src.lax import lax
 from jax._src.state import indexing
 from jax._src.state.types import (
@@ -101,7 +102,8 @@ def get_ref_and_transforms(
   ref_aval = core.typeof(ref)
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"Can only call `{function_name}` on a `Ref`: {ref}.")
-  if (not isinstance(ref_aval.inner_aval, core.ShapedArray)
+  if (not transforms
+      and not isinstance(ref_aval.inner_aval, core.ShapedArray)
       and not ref_aval.inner_aval.is_high):
     return ref, ()
 
@@ -256,6 +258,7 @@ def ref_swap(
   if hasattr(ref, 'dtype'):
     value = _maybe_implicit_cast(ref.dtype, value)
   ref, transforms = get_ref_and_transforms(ref, idx, _function_name)
+  value = _insert_pvary_for_write(ref, transforms, value)
   flat_transforms, tree = tree_util.tree_flatten(transforms)
   return swap_p.bind(ref, value, *flat_transforms, tree=tree)
 
@@ -386,8 +389,30 @@ def ref_addupdate(
   .. _Ref guide: https://docs.jax.dev/en/latest/101/state.html#jax-101-refs
   """
   ref, transforms = get_ref_and_transforms(ref, idx, "ref_addupdate")
+  x = _insert_pvary_for_write(ref, transforms, x)
   flat_transforms, tree = tree_util.tree_flatten(transforms)
   addupdate_p.bind(ref, x, *flat_transforms, tree=tree)
+
+def _transform_inner_aval(
+    transforms: Sequence[Transform], ref_aval: AbstractRef
+) -> core.AbstractValue:
+  transformed_ref = transform_type(transforms, ref_aval)
+  assert isinstance(transformed_ref, AbstractRef)
+  return transformed_ref.inner_aval
+
+
+def _insert_pvary_for_write(ref, transforms, value):
+  if not (config._check_vma.value and config.auto_pcast.value):
+    return value
+  ref_aval, val_aval = core.typeof(ref), core.typeof(value)
+  if not isinstance(val_aval, core.ShapedArray) or ref_aval.inner_aval.is_high:
+    return value
+  inner_aval = _transform_inner_aval(transforms, ref_aval)
+  if not isinstance(inner_aval, core.ShapedArray):
+    return value
+  if names := inner_aval.mat.varying - val_aval.mat.varying:
+    value = core.pvary(value, tuple(names))
+  return value
 
 
 ## get/set/addupdate abstract evaluation rules
@@ -401,14 +426,44 @@ def _get_abstract_eval(ref_aval: AbstractRef, *args,
     return ref_aval.inner_aval.ref_get_abstract_eval(ref_aval, *args, tree=tree)  # pyrefly: ignore[missing-attribute]
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"`get` must be called on `Ref` types: {ref_aval}.")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
-    out_aval = transform_type(transforms, ref_aval.inner_aval)
+  transformed_aval = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(transformed_aval, core.ShapedArray):
+    _check_read_vma(transformed_aval, args)
+    out_aval = transformed_aval
   else:
     if transforms:
       raise ValueError("Cannot index non-shaped array with nontrivial indices.")
     out_aval = ref_aval.inner_aval
   return (out_aval, {ReadEffect(0)})
 get_p.def_effectful_abstract_eval(_get_abstract_eval)
+
+def _check_read_vma(inner_aval, idx_avals):
+  if not config._check_vma.value:
+    return
+  ref_vma = inner_aval.mat.varying
+  idx_vma = frozenset().union(*(a.mat.varying for a in idx_avals
+                                if isinstance(a, core.ShapedArray)))
+  if names := idx_vma - ref_vma:
+    raise ValueError(
+        f"Primitive get requires the index's varying manual axes to be a "
+        f"subset of the Ref's, but got {idx_vma} for the index and {ref_vma} "
+        f"for the Ref. To read at this index, read the whole Ref, mark it as "
+        f"varying, then index the resulting array, e.g. "
+        f"`jax.lax.pcast(r[...], {tuple(sorted(names))}, to='varying')[i]` "
+        f"instead of `r[i]`.")
+
+def _check_write_vma(name, inner_aval, val_aval, idx_avals):
+  if not config._check_vma.value:
+    return
+  ref_vma, val_vma = inner_aval.mat.varying, val_aval.mat.varying
+  idx_vma = frozenset().union(*(a.mat.varying for a in idx_avals
+                                if isinstance(a, core.ShapedArray)))
+  if val_vma != ref_vma or not idx_vma <= ref_vma:
+    raise ValueError(
+        f"Primitive {name} requires the value's varying manual axes to match "
+        f"the Ref's, and the index's varying manual axes to be a subset of "
+        f"them, but got {val_vma} for the value, {idx_vma} for the index, and "
+        f"{ref_vma} for the Ref.")
 
 def _swap_abstract_eval(ref_aval: AbstractRef,
                         val_aval: core.AbstractValue,
@@ -424,13 +479,12 @@ def _swap_abstract_eval(ref_aval: AbstractRef,
   if isinstance(val_aval, AbstractRef):
     raise ValueError("Cannot store a Ref into another Ref. "
                      "Did you forget to load from it using `[...]`?")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
+  expected_out_ty = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(expected_out_ty, core.ShapedArray):
     assert isinstance(val_aval, core.ShapedArray)
-    expected_out_ty = transform_type(transforms, ref_aval.inner_aval)
-    assert isinstance(expected_out_ty, core.ShapedArray)
     if expected_out_ty.shape != val_aval.shape:
       raise ValueError("Invalid shape for `swap`. "
-                       f"Ref shape: {ref_aval.shape}. "
+                       f"Ref: {ref_aval}. "
                        f"Expected shape: {expected_out_ty.shape}. "
                        f"Value shape: {val_aval.shape}. "
                        f"Transforms: {transforms}. ")
@@ -440,6 +494,7 @@ def _swap_abstract_eval(ref_aval: AbstractRef,
           f"Ref dtype: {expected_out_ty.dtype}. "
           f"Value dtype: {val_aval.dtype}. "
       )
+    _check_write_vma('swap', expected_out_ty, val_aval, args)
     out_aval = expected_out_ty
   else:
     if transforms:
@@ -455,28 +510,28 @@ def _addupdate_abstract_eval(ref_aval: AbstractRef,
   transforms = tree_util.tree_unflatten(tree, args)
   if not isinstance(ref_aval, AbstractRef):
     raise ValueError(f"`addupdate` must be called on `Ref` types: {ref_aval}.")
-  if isinstance(ref_aval.inner_aval, core.ShapedArray):
-    expected_out_ty = transform_type(transforms, ref_aval.inner_aval)
+  expected_out_ty = _transform_inner_aval(transforms, ref_aval)
+  if isinstance(expected_out_ty, core.ShapedArray):
     assert isinstance(val_aval, core.ShapedArray)
-    assert isinstance(expected_out_ty, core.ShapedArray)
     if expected_out_ty.shape != val_aval.shape:
       raise ValueError(
           "Invalid shape for `addupdate`. "
-          f"Ref shape: {ref_aval.shape}. "
+          f"Ref: {ref_aval}. "
           f"Expected shape: {expected_out_ty.shape}. "
           f"Value shape: {val_aval.shape}. "
           f"Transforms: {transforms}. "
       )
     if expected_out_ty.dtype != val_aval.dtype:
       raise ValueError("Invalid dtype for `addupdate`. "
-                       f"Ref dtype: {ref_aval.dtype}. "
-                       f"Value shape: {val_aval.dtype}. ")
+                       f"Ref dtype: {expected_out_ty.dtype}. "
+                       f"Value dtype: {val_aval.dtype}. ")
+    _check_write_vma('addupdate', expected_out_ty, val_aval, args)
     out_sharding = expected_out_ty.sharding
     if ((out_sharding.mesh._any_axis_explicit or
          val_aval.sharding.mesh._any_axis_explicit) and
         out_sharding != val_aval.sharding):
       raise ValueError("Invalid sharding for `addupdate`. "
-                       f"Ref sharding: {ref_aval.sharding}. "
+                       f"Ref sharding: {out_sharding}. "
                        f"Value sharding: {val_aval.sharding}. ")
   else:
     # Check that the transforms are valid
@@ -579,7 +634,7 @@ def _get_jvp(primals: list[Any], tangents: list[Any], **params: Any):
   ref_primal, *idx = primals
   ref_tangent, *_ = tangents
   out_primal = get_p.bind(ref_primal, *idx, **params)
-  if isinstance(ref_tangent, ad_util.Zero):
+  if isinstance(ref_tangent, ad_util.Zero) or not core.typeof(ref_primal).kind.grad:
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
   else:
     out_tangent = get_p.bind(ref_tangent, *idx, **params)
@@ -592,7 +647,7 @@ def _swap_jvp(primals: list[Any], tangents: list[Any], **params: Any):
   out_primal = swap_p.bind(ref_primal, x_primal, *idx, **params)
   if isinstance(ref_tangent, ad_util.Zero) and isinstance(x_tangent, ad_util.Zero):
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
-  elif ref_tangent.aval.kind == "no_grad_no_remat":
+  elif not core.typeof(ref_primal).kind.grad:
     out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
   else:
     if isinstance(ref_tangent, ad_util.Zero):
@@ -608,9 +663,13 @@ ad.primitive_jvps[swap_p] = _swap_jvp
 def addupdate_jvp_rule(primals: list[Any], tangents: list[Any], **params: Any):
   ref_primal, x_primal, *idx = primals
   ref_tangent, x_tangent, *_ = tangents
-  x_tangent = ad_util.instantiate(x_tangent)
-  if ref_tangent.aval.kind != "no_grad_no_remat":
-    addupdate_p.bind(ref_primal, x_primal, *idx, **params)
+  addupdate_p.bind(ref_primal, x_primal, *idx, **params)
+  if type(x_tangent) is not ad_util.Zero and core.typeof(ref_primal).kind.grad:
+    if type(ref_tangent) is ad_util.Zero:
+      raise Exception("performing an addupdate operation with a differentiated "
+                      "value on a non-differentiated array reference of type "
+                      f"{core.typeof(ref_primal)}. Move the array reference "
+                      "to be an argument of the differentiated function?")
     addupdate_p.bind(ref_tangent, x_tangent, *idx, **params)
   return [], []
 ad.primitive_jvps[addupdate_p] = addupdate_jvp_rule
@@ -678,7 +737,7 @@ batching.fancy_primitive_batchers[core.freeze_p] = _freeze_batched
 
 def _state_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   del saveable  # ignored, always full remat state ops on known inputs
-                # (except for no_grad_no_remat)
+                # (except for grad=False without reread)
   ref_unk, *val_unks = unks_in
   ref_inst, *inst_in = inst_in
   _, *val_vars = eqn.invars
@@ -700,7 +759,7 @@ def _state_partial_eval_custom(saveable, unks_in, inst_in, eqn):
         " differentiated, e.g.:\n\n"
         "      ref = jax.new_ref(x * 0.0)  # instead of zeros_like(x)"
     )
-  elif eqn.invars[0].aval.kind == "no_grad_no_remat":
+  elif not (k := eqn.invars[0].aval.kind).grad and not k.reread:
     return eqn, None, [False], [False], res
   else:
     return eqn, eqn, [False], [True], res  # full remat
@@ -730,24 +789,11 @@ def _addupdate_partial_eval_custom(saveable, unks_in, inst_in, eqn):
         " differentiated, e.g.:\n\n"
         "      ref = jax.new_ref(x * 0.0)  # instead of zeros_like(x)"
     )
+  elif not (k := eqn.invars[0].aval.kind).grad and not k.reread:
+    return eqn, None, [], [], res
   else:
     return eqn, eqn, [], [], res  # full remat
 pe.partial_eval_jaxpr_custom_rules[addupdate_p] = _addupdate_partial_eval_custom
-
-##  get/swap/addupdate remat rules
-
-def _state_remat(prim, trace, ref, *args, **params):
-  del trace
-  out = prim.bind(ref, *args, **params)
-  if core.typeof(ref).kind == "no_grad_no_remat":
-    # Run only in the fwd computation; any read value reaching the remnant
-    # computation is saved as a residual rather than re-read.
-    return out, out, lambda out, *_: out
-  return out, (), lambda _, ref_, *args_: prim.bind(ref_, *args_, **params)
-
-remat.rules[get_p] = partial(_state_remat, get_p)
-remat.rules[swap_p] = partial(_state_remat, swap_p)
-remat.rules[addupdate_p] = partial(_state_remat, addupdate_p)
 
 ##  get/swap/addupdate batching rules
 
@@ -923,6 +969,7 @@ def _get_vmap(batched_args, batched_dims, *, tree):
       else:
         # We only trigger this case when the int_indexer shape is empty,
         # so we don't need to account for int_indexer_shape.
+        assert ref_dim is not None  # https://github.com/facebook/pyrefly/issues/5255
         int_indexers_before_ref_dim = sum(is_new_int_indexing[:ref_dim])
         out_bdim = ref_dim - int_indexers_before_ref_dim
     else:
@@ -953,6 +1000,7 @@ def _swap_vmap(axis_data, batched_args, batched_dims, *, tree):
       val = batching.broadcast(val, axis_data.size, ref_dim,
                                axis_data.explicit_mesh_axis)
     else:
+      assert ref_dim is not None  # https://github.com/facebook/pyrefly/issues/5255
       val = batching.moveaxis(val, val_dim, ref_dim)
     return swap_p.bind(ref, val, *flat_idxs, tree=tree), ref_dim
   if len(indexers) > 1:
@@ -1153,31 +1201,37 @@ def _ref_jvp(primals, tangents, *, memory_space, kind, pin):
   (init_val,), (init_dot,) = primals, tangents
   primal_out = core.ref_p.bind(init_val, memory_space=memory_space, kind=kind,
                                pin=pin)
+  if not kind.grad:
+    return primal_out, ad_util.Zero(core.typeof(primal_out).to_tangent_aval())
   if type(init_dot) is ad_util.Zero:
-    zero = ad_util.zeros_like_aval(init_dot.aval)
-    tangent_out = core.ref_p.bind(zero, memory_space=memory_space, kind=kind,
-                                  pin=pin)
-  else:
-    tangent_out = core.ref_p.bind(init_dot, memory_space=memory_space,
-                                  kind=kind, pin=pin)
-  return primal_out, tangent_out
+    init_dot = ad_util.zeros_like_aval(init_dot.aval)
+  return primal_out, core.ref_p.bind(
+      init_dot, memory_space=memory_space, kind=core.RefKind(), pin=pin)
 
 def _ref_lin(_is_vjp, nzs, x, *, memory_space, kind, pin):
   nz, = nzs
   x_ref = core.ref_p.bind(x, memory_space=memory_space, kind=kind, pin=pin)
   def mut_lin(_, __, x_dot):
-    if kind == 'no_grad_no_remat':
-      aval = x_dot.aval if type(x_dot) is ad.Zero else core.typeof(x_dot)
-      return ad.Zero(AbstractRef(aval))
+    if not kind.grad:
+      return ad.Zero(core.typeof(x_ref).to_tangent_aval())
     zero = ad_util.instantiate(x_dot)
-    return core.ref_p.bind(zero, memory_space=memory_space, kind=kind, pin=pin)
-  return x_ref, kind != 'no_grad_no_remat', None, None, mut_lin
+    return core.ref_p.bind(
+        zero, memory_space=memory_space, kind=core.RefKind(), pin=pin)
+  return x_ref, kind.grad, None, None, mut_lin
 
 ad.primitive_jvps[core.ref_p] = _ref_jvp
 ad.primitive_linearizations[core.ref_p] = _ref_lin
 ad.linearize_on_zero_tangents.add(core.ref_p)
 # TODO(mattjj): lin rule for freeze and accum_grad_in_ref?
-ad.defjvp(core.freeze_p, lambda g, _: core.freeze(g))
+def _freeze_jvp(primals, tangents):
+  [ref_primal], [ref_tangent] = primals, tangents
+  out_primal = core.freeze(ref_primal)
+  if isinstance(ref_tangent, ad_util.Zero) or not core.typeof(ref_primal).kind.grad:
+    out_tangent = ad_util.Zero(core.typeof(out_primal).to_tangent_aval())
+  else:
+    out_tangent = core.freeze(ref_tangent)
+  return out_primal, out_tangent
+ad.primitive_jvps[core.freeze_p] = _freeze_jvp
 ad.defjvp(core.accum_grad_in_ref_p, lambda g, _: core.accum_grad_in_ref_p.bind(g))
 
 
@@ -1200,7 +1254,8 @@ ad.linearize_on_zero_tangents.add(core.empty_ref_p)
 def _free_ref_jvp(primals, tangents):
   [primal_ref], [tangent_ref] = primals, tangents
   core.free_ref(primal_ref)
-  core.free_ref(tangent_ref)
+  if not isinstance(tangent_ref, ad_util.Zero) and core.typeof(primal_ref).kind.grad:
+    core.free_ref(tangent_ref)
   return (), ()
 
 ad.primitive_jvps[core.free_ref_p] = _free_ref_jvp
@@ -1243,12 +1298,12 @@ def _lower_pin(ctx, x_op, *, to):
   if color is not None:
     backend_config = json.dumps({
         "custom_call_config": {
+            "input_memory_space_colors": [
+                {"operand_index": "0", "shape_index": [], "color": str(color)}
+            ],
             "output_memory_space_colors": [
-                {
-                    "shape_index": [],
-                    "color": str(color)
-                }
-            ]
+                {"shape_index": [], "color": str(color)}
+            ],
         }
     })
     config: dict[str, Any] = dict(backend_config=backend_config)

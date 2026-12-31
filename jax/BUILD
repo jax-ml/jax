@@ -21,9 +21,8 @@ load(
     "jax_extra_deps",
     "jax_internal_packages",
     "py_deps",
+    "py_library",
     "py_library_providing_imports_info",
-    "pytype_library",
-    "pytype_strict_library",
 )
 
 package(
@@ -153,13 +152,13 @@ py_library_providing_imports_info(
         # TODO(dsuo): Consider moving these files out of experimental if they're in the public API.
     ) + ["//jax/experimental:jax_public"],
     lazy_imports = True,
-    lib_rule = pytype_library,
-    pytype_srcs = glob(
+    pyi_srcs = glob(
         [
             "nn/*.pyi",
             "numpy/*.pyi",
         ],
     ),
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":version",
@@ -168,6 +167,7 @@ py_library_providing_imports_info(
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:api_util",
+        "//jax/_src:avals",
         "//jax/_src:basearray",
         "//jax/_src:batching",
         "//jax/_src:blocked_sampler",
@@ -195,6 +195,7 @@ py_library_providing_imports_info(
         "//jax/_src:effects",
         "//jax/_src:environment_info",
         "//jax/_src:error_check",
+        "//jax/_src:execution_options",
         "//jax/_src:export",
         "//jax/_src:ffi",
         "//jax/_src:flatten_util",
@@ -223,9 +224,12 @@ py_library_providing_imports_info(
         "//jax/_src:pmap",
         "//jax/_src:pretty_printer",
         "//jax/_src:profiler",
+        "//jax/_src:program_order",
         "//jax/_src:public_test_util",
         "//jax/_src:random",
+        "//jax/_src:reduction_order",
         "//jax/_src:ref",
+        "//jax/_src:rng_order",
         "//jax/_src:scipy",
         "//jax/_src:shard_map",
         "//jax/_src:sharding",
@@ -246,7 +250,7 @@ py_library_providing_imports_info(
     ] + py_deps("numpy") + py_deps("opt_einsum") + py_deps("flatbuffers") + jax_extra_deps,
 )
 
-pytype_strict_library(
+py_library(
     name = "version",
     srcs = ["version.py"],
 )

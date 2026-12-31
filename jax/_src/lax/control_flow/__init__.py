@@ -13,7 +13,10 @@
 # limitations under the License.
 """Module for the control flow primitives."""
 from jax._src.lax.control_flow.loops import (
+    TpuPipelineParams as TpuPipelineParams,
     associative_scan as associative_scan,
+    block_slice as block_slice,
+    block_update as block_update,
     cummax as cummax,
     cummax_p as cummax_p,
     cummin as cummin,
@@ -27,6 +30,7 @@ from jax._src.lax.control_flow.loops import (
     cumred_reduce_window_impl as cumred_reduce_window_impl,
     fori_loop as fori_loop,
     map as map,
+    nd_loop as nd_loop,
     scan as scan,
     scan_p as scan_p,
     _scan_impl as _scan_impl,

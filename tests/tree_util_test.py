@@ -17,6 +17,7 @@ import collections
 from collections.abc import Hashable
 import dataclasses
 import functools
+import json
 import pickle
 import re
 import sys
@@ -28,6 +29,7 @@ from jax import flatten_util
 from jax import tree_util
 from jax._src import flattree as ft
 from jax._src import test_util as jtu
+from jax._src.lib import jaxlib_extension_version
 from jax._src.tree_util import (
     prefix_errors, broadcast_flattened_prefix_with_treedef,
     default_registry, dispatch_registry)
@@ -647,14 +649,30 @@ class TreeTest(jtu.JaxTestCase):
   @parameterized.parameters(*TREES)
   def testTranspose(self, tree):
     outer_treedef = tree_util.tree_structure(tree)
-    if not outer_treedef.num_leaves:
-      self.skipTest("Skipping empty tree")
     def make_inner(x):
       return [x, x, x]
     inner_treedef = tree_util.tree_structure(make_inner(1))
     nested = tree_util.tree_map(make_inner, tree)
     actual = tree_util.tree_transpose(outer_treedef, inner_treedef, nested)
     self.assertEqual(actual, make_inner(tree))
+
+  def testTransposeEmptyOuter(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42956
+    outer_treedef = tree_util.tree_structure([])
+    inner_treedef = tree_util.tree_structure((0, 0))
+    actual = tree_util.tree_transpose(outer_treedef, inner_treedef, [])
+    self.assertEqual(actual, ([], []))
+    self.assertIsNot(actual[0], actual[1])
+
+    empty_inner = tree_util.tree_structure({})
+    self.assertEqual(
+        tree_util.tree_transpose(outer_treedef, empty_inner, []), {}
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, "Cannot infer inner_treedef when outer_treedef has no leaves"
+    ):
+      tree_util.tree_transpose(outer_treedef, None, [])
 
   @parameterized.parameters(*TREES)
   def testTransposeInferInnerTreedef(self, tree):
@@ -1082,6 +1100,72 @@ class TreeTest(jtu.JaxTestCase):
     leaves, _ = tree_util.tree_flatten_with_path(ATuple2(1, 'hi'))
     self.assertLen(leaves, 1)
 
+  def testFromNodeDataAndChildren(self):
+    leaf_td = tree_util.tree_structure(0)
+
+    # 1. @register_dataclass with list aux_data (e.g. from json.loads).
+    @tree_util.register_dataclass
+    @dataclasses.dataclass
+    class DataNode:
+      x: int
+      y: int
+      tag: str = jax.tree.static()
+
+    dc = DataNode(x=10, y=20, tag="meta")
+    children, aux = tree_util.flatten_one_level(dc)
+    json_aux = json.loads(json.dumps(aux))
+    self.assertIsInstance(json_aux, list)
+    dc_td = tree_util.PyTreeDef.from_node_data_and_children(
+        tree_util.default_registry,
+        (DataNode, json_aux),
+        [leaf_td] * len(children),
+    )
+    self.assertEqual(dc_td, tree_util.tree_structure(dc))
+    self.assertEqual(dc_td.unflatten(children), dc)
+
+    # 2. NamedTuple subclass explicitly registered via register_pytree_node.
+    nt_custom = ATuple2(1, "hi")
+    nt_children, nt_aux = tree_util.flatten_one_level(nt_custom)
+    nt_custom_td = tree_util.PyTreeDef.from_node_data_and_children(
+        tree_util.default_registry,
+        (ATuple2, nt_aux),
+        [leaf_td] * len(nt_children),
+    )
+    self.assertEqual(nt_custom_td, tree_util.tree_structure(nt_custom))
+    self.assertEqual(nt_custom_td.unflatten(nt_children), nt_custom)
+
+    # 3. Plain unregistered NamedTuple (aux_data=None).
+    nt_plain = ATuple(3, 4)
+    nt_plain_td = tree_util.PyTreeDef.from_node_data_and_children(
+        tree_util.default_registry,
+        (ATuple, None),
+        [leaf_td, leaf_td],
+    )
+    self.assertEqual(nt_plain_td, tree_util.tree_structure(nt_plain))
+    self.assertEqual(nt_plain_td.unflatten([3, 4]), nt_plain)
+
+    # 4. @register_static.
+    @tree_util.register_static
+    @dataclasses.dataclass(frozen=True)
+    class StaticCfg:
+      name: str
+
+    cfg = StaticCfg("v1")
+    cfg_td = tree_util.PyTreeDef.from_node_data_and_children(
+        tree_util.default_registry, (StaticCfg, cfg), ()
+    )
+    self.assertEqual(cfg_td, tree_util.tree_structure(cfg))
+    self.assertEqual(cfg_td.unflatten(()), cfg)
+
+    # 5. Unregistered class raises ValueError.
+    class Unregistered:
+      pass
+
+    with self.assertRaisesRegex(ValueError, "Could not find type"):
+      tree_util.PyTreeDef.from_node_data_and_children(
+          tree_util.default_registry, (Unregistered, None), ()
+      )
+
   def testBadFlattenNonTuple(self):
     t = BadFlattenNonTuple(3, 4)
     with self.assertRaisesRegex(
@@ -1308,6 +1392,56 @@ class StaticTest(parameterized.TestCase):
         jax.tree_util.default_registry,
         bytes.fromhex("0a0408011002")
       )
+
+  def test_unpickle_malformed_treedef(self):
+    registry = jax.tree_util.default_registry
+
+    def unpickle_treedef(state):
+      t = jax.tree_util.PyTreeDef.__new__(jax.tree_util.PyTreeDef)
+      t.__setstate__(state)
+      return t
+
+    # Failing mid-traversal after >1 nodes used to leak the partially
+    # constructed PyTreeDef under LeakSanitizer.
+    with self.assertRaises(RuntimeError):
+      unpickle_treedef((
+          registry,
+          [
+              (0, 0, None, None, 1, 1),
+              (0, 0, None, None, 1, 1),
+              (0,),
+          ],
+      ))
+
+    @dataclasses.dataclass
+    class DcNode:
+      x: int
+      tag: int = 0
+
+    tree_util.register_dataclass(DcNode, data_fields=["x"], meta_fields=["tag"])
+
+    malformed_traversals = [
+        [(99, 0, None, None, 0, 1)],  # invalid PyTreeKind
+        [(0, -1, None, None, 1, 1)],  # negative arity
+        [(0, 0, None, None, 1, 1), (0, 0, None, None, 1, 1)],  # forest
+        [(2, 1, None, None, 0, 1)],  # arity exceeds preceding subtrees
+        # Inconsistent num_nodes used to abort/segfault in Children().
+        [(0, 0, None, None, 1, -1), (2, 1, None, None, 1, 2)],
+        # Dict arity mismatch with sorted_dict_keys length used to abort in
+        # MakeNode().
+        [(0, 0, None, None, 1, 1), (5, 1, [], None, 1, 2)],
+        # Registration kind mismatch (kCustom pointing at non-kCustom, and
+        # kDataclass pointing at kCustom).
+        [(6, 0, None, tuple, 0, 1)],
+        [(0, 0, None, None, 1, 1), (7, 1, (1,), ATuple2, 1, 2)],
+        # kDataclass arity / meta_fields tuple mismatches.
+        [(7, 0, (7,), DcNode, 0, 1)],
+        [(0, 0, None, None, 1, 1), (7, 1, (), DcNode, 1, 2)],
+        [(0, 0, None, None, 1, 1), (7, 1, None, DcNode, 1, 2)],
+    ]
+    for traversal in malformed_traversals:
+      with self.assertRaises(ValueError):
+        unpickle_treedef((registry, traversal))
 
   def test_compare_pytreedef_with_registries(self):
     class MyCustomType:
@@ -1916,6 +2050,33 @@ class RegistrationTest(jtu.JaxTestCase):
 
     # ``y`` is missing, but no validation is done for plain classes.
     tree_util.register_dataclass(Foo, data_fields=["x"], meta_fields=[])
+
+  def test_register_dataclass_distinct_types_jit(self):
+    if jaxlib_extension_version < 542:
+      self.skipTest("Requires jaxlib_extension_version >= 542")
+    @tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class LossAndGrad:
+      loss: jax.Array
+      grad: jax.Array
+
+    @tree_util.register_dataclass
+    @dataclasses.dataclass(frozen=True)
+    class GradAndLoss:
+      grad: jax.Array
+      loss: jax.Array
+
+    x = jnp.zeros((), dtype=jnp.int32)
+    _, td1 = tree_util.tree_flatten(LossAndGrad(x, x))
+    _, td2 = tree_util.tree_flatten(GradAndLoss(x, x))
+    self.assertNotEqual(td1, td2)
+
+    @jax.jit
+    def get_loss(obj):
+      return obj.loss
+
+    self.assertEqual(int(get_loss(LossAndGrad(loss=jnp.int32(1), grad=jnp.int32(10)))), 1)
+    self.assertEqual(int(get_loss(GradAndLoss(grad=jnp.int32(1), loss=jnp.int32(10)))), 10)
 
   def test_static(self):
     with self.subTest("simple static"):

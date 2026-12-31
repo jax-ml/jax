@@ -44,7 +44,7 @@ from jax._src.lib import xla_client
 from jax._src.lib import _jax
 from jax._src.lib.mlir import ir, passmanager
 from jax._src.lib.mlir.dialects import hlo
-from jax._src.lib.mlir.dialects import func as func_dialect, sdy
+from jax._src.lib.mlir.dialects import func as func_dialect
 from jax._src import pjit
 from jax._src import sharding
 from jax._src import sharding_impls
@@ -332,6 +332,10 @@ class Exported:
 def deserialize(blob: bytearray) -> Exported:
   """Deserializes an Exported.
 
+  .. warning::
+    The serialized bytearray must be trusted input. If you deserialized it, when
+    you execute it, it may execute any custom call registered in the jaxlib.
+
   Args:
     blob: a bytearray obtained from :meth:`jax.export.Exported.serialize`.
   """
@@ -382,6 +386,22 @@ def _is_namedtuple(nodetype: type) -> bool:
           hasattr(nodetype, "_fields") and
           isinstance(nodetype._fields, Sequence) and
           all(isinstance(f, str) for f in nodetype._fields))
+
+
+def _is_custom_registered_pytree_node(nodetype: type[Any]) -> bool:
+  if not tree_util.is_tree_node(nodetype):
+    return False
+  if not _is_namedtuple(nodetype):
+    return True
+  sentinel = object()
+  try:
+    td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+        tree_util.default_registry, (nodetype, sentinel), ()
+    )
+  except (TypeError, ValueError):
+    return True
+  node_data = td.node_data()
+  return node_data is not None and node_data[1] is sentinel
 
 def register_pytree_node_serialization[T](
     nodetype: type[T],
@@ -440,11 +460,37 @@ def register_pytree_node_serialization[T](
         "Previous registration was for type "
         f"`{deserialization_registry[serialized_name][0]}`.")
   if from_children is None:
-    if nodetype not in tree_util._registry:
+    if not _is_custom_registered_pytree_node(nodetype):
       raise ValueError(
           f"If `from_children` is not present, you must call first"
           f"`jax.tree_util.register_pytree_node` for `{nodetype}`")
-    from_children = tree_util._registry[nodetype].from_iter
+    leaf_td = tree_util.tree_structure(0)
+    def _from_children(aux_data: PyTreeAuxData, children: Sequence[Any]) -> Any:
+      # TODO(b/499100223): Drop cast once minimum jaxlib includes fixed pytree.pyi.
+      leaf_children = [leaf_td] * len(children)
+      try:
+        td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+            tree_util.default_registry,
+            (nodetype, aux_data),
+            leaf_children,
+        )
+      except ValueError as err:
+        # `register_dataclass` previously accepted any iterable `aux_data` via
+        # `zip(meta_fields, aux_data)`, while `from_node_data_and_children`
+        # requires a tuple or list for dataclass metadata.
+        if isinstance(aux_data, (tuple, list)):
+          raise
+        try:
+          aux_tuple = tuple(aux_data)
+        except TypeError:
+          raise err from None
+        td = cast(Any, tree_util.PyTreeDef).from_node_data_and_children(
+            tree_util.default_registry,
+            (nodetype, aux_tuple),
+            leaf_children,
+        )
+      return td.unflatten(children)
+    from_children = _from_children
 
   serialization_registry[nodetype] = (
       serialized_name, serialize_auxdata)
@@ -737,12 +783,6 @@ def _export_lowered(
     mlir_module_attrs["jax.uses_shape_polymorphism"] = (
         mlir.ir.BoolAttr.get(shape_poly_state.uses_dim_vars))
 
-  # Shardy was used during lowering if we can find the Shardy mesh in the
-  # module. Note that the mesh should have been lifted by the
-  # `sdy-lift-inlined-meshes` pass in mlir.py.
-  shardy_enabled = has_sdy_mesh(ir.SymbolTable(mlir_module.operation),
-                                mlir_module)
-
   mlir_module_serialized = _module_to_bytecode(mlir_module)
 
   # Figure out the result types and shapes
@@ -764,9 +804,7 @@ def _export_lowered(
         len(mlir_module_serialized),
     )
 
-  _check_module(mlir_module,
-                disabled_checks=disabled_checks,
-                shardy_enabled=shardy_enabled)
+  _check_module(mlir_module, disabled_checks=disabled_checks)
 
   ordered_effects = tuple(lowering.compile_args["ordered_effects"])
   unordered_effects = tuple(lowering.compile_args["unordered_effects"])
@@ -777,24 +815,65 @@ def _export_lowered(
                                          module_kept_var_idx,
                                          len(args_avals_flat))
 
+  has_unreduced = (
+      lowered._in_types is not None and lowered._out_types is not None and
+      any(a.is_high for a in itertools.chain(lowered._in_types[1],
+                                             lowered._out_types[1])))  # type: ignore
+  if has_unreduced:
+    in_tree, hi_in_avals_all = lowered._in_types  # type: ignore[misc]
+    hi_in_avals = hi_in_avals_all[len(hi_in_avals_all) - in_tree.num_leaves:]
+    out_tree, hi_out_avals = lowered._out_types  # type: ignore[misc]
+
+    exp_in_avals = []
+    for lo_a, hi_a in zip(args_avals_flat, hi_in_avals):
+      if hi_a.is_high:
+        if not isinstance(hi_a, core.ShapedArray):
+          raise NotImplementedError
+        exp_in_avals.append(hi_a)
+      else:
+        exp_in_avals.append(lo_a)
+
+    exp_out_avals = []
+    for lo_a, hi_a in zip(out_avals_flat, hi_out_avals):  # type: ignore
+      if hi_a.is_high:
+        if not isinstance(hi_a, core.ShapedArray):
+          raise NotImplementedError
+        exp_out_avals.append(hi_a)
+      else:
+        exp_out_avals.append(lo_a)
+
+    raw_in_shardings: Sequence[LoweringSharding] = tuple(
+        s.update(spec=hi_a.sharding.spec)  # type: ignore
+        if hi_a.is_high and isinstance(s, sharding_impls.NamedSharding) else s
+        for s, hi_a in zip(all_in_shardings, hi_in_avals))
+    raw_out_shardings: Sequence[LoweringSharding] = tuple(
+        (s.update(spec=hi_a.sharding.spec)
+         if isinstance(s, sharding_impls.NamedSharding) else hi_a.sharding)
+        if hi_a.is_high else s
+        for s, hi_a in zip(lowering.compile_args["out_shardings"], hi_out_avals))  # type: ignore
+  else:
+    in_tree = lowered.in_tree
+    out_tree = lowered.out_tree
+    exp_in_avals = tuple(args_avals_flat)
+    exp_out_avals = tuple(out_avals_flat)
+    raw_in_shardings = all_in_shardings
+    raw_out_shardings = lowering.compile_args["out_shardings"]
+
   cur_mesh = None
-  if config.use_shardy_partitioner.value:
-    for sharding in itertools.chain(
-        all_in_shardings, lowering.compile_args["out_shardings"]
-    ):
-      if isinstance(sharding, sharding_impls.NamedSharding):
-        cur_mesh = sharding.mesh
-        break
-    if cur_mesh is not None and isinstance(cur_mesh, mesh_lib.Mesh):
-      cur_mesh = cur_mesh.abstract_mesh
+  for s in itertools.chain(raw_in_shardings, raw_out_shardings):
+    if isinstance(s, sharding_impls.NamedSharding):
+      cur_mesh = s.mesh
+      break
+  if cur_mesh is not None and isinstance(cur_mesh, mesh_lib.Mesh):
+    cur_mesh = cur_mesh.abstract_mesh
 
   in_named_shardings = tuple(
-    to_named_sharding_with_abstract_mesh(s, aval, cur_mesh)
-    for s, aval in zip(all_in_shardings, args_avals_flat))
+    to_named_sharding_with_abstract_mesh(s, aval, cur_mesh)  # type: ignore
+    for s, aval in zip(raw_in_shardings, exp_in_avals))
 
   out_named_shardings = tuple(
     to_named_sharding_with_abstract_mesh(s, aval, cur_mesh)
-    for s, aval in zip(lowering.compile_args["out_shardings"], out_avals_flat))
+    for s, aval in zip(raw_out_shardings, exp_out_avals))
 
   def _get_exported_vjp(exp_primal: Exported) -> Exported:
     # Turn the primal jaxpr into a function, in preparation for exporting
@@ -817,10 +896,10 @@ def _export_lowered(
 
   return Exported(
       fun_name=fun_name,
-      in_tree=lowered.in_tree,
-      out_tree=lowered.out_tree,
-      in_avals=tuple(args_avals_flat),
-      out_avals=tuple(out_avals_flat),
+      in_tree=in_tree,
+      out_tree=out_tree,  # type: ignore
+      in_avals=exp_in_avals,  # type: ignore
+      out_avals=exp_out_avals,  # type: ignore
       _in_named_shardings=in_named_shardings,
       _out_named_shardings=out_named_shardings,
       in_shardings_hlo=(None,) * len(in_named_shardings),
@@ -1091,6 +1170,7 @@ def _check_lowering(lowering) -> None:
         "\n".join(not_implemented_msgs))
 
 _CPU_FFI_KERNELS = [
+    "cpu_digamma_ffi", "cpu_lgamma_ffi",
     "lapack_spotrf_ffi", "lapack_dpotrf_ffi", "lapack_cpotrf_ffi", "lapack_zpotrf_ffi",
     "lapack_sgeqrf_ffi", "lapack_dgeqrf_ffi", "lapack_cgeqrf_ffi", "lapack_zgeqrf_ffi",
     "lapack_sorgqr_ffi", "lapack_dorgqr_ffi", "lapack_cungqr_ffi", "lapack_zungqr_ffi",
@@ -1105,21 +1185,30 @@ _CPU_FFI_KERNELS = [
     "lapack_sgtsv_ffi", "lapack_dgtsv_ffi", "lapack_cgtsv_ffi", "lapack_zgtsv_ffi",
 ]
 _GPU_FFI_KERNELS = [
+    # lgamma and digamma on GPU
+    "cu_digamma_ffi", "cu_lgamma_ffi",
+    "hip_digamma_ffi", "hip_lgamma_ffi",
     # lu on GPU
     "cu_lu_pivots_to_permutation", "cusolver_getrf_ffi",
     "hip_lu_pivots_to_permutation", "hipsolver_getrf_ffi",
+    "oneapi_lu_pivots_to_permutation", "oneapisolver_getrf_ffi",
     # qr on GPU
     "cusolver_geqrf_ffi", "cusolver_orgqr_ffi",
     "hipsolver_geqrf_ffi", "hipsolver_orgqr_ffi",
+    "oneapisolver_geqrf_ffi", "oneapisolver_orgqr_ffi",
     # cholesky on GPU
     "cusolver_potrf_ffi", "hipsolver_potrf_ffi",
+    "oneapisolver_potrf_ffi",
     # eigh on GPU
     "cusolver_syevd_ffi", "hipsolver_syevd_ffi",
+    "oneapisolver_syevd_ffi",
     # svd on GPU
     "cusolver_gesvd_ffi", "cusolver_gesvdj_ffi",
     "hipsolver_gesvd_ffi", "hipsolver_gesvdj_ffi", "hipsolver_gesdd_ffi",
+    "oneapisolver_gesvd_ffi",
     # tridiagonal on GPU
     "cusolver_sytrd_ffi", "hipsolver_sytrd_ffi",
+    "oneapisolver_sytrd_ffi",
     # tridiagonal_solve on GPU
     "cusparse_gtsv2_ffi",
 ]
@@ -1132,8 +1221,7 @@ _CUSTOM_CALL_TARGETS_GUARANTEED_STABLE = {
     "annotate_device_placement",
     "cu_threefry2x32_ffi",
     "hip_threefry2x32_ffi",
-    # Triton IR does not guarantee stability.
-    # "__gpu$xla.gpu.triton",
+    "oneapi_threefry2x32_ffi",
     # eigh on TPU
     "Eigh",
     # qr and svd on TPU
@@ -1155,53 +1243,13 @@ _CUSTOM_CALL_TARGETS_GUARANTEED_STABLE = {
     "shape_assertion",  # Used by shape_poly to evaluate assertions
 }
 
-check_sharding_pattern = re.compile(r"^({replicated}|{unknown shard_as.*}|.*\[({}, )*{}\]"")$")
-
-
-def _is_replicated_sdy(attr: ir.Attribute) -> bool:
-  if isinstance(attr, sdy.TensorShardingAttr):
-    return all(len(cast(sdy.DimensionShardingAttr, dim).axes) == 0
-               for dim in attr.dimension_shardings)
-  if isinstance(attr, sdy.TensorShardingPerValueAttr):
-    return all(_is_replicated_sdy(s) for s in attr.shardings)
-  return False
-
-
-def _has_non_replicated_sharding_sdy(op: ir.Operation) -> bool:
-  try:
-    sharding = op.attributes["sharding"]
-  except KeyError:
-    return False
-  return not _is_replicated_sdy(sharding)
-
-
-def _has_non_replicated_sharding_mhlo(op: ir.Operation) -> bool:
-  try:
-    sharding = op.attributes["mhlo.sharding"]
-  except KeyError:
-    return False
-  try:
-    sharding_value = ir.StringAttr(sharding).value
-  except UnicodeDecodeError:
-    # The mhlo.sharding attribute may be in pretty-printed format, or
-    # as an encoding of an HloSharding protobuf in some rare situations.
-    # We handle the latter by conservatively assuming it is non-replicated.
-    return True
-  else:
-    return not check_sharding_pattern.match(sharding_value)
-
-
 def _check_module(mod: ir.Module, *,
-                  disabled_checks: Sequence[DisabledSafetyCheck],
-                  shardy_enabled: bool) -> bool:
+                  disabled_checks: Sequence[DisabledSafetyCheck]) -> None:
   """Run a number of checks on the module.
 
   Args:
     disabled_checks: the safety checks that are disabled.
-
-  Returns True if the module uses non-replicated shardings.
   """
-  sharding_attr = ir.StringAttr.get("Sharding", mod.context)
   allowed_custom_call_targets: set[str] = copy.copy(_CUSTOM_CALL_TARGETS_GUARANTEED_STABLE)
   for dc in disabled_checks:
     target = dc.is_custom_call()
@@ -1212,35 +1260,17 @@ def _check_module(mod: ir.Module, *,
       ir.StringAttr.get(target, mod.context)
       for target in allowed_custom_call_targets}
   disallowed_custom_call_ops: list[str] = []
-  module_uses_non_replicated_sharding = False
-
-  has_non_replicated_sharding = (
-      _has_non_replicated_sharding_sdy if shardy_enabled else
-      _has_non_replicated_sharding_mhlo
-  )
 
   all_custom_calls_allowed = "ALL" in allowed_custom_call_targets
 
   def check_op(op: ir.Operation):
-    nonlocal module_uses_non_replicated_sharding
-    op_name = op.operation.name
-    if op_name == "func.func":
-      if has_non_replicated_sharding(op.operation):
-        module_uses_non_replicated_sharding = True
-
-    elif op_name == "stablehlo.custom_call":
+    if op.operation.name == "stablehlo.custom_call":
       call_target_name_attr = op.operation.attributes["call_target_name"]
       if (
           not all_custom_calls_allowed
           and call_target_name_attr not in allowed_custom_call_targets_attrs
       ):
         disallowed_custom_call_ops.append(f"{op} at {op.location}")
-      if call_target_name_attr == sharding_attr:
-        if has_non_replicated_sharding(op):
-          module_uses_non_replicated_sharding = True
-    elif op_name == "sdy.sharding_constraint":
-      if has_non_replicated_sharding(op):
-        module_uses_non_replicated_sharding = True
 
   def walk_operations(op: ir.Operation) -> None:
     check_op(op)
@@ -1269,7 +1299,6 @@ def _check_module(mod: ir.Module, *,
               "jax.export.DisabledSafetyCheck.custom_call('<target>') to "
               "disabled_checks.\n")
     raise ValueError(msg)
-  return module_uses_non_replicated_sharding
 
 def expand_in_shardings(in_shardings: Sequence[LoweringSharding],
                         module_kept_var_idx: Sequence[int],
@@ -1353,14 +1382,82 @@ def _get_vjp_fun(
 
 ### Calling the exported function
 
+def _prune_unused_inputs(exported: Exported) -> Exported:
+  """Returns an Exported with unused inputs (outside module_kept_var_idx) dropped."""
+  kept_idx = exported.module_kept_var_idx
+  _, new_in_tree = tree_util.tracing_registry.flatten(
+      (tuple(0 for _ in kept_idx), {})
+  )
+  return dataclasses.replace(
+      exported,
+      in_avals=tuple(exported.in_avals[i] for i in kept_idx),
+      _in_named_shardings=tuple(
+          exported._in_named_shardings[i] for i in kept_idx
+      ),
+      in_shardings_hlo=tuple(exported.in_shardings_hlo[i] for i in kept_idx),
+      in_tree=new_in_tree,
+      module_kept_var_idx=tuple(range(len(kept_idx))),
+      _get_vjp=None,
+  )
+
+
+def _check_exported_in_avals(
+    exported: Exported, in_avals: Sequence[core.AbstractValue]
+) -> None:
+  assert len(in_avals) == len(exported.in_avals)  # since the pytrees have the same structure
+  # Check that the expected shapes match the actual ones
+  for arg_idx, (exp_aval, actual_aval) in enumerate(zip(exported.in_avals, in_avals)):
+    if not isinstance(actual_aval, core.ShapedArray):
+      raise ValueError(f"Expected ShapedArray but got: {actual_aval}")
+    def pp_arg_dim(dim_idx: int | None) -> str:
+      return shape_poly.pretty_print_dimension_descriptor(exported.in_tree,
+                                                          arg_idx, dim_idx)
+    if len(exp_aval.shape) != len(actual_aval.shape):
+      raise ValueError(
+          f"Rank mismatch for {pp_arg_dim(None)}: expected {exp_aval.shape} "
+          f"and called with {actual_aval.shape}")
+    if exp_aval.dtype != actual_aval.dtype:
+      raise ValueError(
+          f"Dtype mismatch for {pp_arg_dim(None)}: expected {exp_aval.dtype} "
+          f"and called with {actual_aval.dtype}")
+    for dim_idx, aval_d in enumerate(exp_aval.shape):
+      # If the exp_aval has a constant dimension then the actual argument must have
+      # a matching constant dimension.
+      if core.is_constant_dim(aval_d):
+        if (not core.is_constant_dim(actual_aval.shape[dim_idx]) or
+            aval_d != actual_aval.shape[dim_idx]):
+          raise ValueError(
+              f"Shape mismatch for {pp_arg_dim(dim_idx)} "
+              "(expected same constant): "
+              f"expected {exp_aval.shape} and called with {actual_aval.shape}")
+
+
 def call(exported: Exported) -> Callable[..., typing.Array]:
   if not isinstance(exported, Exported):
     raise ValueError(
       "The exported argument must be an export.Exported. "
       f"Found {exported}.")
+  kept_idx = exported.module_kept_var_idx
+  # When no VJP is attached and unused inputs are not needed for shape
+  # polymorphism or input effects, bind call_exported_p with only the kept
+  # inputs so outer jax.jit(..., keep_unused=False) prunes unused arguments
+  # via standard DCE (while keep_unused=True still preserves them).
+  # Note: uses_global_constants=True without dim vars in in_avals (e.g. inner
+  # polymorphic or multi-platform calls) does not read pruned inputs.
+  prune_unused = (
+      not exported.has_vjp()
+      and len(kept_idx) < len(exported.in_avals)
+      and not shape_poly.all_dim_vars(exported.in_avals)
+      and not any(
+          isinstance(e, effects.JaxprInputEffect)
+          for e in (*exported.ordered_effects, *exported.unordered_effects)
+      )
+  )
+  bound_exported = _prune_unused_inputs(exported) if prune_unused else exported
+
   @custom_derivatives.custom_vjp
   def f_flat(*args_flat):
-    return call_exported_p.bind(*args_flat, exported=exported)
+    return call_exported_p.bind(*args_flat, exported=bound_exported)
 
   def f_flat_vjp_fwd(*args_flat):
     # Return the primal arguments as the residual
@@ -1404,7 +1501,13 @@ def call(exported: Exported) -> Callable[..., typing.Array]:
              in tree_util.equality_errors(in_args, exp_in_args))))
       raise ValueError(msg)
 
-    res_flat = f_flat(*args_flat)
+    if prune_unused:
+      _check_exported_in_avals(
+          exported, tuple(core.shaped_abstractify(a) for a in args_flat)
+      )
+      res_flat = f_flat(*(args_flat[i] for i in kept_idx))
+    else:
+      res_flat = f_flat(*args_flat)
     return exported.out_tree.unflatten(res_flat)
   return f_imported
 
@@ -1421,32 +1524,7 @@ def _call_exported_abstract_eval(
     exported: Exported
 ) -> tuple[tuple[core.AbstractValue, ...], set[effects.Effect]]:
   exported_dim_vars = shape_poly.all_dim_vars(exported.in_avals)
-  assert len(in_avals) == len(exported.in_avals)  # since the pytrees have the same structure
-  # Check that the expected shapes match the actual ones
-  for arg_idx, (exp_aval, actual_aval) in enumerate(zip(exported.in_avals, in_avals)):
-    if not isinstance(actual_aval, core.ShapedArray):
-      raise ValueError(f"Expected ShapedArray but got: {actual_aval}")
-    def pp_arg_dim(dim_idx: int | None) -> str:
-      return shape_poly.pretty_print_dimension_descriptor(exported.in_tree,
-                                                          arg_idx, dim_idx)
-    if len(exp_aval.shape) != len(actual_aval.shape):
-      raise ValueError(
-          f"Rank mismatch for {pp_arg_dim(None)}: expected {exp_aval.shape} "
-          f"and called with {actual_aval.shape}")
-    if exp_aval.dtype != actual_aval.dtype:
-      raise ValueError(
-          f"Dtype mismatch for {pp_arg_dim(None)}: expected {exp_aval.dtype} "
-          f"and called with {actual_aval.dtype}")
-    for dim_idx, aval_d in enumerate(exp_aval.shape):
-      # If the exp_aval has a constant dimension then the actual argument must have
-      # a matching constant dimension.
-      if core.is_constant_dim(aval_d):
-        if (not core.is_constant_dim(actual_aval.shape[dim_idx]) or
-            aval_d != actual_aval.shape[dim_idx]):
-          raise ValueError(
-              f"Shape mismatch for {pp_arg_dim(dim_idx)} "
-              "(expected same constant): "
-              f"expected {exp_aval.shape} and called with {actual_aval.shape}")
+  _check_exported_in_avals(exported, in_avals)
 
   # Must express the exported_dim_vars in terms of the shapes in in_avals.
   solution, shape_constraints, synth_dim_vars = shape_poly.solve_dim_vars(
@@ -1492,6 +1570,42 @@ def _call_exported_impl(*args, exported: Exported):
 call_exported_p.def_impl(_call_exported_impl)
 
 
+def _call_exported_is_high(*in_avals: core.AbstractValue,
+                           exported: Exported) -> bool:
+  return any(a.is_high for a in itertools.chain(exported.in_avals, exported.out_avals))
+call_exported_p.is_high = _call_exported_is_high  # type: ignore[method-assign]
+
+
+def _call_exported_to_lojax(*hi_args, exported: Exported):
+  hi_in_avals = tuple(core.typeof(x) for x in hi_args)
+  hi_out_avals, _ = _call_exported_abstract_eval(*hi_in_avals, exported=exported)
+  lo_args = [lo_x for a, x in zip(hi_in_avals, hi_args)
+             for lo_x in a.lower_val(x)]
+
+  def _lower_aval_and_sharding(aval: core.ShapedArray,
+                               s: NamedSharding | None):
+    if not aval.is_high:
+      return aval, s
+    lo_aval, = aval.lo_ty()
+    return lo_aval, None if s is None else s.update(spec=lo_aval.sharding.spec)  # type: ignore
+
+  lo_in_avals, lo_in_shardings = util.unzip2(
+      _lower_aval_and_sharding(a, s)
+      for a, s in zip(exported.in_avals, exported._in_named_shardings))
+  lo_out_avals, lo_out_shardings = util.unzip2(
+      _lower_aval_and_sharding(a, s)
+      for a, s in zip(exported.out_avals, exported._out_named_shardings))
+  lo_exported = dataclasses.replace(
+      exported,
+      in_avals=tuple(lo_in_avals),
+      out_avals=tuple(lo_out_avals),
+      _in_named_shardings=tuple(lo_in_shardings),
+      _out_named_shardings=tuple(lo_out_shardings))
+  lo_outs = call_exported_p.bind(*lo_args, exported=lo_exported)
+  return [a.raise_val(y) for a, y in zip(hi_out_avals, lo_outs)]
+call_exported_p.to_lojax = _call_exported_to_lojax  # type: ignore[method-assign]
+
+
 def has_sdy_meshes_in_frontend_attributes(submodule: ir.Module) -> bool:
   if "mhlo.frontend_attributes" not in submodule.operation.attributes:
     return False
@@ -1499,12 +1613,6 @@ def has_sdy_meshes_in_frontend_attributes(submodule: ir.Module) -> bool:
       submodule.operation.attributes["mhlo.frontend_attributes"]
   )
   return "xla.sdy.meshes" in frontend_attributes
-
-def has_sdy_mesh(symtab: ir.SymbolTable, submodule: ir.Module) -> bool:
-  for mesh_name in ("mesh", "empty_mesh", "maximal_mesh_0"):
-    if mesh_name in symtab:
-      return isinstance(symtab[mesh_name], sdy.MeshOp)
-  return has_sdy_meshes_in_frontend_attributes(submodule)
 
 def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
                             exported: Exported):
@@ -1515,20 +1623,13 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
     submodule = exported.mlir_module(serialized=False)
 
   symtab = ir.SymbolTable(submodule.operation)
-  shardy_enabled = has_sdy_mesh(symtab, submodule)
-  if shardy_enabled:
-    if not config.use_shardy_partitioner.value:
-      raise ValueError(
-          "The function was exported with shardy enabled but you are calling "
-          "it with Shardy disabled. Please enable Shardy using "
-          "`--jax_use_shardy_partitioner=True`.")
-    # TODO(b/422690222): remove this pass once we don't need to support 6m
-    # old exported modules.
-    if has_sdy_meshes_in_frontend_attributes(submodule):
-      with submodule.context:
-        pipeline = passmanager.PassManager.parse(
-            'builtin.module(xla-sdy-round-trip-import-shardy-attrs)')
-        pipeline.run(submodule.operation)
+  # TODO(b/422690222): remove this pass once we don't need to support 6m
+  # old exported modules.
+  if has_sdy_meshes_in_frontend_attributes(submodule):
+    with submodule.context:
+      pipeline = passmanager.PassManager.parse(
+          'builtin.module(xla-sdy-round-trip-import-shardy-attrs)')
+      pipeline.run(submodule.operation)
 
   with submodule.context:
     pipeline = passmanager.PassManager.parse(
@@ -1558,9 +1659,7 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
                        for a in exported.in_avals]
   args = tuple(
       wrap_with_sharding(
-          ctx, x, x_aval,
-          _get_named_sharding(named_sharding, None),
-          use_shardy=True)
+          ctx, x, x_aval, _get_named_sharding(named_sharding, None))
       for x, named_sharding, x_aval in zip(
         args, exported._in_named_shardings, exported_in_avals))
 
@@ -1586,15 +1685,14 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
   submodule_args: list[ir.Value] = []
   # All the platforms for the current lowering must be among the platforms
   # for which the callee was lowered.
-  lowering_platforms = ctx.module_context.platforms
+  lowering_platforms = mlir._platforms_for_eqn(ctx)
 
-  callee_lowering_platform_index: list[int] = []
+  platform_to_callee_idx: dict[str, int] = {}
   for platform in lowering_platforms:
     if platform in exported.platforms:
-      callee_lowering_platform_index.append(
-        exported.platforms.index(platform))
+      platform_to_callee_idx[platform] = exported.platforms.index(platform)
     elif DisabledSafetyCheck.platform() in exported.disabled_safety_checks:
-      callee_lowering_platform_index.append(0)
+      platform_to_callee_idx[platform] = 0
     else:
       raise ValueError(
           f"Function '{exported.fun_name}' was exported for "
@@ -1604,21 +1702,27 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
   if len(exported.platforms) > 1:
     # The exported module takes a platform index argument
     if len(lowering_platforms) > 1:
+      module_platforms = (
+          ctx.module_context.shape_poly_state.lowering_platforms
+      )
+      assert module_platforms is not None and len(module_platforms) > 1
       current_platform_idx = ctx.dim_var_values[0]
+      case_platforms: Sequence[str] = module_platforms
     else:
-      current_platform_idx = cast(ir.Value, mlir.ir_constant(np.int32(0)))
+      current_platform_idx = mlir.ir_constant(np.int32(0))
+      case_platforms = lowering_platforms
     # Compute the rule index based on the current platform
     i32_type = mlir.aval_to_ir_type(ctx.module_context, core.ShapedArray((), dtype=np.int32))
     if current_platform_idx.type != i32_type:
       current_platform_idx = hlo.convert(i32_type, current_platform_idx)
     callee_platform_idx = hlo.CaseOp([i32_type],
                                      index=current_platform_idx,
-                                     num_branches=len(lowering_platforms))
-    for i in range(len(lowering_platforms)):
+                                     num_branches=len(case_platforms))
+    for i, p in enumerate(case_platforms):
       branch = callee_platform_idx.regions[i].blocks.append()
       with ir.InsertionPoint(branch):
         hlo.return_([mlir.ir_constant(
-          np.int32(callee_lowering_platform_index[i]))])
+          np.int32(platform_to_callee_idx.get(p, 0)))])
     if callee_platform_idx.result.type != callee_type.inputs[0]:
       callee_platform_idx = hlo.ConvertOp(callee_type.inputs[0],
                                           callee_platform_idx.result)
@@ -1657,14 +1761,13 @@ def _call_exported_lowering(ctx: mlir.LoweringRuleContext, *args,
   # Apply out_shardings
   results = tuple(
       wrap_with_sharding(
-          ctx, x, x_aval,
-          _get_named_sharding(x_sharding, None),
-          use_shardy=True)
+          ctx, x, x_aval, _get_named_sharding(x_sharding, None))
       for x, x_aval, x_sharding in zip(
           results, out_avals, exported._out_named_shardings))
   return results
 
 mlir.register_lowering(call_exported_p, _call_exported_lowering)
+core.collective_rules[call_exported_p] = lambda *_, **__: None
 
 def _ensure_backends_initialized(platforms: tuple[str,...]):
   """Ensure FFI handlers are initialized for the given platforms"""
@@ -1675,14 +1778,9 @@ def wrap_with_sharding(
     ctx: mlir.LoweringRuleContext,
     x: ir.Value,
     x_aval: core.AbstractValue,
-    x_sharding: sharding_impls.NamedSharding | sharding_impls.GSPMDSharding | HloSharding | None,
-    use_shardy: bool,
+    x_sharding: sharding_impls.NamedSharding | None,
 ) -> ir.Value:
   if x_sharding is None:
     return x
-  if use_shardy:
-    x_sharding = x_sharding._to_sdy_sharding(x_aval.ndim)  # pyrefly: ignore[missing-attribute]
-  else:
-    x_sharding = x_sharding.to_proto()  # pyrefly: ignore[missing-attribute]
-  return mlir.wrap_with_sharding_op(ctx, x, x_aval, x_sharding,
-                                    allow_shardy_lowering=use_shardy)
+  return mlir.wrap_with_sharding_op(
+      ctx, x, x_aval, x_sharding._to_sdy_sharding(x_aval.ndim))  # type: ignore

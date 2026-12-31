@@ -15,11 +15,13 @@
 """Precision testing utilities for elementary floating-point functions."""
 
 import collections
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 import concurrent.futures
+import functools
+import math
 import os
 import sys
-from typing import Any
+from typing import Any, Protocol
 
 from absl import flags
 from absl.testing import absltest
@@ -91,7 +93,7 @@ mpmath.mp.prec = 100
 
 
 def get_hardware_variant() -> str:
-  """Returns hardware platform group, e.g. 'cpu', 'gpu', or specific TPU 'tpu_v4i'."""
+  """Returns hardware platform group, e.g. 'cpu', 'gpu', or 'tpu_v4i'."""
   dut = jtu.device_under_test()
   if dut == "tpu":
     device_kind = jax.devices()[0].device_kind
@@ -100,6 +102,19 @@ def get_hardware_variant() -> str:
       return f"tpu_{chip.value}"
     return "tpu"
   return dut
+
+
+def default_ftz(dtype) -> bool:
+  """Returns whether subnormals flush to zero by default for `dtype`."""
+  dut = jtu.device_under_test()
+  if dut == "cpu":
+    if not jax.config.jax_cpu_flush_subnormals:
+      return False
+  elif dut == "gpu":
+    return False
+  if dtype is not None and np.dtype(dtype) == np.float16:
+    return False
+  return True
 
 
 def _resolve_override(spec, variant: str, dtype, default):
@@ -178,10 +193,11 @@ def _ulp_diff_jax(computed, reference, dtype, ftz: bool = True):
       overflow threshold—either `computed = ±inf` below the threshold or finite
       `computed` (such as `±max_float`) at or above the threshold—is measured
       continuously by placing `±inf` at `±2^(emax + 1) = ±(max_float + 1 ULP)`.
-    - All other `NaN` or infinity mismatches (such as opposite-signed
-      infinities, finite `computed` for an actually infinite `reference`, or
-      infinite `computed` when `|reference| < 2^emax`) return `+inf` or `-inf`
-      according to the sign of `computed`.
+    - `NaN` mismatches (one `NaN` and one non-`NaN`) return `+inf`.
+    - All other infinity mismatches (such as opposite-signed infinities, finite
+      `computed` for an infinite `reference`, or infinite `computed` when
+      `|reference| < 2^emax`) return `+inf` if `computed > reference` and `-inf`
+      if `computed < reference`.
 
   Behavior with respect to subnormals:
     - When `ftz=False` (gradual underflow), subnormal values use the uncollapsed
@@ -202,7 +218,8 @@ def _ulp_diff_jax(computed, reference, dtype, ftz: bool = True):
 
   Returns:
     float64 array of signed real ULP differences between `computed` and `reference`.
-    Positive values indicate `computed > reference`. Mismatches return +inf or -inf.
+    Positive values indicate `computed > reference`. NaN disagreements return
+    `nan`, and infinity mismatches return `+inf` or `-inf`.
   """
   comp_f64 = jnp.asarray(computed, dtype=jnp.float64)
   ref_f64 = jnp.asarray(reference, dtype=jnp.float64)
@@ -225,21 +242,21 @@ def _ulp_diff_jax(computed, reference, dtype, ftz: bool = True):
   top_binade = float(np.ldexp(1.0, emax))
 
   # Check NaN and Inf conditions.
-  nan_comp = jnp.isnan(comp_f64)
-  nan_ref = jnp.isnan(ref_f64)
-  both_nan = nan_comp & nan_ref
+  computed_is_nan = jnp.isnan(comp_f64)
+  ref_is_nan = jnp.isnan(ref_f64)
+  both_nan = computed_is_nan & ref_is_nan
 
-  inf_comp = jnp.isinf(comp_f64)
+  computed_is_inf = jnp.isinf(comp_f64)
   # A reference value that overflows the target precision is treated as Inf.
-  inf_ref = jnp.isinf(ref_f64) | (jnp.abs(ref_f64) >= overflow_thresh)
-  sign_comp = jnp.signbit(comp_f64)
-  sign_ref = jnp.signbit(ref_f64)
-  same_sign = sign_comp == sign_ref
+  ref_is_inf = jnp.isinf(ref_f64) | (jnp.abs(ref_f64) >= overflow_thresh)
+  computed_is_neg = jnp.signbit(comp_f64)
+  ref_is_neg = jnp.signbit(ref_f64)
+  same_sign = computed_is_neg == ref_is_neg
 
   abs_comp = jnp.abs(comp_f64)
   abs_ref = jnp.abs(ref_f64)
 
-  both_inf = inf_comp & inf_ref
+  both_inf = computed_is_inf & ref_is_inf
   both_inf_same = both_inf & same_sign
   # When `ref` is finite in the top binade (`abs_ref >= 2^emax`) and `comp` has
   # the same sign, rounding across `overflow_thresh` (either `comp = ±inf` for
@@ -247,22 +264,15 @@ def _ulp_diff_jax(computed, reference, dtype, ftz: bool = True):
   # is measured continuously by placing `±inf` at `±2^(emax+1) = ±(max_float + 1 ULP)`.
   near_overflow = (
       ~jnp.isinf(ref_f64)
-      & ~nan_ref
-      & ~nan_comp
+      & ~ref_is_nan
+      & ~computed_is_nan
       & same_sign
       & (abs_ref >= top_binade)
   )
-  # Mismatch occurs when NaN/Inf status differs (outside near-overflow boundary
-  # rounding), or infinities have opposite signs.
-  mismatch = (
-      (nan_comp != nan_ref)
-      | ((inf_comp != inf_ref) & ~near_overflow)
-      | (both_inf & ~same_sign)
-  )
 
   comp_eff = jnp.where(
-      inf_comp & near_overflow,
-      jnp.where(sign_comp, -overflow_val, overflow_val),
+      computed_is_inf & near_overflow,
+      jnp.where(computed_is_neg, -overflow_val, overflow_val),
       comp_f64,
   )
 
@@ -300,11 +310,24 @@ def _ulp_diff_jax(computed, reference, dtype, ftz: bool = True):
   # Scale difference by ULP size; handle NaN/Inf identity and mismatches.
   signed_ulp = delta / ulp_size
   signed_ulp = jnp.where(both_nan | both_inf_same, 0.0, signed_ulp)
-  mismatch_inf = jnp.where(~sign_comp, jnp.inf, -jnp.inf)
-  return jnp.where(mismatch, mismatch_inf, signed_ulp)
+  # Return NaN on NaN disagreements, and ±inf matching sign(computed - reference)
+  # on infinity mismatches (treating overflowing references as ±inf).
+  inf_mismatch = ((computed_is_inf != ref_is_inf) & ~near_overflow) | (
+      both_inf & ~same_sign
+  )
+  inf_mismatch_val = jnp.where(
+      computed_is_inf,
+      jnp.where(computed_is_neg, -jnp.inf, jnp.inf),
+      jnp.where(ref_is_neg, jnp.inf, -jnp.inf),
+  )
+  return jnp.where(
+      computed_is_nan != ref_is_nan,
+      jnp.nan,
+      jnp.where(inf_mismatch, inf_mismatch_val, signed_ulp),
+  )
 
 
-def ulp_diff_mpmath(
+def _ulp_diff_mpmath(
     computed: np.ndarray, reference: np.ndarray, dtype, ftz: bool = True
 ) -> np.ndarray:
   """Computes signed real ULP differences `(computed - reference) / ulp(reference)` with mpmath.
@@ -341,42 +364,44 @@ def ulp_diff_mpmath(
         if isinstance(r, mpmath.mpf)
         else (mpmath.nan if np.isnan(r) else mpmath.mpf(float(r)))
     )
-    nan_comp = bool(np.isnan(c))
-    nan_ref = bool(mpmath.isnan(ref))
-    if nan_comp and nan_ref:
+    computed_is_nan = bool(np.isnan(c))
+    ref_is_nan = bool(mpmath.isnan(ref))
+    if computed_is_nan and ref_is_nan:
       return 0.0
 
-    inf_comp = bool(np.isinf(c))
-    abs_ref = abs(ref) if not nan_ref else mpmath.nan
+    computed_is_inf = bool(np.isinf(c))
+    abs_ref = abs(ref) if not ref_is_nan else mpmath.nan
     # A reference value that overflows the target precision is treated as Inf.
-    inf_ref = bool(mpmath.isinf(ref)) or (
-        not nan_ref and abs_ref >= overflow_thresh
+    ref_is_inf = bool(mpmath.isinf(ref)) or (
+        not ref_is_nan and abs_ref >= overflow_thresh
     )
 
-    sign_comp = bool(np.signbit(c))
-    sign_ref = bool(ref < 0) if not nan_ref else False
-    same_sign = sign_comp == sign_ref
+    computed_is_neg = bool(np.signbit(c))
+    ref_is_neg = bool(ref < 0) if not ref_is_nan else False
+    same_sign = computed_is_neg == ref_is_neg
 
-    if inf_comp and inf_ref and same_sign:
+    if computed_is_inf and ref_is_inf and same_sign:
       return 0.0
     near_overflow = (
         not bool(mpmath.isinf(ref))
-        and not nan_ref
-        and not nan_comp
+        and not ref_is_nan
+        and not computed_is_nan
         and same_sign
         and abs_ref >= top_binade
     )
-    # Mismatch occurs when NaN/Inf status differs (outside near-overflow boundary
-    # rounding), or infinities have opposite signs.
-    if (
-        (nan_comp != nan_ref)
-        or ((inf_comp != inf_ref) and not near_overflow)
-        or (inf_comp and inf_ref and not same_sign)
+    if computed_is_nan != ref_is_nan:
+      return math.nan
+    if ((computed_is_inf != ref_is_inf) and not near_overflow) or (
+        computed_is_inf and ref_is_inf and not same_sign
     ):
-      return float("-inf") if sign_comp else float("inf")
+      # Infinity mismatch: ±inf matching sign(computed - reference), treating
+      # overflowing references as ±inf.
+      if computed_is_inf:
+        return -math.inf if computed_is_neg else math.inf
+      return math.inf if ref_is_neg else -math.inf
 
-    if inf_comp and near_overflow:
-      mp_comp = -overflow_val if sign_comp else overflow_val
+    if computed_is_inf and near_overflow:
+      mp_comp = -overflow_val if computed_is_neg else overflow_val
     else:
       mp_comp = mpmath.mpf(c)
     abs_comp = abs(mp_comp)
@@ -440,7 +465,8 @@ _NEG_BIN_LABELS = (
     "[-1, -0.5) ULP",
     "[-0.5, 0) ULP",
 )
-_BIN_LABELS = (*_NEG_BIN_LABELS, "0 ULP", *_POS_BIN_LABELS)
+_NUMERIC_BIN_LABELS = (*_NEG_BIN_LABELS, "0 ULP", *_POS_BIN_LABELS)
+_BIN_LABELS = (*_NUMERIC_BIN_LABELS, "NaN")
 
 
 def _map_to_bins(signed_ulp: jax.Array) -> jax.Array:
@@ -467,37 +493,56 @@ def _map_to_bins(signed_ulp: jax.Array) -> jax.Array:
   offset = jnp.where(ulp <= 10.0, small_offset, decade)
   pos = signed_ulp > 0.0
   zero_bin = len(_NEG_BIN_LABELS)
-  return jnp.where(pos, zero_bin + offset, zero_bin - offset)
+  nan_bin = len(_BIN_LABELS) - 1
+  return jnp.where(
+      jnp.isnan(signed_ulp),
+      nan_bin,
+      jnp.where(pos, zero_bin + offset, zero_bin - offset),
+  )
 
 
 def ulp_diff(
     computed: np.ndarray,
     reference: np.ndarray,
     dtype,
-    ftz: bool = True,
+    ftz: bool | None = None,
 ) -> np.ndarray:
-  """Computes real float64 ULP distance between computed (in dtype) and reference."""
-  if np.dtype(dtype) == np.float64:
-    return np.abs(ulp_diff_mpmath(computed, reference, dtype, ftz=ftz))
+  """Computes signed real float64 ULP error `(computed - reference) / ulp(reference)`.
+
+  Positive values indicate `computed > reference`; see `_ulp_diff_jax` for
+  subnormal/FTZ, overflow-boundary, and NaN/Inf mismatch conventions. For
+  `float64` or object-dtype references (such as `mpmath.mpf` arrays), evaluates
+  the error directly in `mpmath` without rounding `reference` to `float64`.
+  """
+  if ftz is None:
+    ftz = default_ftz(dtype)
+  dt = np.dtype(dtype)
+  ref_arr = np.asarray(reference)
+  if dt == np.float64 or ref_arr.dtype == object:
+    return _ulp_diff_mpmath(computed, ref_arr, dt, ftz=ftz)
   cpu_dev = jax.devices("cpu")[0]
   with jax.enable_x64(True), jax.default_device(cpu_dev):
-    signed_ulp = _ulp_diff_jax(
-        np.asarray(computed, dtype=dtype).astype(np.float64),
-        np.asarray(reference, dtype=np.float64),
-        dtype,
-        ftz,
+    return np.asarray(
+        _ulp_diff_jax(
+            np.asarray(computed, dtype=dt).astype(np.float64),
+            np.asarray(ref_arr, dtype=np.float64),
+            dt,
+            ftz,
+        ),
+        dtype=np.float64,
     )
-    return np.asarray(jnp.abs(signed_ulp), dtype=np.float64)
 
 
 def _flush_subnormals(x: np.ndarray, dtype) -> np.ndarray:
   """Flushes subnormal values of dtype to signed zero."""
-  x = np.asarray(x, dtype=dtype)
-  tiny = np.finfo(dtype).tiny
+  dt = np.dtype(dtype)
+  scalar_t = dt.type
+  x = np.asarray(x, dtype=dt)
+  tiny = np.finfo(dt).tiny
   mask = np.abs(x) < tiny
   if not np.any(mask):
     return x
-  return np.where(mask, np.where(np.signbit(x), dtype(-0.0), dtype(0.0)), x)
+  return np.where(mask, np.where(np.signbit(x), scalar_t(-0.0), scalar_t(0.0)), x)
 
 
 class _FloatMpf(mpmath.mpf):
@@ -513,213 +558,461 @@ class _FloatMpf(mpmath.mpf):
     return self._orig_float
 
 
-def eval_mpmath(mpmath_fn, *vals, dtype=None, input_ftz: bool = True):
+def eval_mpmath(mpmath_fn, *vals, dtype=None, input_ftz: bool | None = None):
   """Evaluates scalar mpmath function at current mpmath precision."""
+  if input_ftz is None:
+    input_ftz = default_ftz(dtype)
   if input_ftz and dtype is not None:
     vals = tuple(
         _flush_subnormals(np.array(v, dtype=dtype), dtype).item()
-        if np.issubdtype(np.dtype(dtype), np.floating)
+        if jnp.issubdtype(dtype, jnp.floating)
         else v
         for v in vals
     )
   res = mpmath_fn(*(_FloatMpf(float(v)) for v in vals))
   if isinstance(res, mpmath.mpc):
     return mpmath.nan
-  if isinstance(res, mpmath.ctx_mp_python.mpnumeric):
+  if isinstance(res, mpmath.ctx_mp_python.mpnumeric) and not isinstance(
+      res, _FloatMpf
+  ):
     return +res
   return res
 
 
+def _ulp_ranking_keys(ulp: jax.Array) -> jax.Array:
+  """Maps non-negative float64 ULP magnitudes to order-preserving uint64 keys.
 
-@jax.jit(static_argnames=("dtype", "ftz", "k"))
-def _eval_chunk_ulp_stats_pruned(computed, ref, dtype, ftz, k):
+  Bitcasting non-negative IEEE-754 `float64` values to `uint64` preserves order
+  across finite values and `+inf` (`0x7ff0000000000000`). Mapping `NaN`
+  (representing a NaN mismatch) to `uint64.max` ranks NaN mismatches strictly
+  above `+inf` in `max` / `top_k`.
+  """
+  ulp_f64 = ulp.astype(jnp.float64)
+  bits = jax.lax.bitcast_convert_type(ulp_f64, jnp.uint64)
+  return jnp.where(
+      jnp.isnan(ulp_f64), jnp.uint64(np.iinfo(np.uint64).max), bits
+  )
+
+
+@jax.jit(static_argnames=("k",))
+def _eval_signed_ulp_stats_pruned(signed_ulp, k):
   """JIT-compiled exact k-block pruned top_k + vmap(bincount) kernel.
 
-  Reshapes inputs into `n_blocks` rows so that:
+  Reshapes `signed_ulp` into `n_blocks` rows so that:
   1. Histogram counts are accumulated in parallel across rows via `vmap(bincount)`
      into compact bins rather than a single atomic bincount.
   2. By the pigeonhole principle, the global top `k` elements across the entire
      chunk can reside in at most `k` distinct rows. Finding the `k` rows with the
-     largest row-maximums (`jnp.max(ulp_2d, axis=1)`) and running a second
+     largest row-maximums (`jnp.max(keys_2d, axis=1)`) and running a second
      `top_k` over only those `k * block_size` elements yields the exact global
      top `k` worst cases while avoiding sorting the full array.
+
+  `NaN` entries (representing NaN mismatches) are mapped to `uint64.max` in the
+  order-preserving `uint64` ranking key so they rank strictly above `+inf` in
+  `top_k`; the caller recovers the original `abs(signed_ulp)` using the
+  returned indices.
   """
   n_blocks = 16384
-  block_size = computed.shape[0] // n_blocks
-  comp_2d = computed.reshape(n_blocks, block_size)
-  ref_2d = ref.reshape(n_blocks, block_size)
-  signed_ulp_2d = _ulp_diff_jax(comp_2d, ref_2d, dtype, ftz)
-  ulp_2d = jnp.abs(signed_ulp_2d)
+  block_size = signed_ulp.shape[0] // n_blocks
+  signed_2d = signed_ulp.reshape(n_blocks, block_size)
+  keys_2d = _ulp_ranking_keys(jnp.abs(signed_2d))
 
-  bins_2d = _map_to_bins(signed_ulp_2d)
+  bins_2d = _map_to_bins(signed_2d)
   chunk_counts = jax.vmap(
       lambda b: jnp.bincount(b, length=len(_BIN_LABELS))
   )(bins_2d).sum(axis=0)
 
-  block_max_ulp = jnp.max(ulp_2d, axis=1)
+  block_max_ulp = jnp.max(keys_2d, axis=1)
   _, top_blocks = jax.lax.top_k(block_max_ulp, k)
-  cand_ulps = ulp_2d[top_blocks].reshape(-1)
-  top_ulps, win_flat = jax.lax.top_k(cand_ulps, k)
+  cand_ulps = keys_2d[top_blocks].reshape(-1)
+  _, win_flat = jax.lax.top_k(cand_ulps, k)
   win_block = top_blocks[win_flat // block_size]
   win_col = win_flat % block_size
   top_indices = (
       win_block.astype(jnp.int64) * block_size + win_col.astype(jnp.int64)
   )
-  return chunk_counts, top_ulps, top_indices
+  return chunk_counts, top_indices
 
 
-@jax.jit(static_argnames=("dtype", "ftz", "k"))
-def _eval_chunk_ulp_stats_small(computed, ref, dtype, ftz, k):
-  """JIT-compiled ULP stats kernel for smaller arrays."""
-  signed_ulp = _ulp_diff_jax(computed, ref, dtype, ftz)
-  ulp = jnp.abs(signed_ulp)
+@jax.jit(static_argnames=("k",))
+def _eval_signed_ulp_stats_small(signed_ulp, k):
+  """JIT-compiled histogram and top-k index kernel for smaller arrays.
+
+  Maps `NaN` (NaN mismatch) to `uint64.max` in the order-preserving `uint64`
+  ranking key so NaN mismatches rank strictly above `+inf` in `top_k`; callers
+  read the true `abs(signed_ulp)` at the returned indices.
+  """
+  keys = _ulp_ranking_keys(jnp.abs(signed_ulp))
   bins = _map_to_bins(signed_ulp)
   chunk_counts = jnp.bincount(bins, length=len(_BIN_LABELS))
-  top_k_count = min(k, ulp.shape[0])
-  top_ulps, top_indices = jax.lax.top_k(ulp, top_k_count)
-  return chunk_counts, top_ulps, top_indices
+  top_k_count = min(k, signed_ulp.shape[0])
+  _, top_indices = jax.lax.top_k(keys, top_k_count)
+  return chunk_counts, top_indices
 
 
-def eval_ulp_stats(
-    inputs,
-    computed,
-    reference,
-    dtype,
-    ftz: bool = True,
+def _zero_mismatches_f64(
+    computed: np.ndarray, ref_f64: np.ndarray, dt: np.dtype, ftz: bool
+) -> np.ndarray:
+  """Returns bool mask where `computed == 0` has the wrong IEEE-754 zero sign.
+
+  Only entries whose `ref_f64` genuinely rounds to zero in `dt` are flagged
+  (non-zero references that erroneously underflowed in `computed` are already
+  captured by `ulp_diff`). Under `ftz=False` the round-to-zero threshold is
+  `<= 0.5 * min_sub`; under `ftz=True` subnormals flush to zero, so values
+  strictly below `tiny - 0.5 * min_sub` round to zero.
+  """
+  mismatches = np.zeros(computed.shape, dtype=bool)
+  comp_zeros = np.flatnonzero(computed == 0)
+  if not comp_zeros.size:
+    return mismatches
+  finfo = np.finfo(dt)
+  min_sub = float(np.ldexp(1.0, finfo.minexp - finfo.nmant))
+  ref_z = ref_f64.ravel()[comp_zeros]
+  if ftz:
+    rounds_to_zero = np.abs(ref_z) < float(finfo.tiny) - 0.5 * min_sub
+  else:
+    rounds_to_zero = np.abs(ref_z) <= 0.5 * min_sub
+  bad = rounds_to_zero & (
+      np.signbit(computed.ravel()[comp_zeros]) != np.signbit(ref_z)
+  )
+  mismatches.ravel()[comp_zeros[bad]] = True
+  return mismatches
+
+
+class Reference(Protocol):
+  """Unified reference contract for numerics precision tests.
+
+  Implementations encapsulate both reference evaluation and ULP-error
+  computation so callers (`check_nary_precision` / `check_unary_precision`) do
+  not assume a concrete reference representation (float64 array, `mpmath`, or
+  verified error ball).
+  """
+
+  def ulp_error(
+      self, computed: np.ndarray, *inputs: np.ndarray, ftz: bool = False
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Computes `(signed_ulps, zero_mismatches)` for a batch of evaluations.
+
+    Args:
+      computed: Array of outputs from the function under test, in the target
+        dtype `dt`.
+      *inputs: Input arrays matching `computed.shape`, already subnormal-flushed
+        by the caller when `input_ftz=True`.
+      ftz: Output flush-to-zero flag for `dt` subnormals.
+
+    Returns:
+      A `(signed_ulps, zero_mismatches)` tuple of arrays matching
+      `computed.shape`:
+        - `signed_ulps`: `float64` signed real ULP errors (`computed > ref` is
+          positive; matching `NaN` or same-sign `±inf` is `0.0`; `NaN`
+          disagreement is `nan`; infinity mismatch is `±inf`).
+        - `zero_mismatches`: `bool` mask marking elements where `computed == 0`
+          and the reference rounds to zero with the opposite sign.
+    """
+
+  def format_ref(self, *inputs: np.ndarray) -> list[str]:
+    """Formats reference values for a small batch of worst-case inputs.
+
+    Called only once per test on the final `top_k` rows (with inputs already
+    subnormal-flushed when `input_ftz=True`) to populate failure tables.
+    Returns one human-readable string per element in raveled order.
+    """
+
+
+class _Float64Reference:
+  """`Reference` backed by a vectorized float64 NumPy/SciPy callable.
+
+  Casts inputs to `float64`, invokes `ref_fn` with NumPy floating-point
+  warnings suppressed, and computes ULP errors and zero-sign mismatches against
+  the resulting `float64` array. Also reused by `_MpmathReference` as its fast
+  path for `<64-bit` dtypes.
+  """
+
+  def __init__(self, ref_fn: Callable[..., np.ndarray]):
+    self._ref_fn = ref_fn
+
+  def ulp_error(
+      self, computed: np.ndarray, *inputs: np.ndarray, ftz: bool = False
+  ) -> tuple[np.ndarray, np.ndarray]:
+    computed = np.asarray(computed)
+    dt = computed.dtype
+    inputs_f64 = tuple(np.asarray(a, dtype=np.float64) for a in inputs)
+    with np.errstate(all="ignore"):
+      ref_f64 = np.asarray(self._ref_fn(*inputs_f64), dtype=np.float64)
+    return (
+        ulp_diff(computed, ref_f64, dt, ftz=ftz),
+        _zero_mismatches_f64(computed, ref_f64, dt, ftz),
+    )
+
+  def format_ref(self, *inputs: np.ndarray) -> list[str]:
+    inputs_f64 = tuple(np.asarray(a, dtype=np.float64).ravel() for a in inputs)
+    with np.errstate(all="ignore"):
+      ref_f64 = np.asarray(self._ref_fn(*inputs_f64), dtype=np.float64).ravel()
+    return [str(float(v)) for v in ref_f64]
+
+
+def float64_reference(ref_fn: Callable[..., np.ndarray]) -> Reference:
+  """Returns a `Reference` comparing against a vectorized `float64` `ref_fn`.
+
+  Suitable for sub-`float64` testing or functions that lack an `mpmath`
+  implementation (note: does not provide extra precision when `computed` is
+  `float64`).
+  """
+  return _Float64Reference(ref_fn)
+
+
+class _MpmathReference:
+  """`Reference` backed by `mpmath_fn` with an optional `float64` fast path.
+
+  For dtypes narrower than `float64`, delegates to `_Float64Reference(fast_fn)`
+  when `fast_fn` is provided. For `float64` (or when `fast_fn` is `None`),
+  evaluates `mpmath_fn` scalar-by-scalar via `eval_mpmath(..., input_ftz=False)`
+  because callers have already applied `input_ftz`.
+  """
+
+  def __init__(
+      self,
+      mpmath_fn: Callable[..., Any],
+      fast_fn: Callable[..., np.ndarray] | None = None,
+  ):
+    self._mpmath_fn = mpmath_fn
+    self._fast_fn = fast_fn
+    self._fast_ref = _Float64Reference(fast_fn) if fast_fn is not None else None
+
+  def ulp_error(
+      self, computed: np.ndarray, *inputs: np.ndarray, ftz: bool = False
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluates `ulp_diff` and signed-zero mismatches using `mpmath`."""
+    computed = np.asarray(computed)
+    dt = computed.dtype
+    # Use the vectorized float64 reference for dtypes narrower than float64.
+    if dt != np.float64 and self._fast_ref is not None:
+      return self._fast_ref.ulp_error(computed, *inputs, ftz=ftz)
+    # `input_ftz=False` because callers have already flushed subnormal inputs.
+    flat_inputs = [np.asarray(a, dtype=np.float64).ravel() for a in inputs]
+    mp_refs = np.array(
+        [
+            eval_mpmath(self._mpmath_fn, *vals, input_ftz=False)
+            for vals in zip(*flat_inputs)
+        ],
+        dtype=object,
+    )
+    err = ulp_diff(computed, mp_refs, dt, ftz=ftz)
+    zero_mismatches = np.zeros(computed.shape, dtype=bool)
+    comp_zeros = np.flatnonzero(computed == 0)
+    if comp_zeros.size:
+      # Compute the round-to-zero threshold in `mpmath` so tiny non-zero `mpf`
+      # references do not underflow float64 before comparison:
+      #   - ftz=True:  values strictly below `tiny - 0.5 * min_sub` flush to 0
+      #   - ftz=False: values `<= 0.5 * min_sub` round to 0 in round-to-nearest
+      finfo = np.finfo(dt)
+      p = finfo.nmant + 1
+      emin = finfo.minexp
+      zero_thresh = (
+          mpmath.ldexp(1, emin) - mpmath.ldexp(1, emin - p)
+          if ftz
+          else mpmath.ldexp(1, emin - p)
+      )
+      fast_zero_signs: dict[int, bool] = {}
+      if self._fast_fn is not None:
+        # `mpmath.mpf` does not preserve `-0.0`, so query `fast_fn` only at
+        # exact `mpf(0)` outputs to obtain the expected IEEE-754 zero sign.
+        # Python `float` / `_FloatMpf` returns already carry their own sign bit.
+        exact_z_idx = [
+            int(idx)
+            for idx in comp_zeros
+            if mp_refs[idx] == 0
+            and not isinstance(mp_refs[idx], (float, np.floating, _FloatMpf))
+        ]
+        if exact_z_idx:
+          with np.errstate(all="ignore"):
+            fast_z = np.asarray(
+                self._fast_fn(*(a[exact_z_idx] for a in flat_inputs)),
+                dtype=np.float64,
+            )
+          for idx, z_val in zip(exact_z_idx, fast_z):
+            if z_val == 0.0:
+              fast_zero_signs[idx] = bool(np.signbit(z_val))
+      comp_flat = computed.ravel()
+      zm_flat = zero_mismatches.ravel()
+      for idx in comp_zeros:
+        r = mp_refs[idx]
+        comp_neg = bool(np.signbit(float(comp_flat[idx])))
+        if isinstance(r, (float, np.floating, _FloatMpf)):
+          # Signed float wrapper (preserves `-0.0`); compare via `np.signbit`.
+          val = float(r)
+          if not np.isnan(val):
+            rounds_to_zero = (
+                abs(val) < float(zero_thresh)
+                if ftz
+                else abs(val) <= float(zero_thresh)
+            )
+            if rounds_to_zero and bool(np.signbit(val)) != comp_neg:
+              zm_flat[idx] = True
+        elif not mpmath.isnan(r):
+          if r == 0:
+            # Exact `mpf(0)` has no sign bit; consult `fast_fn` when available.
+            if idx in fast_zero_signs and fast_zero_signs[idx] != comp_neg:
+              zm_flat[idx] = True
+          else:
+            # Non-zero `mpf` carries its exact sign in `r < 0`.
+            rounds_to_zero = (
+                abs(r) < zero_thresh if ftz else abs(r) <= zero_thresh
+            )
+            if rounds_to_zero and bool(r < 0) != comp_neg:
+              zm_flat[idx] = True
+    return err, zero_mismatches
+
+  def format_ref(self, *inputs: np.ndarray) -> list[str]:
+    """Formats reference values with 80 extra bits of `mpmath` precision."""
+    flat_inputs = [np.asarray(a, dtype=np.float64).ravel() for a in inputs]
+    out: list[str] = []
+    with mpmath.extraprec(80):
+      for vals in zip(*flat_inputs):
+        y_ref = eval_mpmath(self._mpmath_fn, *vals, input_ftz=False)
+        if isinstance(y_ref, _FloatMpf):
+          # Convert through `float` so `-0.0` keeps its sign bit.
+          out.append(str(float(y_ref)))
+        elif isinstance(y_ref, mpmath.ctx_mp_python.mpnumeric):
+          out.append(mpmath.nstr(y_ref, 30))
+        else:
+          out.append(str(y_ref))
+    return out
+
+
+def mpmath_reference(
+    mpmath_fn: Callable[..., Any],
+    fast_fn: Callable[..., np.ndarray] | None = None,
+) -> Reference:
+  """Returns a `Reference` backed by `mpmath_fn` (with optional float64 `fast_fn` for <64-bit dtypes).
+
+  Because `mpmath.mpf` has no `-0.0` representation, `fast_fn` is also used on
+  `float64` at `computed == 0` when `mpmath_fn` returns exact `0` to determine
+  the expected IEEE-754 zero sign. When `fast_fn` is `None`, exact
+  `mpmath.mpf(0)` outputs do not enforce a zero sign unless `mpmath_fn` returns
+  `-0.0` as a Python `float`.
+  """
+  return _MpmathReference(mpmath_fn, fast_fn)
+
+
+def ulp_stats_from_signed_ulps(
+    inputs: Sequence[np.ndarray],
+    computed: np.ndarray,
+    signed_ulps: np.ndarray,
     k: int = 20,
-) -> tuple[dict[str, int], list[tuple[float, ...]]]:
-  """Computes signed ULP histogram counts and top-k worst cases for a chunk."""
-  is_tuple_inputs = isinstance(inputs, (tuple, list))
-  n = len(inputs[0]) if is_tuple_inputs else len(inputs)
+) -> tuple[dict[str, int], list[tuple[float, tuple[Any, ...], Any]]]:
+  """Computes signed ULP histogram counts and top-`k` worst cases for a chunk.
+
+  Args:
+    inputs: Sequence of input arrays (length `nargs`).
+    computed: Array of outputs from the function under test.
+    signed_ulps: `float64` array of signed real ULP errors (`NaN` marks a NaN
+      mismatch and is ranked above all finite values in `top_k`).
+    k: Number of worst cases to return.
+
+  Returns:
+    `(counts_dict, top_k)` where `counts_dict` maps non-empty bin labels from
+    `_BIN_LABELS` to element counts, and `top_k` is a list of
+    `(abs_ulp, input_tuple, computed_scalar)` tuples ordered by
+    descending severity. Large chunks divisible by `16384` use the exact
+    2-stage pruned `top_k` kernel `_eval_signed_ulp_stats_pruned`.
+  """
+  comp_arr = np.asarray(computed).ravel()
+  dt = comp_arr.dtype
+  n = len(comp_arr)
   if n == 0:
     return {}, []
-  if is_tuple_inputs:
-    in_arrs = [np.asarray(a, dtype=dtype).ravel() for a in inputs]
-  else:
-    in_arr = np.asarray(inputs, dtype=dtype).ravel()
-  comp_arr = np.asarray(computed, dtype=dtype).ravel()
-  if np.dtype(dtype) == np.float64:
-    ref_arr = np.asarray(reference).ravel()
-    signed_ulps = ulp_diff_mpmath(comp_arr, ref_arr, dtype, ftz=ftz)
-    ref_f64 = np.array([float(r) for r in ref_arr], dtype=np.float64)
-    cpu_dev = jax.devices("cpu")[0]
-    with jax.enable_x64(True), jax.default_device(cpu_dev):
-      bins = np.asarray(_map_to_bins(jnp.asarray(signed_ulps)))
-    counts = np.bincount(bins, minlength=len(_BIN_LABELS))
-    counts_dict = {
-        label: int(counts[b])
-        for b, label in enumerate(_BIN_LABELS)
-        if counts[b] > 0
-    }
-    ulps = np.abs(signed_ulps)
-    order = sorted(
-        range(n), key=lambda idx: (np.isnan(ulps[idx]), ulps[idx]), reverse=True
-    )[: min(k, n)]
-    if is_tuple_inputs:
-      top_k = [
-          (float(ulps[i]), tuple(a[i].item() for a in in_arrs), float(comp_arr[i]),
-           float(ref_f64[i]))
-          for i in order
-      ]
-    else:
-      top_k = [
-          (float(ulps[i]), float(in_arr[i]), float(comp_arr[i]),
-           float(ref_f64[i]))
-          for i in order
-      ]
-    return counts_dict, top_k
+  in_arrs = [np.asarray(a, dtype=dt).ravel() for a in inputs]
+  signed_arr = np.asarray(signed_ulps, dtype=np.float64).ravel()
 
-  ref_f64 = np.asarray(reference, dtype=np.float64).ravel()
   cpu_dev = jax.devices("cpu")[0]
   with jax.enable_x64(True), jax.default_device(cpu_dev):
-    j_comp = jax.device_put(comp_arr.astype(np.float64), cpu_dev)
-    j_ref = jax.device_put(ref_f64, cpu_dev)
+    j_signed = jax.device_put(signed_arr, cpu_dev)
     if k <= 16384 and n >= 16384 * max(k, 20) and n % 16384 == 0:
-      chunk_counts, top_ulps, top_indices = (
-          _eval_chunk_ulp_stats_pruned(j_comp, j_ref, dtype, ftz, k)
-      )
+      chunk_counts, top_indices = _eval_signed_ulp_stats_pruned(j_signed, k)
     else:
-      chunk_counts, top_ulps, top_indices = (
-          _eval_chunk_ulp_stats_small(j_comp, j_ref, dtype, ftz, k)
-      )
+      chunk_counts, top_indices = _eval_signed_ulp_stats_small(j_signed, k)
+  top_indices = np.asarray(top_indices, dtype=np.intp)
+
   counts = np.asarray(chunk_counts, dtype=np.int64)
   counts_dict = {
       label: int(counts[b])
       for b, label in enumerate(_BIN_LABELS)
       if counts[b] > 0
   }
-  if is_tuple_inputs:
-    top_k = [
-        (float(u), tuple(a[idx].item() for a in in_arrs), comp_arr[idx].item(), ref_f64[idx].item())
-        for u, idx in zip(np.asarray(top_ulps), np.asarray(top_indices))
-    ]
-  else:
-    top_k = [
-        (float(u), in_arr[idx].item(), comp_arr[idx].item(), ref_f64[idx].item())
-        for u, idx in zip(np.asarray(top_ulps), np.asarray(top_indices))
-    ]
+
+  top_k = [
+      (
+          float(abs(signed_arr[idx].item())),
+          tuple(a[idx].item() for a in in_arrs),
+          comp_arr[idx].item(),
+      )
+      for idx in top_indices
+  ]
   return counts_dict, top_k
 
 
-def _format_worst_cases(
-    top_k, udt, mpmath_fn, dtype, input_ftz: bool = True,
-) -> str:
-  is_tuple = len(top_k) > 0 and isinstance(top_k[0][1], (tuple, list))
-  ref_header = "mpmath" if mpmath_fn is not None else "Reference y*"
-  if is_tuple:
+def _format_worst_cases(top_k, udt, dtype) -> str:
+  """Renders the top-`k` worst cases table using pre-formatted reference values."""
+  if len(top_k) > 0 and len(top_k[0][1]) > 1:
     lines = [
         f"Top {len(top_k)} worst cases:",
-        (f"{'Rank':<4} | {'ULP (real)':<11} | {'Inputs':<28} |"
-         f" {'Inputs (hex)':<36} | {'Computed y':<24} | {'Nearest y*':<24} |"
-         f" {ref_header}"),
-        "-" * 170,
+        (
+            f"{'Rank':<4} | {'ULP (real)':<11} | {'Inputs':<28} |"
+            f" {'Inputs (hex)':<36} | {'Computed y':<24} | {'Expected y*':<24}"
+        ),
+        "-" * 142,
     ]
     with np.errstate(all="ignore"):
       for rank, (d, in_vals, y, y_ref) in enumerate(top_k, 1):
-        in_str = "(" + ", ".join(f"{float(v):.6g}" if isinstance(v, (float, np.floating)) else str(v) for v in in_vals) + ")"
-        hex_str = "(" + ", ".join(hex(int(np.array(v, dtype=dtype).view(udt))) for v in in_vals) + ")"
-        y_hex = hex(int(np.array(y, dtype=dtype).view(udt)))
-        ref_dt = np.array(y_ref, dtype=dtype)
-        ref_hex = hex(int(ref_dt.view(udt)))
+        in_str = (
+            "("
+            + ", ".join(
+                f"{float(v):.6g}"
+                if isinstance(v, (float, np.floating))
+                else str(v)
+                for v in in_vals
+            )
+            + ")"
+        )
+        hex_str = (
+            "("
+            + ", ".join(
+                hex(int(np.array(v, dtype=dtype).view(udt))) for v in in_vals
+            )
+            + ")"
+        )
+        y_dt = np.array(y, dtype=dtype)
+        y_hex = hex(int(y_dt.view(udt)))
 
-        if mpmath_fn is not None:
-          mp_val = eval_mpmath(mpmath_fn, *in_vals, dtype=dtype, input_ftz=input_ftz)
-          mp_exact_str = mpmath.nstr(mp_val, 30)
-        else:
-          mp_exact_str = str(y_ref)
-
-        comp_str = f"{y} ({y_hex})"
-        nearest_str = f"{ref_dt.item()} ({ref_hex})"
+        comp_str = f"{y_dt.item()} ({y_hex})"
+        expected_str = str(y_ref)
         lines.append(
-            f"{rank:<4} | {d:<11.4f} | {in_str:<28} | {hex_str:<36} | {comp_str:<24}"
-            f" | {nearest_str:<24} | {mp_exact_str}")
+            f"{rank:<4} | {d:<11.4f} | {in_str:<28} | {hex_str:<36} |"
+            f" {comp_str:<24} | {expected_str:<24}"
+        )
     return "\n".join(lines)
 
   lines = [
       f"Top {len(top_k)} worst cases:",
-      (f"{'Rank':<4} | {'ULP (real)':<11} | {'Input x':<16} |"
-       f" {'x (hex)':<18} | {'Computed y':<24} | {'Nearest y*':<24} |"
-       f" {ref_header}"),
-      "-" * 146,
+      (
+          f"{'Rank':<4} | {'ULP (real)':<11} | {'Input x':<16} |"
+          f" {'x (hex)':<18} | {'Computed y':<24} | {'Expected y*':<24}"
+      ),
+      "-" * 118,
   ]
   with np.errstate(all="ignore"):
-    for rank, (d, x, y, y_ref) in enumerate(top_k, 1):
+    for rank, (d, (x,), y, y_ref) in enumerate(top_k, 1):
       x_hex = hex(int(np.array(x, dtype=dtype).view(udt)))
-      y_hex = hex(int(np.array(y, dtype=dtype).view(udt)))
-      ref_dt = np.array(y_ref, dtype=dtype)
-      ref_hex = hex(int(ref_dt.view(udt)))
+      y_dt = np.array(y, dtype=dtype)
+      y_hex = hex(int(y_dt.view(udt)))
 
-      if mpmath_fn is not None:
-        mp_val = eval_mpmath(mpmath_fn, x, dtype=dtype, input_ftz=input_ftz)
-        mp_exact_str = mpmath.nstr(mp_val, 30)
-      else:
-        mp_exact_str = str(y_ref)
-
-      comp_str = f"{y} ({y_hex})"
-      nearest_str = f"{ref_dt.item()} ({ref_hex})"
+      comp_str = f"{y_dt.item()} ({y_hex})"
+      expected_str = str(y_ref)
       lines.append(
-          f"{rank:<4} | {d:<11.4f} | {str(x):<16} | {x_hex:<18} | {comp_str:<24}"
-          f" | {nearest_str:<24} | {mp_exact_str}")
+          f"{rank:<4} | {d:<11.4f} | {str(x):<16} | {x_hex:<18} |"
+          f" {comp_str:<24} | {expected_str:<24}"
+      )
   return "\n".join(lines)
 
 
@@ -741,7 +1034,7 @@ def _fail_signed_zero(
     test_case,
     jax_fn: Callable,
     dtype,
-    signed_zero_errors: list[tuple[object, object, object]],
+    signed_zero_errors: list[tuple[Any, Any]],
     udt: np.dtype,
     itemsize: int,
     label: str = "",
@@ -755,9 +1048,9 @@ def _fail_signed_zero(
       f" ({np.dtype(dtype).name}){suffix}:"
   )
   rows = []
-  for in_val, comp_val, ref_val in signed_zero_errors[:10]:
+  for in_val, comp_val in signed_zero_errors[:10]:
     comp_sign = "-" if np.signbit(float(comp_val)) else "+"
-    ref_sign = "-" if np.signbit(float(ref_val)) else "+"
+    ref_sign = "+" if comp_sign == "-" else "-"
     if isinstance(in_val, (tuple, list)):
       in_str = "(" + ", ".join(repr(x) for x in in_val) + ")"
       in_b_str = (
@@ -789,15 +1082,22 @@ def render_histogram_from_counts(
 ) -> str:
   """Renders a text histogram from a dictionary mapping bin label to count."""
   non_empty = [
-      i for i, label in enumerate(_BIN_LABELS) if counts_dict.get(label, 0) > 0
+      i
+      for i, label in enumerate(_NUMERIC_BIN_LABELS)
+      if counts_dict.get(label, 0) > 0
   ]
-  if not non_empty:
+  rows = []
+  if non_empty:
+    min_idx, max_idx = non_empty[0], non_empty[-1]
+    rows.extend(
+        (_NUMERIC_BIN_LABELS[i], counts_dict.get(_NUMERIC_BIN_LABELS[i], 0))
+        for i in range(min_idx, max_idx + 1)
+    )
+  nan_count = counts_dict.get("NaN", 0)
+  if nan_count > 0:
+    rows.append(("NaN", nan_count))
+  if not rows:
     return ""
-  min_idx, max_idx = non_empty[0], non_empty[-1]
-  rows = [
-      (_BIN_LABELS[i], counts_dict.get(_BIN_LABELS[i], 0))
-      for i in range(min_idx, max_idx + 1)
-  ]
   max_count = max(count for _, count in rows)
   lines = []
   for label, count in rows:
@@ -808,65 +1108,533 @@ def render_histogram_from_counts(
   return "\n".join(lines)
 
 
-def _make_exhaustive_chunk(
-    start: int, count: int, nargs: int, dtype
-) -> tuple[np.ndarray, ...]:
-  """Generates `count` exhaustive n-ary bit-pattern tuples starting at flat index `start`."""
-  itemsize = np.dtype(dtype).itemsize
-  bits_per_arg = itemsize * 8
-  udt = np.dtype(f"u{itemsize}")
-  if nargs == 1:
-    return (np.arange(start, start + count, dtype=udt).view(dtype),)
-  radix = 1 << bits_per_arg
-  if nargs == 2 and start % radix == 0 and count % radix == 0:
-    n_rows = count // radix
-    row_start = start // radix
-    arg0 = np.tile(np.arange(radix, dtype=udt).view(dtype), n_rows)
-    arg1 = np.repeat(
-        np.arange(row_start, row_start + n_rows, dtype=udt).view(dtype), radix
-    )
-    return (arg0, arg1)
-  arg_mask = np.uint64(radix - 1)
-  idx = np.arange(start, start + count, dtype=np.uint64)
-  return tuple(
-      ((idx >> np.uint64(i * bits_per_arg)) & arg_mask).astype(udt).view(dtype)
-      for i in range(nargs)
+def _dedup_preserving_order(arr: np.ndarray, dtype) -> np.ndarray:
+  """Deduplicates `arr` by unsigned bit pattern while preserving first-seen order."""
+  udt = np.dtype(f"u{np.dtype(dtype).itemsize}")
+  u = arr.view(udt)
+  _, first_idx = np.unique(u, return_index=True)
+  return u[np.sort(first_idx)].view(dtype)
+
+
+@functools.cache
+def _common_interesting_points(dtype) -> tuple[float, ...]:
+  """Returns common interesting floating-point domain points for `dtype`."""
+  dt = np.dtype(dtype).type
+  finfo = np.finfo(dtype)
+  with np.errstate(all="ignore"):
+    min_subnormal = float(np.nextafter(dt(0.0), dt(1.0)))
+    max_subnormal = float(np.nextafter(dt(finfo.tiny), dt(0.0)))
+    tiny = float(finfo.tiny)
+    fmax = float(finfo.max)
+
+  pos_magnitudes = [
+      # Smallest and largest subnormal and normal values:
+      min_subnormal,
+      max_subnormal,
+      tiny,
+      fmax,
+      # Overflow/underflow boundaries for x^2, x^3, hypot, and roots:
+      math.sqrt(tiny),
+      math.sqrt(fmax),
+      math.cbrt(tiny),
+      math.cbrt(fmax),
+      # Overflow/underflow boundaries for exp and exp2:
+      math.log(fmax),
+      -math.log(tiny),
+      -math.log(min_subnormal),
+      math.log2(fmax),
+      -math.log2(tiny),
+      -math.log2(min_subnormal),
+      # Small integers and simple dyadic fractions:
+      0.25,
+      0.5,
+      0.75,
+      1.0,
+      1.5,
+      2.0,
+      2.5,
+      3.0,
+      4.0,
+      5.0,
+      6.0,
+      7.0,
+      8.0,
+      9.0,
+      10.0,
+      # Common mathematical constants:
+      math.e,
+      1.0 / math.e,
+      0.5 * math.log(2.0),
+      math.log(2.0),
+      math.log(10.0),
+      math.log2(math.e),
+      math.log10(math.e),
+      math.sqrt(2.0),
+      math.sqrt(0.5),
+      math.sqrt(3.0),
+      math.sqrt(math.pi),
+      2.0 / math.sqrt(math.pi),
+  ]
+
+  # Points approaching 1 from below and above (1 +- 2^-k):
+  for k in range(1, finfo.nmant + 1):
+    pos_magnitudes.append(1.0 - math.ldexp(1.0, -k))
+    pos_magnitudes.append(1.0 + math.ldexp(1.0, -k))
+
+  # Multiples of pi (quarter- and sixth-multiples near zero, plus large
+  # multiples for trigonometric range reduction).
+  for k in range(1, 17):
+    pos_magnitudes.append(k * (math.pi / 4.0))
+  for k in (1, 2, 4, 5):
+    pos_magnitudes.append(k * (math.pi / 6.0))
+  for k in range(1, 7):
+    pos_magnitudes.append((10.0**k) * math.pi)
+  for k in (10, 20, 30, 50):
+    pos_magnitudes.append(math.ldexp(math.pi, k))
+
+  # Powers of two: all exponents in [-32, 32], plus exponents across the
+  # full normal and subnormal range of dtype.
+  min_exp = finfo.minexp - finfo.nmant
+  max_exp = finfo.maxexp - 1
+  exp_step = max(1, (max_exp - min_exp) // 32)
+  exponents = (
+      set(range(max(-32, min_exp), min(32, max_exp) + 1))
+      | set(range(min_exp, max_exp + 1, exp_step))
+      | {
+          min_exp,
+          -finfo.maxexp,
+          finfo.minexp - 1,
+          finfo.minexp,
+          finfo.minexp + 1,
+          -(max_exp // 2),
+          -finfo.nmant - 1,
+          -finfo.nmant,
+          -(finfo.nmant // 2),
+          finfo.nmant // 2,
+          finfo.nmant,
+          finfo.nmant + 1,
+          max_exp // 2,
+          max_exp - 1,
+          max_exp,
+      }
   )
+  for k in sorted(exponents):
+    if min_exp <= k <= max_exp:
+      pos_magnitudes.append(math.ldexp(1.0, k))
+
+  pts = [0.0, -0.0, math.inf, -math.inf, math.nan]
+  for v in pos_magnitudes:
+    if v <= fmax:
+      pts.append(v)
+      pts.append(-v)
+  return tuple(pts)
+
+
+def _with_ulp_neighbors(
+    vals: Sequence[float],
+    dtype,
+    radius: int = 2,
+    max_points: int | None = None,
+    include_specials: bool = True,
+) -> np.ndarray:
+  """Returns `vals` and the floats within `radius` ULPs of each value."""
+  fmax = float(np.finfo(dtype).max)
+  valid = [
+      fv
+      for v in vals
+      if not math.isnan(fv := float(v)) and (math.isinf(fv) or abs(fv) <= fmax)
+  ]
+  with np.errstate(all="ignore"):
+    arr = _dedup_preserving_order(np.asarray(valid, dtype=dtype), dtype)
+    neg_inf = np.asarray(-np.inf, dtype=dtype)
+    pos_inf = np.asarray(np.inf, dtype=dtype)
+    if len(arr) > 0:
+      cols = [arr]
+      lo = hi = arr
+      for _ in range(radius):
+        lo = np.nextafter(lo, neg_inf)
+        hi = np.nextafter(hi, pos_inf)
+        cols.extend([lo, hi])
+      expanded = np.column_stack(cols).ravel()
+    else:
+      expanded = arr
+    if include_specials:
+      specials = np.array([0.0, -0.0, np.inf, -np.inf, np.nan], dtype=dtype)
+      expanded = np.concatenate([specials, expanded])
+    out = _dedup_preserving_order(expanded, dtype)
+  if max_points is not None and len(out) > max_points:
+    out = out[:max_points]
+  return out
+
+
+class Domain:
+  """A set of floating-point bit patterns of a given `dtype`."""
+
+  # Floating-point dtype of the values in this domain (e.g. float16, float32).
+  dtype: np.dtype
+  # Unsigned integer dtype of the same bit width, used to view bit patterns.
+  bits_dtype: np.dtype
+  # Sorted, disjoint half-open `[start, stop)` unsigned bit-pattern intervals.
+  ranges: tuple[tuple[int, int], ...]
+
+  def __init__(self, dtype, ranges: Iterable[tuple[int, int]]):
+    self.dtype = np.dtype(dtype)
+    self.bits_dtype = np.dtype(f"u{self.dtype.itemsize}")
+    limit = 1 << (self.dtype.itemsize * 8)
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted((s, e) for s, e in ranges if s < e):
+      if s < 0 or e > limit:
+        raise ValueError(
+            f"Bit range ({s}, {e}) out of bounds for {self.dtype.name}."
+        )
+      if merged and s <= merged[-1][1]:
+        merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+      else:
+        merged.append((s, e))
+    if not merged:
+      raise ValueError(f"Domain contains no {self.dtype.name} bit patterns.")
+    self.ranges = tuple(merged)
+
+  @property
+  def size(self) -> int:
+    """Returns the total number of distinct bit patterns in this domain."""
+    return sum(e - s for s, e in self.ranges)
+
+  @property
+  def is_all(self) -> bool:
+    """Returns True if this domain covers all bit patterns of `self.dtype`."""
+    return self.ranges == ((0, 1 << (self.dtype.itemsize * 8)),)
+
+  def __eq__(self, other: object) -> bool:
+    return (
+        isinstance(other, Domain)
+        and self.dtype == other.dtype
+        and self.ranges == other.ranges
+    )
+
+  def __or__(self, other: "Domain") -> "Domain":
+    """Returns a `Domain` representing the union of `self` and `other`."""
+    if self.dtype != other.dtype:
+      raise ValueError(
+          f"Cannot union Domains with dtypes {self.dtype} and {other.dtype}."
+      )
+    return Domain(self.dtype, (*self.ranges, *other.ranges))
+
+  def contains(self, a: np.ndarray) -> np.ndarray:
+    """Returns a boolean mask indicating which elements of `a` are in `self`."""
+    u = np.asarray(a, dtype=self.dtype).view(self.bits_dtype)
+    return np.logical_or.reduce([(u >= s) & (u < e) for s, e in self.ranges])
+
+  def at(self, idx: np.ndarray) -> np.ndarray:
+    """Maps 0-based indices `idx` into `self.ranges` as a `self.dtype` array."""
+    idx_u = np.asarray(idx, dtype=np.uint64)
+    out = np.empty(idx_u.shape, dtype=self.bits_dtype)
+    offset = 0
+    for s, e in self.ranges:
+      n = e - s
+      lo = np.uint64(offset)
+      hi = np.uint64(offset + n - 1)
+      m = (idx_u >= lo) & (idx_u <= hi)
+      out[m] = (np.uint64(s) + (idx_u[m] - lo)).astype(self.bits_dtype)
+      offset += n
+    return out.view(self.dtype)
+
+  def sample(self, rng: np.random.RandomState, n: int) -> np.ndarray:
+    """Uniformly samples `n` values of `self.dtype` from `self.ranges`."""
+    if self.is_all:
+      return jtu.rand_fullrange(rng)((n,), self.dtype)
+    counts = np.array([e - s for s, e in self.ranges], dtype=np.float64)
+    which = rng.choice(len(self.ranges), size=n, p=counts / counts.sum())
+    out = np.empty(n, dtype=self.bits_dtype)
+    for r_idx, (s, e) in enumerate(self.ranges):
+      m = which == r_idx
+      k = rng.randint(0, np.uint64(e - s), size=int(m.sum()), dtype=np.uint64)
+      out[m] = (np.uint64(s) + k).astype(self.bits_dtype)
+    return out.view(self.dtype)
+
+  @staticmethod
+  def all(dtype) -> "Domain":
+    """Returns a `Domain` covering all bit patterns of `dtype`."""
+    dt = np.dtype(dtype)
+    return Domain(dt, [(0, 1 << (dt.itemsize * 8))])
+
+  @staticmethod
+  def interval(dtype, lo: float, hi: float) -> "Domain":
+    """Returns a `Domain` of all `dtype` floats `x` with `lo <= x <= hi`.
+
+    Includes both `-0.0` and `+0.0` whenever `0` lies in `[lo, hi]`.
+    """
+    lo, hi = float(lo), float(hi)
+    if math.isnan(lo) or math.isnan(hi) or lo > hi:
+      raise ValueError(f"Invalid interval [{lo}, {hi}]: expected lo <= hi.")
+    dt = np.dtype(dtype)
+    bits_dtype = np.dtype(f"u{dt.itemsize}")
+    fmax = float(np.finfo(dt).max)
+    to_bits = lambda x: int(np.asarray(x, dtype=dt).view(bits_dtype))
+    to_float = lambda u: float(np.asarray(u, dtype=bits_dtype).view(dt))
+    ranges = []
+    # Clamp finite bounds to [-fmax, fmax] and step by 1 ULP if rounding
+    # to `dt` stepped outside [lo, hi].
+    if hi >= 0:
+      lo_pos = np.inf if lo > fmax else max(0.0, lo)
+      hi_pos = hi if math.isinf(hi) else min(hi, fmax)
+      if lo_pos <= hi_pos:
+        u_lo = to_bits(lo_pos)
+        u_hi = to_bits(0.0 if hi_pos == 0 else hi_pos)
+        u_lo += to_float(u_lo) < lo
+        u_hi -= to_float(u_hi) > hi
+        if u_lo <= u_hi:
+          ranges.append((u_lo, u_hi + 1))
+    if lo <= 0:
+      hi_neg = -np.inf if hi < -fmax else (-0.0 if hi >= 0 else hi)
+      lo_neg = lo if math.isinf(lo) else max(lo, -fmax)
+      if lo_neg <= hi_neg:
+        u_hi = to_bits(hi_neg)
+        u_lo = to_bits(-0.0 if lo_neg == 0 else lo_neg)
+        u_hi += to_float(u_hi) > hi
+        u_lo -= to_float(u_lo) < lo
+        if u_hi <= u_lo:
+          ranges.append((u_hi, u_lo + 1))
+    return Domain(dt, ranges)
+
+  @staticmethod
+  def points(dtype, *values: float) -> "Domain":
+    """Returns a `Domain` containing specific `dtype` values."""
+    dt = np.dtype(dtype)
+    bits_dtype = np.dtype(f"u{dt.itemsize}")
+    ranges = []
+    with np.errstate(over="ignore"):
+      for v in values:
+        b = int(np.asarray(v, dtype=dt).view(bits_dtype))
+        ranges.append((b, b + 1))
+    return Domain(dt, ranges)
+
+  @staticmethod
+  def infs(dtype) -> "Domain":
+    """Returns a `Domain` containing `-inf` and `+inf` of `dtype`."""
+    return Domain.points(dtype, -np.inf, np.inf)
+
+  @staticmethod
+  def nans(dtype) -> "Domain":
+    """Returns a `Domain` containing all IEEE NaN bit patterns of `dtype`."""
+    dt = np.dtype(dtype)
+    sign = 1 << (dt.itemsize * 8 - 1)
+    bits_dtype = np.dtype(f"u{dt.itemsize}")
+    pos_inf = int(np.asarray(np.inf, dtype=dt).view(bits_dtype))
+    return Domain(dt, [(pos_inf + 1, sign), (sign + pos_inf + 1, sign << 1)])
+
+  @staticmethod
+  def infs_and_nans(dtype) -> "Domain":
+    """Returns a `Domain` containing `±inf` and all NaN bit patterns."""
+    return Domain.infs(dtype) | Domain.nans(dtype)
+
+
+DomainLike = Domain | Callable[[Any], Domain]
+
+
+def _make_interesting_samples(
+    nargs: int,
+    dtype,
+    rng: np.random.RandomState,
+    max_points: int,
+    interesting_points: Sequence[Any] | None = None,
+    domains: Sequence[Domain] = (),
+) -> tuple[np.ndarray, ...]:
+  """Generates up to `max_points` test inputs at and near interesting values.
+
+  For a 1-argument function, this returns the common interesting values for
+  `dtype` (such as 0, +-1, +-inf, nan, and smallest/largest normal and
+  subnormal values), any extra values from `interesting_points`, and the floats
+  within 3 ULPs of each.
+
+  For a multi-argument function, testing every combination of 1D interesting
+  values would produce too many inputs. Instead, we combine:
+    1. Any explicit input tuples in `interesting_points` (and values within 1
+       ULP of each coordinate).
+    2. All combinations of a small list of key boundary values (0,
+       +-min_subnormal, +-tiny, +-0.5, +-1, +-2, +-max_float, +-inf, nan, and up
+       to 8 custom scalars).
+    3. Tuples where arguments are equal or 1 ULP apart, up to sign (`y = +-x`
+       or `y = +-(x +- 1 ULP)`).
+    4. Tuples where one argument is an interesting 1D value and the other
+       arguments are random floats.
+
+  Args:
+    nargs: Number of input arguments to the function under test.
+    dtype: Floating-point dtype of the generated arrays.
+    rng: Random number generator.
+    max_points: Maximum number of test inputs to return.
+    interesting_points: Optional extra test values. Each entry can be a scalar
+      float or a tuple/list of `nargs` floats.
+    domains: Optional sequence of `nargs` `Domain`s restricting the generated
+      values for each argument.
+
+  Returns:
+    A tuple of `nargs` 1D arrays of `dtype`, each of length at most
+    `max_points`.
+  """
+  if max_points <= 0:
+    return tuple(np.empty((0,), dtype=dtype) for _ in range(nargs))
+
+  custom_scalars: list[float] = []
+  custom_tuples: list[tuple[float, ...]] = []
+  for item in interesting_points or ():
+    if isinstance(item, (tuple, list)):
+      if len(item) != nargs:
+        raise ValueError(
+            f"Tuple in interesting_points must have length nargs={nargs}, got"
+            f" {item!r}."
+        )
+      custom_tuples.append(tuple(float(x) for x in item))
+    else:
+      custom_scalars.append(float(item))
+
+  # Include the finite start and end values of each domain range so sampled runs
+  # probe at and within 3 ULPs of domain boundaries.
+  domains = domains or (Domain.all(dtype),) * nargs
+  for d in domains:
+    boundary_bits = [b for start, stop in d.ranges for b in (start, stop - 1)]
+    boundary_vals = np.array(boundary_bits, dtype=d.bits_dtype).view(d.dtype)
+    custom_scalars.extend(float(x) for x in boundary_vals if np.isfinite(x))
+
+  # Put caller-supplied scalars first so they are kept if `max_points` is small.
+  vals_1d = _with_ulp_neighbors(
+      (*custom_scalars, *_common_interesting_points(dtype)),
+      dtype,
+      radius=3,
+      max_points=None if nargs == 1 else max(256, max_points // (2 * nargs)),
+  )
+  if nargs == 1:
+    return (vals_1d[domains[0].contains(vals_1d)][:max_points],)
+
+  finfo = np.finfo(dtype)
+  fmax = float(finfo.max)
+  dt = np.dtype(dtype).type
+  with np.errstate(all="ignore"):
+    min_sub = float(np.nextafter(dt(0.0), dt(1.0)))
+    tiny = float(finfo.tiny)
+    neg_inf = dt(-np.inf)
+    pos_inf = dt(np.inf)
+
+  coords: list[list[np.ndarray]] = [[] for _ in range(nargs)]
+
+  def _add_grid(axes_1d: Sequence[np.ndarray]):
+    for i, g in enumerate(np.meshgrid(*axes_1d, indexing="ij")):
+      coords[i].append(g.ravel())
+
+  # 1. Explicit tuples from interesting_points, plus +-1 ULP on each coordinate.
+  for tup in custom_tuples:
+    if all(math.isnan(x) or math.isinf(x) or abs(x) <= fmax for x in tup):
+      axes = [
+          np.asarray([x], dtype=dtype)
+          if math.isnan(x)
+          else _with_ulp_neighbors([x], dtype, radius=1, include_specials=False)
+          for x in tup
+      ]
+      _add_grid(axes)
+
+  # 2. All combinations of a small set of boundary values.
+  max_cart = max(4, int(round((max_points // 2) ** (1.0 / nargs))))
+  core_1d = _with_ulp_neighbors(
+      custom_scalars[:8]
+      + [0.0, min_sub, tiny, 0.5, 1.0, 2.0, fmax, -min_sub, -tiny, -0.5, -1.0, -2.0, -fmax],
+      dtype,
+      radius=1,
+      max_points=max_cart,
+  )
+  _add_grid([core_1d] * nargs)
+  tier1_len = sum(len(c) for c in coords[0])
+
+  # 3. Tuples where arguments are equal or 1 ULP apart (up to sign).
+  non_nan = vals_1d[~np.isnan(vals_1d)]
+  with np.errstate(all="ignore"):
+    for shifted in (non_nan, np.nextafter(non_nan, pos_inf), np.nextafter(non_nan, neg_inf)):
+      for sign in (1, -1):
+        coords[0].append(non_nan)
+        for i in range(1, nargs):
+          coords[i].append(sign * shifted)
+
+  # 4. Tuples where one argument is an interesting 1D value and the rest are random.
+  for fixed_axis in range(nargs):
+    fixed_vals = vals_1d[domains[fixed_axis].contains(vals_1d)]
+    for i in range(nargs):
+      coords[i].append(
+          fixed_vals
+          if i == fixed_axis
+          else domains[i].sample(rng, len(fixed_vals))
+      )
+
+  out = [np.concatenate(c) for c in coords]
+  valid = np.logical_and.reduce([d.contains(a) for a, d in zip(out, domains)])
+  tier1_len = int(np.sum(valid[:tier1_len]))
+  out = [a[valid] for a in out]
+  if len(out[0]) > max_points:
+    if tier1_len < max_points:
+      perm = tier1_len + rng.permutation(len(out[0]) - tier1_len)
+      keep = np.concatenate([np.arange(tier1_len), perm[: max_points - tier1_len]])
+      out = [a[keep] for a in out]
+    else:
+      out = [a[:max_points] for a in out]
+  return tuple(out)
+
+
+def _make_exhaustive_chunk(
+    start: int,
+    count: int,
+    nargs: int,
+    dtype,
+    domains: Sequence[Domain] = (),
+) -> tuple[np.ndarray, ...]:
+  """Generates `count` exhaustive n-ary bit-pattern tuples from `start`."""
+  domains = domains or (Domain.all(dtype),) * nargs
+  radices = tuple(d.size for d in domains)
+  r0 = radices[0]
+  if nargs == 2 and start % r0 == 0 and count % r0 == 0:
+    n_rows = count // r0
+    row0 = domains[0].at(np.arange(r0, dtype=np.intp))
+    col1 = domains[1].at(
+        np.arange(start // r0, start // r0 + n_rows, dtype=np.intp)
+    )
+    return (np.tile(row0, n_rows), np.repeat(col1, r0))
+  coords = np.unravel_index(
+      np.arange(start, start + count, dtype=np.intp), radices, order="F"
+  )
+  return tuple(d.at(idx) for idx, d in zip(coords, domains))
 
 
 def check_nary_precision(
     test_case,
     jax_fn: Callable,
-    ref_fn: Callable,
-    mpmath_fn: Callable | None = None,
-    dtype=None,
+    reference: Reference,
+    dtype,
     nargs: int = 2,
     bounds: float | tuple[float, float] | list | None = None,
-    input_ftz: bool | list = True,
-    output_ftz: bool | list = True,
+    input_ftz: bool | list | None = None,
+    output_ftz: bool | list | None = None,
     ignore_inputs: list | None = None,
     check_signed_zeros: bool | list = True,
-    ref_dtype: object | None = None,
     max_samples: int | None = None,
+    interesting_points: Sequence[Any] | None = None,
+    domains: Sequence[DomainLike | None] | None = None,
 ):
-  """Checks precision of n-ary `jax_fn` against reference implementations.
+  """Checks precision of n-ary `jax_fn` using `reference`.
 
   Evaluates `jax_fn` across either all possible bit-pattern combinations of
   `dtype` (when `total_elements <= MAX_SAMPLES`, e.g. unary `bfloat16` and
   `float16` by default, or unary `float32` and binary `bfloat16`/`float16` when
-  `--jax_numerics_max_samples=4294967296`) or a uniform random sample of
-  `MAX_SAMPLES` (`MAX_F64_SAMPLES` for `float64`) inputs.
+  `--jax_numerics_max_samples=4294967296`) or a sample of `MAX_SAMPLES`
+  (`MAX_F64_SAMPLES` for `float64`) inputs consisting of values at and near
+  interesting points (such as 0, +-1, +-inf, smallest/largest normal and
+  subnormal values, poles, and approximation thresholds) together with random
+  floating-point values across all exponents.
 
   Args:
     test_case: The `jtu.JaxTestCase` instance running the test.
     jax_fn: The JAX function under test (e.g. `jnp.atan2`).
-    ref_fn: The vectorized NumPy/SciPy reference function operating on float64
-      arrays (or `ref_dtype` arrays if `ref_dtype` is specified).
-    mpmath_fn: Optional `mpmath` reference function used to compute
-      high-precision reference values and real ULP errors with mpmath (used for
-      `float64` and printed as part of the logging for the top K worst cases).
-      If omitted or None, `ref_fn` is used as the reference across all dtypes
-      including float64.
+    reference: `Reference` implementing `ulp_error(computed, *inputs, ftz=...)
+      -> (signed_ulps, zero_mismatches)` (where `NaN` in `signed_ulps` denotes
+      a NaN mismatch) and `format_ref(*inputs) -> list[str]` for formatting the
+      ~10 worst-case rows.
     dtype: Floating-point dtype to test (`bfloat16`, `float16`, `float32`,
       `float64`).
     nargs: Number of input arguments to `jax_fn`.
@@ -882,33 +1650,36 @@ def check_nary_precision(
       different tight bounds. Defaults to 0.5 ULP (correctly rounded) if a
       platform/dtype combination is not listed.
     input_ftz: Whether subnormal inputs are flushed to zero before reference
-      evaluation (bool or per-variant override list).
+      evaluation (bool or per-variant override list). Defaults to False on GPU
+      and for float16 (which does not flush subnormals on CPU, GPU, or TPU),
+      and True otherwise.
     output_ftz: Whether subnormal outputs are flushed to zero when computing ULP
-      distances (bool or per-variant override list).
+      distances (bool or per-variant override list). Defaults to False on GPU
+      and for float16, and True otherwise.
     ignore_inputs: Optional per-variant list of callable predicates
       `ignore_fn(*args: np.ndarray) -> np.ndarray[bool]` where True indicates
       that the input should be excluded from accuracy checking.
-    check_signed_zeros: Whether to verify that the sign of zero matches the
-      reference when the computed and reference values are both zero (bool or
-      per-variant override list).
-    ref_dtype: Optional dtype for evaluating `ref_fn` before casting to float64
-      (useful for discrete operations like `nextafter` where rounding must occur
-      in the target dtype).
+    check_signed_zeros: Whether to fail on signed-zero mismatches reported by
+      `reference.ulp_error` when `computed` and the reference both round to
+      zero (bool or per-variant override list).
     max_samples: Optional override for the maximum number of sample inputs to
       test. Defaults to `MAX_F64_SAMPLES.value` for float64 and
       `MAX_SAMPLES.value` otherwise.
+    interesting_points: Optional sequence of additional function-specific
+      test points (scalars, or `nargs`-tuples for n-ary functions) to sample at
+      and near during non-exhaustive runs.
+    domains: Optional sequence of `nargs` `Domain`s, `dtype -> Domain`
+      callables, or `None` (for `Domain.all(dtype)`) restricting the bit
+      patterns tested for each argument.
   """
-  if dtype is None:
-    dtype = mpmath_fn
-    mpmath_fn = None
-
   if ((dtype == jnp.float64 or dtype == np.float64)
       and jtu.device_under_test() == "tpu"):
     test_case.skipTest("float64 on TPU is ef57 double-double")
 
   variant = get_hardware_variant()
-  in_ftz = _resolve_override(input_ftz, variant, dtype, True)
-  out_ftz = _resolve_override(output_ftz, variant, dtype, True)
+  is_ftz = default_ftz(dtype)
+  in_ftz = _resolve_override(input_ftz, variant, dtype, is_ftz)
+  out_ftz = _resolve_override(output_ftz, variant, dtype, is_ftz)
   chk_signed_zeros = _resolve_override(check_signed_zeros, variant, dtype, True)
   ignore_predicate = resolve_ignore_inputs(ignore_inputs, variant, dtype)
   raw_bound = _resolve_override(bounds, variant, dtype, 0.5)
@@ -917,39 +1688,38 @@ def check_nary_precision(
   else:
     min_ulp = max_ulp = float(raw_bound)
 
-  is_f64 = dtype == jnp.float64 or dtype == np.float64
-  itemsize = np.dtype(dtype).itemsize
-  bits_per_arg = itemsize * 8
+  dt = np.dtype(dtype)
+  is_f64 = dt == np.float64
+  itemsize = dt.itemsize
   udt = np.dtype(f"u{itemsize}")
+
+  def _resolve_domain(d: DomainLike | None) -> Domain:
+    if d is None:
+      return Domain.all(dtype)
+    resolved = d(dtype) if callable(d) else d
+    if resolved.dtype != np.dtype(dtype):
+      raise ValueError(
+          f"Domain dtype {resolved.dtype} does not match {np.dtype(dtype)}."
+      )
+    return resolved
+
+  if domains is not None and len(domains) != nargs:
+    raise ValueError(
+        f"Expected len(domains) == nargs ({nargs}), got {len(domains)}."
+    )
+  resolved_domains = tuple(
+      _resolve_domain(d) for d in (domains or (None,) * nargs)
+  )
 
   if max_samples is None:
     max_samples = MAX_F64_SAMPLES.value if is_f64 else MAX_SAMPLES.value
 
-  total_elements = 1 << (bits_per_arg * nargs)
+  total_elements = math.prod(d.size for d in resolved_domains)
   is_exhaustive = total_elements <= max_samples
   total_points = min(total_elements, max_samples)
 
-  jitted_jax_fn = jax.jit(jax_fn)
   k = NUM_WORST_CASES.value
   eval_k = max(k, 1)
-
-  def _compute_reference(chunk_inputs: tuple[np.ndarray, ...]):
-    if is_f64 and mpmath_fn is not None:
-      return np.array(
-          [
-              eval_mpmath(mpmath_fn, *vals, dtype=dtype, input_ftz=in_ftz)
-              for vals in zip(*chunk_inputs)
-          ],
-          dtype=object,
-      )
-    ref_inputs = tuple(
-        _flush_subnormals(a, dtype) if in_ftz else a for a in chunk_inputs
-    )
-    if ref_dtype is not None:
-      return np.asarray(
-          ref_fn(*(a.astype(ref_dtype) for a in ref_inputs)), dtype=np.float64
-      )
-    return ref_fn(*(a.astype(np.float64) for a in ref_inputs))
 
   # Process in power-of-two chunks of at most 64 MB across all input arrays to
   # bound concurrent memory usage across worker threads during exhaustive runs
@@ -961,21 +1731,41 @@ def check_nary_precision(
     label = "exhaustive"
     chunks = [
         lambda s=start, c=min(chunk_size, total_points - start): (
-            _make_exhaustive_chunk(s, c, nargs, dtype)
+            _make_exhaustive_chunk(s, c, nargs, dtype, resolved_domains)
         )
         for start in range(0, total_points, chunk_size)
     ]
   else:
     label = f"sampled {total_points} points"
     base_rng = test_case.rng()
+    max_interesting_cap = 4096 if is_f64 else 32768
     chunks = []
     for start in range(0, total_points, chunk_size):
       count = min(chunk_size, total_points - start)
       seed = int(base_rng.randint(0, 1 << 31))
+      is_first_chunk = start == 0
 
-      def _make_chunk(c=count, s=seed):
+      def _make_chunk(c=count, s=seed, first=is_first_chunk):
         rng = np.random.RandomState(s)
-        return tuple(jtu.rand_fullrange(rng)((c,), dtype) for _ in range(nargs))
+        if first:
+          interesting_budget = min(max_interesting_cap, c // 2)
+          int_samples = _make_interesting_samples(
+              nargs,
+              dtype,
+              rng,
+              interesting_budget,
+              interesting_points,
+              resolved_domains,
+          )
+          n_rand = c - len(int_samples[0])
+          rand_samples = tuple(
+              d.sample(rng, n_rand) for d in resolved_domains
+          )
+          return tuple(
+              np.concatenate([int_a, rand_a])
+              for int_a, rand_a in zip(int_samples, rand_samples)
+          )
+        return tuple(d.sample(rng, c) for d in resolved_domains)
 
       chunks.append(_make_chunk)
 
@@ -984,6 +1774,14 @@ def check_nary_precision(
       chunk_inputs = make_chunk()
       if ignore_predicate is not None:
         mask = np.asarray(ignore_predicate(*chunk_inputs), dtype=bool)
+        if (frac_ignored := mask.mean()) > 0.5:
+          raise ValueError(
+              f"ignore_predicate ignores too many inputs: {frac_ignored:.2f}."
+              " tests/numerics is designed to validate functions across the"
+              " full input domain, and is inefficient when a large fraction of"
+              " inputs are ignored. Please reduce the ignored domain, or avoid"
+              " tests/numerics if this is not possible."
+          )
         idxs = np.flatnonzero(mask)
         if len(idxs) > 0:
           chunk_inputs = tuple(a.copy() for a in chunk_inputs)
@@ -992,64 +1790,44 @@ def check_nary_precision(
       else:
         idxs = ()
 
-      chunk_computed = np.asarray(jitted_jax_fn(*chunk_inputs))
-      chunk_ref = _compute_reference(chunk_inputs)
+      chunk_computed = np.asarray(jax_fn(*chunk_inputs), dtype=dt)
+      ref_inputs = tuple(
+          _flush_subnormals(a, dt) if in_ftz else np.asarray(a, dtype=dt)
+          for a in chunk_inputs
+      )
+      signed_ulps, zero_mismatches = reference.ulp_error(
+          chunk_computed, *ref_inputs, ftz=out_ftz
+      )
+      signed_ulps = np.asarray(signed_ulps, dtype=np.float64)
+      zero_mismatches = np.asarray(zero_mismatches, dtype=bool)
+      if (
+          signed_ulps.shape != chunk_computed.shape
+          or zero_mismatches.shape != chunk_computed.shape
+      ):
+        raise ValueError(
+            "reference.ulp_error returned arrays with mismatched shape."
+        )
 
       if len(idxs) > 0:
-        chunk_computed = chunk_computed.copy()
-        chunk_computed[idxs] = np.nan
-        chunk_ref[idxs] = (
-            mpmath.nan if (is_f64 and mpmath_fn is not None) else np.nan
-        )
+        signed_ulps = signed_ulps.copy()
+        zero_mismatches = zero_mismatches.copy()
+        signed_ulps[idxs] = 0.0
+        zero_mismatches[idxs] = False
 
       signed_zero_errors = []
       if chk_signed_zeros:
-        if is_f64 and mpmath_fn is not None:
-          # mpmath.mpf has no signed zero (-0.0) representation, so fall back
-          # to ref_fn to check the sign of zero.
-          comp_zeros = np.flatnonzero(chunk_computed == 0.0)
-          if len(comp_zeros) > 0:
-            in_z = tuple(a[comp_zeros] for a in chunk_inputs)
-            ref_in_z = tuple(
-                _flush_subnormals(a, dtype) if in_ftz else a for a in in_z
-            )
-            ref_at_zeros = ref_fn(*(a.astype(np.float64) for a in ref_in_z))
-            bad_mask = (ref_at_zeros == 0.0) & (
-                np.signbit(chunk_computed[comp_zeros])
-                != np.signbit(ref_at_zeros)
-            )
-            for z_idx in np.flatnonzero(bad_mask):
-              idx = comp_zeros[z_idx]
-              err_input = (
-                  chunk_inputs[0][idx]
-                  if nargs == 1
-                  else tuple(a[idx] for a in chunk_inputs)
-              )
-              signed_zero_errors.append(
-                  (err_input, chunk_computed[idx], ref_at_zeros[z_idx])
-              )
-        else:
-          mismatches = np.flatnonzero(
-              (chunk_computed == 0.0)
-              & (chunk_ref == 0.0)
-              & (np.signbit(chunk_computed) != np.signbit(chunk_ref))
+        for idx in np.flatnonzero(zero_mismatches):
+          err_input = (
+              chunk_inputs[0][idx]
+              if nargs == 1
+              else tuple(a[idx] for a in chunk_inputs)
           )
-          for idx in mismatches:
-            err_input = (
-                chunk_inputs[0][idx]
-                if nargs == 1
-                else tuple(a[idx] for a in chunk_inputs)
-            )
-            signed_zero_errors.append(
-                (err_input, chunk_computed[idx], chunk_ref[idx])
-            )
+          signed_zero_errors.append((err_input, chunk_computed[idx]))
 
-      chunk_counts, chunk_top_k = eval_ulp_stats(
-          chunk_inputs[0] if nargs == 1 else chunk_inputs,
+      chunk_counts, chunk_top_k = ulp_stats_from_signed_ulps(
+          chunk_inputs,
           chunk_computed,
-          chunk_ref,
-          dtype=dtype,
-          ftz=out_ftz,
+          signed_ulps,
           k=eval_k,
       )
       return chunk_counts, chunk_top_k, signed_zero_errors
@@ -1081,15 +1859,27 @@ def check_nary_precision(
 
   max_diff = float(top_k[0][0]) if top_k else 0.0
   top_k = top_k[:k]
+  if top_k:
+    worst_inputs = tuple(
+        np.asarray([item[1][i] for item in top_k], dtype=dt)
+        for i in range(nargs)
+    )
+    worst_ref_inputs = tuple(
+        _flush_subnormals(a, dt) if in_ftz else a for a in worst_inputs
+    )
+    with np.errstate(all="ignore"), jtu.ignore_warning(category=RuntimeWarning):
+      ref_strs = reference.format_ref(*worst_ref_inputs)
+    top_k = [
+        (d, in_val, y, ref_str)
+        for (d, in_val, y), ref_str in zip(top_k, ref_strs)
+    ]
 
   ignored_str = ", ignored custom inputs" if ignore_predicate is not None else ""
   hist_str = render_histogram_from_counts(counts_dict, total_points)
-  worst_cases_str = _format_worst_cases(
-      top_k, udt, mpmath_fn, dtype, input_ftz=in_ftz
-  )
+  worst_cases_str = _format_worst_cases(top_k, udt, dtype)
   fn_name = getattr(jax_fn, "__name__", str(jax_fn))
   output = (
-      f"[{variant}] {fn_name} ({np.dtype(dtype).name}): max real ULP"
+      f"[{variant}] {fn_name} ({dt.name}): max real ULP"
       f" error = {max_diff:.4f} (bound = {max_ulp},"
       f" {label}{ignored_str})\n{hist_str}\n{worst_cases_str}\n"
   )
@@ -1097,10 +1887,14 @@ def check_nary_precision(
 
   expected_bound = (
       max(0.5, float(np.ceil(max_diff * 2.0) / 2.0))
-      if not np.isinf(max_diff)
+      if np.isfinite(max_diff)
       else np.inf
   )
-  if max_diff > max_ulp:
+  if (
+      np.isnan(max_diff)
+      or counts_dict.get("NaN", 0) > 0
+      or max_diff > max_ulp
+  ):
     _fail_precision(
         test_case, jax_fn, dtype, max_ulp, max_diff, worst_cases_str,
         label=label)
@@ -1113,7 +1907,7 @@ def check_nary_precision(
         f"({min_ulp}, {max_ulp})" if min_ulp != max_ulp else f"{max_ulp}"
     )
     test_case.fail(
-        f"ULP bound for {fn_name} on {variant} ({np.dtype(dtype).name})"
+        f"ULP bound for {fn_name} on {variant} ({dt.name})"
         " is not tight in exhaustive run: observed max real ULP error"
         f" {max_diff:.4f} (expected bound {expected_bound}, got {bound_str})."
     )
@@ -1122,30 +1916,27 @@ def check_nary_precision(
 def check_unary_precision(
     test_case,
     jax_fn: Callable,
-    ref_fn: Callable,
-    mpmath_fn: Callable | None = None,
-    dtype=None,
+    reference: Reference,
+    dtype,
     bounds: float | tuple[float, float] | list | None = None,
-    input_ftz: bool | list = True,
-    output_ftz: bool | list = True,
+    input_ftz: bool | list | None = None,
+    output_ftz: bool | list | None = None,
     ignore_inputs: list | None = None,
     check_signed_zeros: bool | list = True,
     max_samples: int | None = None,
+    interesting_points: Sequence[Any] | None = None,
+    domain: DomainLike | None = None,
 ):
-  """Checks unary precision of `jax_fn` against reference implementations.
+  """Checks unary precision of `jax_fn` using `reference`.
 
   This is a convenience wrapper for `check_nary_precision(..., nargs=1)`.
   See `check_nary_precision` for detailed parameter documentation, bounds
   quantization semantics, and tightness checks.
   """
-  if dtype is None:
-    dtype = mpmath_fn
-    mpmath_fn = None
   check_nary_precision(
       test_case,
       jax_fn,
-      ref_fn,
-      mpmath_fn,
+      reference,
       dtype,
       nargs=1,
       bounds=bounds,
@@ -1154,7 +1945,68 @@ def check_unary_precision(
       ignore_inputs=ignore_inputs,
       check_signed_zeros=check_signed_zeros,
       max_samples=max_samples,
+      interesting_points=interesting_points,
+      domains=(domain,) if domain is not None else None,
   )
+
+
+def check_precision_at_points(
+    test_case,
+    jax_fn: Callable,
+    mpmath_fn: Callable,
+    *args: jax.Array,
+    max_ulp: float,
+    input_ftz: bool | None = None,
+    output_ftz: bool | None = None,
+):
+  """Asserts `jax_fn(*args)` is within `max_ulp` of `mpmath_fn(*args)` elementwise.
+
+  Args:
+    test_case: The `jtu.JaxTestCase` instance running the test.
+    jax_fn: The JAX function under test, vectorized to accept array inputs.
+    mpmath_fn: The scalar `mpmath` reference function.
+    *args: Array inputs to `jax_fn`, all of the same shape and floating-point
+      dtype. `mpmath_fn` is evaluated elementwise over the zipped flattened
+      elements of these arrays.
+    max_ulp: The maximum allowed real ULP distance between the computed JAX
+      output and the `mpmath` reference.
+    input_ftz: Whether to flush subnormal inputs to zero before evaluating
+      `mpmath_fn`. Defaults to False on GPU and for float16, and True otherwise.
+    output_ftz: Whether to flush subnormal outputs to zero when computing ULP
+      distances. Defaults to False on GPU and for float16, and True otherwise.
+  """
+  res = np.asarray(jax_fn(*args))
+  dtype = res.dtype.type
+  is_f64 = dtype == np.float64
+  in_dtype = args[0].dtype.type if args else dtype
+  np_args = [np.asarray(a).ravel() for a in args]
+  with mpmath.extraprec(80):
+    ref = np.array(
+        [
+            eval_mpmath(
+                mpmath_fn,
+                *(v.item() for v in vals),
+                dtype=in_dtype,
+                input_ftz=input_ftz,
+            )
+            for vals in zip(*np_args)
+        ],
+        dtype=object if is_f64 else np.float64,
+    ).reshape(res.shape)
+  ulps = np.abs(ulp_diff(res, ref, dtype, ftz=output_ftz))
+  max_diff = float(np.max(ulps))
+  if max_diff > max_ulp or np.isnan(max_diff):
+    idx = int(
+        np.flatnonzero(np.isnan(ulps))[0]
+        if np.isnan(max_diff)
+        else np.argmax(ulps)
+    )
+    pt = tuple(a[idx].item() for a in np_args)
+    pt_str = pt[0] if len(pt) == 1 else pt
+    test_case.fail(
+        f"ULP error {max_diff} exceeds bound {max_ulp} at input {pt_str}: "
+        f"computed {res.ravel()[idx]}, reference {ref.ravel()[idx]}"
+    )
 
 
 def register_benchmark(
@@ -1170,14 +2022,14 @@ def register_benchmark(
     nargs: int = 1,
     size: int = 10**6,
 ) -> None:
-  """Registers google_benchmark microbenchmarks for `jax_fn` across `dtypes`."""
+  """Registers google_benchmark execution and compilation benchmarks for `jax_fn` across `dtypes`."""
   if google_benchmark is None:
     return
   fn_name = name or getattr(jax_fn, "__name__", str(jax_fn)).lstrip("_")
   for dtype in dtypes:
     dtype = np.dtype(dtype)
 
-    def _bench(state, dtype=dtype):
+    def _bench_exec(state, dtype=dtype):
       is_f64 = dtype == np.float64
       if is_f64 and jtu.device_under_test() == "tpu":
         state.skip_with_error("float64 on TPU is ef57 double-double")
@@ -1190,7 +2042,26 @@ def register_benchmark(
         while state:
           f(*args).block_until_ready()
 
-    google_benchmark.register(_bench, name=f"{fn_name}_{dtype.name}")
+    def _bench_compile(state, dtype=dtype):
+      is_f64 = dtype == np.float64
+      if is_f64 and jtu.device_under_test() == "tpu":
+        state.skip_with_error("float64 on TPU is ef57 double-double")
+        return
+      with jax.enable_x64(is_f64):
+        rng = jtu.rand_fullrange(np.random.RandomState(0))
+        args = tuple(jax.device_put(rng((size,), dtype)) for _ in range(nargs))
+        f = jax.jit(jax_fn)
+        f.lower(*args).compile()
+        while state:
+          state.pause_timing()
+          jax.clear_caches()
+          state.resume_timing()
+          f.lower(*args).compile()
+
+    google_benchmark.register(_bench_exec, name=f"{fn_name}_{dtype.name}")
+    google_benchmark.register(
+        _bench_compile, name=f"{fn_name}_{dtype.name}_compile"
+    )
 
 
 def main() -> None:

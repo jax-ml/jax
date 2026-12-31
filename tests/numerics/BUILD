@@ -35,10 +35,6 @@ DISABLED_CONFIGS = [
     "gpu_a100",
     "gpu_a100_x32",
     "gpu_h100_x32",
-    "gpu_p100",
-    "gpu_p100_x32",
-    "gpu_v100",
-    "gpu_v100_x32",
     "tpu_v4_compilation_cache",
 ]
 
@@ -60,11 +56,30 @@ py_library(
 )
 
 jax_multiplatform_test(
+    name = "arithmetic_test",
+    srcs = ["arithmetic_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
+    disable_configs = DISABLED_CONFIGS,
+    shard_count = 1,
+    deps = [
+        ":numerics_test_util",
+    ] + py_deps([
+        "absl/testing",
+        "mpmath",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "bessel_test",
     srcs = ["bessel_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 2,
-    tags = ["cpu:4"],
+    shard_count = 12,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -78,9 +93,12 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "erf_test",
     srcs = ["erf_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+        "tpu": ["notsan"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 5,
-    tags = ["cpu:4"],
+    shard_count = 10,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -94,9 +112,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "exp_test",
     srcs = ["exp_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 4,
-    tags = ["cpu:4"],
+    shard_count = 6,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -109,9 +129,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "gamma_test",
     srcs = ["gamma_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 2,
-    tags = ["cpu:4"],
+    shard_count = 6,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -125,9 +147,11 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "hyperbolic_test",
     srcs = ["hyperbolic_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 6,
-    tags = ["cpu:4"],
+    shard_count = 10,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -140,24 +164,29 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "log_test",
     srcs = ["log_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 4,
-    tags = ["cpu:4"],
+    shard_count = 6,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
         "absl/testing",
         "mpmath",
         "numpy",
+        "scipy",
     ]),
 )
 
 jax_multiplatform_test(
     name = "power_test",
     srcs = ["power_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 6,
-    tags = ["cpu:4"],
+    shard_count = 8,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
@@ -170,15 +199,40 @@ jax_multiplatform_test(
 jax_multiplatform_test(
     name = "trig_test",
     srcs = ["trig_test.py"],
+    backend_tags = {
+        "cpu": ["cpu:4"],
+    },
     disable_configs = DISABLED_CONFIGS,
-    shard_count = 10,
-    tags = ["cpu:4"],
+    shard_count = 18,
     deps = [
         ":numerics_test_util",
     ] + py_deps([
         "absl/testing",
         "mpmath",
         "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
+    name = "truncnorm_test",
+    srcs = ["truncnorm_test.py"],
+    backend_tags = {
+        "cpu": [
+            "cpu:4",
+            "noasan",  # Times out.
+            "notsan",  # Times out.
+        ],
+        "gpu": ["noasan"],  # Times out.
+    },
+    disable_configs = DISABLED_CONFIGS,
+    shard_count = 19,
+    deps = [
+        ":numerics_test_util",
+    ] + py_deps([
+        "absl/testing",
+        "mpmath",
+        "numpy",
+        "scipy",
     ]),
 )
 

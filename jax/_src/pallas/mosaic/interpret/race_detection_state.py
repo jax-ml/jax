@@ -15,10 +15,14 @@
 import collections
 import dataclasses
 import itertools
+import logging
 import threading
+from typing import Literal
 
 from jax._src import source_info_util
 from jax._src.pallas.mosaic.interpret import vector_clock as vc
+
+logger = logging.getLogger(__name__)
 
 
 def _is_empty_slice(slice_or_idx: slice | int):
@@ -28,7 +32,7 @@ def _is_empty_slice(slice_or_idx: slice | int):
   # NOTE: All slices here will have known size.
   start = int(slice_or_idx.start) if slice_or_idx.start is not None else 0
   stop = int(slice_or_idx.stop)
-  return start < stop
+  return start >= stop
 
 
 def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
@@ -38,9 +42,9 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
     slice_or_idx2 = slice(slice_or_idx2, slice_or_idx2 + 1)
 
   if slice_or_idx1 == slice(None):
-    return _is_empty_slice(slice_or_idx2)
+    return not _is_empty_slice(slice_or_idx2)
   if slice_or_idx2 == slice(None):
-    return _is_empty_slice(slice_or_idx1)
+    return not _is_empty_slice(slice_or_idx1)
 
   # TODO(jburnim): Handle non-zero steps.
   assert (slice_or_idx1.step == 1) or (slice_or_idx1.step is None)
@@ -51,8 +55,14 @@ def _slices_overlap(slice_or_idx1: slice | int, slice_or_idx2: slice | int):
   assert slice_or_idx2.start is not None
   assert slice_or_idx2.stop is not None
 
+  # A zero-length slice (e.g. a DMA of 0 rows) touches no memory, so it cannot
+  # overlap anything.
+  if (slice_or_idx1.start >= slice_or_idx1.stop) or (
+      slice_or_idx2.start >= slice_or_idx2.stop
+  ):
+    return False
+
   # NOTE: We are only comparing slices with known stops (and sizes).
-  # Do we need to handle zero-length slices?
   return (slice_or_idx1.start <= slice_or_idx2.start < slice_or_idx1.stop) | (
       slice_or_idx2.start <= slice_or_idx1.start < slice_or_idx2.stop
   )
@@ -69,8 +79,7 @@ def _ranges_overlap(
 
 @dataclasses.dataclass
 class RaceDetectionState[ThreadKey]:
-  # TODO(nrink): Remove this field; it seems to be unused.
-  num_cores: int
+  on_race: Literal["raise", "warn"] = "raise"
 
   # (memory_space, buffer_id, thread_key) -> [(device_id, local_core_id, VectorClock, range)]
   reads: dict = dataclasses.field(
@@ -119,12 +128,14 @@ class RaceDetectionState[ThreadKey]:
         continue
       # TODO(jburnim): When printing device IDs for reads/writes, distinguish
       # between real device IDs vs. DMA IDs.
-      print(
-          f'RACE DETECTED\n  read of {buffer_key}[{rnge}] from {thread},'
-          f' {user_frame}\n  clock: {clock}\n  write of'
-          f' {buffer_key}[{write_range}] from {write_thread},'
-          f' {write_frame}\n  clock: {write_clock}\n'
-      )
+      msg = (f'RACE DETECTED\n  read of {buffer_key}[{rnge}] from {thread},'
+             f' {user_frame}\n  clock: {clock}\n  write of'
+             f' {buffer_key}[{write_range}] from {write_thread},'
+             f' {write_frame}\n  clock: {write_clock}\n')
+      if self.on_race == "raise":
+        raise RuntimeError(msg)
+      else:
+        logger.warning(msg)
       with self.lock:
         self.races_found = True
       return
@@ -165,12 +176,14 @@ class RaceDetectionState[ThreadKey]:
         continue
       # TODO(jburnim): When printing device IDs for reads/writes, distinguish
       # between real device IDs vs. DMA IDs.
-      print(
-          f'RACE DETECTED\n  write of {buffer_key}[{rnge}] from {thread},'
-          f' {user_frame}\n  clock: {clock}\n  write of'
-          f' {buffer_key}[{write_range}] from {write_thread},'
-          f' {write_frame}\n  clock: {write_clock}\n'
-      )
+      msg = (f'RACE DETECTED\n  write of {buffer_key}[{rnge}] from {thread},'
+             f' {user_frame}\n  clock: {clock}\n  write of'
+             f' {buffer_key}[{write_range}] from {write_thread},'
+             f' {write_frame}\n  clock: {write_clock}\n')
+      if self.on_race == "raise":
+        raise RuntimeError(msg)
+      else:
+        logging.warning(msg)
       with self.lock:
         self.races_found = True
       break
@@ -185,12 +198,14 @@ class RaceDetectionState[ThreadKey]:
         continue
       # TODO(jburnim): When printing device IDs for reads/writes, distinguish
       # between real device IDs vs. DMA IDs.
-      print(
-          f'RACE DETECTED\n  write of {buffer_key}[{rnge}] from {thread},'
-          f' {user_frame}\n  clock: {clock}\n  read of'
-          f' {buffer_key}[{read_range}] from {read_thread},'
-          f' {read_frame}\n  clock: {read_clock}\n'
-      )
+      msg = (f'RACE DETECTED\n  write of {buffer_key}[{rnge}] from {thread},'
+             f' {user_frame}\n  clock: {clock}\n  read of'
+             f' {buffer_key}[{read_range}] from {read_thread},'
+             f' {read_frame}\n  clock: {read_clock}\n')
+      if self.on_race == "raise":
+        raise RuntimeError(msg)
+      else:
+        logging.warning(msg)
       with self.lock:
         self.races_found = True
       return

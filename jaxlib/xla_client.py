@@ -45,13 +45,13 @@ ifrt_programs = _xla.ifrt_programs
 # Please suffix the version number with a brief description of your change
 # in a comment. The goal here is to force a merge conflict if two changes
 # attempt to grab the same version number.
-_version = 503  # thunky dialect
+_version = 542  # Check dataclass type and fields in PyTreeDef equality
 
 # An internal increasing version number for protecting jaxlib code against
-# ifrt changes.
+# xla changes.
 # lives in xla/python/version.h.
-# In JAX, reference this via jax._src.lib.ifrt_version.
-_ifrt_version = _xla.ifrt_version_number
+# In JAX, reference this via jax._src.lib.xla_version.
+_xla_version = _xla.xla_version_number
 
 xla_platform_names = {
     'cpu': 'Host',
@@ -208,6 +208,9 @@ def generate_pjrt_gpu_plugin_options() -> _NameValueMapping:
   options['allocator'] = allocator
   if memory_fraction:
     options['memory_fraction'] = float(memory_fraction)
+  else:
+    # Keep the initial reservation at 75%, but let the spatial BFC pool grow.
+    options['memory_fraction_policy'] = '0.75+'
   if preallocate:
     options['preallocate'] = preallocate not in ('false', 'False', '0')
   if collective_memory_size:
@@ -339,6 +342,7 @@ Array = _xla.Array
 ArrayImpl = _xla.ArrayImpl
 LoadedExecutable = _xla.LoadedExecutable
 Executable = _xla.Executable
+Relocatable = _xla.Relocatable
 DeviceList = _xla.DeviceList
 OpSharding = hlo.OpSharding
 HloSharding = hlo.HloSharding
@@ -361,7 +365,7 @@ def LoadedExecutable_execute_with_token(self, arguments, device=None):
   results = self.execute_sharded(arguments, with_tokens=True)
   return (
       [x[0] for x in results.disassemble_into_single_device_arrays()],
-      results.consume_token().get_token(0),
+      results.consume_token(),
   )
 
 

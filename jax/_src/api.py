@@ -29,7 +29,6 @@ import atexit
 import collections
 from collections.abc import Callable, Hashable, Iterable, Sequence
 import dataclasses
-import enum
 from functools import partial
 import inspect
 from typing import Any, Literal, overload, cast, TYPE_CHECKING
@@ -39,7 +38,6 @@ import numpy as np
 from contextlib import contextmanager
 
 from jax._src import api_util
-from jax._src import linear_util as lu
 from jax._src import flattree as ft
 from jax._src.tree_util import (
     tree_map, tree_flatten, tree_unflatten, tree_structure, tree_transpose,
@@ -61,12 +59,9 @@ from jax._src import pjit
 from jax._src import xla_bridge as xb
 from jax._src.core import eval_jaxpr, shaped_abstractify, ShapedArray, typeof
 from jax._src.api_util import (
-  flatten_fun_nokwargs,
   flatten_axes, _ensure_index, check_callable, debug_info, argnums_partial2)
 from jax._src.lib import jax_jit
 from jax._src.lib import _jax
-from jax._src.lib import ifrt_version
-from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
 from jax._src.sharding import Sharding
 from jax._src.mesh import get_concrete_mesh, get_abstract_mesh, Mesh
@@ -98,22 +93,7 @@ map, unsafe_map = safe_map, map
 zip, unsafe_zip = safe_zip, zip
 
 ShapeDtypeStruct = core.ShapeDtypeStruct
-
-class Inline(enum.Enum):
-  """Enumeration specifying inlining behavior for nested jitted functions.
-
-  Values:
-    JAX_EARLY: Inlined during JAX tracing into enclosing JAXPRs.
-    JAX_LATE: Inlined during during JAX to MLIR lowering.
-    XLA_EARLY: Preserved in MLIR and marked for early inlining by the XLA compiler.
-    XLA_LATE: Preserved in MLIR and marked for late inlining by the XLA compiler.
-    AUTO: Automatic inlining policy determined by JAX and XLA.
-  """
-  JAX_EARLY = "jax_early"
-  JAX_LATE = "jax_late"
-  XLA_EARLY = "xla_early"
-  XLA_LATE = "xla_late"
-  AUTO = "auto"
+Inline = core.Inline
 
 @api_boundary
 def _nan_check_posthook(fun, args, kwargs, output):
@@ -170,8 +150,8 @@ class NotSpecified:
     return "<not-specified>"
 
 @overload
-def jit(
-  fun: Callable, /, *,
+def jit[**P, R](
+  fun: Callable[P, R], /, *,
   in_shardings: Any = ...,
   out_shardings: Any = ...,
   static_argnums: int | Sequence[int] | None = ...,
@@ -183,11 +163,11 @@ def jit(
   backend: str | None = ...,
   inline: bool | Inline = ...,
   compiler_options: dict[str, Any] | None = ...,
-) -> pjit.JitWrapped:
+) -> pjit.JitWrapped[P, R]:
   ...
 
 @overload
-def jit(
+def jit[**P, R](
   *,
   in_shardings: Any = ...,
   out_shardings: Any = ...,
@@ -200,11 +180,11 @@ def jit(
   backend: str | None = ...,
   inline: bool | Inline = ...,
   compiler_options: dict[str, Any] | None = ...,
-) -> Callable[[Callable], pjit.JitWrapped]:
+) -> Callable[[Callable[P, R]], pjit.JitWrapped[P, R]]:
   ...
 
-def jit(
-  fun: Callable | NotSpecified = NotSpecified(), /, *,
+def jit[**P, R](
+  fun: Callable[P, R] | NotSpecified = NotSpecified(), /, *,
   in_shardings: Any = sharding_impls.UNSPECIFIED,
   out_shardings: Any = sharding_impls.UNSPECIFIED,
   static_argnums: int | Sequence[int] | None = None,
@@ -216,7 +196,7 @@ def jit(
   backend: str | None = None,
   inline: bool | Inline = False,
   compiler_options: dict[str, Any] | None = None,
-) -> pjit.JitWrapped | Callable[[Callable], pjit.JitWrapped]:
+) -> pjit.JitWrapped[P, R] | Callable[[Callable[P, R]], pjit.JitWrapped[P, R]]:
   """Sets up ``fun`` for just-in-time compilation with XLA.
 
   Args:
@@ -428,7 +408,8 @@ def disable_jit(disable: bool = True):
 def grad(fun: Callable, argnums: int | Sequence[int] = 0,
          has_aux: bool = False, holomorphic: bool = False,
          allow_int: bool = False,
-         reduce_axes: Sequence[AxisName] = ()) -> Callable:
+         reduce_axes: Sequence[AxisName] = (), *,
+         with_logs: bool = False) -> Callable:
   """Creates a function that evaluates the gradient of ``fun``.
 
   Args:
@@ -448,6 +429,8 @@ def grad(fun: Callable, argnums: int | Sequence[int] = 0,
     allow_int: Optional, bool. Whether to allow differentiating with
       respect to integer valued inputs. The gradient of an integer input will
       have a trivial vector-space dtype (float0). Default False.
+    with_logs: Optional, bool. Indicates whether to also return the dict of
+      backward-pass logs (as from ``jax.vjp(...)[1].with_logs``). Default False.
 
   Returns:
     A function with the same arguments as ``fun``, that evaluates the gradient
@@ -455,7 +438,9 @@ def grad(fun: Callable, argnums: int | Sequence[int] = 0,
     shape and type as the positional argument indicated by that integer. If
     argnums is a tuple of integers, the gradient is a tuple of values with the
     same shapes and types as the corresponding arguments. If ``has_aux`` is True
-    then a pair of (gradient, auxiliary_data) is returned.
+    then a pair of (gradient, auxiliary_data) is returned. If ``with_logs`` is
+    True then (gradient, logs) is returned, or (gradient, auxiliary_data, logs)
+    if ``has_aux`` is also True.
 
   For example:
 
@@ -470,7 +455,8 @@ def grad(fun: Callable, argnums: int | Sequence[int] = 0,
   del reduce_axes
   value_and_grad_f = value_and_grad(fun, argnums, has_aux=has_aux,
                                     holomorphic=holomorphic,
-                                    allow_int=allow_int)
+                                    allow_int=allow_int,
+                                    with_logs=with_logs)
 
   docstr = ("Gradient of {fun} with respect to positional argument(s) "
             "{argnums}. Takes the same arguments as {fun} but returns the "
@@ -487,6 +473,9 @@ def grad(fun: Callable, argnums: int | Sequence[int] = 0,
   @api_boundary
   def grad_f_aux(*args, **kwargs):
     (_, aux), g = value_and_grad_f(*args, **kwargs)
+    if with_logs:
+      g, logs = g
+      return g, aux, logs
     return g, aux
 
   return grad_f_aux if has_aux else grad_f
@@ -495,7 +484,8 @@ def grad(fun: Callable, argnums: int | Sequence[int] = 0,
 @partial(api_boundary, repro_api_name="jax.value_and_grad")
 def value_and_grad(fun: Callable, argnums: int | Sequence[int] = 0,
                    has_aux: bool = False, holomorphic: bool = False,
-                   allow_int: bool = False, reduce_axes: Sequence[AxisName] = ()
+                   allow_int: bool = False, reduce_axes: Sequence[AxisName] = (),
+                   *, with_logs: bool = False
   ) -> Callable[..., tuple[Any, Any]]:
   """Create a function that evaluates both ``fun`` and the gradient of ``fun``.
 
@@ -514,6 +504,8 @@ def value_and_grad(fun: Callable, argnums: int | Sequence[int] = 0,
     allow_int: Optional, bool. Whether to allow differentiating with
       respect to integer valued inputs. The gradient of an integer input will
       have a trivial vector-space dtype (float0). Default False.
+    with_logs: Optional, bool. Indicates whether to also return the dict of
+      backward-pass logs (as from ``jax.vjp(...)[1].with_logs``). Default False.
 
   Returns:
     A function with the same arguments as ``fun`` that evaluates both ``fun``
@@ -522,7 +514,9 @@ def value_and_grad(fun: Callable, argnums: int | Sequence[int] = 0,
     and type as the positional argument indicated by that integer. If argnums is
     a sequence of integers, the gradient is a tuple of values with the same
     shapes and types as the corresponding arguments. If ``has_aux`` is True
-    then a tuple of ((value, auxiliary_data), gradient) is returned.
+    then a tuple of ((value, auxiliary_data), gradient) is returned. If
+    ``with_logs`` is True then the gradient is replaced by a pair
+    (gradient, logs).
   """
   from jax._src.lax import lax as lax_internal  # pyrefly: ignore[missing-import]
 
@@ -553,10 +547,12 @@ def value_and_grad(fun: Callable, argnums: int | Sequence[int] = 0,
     ans, vjp_py, *maybe_aux = vjp(f_partial, *dyn_args, has_aux=has_aux)
     _check_scalar(ans)
     tree_map(partial(_check_output_dtype_grad, holomorphic), ans)
-    g = vjp_py(lax_internal._one_vjp(ans))
+    one = lax_internal._one_vjp(ans)
+    g, *maybe_logs = (vjp_py.with_logs(one) if with_logs  # pyrefly: ignore[missing-attribute]
+                      else (vjp_py(one),))
     g = g[0] if isinstance(argnums, int) else g
     ans_aux = (ans, *maybe_aux) if has_aux else ans
-    return ans_aux, g
+    return ans_aux, ((g, *maybe_logs) if with_logs else g)
 
   return value_and_grad_f
 
@@ -737,6 +733,8 @@ def jacfwd(fun: Callable, argnums: int | Sequence[int] = 0,
    [ 0.      16.      -2.     ]
    [ 1.6209   0.       0.84147]]
   """
+  from jax._src import hijax  # pyrefly: ignore[missing-module-attribute]
+
   check_callable(fun)
   argnums = _ensure_index(argnums)
 
@@ -750,18 +748,16 @@ def jacfwd(fun: Callable, argnums: int | Sequence[int] = 0,
     f_partial, dyn_args = argnums_partial2(fun, argnums, args, kwargs)
     tree_map(partial(_check_input_dtype_jacfwd, holomorphic), dyn_args)
     pushfwd: Callable = partial(_jvp, f_partial, dyn_args, has_aux=has_aux)
-    if has_aux:
-      y, jac, aux = vmap(pushfwd, out_axes=(None, -1, None))(_std_basis(dyn_args))
-    else:
-      y, jac = vmap(pushfwd, out_axes=(None, -1))(_std_basis(dyn_args))
-      aux = None
+    out_axes = (None, -1, None) if has_aux else (None, -1)
+    empty = not sum(map(np.size, tree_leaves(dyn_args)))
+    basis = tree_map(lambda x: x[None], dyn_args) if empty else _std_basis(dyn_args)
+    outs, axes = vmap(pushfwd, out_axes=hijax._infer_shared(out_axes))(basis)
+    y, jac, *aux = hijax._take_first_example(out_axes, axes, outs)
+    if empty: jac = tree_map(lambda t: t[..., :0], jac)
     tree_map(partial(_check_output_dtype_jacfwd, holomorphic), y)
     example_args = dyn_args[0] if isinstance(argnums, int) else dyn_args
     jac_tree = tree_map(partial(_jacfwd_unravel, example_args), y, jac)
-    if not has_aux:
-      return jac_tree
-    else:
-      return jac_tree, aux
+    return (jac_tree, *aux) if has_aux else jac_tree
 
   return jacfun
 
@@ -1155,6 +1151,21 @@ def vmap[F: Callable](
 
   See the :py:func:`jax.pmap` docstring for more examples involving collectives.
   """
+  return _vmap(fun, in_axes=in_axes, out_axes=out_axes, axis_name=axis_name,
+               axis_size=axis_size, spmd_axis_name=spmd_axis_name,
+               sum_match=sum_match)
+
+
+def _vmap[F: Callable](
+    fun: F,
+    in_axes: int | None | Sequence[Any] = 0,
+    out_axes: Any = 0,
+    axis_name: AxisName | None = None,
+    axis_size: int | None = None,
+    spmd_axis_name: AxisName | tuple[AxisName, ...] | None = None,
+    sum_match: bool = False,
+    transform_stack: bool = True,
+    ) -> F:
   check_callable(fun)
   docstr = ("Vectorized version of {fun}. Takes similar arguments as {fun} "
             "but with additional array axes over which {fun} is mapped.")
@@ -1165,6 +1176,8 @@ def vmap[F: Callable](
   axis_name = core.no_axis_name if axis_name is None else axis_name
   if spmd_axis_name is not None and not isinstance(spmd_axis_name, tuple):
     spmd_axis_name = (spmd_axis_name,)
+  init_spmd_axis_name = spmd_axis_name
+  del spmd_axis_name
 
   if isinstance(in_axes, list):
     # To be a tree prefix of the positional args tuple, in_axes can never be a
@@ -1191,7 +1204,6 @@ def vmap[F: Callable](
   @wraps(fun, docstr=docstr)
   @api_boundary
   def vmap_f(*args, **kwargs):
-    nonlocal spmd_axis_name
     if isinstance(in_axes, tuple) and len(in_axes) != len(args):
       msg = ("vmap in_axes must be an int, None, or a tuple of entries "
              "corresponding to the positional arguments passed to the "
@@ -1210,9 +1222,17 @@ def vmap[F: Callable](
     args_flat, in_tree  = tree_flatten((args, kwargs), is_leaf=batching.is_vmappable)
     dbg = debug_info("vmap", fun, args, kwargs)
     api_util.check_no_transformed_refs_args(lambda: dbg, args_flat)
-    f = lu.wrap_init(fun, debug_info=dbg)
-    flat_fun, out_tree = batching.flatten_fun_for_vmap(f, in_tree)
-    in_axes_flat = flatten_axes("vmap in_axes", in_tree, (in_axes, 0), kws=True)
+    out_tree_cell: list[PyTreeDef] = []
+    def flat_fun(*flat_args):
+      py_args, py_kwargs = tree_unflatten(in_tree, flat_args)
+      ans = fun(*py_args, **py_kwargs)
+      ans, out_tree = tree_flatten(ans, is_leaf=batching.is_vmappable)
+      out_tree_cell.append(out_tree)
+      return ans
+    def _flatten_axes(name, tree, axes, **kw):
+      try: return tuptree_flat(axes, tree, hijax._is_axis_spec)
+      except ValueError: return flatten_axes(name, tree, axes, **kw)
+    in_axes_flat = _flatten_axes("vmap in_axes", in_tree, (in_axes, 0), kws=True)
 
     if config.mutable_array_checks.value:
       avals = [None if d is None or batching.is_vmappable(x) else core.typeof(x)
@@ -1223,6 +1243,7 @@ def vmap[F: Callable](
         fun, in_tree, args_flat, in_axes_flat, "vmap", axis_size=axis_size)
     explicit_mesh_axis = _mapped_axis_spec(args_flat, in_axes_flat)
     _check_ema_unmapped_args(explicit_mesh_axis, args_flat, in_axes_flat)
+    spmd_axis_name = init_spmd_axis_name
     if spmd_axis_name is not None and explicit_mesh_axis is not None:
       if config.remove_size_one_mesh_axis_from_type.value:
         mesh = get_abstract_mesh()
@@ -1238,24 +1259,30 @@ def vmap[F: Callable](
     try:
       axis_data = batching.AxisData(axis_name, axis_size_, spmd_axis_name,
                                     explicit_mesh_axis)
+      def out_dim_dests():
+        out_tree, = out_tree_cell
+        return _flatten_axes("vmap out_axes", out_tree, out_axes)
       out_flat, inferred_out_axes = batching.batch(
-          flat_fun, axis_data, in_axes_flat,
-          lambda: flatten_axes("vmap out_axes", out_tree(), out_axes),
-          sum_match=sum_match
-      ).call_wrapped(*args_flat)
+          flat_fun, axis_data, in_axes_flat, out_dim_dests,
+          sum_match=sum_match, transform_stack=transform_stack
+      )(*args_flat)
     except batching.SpecMatchError as e:
-      out_axes_flat = flatten_axes("vmap out_axes", out_tree(), out_axes)
-      out_axes_full = tree_unflatten(out_tree(), out_axes_flat)
+      if not out_tree_cell:
+        raise
+      out_tree, = out_tree_cell
+      out_axes_flat = _flatten_axes("vmap out_axes", out_tree, out_axes)
+      out_axes_full = tree_unflatten(out_tree, out_axes_flat)
       pairs, _ = tree_flatten_with_path(out_axes_full, is_leaf=lambda x: x is None)
 
       path, _ = pairs[e.leaf_idx]
       raise ValueError(f'at vmap out_axes{keystr(path)}, got axis spec {e.dst} '
                        f'but output was batched on axis {e.src}') from None
+    out_tree, = out_tree_cell
     if any(d is batching.infer for d in tree_leaves(out_axes)):
-      return (tree_unflatten(out_tree(), out_flat),
-              tree_unflatten(out_tree(), inferred_out_axes))
+      return (tree_unflatten(out_tree, out_flat),
+              mirror_tree_map(lambda x: x, out_tree, inferred_out_axes))
     else:
-      return tree_unflatten(out_tree(), out_flat)
+      return tree_unflatten(out_tree, out_flat)
 
   return cast(F, vmap_f)
 
@@ -1463,12 +1490,12 @@ def _jvp(fun: Callable, primals, tangents, has_aux=False):
     if core.primal_dtype_to_tangent_dtype(_dtype(p)) != _dtype(t):
       raise TypeError("primal and tangent arguments to jax.jvp do not match; "
                       "dtypes must be equal, or in case of int/bool primal dtype "
-                      "the tangent dtype must be float0."
+                      "the tangent dtype must be float0. "
                       f"Got primal dtype {_dtype(p)} and so expected tangent dtype "
                       f"{core.primal_dtype_to_tangent_dtype(_dtype(p))}, but got "
                       f"tangent dtype {_dtype(t)} instead.")
     if np.shape(p) != np.shape(t):
-      raise ValueError("jvp called with different primal and tangent shapes;"
+      raise ValueError("jvp called with different primal and tangent shapes; "
                        f"Got primal shape {np.shape(p)} and tangent shape as {np.shape(t)}")
 
   out_primals, out_tangents, *aux = ad.jvp(fun, ps_ft, ts_ft, has_aux=has_aux)
@@ -1886,24 +1913,30 @@ def _mirror_tree_map(f, td, leaves):
 def _out_nzs(out_tree, out_zeros):
   return mirror_tree_map(lambda z: not z, out_tree, out_zeros)
 
-def tuptree_flags(prefix, treedef, name: str, full_name: str) -> list[bool]:
-  """Expand a flags prefix into per-leaf flags for `treedef`.
+def tuptree_flat(prefix, treedef, is_leaf, name: str = '',
+                 full_name: str = 'prefix', plural: str = 'values',
+                 singular: str = 'value') -> list[Any]:
+  """Expand a prefix into per-leaf values for `treedef`.
 
-  The prefix is a tree with bool leaves forming a tree prefix of `treedef` up
-  to container types: its containers are matched against those of `treedef`
-  only by their number of children (and keys, if both are dicts). So it may be
-  a pytree prefix of `treedef`, or a tuple-tree made of bools and tuples only,
-  or a tree produced by `mirror_tree_map`."""
-  ret: list[bool] = []
-  _tuptree_flags_rec(prefix, treedef, name, full_name, (), ret)
+  The prefix is a tree with leaves satisfying `is_leaf` forming a tree prefix of
+  `treedef` up to container types: its containers are matched against those of
+  `treedef` only by their number of children (and keys, if both are dicts). So
+  it may be a pytree prefix of `treedef`, or a tuple-tree made of leaves and
+  tuples only, or a tree produced by `mirror_tree_map`."""
+  ret: list[Any] = []
+  _tuptree_flat_rec(is_leaf, plural, singular, prefix, treedef, name, full_name, (), ret)
   return ret
+
+def tuptree_flags(prefix, treedef, name: str, full_name: str) -> list[bool]:
+  return tuptree_flat(prefix, treedef, lambda x: isinstance(x, bool),
+                      name, full_name, 'bools', 'bool')
 
 def _saveable_args_flags(saveable_args, treedef) -> list[bool]:
   return tuptree_flags(saveable_args, treedef, 'saveable_args',
                        'the saveable_args argument to jax.vjp')
 
-def _tuptree_flags_rec(prefix, td, name, full_name, path, ret):
-  if isinstance(prefix, bool):
+def _tuptree_flat_rec(is_leaf, plural, singular, prefix, td, name, full_name, path, ret):
+  if is_leaf(prefix):
     ret.extend([prefix] * td.num_leaves)
     return
   where = name + ''.join(f'[{i}]' for i in path)
@@ -1911,8 +1944,8 @@ def _tuptree_flags_rec(prefix, td, name, full_name, path, ret):
     children, _ = flatten_one_level(prefix)
   except ValueError:
     raise ValueError(
-        f"{full_name} must be a tree of bools, like a tuple-tree (made of "
-        f"bools and tuples only), but {where} is {prefix!r} of type "
+        f"{full_name} must be a tree of {plural}, like a tuple-tree (made of "
+        f"{plural} and tuples only), but {where} is {prefix!r} of type "
         f"{type(prefix).__name__}") from None
   children = list(children)
   if treedef_is_strict_leaf(td):
@@ -1920,7 +1953,7 @@ def _tuptree_flags_rec(prefix, td, name, full_name, path, ret):
         f"{full_name} must form a tree prefix of "
         f"the corresponding values (up to container types), but {where} is "
         "a container while the corresponding part of the values is a leaf; "
-        "use a single bool there instead")
+        f"use a single {singular} there instead")
   td_children = td.children()
   if len(children) != len(td_children):
     raise ValueError(
@@ -1936,7 +1969,7 @@ def _tuptree_flags_rec(prefix, td, name, full_name, path, ret):
         f"but {where} is a dict with keys {sorted(prefix)} while the "
         f"corresponding dict has keys {list(node_data[1])}")
   for i, (p, td_) in enumerate(zip(children, td_children)):
-    _tuptree_flags_rec(p, td_, name, full_name, (*path, i), ret)
+    _tuptree_flat_rec(is_leaf, plural, singular, p, td_, name, full_name, (*path, i), ret)
 
 def _is_ref(x):
   from jax._src.state.types import AbstractRef
@@ -2119,17 +2152,24 @@ def linear_transpose(fun: Callable, *primals, reduce_axes=()) -> Callable:
   if reduce_axes:
     raise NotImplementedError("reduce_axes argument to transpose is deprecated")
   del reduce_axes
+  return _linear_transpose(fun, *primals, instantiate=True)
+
+def _linear_transpose(fun: Callable, *primals, instantiate: bool) -> Callable:
   primals_flat, in_tree = tree_flatten(primals)
-  flat_fun, out_tree = flatten_fun_nokwargs(
-      lu.wrap_init(fun,
-                   debug_info=debug_info("linear_transpose", fun, primals, {})),
-      in_tree)
+  dbg = debug_info("linear_transpose", fun, primals, {})
+  def flat_fun(*args_flat):
+    ans = fun(*tree_unflatten(in_tree, args_flat))
+    ans_flat, out_tree = tree_flatten(ans, is_leaf=_is_zero)
+    out_zeros = [_is_zero(x) for x in ans_flat]
+    nz_flat = [x for x, z in zip(ans_flat, out_zeros) if not z]
+    return ft.flatten_list(nz_flat).with_aux((out_tree, out_zeros))
   in_avals = [shaped_abstractify(x) for x in primals_flat]
   in_dtypes = [a.dtype for a in in_avals if not a.is_high]
 
   in_pvals = map(pe.PartialVal.unknown, in_avals)
-  jaxpr, out_pvals, const = pe.trace_to_jaxpr_nounits(flat_fun, in_pvals,
-                                                      instantiate=True)
+  jaxpr, out_pvals_ft, const = pe.trace_to_jaxpr_nounits_2(
+      flat_fun, in_pvals, instantiate=True, debug_info=dbg)
+  out_pvals, (out_tree, out_zeros) = out_pvals_ft.unpack_aux()
   jaxpr, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars), True)
   out_avals, _ = unzip2(out_pvals)
   out_dtypes = [a.dtype for a in out_avals if not a.is_high]
@@ -2143,11 +2183,14 @@ def linear_transpose(fun: Callable, *primals, reduce_axes=()) -> Callable:
 
   @api_boundary
   def transposed_fun(const, out_cotangent):
-    out_cts, out_tree2 = tree_flatten(out_cotangent)
-    if out_tree() != out_tree2:
+    out_cts, out_tree2 = tree_flatten(out_cotangent, is_leaf=_is_zero)
+    if out_tree != out_tree2:
       raise TypeError("cotangent tree does not match function output, "
-                      f"expected {out_tree()} but got {out_tree2}")
-    if not all(map(core.typecheck, out_avals, out_cts)):
+                      f"expected {out_tree} but got {out_tree2}")
+    out_cts = [ct for ct, z in zip(out_cts, out_zeros) if not z]
+    if not all(_is_zero(ct) or core.typecheck(a, ct) or
+               core.typecheck(a.to_ct_aval(), ct)
+               for a, ct in zip(out_avals, out_cts)):
       raise TypeError("cotangent type does not match function output, "
                       f"expected {out_avals} but got {out_cts}")
     # float0 has only one value; represent it symbolically during transposition
@@ -2156,11 +2199,14 @@ def linear_transpose(fun: Callable, *primals, reduce_axes=()) -> Callable:
                else ct for a, ct in zip(out_avals, out_cts)]
     dummies = [ad.UndefinedPrimal(a.to_ct_aval()) for a in in_avals]
     in_cts = ad.backward_pass(jaxpr, True, const, dummies, out_cts)
-    in_cts = map(ad.instantiate_zeros, in_cts)
+    if instantiate:
+      in_cts = map(ad.instantiate_zeros, in_cts)
     return tree_unflatten(in_tree, in_cts)
 
   # Ensure that transposed_fun is a PyTree
   return Partial(transposed_fun, const)
+
+_is_zero = lambda x: isinstance(x, ad.Zero)
 
 
 @overload
@@ -2228,7 +2274,9 @@ def make_jaxpr(
 
   >>> import jax
   >>>
-  >>> def f(x): return jax.numpy.sin(jax.numpy.cos(x))
+  >>> def f(x):
+  ...   y = jax.numpy.cos(x)
+  ...   return jax.numpy.sin(y)
   >>> print(f(3.0))
   -0.83602
   >>> jax.make_jaxpr(f)(3.0)
@@ -2243,6 +2291,20 @@ def make_jaxpr(
       f:f32[] = neg e
       g:f32[] = mul f c
     in (g,) }
+
+  To relate the operations in a jaxpr to the Python code that generated them,
+  call ``pretty_print(source_info=True)`` on the returned jaxpr. This adds
+  comments with the best-effort source location of each operation: the filename,
+  line and column numbers, and function name. The locations depend on where
+  ``f`` is defined and are abbreviated with ``...`` below. Setting ``width``
+  keeps the operations on separate lines:
+
+  >>> jaxpr = jax.make_jaxpr(f)(3.0)
+  >>> print(jaxpr.pretty_print(source_info=True, width=40))  # doctest: +ELLIPSIS
+  { lambda ; a:f32[]. let
+      b:f32[] = cos a     # ... (f)
+      c:f32[] = sin b     # ... (f)
+    in (c,) }
   """
   try:
     hash(fun)
@@ -2292,7 +2354,7 @@ def _check_string_compatible_sharding(s):
   if isinstance(s, xc.Device) and s.device_kind == "cpu":
     return
   if (isinstance(s, Sharding)
-      and s._internal_device_list[0].device_kind == "cpu"):
+      and s._device_assignment[0].device_kind == "cpu"):
     return
   raise TypeError(
       "String arrays can only be sharded to CPU devices. Received"
@@ -2307,7 +2369,9 @@ def _check_sharding(aval, s):
         "`jax.device_put` only accepts `None`, `jax.sharding.Sharding`,"
         " `jax.Device`, `Format`, `jax.memory.Space` or a pytree of these"
         f" values. Received invalid value: {s}")
-  if isinstance(aval, core.ShapedArray) and aval.dtype == dtypes.string_dtype:
+  if isinstance(aval, core.ShapedArray) and dtypes.is_string_or_bytes_dtype(
+      aval.dtype
+  ):
     _check_string_compatible_sharding(s)
 
   if isinstance(s, Sharding):
@@ -2408,7 +2472,7 @@ def device_put(
 
     dst_avals = []
     for x_aval, d in zip(x_avals, device_flat):
-      if x_aval.is_high:
+      if x_aval.is_high and not isinstance(x_aval, core.ShapedArray):
         raise NotImplementedError(
             "jax.device_put does not yet support values of hijax type "
             f"{x_aval}. Instead, shard the value's components (e.g. before "
@@ -2847,11 +2911,7 @@ def copy_to_host_async(x):
   elif len(arrays) == 1:
     try_to_copy(arrays[0])
   else:
-    if jaxlib_extension_version >= 495 and ifrt_version >= 71:
-      _jax.batched_copy_to_host_async(arrays)
-    else:
-      for arr in arrays:
-        try_to_copy(arr)
+    _jax.batched_copy_to_host_async(arrays)
 
   return x
 

@@ -46,6 +46,7 @@ layout_tracing_mode = config_ext.Config[Any](
     LayoutMode.AUTO,
     include_in_jit_key=True,
     include_in_trace_context=True,
+    include_in_jaxpr_eqn_ctx=True,
 )
 
 def get_layout_mode():

@@ -127,7 +127,7 @@ def force_tpu_interpret_mode(params: InterpretParams = InterpretParams()):
 
   Args:
     params: an instance of :class:`InterpretParams`.  Any call to
-      :func:`jax.experimental.pallas.pallas_call` or
+      :func:`jax.pallas.pallas_call` or
       :func:`jax.experimental.pallas.core_map` that is traced under this context
       manager will be run with ``interpret=params``.  When ``params`` is not
       ``None``, this will cause those calls to run with TPU interpret mode.
@@ -198,7 +198,7 @@ def _initialize_shared_memory(
   with _shared_memory_init_lock:
     if _shared_memory is None:
       vector_clock_size = interpret_params.get_vector_clock_size(num_devices)
-      races = RaceDetectionState(num_cores=num_cores)
+      races = RaceDetectionState(on_race=interpret_params.on_race)
       dma_id_counter = interpret_utils.Counter(100)
       _shared_memory = memory.SharedMemory(
           num_devices=num_devices,
@@ -216,6 +216,7 @@ def _initialize_shared_memory(
               num_devices, action=_clear_shared_memory
           ),
           logging_mode=interpret_params.logging_mode,
+          exact_dma_clock_slots=interpret_params.exact_dma_clock_slots,
       )
   assert _shared_memory.num_cores == num_cores
   return token
@@ -245,7 +246,11 @@ def _barrier(token, device_id):
   del device_id
   shared_memory = _get_shared_memory()
   if shared_memory.num_devices > 1:
-    shared_memory.barrier.wait()
+    try:
+      shared_memory.barrier.wait()
+    except threading.BrokenBarrierError:
+      shared_memory.check_failed()
+      raise
   return token
 
 
@@ -349,9 +354,10 @@ def _get_padded_shape(
 
 
 def _get_with_padding(
-    x: np.ndarray, uninitialized_memory: Literal['nan', 'zero']
+    x: np.ndarray,
+    padded_shape: tuple[int, ...],
+    uninitialized_memory: Literal['nan', 'zero'],
 ) -> np.ndarray:
-  padded_shape = _get_padded_shape(x.shape, x.dtype)
   uninitialized_value = interpret_utils.get_uninitialized_value(
       x.dtype, uninitialized_memory
   )
@@ -367,6 +373,7 @@ def _allocate_buffer(
     local_core_id: Array | None,
     memory_space: Array,
     val: Array,
+    padded_shape: tuple[int, ...] | None = None,
     source_info: source_info_util.SourceInfo | None = None,
 ):
   """Allocates a memory buffer on the device with id `device_id` and core with id `local_core_id`.
@@ -378,15 +385,17 @@ def _allocate_buffer(
       will be allocated. If None, a buffer will be allocated on each cores on
       the device.
     memory_space: Singleton array indicating the memory space to allocate the
-      buffer in. If the corresponding memory space is "any" (i.e. HBM), at most
-      one buffer will be allocated and it will belong to (local) core id 0.
+      buffer in. If the corresponding memory space is "any" or "hbm", only one
+      buffer is allocated for the device (with `local_core_id` asserted to be
+      `None`) and it is keyed under local core ID 0.
     val: Array of values to initialize the allocated buffer with.
+    padded_shape: If not None, the shape to pad the buffer to.
     source_info: Information about the source code location of the allocation.
 
   Returns:
     Integer id for the allocated buffer.
   """
-  device_id: int = int(device_id)  # pyrefly: ignore[redefinition]
+  device_id: int = int(device_id)
   memory_space_str = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   value = np.array(val)
   del memory_space, val
@@ -394,12 +403,14 @@ def _allocate_buffer(
   shared_memory = _get_shared_memory()
 
   logical_shape = value.shape
-  if (
-      shared_memory.buffer_bounds == 'padded'
-      and memory_space_str != mosaic_core.MemorySpace.SMEM.value
-  ):
-    value = _get_with_padding(value, shared_memory.uninitialized_memory)
+  if padded_shape is not None:
+    value = _get_with_padding(
+        value, padded_shape, shared_memory.uninitialized_memory
+    )
 
+  assert memory_space_str != 'any'
+  if memory_space_str == 'hbm':
+    assert local_core_id is None
   if local_core_id is None:
     local_core_id_int = 0
     local_core_ids = tuple(range(shared_memory.num_cores_per_device))
@@ -411,44 +422,71 @@ def _allocate_buffer(
   local_core_id_to_buffer_id: dict[int, int] = {}
   for lci in local_core_ids:
     buffer_id = shared_memory.get_next_buffer_id((device_id, lci))
-    if memory_space_str in ['any', 'hbm']:
-      # If allocating in HBM, only actually allocate a buffer once. The first
-      # local core (i.e. thread) that gets here allocates the buffer, but the
-      # buffer is still keyed in the shared memory with core ID 0. However,
-      # since the buffer is shared across all cores, we initialize the buffer's
-      # `ref_count` with the number of cores per device. This ensures that the
-      # buffer is not deallocated until all cores have exited the scope of the
-      # allocation (e.g. have exited the body of a `run_scoped`).
+    local_core_id_to_buffer_id[lci] = buffer_id
+    if memory_space_str == 'hbm':
+      # If allocating in HBM (only possible at kernel entry), allocate a single
+      # device-wide buffer keyed under core ID 0. Each local core calls
+      # `get_next_buffer_id` so buffer IDs stay aligned across cores, while
+      # `allocate_buffer` is a no-op once the key exists.
       key = (memory_space_str, buffer_id, device_id, 0)
-      ref_count = shared_memory.num_cores_per_device
     else:
       key = (memory_space_str, buffer_id, device_id, lci)
-      ref_count = 1
       if len(local_core_id_to_buffer_id) > 0:
         # If we are allocating more than one buffer, we must make additional
         # copies of `val` so that each buffer is a distinct ndarray.
         value = value.copy()
 
-    shared_memory.allocate_buffer(
-        key,
-        ref_count=ref_count,
-        value=value,
-        logical_shape=logical_shape,
-        logging_info=interpret_utils.TPULoggingInfo(
-            device_id=device_id,
-            local_core_id=lci,
-            source_info=source_info,
-        ),
-    )
-    local_core_id_to_buffer_id[lci] = buffer_id
+    if lci == 0 or memory_space_str != 'hbm':
+      shared_memory.allocate_buffer(
+          key,
+          ref_count=1,
+          value=value,
+          logical_shape=logical_shape,
+          logging_info=interpret_utils.TPULoggingInfo(
+              device_id=device_id,
+              local_core_id=lci,
+              source_info=source_info,
+          ),
+      )
 
   # The buffer ids should always be kept in sync across all cores.
   assert all(
       buffer_id == local_core_id_to_buffer_id[local_core_id_int]
       for buffer_id in local_core_id_to_buffer_id.values()
   )
-  # TODO(jburnim): Raise an error if buffer_id is too big for int16.
-  return token, np.int16(local_core_id_to_buffer_id[local_core_id_int])
+  # TODO(jburnim): Raise an error if buffer_id is too big for int32.
+  return token, np.int32(local_core_id_to_buffer_id[local_core_id_int])
+
+
+def _call_allocate_buffer(
+    token,
+    device_id,
+    local_core_id,
+    memory_space,
+    val,
+    interpret_params: InterpretParams,
+    source_info: source_info_util.SourceInfo | None = None,
+):
+  """Stages out a call to `_allocate_buffer` for a buffer holding `val`."""
+  # The padded shape depends on the TPU that the tracing context targets (see
+  # `InterpretParams.buffer_bounds`), which the callback does not see.
+  padded_shape = None
+  if (
+      interpret_params.buffer_bounds == 'padded'
+      and memory_space is not mosaic_core.MemorySpace.SMEM
+  ):
+    padded_shape = _get_padded_shape(val.shape, np.dtype(val.dtype))
+  return callback.io_callback(
+      functools.partial(
+          _allocate_buffer, padded_shape=padded_shape, source_info=source_info
+      ),
+      (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int32)),
+      token,
+      device_id,
+      local_core_id,
+      TPU_MEMORY_SPACE_IDXS[memory_space],
+      val,
+  )
 
 
 def _local_core_id_or_zero_if_hbm(local_core_id: int, memory_space: str) -> int:
@@ -466,7 +504,7 @@ def _deallocate_buffer(
   memory_space = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   buffer_id = int(buffer_id)
 
-  local_core_id = _local_core_id_or_zero_if_hbm(local_core_id, memory_space)
+  assert memory_space not in ('any', 'hbm')
 
   shared_memory = _get_shared_memory()
   key = (memory_space, buffer_id, device_id, local_core_id)
@@ -507,8 +545,8 @@ def _allocate_semaphores(
   Returns:
     Array of semaphore ids.
   """
-  device_id: int = int(device_id)  # pyrefly: ignore[redefinition]
-  shape: tuple[int, ...] = tuple(map(int, shape))  # pyrefly: ignore[redefinition]
+  device_id: int = int(device_id)
+  shape: tuple[int, ...] = tuple(map(int, shape))
   num_semaphores = math.prod(shape)
 
   shared_memory = _get_shared_memory()
@@ -537,14 +575,10 @@ def _allocate_semaphores(
       for semaphore_id in global_core_id_to_semaphore_id.values()
   )
 
-  # NOTE: For now, we use a relatively uncommon datatype (int16) for
-  # semaphore (and buffer) IDs, so these values are more easily identifiable
-  # in kernels.
-  #
-  # TODO(jburnim): Raise an error if any IDs are too big for int16.
+  # TODO(jburnim): Raise an error if any IDs are too big for int32.
   semaphore_id = global_core_id_to_semaphore_id[global_core_id]
   return token, np.arange(
-      semaphore_id, semaphore_id + num_semaphores, dtype=np.int16
+      semaphore_id, semaphore_id + num_semaphores, dtype=np.int32
   ).reshape(shape)
 
 
@@ -580,7 +614,7 @@ def get_barrier_semaphore(token, device_id, collective_id):
   collective_id = int(collective_id)
   shared_memory = _get_shared_memory()
   shared_memory.guarantee_semaphore_with_fixed_id(collective_id)
-  return token, np.int16(collective_id)
+  return token, np.int32(collective_id)
 
 
 def _to_int(x: int | Array | None) -> int | None:
@@ -971,6 +1005,7 @@ class DMA:
           src_local_core_id=0,
           source_info=self.source_info,
       )
+      assert self.data_size > 0
 
       if self.detect_races:
         self.clock.inc(self.virtual_device_id)
@@ -1019,6 +1054,7 @@ class DMA:
           src_local_core_id=0,
           source_info=self.source_info,
       )
+      assert self.data_size > 0
 
       if self.detect_races:
         self.clock.inc(self.virtual_device_id)
@@ -1051,12 +1087,15 @@ def dma_start(
     src_memory_space,
     src_id,
     src_transforms,
+    src_shape,
     dst_memory_space,
     dst_id,
     dst_transforms,
+    dst_shape,
     dst_sem_id,
     src_sem_id,
     dst_device_id,
+    dst_local_core_id=None,
     source_info=None,
 ):
   shared_memory = _get_shared_memory()
@@ -1067,22 +1106,61 @@ def dma_start(
   )
   src_memory_space, src_id = int(src_memory_space), int(src_id)
   src_transforms = jax.tree.map(int, src_transforms)
+  src_shape = tuple(int(d) for d in src_shape)
   dst_memory_space, dst_id = int(dst_memory_space), int(dst_id)
   dst_transforms = jax.tree.map(int, dst_transforms)
+  dst_shape = tuple(int(d) for d in dst_shape)
+  if any(d < 0 for d in src_shape) or any(d < 0 for d in dst_shape):
+    raise ValueError(
+        f'DMA shape cannot have negative dimensions: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  if src_shape != dst_shape:
+    raise ValueError(
+        f'DMA source and destination shapes must match: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+
   dst_sem_id = int(dst_sem_id)
   src_sem_id = int(src_sem_id) if src_sem_id is not None else None
   if dst_device_id is not None:
     dst_device_id = int(dst_device_id)
   else:
     dst_device_id = device_id
+  if dst_local_core_id is not None:
+    dst_local_core_id = int(dst_local_core_id)
+  else:
+    dst_local_core_id = src_local_core_id  # Same core on destination device as on source.
+  if not (0 <= dst_device_id < shared_memory.num_devices):
+    raise ValueError(
+        f'DMA destination device_id={dst_device_id} out of range '
+        f'[0, {shared_memory.num_devices})'
+    )
+  if not (0 <= dst_local_core_id < shared_memory.num_cores_per_device):
+    raise ValueError(
+        f'DMA destination local_core_id={dst_local_core_id} out of range '
+        f'[0, {shared_memory.num_cores_per_device})'
+    )
   dst_global_core_id = shared_memory.get_global_core_id(
-      dst_device_id, src_local_core_id  # Same core on destination device as on source.
+      dst_device_id, dst_local_core_id
   )
 
   (src_sem, dst_sem), clock = shared_memory.get_semaphores_and_increment_clock(
       (src_sem_id, dst_sem_id), src_global_core_id
   )
   assert dst_sem is not None
+
+  if 0 in src_shape:
+    # For simplicity, we accept (and skip) all size-0 DMAs here, which differs
+    # slightly from `get`, `store`, and `swap`, where we raise on a size-0 range
+    # that contains OOB integer indices -- like `jnp.zeros((5, 2))[0:0, 7]`.
+    # (So we don't have to fetch the buffer here or potentially recompute
+    # the padding.)
+    #
+    # NOTE: On a real TPU, a 0-byte DMA targeting a REGULAR semaphore
+    # (count_dones=True) still increments the semaphore by 1. Interpret mode
+    # currently models only DMAs that use DMA semahpores.
+    return token
 
   assert dma_id_counter is not None
   id = dma_id_counter.get_next()
@@ -1095,13 +1173,13 @@ def dma_start(
       src_id,
       src_transforms,
       dst_device_id,
-      src_local_core_id,  # Same core on destination device as on source.
+      dst_local_core_id,
       dst_memory_space,
       dst_id,
       dst_transforms,
       src_sem,
       dst_sem,
-      virtual_device_id = shared_memory.get_random_virtual_device_id(),
+      virtual_device_id = shared_memory.get_dma_virtual_device_id(),
       clock=clock,  # pyrefly: ignore[bad-argument-type]
       source_info=source_info,
   )
@@ -1138,13 +1216,34 @@ def dma_start(
 
 
 @fail_on_exception
-def dma_wait(token, device_id, local_core_id, sem_id, size, source_info=None):
+def dma_wait(
+    token,
+    device_id,
+    local_core_id,
+    sem_id,
+    src_shape,
+    dst_shape,
+    read_dtype_itemsize,
+    source_info=None,
+):
   shared_memory = _get_shared_memory()
 
   device_id = int(device_id)
   local_core_id = int(local_core_id)
   sem_id = int(sem_id)
-  size = int(size)
+  src_shape = tuple(int(d) for d in src_shape)
+  dst_shape = tuple(int(d) for d in dst_shape)
+  if any(d < 0 for d in src_shape) or any(d < 0 for d in dst_shape):
+    raise ValueError(
+        f'DMA shape cannot have negative dimensions: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  if src_shape != dst_shape:
+    raise ValueError(
+        f'DMA source and destination shapes must match: '
+        f'src_shape={src_shape}, dst_shape={dst_shape}'
+    )
+  size = math.prod(src_shape) * int(read_dtype_itemsize)
 
   global_core_id = shared_memory.get_global_core_id(device_id, local_core_id)
 
@@ -1289,13 +1388,19 @@ class InterpretContext:
   mesh: pallas_core.Mesh | None
   axis_sizes: dict[str, int]
   axis_indices: dict[jax_core.AxisName, int | Array]
-  device_id: int
+  device_id: Any
   local_core_id: int
   mosaic_params: mosaic_core.CompilerParams
   interpret_params: InterpretParams
 
   def replace(self, **changes) -> 'InterpretContext':
     return dataclasses.replace(self, **changes)
+
+  @property
+  def core_axis_names(self) -> tuple[jax_core.AxisName, ...]:
+    if self.mesh is not None:
+      return tuple(self.mesh.shape.keys())
+    return ()
 
 
 def _interpret_jaxpr(
@@ -1341,7 +1446,7 @@ def _interpret_jaxpr(
           out = out[0]
 
       elif prim is primitives.load_p:
-        (ref, transforms, mask, _) = jax.tree.unflatten(
+        (ref, transforms, mask) = jax.tree.unflatten(
             eqn.params['args_tree'], deferred_invals())
         if mask is not None:
           raise NotImplementedError('masked load_p')
@@ -1388,6 +1493,15 @@ def _interpret_jaxpr(
 
       elif prim is mosaic_primitives.prng_seed_p:
         # TODO(jburnim): Implement this properly?
+        out = []
+
+      elif prim is mosaic_primitives.trace_value_p:
+        # The value only annotates the xprof trace, which interpret mode does
+        # not produce.
+        out = []
+
+      elif prim is mosaic_primitives.touch_p:
+        # Scheduling barriers have no runtime effect in interpret mode.
         out = []
 
       elif prim is mosaic_primitives.prng_random_bits_p:
@@ -1476,7 +1590,7 @@ def _interpret_jaxpr(
             token, alloc = callback.io_callback(
                 _allocate_semaphores,
                 (TOKEN_SHAPE_DTYPE,
-                 jax.ShapeDtypeStruct(v.aval.shape, jnp.int16)),
+                 jax.ShapeDtypeStruct(v.aval.shape, jnp.int32)),
                 token,
                 ctx.device_id,
                 ctx.local_core_id,
@@ -1484,26 +1598,21 @@ def _interpret_jaxpr(
             )
             allocs.append(alloc)
           else:
-            if not ctx.interpret_params.allow_hbm_allocation_in_run_scoped:
-              memory_space = _get_memory_space_and_raise_if_hbm(
+            memory_space = _get_memory_space_and_raise_if_hbm(
                 v.aval, 'run_scoped_p', "Cannot allocate HBM in `run_scoped`."
-              )
-            else:
-              memory_space = _forward_any_to_hbm(v.aval.memory_space)
-            token, alloc = callback.io_callback(
-                functools.partial(
-                    _allocate_buffer, source_info=eqn.source_info
-                ),
-                (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+            )
+            token, alloc = _call_allocate_buffer(
                 token,
                 ctx.device_id,
                 ctx.local_core_id,
-                TPU_MEMORY_SPACE_IDXS[memory_space],
+                memory_space,
                 interpret_utils.get_uninitialized_array(
                     v.aval.shape,
                     v.aval.dtype,
                     ctx.interpret_params.uninitialized_memory,
                 ),
+                ctx.interpret_params,
+                source_info=eqn.source_info,
             )
             allocs.append(alloc)
 
@@ -1529,10 +1638,7 @@ def _interpret_jaxpr(
                 token,
                 ctx.device_id,
                 ctx.local_core_id,
-                # An exception would have been raised before `_allocate_buffer`
-                # above if `memory_space` were HBM (i.e. either `pltpu.HBM` or
-                # `pl.ANY`) and if this was disallowed by `interpret_params`.
-                TPU_MEMORY_SPACE_IDXS[_forward_any_to_hbm(v.aval.memory_space)],
+                TPU_MEMORY_SPACE_IDXS[v.aval.memory_space],
                 a,
             )
 
@@ -1603,20 +1709,8 @@ def _interpret_jaxpr(
         all_args = eqn.params['in_tree'].unflatten(invals)
         ps, body_consts, refs = all_args
         ps_flat, _ = tree_util.tree_flatten(ps)
-        if eqn.params.get('_explicit_indices', False):
-          body_invals = (*body_consts, *ps_flat, *refs)
-        else:
-          body_invals = (*body_consts, *refs)
-        cur_env = pallas_core.current_grid_env() or ()
-        body_grid_env = tuple(
-            pallas_core.GridAxis(
-                idx,
-                cur_env[i].size if i < len(cur_env) else 0,
-            )
-            for i, idx in enumerate(ps.index)
-        ) + tuple(cur_env[len(ps.index) :])
-        with pallas_core.grid_env(body_grid_env):
-          token, _ = _interpret(eqn.params['jaxpr'], *body_invals, token=token)
+        body_invals = (*body_consts, *ps_flat, *refs)
+        token, _ = _interpret(eqn.params['jaxpr'], *body_invals, token=token)
         out = []
 
       elif prim is mosaic_primitives.dma_start_p:
@@ -1631,14 +1725,35 @@ def _interpret_jaxpr(
         src_sem, src_sem_transforms = mosaic_primitives._get_ref_and_transforms(
             src_sem
         )
-        target_device_id = interpret_utils._device_id_to_logical(
-            target_device_id, eqn.params['device_id_type'], ctx.axis_sizes,
-            ctx.axis_indices)
+        target_device_id, target_core_index = (
+            interpret_utils._device_id_to_logical(
+                target_device_id,
+                eqn.params['device_id_type'],
+                ctx.axis_sizes,
+                ctx.axis_indices,
+                core_axis_names=ctx.core_axis_names,
+            )
+        )
         orig_src_ref, orig_dst_ref, *_ = jax.tree.unflatten(
             eqn.params['tree'], eqn.invars
         )
+        orig_src_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_src_ref
+        )
+        orig_dst_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_dst_ref
+        )
+        src_ref_aval = state.transform_type(src_transforms, orig_src_var.aval)
+        dst_ref_aval = state.transform_type(dst_transforms, orig_dst_var.aval)
+        assert isinstance(src_ref_aval, state.AbstractRef)
+        assert isinstance(dst_ref_aval, state.AbstractRef)
+        if src_ref_aval.dtype != dst_ref_aval.dtype:
+          raise ValueError(
+              f'DMA source and destination dtypes must match: '
+              f'src_dtype={src_ref_aval.dtype}, dst_dtype={dst_ref_aval.dtype}'
+          )
         src_memory_space = _forward_any_to_hbm(
-            getattr(orig_src_ref.aval, 'memory_space', None)
+            getattr(orig_src_var.aval, 'memory_space', None)
         )
         if src_memory_space is None:
           # This is brittle. There are examples where a ref with memory_space
@@ -1660,7 +1775,7 @@ def _interpret_jaxpr(
           # `dma_start` callback below.
           src_memory_space = mosaic_core.MemorySpace.HBM
         dst_memory_space = _forward_any_to_hbm(
-            getattr(orig_dst_ref.aval, 'memory_space', None)
+            getattr(orig_dst_var.aval, 'memory_space', None)
         )
         if dst_memory_space is None:
           # TODO(nrink): See comment for `src_memory_space` above.
@@ -1674,27 +1789,45 @@ def _interpret_jaxpr(
             TPU_MEMORY_SPACE_IDXS[src_memory_space],
             src,
             src_transforms,
+            tuple(src_ref_aval.shape),
             TPU_MEMORY_SPACE_IDXS[dst_memory_space],
             dst,
             dst_transforms,
+            tuple(dst_ref_aval.shape),
             state_discharge.transform_array(dst_sem, dst_sem_transforms),
             state_discharge.transform_array(src_sem, src_sem_transforms),
             target_device_id,
+            target_core_index,
         )
         out = []
 
       elif prim is mosaic_primitives.dma_wait_p:
-        src, _, dst_sem, _, _ = jax.tree.unflatten(
+        src, dst, dst_sem, _, _ = jax.tree.unflatten(
             eqn.params['tree'], deferred_invals()
         )
         _, src_transforms = mosaic_primitives._get_ref_and_transforms(src)
+        _, dst_transforms = mosaic_primitives._get_ref_and_transforms(dst)
         dst_sem, dst_sem_transforms = mosaic_primitives._get_ref_and_transforms(
             dst_sem
         )
-        src_ref_aval = state.transform_type(src_transforms, eqn.invars[0].aval)
+        orig_src_ref, orig_dst_ref, *_ = jax.tree.unflatten(
+            eqn.params['tree'], eqn.invars
+        )
+        orig_src_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_src_ref
+        )
+        orig_dst_var, _ = mosaic_primitives._get_ref_and_transforms(
+            orig_dst_ref
+        )
+        src_ref_aval = state.transform_type(src_transforms, orig_src_var.aval)
+        dst_ref_aval = state.transform_type(dst_transforms, orig_dst_var.aval)
         assert isinstance(src_ref_aval, state.AbstractRef)
-        read_shape = src_ref_aval.shape
-        read_dtype = src_ref_aval.dtype
+        assert isinstance(dst_ref_aval, state.AbstractRef)
+        if src_ref_aval.dtype != dst_ref_aval.dtype:
+          raise ValueError(
+              f'DMA source and destination dtypes must match: '
+              f'src_dtype={src_ref_aval.dtype}, dst_dtype={dst_ref_aval.dtype}'
+          )
         token = callback.io_callback(
             functools.partial(dma_wait, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
@@ -1702,15 +1835,20 @@ def _interpret_jaxpr(
             ctx.device_id,
             ctx.local_core_id,
             state_discharge.transform_array(dst_sem, dst_sem_transforms),
-            math.prod(read_shape) * read_dtype.itemsize,
+            tuple(src_ref_aval.shape),
+            tuple(dst_ref_aval.shape),
+            src_ref_aval.dtype.itemsize,
         )
         out = []
 
       elif prim is mosaic_primitives.get_barrier_semaphore_p:
-        # TODO(rdyro): Support barrier semaphore tags in interpret mode.
+        if ctx.mosaic_params.collective_id is None:
+          raise ValueError(
+              'collective_id has to be specified when using a custom barrier.'
+          )
         token, out = callback.io_callback(
             get_barrier_semaphore,
-            (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+            (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int32)),
             token,
             ctx.device_id,
             ctx.mosaic_params.collective_id,
@@ -1719,9 +1857,21 @@ def _interpret_jaxpr(
       elif prim is primitives.semaphore_signal_p:
         sem, sem_transforms, inc, target_device_id, core_index = (
             jax.tree.unflatten(eqn.params['args_tree'], deferred_invals()))
-        target_device_id = interpret_utils._device_id_to_logical(
-            target_device_id, eqn.params['device_id_type'], ctx.axis_sizes,
-            ctx.axis_indices)
+        target_device_id, dict_core_index = (
+            interpret_utils._device_id_to_logical(
+                target_device_id,
+                eqn.params['device_id_type'],
+                ctx.axis_sizes,
+                ctx.axis_indices,
+                core_axis_names=ctx.core_axis_names,
+            )
+        )
+        if dict_core_index is not None:
+          if core_index is not None:
+            raise ValueError(
+                'Cannot specify both core_index and a core axis in device_id.'
+            )
+          core_index = dict_core_index
         token = callback.io_callback(
             functools.partial(semaphore_signal, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
@@ -1736,9 +1886,9 @@ def _interpret_jaxpr(
         out = []
 
       elif prim is primitives.semaphore_wait_p:
-        sem, sem_transforms, value, decrement = (
+        sem, sem_transforms, value = (
             jax.tree.unflatten(eqn.params['args_tree'], deferred_invals()))
-        if not decrement:
+        if not eqn.params['decrement']:
           raise NotImplementedError('Non-decrementing wait is not supported.')
         token = callback.io_callback(
             semaphore_wait,
@@ -1942,6 +2092,57 @@ def _get_grid_point(
 TOKEN_SHAPE_DTYPE = jax.ShapeDtypeStruct((), jnp.int32)
 
 
+def _has_remote_communication(jaxpr: jax_core.Jaxpr) -> bool | None:
+  """Returns whether a kernel starts a DMA to, or signals, a device.
+
+  Returns `None` if no known remote communication op is found, but the jaxpr
+  contains a custom primitive registered via `register_tpu_interpret_impl`
+  whose body is only traced at interpret time.
+  """
+  # TODO(jburnim): Currently any non-None `device_id` is treated as remote
+  # communication. This matches TPU lowering for all kernels interpret mode
+  # currently runs: in `pl.kernel` / `mpmd_map` inside `shard_map`,
+  # `UnpipelinedLoweringContext` always sets `jax_mesh_context`, so even a
+  # core-only `device_id={'core': ...}` fills in self-device indices and lowers
+  # with `has_communication=True`.
+  #
+  # In `pl.pallas_call` (`mesh is None`), however, `MosaicGridMapping` sets
+  # `jax_mesh_context = None` when `jaxpr` and its `index_map`s have no
+  # non-grid `NamedAxisEffect` and no `CommsEffect`, causing a core-only
+  # `device_id` dict to lower with `device_id=None` (`has_communication=False`,
+  # no global entry barrier). Today interpret mode rejects grid/core axes in
+  # `device_id` for `pl.pallas_call` (`InterpretContext.core_axis_names` only
+  # checks `self.mesh`). If interpret mode later supports parallel `grid_names`
+  # as core axes in `pl.pallas_call` (or if TPU lowering changes for core-only
+  # `device_id` dicts), update this check: matching current `pl.pallas_call`
+  # lowering requires mirroring `MosaicGridMapping.has_communication` over
+  # `jaxpr.effects` and `grid_mapping.block_mappings[*].index_map_jaxpr` (not
+  # just inspecting `device_id` keys, since any unrelated non-grid
+  # `NamedAxisEffect` still triggers `has_communication=True` on TPU).
+  has_unknown = False
+  for eqn in jaxpr.eqns:
+    if eqn.primitive in _interpret_impls:
+      has_unknown = True
+      continue
+    if eqn.primitive is mosaic_primitives.dma_start_p:
+      *_, device_id = jax.tree.unflatten(eqn.params['tree'], eqn.invars)
+    elif eqn.primitive is primitives.semaphore_signal_p:
+      _, _, _, device_id, _ = jax.tree.unflatten(
+          eqn.params['args_tree'], eqn.invars
+      )
+    else:
+      continue
+    if device_id is not None:
+      return True
+  for subjaxpr in jax_core.subjaxprs(jaxpr):
+    sub = _has_remote_communication(subjaxpr)
+    if sub is True:
+      return True
+    if sub is None:
+      has_unknown = True
+  return None if has_unknown else False
+
+
 def interpret_pallas_call(
     *args,
     jaxpr: jax_core.Jaxpr,
@@ -1965,6 +2166,21 @@ def interpret_pallas_call(
     assert isinstance(compiler_params, mosaic_core.CompilerParams)
     mosaic_params = compiler_params
   del compiler_params
+
+  barrier_tag = mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr)
+  if barrier_tag is not None:
+    if (
+        mosaic_params.collective_id is not None
+        and config.jax_pallas_auto_assign_collective_ids.value != 'override'
+    ):
+      raise ValueError(
+          'Conflicting collective_id specified: CompilerParams has'
+          f' {mosaic_params.collective_id!r} but get_barrier_semaphore has'
+          f' {barrier_tag!r}. Specify only one.'
+      )
+    # TODO(jburnim): Map distinct tags to distinct negative collective_ids
+    # when we support interpreting multiple kernels together.
+    mosaic_params = mosaic_params.replace(collective_id=-1)
 
   if isinstance(mesh, mosaic_core.TensorCoreMesh):
     # As a convenience for users, if we are interpreting a pl.core_map over a
@@ -2044,14 +2260,13 @@ def interpret_pallas_call(
   for i, var in enumerate(
       jaxpr.invars[grid_mapping.num_index_operands:][:grid_mapping.num_inputs]):
     assert var.aval.dtype == input_args[i].dtype  # pyrefly: ignore[missing-attribute]
-    token, buffer_id = callback.io_callback(
-        _allocate_buffer,
-        (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+    token, buffer_id = _call_allocate_buffer(
         token,
         device_id,
         None,  # local_core_id
-        TPU_MEMORY_SPACE_IDXS[mosaic_core.MemorySpace.HBM],
+        mosaic_core.MemorySpace.HBM,
         input_args[i],
+        interpret_params,
     )
     input_buffer_ids.append(buffer_id)
 
@@ -2078,14 +2293,13 @@ def interpret_pallas_call(
       padded_val = interpret_utils.pad_to_block_dimension(
           out_val, output_block_shapes[i], interpret_params.uninitialized_memory
       )
-      token, buf_id = callback.io_callback(
-          _allocate_buffer,
-          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+      token, buf_id = _call_allocate_buffer(
           token,
           device_id,
           None,  # local_core_id
-          TPU_MEMORY_SPACE_IDXS[mosaic_core.MemorySpace.HBM],
+          mosaic_core.MemorySpace.HBM,
           padded_val,
+          interpret_params,
       )
       output_buffer_ids.append(buf_id)
       output_buffer_shapes.append(padded_val.shape)
@@ -2097,14 +2311,13 @@ def interpret_pallas_call(
   for var, val in zip(jaxpr.invars[grid_mapping.slice_index_ops], scalars):
     assert var.aval.shape == val.shape
     assert var.aval.dtype == val.dtype
-    token, buf_id = callback.io_callback(
-        _allocate_buffer,
-        (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+    token, buf_id = _call_allocate_buffer(
         token,
         device_id,
         None,  # local_core_id,
-        TPU_MEMORY_SPACE_IDXS[mosaic_core.MemorySpace.SMEM],
+        mosaic_core.MemorySpace.SMEM,
         val,
+        interpret_params,
     )
     scalar_buffer_ids.append(buf_id)
 
@@ -2116,13 +2329,13 @@ def interpret_pallas_call(
     aval = var.aval
     if is_input or is_output:
       memory_space = _forward_any_to_hbm(
-          grid_mapping.block_mappings[i].transformed_block_aval.memory_space)
+          grid_mapping.block_mappings[i].block_aval.memory_space)
     else:
       memory_space = _forward_any_to_hbm(aval.memory_space)  # pyrefly: ignore[missing-attribute]
     if memory_space is _SEMAPHORE:
       token, sem_id = callback.io_callback(
           _allocate_semaphores,
-          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct(aval.shape, jnp.int16)),  # pyrefly: ignore[missing-attribute]
+          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct(aval.shape, jnp.int32)),  # pyrefly: ignore[missing-attribute]
           token,
           device_id,
           None,  # local_core_id
@@ -2137,29 +2350,42 @@ def interpret_pallas_call(
       # is trivial.
       assert is_input ^ is_output
       if is_input:
-        kernel_buffer_ids.append(input_buffer_ids[i])
+        if not isinstance(var.aval, state.AbstractRef):
+          kernel_buffer_ids.append(input_args[i])
+        else:
+          kernel_buffer_ids.append(input_buffer_ids[i])
       if is_output:
         kernel_buffer_ids.append(output_buffer_ids[output_idx])
     else:
-      token, buf_id = callback.io_callback(
-          _allocate_buffer,
-          (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
+      token, buf_id = _call_allocate_buffer(
           token,
           device_id,
           None,  # local_core_id,
-          TPU_MEMORY_SPACE_IDXS[memory_space],
+          memory_space,
           interpret_utils.get_uninitialized_array(
               var.aval.shape,  # pyrefly: ignore[missing-attribute]
               var.aval.dtype,  # pyrefly: ignore[missing-attribute]
               interpret_params.uninitialized_memory,
           ),
+          interpret_params,
       )
       kernel_buffer_ids.append(buf_id)
 
-  if mosaic_params.collective_id is None:
-    # The kernel doesn't specify its own barrier semaphore, so we do a global
-    # barrier before running the first iteration of the kernel.
-    token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
+  if (
+      mosaic_params.collective_id is None
+      and not mosaic_params.skip_device_barrier
+  ):
+    has_remote_comm = _has_remote_communication(jaxpr)
+    if has_remote_comm is None and math.prod(axis_sizes.values(), start=1) > 1:
+      raise NotImplementedError(
+          'Cannot determine whether a primitive registered with'
+          ' `register_tpu_interpret_impl` communicates across devices; set'
+          ' `collective_id` or `skip_device_barrier=True`.'
+      )
+    if has_remote_comm:
+      # The kernel doesn't specify its own barrier semaphore, so we do a global
+      # barrier before running the first iteration of the kernel.
+      token = callback.io_callback(_barrier, TOKEN_SHAPE_DTYPE, token, device_id)
 
   _, input_ids, kernel_output_ids, _  = split_list(
       kernel_buffer_ids,
@@ -2167,7 +2393,7 @@ def interpret_pallas_call(
   input_vars, output_vars = split_list(
       jaxpr.invars[grid_mapping.slice_block_ops], [num_inputs])
   input_var_memory_spaces, output_var_memory_spaces = split_list(
-      [_forward_any_to_hbm(bm.transformed_block_aval.memory_space)
+      [_forward_any_to_hbm(bm.block_aval.memory_space)
        for bm in grid_mapping.block_mappings],
       [num_inputs])
   if grid:
@@ -2369,6 +2595,8 @@ def interpret_pallas_call(
           return token
 
         for j, var in enumerate(input_vars):
+          if not isinstance(var.aval, state.AbstractRef):
+            continue
           if input_var_memory_spaces[j] is _HBM:
             if var.aval.shape != block_shapes[j]:
               raise ValueError(
@@ -2567,9 +2795,10 @@ def interpret_pallas_call(
         TPU_MEMORY_SPACE_IDXS[mosaic_core.MemorySpace.HBM],
         output_buffer_id,
         (
-            indexing.NDIndexer.from_indices_shape(
-                tuple(indexing.ds(0, s) for s in val.shape),
-                output_buffer_shape,
+            indexing.NDIndexer(
+                indices=tuple(indexing.ds(0, s) for s in val.shape),
+                shape=output_buffer_shape,
+                int_indexer_shape=(),
             ),
         ),
     )

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <Python.h>
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -28,7 +29,6 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/casts.h"
 #include "absl/base/const_init.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
@@ -49,6 +49,8 @@ limitations under the License.
 #include "nanobind/stl/variant.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/call_location.h"
+#include "jaxlib/donation_recovery.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/free_threading.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/nb_class_ptr.h"
@@ -118,8 +120,14 @@ namespace jax {
 
 // PyToken
 
-absl::Status PyToken::Await() {
+PyToken::PyToken(xla::Future<> future) : future_(std::move(future)) {
   CHECK(future_.IsValid());
+}
+
+absl::Status PyToken::Await() const {
+  if (!future_.IsValid()) {
+    return absl::OkStatus();
+  }
   absl::Status status;
   {
     nb::gil_scoped_release gil_release;
@@ -136,35 +144,7 @@ absl::Status PyToken::Await() {
 void PyToken::Register(nb::module_& m) {
   nb::class_<PyToken> token(m, "Token");
   token.def("block_until_ready",
-            [](PyToken& self) { xla::ThrowIfError(self.Await()); });
-}
-
-// PyShardedToken
-
-absl::Status PyShardedToken::Await() {
-  absl::Status status = absl::OkStatus();
-  {
-    nb::gil_scoped_release gil_release;
-    for (auto& future : futures_) {
-      auto s = future.Await();
-      if (!s.ok()) status = std::move(s);
-    }
-  }
-  // `status` combines the statuses originating from
-  // `ifrt::ExecuteResult::status`, which can reference an asynchronously
-  // propagated `ifrt::UserContext` representing the context of an error. We
-  // expand this future result right before returning it to Python (outside of
-  // `nb::gil_scoped_release`) so that any attached user context is appended to
-  // the status message.
-  return xla::ifrt::ExpandUserContexts(std::move(status));
-}
-
-void PyShardedToken::Register(nb::module_& m) {
-  nb::class_<PyShardedToken> sharded_token(m, "ShardedToken");
-  sharded_token.def("block_until_ready", [](PyShardedToken& self) {
-    xla::ThrowIfError(self.Await());
-  });
-  sharded_token.def("get_token", &PyShardedToken::GetPyToken);
+            [](const PyToken& self) { xla::ThrowIfError(self.Await()); });
 }
 
 // PyExecuteResults
@@ -199,12 +179,11 @@ void PopulateExecuteShardedResults(const nb_class_ptr<PyClient>& client,
 
 PyExecuteResults::PyExecuteResults(const nb_class_ptr<PyClient>& client,
                                    std::vector<ifrt::ArrayRef> ifrt_arrays,
-                                   int num_computations, PyShardedToken token,
+                                   int num_computations,
                                    xla::Future<> result_status)
     : client_(client),
       ifrt_arrays_(std::move(ifrt_arrays)),
       num_computations_(num_computations),
-      token_(std::move(token)),
       result_status_(std::move(result_status)) {}
 
 void PyExecuteResults::CheckNotDisassembled() const {
@@ -219,12 +198,12 @@ std::vector<ifrt::ArrayRef> PyExecuteResults::Consume() {
   return std::move(ifrt_arrays_);
 }
 
-PyShardedToken PyExecuteResults::ConsumeToken() {
+PyToken PyExecuteResults::ConsumeToken() {
   if (token_consumed_) {
     throw nb::value_error("ExecuteResults token already consumed.");
   }
   token_consumed_ = true;
-  return std::move(token_);
+  return result_status_.IsValid() ? PyToken(result_status_) : PyToken();
 }
 
 std::vector<std::vector<PyArray>>
@@ -307,17 +286,14 @@ std::vector<nb::object> PyExecuteResults::ConsumeWithHandlers(
               ifrt::ArrayCopySemantics::kReuseInput,
               ifrt::SingleDeviceShardSemantics::kAddressableShards);
       ABSL_CHECK_OK(disassembled_arrays.status());
-      nb::list bufs =
-          nb::steal<nb::list>(PyList_New(disassembled_arrays->size()));
-      int i = 0;
+      nb::list_builder bufs(disassembled_arrays->size());
       for (auto& disassembled_array : *disassembled_arrays) {
         nb::object array = PyArray::MakeFromSingleDeviceArray(
             client_, std::move(disassembled_array), false, true,
             result_status_.IsValid() ? result_status_ : xla::Future<>());
-        PyList_SET_ITEM(bufs.ptr(), i, array.release().ptr());
-        ++i;
+        bufs.put(std::move(array));
       }
-      outputs.push_back(std::get<nb::object>(handler)(std::move(bufs)));
+      outputs.push_back(std::get<nb::object>(handler)(bufs.commit()));
     }
   }
   return outputs;
@@ -416,7 +392,6 @@ PyLoadedExecutable::~PyLoadedExecutable() {
 
 std::vector<nb_class_ptr<PyDevice>> PyLoadedExecutable::AddressableDevices()
     const {
-#if JAX_IFRT_VERSION_NUMBER >= 73
   std::optional<ifrt::DeviceListRef> device_list =
       ifrt_loaded_executable_->devices();
   if (!device_list.has_value()) {
@@ -430,14 +405,6 @@ std::vector<nb_class_ptr<PyDevice>> PyLoadedExecutable::AddressableDevices()
     devices.push_back(client_->GetPyDevice(device));
   }
   return devices;
-#else
-  std::vector<nb_class_ptr<PyDevice>> devices;
-  devices.reserve(ifrt_loaded_executable_->addressable_devices().size());
-  for (ifrt::Device* device : ifrt_loaded_executable_->addressable_devices()) {
-    devices.push_back(client_->GetPyDevice(device));
-  }
-  return devices;
-#endif
 }
 
 namespace {
@@ -445,18 +412,22 @@ namespace {
 absl::StatusOr<PyExecuteResults> ExecuteShardedOnLocalDevicesInternal(
     const ifrt::ExecuteOptions& options, const nb_class_ptr<PyClient>& client,
     ifrt::LoadedExecutable* ifrt_loaded_executable,
-    absl::Span<const PyArray> args,
-    std::optional<std::vector<xla::Future<>>>& returned_futures) {
+    absl::Span<const PyArray> args) {
   std::vector<ifrt::ArrayRef> output_arrays;
-#if JAX_IFRT_VERSION_NUMBER >= 73
   std::optional<ifrt::DeviceListRef> devices =
       ifrt_loaded_executable->devices();
   int num_computations =
       devices.has_value() ? (*devices)->AddressableDeviceList()->size() : 0;
-#else
-  int num_computations = ifrt_loaded_executable->addressable_devices().size();
-#endif
   xla::Future<> result_status;
+  DonationRecoveryScope* recovery_scope = DonationRecoveryScope::Current();
+  if (recovery_scope != nullptr && recovery_scope->has_executed()) {
+    throw nb::value_error(
+        "A DonationRecovery scope can only wrap at most one JIT execution.");
+  }
+  ifrt::LoadedExecutable::ExecuteResult result;
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 91
+  std::vector<const ifrt::Array*> input_ifrt_arrays;
+#endif
   {
     nb::gil_scoped_release gil_release;
     for (const auto& arg : args) {
@@ -474,30 +445,41 @@ absl::StatusOr<PyExecuteResults> ExecuteShardedOnLocalDevicesInternal(
     absl::c_transform(
         args, arg_arrays.begin(),
         [&](const PyArray& arg) mutable { return arg.ifrt_array_ref(); });
-    ABSL_ASSIGN_OR_RETURN(auto result, ifrt_loaded_executable->Execute(
-                                           absl::MakeSpan(arg_arrays), options,
-                                           /*devices=*/std::nullopt));
-    output_arrays = std::move(result.outputs);
-    // options.fill_status is only supposed to be true when the computation has
-    // tokens.
-    if (options.fill_status) {
-      result_status = result.status;
-      if (returned_futures.has_value()) {
-        returned_futures->resize(num_computations, std::move(result.status));
+    ifrt::ExecuteOptions execute_options = options;
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 91
+    if (recovery_scope != nullptr) {
+      execute_options.fill_recovery_future = true;
+      input_ifrt_arrays.reserve(arg_arrays.size());
+      for (const ifrt::ArrayRef& arr : arg_arrays) {
+        input_ifrt_arrays.push_back(arr.get());
       }
+    }
+#endif
+    ABSL_ASSIGN_OR_RETURN(
+        result, ifrt_loaded_executable->Execute(absl::MakeSpan(arg_arrays),
+                                                execute_options,
+                                                /*devices=*/std::nullopt));
+    output_arrays = std::move(result.outputs);
+    if (execute_options.fill_status) {
+      CHECK(result.status.IsValid());
+      result_status = std::move(result.status);
     }
   }
 
-  // TODO(b/240696624): Although the PjRt interface require `returned_futures`
-  // to be resized correctly if it is not nullopt, some implementation does not
-  // implement this. So we have to check whether returned_futures is empty.
-  // Remove this check once the implementation is fixed.
-  auto py_sharded_token = returned_futures.has_value()
-                              ? PyShardedToken(std::move(*returned_futures))
-                              : PyShardedToken();
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 91
+  if (recovery_scope != nullptr) {
+    nb::tuple_builder py_args(args.size());
+    for (const PyArray& arg : args) {
+      py_args.put(arg);
+    }
+    recovery_scope->RecordExecution(
+        std::move(result.recovery_future), client, std::move(input_ifrt_arrays),
+        nb::make_tuple(py_args.commit(), nb::dict()));
+  }
+#endif
 
   return PyExecuteResults(client, std::move(output_arrays), num_computations,
-                          std::move(py_sharded_token), result_status);
+                          std::move(result_status));
 }
 
 }  // namespace
@@ -528,14 +510,10 @@ absl::StatusOr<PyExecuteResults> PyLoadedExecutable::ExecuteSharded(
   }
   PyUserContextScope user_context_scope;
   PopulateCallLocation(options, xla::ifrt::UserContextScope::current().get());
-  std::optional<std::vector<xla::Future<>>> returned_futures;
-  if (with_tokens) {
-    returned_futures.emplace();
-  }
+  PopulateExecutionOptions(options);
   absl::Span<const PyArray> span_args = args;
-  return ExecuteShardedOnLocalDevicesInternal(options, client_,
-                                              ifrt_loaded_executable_.get(),
-                                              span_args, returned_futures);
+  return ExecuteShardedOnLocalDevicesInternal(
+      options, client_, ifrt_loaded_executable_.get(), span_args);
 }
 
 absl::StatusOr<std::vector<std::shared_ptr<xla::HloModule>>>
@@ -583,7 +561,7 @@ int32_t PyLoadedExecutable::GetNextLaunchId() {
       uint32_t initial_value = static_cast<uint32_t>(launch_id_key_);
       it = next_launch_id_->emplace(launch_id_key_, initial_value).first;
     }
-    launch_id = absl::bit_cast<int32_t>(it->second++);
+    launch_id = std::bit_cast<int32_t>(it->second++);
   }
   VLOG(1) << "Launching executable " << ifrt_loaded_executable_->name()
           << " with launch ID: " << launch_id << " key: " << launch_id_key_;

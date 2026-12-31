@@ -40,31 +40,53 @@ py_library(
 py_library(
     name = "matmul",
     srcs = ["matmul.py"],
-    strict_deps = False,
     deps = [
         "//jax",
+        "//jax/_src:mlir",
+        "//jax/_src:test_util",
         "//jax/experimental:mosaic_gpu",
-    ],
+        "//jaxlib/mlir:arithmetic_dialect",
+        "//jaxlib/mlir:gpu_dialect",
+        "//jaxlib/mlir:ir",
+        "//jaxlib/mlir:nvvm_dialect",
+        "//jaxlib/mlir:scf_dialect",
+    ] + py_deps([
+        "absl-all",
+        "numpy",
+    ]),
 )
 
 py_library(
     name = "matmul_blackwell",
     srcs = ["matmul_blackwell.py"],
-    strict_deps = False,
     deps = [
         "//jax",
+        "//jax/_src:mlir",
+        "//jax/_src/lib",
         "//jax/experimental:mosaic_gpu",
-    ],
+    ] + py_deps([
+        "absl-all",
+        "numpy",
+    ]),
 )
 
 py_library(
     name = "flash_attention",
     srcs = ["flash_attention.py"],
-    strict_deps = False,
     deps = [
         "//jax",
+        "//jax/_src:mlir",
+        "//jax/_src:test_util",
         "//jax/experimental:mosaic_gpu",
-    ],
+        "//jaxlib/mlir:arithmetic_dialect",
+        "//jaxlib/mlir:gpu_dialect",
+        "//jaxlib/mlir:ir",
+        "//jaxlib/mlir:nvvm_dialect",
+        "//jaxlib/mlir:scf_dialect",
+    ] + py_deps([
+        "absl-all",
+        "numpy",
+    ]),
 )
 
 jax_multiplatform_test(

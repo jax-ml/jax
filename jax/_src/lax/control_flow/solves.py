@@ -21,7 +21,6 @@ from jax._src import ad_util
 from jax._src import api
 from jax._src import api_util
 from jax._src import core
-from jax._src import effects
 from jax._src import hijax
 from jax._src.interpreters import ad
 from jax._src.interpreters import batching
@@ -54,11 +53,11 @@ def custom_root(f: Callable,
 
   Args:
     f: function for which to find a root. Should accept a single argument,
-      return a tree of arrays with the same structure as its input.
+      return a tree of arrays with the same structure and shapes as its input.
     initial_guess: initial guess for a zero of f.
     solve: function to solve for the roots of f. Should take two positional
       arguments, f and initial_guess, and return a solution with the same
-      structure as initial_guess such that func(solution) = 0. In other words,
+      structure and shapes as initial_guess such that func(solution) = 0. In other words,
       the following is assumed to be true (but not checked)::
 
         solution = solve(f, initial_guess)
@@ -68,7 +67,7 @@ def custom_root(f: Callable,
     tangent_solve: function to solve the tangent system. Should take two
       positional arguments, a linear function ``g`` (the function ``f``
       linearized at its root) and a tree of array(s) ``y`` with the same
-      structure as initial_guess, and return a solution ``x`` such that
+      structure and shapes as initial_guess, and return a solution ``x`` such that
       ``g(x)=y``:
 
       - For scalar ``y``, use ``lambda g, y: y / g(1.0)``.
@@ -86,10 +85,13 @@ def custom_root(f: Callable,
   guess_tree = tree_structure(initial_guess)
   f_traced = api.jit(f).trace(initial_guess)
   _check_tree("f", "initial_guess", f_traced.out_tree, guess_tree, False)
+  _check_shapes("f", "initial_guess", tree_leaves(f_traced.out_avals), tree_leaves(guess_avals))
   f_consts, f = f_traced.closure_convert()
 
   solve_traced = api.jit(partial(solve, partial(f, f_consts))).trace(initial_guess)
   _check_tree("solve", "initial_guess", solve_traced.out_tree, guess_tree, has_aux)
+  solve_out = solve_traced.out_avals[0] if has_aux else solve_traced.out_avals
+  _check_shapes("solve", "initial_guess", tree_leaves(solve_out), tree_leaves(guess_avals))
   solve_consts, solve = solve_traced.closure_convert()
 
   # Capture tangent_solve's environment without constructing the derivative of f.
@@ -101,6 +103,7 @@ def custom_root(f: Callable,
     return tangent_solve(partial(f_jvp, f_consts, x), b)
   tangent_traced = api.jit(linearize_and_solve).trace(guess_avals, tangent_avals)
   _check_tree("tangent_solve", "x", tangent_traced.out_tree, guess_tree, False)
+  _check_shapes("tangent_solve", "initial_guess", tree_leaves(tangent_traced.out_avals), tree_leaves(tangent_avals))
   tangent_consts, tangent = tangent_traced.closure_convert()
 
   # Keep solve's operands first so its input effect indices carry over directly.
@@ -130,11 +133,7 @@ class CustomRoot(hijax.HiPrim):
     return dict(solve_jaxpr=self.solve_jaxpr, has_aux=self.has_aux)
 
   def check(self, *_):
-    disallowed = effects.custom_derivatives_allowed_effects.filter_not_in(
-        self.effects)
-    if disallowed:
-      raise NotImplementedError(
-          f'Effects not supported in `custom_root`: {disallowed}')
+    hijax.check_custom_effects(self.effects, 'custom_root')
 
   def expand(self, solve_consts, guess, f_consts, tangent_consts):  # pyrefly: ignore[bad-override]
     return self.solve(solve_consts, guess)
@@ -162,16 +161,25 @@ class CustomRoot(hijax.HiPrim):
   jvp = hijax.jvp_from_lin
   vjp_fwd, vjp_bwd_retval = hijax.vjp_from_lin
 
-  def batch_dim_rule(self, axis_data, dims):
-    in_dims = tree_leaves(dims[:2], is_leaf=lambda x: x is None)
+  def batch(self, axis_data, args, dims):
+    solve_dims, guess_dims, f_dims, tangent_dims = dims
+    is_none = lambda x: x is None
+    in_dims = tree_leaves(dims[:2], is_leaf=is_none)
     _, out_dims = batching.batch_jaxpr2(self.solve_jaxpr, axis_data, tuple(in_dims))
     out_dims = self.out_tree.unflatten(out_dims)
-    root_dims, aux_dims = out_dims if self.has_aux else (out_dims, ())
-    # Implicit derivatives may vary even when the primal root is constant.
-    if any(d is not None for d in tree_leaves(dims, is_leaf=lambda x: x is None)):
+    root_dims = out_dims[0] if self.has_aux else out_dims
+    if any(d is not None for d in tree_leaves(dims, is_leaf=is_none)):
       root_avals = self.out_aval[0] if self.has_aux else self.out_aval
       root_dims = tree_map(lambda a: a.leading_axis_spec(), root_avals)
-    return (root_dims, aux_dims) if self.has_aux else root_dims
+    sol_dims = (root_dims, out_dims[1]) if self.has_aux else root_dims
+    solve = hijax.vmap_rule(axis_data, self.solve, (solve_dims, guess_dims), sol_dims)
+    f = hijax.vmap_rule(axis_data, self.f, (f_dims, root_dims), root_dims)
+    tangent_solve = hijax.vmap_rule(axis_data, self.tangent_solve,
+                                    (tangent_dims, root_dims, root_dims), root_dims)
+    in_avals = hijax.unmap_avals(axis_data, self.in_avals, dims)
+    solve_traced = api.jit(solve).trace(*in_avals[:2])
+    prim = CustomRoot(f, solve, tangent_solve, solve_traced, in_avals, self.has_aux)
+    return prim(*args), sol_dims
 
 
 class _RootLinearMap(hijax.HiPrim):
@@ -227,9 +235,20 @@ class _RootLinearMap(hijax.HiPrim):
   lin, linearized = hijax.linearize_from_jvp
   vjp_fwd, vjp_bwd_retval = hijax.vjp_from_lin
 
-  def batch_dim_rule(self, axis_data, dims):
-    mapped = any(d is not None for d in tree_leaves(dims, is_leaf=lambda x: x is None))
-    return tree_map(lambda a: a.leading_axis_spec() if mapped else None, self.out_aval)
+  def batch(self, axis_data, args, dims):
+    if all(d is None for d in tree_leaves(dims, is_leaf=lambda x: x is None)):
+      return self(*args), tree_map(lambda _: None, self.out_aval)
+    consts, x, v = args
+    const_dims, x_dims, v_dims = dims
+    lead = lambda avals: tree_map(lambda a: a.leading_axis_spec(), avals)
+    x_lead, v_lead, out_dims = lead(self.in_avals[1]), lead(self.in_avals[2]), lead(self.out_aval)
+    align = lambda y, src, dst: hijax.vmap_rule(axis_data, lambda y: y, (src,), dst)(y)
+    f = hijax.vmap_rule(axis_data, self.f, (const_dims, x_lead),
+                        v_lead if self.transposed else out_dims)
+    in_avals = hijax.unmap_avals(axis_data, self.in_avals, (const_dims, x_lead, v_lead))
+    out_aval = hijax.unmap_avals(axis_data, self.out_aval, out_dims)
+    prim = _RootLinearMap(f, in_avals, out_aval, self.effects, self.transposed)
+    return prim(consts, align(x, x_dims, x_lead), align(v, v_dims, v_lead)), out_dims
 
 
 class _LinearSolveTuple(NamedTuple):
@@ -260,8 +279,12 @@ def _flatten(args):
 
 
 def _check_shapes(func_name, expected_name, actual, expected):
-  actual_shapes = _map(np.shape, actual)
-  expected_shapes = _map(np.shape, expected)
+  def _shape(x):
+    if isinstance(x, core.AbstractValue):
+      return x.shape if isinstance(x, core.ShapedArray) else x
+    return np.shape(x)
+  actual_shapes = _map(_shape, actual)
+  expected_shapes = _map(_shape, expected)
   if actual_shapes != expected_shapes:
     raise ValueError(
         f"{func_name}() output shapes must match {expected_name}, "
@@ -378,26 +401,17 @@ def custom_linear_solve(
       matvec_jaxpr, vecmat_jaxpr, solve_jaxpr, tr_solve_jaxpr)
 
   args = _flatten(all_consts) + list(b_flat)
-  args = core.auto_insert_reshard(*args)
   out_flat = linear_solve_p.bind(*args, const_lengths=const_lengths, jaxprs=jaxprs)
 
   return out_avals.update(out_flat).unflatten()
 
 
 def _linear_solve_abstract_eval(*args, const_lengths, jaxprs):
-  args_to_raise = args[sum(const_lengths):]
-  # raise aux_args to shaped arrays as well if present
-  # number of aux args is the difference in out_avals
-  # of solve and matvec (since they map to the same vector space)
-  num_aux = len(jaxprs.solve.out_avals) - len(jaxprs.matvec.out_avals)
-  if num_aux > 0:
-    args_to_raise += tuple(jaxprs.solve.out_avals[-num_aux:])
-  out_vma = core.standard_vma_rule('linear_solve', *args_to_raise)
-  if any(core.getu(a) or core.getr(a) for a in args_to_raise):
+  out_avals = tuple(jaxprs.solve.out_avals)
+  if any(core.getu(a)[0] or core.getr(a)
+         for a in args[sum(const_lengths):] + out_avals):
     raise NotImplementedError
-  return (tuple(a.update(manual_axis_type=a.mat.update(varying=out_vma))
-                for a in args_to_raise),
-          jaxprs.solve.effects)
+  return out_avals, jaxprs.solve.effects
 
 
 def _custom_linear_solve_impl(*args, const_lengths, jaxprs):
@@ -448,6 +462,12 @@ def _custom_linear_solve_jvp(primals, tangents, const_lengths, jaxprs):
         jaxprs.matvec.debug_info, *x_leaves)
     rhs = _map(ad.add_tangents, b_dot, _map(operator.neg, matvec_tangents))
 
+  if all(type(t) is ad_util.Zero for t in rhs):
+    # ∂x = A^{-1} 0 = 0, e.g. when only solve closes over values with tangents
+    return x, _map(ad_util.p2tz, x)
+  # the solve couples the leaves of rhs, so it needs a value for each of them:
+  # instantiate the symbolic zeros of leaves of b that have no tangent
+  rhs = _map(ad.instantiate_zeros, rhs)
   x_dot = linear_solve_p.bind(*(_flatten(params) + rhs), **kwargs)
 
   # split into x tangents and aux tangents (these become zero)
@@ -468,7 +488,6 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
   params, b = _split_linear_solve_args(primals, const_lengths)
   if any(ad.is_undefined_primal(x) for xs in params for x in xs):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
-  assert all(ad.is_undefined_primal(x) for x in b)  # TODO(mattjj): why?
   x_cotangent, other_cotangents = split_list(cotangent, [len(b)])
   if any(type(ct) is not ad_util.Zero for ct in other_cotangents):
     raise NotImplementedError("open an issue at https://github.com/google/jax !!")
@@ -478,6 +497,10 @@ def _linear_solve_transpose_rule(cotangent, *primals, const_lengths, jaxprs):
       *_flatten(params.transpose()), *x_cotangent_,
       const_lengths=const_lengths.transpose(), jaxprs=jaxprs.transpose())
   cotangent_b, _ = split_list(cotangent_b_full, [len(b)])
+  # leaves of b that the JVP rule filled with instantiated zeros are constants
+  # here rather than linear inputs, so only the linear leaves get a cotangent
+  cotangent_b = [ct if ad.is_undefined_primal(x) else None
+                 for x, ct in zip(b, cotangent_b)]
   return [None] * sum(const_lengths) + cotangent_b
 
 

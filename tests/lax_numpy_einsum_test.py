@@ -364,6 +364,42 @@ class EinsumTest(jtu.JaxTestCase):
     self.assertLen(jaxpr.eqns, 1)
     self.assertEqual(jaxpr.eqns[0].params['preferred_element_type'], 'float32')
 
+  @parameterized.parameters(
+      ('float32', 'float32', None, 'float32'),
+      ('float32', 'float32', 'complex128', 'float64'),
+      ('int64', 'int64', None, 'int64'),
+      ('int32', 'uint64', None, 'float64'),
+  )
+  @jax.numpy_dtype_promotion('standard')
+  def test_preferred_element_type_mixed_real_complex(
+      self, a_dtype, b_dtype, preferred, first_dtype
+  ):
+    if not jax.config.x64_enabled and '64' in a_dtype + b_dtype + first_dtype:
+      self.skipTest('Requires x64')
+    if (
+        jtu.test_device_matches(['cuda'])
+        and not jtu.is_cuda_compute_capability_at_least('8.0')
+        and a_dtype == b_dtype == 'float32'
+        and first_dtype == 'float64'
+    ):
+      self.skipTest(
+          'f32 x f32 -> f64 dot_general is not supported on pre-Ampere CUDA'
+      )
+    out_dtype = preferred or 'complex64'
+    c = np.full((2, 3), 1 + 2j, 'complex64')
+    a, b = np.ones((3, 4), a_dtype), np.ones((4, 2), b_dtype)
+    fn = partial(jnp.einsum, 'ij,jk,kl->il', optimize=[(1, 2), (0, 1)],
+                 preferred_element_type=preferred)
+    with self.assertNoWarnings():
+      jaxpr = jax.make_jaxpr(fn)(c, a, b)
+      out = fn(c, a, b)
+    self.assertEqual(
+        [e.params['preferred_element_type'] for e in jaxpr.eqns],
+        [np.dtype(first_dtype), np.dtype(out_dtype)],
+    )
+    expected = np.einsum('ij,jk,kl->il', c, a, b).astype(out_dtype)
+    self.assertAllClose(out, expected)
+
   def test_inf_nan(self):
     x = np.array([[[np.inf, np.inf],
                    [   1.0,    1.0]]])
@@ -445,6 +481,58 @@ class EinsumTest(jtu.JaxTestCase):
     msg = "jax.numpy.einsum does not support simultaneous contraction of 3 or more operands"
     with self.assertRaisesRegex(NotImplementedError, msg):
       jnp.einsum('ij,ik,il->jkl', *arrs, optimize=[(0, 1, 2)])
+
+  @jtu.sample_product(dtype=jtu.dtypes.floating)
+  def test_vmap_jit_closure_captured_ones(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42549
+    n_met, n_age, n_wave = 3, 20, 100
+    ones_cube = jnp.ones((n_met, n_age, n_wave), dtype=dtype)
+    w = jnp.linspace(0.1, 1.0, n_met * n_age, dtype=dtype).reshape(n_met, n_age)
+    xc = dtype(2.0 if dtype == np.float32 else 10.0)
+    scale = dtype(3.5 if dtype == np.float32 else 3.828e33)
+
+    def f(x, w):
+      per_age = jnp.einsum('ma,maw->aw', w, ones_cube * scale)
+      return (dtype(10.0) ** x) * jnp.sum(per_age, axis=0)
+
+    bx = jnp.stack([xc] * 4)
+    bw = jnp.stack([w] * 4)
+    expected_single = (10.0 ** float(xc)) * np.einsum(
+        'ma,maw->w',
+        np.asarray(w, dtype=np.float64),
+        np.full((n_met, n_age, n_wave), float(scale), dtype=np.float64),
+    )
+    expected = np.broadcast_to(expected_single.astype(dtype), (4, n_wave))
+    rtol = (
+        2e-2 if jtu.test_device_matches(['tpu'])
+        else (1e-3 if dtype == np.float32 else 1e-12)
+    )
+    self.assertAllClose(jax.vmap(jax.jit(f))(bx, bw), expected, rtol=rtol)
+    self.assertAllClose(jax.jit(jax.vmap(f))(bx, bw), expected, rtol=rtol)
+
+  @parameterized.parameters(
+      ('ij,jk->ik', None),
+      ('ij,jk->ki', None),
+      ('ij,jk->ki', 'linear'),
+  )
+  def test_asymmetric_precision_order(self, subscripts, reduction_order):
+    a = jax.ShapeDtypeStruct((2, 3), jnp.float32)
+    b = jax.ShapeDtypeStruct((3, 4), jnp.float32)
+    fwd = (lax.Precision.DEFAULT, lax.Precision.HIGHEST)
+    rev = (lax.Precision.HIGHEST, lax.Precision.DEFAULT)
+    alg = lax.DotAlgorithm(jnp.bfloat16, np.float32, np.float32, 1, 3, 3)
+    alg_rev = lax.DotAlgorithm(np.float32, jnp.bfloat16, np.float32, 3, 1, 3)
+    for precision, p_fwd, p_rev in [(('bfloat16', 'highest'), fwd, rev),
+                                    (alg, alg, alg_rev)]:
+      fn = partial(jnp.einsum, subscripts, precision=precision,
+                   reduction_order=reduction_order)
+      jaxpr = jax.make_jaxpr(fn)(a, b)
+      av, bv = jaxpr.jaxpr.invars
+      [eqn] = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
+      invars = list(eqn.invars)
+      self.assertIn(invars, ([av, bv], [bv, av]))
+      self.assertEqual(eqn.params['precision'],
+                       p_fwd if invars == [av, bv] else p_rev)
 
 
 if __name__ == '__main__':

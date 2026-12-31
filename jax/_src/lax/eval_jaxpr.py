@@ -27,9 +27,9 @@ from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters.partial_eval import eval_jaxpr_p
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.state import discharge
-from jax._src.pjit import program_order_p
 from jax._src.tree_util import tree_leaves, tree_flatten, tree_unflatten
 from jax._src.util import safe_map, safe_zip, split_list, subs_list, weakref_lru_cache
 
@@ -68,8 +68,9 @@ def _eval_jaxpr_linearize(prim, is_vjp, nzs, *primals_in, call_jaxpr, **params):
   def tangent_fun(res, sres, *tangents):
     sres_flat = tree_leaves(sres)
     nz_tangents = [ad.instantiate_zeros(x) for nz, x in zip(nzs, tangents) if nz]
-    nz_tangents_out = prim.bind(*res, *nz_tangents, *sres_flat,
-                                call_jaxpr=tangent_jaxpr, **params)
+    tangent_prim = ad.vjp_node(prim) if is_vjp else prim
+    nz_tangents_out = tangent_prim.bind(*res, *nz_tangents, *sres_flat,
+                                        call_jaxpr=tangent_jaxpr, **params)
     tangent_avals_out = [v.aval.to_tangent_aval() for v in call_jaxpr.outvars]
     nz_tangents_out_ = iter(nz_tangents_out)
     tangents_out = [next(nz_tangents_out_) if nz else ad_util.Zero(aval)
@@ -127,6 +128,12 @@ def _eval_jaxpr_remat(prim, trace, *args, call_jaxpr, **params):
   return primals_out, res_full, rem
 
 
+def _eval_jaxpr_partition_rule(prim, in_avals, out_avals, *args, call_jaxpr,
+                               **params):
+  del in_avals, out_avals
+  return prim.bind(*args, call_jaxpr=pxla.partition_jaxpr(call_jaxpr), **params)
+
+
 def register_call_primitive_rules(
     prim: core.Primitive, name: str | None = None, transpose_rule=None,
     inline_jax_late: bool = True):
@@ -149,6 +156,7 @@ def register_call_primitive_rules(
     lowering_rule = partial(
         mlir.core_call_lowering, name=name, inline_jax_late=inline_jax_late)
     mlir.register_lowering(prim, lowering_rule, cacheable=False)
+    core.decompose_partition_rules[prim] = partial(_eval_jaxpr_partition_rule, prim)
 
 def create_call_primitive(name: str, inline_jax_late: bool = True
                           ) -> core.Primitive:
@@ -158,4 +166,3 @@ def create_call_primitive(name: str, inline_jax_late: bool = True
   return prim
 
 register_call_primitive_rules(eval_jaxpr_p, name='eval_jaxpr')
-register_call_primitive_rules(program_order_p, name='program_order')

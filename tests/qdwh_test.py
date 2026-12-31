@@ -175,7 +175,16 @@ class QdwhTest(jtu.JaxTestCase):
       uvr = _dot(actual_u, vr)
       actual_results = _dot(uvr.T.conj(), uvr)
       expected_results = np.eye(r, dtype=actual_u.dtype)
-      atol = 2e5 * eps if dtype == np.complex128 else 25 * eps
+      # At max_cond, O(eps * s_0) backward error rotates v_{r-1} slightly into
+      # the nullspace, so when a rounding-noise singular value stays below 1
+      # within the default max_iterations=10, (U_p V_r)^* (U_p V_r) deviates
+      # from I by O((eps * s_0 / s_{r-1})^2).
+      if dtype == np.float64 and log_cond == max_cond:
+        atol = 8e5 * eps
+      elif dtype == np.complex128:
+        atol = 2e5 * eps
+      else:
+        atol = 25 * eps
       self.assertAllClose(
           actual_results, expected_results, atol=atol, rtol=25 * eps
       )

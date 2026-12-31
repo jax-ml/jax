@@ -33,9 +33,12 @@ logger = logging.getLogger(__name__)
 def retry(
     func=None,
     initial_delay=0,
-    wait=np.logspace(-1, 1, 5) * np.random.rand(5),
+    wait=None,
     exceptions=Exception,
 ):
+  if wait is None:
+    wait = np.logspace(-1, 1, 5) * np.random.default_rng().random(5)
+
   def retry_decorator(func):
     def retry_driver(*args, **kwargs):
       # Retry the function call with exponential backoff
@@ -72,7 +75,7 @@ class K8sCluster(clusters.ClusterEnv):
     if 'KUBERNETES_SERVICE_HOST' in os.environ:
       try:
         import kubernetes as k8s  # pyrefly: ignore[missing-import]
-      except (ImportError, ModuleNotFoundError):
+      except ImportError:
         warnings.warn(
           '\n'.join([
             textwrap.fill(
@@ -249,7 +252,7 @@ class K8sCluster(clusters.ClusterEnv):
           # Retry in case of cached NXDOMAIN DNS failure (30 secs default)
           @retry(
             initial_delay=0.5,
-            wait=np.logspace(-1, 1.5, 8) * np.random.rand(8),
+            wait=np.logspace(-1, 1.5, 8) * np.random.default_rng().random(8),
             exceptions=socket.gaierror
           )
           def wait_for_host(hostname):

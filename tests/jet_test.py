@@ -15,6 +15,7 @@
 from functools import reduce, partial
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import numpy as np
 import unittest
 
@@ -23,7 +24,7 @@ from jax._src import test_util as jtu
 import jax.numpy as jnp
 import jax.scipy.special
 from jax import random
-from jax import jacfwd, jit
+from jax import jit
 from jax.example_libraries import stax
 from jax.experimental.jet import jet, fact, zero_series
 from jax import lax
@@ -34,13 +35,18 @@ def jvp_taylor(fun, primals, series):
   # Computes the Taylor series the slow way, with nested jvp.
   order, = set(map(len, series))
   primals = tuple(jnp.asarray(p) for p in primals)
-  def composition(eps):
-    taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
-                         for i in range(len(terms))) for terms in series]
-    nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
-    return fun(*nudged_args)
+  def deriv(f):
+    return lambda x: jax.jvp(f, (x,), (1.,))[1]
+  @jit
+  def compute_terms(primals, series):
+    def composition(eps):
+      taylor_terms = [sum(eps ** (i+1) * terms[i] / fact(i + 1)
+                           for i in range(len(terms))) for terms in series]
+      nudged_args = [(x + t).astype(x.dtype) for x, t in zip(primals, taylor_terms)]
+      return fun(*nudged_args)
+    return [repeated(deriv, i+1)(composition)(0.) for i in range(order)]
   primal_out = fun(*primals)
-  terms_out = [repeated(jacfwd, i+1)(composition)(0.) for i in range(order)]
+  terms_out = compute_terms(primals, series)
   return primal_out, terms_out
 
 def repeated(f, n):
@@ -266,6 +272,30 @@ class JetTest(jtu.JaxTestCase):
   @jtu.skip_on_devices("tpu")
   def test_reduce_min(self): self.unary_check(lambda x: x.min(axis=1))
   @jtu.skip_on_devices("tpu")
+  def test_reduce_max_first(self): self.unary_check(partial(lax.reduce_max, axes=(1,), gradient_convention='first'))
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_min_first(self): self.unary_check(partial(lax.reduce_min, axes=(1,), gradient_convention='first'))
+
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_minmax_first_ties_multiaxis_and_zero_size(self):
+    x_base = jnp.array([[1.0, 5.0, 5.0], [5.0, 2.0, 5.0]])
+    t1 = jnp.arange(6, dtype=x_base.dtype).reshape(2, 3)
+    t2 = t1 * 10.0
+    x0 = jnp.zeros((3, 0, 5), dtype=np.float32)
+    t0 = jnp.ones_like(x0)
+    for op, x in [(lax.reduce_max, x_base), (lax.reduce_min, -x_base)]:
+      val, (s1, s2) = jet(
+          lambda a: op(a, (0, 1), gradient_convention='first'), (x,), ((t1, t2),))
+      self.assertAllClose((val, s1, s2), (x[0, 1], t1[0, 1], t2[0, 1]))
+      val0, (s0,) = jet(
+          lambda a: op(a, (1,), gradient_convention='first'), (x0,), ((t0,),))
+      self.assertEqual(val0.shape, (3, 5))
+      self.assertAllClose(s0, jnp.zeros((3, 5), dtype=np.float32))
+    with self.assertRaisesRegex(NotImplementedError, 'reduction_order'):
+      jet(lambda a: lax.reduce_max(a, (0,), reduction_order='linear',
+                                   gradient_convention='first'),
+          (x_base,), ((t1,),))
+  @jtu.skip_on_devices("tpu")
   def test_all_max(self):    self.unary_check(jnp.max)
   @jtu.skip_on_devices("tpu")
   def test_all_min(self):    self.unary_check(jnp.min)
@@ -278,11 +308,39 @@ class JetTest(jtu.JaxTestCase):
   @jtu.skip_on_devices("tpu")
   def test_log1p(self):      self.unary_check(jnp.log1p, lims=[0, 4.])
   @jtu.skip_on_devices("tpu")
+  def test_log2p1(self):
+    self.unary_check(lax.log2p1, lims=[-0.5, 4.])
+    x = jnp.float32(1e-10)
+    self.check_jet(
+        lax.log2p1, (x,), ([jnp.ones_like(x), jnp.zeros_like(x)],),
+        atol=0, rtol=1e-6,
+    )
+  @jtu.skip_on_devices("tpu")
   def test_expm1(self):      self.unary_check(jnp.expm1)
+  @jtu.skip_on_devices("tpu")
+  def test_exp2m1(self):
+    self.unary_check(lax.exp2m1)
+    x = jnp.float32(1e-10)
+    self.check_jet(
+        lax.exp2m1, (x,), ([jnp.ones_like(x), jnp.zeros_like(x)],),
+        atol=0, rtol=1e-6,
+    )
   @jtu.skip_on_devices("tpu")
   def test_sin(self):        self.unary_check(jnp.sin)
   @jtu.skip_on_devices("tpu")
   def test_cos(self):        self.unary_check(jnp.cos)
+  @jtu.skip_on_devices("tpu")
+  def test_sinpi(self):      self.unary_check(lax.sinpi)
+  @jtu.skip_on_devices("tpu")
+  def test_cospi(self):      self.unary_check(lax.cospi)
+  @jtu.skip_on_devices("tpu")
+  def test_tanpi(self):      self.unary_check(lax.tanpi, lims=[-0.35, 0.35], atol=5e-3, rtol=5e-3)
+  @jtu.skip_on_devices("tpu")
+  def test_asinpi(self):     self.unary_check(lax.asinpi, lims=[-0.8, 0.8])
+  @jtu.skip_on_devices("tpu")
+  def test_acospi(self):     self.unary_check(lax.acospi, lims=[-0.8, 0.8])
+  @jtu.skip_on_devices("tpu")
+  def test_atanpi(self):     self.unary_check(lax.atanpi, lims=[-40, 40])
   @jtu.skip_on_devices("tpu")
   def test_sinh(self):       self.unary_check(jnp.sinh)
   @jtu.skip_on_devices("tpu")
@@ -349,6 +407,13 @@ class JetTest(jtu.JaxTestCase):
   def test_pow(self):         self.binary_check(lambda x, y: x ** y, lims=([0.2, 500], [-500, 500]), finite=False)
   @jtu.skip_on_devices("tpu")
   def test_atan2(self):       self.binary_check(lax.atan2, lims=[-40, 40])
+  @jtu.skip_on_devices("tpu")
+  def test_atan2pi(self):
+    self.binary_check(lax.atan2pi, lims=[-40, 40])
+    self.binary_check(lax.atan2pi, lims=[0.8, 4.0], dtype=np.float32)
+    x = jnp.array(1.0, dtype=jnp.float16)
+    y = jnp.array(2.0, dtype=jnp.float16)
+    self.check_jet(lax.atan2pi, (x, y), ([x], [y]), atol=1e-2, rtol=1e-2)
 
   @jtu.skip_on_devices("tpu")
   def test_clamp(self):
@@ -490,6 +555,20 @@ class JetTest(jtu.JaxTestCase):
           atol=1e-3,
           rtol=1e-3,
       )
+
+  @parameterized.named_parameters(("fma", lax.fma), ("fmuladd", lax.fmuladd))
+  def test_fma_and_fmuladd(self, op):
+    if op is lax.fma and not jtu.stablehlo_version_at_least("1.24.0"):
+      self.skipTest("fma requires StableHLO >= 1.24.0")
+    rng = jtu.rand_default(self.rng())
+    order = 4
+    for shapes in [((2, 3), (2, 3), (2, 3)), ((2, 1), (1, 3), ())]:
+      primals = tuple(rng(s, np.float32) for s in shapes)
+      series_in = tuple(
+          [rng(s, np.float32) for _ in range(order)]
+          for s in shapes
+      )
+      self.check_jet(op, primals, series_in, atol=1e-3, rtol=1e-3)
 
 
 if __name__ == '__main__':

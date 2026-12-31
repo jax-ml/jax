@@ -55,7 +55,9 @@ limitations under the License.
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/call_location.h"
+#include "jaxlib/execution_options.h"
 #include "jaxlib/config.h"
+#include "jaxlib/donation_recovery.h"
 #include "jaxlib/free_threading.h"
 #include "jaxlib/guard_lib.h"
 #include "jaxlib/jax_jit.h"
@@ -73,6 +75,7 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/pjrt/exceptions.h"
 #include "xla/pjrt/lru_cache.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
@@ -95,6 +98,7 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace jax {
 namespace {
@@ -203,8 +207,11 @@ class PjitFunctionCache {
     bool operator()(const Key& a, const Key& b) const {
       if (a.cached_hash != b.cached_hash) return false;
       if (a.function.ptr() != b.function.ptr()) return false;
+      // Keep `a.global_cache_key` alive across equal(), which may release the
+      // lock or re-enter the cache and clear `functions_`.
+      nb::object a_key = a.global_cache_key;
       try {
-        return a.global_cache_key.equal(b.global_cache_key);
+        return a_key.equal(b.global_cache_key);
       } catch (const nanobind::python_error& e) {
         throw std::invalid_argument(
             absl::StrCat("Equality of global cache key led to an exception. "
@@ -283,21 +290,20 @@ std::shared_ptr<PjitFunctionCache::Cache> PjitFunctionCache::DefaultCache() {
     return insert.first->second->cache;
   }
   std::shared_ptr<Cache> cache = std::make_shared<Cache>(&self->lru_list_);
-  auto callback =
-      nb::cpp_function([self, key{std::move(key)}](nb::handle weakref) {
-        nb::ft_object_guard lock(self);
-        PointerKey pkey{key.function, key.global_cache_key, key.cached_hash};
-        auto it = self->functions_.find(pkey);
-        if (it == self->functions_.end()) {
-          return;
-        }
-        // Remove the value from the map before destroying it. Destroying
-        // the value may release `lock` since it may call arbitrary Python
-        // code.
-        std::unique_ptr<Value> value = std::move(it->second);
-        self->functions_.erase(it);
-        value.reset();
-      });
+  auto callback = nb::cpp_function([self, key](nb::handle weakref) {
+    nb::ft_object_guard lock(self);
+    PointerKey pkey{key.function, key.global_cache_key, key.cached_hash};
+    auto it = self->functions_.find(pkey);
+    if (it == self->functions_.end()) {
+      return;
+    }
+    // Remove the value from the map before destroying it. Destroying
+    // the value may release `lock` since it may call arbitrary Python
+    // code.
+    std::unique_ptr<Value> value = std::move(it->second);
+    self->functions_.erase(it);
+    value.reset();
+  });
   PyObject* weakref = PyWeakref_NewRef(function.ptr(), callback.ptr());
   if (weakref) {
     std::unique_ptr<Value>& entry = insert.first->second;
@@ -482,33 +488,25 @@ void CallShardArgFallback(nb::handle arg, nb::handle sharding,
 // to shard_args() in pxla.py but for only a few supported cases.
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
     const PyLoadedExecutable& executable,
-    absl::Span<nb::object const> flat_dynamic_args,
-    absl::Span<PyArgSignature const> flat_dynamic_arg_signatures,
-    bool enable_x64, const std::vector<bool>& kept_args,
+    absl::Span<nb::object const> const_args,
+    absl::Span<nb::object const> flat_dynamic_args, bool enable_x64,
+    const std::vector<bool>& kept_args,
     const std::vector<nb::object>& in_shardings,
     const std::vector<nb::object>& in_device_local_layouts,
     const nb::callable& shard_arg_fallback,
     std::vector<nb::object>& keep_alive_objects) {
-#if JAX_IFRT_VERSION_NUMBER >= 73
   std::optional<xla::ifrt::DeviceListRef> devices =
       executable.ifrt_loaded_executable()->devices();
   const absl::Span<xla::ifrt::Device* const> addressable_devices =
       devices.has_value() ? (*devices)->AddressableDeviceList()->devices()
                           : absl::Span<xla::ifrt::Device* const>();
-#else
-  const auto& addressable_devices =
-      executable.ifrt_loaded_executable()->addressable_devices();
-#endif
-#if JAX_IFRT_VERSION_NUMBER >= 74
   const int num_global_devices = devices.has_value() ? (*devices)->size() : 1;
-#else
-  const auto& num_global_devices =
-      executable.ifrt_loaded_executable()->num_devices();
-#endif
-  int num_args = flat_dynamic_args.size();
+  const int num_const_args = const_args.size();
+  const int num_args = num_const_args + flat_dynamic_args.size();
+  const int num_kept_args = in_shardings.size();
 
   std::vector<xla::ifrt::ArrayRef> num_args_arrays;
-  num_args_arrays.reserve(num_args);
+  num_args_arrays.reserve(num_kept_args);
 
   struct CopyGroup {
     std::vector<int> indices;
@@ -523,25 +521,20 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
   options.squash_64bit_types = !enable_x64;
   options.allow_zero_copy = true;
   xla::ifrt::Device* data_device = nullptr;
-#if JAX_IFRT_VERSION_NUMBER >= 74
   if (num_global_devices == 1 && !addressable_devices.empty()) {
     data_device = addressable_devices[0];
   }
-#else
-  if (executable.ifrt_loaded_executable()->num_devices() == 1 &&
-      !addressable_devices.empty()) {
-    data_device = addressable_devices[0];
-  }
-#endif
   int dce_i = 0;
-  for (int i = 0; i < num_args; ++i) {
+  for (int i = 0; i < num_args && dce_i < num_kept_args; ++i) {
     if (!kept_args[i]) {
       continue;
     }
     int dce_index = dce_i;
     ++dce_i;
 
-    const nb::object& arg = flat_dynamic_args[i];
+    const nb::object& arg = i < num_const_args
+                                ? const_args[i]
+                                : flat_dynamic_args[i - num_const_args];
     const nb::object& in_device_local_layout =
         in_device_local_layouts[dce_index];
 
@@ -579,7 +572,12 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
 
     if (!in_device_local_layout.is_none()) {
       xla::ifrt::ArrayRef ifrt_array = py_array.ifrt_array_ref();
+#if JAX_XLA_VERSION_NUMBER >= 95
+      std::shared_ptr<const xla::PjRtLayout> arr_layout =
+          ifrt_array->pjrt_layout();
+#else
       ABSL_ASSIGN_OR_RETURN(auto arr_layout, ifrt_array->pjrt_layout());
+#endif
       if (arr_layout == nullptr) {
         ABSL_ASSIGN_OR_RETURN(
             xla::ifrt::Shape shard_shape,
@@ -593,7 +591,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
       }
       xla::Layout in_xc_layout = nb::cast<xla::Layout>(
           in_device_local_layout.attr("_to_xla_layout")(py_array.dtype()));
-      if (in_xc_layout != arr_layout->xla_layout()) {
+      if (!xla::Layout::Equal().IgnoreTailPaddingAlignmentInElements()(
+              in_xc_layout, arr_layout->xla_layout())) {
         CallShardArgFallback(arg, in_shardings[dce_index],
                              in_device_local_layout, shard_arg_fallback,
                              num_args_arrays, keep_alive_objects);
@@ -680,26 +679,60 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   // Calls the cache_miss_ function. This just calls the Python function; it may
   // return nullptr value if a Python exception is thrown.
   auto cache_miss = [&]() -> nb::tuple {
+    tsl::profiler::TraceMe traceme([&] {
+      return tsl::profiler::TraceMeEncode("PjitFunction::Call::CacheMissPython",
+                                          {{"function", function_name_}});
+    });
     return nb::steal<nb::tuple>(
         PyObject_Vectorcall(cache_miss_.ptr(), args, nargs, kwnames));
   };
 
-  // Call the cache_miss() function, extracting the output data and ignoring
-  // the fastpath data. If the cache miss returns a Python error, returns
-  // nullptr and leaves the Python error set.
-  auto fallback_to_cache_miss = [&]() {
-    nb::tuple cache_miss_output = cache_miss();
-    if (!cache_miss_output.ptr()) {
-      return nb::object();
-    }
-    return nb::object(cache_miss_output[0]);
-  };
+  DonationRecoveryScope* recovery_scope = DonationRecoveryScope::Current();
+  if (recovery_scope != nullptr && recovery_scope->has_executed()) {
+    throw nb::value_error(
+        "A DonationRecovery scope can only wrap at most one JIT execution.");
+  }
 
   size_t num_positional_args = PyVectorcall_NARGS(nargs);
   size_t num_keyword_args = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
   absl::Span<PyObject* const> positional_args(args, num_positional_args);
   absl::Span<PyObject* const> keyword_args(args + num_positional_args,
                                            num_keyword_args);
+
+  auto make_py_args_tuple = [&]() {
+    nb::tuple_builder py_pos_args(num_positional_args);
+    for (size_t i = 0; i < num_positional_args; ++i) {
+      py_pos_args.put(nb::handle(positional_args[i]));
+    }
+    nb::dict py_kwargs;
+    for (size_t i = 0; i < num_keyword_args; ++i) {
+      py_kwargs[nb::handle(PyTuple_GET_ITEM(kwnames, i))] =
+          nb::handle(keyword_args[i]);
+    }
+    return nb::make_tuple(py_pos_args.commit(), std::move(py_kwargs));
+  };
+
+  // Call the cache_miss() function, extracting the output data and ignoring
+  // the fastpath data. If the cache miss returns a Python error, returns
+  // nullptr and leaves the Python error set.
+  //
+  // `reason` records why the C++ fastpath was abandoned, so that a profile
+  // makes it obvious which check pushed the call back into Python. Each caller
+  // passes a distinct, stable literal.
+  auto fallback_to_cache_miss = [&](std::string_view reason) {
+    tsl::profiler::TraceMe traceme([&] {
+      return tsl::profiler::TraceMeEncode(
+          "PjitFunction::Call::FallbackToPython", {{"reason", reason}});
+    });
+    nb::tuple cache_miss_output = cache_miss();
+    if (!cache_miss_output.ptr()) {
+      return nb::object();
+    }
+    if (recovery_scope != nullptr && recovery_scope->has_executed()) {
+      recovery_scope->SetPyArgs(make_py_args_tuple());
+    }
+    return nb::object(cache_miss_output[0]);
+  };
 
   CallSignature call_signature;
   std::vector<nb::object> keep_alive_objects;
@@ -709,7 +742,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
       pytree_registry_.get(), call_signature.arg_signature, flat_dynamic_args);
   if (!status.ok()) {
     VLOG(2) << "ParseArguments failed: " << status;
-    return fallback_to_cache_miss();
+    return fallback_to_cache_miss("parse_arguments_failed");
   }
 
   // Perform a few checks for the arguments. Currently we are only allowing
@@ -734,7 +767,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
     if (!py_array.committed() && sharding_num_devices > 1) {
       VLOG(2) << "PyArray argument is not committed and number of global "
                  "devices is more than 1; fallback to python.";
-      return fallback_to_cache_miss();
+      return fallback_to_cache_miss("uncommitted_multi_device_array");
     }
   }
 
@@ -742,7 +775,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   status = ComputeCallSignature(flat_dynamic_args, enable_x64, call_signature);
   if (!status.ok()) {
     VLOG(2) << "ComputeCallSignature failed: " << status;
-    return fallback_to_cache_miss();
+    return fallback_to_cache_miss("compute_call_signature_failed");
   }
 
   VLOG(2) << "CallSignature:\n" << call_signature.DebugString();
@@ -792,6 +825,10 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
         executables_->Remove(call_signature);
       }
 
+      if (recovery_scope != nullptr && recovery_scope->has_executed()) {
+        recovery_scope->SetPyArgs(make_py_args_tuple());
+      }
+
       // We have already computed the result in the miss path so we can return
       // it. We are even *required* to do so if there are donated arguments,
       // because any donated buffers will now be invalid.
@@ -812,40 +849,27 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
 
   if (cache_entry->fall_back_to_python) {
     VLOG(2) << "cpp pjit fallback to python.";
-    return fallback_to_cache_miss();
+    return fallback_to_cache_miss("cache_entry_fall_back_to_python");
   }
 
-  absl::InlinedVector<PyArgSignature, 2> dynamic_arg_signatures;
-  dynamic_arg_signatures.reserve(cache_entry->const_args.size() +
-                                 flat_dynamic_args.size());
-  if (!cache_entry->const_args.empty()) {
-    flat_dynamic_args.reserve(cache_entry->const_args.size() +
-                              flat_dynamic_args.size());
-    flat_dynamic_args.insert(flat_dynamic_args.begin(),
-                             cache_entry->const_args.begin(),
-                             cache_entry->const_args.end());
-
-    for (nb::handle const_arg : cache_entry->const_args) {
-      ABSL_ASSIGN_OR_RETURN(auto const_arg_signature,
-                            PyArgSignatureOfValue(const_arg, enable_x64));
-      dynamic_arg_signatures.push_back(std::move(const_arg_signature));
+  for (nb::handle const_arg : cache_entry->const_args) {
+    if (const_arg.type().ptr() == PyArray::type().ptr() &&
+        nb::borrow<PyArray>(const_arg).IsDeleted()) {
+      return xla::InvalidArgument("Array has been deleted.");
     }
-  }
-  for (const auto& arg : call_signature.dynamic_arg_signatures) {
-    dynamic_arg_signatures.push_back(std::move(arg));
   }
 
   PyUserContextScope user_context_scope;
   // A vector of [num_inputs].
   auto num_args_arrays = PrepareIfrtInputs(
-      *cache_entry->executable, flat_dynamic_args, dynamic_arg_signatures,
+      *cache_entry->executable, cache_entry->const_args, flat_dynamic_args,
       enable_x64, cache_entry->kept_var_bitvec, cache_entry->in_shardings,
       cache_entry->in_device_local_layouts, shard_arg_fallback_,
       keep_alive_objects);
 
   if (!num_args_arrays.ok()) {
     VLOG(2) << "Failed to prepare IFRT inputs: " << num_args_arrays.status();
-    return fallback_to_cache_miss();
+    return fallback_to_cache_miss("prepare_ifrt_inputs_failed");
   }
 
   xla::ifrt::ExecuteOptions execute_options =
@@ -858,6 +882,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   }
   PopulateCallLocation(execute_options,
                        xla::ifrt::UserContextScope::current().get());
+  PopulateExecutionOptions(execute_options);
 
   // Check if the thread guard is active and should prevent execution.
   // Skipped for portable executables.
@@ -866,16 +891,33 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
         *cache_entry->executable->ifrt_executable()->devices()));
   }
 
-  // A vector of [num_outputs].
-  std::vector<xla::ifrt::ArrayRef> output_arrays;
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 91
+  std::vector<const xla::ifrt::Array*> input_ifrt_arrays;
+  if (recovery_scope != nullptr) {
+    execute_options.fill_recovery_future = true;
+    input_ifrt_arrays.reserve(num_args_arrays->size());
+    for (const xla::ifrt::ArrayRef& arr : *num_args_arrays) {
+      input_ifrt_arrays.push_back(arr.get());
+    }
+  }
+#endif
+  xla::ifrt::LoadedExecutable::ExecuteResult result;
   {
     nb::gil_scoped_release gil_release;
-    ABSL_ASSIGN_OR_RETURN(auto result,
+    ABSL_ASSIGN_OR_RETURN(result,
                           cache_entry->executable->ifrt_executable()->Execute(
                               absl::MakeSpan(*num_args_arrays), execute_options,
                               /*devices=*/std::nullopt));
-    output_arrays = std::move(result.outputs);
   }
+  // A vector of [num_outputs].
+  std::vector<xla::ifrt::ArrayRef> output_arrays = std::move(result.outputs);
+#if defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 91
+  if (recovery_scope != nullptr) {
+    recovery_scope->RecordExecution(
+        std::move(result.recovery_future), cache_entry->executable->client(),
+        std::move(input_ifrt_arrays), make_py_args_tuple());
+  }
+#endif
 
   // Convert the ifrt::Array objects to PyArray.
   int num_outputs = output_arrays.size();
@@ -901,11 +943,9 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   // If there is a post-hook function, call it with the inputs and the outputs.
   std::optional<nb::object> post_hook = GetPostHook();
   if (post_hook) {
-    nb::tuple args_tuple =
-        nb::steal<nb::tuple>(PyTuple_New(num_positional_args));
+    nb::tuple_builder args_tuple(num_positional_args);
     for (size_t i = 0; i < num_positional_args; ++i) {
-      Py_INCREF(args[i]);
-      PyTuple_SET_ITEM(args_tuple.ptr(), i, args[i]);
+      args_tuple.put(nb::handle(args[i]));
     }
     nb::dict kwargs;
     if (kwnames) {
@@ -914,7 +954,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
             nb::borrow(args[num_positional_args + i]);
       }
     }
-    (*post_hook)(nb::handle(callable.ptr()), args_tuple, kwargs,
+    (*post_hook)(nb::handle(callable.ptr()), args_tuple.commit(), kwargs,
                  nb::handle(out.ptr()));
   }
 
@@ -1055,6 +1095,7 @@ void PjitFunction::ClearPythonReferences() {
 struct PjitFunctionObject {
   PyObject_HEAD;
   vectorcallfunc vectorcall;
+  bool fun_initialized;
   PjitFunction fun;
 
   // Doubly-linked list of PjitFunctionObjects, protected by
@@ -1116,7 +1157,8 @@ PjitFunctionStore pjit_function_store;
 PyObject* PjitFunction_Type = nullptr;
 
 bool PjitFunction::IsPjitFunction(nb::handle handle) {
-  return handle.type().ptr() == PjitFunction_Type;
+  return handle.type().ptr() == PjitFunction_Type &&
+         reinterpret_cast<PjitFunctionObject*>(handle.ptr())->fun_initialized;
 }
 
 PjitFunction* PjitFunction::AsPjitFunctionUnchecked(nb::handle handle) {
@@ -1135,6 +1177,10 @@ extern "C" {
 PyObject* PjitFunction_tp_vectorcall(PyObject* callable, PyObject* const* args,
                                      size_t nargs, PyObject* kwnames) {
   PjitFunctionObject* o = reinterpret_cast<PjitFunctionObject*>(callable);
+  if (!o->fun_initialized) {
+    PyErr_SetString(PyExc_TypeError, "Uninitialized PjitFunction");
+    return nullptr;
+  }
   tsl::profiler::TraceMe traceme([&] {
     return absl::StrCat("PjitFunction(", o->fun.function_name(), ")");
   });
@@ -1167,6 +1213,8 @@ PyObject* PjitFunction_tp_new(PyTypeObject* subtype, PyObject* args,
       reinterpret_cast<PjitFunctionObject*>(subtype->tp_alloc(subtype, 0));
   if (!self) return nullptr;
 
+  self->fun_initialized = false;
+  self->next = self->prev = nullptr;
   self->vectorcall = PjitFunction_tp_vectorcall;
   return reinterpret_cast<PyObject*>(self);
 }
@@ -1175,14 +1223,19 @@ void PjitFunction_tp_dealloc(PyObject* self) {
   PyObject_GC_UnTrack(self);
   PyTypeObject* tp = Py_TYPE(self);
   PjitFunctionObject* o = reinterpret_cast<PjitFunctionObject*>(self);
-  pjit_function_store.Remove(o);
+  if (o->fun_initialized) {
+    pjit_function_store.Remove(o);
+  }
   PyObject_ClearWeakRefs(self);
 #if PY_VERSION_HEX < 0x030D0000
   _PyObject_ClearManagedDict(self);
 #else
   PyObject_ClearManagedDict(self);
 #endif
-  o->fun.~PjitFunction();
+  if (o->fun_initialized) {
+    o->fun.~PjitFunction();
+    o->fun_initialized = false;
+  }
   tp->tp_free(self);
   Py_DECREF(tp);
 }
@@ -1196,6 +1249,9 @@ int PjitFunction_tp_traverse(PyObject* self, visitproc visit, void* arg) {
 #else
   PyObject_VisitManagedDict(self, visit, arg);
 #endif
+  if (!o->fun_initialized) {
+    return 0;
+  }
   Py_VISIT(o->fun.cache_miss().ptr());
   Py_VISIT(o->fun.shard_arg_fallback().ptr());
   Py_VISIT(o->fun.global_cache_key().ptr());
@@ -1213,7 +1269,9 @@ int PjitFunction_tp_clear(PyObject* self) {
 #else
   PyObject_ClearManagedDict(self);
 #endif
-  o->fun.ClearPythonReferences();
+  if (o->fun_initialized) {
+    o->fun.ClearPythonReferences();
+  }
   return 0;
 }
 
@@ -1265,10 +1323,16 @@ void InitializePjitFunction(
       std::move(static_argnums), std::move(static_argnames),
       std::move(global_cache_key), std::move(pytree_registry),
       std::move(shard_arg_fallback), std::move(cache));
-  // Handled separately because it is not exception safe to call this
-  // in the constructor because it leaves the object improperly constructed.
-  fn_obj->fun.InitExecutables();
+  try {
+    // Handled separately because it is not exception safe to call this
+    // in the constructor because it leaves the object improperly constructed.
+    fn_obj->fun.InitExecutables();
+  } catch (...) {
+    fn_obj->fun.~PjitFunction();
+    throw;
+  }
 
+  fn_obj->fun_initialized = true;
   // Only add the executable to the store after executables_ has been
   // initialized. We want only fully constructed executables in the store.
   pjit_function_store.Insert(fn_obj);
@@ -1512,16 +1576,16 @@ class NumpyHandler : public ShardArgsHandler {
         byte_strides[d] = ndarray.strides(d);
       }
 
-      std::function<void()> on_done = [py_buffer_ref]() {
-        // keeps py_buffer_ref alive
-      };
-
       xla::ifrt::Client::HostBuffer host_buffer = {
           .data = shard_ptr,
           .dtype = ifrt_dtype,
           .shape = shard_shape,
           .byte_strides = std::move(byte_strides),
-          .on_done = std::move(on_done),
+#if JAX_XLA_VERSION_NUMBER >= 90
+          .hold = py_buffer_ref,
+#else
+          .on_done = py_buffer_ref,
+#endif
       };
       spec.buffers.push_back({{i}, std::move(host_buffer)});
     }
@@ -1664,6 +1728,14 @@ void BuildPjitSubmodule(nb::module_& m) {
       nb::is_method());
   cfun.attr("__setstate__") = nb::cpp_function(
       [](nb::object& self, const nb::dict& pickle) {
+        if (self.type().ptr() != PjitFunction_Type) {
+          throw nb::type_error("Expected a PjitFunction");
+        }
+        PjitFunctionObject* fn_obj =
+            reinterpret_cast<PjitFunctionObject*>(self.ptr());
+        if (fn_obj->fun_initialized) {
+          throw xla::XlaRuntimeError("PjitFunction is already initialized");
+        }
         int version = nb::cast<int>(pickle["version"]);
         if (version != kPjitFunctionPickleVersion) {
           throw std::invalid_argument(absl::StrFormat(
@@ -1691,12 +1763,12 @@ void BuildPjitSubmodule(nb::module_& m) {
             nb::cast<nb::callable>(pickle["shard_arg_fallback"]);
         nb_class_ptr<PjitFunctionCache> cache =
             nb::cast<nb_class_ptr<PjitFunctionCache>>(pickle["cache"]);
-        InitializePjitFunction(
-            reinterpret_cast<PjitFunctionObject*>(self.ptr()),
-            std::move(function_name), std::move(fun), std::move(cache_miss),
-            std::move(static_argnums), std::move(static_argnames),
-            std::move(global_cache_key), std::move(pytree_registry),
-            std::move(shard_arg_fallback), std::move(cache));
+        InitializePjitFunction(fn_obj, std::move(function_name), std::move(fun),
+                               std::move(cache_miss), std::move(static_argnums),
+                               std::move(static_argnames),
+                               std::move(global_cache_key),
+                               std::move(pytree_registry),
+                               std::move(shard_arg_fallback), std::move(cache));
       },
       nb::is_method());
   cfun.attr("__signature__") = xla::nb_property_readonly(

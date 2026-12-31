@@ -16,16 +16,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-import enum
 import functools
 from functools import partial
 import math
 import operator as op
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from jax._src import api
 from jax._src import basearray
-from jax._src import config
 from jax._src import core
 from jax._src import dtypes
 from jax._src import errors
@@ -38,7 +36,7 @@ from jax._src.indexing import dslice
 from jax._src.interpreters import mlir
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton, Format, Layout
-from jax._src.lib import _jax, ifrt_version, jaxlib_extension_version
+from jax._src.lib import _jax
 from jax._src.lib import xla_client as xc
 from jax._src.mesh import (empty_concrete_mesh, empty_abstract_mesh,
                            use_abstract_mesh)
@@ -62,7 +60,7 @@ Index = tuple[slice, ...]
 PRNGKeyArray = Any  # TODO(jakevdp): fix cycles and import this.
 
 def _get_device(a: ArrayImpl) -> Device:
-  devices = a.sharding._internal_device_list
+  devices = a.sharding._device_assignment
   if len(devices) != 1:
     raise ValueError(
         "When making an array from single-device arrays the input arrays must "
@@ -129,19 +127,6 @@ def _reconstruct_array(fun, args, arr_state, aval_state):
     aval = core.ShapedArray(np_value.shape, np_value.dtype, weak_type=True)
     np_value = literals.TypedNdArray(np_value, aval=aval)
   return api.device_put(np_value)
-
-
-@cache(max_size=4096, trace_context_in_key=False)
-def _cached_index_calc(s, shape):
-  map_ = s.addressable_devices_indices_map(shape)
-  seen_h_indices = set()
-  l = []
-  for array_index, index in enumerate(map_.values()):
-    h_index = hashed_index(index)
-    if h_index not in seen_h_indices:
-      seen_h_indices.add(h_index)
-      l.append((array_index, index))
-  return l
 
 
 @cache(max_size=4096, trace_context_in_key=False)
@@ -308,7 +293,10 @@ class ArrayImpl(basearray.Array):
 
   @property
   def sharding(self):
-    return self._sharding
+    s = self._sharding
+    if isinstance(s, NamedSharding):
+      assert not s.spec.unreduced
+    return s
 
   @property
   def device(self):
@@ -366,10 +354,8 @@ class ArrayImpl(basearray.Array):
     return self._value.tolist()
 
   def __format__(self, format_spec):
-    if isinstance(self.sharding, NamedSharding) and self.sharding.spec.unreduced:
-      return repr(self)
-    elif (self.is_fully_addressable or self.is_fully_replicated and
-          self.sharding.has_addressable_devices):
+    if (self.is_fully_addressable or self.is_fully_replicated and
+        self.sharding.has_addressable_devices):
       # Simulates behavior of https://github.com/numpy/numpy/pull/9883
       return format(self._value if self.ndim else self._value[()], format_spec)
     else:
@@ -398,9 +384,7 @@ class ArrayImpl(basearray.Array):
     else:
       dtype_str = f'dtype={self.dtype.name}'
 
-    if isinstance(self.sharding, NamedSharding) and self.sharding.spec.unreduced:
-      return f"Array(shape={self.shape}, {dtype_str}, sharding={self.sharding})"
-    elif self.is_fully_addressable or self.is_fully_replicated:
+    if self.is_fully_addressable or self.is_fully_replicated:
       line_width = np.get_printoptions()["linewidth"]
       if self.size == 0:
         s = f"[], shape={self.shape}"
@@ -418,10 +402,8 @@ class ArrayImpl(basearray.Array):
       return f"{prefix}shape={self.shape}, {dtype_str})"
 
   def __str__(self):
-    if isinstance(self.sharding, NamedSharding) and self.sharding.spec.unreduced:
-      return repr(self)
-    elif (self.is_fully_addressable or self.is_fully_replicated and
-          self.sharding.has_addressable_devices) and self.nbytes < 1 << 20:
+    if (self.is_fully_addressable or self.is_fully_replicated and
+        self.sharding.has_addressable_devices) and self.nbytes < 1 << 20:
       return str(self._value)  # doesn't print Array(...)
     else:
       return repr(self)
@@ -467,7 +449,7 @@ class ArrayImpl(basearray.Array):
                      dl_device=dl_device,
                      copy=copy)
 
-  def __dlpack_device__(self) -> tuple[enum.Enum, int]:
+  def __dlpack_device__(self) -> tuple[DLDeviceType, int]:
     if len(self._arrays) != 1:
       raise BufferError("__dlpack__ only supported for unsharded arrays.")
 
@@ -663,14 +645,7 @@ class ArrayImpl(basearray.Array):
   def copy_to_host_async(self):
     self._check_if_deleted()
     if self._npy_value is None:
-      if jaxlib_extension_version >= 495 and ifrt_version >= 71:
-        _jax.batched_copy_to_host_async([self])
-      else:
-        if self.is_fully_replicated and self.sharding.has_addressable_devices:
-          self._copy_single_device_array_to_host_async()
-          return
-        for i, _ in _cached_index_calc(self.sharding, self.shape):
-          self._arrays[i]._copy_single_device_array_to_host_async()
+      _jax.batched_copy_to_host_async([self])
 
   @property
   @functools.partial(profiler.annotate_function, name="np.asarray(jax.Array)")
@@ -691,28 +666,11 @@ class ArrayImpl(basearray.Array):
             " inspect the addressable (process local) shards."
         )
 
-      if jaxlib_extension_version >= 495 and ifrt_version >= 71:
-        # Copy the entire array to host in one go.
-        npy_value, did_copy = self._to_np_array_did_copy()
-        if did_copy:
-          self._npy_value = npy_value
-        return npy_value
-      else:
-        if self.is_fully_replicated and self.sharding.has_addressable_devices:
-          npy_value, did_copy = self._single_device_array_to_np_array_did_copy()
-          if did_copy:
-            self._npy_value = npy_value
-          return npy_value
-
-        # Copy each unique shard to host.
-        for i, _ in _cached_index_calc(self.sharding, self.shape):
-          self._arrays[i]._copy_single_device_array_to_host_async()
-
-        npy_value = np.empty(self.shape, self.dtype)
-        for i, ind in _cached_index_calc(self.sharding, self.shape):
-          npy_value[ind], _ = self._arrays[i]._single_device_array_to_np_array_did_copy()
-        npy_value.flags.writeable = False
+      # Copy the entire array to host in one go.
+      npy_value, did_copy = self._to_np_array_did_copy()
+      if did_copy:
         self._npy_value = npy_value
+      return npy_value
     return self._npy_value
 
 
@@ -833,7 +791,7 @@ def make_array_from_callback(
     return r
 
   if sharding.is_fully_replicated:
-    devices = list(sharding._internal_device_list.addressable_device_list)
+    devices = list(sharding._device_assignment.addressable_device_list)
     # Only compute data once.
     per_device_values = [get_data((slice(None),) * len(shape))] * len(devices)
   else:
@@ -862,7 +820,8 @@ def make_array_from_callback(
         and first_value._committed
         and sharding.is_fully_replicated
         and first_value.is_fully_replicated
-        and first_value.sharding._device_assignment == tuple(devices)
+        and (first_value.sharding._device_assignment ==
+             pxla._create_device_list_cached(tuple(devices)))
         and first_value.format.layout == dll):
       return first_value
 
@@ -874,8 +833,8 @@ def make_array_from_callback(
     )
 
   if dll is not None:
-    devices = [Format(dll, make_single_device_sharding(d)) for d in devices]
-    # pxla.batched_device_put doesn't support Layout... Take the slow route
+    devices = [Format(dll, make_single_device_sharding(
+        d, memory_kind=sharding.memory_kind)) for d in devices]
     arrays = api.device_put(per_device_values, devices)
     return ArrayImpl(aval, sharding, arrays, committed=True)
 
@@ -888,7 +847,7 @@ def make_array_from_callback(
 
 
 def make_array_from_process_local_data(
-    sharding,  # PyTree[jax.sharding.Sharding]
+    sharding,  # PyTree[jax.sharding.Sharding | Format]
     local_data,  # PyTree[np.ndarray]
     global_shape=None):  # PyTree[Shape]
   # pyformat: disable
@@ -1028,19 +987,28 @@ def make_array_from_process_local_data(
   return tree_unflatten(treedef, out)
 
 def _array_from_process_local_data(
-    local_data: np.ndarray, sharding: Sharding,
+    local_data: np.ndarray, sharding: Sharding | Format,
     global_shape: Shape | None = None) -> ArrayImpl:
   # TODO(sandler): consider supporting partially specified global_shape or
   # making local_to_global_shape available in the api.
+  processed_sharding = (
+      sharding.sharding if isinstance(sharding, Format) else sharding)
+  if not isinstance(processed_sharding, Sharding):
+    raise TypeError(
+        "sharding should be an instance of `jax.sharding`. Got"
+        f" {processed_sharding} of type {type(processed_sharding)}")
   local_shape = local_data.shape
   if global_shape is None:
-    global_shape = local_to_global_shape(sharding, local_shape)  # pyrefly: ignore[bad-assignment]
-    assert global_shape is not None
-    if None in global_shape:
+    resolved_global_shape = local_to_global_shape(
+        processed_sharding, local_shape)
+    assert resolved_global_shape is not None
+    if None in resolved_global_shape:
       raise ValueError(
           "Unable to compute global_shape due to non-uniform sharding."
-          f" Specify global shape directly. Partially computed {global_shape=}."
+          f" Specify global shape directly. Partially computed"
+          f" global_shape={resolved_global_shape!r}."
       )
+    global_shape = tuple(d for d in resolved_global_shape if d is not None)
   elif None in global_shape:
     raise ValueError(f"{global_shape=} has Nones. This is not supported.")
   full_dim = []
@@ -1049,7 +1017,8 @@ def _array_from_process_local_data(
   ):
     full_dim.append(data_dim == global_dim)
     if data_dim != global_dim:
-      process_slice = num_addressable_indices(sharding, i, global_shape)
+      process_slice = num_addressable_indices(
+          processed_sharding, i, global_shape)
       if process_slice != data_dim:
         raise ValueError(
             "Invalid host data, each dimension should match either global or "
@@ -1057,7 +1026,8 @@ def _array_from_process_local_data(
             f"elements. Process addresses {process_slice} elements and "
             f"{global_shape=}."
         )
-  addressable_shards = sharding.addressable_devices_indices_map(global_shape)
+  addressable_shards = processed_sharding.addressable_devices_indices_map(
+      global_shape)
   shard = next(iter(addressable_shards.values()))
   assert shard is not None
   shard_shape = _get_shape_from_index(shard, global_shape)
@@ -1169,6 +1139,128 @@ def _get_aval_array(self):
 core.pytype_aval_mappings[ArrayImpl] = _get_aval_array
 
 
+class UnreducedShard(Shard):
+  def __init__(self, lo_shard: Shard, sharding: Sharding, global_shape: Shape):
+    super().__init__(lo_shard.device, sharding, global_shape)
+    self._lo_shard = lo_shard
+
+  @property
+  def replica_id(self) -> int:
+    return self._lo_shard.replica_id
+
+  @functools.cached_property
+  def data(self):
+    if (d := self._lo_shard.data) is None:
+      return None
+    k = len(self._sharding.spec.unreduced)  # type: ignore
+    assert d.shape[:k] == (1,) * k, (d.shape, k)
+    with (_internal_use_concrete_mesh(empty_concrete_mesh),
+          use_abstract_mesh(empty_abstract_mesh)):
+      return d.reshape(d.shape[k:])
+
+
+class UnreducedArray(basearray.Array):
+  __array_priority__ = 1000
+  __slots__ = ['_hi_aval', '_lo_val']
+  __hash__ = None
+
+  def __init__(self, hi_aval: core.ShapedArray, lo_val: Any):
+    self._hi_aval = hi_aval
+    self._lo_val = lo_val
+
+  def _is_traced_array(self) -> bool:
+    return True
+
+  aval = property(lambda self: self._hi_aval)
+  shape = property(lambda self: self._hi_aval.shape)
+  dtype = property(lambda self: self._hi_aval.dtype)
+  ndim = property(lambda self: self._hi_aval.ndim)
+  size = property(lambda self: self._hi_aval.size)
+  weak_type = property(lambda self: self._hi_aval.weak_type)
+  _committed = property(lambda self: self._lo_val._committed)
+  committed = property(lambda self: self._lo_val.committed)
+  device = property(lambda self: self._lo_val.device)
+  is_fully_addressable = property(lambda self: self._lo_val.is_fully_addressable)
+  is_fully_replicated = property(lambda self: self.sharding.is_fully_replicated)
+
+  def devices(self):
+    return self._lo_val.devices()
+
+  def delete(self):
+    self._lo_val.delete()
+
+  def is_deleted(self):
+    return self._lo_val.is_deleted()
+
+  @property
+  def sharding(self):
+    spec = self._hi_aval.sharding.spec
+    lo_s = self._lo_val.sharding
+    assert isinstance(lo_s, NamedSharding), lo_s
+    spec = spec.update(partitions=lo_s.spec.partitions[len(spec.unreduced):])
+    return lo_s.update(spec=spec)
+
+  @property
+  def format(self):
+    lo_f = getattr(self._lo_val, 'format', None)
+    if lo_f is None:
+      return None
+    lo_l = lo_f.layout
+    if isinstance(lo_l, Layout) and (k := len(self._hi_aval.sharding.spec.unreduced)):
+      lo_l = lo_l.update(
+          major_to_minor=tuple(m - k for m in lo_l.major_to_minor if m >= k))
+    return Format(lo_l, self.sharding)
+
+  @property
+  def addressable_shards(self):
+    s = self.sharding
+    return [UnreducedShard(sh, s, self.shape)
+            for sh in self._lo_val.addressable_shards]
+
+  @property
+  def global_shards(self):
+    s = self.sharding
+    return [UnreducedShard(sh, s, self.shape)
+            for sh in self._lo_val.global_shards]
+
+  def addressable_data(self, index: int):
+    return self.addressable_shards[index].data
+
+  def block_until_ready(self):
+    self._lo_val.block_until_ready()
+    return self
+
+  def copy_to_host_async(self):
+    self._lo_val.copy_to_host_async()
+
+  @property
+  def _value(self) -> np.ndarray:
+    raise RuntimeError(
+        "Fetching value for `jax.Array` that is unreduced is not allowed.")
+
+  def __array__(self, dtype=None, context=None, copy=None):
+    del context, copy
+    return np.asarray(self._value, dtype=dtype)
+
+  def __len__(self):
+    if self.ndim == 0:
+      raise TypeError("len() of unsized object")
+    return self.shape[0]
+
+  def __iter__(self):
+    if self.ndim == 0:
+      raise TypeError("iteration over a 0-d array")
+    return (self[i] for i in range(self.shape[0]))
+
+  def __repr__(self):
+    wt = ', weak_type=True' if self.aval.weak_type else ''
+    return f"Array(shape={self.shape}, dtype={self.dtype.name}{wt}, sharding={self.sharding})"
+
+
+core.pytype_aval_mappings[UnreducedArray] = lambda x: x._hi_aval
+dtypes.register_canonicalize_value_handler(UnreducedArray, lambda x: x)
+
+
 def _array_mlir_constant_handler(val, aval):
   try:
     return mlir.ir_constant(val._value)
@@ -1183,9 +1275,6 @@ def _array_mlir_constant_handler(val, aval):
     raise
 
 mlir.register_constant_handler(ArrayImpl, _array_mlir_constant_handler)
-
-if config.use_simplified_jaxpr_constants.value:
-  core.literalable_types.add(ArrayImpl)
 
 # NOTE(skye): we could refactor to generate _multi_slice parameters directly
 # from the input ShardingSpec, rather than the indices. However, this would
@@ -1277,8 +1366,8 @@ def _fallback_check_via_indices(src_sharding, dst_sharding, shape):
 def _sharding_indices_and_eq(src_sharding, dst_sharding, ndim):
   hlos_eq = are_hlo_shardings_equal(src_sharding._to_xla_hlo_sharding(ndim),
                                     dst_sharding._to_xla_hlo_sharding(ndim))
-  len_eq = (len(src_sharding._internal_device_list.addressable_device_list) ==
-            len(dst_sharding._internal_device_list.addressable_device_list))
+  len_eq = (len(src_sharding._device_assignment.addressable_device_list) ==
+            len(dst_sharding._device_assignment.addressable_device_list))
   return hlos_eq and len_eq
 
 
@@ -1304,7 +1393,7 @@ def _array_shard_arg(xs, shardings, layouts, copy_semantics):
         raise NotImplementedError(
             "Cannot reshard an input that is not fully addressable")
     else:
-      devices = sharding._internal_device_list.addressable_device_list
+      devices = sharding._device_assignment.addressable_device_list
       if same_sharding and same_layout:
         # Add a placeholder result that will be filled in later.
         results.append(None)
@@ -1341,25 +1430,15 @@ def _array_global_result_handler(global_aval, out_sharding, committed):
       return literals.TypedNdArray(np.zeros(global_aval.shape, dtypes.float0),
                                    aval=global_aval)
     phys_aval = core.physical_aval(global_aval)
-    if TYPE_CHECKING or jaxlib_extension_version >= 489:
-      return xc.array_result_handler(
-          phys_aval, out_sharding, committed=committed
-      ).wrap(handler)
-    else:
-      return xc.array_result_handler(
-          phys_aval, out_sharding, committed=committed, _skip_checks=True
-      ).wrap(handler)
+    return xc.array_result_handler(
+        phys_aval, out_sharding, committed=committed
+    ).wrap(handler)
   if dtypes.issubdtype(global_aval.dtype, dtypes.extended):
     return global_aval.dtype._rules.global_sharded_result_handler(
         global_aval, out_sharding, committed)
-  if TYPE_CHECKING or jaxlib_extension_version >= 489:
-    return xc.array_result_handler(
-        global_aval, out_sharding, committed=committed
-    )
-  else:
-    return xc.array_result_handler(
-        global_aval, out_sharding, committed=committed, _skip_checks=True
-    )
+  return xc.array_result_handler(
+      global_aval, out_sharding, committed=committed
+  )
 pxla.global_result_handlers[core.ShapedArray] = _array_global_result_handler
 
 # Token handlers

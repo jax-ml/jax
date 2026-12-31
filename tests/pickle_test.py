@@ -76,6 +76,31 @@ class CloudpickleTest(jtu.JaxTestCase):
     actual = g_unpickled(32)
     self.assertEqual(expected, actual)
 
+  def test_uninitialized_pjit_function(self):
+    valid = jax.jit(lambda x: x)
+    valid(1)
+    pjit_cls = type(valid)
+    fn = pjit_cls.__new__(pjit_cls)
+    with self.assertRaises((RuntimeError, TypeError, ValueError)):
+      fn._cache_size()
+    with self.assertRaises((RuntimeError, TypeError, ValueError)):
+      fn._clear_cache()
+    with self.assertRaises((RuntimeError, TypeError, ValueError)):
+      fn.__getstate__()
+    with self.assertRaises(TypeError):
+      fn(1)
+
+    bad_state = dict(valid.__getstate__())
+    bad_state["global_cache_key"] = {}
+    with self.assertRaises(ValueError):
+      fn.__setstate__(bad_state)
+    del fn
+
+    with self.assertRaises(RuntimeError):
+      valid.__setstate__(valid.__getstate__())
+    jax.clear_caches()
+    self.assertEqual(valid._cache_size(), 0)
+
 
 class PickleTest(jtu.JaxTestCase):
 
@@ -212,6 +237,17 @@ class PickleTest(jtu.JaxTestCase):
       self.assertEqual(type(l), type(n))
       self.assertEqual(l, n)
       self.assertEqual(l.dtype, n.dtype)
+
+  def test_pickle_compile_options(self):
+    opts = xc.CompileOptions()
+    opts.num_replicas = 2
+    restored = pickle.loads(pickle.dumps(opts))
+    self.assertEqual(restored.num_replicas, 2)
+
+    for bad_state in ((), (b"", b"")):
+      with self.assertRaises(RuntimeError):
+        uninit = xc.CompileOptions.__new__(xc.CompileOptions)
+        uninit.__setstate__(bad_state)
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

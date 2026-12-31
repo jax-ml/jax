@@ -21,6 +21,7 @@ import random
 import unittest
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 from jax import jit
 from jax import lax
@@ -1366,7 +1367,8 @@ class BCOOTest(sptu.SparseTestCase):
       ],
       [
           dict(dense_shapes=shapes, dense_perm=perm)
-          for shapes in [[(), ()]]  # TODO(jakevdp) add support for dense shapes
+          # Dense layouts are covered by test_bcoo_reshape_dense_dimensions.
+          for shapes in [[(), ()]]
           for perm in itertools.permutations(range(len(shapes[0])))
       ],
       dtype=jtu.dtypes.numeric,
@@ -1403,6 +1405,29 @@ class BCOOTest(sptu.SparseTestCase):
     if jnp.issubdtype(dtype, jnp.floating):
       self._CheckGradsSparse(dense_func, sparse_func, args_maker)
 
+  @parameterized.named_parameters(
+      ("unit_dimensions", (2, 2), (1, 2, 1, 2), 0, 1, None),
+      ("batch_and_dense", (2, 6, 4), (2, 2, 3, 4), 1, 1, None),
+      ("split_dense", (2, 3, 4), (2, 3, 2, 2), 1, 1, None),
+      ("merge_dense", (2, 3, 2, 2), (2, 3, 4), 1, 2, None),
+      ("permute_dense", (2, 3, 2, 4), (2, 3, 4, 2), 1, 2,
+       (0, 1, 3, 2)),
+  )
+  def test_bcoo_reshape_dense_dimensions(
+      self, shape, new_sizes, n_batch, n_dense, dimensions):
+    # Regression test for https://github.com/jax-ml/jax/issues/24795.
+    rng = sptu.rand_bcoo(self.rng(), n_batch=n_batch, n_dense=n_dense)
+    args_maker = lambda: [rng(shape, np.float32)]
+    dense_func = partial(lax.reshape, new_sizes=new_sizes, dimensions=dimensions)
+    if dimensions is None:
+      sparse_func = lambda x: x.reshape(new_sizes)
+    else:
+      sparse_func = partial(
+          sparse.bcoo_reshape, new_sizes=new_sizes, dimensions=dimensions)
+
+    self._CheckAgainstDense(dense_func, sparse_func, args_maker)
+    self._CheckGradsSparse(dense_func, sparse_func, args_maker)
+
   def test_bcoo_reshape_error(self):
     x = sparse.BCOO.fromdense(jnp.ones((2, 2, 3)), n_batch=1)
     with self.assertRaisesRegex(ValueError, ".*cannot mix batch and sparse dimensions.*"):
@@ -1410,6 +1435,9 @@ class BCOOTest(sptu.SparseTestCase):
     y = sparse.BCOO((x.data[:1], x.indices), shape=x.shape)
     with self.assertRaisesRegex(NotImplementedError, "reshape of arrays with broadcasted batch dimensions."):
       y.reshape(2, 3, 2)
+    z = sparse.BCOO.fromdense(jnp.ones((2, 3, 4)), n_batch=1, n_dense=1)
+    with self.assertRaisesRegex(ValueError, ".*cannot mix sparse and dense dimensions.*"):
+      z.reshape(2, 2, 6)
 
   @jtu.sample_product(
       [
@@ -1665,6 +1693,24 @@ class BCOOTest(sptu.SparseTestCase):
       self._CheckGradsSparse(dense_func, sparse_func, args_maker)
 
   @jtu.sample_product(
+      index_dtypes=[("uint8", "int32"), ("int32", "uint8")],
+      n_batch=[0, 1],
+      dimension=[0, 1],
+  )
+  @jax.numpy_dtype_promotion('standard')
+  def test_bcoo_concatenate_mixed_index_dtypes(self, index_dtypes, n_batch, dimension):
+    # Regression test for https://github.com/jax-ml/jax/issues/22399
+    # With 200 rows, the offset row indices don't fit in uint8.
+    rng = jtu.rand_some_zero(self.rng())
+    mats = [rng((200, 4), "float32") for _ in index_dtypes]
+    sparse_mats = [
+        sparse.BCOO.fromdense(mat, n_batch=n_batch, index_dtype=index_dtype)
+        for mat, index_dtype in zip(mats, index_dtypes)]
+    result = sparse.bcoo_concatenate(sparse_mats, dimension=dimension)
+    self.assertEqual(result.indices.dtype, jnp.int32)
+    self.assertArraysEqual(result.todense(), np.concatenate(mats, axis=dimension))
+
+  @jtu.sample_product(
       lhs_shape=[(1, 1, 5), (1, 1, 10)],
       rhs_shape=[(1, 1, 5), (1, 1, 10)],
       padding=["SAME", "VALID", [(3, 3)]],
@@ -1737,6 +1783,11 @@ class BCOOTest(sptu.SparseTestCase):
     self.assertEqual(mat_new.n_batch, n_batch_out)
     self.assertEqual(mat_new.n_dense, n_dense_out)
     self.assertArraysEqual(mat.todense(), mat_new.todense())
+
+  def test_bcoo_update_layout_bad_on_inefficient(self):
+    mat = sparse.BCOO.fromdense(jnp.arange(6).reshape(2, 3))
+    with self.assertRaisesRegex(ValueError, "on_inefficient='raise'"):
+      sparse.bcoo_update_layout(mat, n_batch=1, on_inefficient='raise')
 
   def test_bcoo_update_layout_method(self, shape=(2, 3, 4)):
     # simple test to make sure update_layout method properly forwards.

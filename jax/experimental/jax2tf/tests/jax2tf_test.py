@@ -1375,6 +1375,10 @@ class Jax2TfTest(JaxToTfTestCase):
     # ref: https://github.com/jax-ml/jax/issues/24236
     if tf.version.VERSION.split(".") <= ["2", "18", "0"]:
       self.skipTest("Because of an XLA bug this test segfaults with TF v2.18.0")
+    if jtu.parse_version(tf.version.VERSION) < (2, 23, 0):
+      # StableHLO 1.26.0 (targeted by WEEK_4) introduced vhlo.dot_general_v3,
+      # which TensorFlow <= 2.22 cannot deserialize.
+      self.skipTest("Need version of TensorFlow at least 2.23.0")
 
     if jtu.test_device_matches(["tpu"]):
       algorithm = "BF16_BF16_F32"

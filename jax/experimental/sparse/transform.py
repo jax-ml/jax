@@ -67,7 +67,6 @@ from jax._src import sharding_impls
 from jax.experimental.sparse.bcoo import bcoo_multiply_dense, bcoo_multiply_sparse, BCOO
 from jax.experimental.sparse.bcsr import BCSR
 import jax.numpy as jnp
-from jax._src.api_util import flatten_fun_nokwargs
 from jax._src.lib import pytree
 from jax._src.interpreters import partial_eval as pe
 from jax.tree_util import tree_flatten, tree_map, tree_unflatten
@@ -93,27 +92,35 @@ _zero_preserving_unary_primitives = [
   lax.abs_p,
   lax.asin_p,
   lax.asinh_p,
+  lax.asinpi_p,
   lax.atan_p,
   lax.atanh_p,
+  lax.atanpi_p,
   lax.bessel_i1e_p,
+  lax.exp2m1_p,
   lax.expm1_p,
   lax.log1p_p,
+  lax.log2p1_p,
   lax.sign_p,
   lax.sin_p,
   lax.sinh_p,
+  lax.sinpi_p,
   lax.sqrt_p,
   lax.square_p,
   lax.tan_p,
   lax.tanh_p,
+  lax.tanpi_p,
   lax.convert_element_type_p,
 ]
 
 _densifying_primitives : list[core.Primitive] = [
   lax.acos_p,
   lax.acosh_p,
+  lax.acospi_p,
   lax.bessel_i0e_p,
   lax.cos_p,
   lax.cosh_p,
+  lax.cospi_p,
   lax.eq_p,
   lax.exp_p,
   lax.exp2_p,
@@ -347,8 +354,7 @@ class SparseTrace(core.Trace):
     with core.set_current_trace(self):
       return fun.call_wrapped(*tracers)
 
-@lu.transformation_with_aux2
-def sparsify_subtrace(f, store, tag, spenv, spvalues, *bufs):
+def sparsify_subtrace(f, tag, spenv, spvalues):
   with core.take_current_trace() as parent:
     trace = SparseTrace(parent, tag, spenv)
     with core.set_current_trace(trace):
@@ -356,30 +362,30 @@ def sparsify_subtrace(f, store, tag, spenv, spvalues, *bufs):
       outs = f(*in_tracers)
       out_traces = [trace.to_sparse_tracer(out) for out in outs]
       buffers = spenv._buffers
-  store.store([out._spvalue for out in out_traces])
-  return buffers
+  return buffers, [out._spvalue for out in out_traces]
 
-def sparsify_fun(wrapped_fun, args: list[ArrayOrSparse]):
+def sparsify_fun(flat_fun, args: list[ArrayOrSparse]):
   tag = core.TraceTag()
   spenv = SparsifyEnv()
   spvalues = arrays_to_spvalues(spenv, args)
-  in_bufs = spenv._buffers
-  fun, out_spvalues = sparsify_subtrace(wrapped_fun, tag, spenv, spvalues)
-  out_bufs = fun.call_wrapped(*in_bufs)
+  out_bufs, out_spvalues = sparsify_subtrace(flat_fun, tag, spenv, spvalues)
   spenv = SparsifyEnv(out_bufs)
-  return spvalues_to_arrays(spenv, out_spvalues())
+  return spvalues_to_arrays(spenv, out_spvalues)
 
 def _sparsify_with_tracer(fun: Callable):
   """Implementation of sparsify() using tracers."""
   @functools.wraps(fun)
   def _wrapped(*args):
     args_flat, in_tree = tree_flatten(args, is_leaf=_is_sparse_obj)
-    wrapped_fun, out_tree = flatten_fun_nokwargs(
-        lu.wrap_init(fun,
-                     debug_info=api_util.debug_info("sparsify", fun, args, {})),
-        in_tree)
-    out = sparsify_fun(wrapped_fun, args_flat)
-    return tree_unflatten(out_tree(), out)
+    out_tree_cell = []
+    def flat_fun(*flat_args):
+      ans = fun(*tree_unflatten(in_tree, flat_args))
+      ans_flat, out_tree = tree_flatten(ans)
+      out_tree_cell.append(out_tree)
+      return ans_flat
+    out = sparsify_fun(flat_fun, args_flat)
+    out_tree, = out_tree_cell
+    return tree_unflatten(out_tree, out)
   return _wrapped
 
 # ------------------------------------------------------------------------------
@@ -455,7 +461,7 @@ def sparsify_raw(f):
     result = eval_sparse(jaxpr, jaxpr.consts, spvalues_flat, spenv)
     if len(out_avals) != len(result):
       raise Exception("Internal: eval_sparse does not return expected number of arguments. "
-                      "Got {result} for avals {out_avals}")
+                      f"Got {result} for avals {out_avals}")
     return result, out_avals.tree
 
   return wrapped
@@ -651,7 +657,7 @@ def _add_sparse(spenv, *spvalues):
     elif spenv.indices(X).ndim != spenv.indices(Y).ndim or spenv.data(X).ndim != spenv.data(Y).ndim:
       raise NotImplementedError("Addition between sparse matrices with different batch/dense dimensions.")
     else:
-      out_indices = lax.concatenate([spenv.indices(X), spenv.indices(Y)], dimension=spenv.indices(X).ndim - 2)
+      out_indices = jnp.concatenate([spenv.indices(X), spenv.indices(Y)], axis=spenv.indices(X).ndim - 2)
       out_data = lax.concatenate([spenv.data(X), spenv.data(Y)], dimension=spenv.indices(X).ndim - 2)
       out_spvalue = spenv.sparse(X.shape, out_data, out_indices)
   else:
@@ -731,6 +737,22 @@ def _div_sparse(spenv, *spvalues):
 
 sparse_rules_bcoo[lax.div_p] = _div_sparse
 
+def _complex_sparse(spenv, *spvalues):
+  def to_complex(spval, imag: bool):
+    buf = spenv.data(spval)
+    zero = lax.full_like(buf, 0)
+    out = lax.complex(zero, buf) if imag else lax.complex(buf, zero)
+    if spval.is_sparse():
+      return spenv.sparse(spval.shape, out, indices_ref=spval.indices_ref,
+                          indices_sorted=spval.indices_sorted,
+                          unique_indices=spval.unique_indices)
+    return spenv.dense(out)
+
+  X, Y = spvalues
+  return _add_sparse(spenv, to_complex(X, False), to_complex(Y, True))
+
+sparse_rules_bcoo[lax.complex_p] = _complex_sparse
+
 def _reduce_sum_sparse(spenv, *spvalues, axes, out_sharding):
   X, = spvalues
   X_promoted = spvalues_to_arrays(spenv, X)
@@ -746,7 +768,7 @@ sparse_rules_bcoo[lax.reduce_sum_p] = _reduce_sum_sparse
 
 
 def _gather_sparse_rule(spenv, *args, dimension_numbers, slice_sizes, unique_indices,
-                        indices_are_sorted, mode, fill_value):
+                        indices_are_sorted, mode, fill_value, out_sharding):
   operand, start_indices = spvalues_to_arrays(spenv, args)
   result = sparse.bcoo_gather(operand, start_indices, dimension_numbers=dimension_numbers,
                               slice_sizes=slice_sizes, unique_indices=unique_indices,
@@ -757,7 +779,7 @@ def _gather_sparse_rule(spenv, *args, dimension_numbers, slice_sizes, unique_ind
 sparse_rules_bcoo[lax.gather_p] = _gather_sparse_rule
 
 def _sparsify_jaxpr(spenv: SparsifyEnv,
-                    jaxpr: core.ClosedJaxpr, *spvalues):
+                    jaxpr: core.Jaxpr, *spvalues):
   # TODO(jakevdp): currently this approach discards all information about
   #   shared data & indices when generating the sparsified jaxpr. The
   #   current approach produces valid sparsified while loops, but they
@@ -898,7 +920,7 @@ sparse_rules_bcoo[sparse.todense_p] = _todense_sparse_rule
 sparse_rules_bcsr[sparse.todense_p] = _todense_sparse_rule
 
 def _custom_jvp_sparse_rule(spenv, *spvalues, **params):
-  call_jaxpr: core.ClosedJaxpr = params.pop('call_jaxpr')
+  call_jaxpr: core.Jaxpr = params.pop('call_jaxpr')
   jvp_jaxpr_fun: lu.WrappedFun = params.pop('jvp_jaxpr_fun')
   num_consts: int = params.pop('num_consts')
   sp_call_jaxpr, out_tree = _sparsify_jaxpr(spenv, call_jaxpr, *spvalues)

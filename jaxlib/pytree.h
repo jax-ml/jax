@@ -111,6 +111,8 @@ class PyTreeRegistry {
   // exists.
   const Registration* Lookup(nanobind::handle type) const;
 
+  bool IsNamedTupleType(nanobind::handle type) const;
+
   PyTreeKind KindOfObject(nanobind::handle obj,
                           PyTreeRegistry::Registration const** custom) const;
 
@@ -300,7 +302,6 @@ class PyTreeDef {
   size_t Hash() const;
 
   bool operator==(const PyTreeDef& other) const;
-  bool operator!=(const PyTreeDef& other) const { return !(*this == other); }
 
   std::string ToString() const;
 
@@ -404,7 +405,8 @@ class PyTreeDef {
 
 template <typename H>
 H AbslHashValue(H h, const PyTreeDef::Node& n) {
-  if (n.kind == PyTreeKind::kCustom && n.custom != nullptr) {
+  if ((n.kind == PyTreeKind::kCustom || n.kind == PyTreeKind::kDataclass) &&
+      n.custom != nullptr) {
     return H::combine(std::move(h), n.kind, n.arity, n.custom->type.ptr(),
                       n.custom->from_iterable.ptr());
   }

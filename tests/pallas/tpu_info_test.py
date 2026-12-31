@@ -15,7 +15,7 @@
 from absl.testing import absltest
 import jax
 from jax._src import test_util as jtu
-from jax.experimental.pallas import tpu as pltpu
+from jax.pallas import tpu as pltpu
 
 
 class TpuInfoTest(jtu.JaxTestCase):

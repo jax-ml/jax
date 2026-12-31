@@ -19,12 +19,16 @@ correctly propagated to the jaxpr and mlir.
 
 from absl.testing import absltest, parameterized
 import jax
+from jax.ad_checkpoint import checkpoint_name
 from jax._src import config
 from jax._src import test_util as jtu
 from jax._src.lax import lax
+from jax.experimental.xla_metadata import fuse_limit
+from jax.experimental.xla_metadata import must_fuse_call
 from jax.experimental.xla_metadata import set_xla_metadata
 from jax.experimental.xla_metadata import xla_metadata_call
 from jax.experimental.xla_metadata import xla_metadata_call2
+from jax._src.xla_metadata import clear_xla_metadata
 import jax.numpy as jnp
 import numpy as np
 
@@ -402,7 +406,7 @@ class XlaMetadataTest(jtu.JaxTestCase):
       ("x*x", lambda x: x * x, "add"),
       ("sin(x)", jnp.sin, "cosine"),
       ("tanh(x)", jnp.tanh, "multiply"),
-      ("1/x", lambda x: 1 / x, "negate"),
+      ("1/x", lambda x: 1 / x, "divide"),
       ("sinc(x)", jnp.sinc, "call"),
   )
   def test_value_grad_tagging(self, name, fn, expected_tagged_op):
@@ -478,6 +482,24 @@ class XlaMetadataTest(jtu.JaxTestCase):
     text = jax.jit(scan_fn).lower(*inputs).as_text("hlo")
     self._assert_metadata_appears_once_per_op(text, ["multiply"], metadata)
 
+  def test_shard_map_mixed_mesh_value_tagging(self):
+    mesh = jtu.create_mesh((1, 1), ("stage", "fsdp"))
+    metadata = {"test_loop_metadata": "yes"}
+
+    @jax.jit
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=jax.P("stage", None),
+        out_specs=jax.P("stage", None),
+        axis_names=frozenset({"stage"}),
+    )
+    def f(x):
+      out = jax.lax.fori_loop(0, 2, lambda _, v: v + 1.0, x)
+      return set_xla_metadata(out, **metadata)
+
+    hlo_text = f.lower(np.ones((2, 2), dtype=np.float32)).as_text("hlo")
+    self._assert_metadata_appears_once_per_op(hlo_text, ["while"], metadata)
+
   def test_xla_metadata_call_nonstring_values(self):
     f = xla_metadata_call(lambda x: x + 1, flag=True, level=3, ratio=0.5)
     text = jax.jit(f).lower(1.0).as_text()
@@ -519,6 +541,33 @@ class XlaMetadataTest(jtu.JaxTestCase):
     text = jax.jit(jax.value_and_grad(f)).lower(1.0).as_text()
     self.assertEqual(text.count('tag = "x"'), 1)
     self.assertEqual(text.count('tag = "x_bwd"'), 1)
+
+  @parameterized.named_parameters(
+      ("nothing_saveable", jax.checkpoint_policies.nothing_saveable),
+      ("save_only_hidden",
+       jax.checkpoint_policies.save_only_these_names("hidden")),
+  )
+  @jax.default_matmul_precision("float32")
+  def test_xla_metadata_call2_grad_under_remat(self, policy):
+    def stage(x, w1, w2):
+      h = checkpoint_name(x @ w1, "hidden")
+      return (jax.nn.silu(h) * h) @ w2
+
+    def loss(wrap):
+      f = (xla_metadata_call2(stage, {"tag": "x"}, ad_metadata={"tag": "x_bwd"})
+           if wrap else stage)
+      return jax.checkpoint(lambda *a: jnp.sum(jnp.sin(f(*a))), policy=policy)
+
+    keys = jax.random.split(jax.random.key(0), 3)
+    args = (jax.random.normal(keys[0], (4, 3), jnp.float32),
+            jax.random.normal(keys[1], (3, 5), jnp.float32),
+            jax.random.normal(keys[2], (5, 2), jnp.float32))
+    grad = jax.jit(jax.grad(loss(True), argnums=(0, 1, 2)))
+    expected = jax.jit(jax.grad(loss(False), argnums=(0, 1, 2)))(*args)
+    self.assertAllClose(grad(*args), expected, atol=1e-5, rtol=1e-5)
+    text = grad.lower(*args).as_text()
+    self.assertIn('tag = "x"', text)
+    self.assertIn('tag = "x_bwd"', text)
 
   def test_xla_metadata_call2_jvp_keeps_primal_metadata(self):
     f = xla_metadata_call2(jnp.sin, {"tag": "x"}, ad_metadata='drop')
@@ -569,6 +618,157 @@ class XlaMetadataTest(jtu.JaxTestCase):
       return body(x).sum()
 
     jax.jit(jax.grad(f))(jnp.array([2.3, 4.5]))  # doesn't crash
+
+  def test_fuse_limit_annotation_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      a = jnp.square(x)
+      with fuse_limit():
+        z = a.sum()
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('FUSE_LIMIT = "true"', mlir_str)
+
+  def test_must_fuse_call_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      z = must_fuse_call("333")(lambda x: jnp.square(x).sum())(x)
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('MUST_FUSE = "333"', mlir_str)
+
+  def test_must_fuse_call_with_buffering_level_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      z = must_fuse_call("333", buffering_level=3)(
+          lambda x: jnp.square(x).sum()
+      )(x)
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('MUST_FUSE = "333"', mlir_str)
+    self.assertIn('buffering_level = "3"', mlir_str)
+
+  def test_must_fuse_call_with_window_bounds_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      z = must_fuse_call(
+          "333", kernel_window_bounds=[1, 2, 3], output_window_bounds=[4, 5, 6]
+      )(lambda x: jnp.square(x).sum())(x)
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('MUST_FUSE = "333"', mlir_str)
+    self.assertIn('kernel_window_bounds = "1,2,3"', mlir_str)
+    self.assertIn('output_window_bounds = "4,5,6"', mlir_str)
+
+  def test_must_fuse_call_with_scoped_vmem_limit_kib_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      z = must_fuse_call("333", scoped_vmem_limit_kib=8192)(
+          lambda x: jnp.square(x).sum()
+      )(x)
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('MUST_FUSE = "333"', mlir_str)
+    self.assertIn('scoped_vmem_limit_kib = "8192"', mlir_str)
+
+  def test_must_fuse_call_with_integer_config_works(self):
+    @jax.jit
+    def f(x):
+      y = jnp.sin(x)
+      z = must_fuse_call("333", integer_config=64)(
+          lambda x: jnp.square(x).sum()
+      )(x)
+      return y, z
+
+    mlir_str = f.lower(3.0).as_text()
+    self.assertIn('MUST_FUSE = "333"', mlir_str)
+    self.assertIn('integer = "64"', mlir_str)
+
+  def test_must_fuse_call_integer_config_mutually_exclusive_with_window_bounds(
+      self,
+  ):
+    with self.assertRaises(ValueError):
+      must_fuse_call("333", integer_config=64, buffering_level=3)
+    with self.assertRaises(ValueError):
+      must_fuse_call("333", integer_config=64, kernel_window_bounds=[1, 2, 3])
+    with self.assertRaises(ValueError):
+      must_fuse_call("333", integer_config=64, output_window_bounds=[4, 5, 6])
+
+  def test_while_loop_ref_discharge_preserves_metadata_scoping(self):
+    @jax.jit
+    def f(x):
+      ref = jax.new_ref(x)
+
+      def cond(i):
+        with clear_xla_metadata():
+          return i < 4
+
+      def body(i):
+        with clear_xla_metadata():
+          ref[...] = ref[...] + 1.0
+          return i + 1
+
+      with set_xla_metadata(loop_only_tag="yes"):
+        jax.lax.while_loop(cond, body, jnp.int32(0))
+      return jax.freeze(ref)
+
+    mlir_str = f.lower(jnp.float32(0.0)).as_text()
+    self.assertEqual(mlir_str.count('loop_only_tag = "yes"'), 1)
+
+  def test_dce_sink_preserves_metadata(self):
+    @jax.jit
+    def f(x):
+      y = x + 1.0
+      with set_xla_metadata(tag="first"):
+        jax.lax.dce_sink(y, prevent_mlir_dce=True)
+      return y
+
+    mlir_str = f.lower(jnp.float32(1.0)).as_text()
+    dce_lines = [
+        l for l in mlir_str.splitlines() if "custom_call @dce_sink" in l
+    ]
+    self.assertLen(dce_lines, 1)
+    self.assertIn('mhlo.frontend_attributes = {tag = "first"}', dce_lines[0])
+
+  def test_implicit_broadcast(self):
+    @jax.jit
+    def f(x, y):
+      with set_xla_metadata(a="b"):
+        return x * y
+
+    x = jax.ShapeDtypeStruct((4, 8, 2), jnp.bfloat16)
+    y = jax.ShapeDtypeStruct((4, 1, 2), jnp.bfloat16)
+    lowered = f.lower(x, y)
+    mlir_text = lowered.as_text()
+    hlo_text = lowered.as_text("hlo")
+    bcast_lines = [
+        l for l in mlir_text.splitlines() if "stablehlo.broadcast_in_dim" in l
+    ]
+    self.assertLen(bcast_lines, 1, msg=mlir_text)
+    self.assertIn(
+        'mhlo.frontend_attributes = {a = "b"}',
+        bcast_lines[0],
+        msg=mlir_text,
+    )
+    hlo_op_lines = [
+        l for l in hlo_text.splitlines()
+        if any(op in l for op in ("broadcast(", "reshape(", "multiply("))
+    ]
+    self.assertTrue(
+        any("broadcast(" in l for l in hlo_op_lines), msg=hlo_text
+    )
+    for line in hlo_op_lines:
+      self.assertIn('frontend_attributes={a="b"}', line, msg=hlo_text)
 
 
 if __name__ == "__main__":

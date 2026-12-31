@@ -26,6 +26,7 @@ Operators
     abs
     acos
     acosh
+    acospi
     add
     after_all
     approx_max_k
@@ -34,9 +35,12 @@ Operators
     argmin
     asin
     asinh
+    asinpi
     atan
     atan2
+    atan2pi
     atanh
+    atanpi
     batch_matmul
     bessel_i0e
     bessel_i1e
@@ -72,6 +76,7 @@ Operators
     conv_with_general_padding
     cos
     cosh
+    cospi
     cumlogsumexp
     cummax
     cummin
@@ -81,6 +86,7 @@ Operators
     div
     dot
     dot_general
+    dot_general_ext
     dynamic_index_in_dim
     dynamic_slice
     dynamic_slice_in_dim
@@ -94,10 +100,13 @@ Operators
     erf_inv
     exp
     exp2
+    exp2m1
     expand_dims
     expm1
     fft
     floor
+    fma
+    fmuladd
     full
     full_like
     gather
@@ -117,6 +126,7 @@ Operators
     log
     log1p
     log2
+    log2p1
     logistic
     lt
     max
@@ -171,6 +181,7 @@ Operators
     sign
     sin
     sinh
+    sinpi
     slice
     slice_in_dim
     sort
@@ -184,6 +195,7 @@ Operators
     sub
     tan
     tanh
+    tanpi
     tile
     top_k
     transpose
@@ -238,8 +250,6 @@ Parallel operators
     pswapaxes
     axis_index
     axis_size
-    psend
-    precv
     pbroadcast
 
 Sharding-related operators
@@ -292,6 +302,7 @@ Argument classes
 .. autoclass:: AccuracyMode
    :members:
    :undoc-members:
+.. autoclass:: BlockScaling
 .. autoclass:: ConvDimensionNumbers
 .. autoclass:: ConvGeneralDilatedDimensionNumbers
 .. autoclass:: DotAlgorithm
@@ -314,4 +325,5 @@ Argument classes
   :members:
   :member-order: bysource
 .. autoclass:: ScatterDimensionNumbers
+.. autoclass:: StructuredSparsity
 .. autoclass:: Tolerance

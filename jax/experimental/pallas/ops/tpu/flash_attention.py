@@ -22,9 +22,9 @@ from typing import Any, NamedTuple
 
 import jax
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+from jax import pallas as pl
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 
 DEFAULT_MASK_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
 NUM_LANES = 128
@@ -128,8 +128,7 @@ class BlockSizes:
     )
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "causal",
         "sm_scale",
@@ -269,6 +268,15 @@ def _flash_attention_bwd(
         "Program is being differentiated, but not all backward blocks are"
         " specified"
     )
+  assert (
+      block_sizes.block_q_major_dkv is not None
+      and block_sizes.block_k_major_dkv is not None
+      and block_sizes.block_k_dkv is not None
+      and block_sizes.block_q_dkv is not None
+      and block_sizes.block_q_dq is not None
+      and block_sizes.block_k_major_dq is not None
+      and block_sizes.block_k_dq is not None
+  )
 
   di = jnp.sum(
       o.astype(jnp.float32) * do.astype(jnp.float32), axis=-1
@@ -284,10 +292,10 @@ def _flash_attention_bwd(
       m,
       do,
       di,
-      block_q_major=block_sizes.block_q_major_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_k_major=block_sizes.block_k_major_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_k=block_sizes.block_k_dkv,  # pyrefly: ignore[bad-argument-type]
-      block_q=block_sizes.block_q_dkv,  # pyrefly: ignore[bad-argument-type]
+      block_q_major=block_sizes.block_q_major_dkv,
+      block_k_major=block_sizes.block_k_major_dkv,
+      block_k=block_sizes.block_k_dkv,
+      block_q=block_sizes.block_q_dkv,
       sm_scale=sm_scale,
       causal=causal,
       mask_value=DEFAULT_MASK_VALUE,
@@ -304,9 +312,9 @@ def _flash_attention_bwd(
       m,
       do,
       di,
-      block_q_major=block_sizes.block_q_dq,  # pyrefly: ignore[bad-argument-type]
-      block_k_major=block_sizes.block_k_major_dq,  # pyrefly: ignore[bad-argument-type]
-      block_k=block_sizes.block_k_dq,  # pyrefly: ignore[bad-argument-type]
+      block_q_major=block_sizes.block_q_dq,
+      block_k_major=block_sizes.block_k_major_dq,
+      block_k=block_sizes.block_k_dq,
       sm_scale=sm_scale,
       causal=causal,
       mask_value=DEFAULT_MASK_VALUE,
@@ -1523,9 +1531,7 @@ def mha_reference_no_custom_vjp(
   return out
 
 
-@functools.partial(
-    jax.jit, static_argnames=["causal", "mask_value", "sm_scale"]
-)
+@jax.jit(static_argnames=["causal", "mask_value", "sm_scale"])
 @jax.default_matmul_precision("bfloat16")
 def mha_reference(
     q,
@@ -1604,8 +1610,7 @@ def _mha_reference_fwd(
   return out, (q, k, v, ab, segment_ids, out, l, m)
 
 
-@functools.partial(
-    jax.jit,
+@jax.jit(
     static_argnames=[
         "causal",
         "mask_value",

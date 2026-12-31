@@ -38,7 +38,7 @@ on:
       cuda-version:
         description: "Which CUDA version to test?"
         type: string
-        default: "12"
+        default: "13"
       enable-x64:
         description: "Should x64 mode be enabled?"
         type: string
@@ -145,13 +145,20 @@ jobs:
         with:
           halt-dispatch-input: ${{ inputs.halt-for-connection }}
       - name: "Bazel CUDA tests with build_jax=${{ inputs.build_jax }}, build_jaxlib=${{ inputs.build_jaxlib }}"
-        timeout-minutes: 60
-        run: ${{ ((inputs.run_tests_with_rbe == 'true') && './ci/run_bazel_test_cuda_rbe.sh') || './ci/run_bazel_test_cuda_non_rbe.sh' }}
+        timeout-minutes: 90
+        env:
+          RUN_TESTS_WITH_RBE: ${{ inputs.run_tests_with_rbe }}
+        run: |
+          if [[ "${RUN_TESTS_WITH_RBE}" == "true" ]]; then
+            ./ci/run_bazel_test_cuda_rbe.sh
+          else
+            ./ci/run_bazel_test_cuda_non_rbe.sh
+          fi
       - name: Upload test artifacts
         if: always() && !cancelled()
         continue-on-error: true
         uses: ./.github/actions/upload-test-artifacts
         with:
-          artifact-name: bazel-test-artifacts-${{ inputs.runner }}-py${{ inputs.python }}-cuda${{ inputs.cuda-version }}-x64_${{ inputs.enable-x64 }}-${{ inputs.build_jaxlib }}
+          artifact-name: bazel-test-artifacts-${{ inputs.runner }}-py${{ inputs.python }}-cuda${{ inputs.cuda-version }}-x64_${{ inputs.enable-x64 }}-${{ inputs.build_jaxlib }}-jaxlib_${{ inputs.jaxlib-version }}
           inputs_json: ${{ toJSON(inputs) }}
           matrix_json: ${{ toJSON(matrix) }}

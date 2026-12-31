@@ -216,9 +216,7 @@ def top_function(x, y, scale_factor):
 
 ```python
 # ✔️ GOOD: Jitting the same function object, and passing `scale` as an argument
-import functools
-
-@functools.partial(jax.jit, static_argnames=['scale'])
+@jax.jit(static_argnames=['scale'])
 def add_multiply(a, b, scale):
   return (a + b) * scale
 

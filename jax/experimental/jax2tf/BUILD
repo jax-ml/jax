@@ -40,6 +40,9 @@ py_library(
         "call_tf.py",
         "jax2tf.py",
     ],
+    # jax2tf.py imports private TensorFlow/XLA internals (e.g.
+    # //third_party/tensorflow/python/eager:context, which is not visible to
+    # this package, and google-only @xla//xla:xla_data_proto_py_pb2).
     strict_deps = False,
     # TODO: b/255503696: enable pytype
     tags = ["pytype_unchecked_annotations"],

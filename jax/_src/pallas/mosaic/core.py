@@ -24,17 +24,19 @@ import enum
 import math
 from typing import Any, Literal
 
-import jax
 from jax._src import core as jax_core
+from jax._src import numpy as jnp
 from jax._src import pretty_printer as pp
 from jax._src import state
+from jax._src import tpu_info
+from jax._src import tree
 from jax._src import tree_util
+from jax._src import typing
 from jax._src import util
 from jax._src.frozen_dict import FrozenDict
 from jax._src.pallas import core as pallas_core
 from jax._src.state import types as state_types
 from jax._src.tpu_custom_call import OptLevel
-import jax.numpy as jnp
 
 
 map, unsafe_map = util.safe_map, map
@@ -125,6 +127,10 @@ class CompilerParams:
       profitable and therefore should be used sparingly.
     opt_level: Optimization level. This flag is only used for ``SC_*_SUBCORE``
       kernels and it implicitly defaults to O3.
+    use_compiler_pipeline_emitter: Lower a top-level ``pltpu.emit_pipeline`` in
+      a single-core kernel via the compiler pipeline emitter instead of
+      emitting an explicit loop in Pallas. Requires
+      ``jax_use_emit_pipeline_primitive=True``.
   """
 
   dimension_semantics: tuple[DimensionSemantics, ...] | None = None
@@ -144,6 +150,7 @@ class CompilerParams:
   needs_layout_passes: bool = True
   fuse_transposed_lhs_in_matmul: bool = False
   opt_level: OptLevel | None = None
+  use_compiler_pipeline_emitter: bool = False
 
   def __init__(
       self,
@@ -164,6 +171,7 @@ class CompilerParams:
       needs_layout_passes: bool = True,
       fuse_transposed_lhs_in_matmul: bool = False,
       opt_level: OptLevel | None = None,
+      use_compiler_pipeline_emitter: bool = False,
   ):
     object.__setattr__(
         self,
@@ -206,13 +214,17 @@ class CompilerParams:
         fuse_transposed_lhs_in_matmul,
     )
     object.__setattr__(self, "opt_level", opt_level)
+    object.__setattr__(
+        self,
+        "use_compiler_pipeline_emitter",
+        use_compiler_pipeline_emitter,
+    )
 
   # Replace is a method, not a field.
   replace = dataclasses.replace
 
 
-def check_accumulator_ref(shape: tuple[int, ...], dtype: jax.typing.DTypeLike, mxu_id: int):
-  from jax._src.pallas.mosaic import tpu_info  # pyrefly: ignore[missing-module-attribute]
+def check_accumulator_ref(shape: tuple[int, ...], dtype: typing.DTypeLike, mxu_id: int):
   if len(shape) < 2:
     raise ValueError(f"Acc ref must be at least 2D, got shape {shape}")
 
@@ -242,15 +254,15 @@ def check_accumulator_ref(shape: tuple[int, ...], dtype: jax.typing.DTypeLike, m
     )
 
 
-@jax.tree_util.register_dataclass
+@tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AccessAssumption:
   """Container holding access assumptions for Mosaic references."""
 
-  no_store: bool = jax.tree.static(default=False)
-  no_bank_conflict: bool = jax.tree.static(default=False)
-  no_hazard: bool = jax.tree.static(default=False)
-  no_hazard_no_deps: bool = jax.tree.static(default=False)
+  no_store: bool = tree.static(default=False)
+  no_bank_conflict: bool = tree.static(default=False)
+  no_hazard: bool = tree.static(default=False)
+  no_hazard_no_deps: bool = tree.static(default=False)
 
   def __post_init__(self):
     has_hazard = self.no_hazard or self.no_hazard_no_deps
@@ -305,14 +317,14 @@ class MemorySpace(enum.Enum):
   def from_type(self, ty):
     return MemoryRef(ty, memory_space=self)
 
-  def __call__(self, shape: Sequence[int], dtype: jax.typing.DTypeLike):
+  def __call__(self, shape: Sequence[int], dtype: typing.DTypeLike):
     # A convenience function for constructing MemoryRef types of ShapedArrays.
     return self.from_type(jax_core.ShapedArray(tuple(shape), dtype))
 
   def like(self, shape_dtype_like):
     if isinstance(shape_dtype_like, jax_core.AbstractValue):
       return self.from_type(shape_dtype_like)
-    return self.from_type(jax.typeof(shape_dtype_like))
+    return self.from_type(jax_core.typeof(shape_dtype_like))
 
   def __matmul__(self, other, /):
     if not isinstance(other, pallas_core.Mesh):
@@ -324,7 +336,7 @@ class MemorySpace(enum.Enum):
 class AccMemorySpace:
   mxu_id: int
 
-  def __call__(self, shape: Sequence[int], dtype: jax.typing.DTypeLike):
+  def __call__(self, shape: Sequence[int], dtype: typing.DTypeLike):
     shape = tuple(shape)
     check_accumulator_ref(shape, dtype, self.mxu_id)
     return MemoryRef(
@@ -409,12 +421,7 @@ class PrefetchScalarGridSpec(pallas_core.GridSpec):
 
 
 def _get_default_num_cores() -> int:
-  abstract_device = jax.sharding.get_abstract_mesh().abstract_device
-  if abstract_device is None:
-    device = jax.devices()[0]
-  else:
-    device = abstract_device
-  return device.num_cores
+  return tpu_info.get_tpu_info().num_cores
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -442,14 +449,14 @@ class TensorCoreMesh(pallas_core.Mesh):
   def dimension_semantics(self) -> Sequence[DimensionSemantics]:
     return [GridDimensionSemantics.PARALLEL]
 
-  def discharges_effect(self, effect: jax_core.Effect) -> Literal[False]:
-    del effect
-    return False
-
-  def check_is_compatible_with(self, other_mesh):
+  def check_is_compatible_with(self, other_mesh: pallas_core.Mesh):
     if isinstance(other_mesh, TensorCoreMesh) and self != other_mesh:
       raise ValueError("You can't use two different TensorCoreMeshes.")
-    # TODO: Add support for mpmd with SparseCore meshes.
+    if other_mesh.core_type in (
+        CoreType.SC_SCALAR_SUBCORE,
+        CoreType.SC_VECTOR_SUBCORE,
+    ):
+      return other_mesh.check_is_compatible_with(self)
     return super().check_is_compatible_with(other_mesh)
 
   @property
@@ -464,21 +471,6 @@ class TensorCoreMesh(pallas_core.Mesh):
   @contextlib.contextmanager
   def tracing_context(self):
     yield
-
-
-def create_tensorcore_mesh(
-    axis_name: str,
-    devices: Sequence[jax.Device] | None = None,
-    num_cores: int | None = None,
-) -> TensorCoreMesh:
-  if devices is not None and num_cores is not None:
-    raise ValueError("cannot specify both devices and num_cores")
-  if num_cores is None:
-    if devices is None:
-      num_cores = _get_default_num_cores()
-    else:
-      num_cores = devices[0].num_cores
-  return TensorCoreMesh(axis_name=axis_name, num_cores=num_cores)
 
 
 def _convert_semaphore_type_to_aval(
@@ -542,6 +534,28 @@ def memory_space_to_tpu_memory_space(
       return memory_space
     case _:
       raise ValueError(f"Invalid memory space: {memory_space!r}")
+
+
+def unwrap_core_memory_space(
+    memory_space: (
+        MemorySpace
+        | AccMemorySpace
+        | pallas_core.MemorySpace
+        | pallas_core.CoreMemorySpace
+        | jax_core.MemorySpace
+        | None
+    ),
+) -> (
+    MemorySpace
+    | AccMemorySpace
+    | pallas_core.MemorySpace
+    | jax_core.MemorySpace
+    | None
+):
+  """Extracts the inner memory space from a `CoreMemorySpace` if wrapped."""
+  if isinstance(memory_space, pallas_core.CoreMemorySpace):
+    return memory_space.memory_space
+  return memory_space
 
 
 @tree_util.register_dataclass

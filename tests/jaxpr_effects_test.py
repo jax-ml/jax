@@ -25,7 +25,7 @@ from jax._src import dispatch
 from jax._src import config
 from jax._src import core
 from jax._src import effects
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import test_util as jtu
 from jax._src.interpreters import ad
 from jax._src.interpreters import mlir
@@ -167,8 +167,9 @@ class HigherOrderPrimitiveTest(jtu.JaxTestCase):
         effect_p.bind(effect=bar_effect)
         return [x]
       dbg = api_util.debug_info("test", f_, (2.,), {})
-      call_jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          lu.wrap_init(f_, debug_info=dbg), [core.typeof(x)])
+      call_jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          f_, ft.flatten_args(core.typeof(x)), dbg)
+      call_jaxpr, consts = pe.separate_consts(call_jaxpr)
       return core.eval_jaxpr_p.bind(*consts, x, call_jaxpr=call_jaxpr)[0]
     jaxpr = jax.make_jaxpr(f)(2.)
     self.assertIn(foo_effect, jaxpr.effects)
@@ -205,6 +206,16 @@ class HigherOrderPrimitiveTest(jtu.JaxTestCase):
       return x
     jaxpr = jax.make_jaxpr(f)(2.)
     self.assertSetEqual(jaxpr.effects, {remat_effect})
+
+  def test_remat_with_no_used_inputs_or_outputs_keeps_effects(self):
+    remat_effect = RematEffect()
+    def f():
+      jax.checkpoint(lambda: effect_p.bind(effect=remat_effect))()
+    for remat3 in [False, True]:
+      with self.subTest(remat3=remat3), config.remat3(remat3):
+        jaxpr = jax.make_jaxpr(f)()
+        dced, _ = pe.dce_jaxpr(jaxpr, [])
+        self.assertLen(dced.eqns, 1)
 
   def test_custom_jvp_primitive_inherits_effects(self):
 
@@ -917,8 +928,6 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
 
   def assertInputEffect(self, jaxpr, index):
     # An InputEffect on the index-th input (constvars + invars) of jaxpr.
-    if isinstance(jaxpr, core.ClosedJaxpr):
-      jaxpr = jaxpr
     inputs = [*jaxpr.constvars, *jaxpr.invars]
     self.assertIn(InputEffect(inputs[index]), jaxpr.effects)
 
@@ -1004,15 +1013,9 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
     def f(_):
       input_effect(x, index=0)
     jaxpr = jax.make_jaxpr(f)(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
     jaxpr3, _ = pe.dce_jaxpr(jaxpr, [], instantiate=[False])
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr3.effects)
-    else:
-      self.assertInputEffect(jaxpr3, 0)
+    self.assertInputEffect(jaxpr3, 0)
 
   def test_jaxpr_input_effect_is_tracked_through_while_loop(self):
 
@@ -1026,16 +1029,10 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
         lax.while_loop(lambda _: True, body, y)
       return f
     jaxpr = jax.make_jaxpr(make_fun(0))(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 0)
-    else:
-      self.assertInputEffect(jaxpr, 1)
+    self.assertInputEffect(jaxpr, 1)
 
     jaxpr = jax.make_jaxpr(make_fun(1))(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
 
     def f(x):
       def body(y):
@@ -1043,10 +1040,7 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
         return 2 * y
       lax.while_loop(lambda _: (x > 0).all(), body, y)
     jaxpr = jax.make_jaxpr(f)(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
 
   def test_jaxpr_input_effect_is_tracked_through_scan(self):
     c = np.ones(2)
@@ -1058,22 +1052,13 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
         lax.scan(body, z, xs)
       return f
     jaxpr = jax.make_jaxpr(make_fun(0))(jnp.arange(8), 0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 0)
-    else:
-      self.assertInputEffect(jaxpr, 1)
+    self.assertInputEffect(jaxpr, 1)
 
     jaxpr = jax.make_jaxpr(make_fun(1))(jnp.arange(8), 0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 1)
-    else:
-      self.assertInputEffect(jaxpr, 2)
+    self.assertInputEffect(jaxpr, 2)
 
     jaxpr = jax.make_jaxpr(make_fun(2))(jnp.arange(8), 0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
 
   def test_jaxpr_input_effect_is_tracked_through_scan_with_dce(self):
     c = np.ones(2)
@@ -1086,24 +1071,15 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
       return f
     jaxpr = jax.make_jaxpr(make_fun(0))(jnp.arange(8), 0)
     jaxpr, _ = pe.dce_jaxpr(jaxpr, [])
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 0)
-    else:
-      self.assertInputEffect(jaxpr, 1)
+    self.assertInputEffect(jaxpr, 1)
 
     jaxpr = jax.make_jaxpr(make_fun(1))(jnp.arange(8), 0)
     jaxpr, _ = pe.dce_jaxpr(jaxpr, [])
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 1)
-    else:
-      self.assertInputEffect(jaxpr, 2)
+    self.assertInputEffect(jaxpr, 2)
 
     jaxpr = jax.make_jaxpr(make_fun(2))(jnp.arange(8), 0)
     jaxpr, _ = pe.dce_jaxpr(jaxpr, [])
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
 
   def test_jaxpr_input_effect_is_tracked_through_cond(self):
 
@@ -1120,16 +1096,10 @@ class JaxprInputEffectTest(jtu.JaxTestCase):
       return f
     # [c, pred, x]
     jaxpr = jax.make_jaxpr(make_fun(0))(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertInputEffect(jaxpr, 0)
-    else:
-      self.assertInputEffect(jaxpr, 1)
+    self.assertInputEffect(jaxpr, 1)
 
     jaxpr = jax.make_jaxpr(make_fun(1))(0)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEmpty(jaxpr.effects)
-    else:
-      self.assertInputEffect(jaxpr, 0)
+    self.assertInputEffect(jaxpr, 0)
 
 
 class TokenSetTest(jtu.JaxTestCase):

@@ -15,7 +15,7 @@
 """Layout inference tests for the Mosaic GPU MLIR dialect."""
 
 import dataclasses
-from typing import assert_never
+from typing import assert_never, overload
 
 from absl.testing import parameterized
 import jax
@@ -36,7 +36,6 @@ import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import constraints as cs
 from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import inference_utils
-from jax.experimental.mosaic.gpu import launch_context as lc
 from jax.experimental.mosaic.gpu import layout_inference
 from jax.experimental.mosaic.gpu import layouts
 from jax.experimental.mosaic.gpu import tcgen05
@@ -62,16 +61,44 @@ def _make_ir_context():
   return context
 
 
-def layout_cast(x: ir.Value, layout: mgpu.FragmentedLayout | ir.Attribute) -> ir.Value:
+def layout_cast(
+    x: ir.Value,
+    layout: mgpu.FragmentedLayout | ir.Attribute,
+    *,
+    strict: bool | None = None,
+) -> ir.Value:
   """Convenience wrapper around `mgpu.dialect.layout_cast`."""
   if isinstance(layout, mgpu.FragmentedLayout):
     layout = layouts.to_layout_attr(layout)
-  return mgpu.dialect.layout_cast(x, layout)
+  return mgpu.dialect.layout_cast(x, layout, strict=strict)
 
 
-def undefs(*tys: ir.Type) -> list[ir.Value]:
-  """Returns a list of `llvm.mlir_undef` values of the given types."""
-  return [llvm.mlir_undef(ty) for ty in tys]
+@overload
+def undefs(ty: ir.Type, /) -> ir.Value: ...
+
+
+@overload
+def undefs(
+    ty0: ir.Type, ty1: ir.Type, /, *tys: ir.Type
+) -> list[ir.Value]: ...
+
+
+def undefs(*tys: ir.Type) -> ir.Value | list[ir.Value]:
+  """Returns undefined values of the given types."""
+  values = [llvm.mlir_undef(ty) for ty in tys]
+  return values[0] if len(values) == 1 else values
+
+
+def transforms_attr(
+    tiling: tuple[int, ...] | None = None, swizzle: int | None = None
+) -> ir.ArrayAttr:
+  """Returns a transforms attribute for the given tiling and swizzle."""
+  attrs = []
+  if tiling is not None:
+    attrs.append(mgpu.dialect.TileTransformAttr.get(tiling))
+  if swizzle is not None:
+    attrs.append(mgpu.dialect.SwizzleTransformAttr.get(swizzle))
+  return ir.ArrayAttr.get(attrs)
 
 
 V = cs.Variable
@@ -167,6 +194,23 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.assertNotIn("in_layouts", op.attributes)
     self.checkOutLayouts(op, [layout])
 
+  def test_infer_mulf_layout(self):
+    shape = (128, 8)
+    lhs_ty = ir.VectorType.get(shape, ir.Float4E2M1FNType.get())
+    rhs_ty = ir.VectorType.get(shape, ir.Float8E4M3FNType.get())
+    out_ty = ir.VectorType.get(shape, ir.Float8E5M2Type.get())
+    layout = mgpu.WGStridedFragLayout(shape, vec_size=8)
+
+    with ir.InsertionPoint(self.module.body):
+      lhs, rhs = undefs(lhs_ty, rhs_ty)
+      lhs = layout_cast(lhs, layout)
+      op = mgpu.dialect.MulFOp(out_ty, lhs, rhs)
+
+    mgpu.infer_layout(self.module)
+
+    self.checkInLayouts(op, [layout, layout])
+    self.checkOutLayouts(op, [layout])
+
   @parameterized.parameters(
       (mgpu.WGMMA_LAYOUT, None), (None, mgpu.WGMMA_LAYOUT)
   )
@@ -179,7 +223,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     dst_type = ir.VectorType.get((256, 8), elt_type)
 
     with ir.InsertionPoint(self.module.body):
-      [x] = undefs(src_type)
+      x = undefs(src_type)
       if in_layout is not None:
         x = layout_cast(x, in_layout)
       op = vector.ShapeCastOp(dst_type, x)
@@ -294,7 +338,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     shape = (256,)
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, ir.IntegerType.get_signless(32))
-      [source] = undefs(ref_ty)
+      source = undefs(ref_ty)
       out = mgpu.dialect.multimem_load_reduce(
           source=source,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -309,7 +353,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, ir.F16Type.get())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       out = mgpu.dialect.multimem_load_reduce(
           source=ref,
           reduction_type=mgpu.dialect.MultimemLoadReductionType.Add,
@@ -327,7 +371,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     wgmma_layout = layouts.to_layout_attr(mgpu.WGMMA_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
-      [x] = undefs(ir.VectorType.get(shape, ir.BF16Type.get()))
+      x = undefs(ir.VectorType.get(shape, ir.BF16Type.get()))
       x = mgpu.dialect.layout_cast(x, splat_layout)
       add = arith.AddFOp(x, x)
       cast = mgpu.dialect.LayoutCastOp(add.result, wgmma_layout)
@@ -356,7 +400,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     in_layout = out_layout.reduce((1 - axis,))
 
     with ir.InsertionPoint(self.module.body):
-      [x] = undefs(ir.VectorType.get(in_shape, dtype))
+      x = undefs(ir.VectorType.get(in_shape, dtype))
       if hint_on_input:
         x = layout_cast(x, in_layout)
       out_type = ir.VectorType.get(out_shape, dtype)
@@ -374,7 +418,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
   def test_dont_infer_invalid_strided_layout(self):
     with ir.InsertionPoint(self.module.body):
-      [x] = undefs(ir.VectorType.get((128,), ir.F32Type.get()))
+      x = undefs(ir.VectorType.get((128,), ir.F32Type.get()))
       out_type = ir.VectorType.get((2, 128), ir.F32Type.get())
       out = mgpu.dialect.broadcast_in_dim(out_type, x, [1])
       out_layout = mgpu.WGStridedFragLayout((2, 128), vec_size=2)
@@ -398,10 +442,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, i32
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
 
       zero = arith.constant(i32, 0)
@@ -420,6 +461,58 @@ class LayoutInferenceTest(parameterized.TestCase):
         " divisibility of index 0 using pl.multiple_of.",
     ):
       mgpu.infer_layout(self.module)
+
+  def test_check_unsatisfiable_divisibility_allows_untiled_candidate(self):
+    shape = (32, 64)
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier, idx = undefs(
+          ir.MemRefType.get(shape, elt_ty),
+          ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem()),
+          mgpu.dialect.BarrierType.get(),
+          i32,
+      )
+      zero = arith.constant(i32, 0)
+      op = mgpu.dialect.AsyncLoadOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[idx, zero],
+          slice_lengths=shape,
+          collective=ir.ArrayAttr.get([]),
+      )
+
+    smem_site = layout_inference.ValueSite(
+        op, layout_inference.VariableType.OPERAND, 1
+    )
+    var = cs.Variable(smem_site)
+    ctx = layout_inference.DerivationContext(arch=mgpu.utils.HOPPER)
+    ctx.update({var: [smem_site]})
+
+    tiled = cs.SMEMTransforms((8, 64), 128)
+    untiled = cs.SMEMTransforms((), None)
+
+    with self.subTest("one_of_contains_untiled"):
+      system = cs.ConstraintSystem(
+          constraints=[
+              cs.Divides(var, (1, 64)),
+              cs.OneOf(var, (tiled, untiled)),
+          ]
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
+
+    with self.subTest("assigned_untiled"):
+      system = cs.ConstraintSystem(
+          assignments={var: untiled},
+          constraints=[cs.Divides(var, (1, 64))],
+      )
+      layout_inference._check_unsatisfiable_divisibility_constraints(
+          ctx, system
+      )
 
   def test_unsatisfiable_dynamic_index_with_subview_and_wgmma_suggests_multiple_of(
       self,
@@ -466,6 +559,38 @@ class LayoutInferenceTest(parameterized.TestCase):
         ValueError,
         "Failed to infer a possible set of layouts. You need to prove the"
         " divisibility of index 1 using pl.multiple_of.",
+    ):
+      mgpu.infer_layout(self.module)
+
+  @parameterized.parameters([False, True])
+  def test_expand_shape_raises_if_tiling_rank_exceeds_tileable_rank(
+      self, annotate
+  ):
+    shape, expanded_shape = (64, 64), (2, 32, 64)
+    elt_ty, smem = ir.BF16Type.get(), mgpu.utils.smem()
+
+    with ir.InsertionPoint(self.module.body):
+      ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
+      expanded_ty = ir.MemRefType.get(expanded_shape, elt_ty, memory_space=smem)
+      acc, lhs, rhs = undefs(ir.VectorType.get(shape, elt_ty), ref_ty, ref_ty)
+      if annotate:
+        transforms = transforms_attr(tiling=(8, 32), swizzle=64)
+        rhs = mgpu.dialect.with_transforms(rhs, transforms)
+      else:
+        mgpu.dialect.WGMMAOp(acc, lhs, rhs)
+      # Only the last dimension is tileable after the expansion.
+      memref.ExpandShapeOp(
+          result=expanded_ty,
+          src=rhs,
+          reassociation=[[0, 1], [2]],
+          output_shape=[],
+          static_output_shape=expanded_shape,
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Failed to infer a possible set of layouts: all candidate tilings"
+        r" .* have higher rank than the maximum tileable rank \(1\)\.",
     ):
       mgpu.infer_layout(self.module)
 
@@ -520,7 +645,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     in_layout = mgpu.WGStridedFragLayout(src_shape, vec_size=1)
     out_layout = mgpu.WGStridedFragLayout(dst_shape, vec_size=1)
     with ir.InsertionPoint(self.module.body):
-      [x] = undefs(ir.VectorType.get(src_shape, ir.F32Type.get()))
+      x = undefs(ir.VectorType.get(src_shape, ir.F32Type.get()))
       if hint_on_input:
         x = layout_cast(x, in_layout)
       out_type = ir.VectorType.get(dst_shape, ir.F32Type.get())
@@ -635,10 +760,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       with ir.InsertionPoint(for_op.body):
         add = layout_cast(arith.addf(loop_a, loop_b), layout)
 
-        transforms = ir.ArrayAttr.get([
-            mgpu.dialect.TileTransformAttr.get((8, 32)),
-            mgpu.dialect.SwizzleTransformAttr.get(64),
-        ])
+        transforms = transforms_attr(tiling=(8, 32), swizzle=64)
         loop_ref = mgpu.dialect.with_transforms(loop_ref, transforms)
 
         yield_op = scf.YieldOp([add, add, loop_ref])
@@ -678,10 +800,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkInLayouts(for_op, [wgmma_layout])
     self.checkOutLayouts(for_op, [wgmma_layout])
 
-    transforms = ir.ArrayAttr.get([
-      mgpu.dialect.TileTransformAttr.get((8, 64)),
-      mgpu.dialect.SwizzleTransformAttr.get(128),
-    ])
+    transforms = transforms_attr(tiling=(8, 64), swizzle=128)
     in_transforms = inference_utils.in_transforms(for_op)
     self.assertSequenceEqual(in_transforms, [transforms, transforms])
     out_transforms = inference_utils.out_transforms(for_op)
@@ -735,7 +854,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     out_type = ir.VectorType.get((128, 128), f32)
     with ir.InsertionPoint(self.module.body):
       i1 = ir.IntegerType.get_signless(1)
-      [condition] = undefs(i1)
+      condition = undefs(i1)
       index_switch = scf.IndexSwitchOp(
           [out_type, out_type, f32],
           condition,
@@ -768,6 +887,51 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkInLayouts(yield0, out_layouts)
     self.checkInLayouts(yield1, out_layouts)
     self.checkInLayouts(yield2, out_layouts)
+
+  @parameterized.parameters(
+      (None, mgpu.WGMMA_ROW_LAYOUT, mgpu.WGMMA_LAYOUT),
+      (mgpu.WGMMA_LAYOUT, mgpu.WGMMA_COL_LAYOUT, None),
+  )
+  def test_infer_if_op_layouts(
+      self,
+      out0_layout: mgpu.FragmentedLayout | None,
+      out1_layout: mgpu.FragmentedLayout,
+      out2_layout: mgpu.FragmentedLayout | None,
+  ):
+    out_layouts = [out0_layout or out2_layout, out1_layout]
+    assert None not in out_layouts
+    f32 = ir.F32Type.get()
+    out_type = ir.VectorType.get((128, 128), f32)
+    with ir.InsertionPoint(self.module.body):
+      i1 = ir.IntegerType.get_signless(1)
+      condition = undefs(i1)
+      if_op = scf.IfOp(
+          condition,
+          [out_type, out_type, f32],
+          has_else=True,
+      )
+      with ir.InsertionPoint(if_op.then_block):
+        out0, out1, dummy0 = undefs(out_type, out_type, f32)
+        if out0_layout is not None:
+          out0 = layout_cast(out0, out0_layout)
+        yield0 = scf.YieldOp([out0, out1, dummy0])
+      with ir.InsertionPoint(if_op.else_block):
+        out2, out3, dummy1 = undefs(out_type, out_type, f32)
+        if out1_layout is not None:
+          out3 = layout_cast(out3, out1_layout)
+        if out2_layout is not None:
+          out2 = layout_cast(out2, out2_layout)
+        yield1 = scf.YieldOp([out2, out3, dummy1])
+
+    mgpu.infer_layout(self.module)
+
+    self.assertNotIn("in_layouts", if_op.attributes)
+    self.assertNotIn("out_layouts", yield0.attributes)
+    self.assertNotIn("out_layouts", yield1.attributes)
+
+    self.checkOutLayouts(if_op, out_layouts)
+    self.checkInLayouts(yield0, out_layouts)
+    self.checkInLayouts(yield1, out_layouts)
 
   def test_infer_layout_has_no_layout_for_non_vector_types(self):
     shape = (32, 4)
@@ -882,11 +1046,8 @@ class LayoutInferenceTest(parameterized.TestCase):
       ref_ty = ir.MemRefType.get(
           (64, 64), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
-      [ref] = undefs(ref_ty)
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      ref = undefs(ref_ty)
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       ref = mgpu.dialect.with_transforms(ref, transforms)
       c0 = arith.constant(ir.IntegerType.get_signless(32), 0)
       get_cluster_ref = mgpu.dialect.get_cluster_ref(ref, x=c0).owner
@@ -896,13 +1057,16 @@ class LayoutInferenceTest(parameterized.TestCase):
     [out_transforms] = inference_utils.out_transforms(get_cluster_ref)
     self.assertEqual(out_transforms, transforms)
 
-  def test_constraint_extraction_works_correctly(self):
+  @parameterized.parameters(False, True)
+  def test_constraint_extraction_works_correctly(self, strict):
     layout = mgpu.WGMMA_ROW_LAYOUT
     with ir.InsertionPoint(self.module.body):
       x = llvm.UndefOp(ir.VectorType.get((64,), ir.BF16Type.get()))
-      lcast = layout_cast(x.result, layouts.to_layout_attr(layout)).owner
+      lcast = layout_cast(
+          x.result, layouts.to_layout_attr(layout), strict=strict
+      ).owner
 
-    ctx = layout_inference.DerivationContext()
+    ctx = layout_inference.DerivationContext(arch=mgpu.utils.HOPPER)
     _, x_mapping = _undef_constraint_system(ctx, x)
     lc_cs, lc_mapping = layout_inference._layout_cast_constraint_system(
         ctx, lcast
@@ -914,7 +1078,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     [lc_op_variable, lc_res_variable] = lc_mapping.keys()
     self.assertEqual(
         lc_cs.constraints,
-        [cs.Relayout(lc_op_variable, lc_res_variable, 16, strict=False)],
+        [cs.Relayout(lc_op_variable, lc_res_variable, 16, strict=strict)],
     )
     self.assertEqual(
         constraint, cs.Relayout(x_variable, lc_op_variable, 16, strict=True)
@@ -936,7 +1100,9 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     constraints = [transfer_constraint, relayout_constraint]
     assignments = layout_inference.conjure_assignment(
-        [v1, v2], cs.ConstraintSystem(constraints=constraints), arch=(9, 0)
+        [v1, v2],
+        cs.ConstraintSystem(constraints=constraints),
+        arch=mgpu.utils.HOPPER,
     )
     self.assertEqual(next(assignments), (v1, layout))
 
@@ -955,7 +1121,7 @@ class LayoutInferenceTest(parameterized.TestCase):
         case _:
           assert_never(memory_space)
 
-      [producer] = undefs(ty)
+      producer = undefs(ty)
       consumer = builtin.unrealized_conversion_cast([ty], [producer])
 
       r = layout_inference.ValueSite(
@@ -990,12 +1156,60 @@ class LayoutInferenceTest(parameterized.TestCase):
         {v0},
         cs.ConstraintSystem(constraints=[constraint]),
         fuel=1000,
-        arch=(10, 0),
+        arch=mgpu.utils.BLACKWELL,
     )
     # Another valid layout is TMEM_NATIVE_LAYOUT but TCGEN05_LAYOUT is tried
     # first. This may require updating if we decide to change the traversal
     # order in the future.
     self.assertEqual(assignments, {v0: RL(mgpu.TCGEN05_LAYOUT)})
+
+  @parameterized.product(
+      bitwidth=(8, 16, 32),
+      tmem_and_reg_layouts=(
+          (tcgen05.tmem_default_layout(packing=1), fa.TCGEN05_LAYOUT),
+          (tcgen05.tmem_default_layout(packing=2), fa.TCGEN05_LAYOUT),
+          (
+              tcgen05.tmem_half_lane_layout(columns=128, packing=1),
+              fa.WGMMA_LAYOUT,
+          ),
+          (
+              tcgen05.tmem_m64_collective_layout(columns=128, packing=1),
+              tcgen05.fa_m64_collective_layout(columns=128),
+          ),
+      ),
+  )
+  def test_is_transferable_tmem_registers_requires_16_or_32_bit_types(
+      self, bitwidth, tmem_and_reg_layouts
+  ):
+    # `TMEMRef.load` and `TMEMRef.store` only lower these layout pairs for
+    # 16- and 32-bit types.
+    tmem_layout, reg_layout = tmem_and_reg_layouts
+    if tmem_layout.vector_length not in (1, 32 // bitwidth):
+      self.skipTest("TMEM must be either unpacked or fully packed.")
+    shape = (128, 128)
+    constraint = cs.IsTransferableTmemRegisters(
+        cs.TMEMLayout(tmem_layout),
+        cs.RegisterLayout(reg_layout),
+        shape,
+        bitwidth=bitwidth,
+    )
+    self.assertEqual(
+        constraint.is_valid_tmem_transfer(tmem_layout, reg_layout),
+        bitwidth in (16, 32),
+    )
+
+  @parameterized.parameters(1, 4)
+  def test_tcgen05_layout_8bit_is_only_transferable_to_packed_tmem(
+      self, packing
+  ):
+    tmem_layout = tcgen05.tmem_default_layout(packing)
+    constraint = cs.IsTransferableTmemRegisters(
+        cs.TMEMLayout(tmem_layout),
+        cs.RegisterLayout(fa.TCGEN05_LAYOUT_8BIT),
+        shape=(128, 128),
+        bitwidth=8,
+    )
+    self.assertEqual(constraint.holds(), packing == 4)
 
   def test_cannot_find_assignments_for_unsatisfiable_constraint_system(self):
     with ir.InsertionPoint(self.module.body):
@@ -1012,7 +1226,7 @@ class LayoutInferenceTest(parameterized.TestCase):
             ]
         ),
         fuel=1000,
-        arch=(9, 0)
+        arch=mgpu.utils.HOPPER
     )
     self.assertIsInstance(assignments, cs.Unsatisfiable)
 
@@ -1031,22 +1245,13 @@ class LayoutInferenceTest(parameterized.TestCase):
       )
       vec_ty = ir.VectorType.get(shape, f32)
       ref, val = undefs(ref_ty, vec_ty)
-      mgpu.dialect.with_transforms(
-          ref, [mgpu.dialect.TileTransformAttr.get((64, 64))]
-      )
+      mgpu.dialect.with_transforms(ref, transforms_attr(tiling=(64, 64)))
       if is_store:
         val = layout_cast(val, mgpu.WGMMA_LAYOUT)
         mgpu.dialect.VectorStoreOp(val, ref, optimized=optimized)
       else:
         loaded = mgpu.dialect.VectorLoadOp(ref, optimized=optimized)
-        # TODO(bchetioui): use `layout_cast(..., strict=True)` once supported.
-        mgpu.dialect.custom_primitive(
-            result=[],
-            operands_=[loaded.result],
-            in_layouts=[layouts.to_layout_attr(mgpu.WGMMA_LAYOUT)],
-            in_transforms=[],
-            out_layouts=[],
-        )
+        layout_cast(loaded.result, mgpu.WGMMA_LAYOUT, strict=True)
 
     opt_str = "optimized " if optimized else ""
     with self.assertRaisesRegex(
@@ -1061,7 +1266,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     f32 = ir.F32Type.get()
     layout = mgpu.WGSplatFragLayout(shape)
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(f32)
+      source = undefs(f32)
       bcast = vector.BroadcastOp(ir.VectorType.get(shape, f32), source)
 
     mgpu.infer_layout(self.module)
@@ -1073,7 +1278,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     f32 = ir.F32Type.get()
     layout = mgpu.WGMMA_ROW_LAYOUT
     with ir.InsertionPoint(self.module.body):
-      source, = undefs(ir.VectorType.get(shape, f32))
+      source = undefs(ir.VectorType.get(shape, f32))
       source = layout_cast(source, layout)
       reduction = vector.ReductionOp(f32, vector.CombiningKind.ADD, source)
 
@@ -1104,7 +1309,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     splat_layout = mgpu.WGSplatFragLayout(shape=shape)
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, ir.BF16Type.get())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       loaded = mgpu.dialect.vector_load(ref)
       layout_cast(loaded, splat_layout)
 
@@ -1132,13 +1337,9 @@ class LayoutInferenceTest(parameterized.TestCase):
     shape = (64, 64)
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, ir.BF16Type.get(), memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.with_transforms(
-          ref,
-          [
-              mgpu.dialect.TileTransformAttr.get((8, 64)),
-              mgpu.dialect.SwizzleTransformAttr.get(128),
-          ],
+          ref, transforms_attr(tiling=(8, 64), swizzle=128)
       )
       transposed_ref = mgpu.memref_transpose(ref, (1, 0))
       load = mgpu.dialect.VectorLoadOp(transposed_ref)
@@ -1152,11 +1353,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       vec_ty = ir.VectorType.get(shape, ir.BF16Type.get())
       [ref, value] = undefs(ref_ty, vec_ty)
       mgpu.dialect.with_transforms(
-          ref,
-          [
-              mgpu.dialect.TileTransformAttr.get((8, 64)),
-              mgpu.dialect.SwizzleTransformAttr.get(128),
-          ],
+          ref, transforms_attr(tiling=(8, 64), swizzle=128)
       )
       transposed_ref = mgpu.memref_transpose(ref, (1, 0))
       store = mgpu.dialect.VectorStoreOp(value, transposed_ref)
@@ -1165,7 +1362,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
   def test_layout_of_wgmma_layout_to_wgmma_row_layout_raises(self):
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ir.VectorType.get((128, 128), ir.F32Type.get()))
+      ref = undefs(ir.VectorType.get((128, 128), ir.F32Type.get()))
       wgmma_layout = layouts.to_layout_attr(fa.WGMMA_LAYOUT)
       wgmma_row_layout = layouts.to_layout_attr(fa.WGMMA_ROW_LAYOUT)
       ref = mgpu.dialect.layout_cast(ref, wgmma_layout)
@@ -1209,8 +1406,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutTmemLayouts(op, [layout])
 
   def test_infer_tmem_layout_cast_correctly(self):
-    f32 = ir.F32Type.get()
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    f16 = ir.F16Type.get()
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1238,10 +1435,10 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.infer_layout(self.module)
 
   def test_infer_tmem_alloc_layout_correctly(self):
-    f32 = ir.F32Type.get()
+    f16 = ir.F16Type.get()
     i32 = ir.IntegerType.get_signless(32)
     ptr_type = ir.MemRefType.get((1,), i32, memory_space=mgpu.utils.smem())
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1254,8 +1451,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkOutTmemLayouts(op, [layout])
 
   def test_tmem_dealloc_propagates_producer_layout(self):
-    f32 = ir.F32Type.get()
-    ref_ty = ir.MemRefType.get((128, 128), f32, memory_space=mgpu.utils.tmem())
+    f16 = ir.F16Type.get()
+    ref_ty = ir.MemRefType.get((128, 128), f16, memory_space=mgpu.utils.tmem())
     layout = layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
@@ -1267,42 +1464,76 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkInTmemLayouts(op, [layout])
     self.assertNotIn("out_tmem_layouts", op.attributes)
 
-  @parameterized.parameters(24, 128)
-  def test_infer_async_load_chooses_in_tmem_layouts_compatible_with_register_layout(self, columns):
-    f32 = ir.F32Type.get()
+  @parameterized.parameters(
+      (jnp.float32, fa.TCGEN05_LAYOUT, 1, 24),
+      (jnp.float32, fa.TCGEN05_LAYOUT, 1, 128),
+      (jnp.float8_e4m3fn, fa.TCGEN05_LAYOUT_8BIT, 4, 48),
+      (jnp.float8_e4m3fn, fa.TCGEN05_LAYOUT_8BIT, 4, 128),
+  )
+  def test_infer_async_load_chooses_in_tmem_layouts_compatible_with_register_layout(
+      self, dtype, out_layout, packing, columns
+  ):
+    element_type = mgpu.utils.dtype_to_ir_type(dtype)
     shape = (128, columns)
-    ref_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.tmem())
-    out_layout = layouts.to_layout_attr(fa.TCGEN05_LAYOUT)
+    ref_type = ir.MemRefType.get(
+        shape, element_type, memory_space=mgpu.utils.tmem()
+    )
+    out_layout = layouts.to_layout_attr(out_layout)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       op = mgpu.dialect.AsyncLoadTmemOp(ref)
       mgpu.dialect.layout_cast(op.result, out_layout)
 
     mgpu.infer_layout(self.module)
-    in_layout = tcgen05.tmem_default_layout(packing=1)
+    in_layout = tcgen05.tmem_default_layout(packing)
     in_layout = layouts.to_layout_attr(in_layout)
     self.checkInTmemLayouts(op, [in_layout])
     self.checkOutLayouts(op, [out_layout])
 
   @parameterized.product(
-      in_out_layouts=(
-          (tcgen05.tmem_default_layout(packing=1), fa.TCGEN05_LAYOUT),
-          (tcgen05.scales_layout(), tcgen05.scales_layout().as_tiled_layout()),
+      dtype_in_out_layouts=(
+          (
+              jnp.float32,
+              tcgen05.tmem_default_layout(packing=1),
+              fa.TCGEN05_LAYOUT,
+          ),
+          (
+              jnp.float16,
+              tcgen05.tmem_default_layout(packing=1),
+              fa.TCGEN05_LAYOUT,
+          ),
+          (
+              jnp.float16,
+              tcgen05.tmem_default_layout(packing=2),
+              fa.TCGEN05_LAYOUT,
+          ),
+          (
+              jnp.float8_e4m3fn,
+              tcgen05.scales_layout(),
+              tcgen05.scales_layout().as_tiled_layout(),
+          ),
+          (
+              jnp.float8_e4m3fn,
+              tcgen05.tmem_default_layout(packing=4),
+              tcgen05.tmem_default_layout(packing=4).as_tiled_layout(),
+          ),
       ),
       columns=(24, 128),
   )
   def test_infer_async_load_chooses_out_layouts_compatible_with_tmem_layout(
-      self, in_out_layouts, columns
+      self, dtype_in_out_layouts, columns
   ):
-    f8 = ir.Float8E4M3FNType.get()
-    in_layout, out_layout = in_out_layouts
+    dtype, in_layout, out_layout = dtype_in_out_layouts
+    element_type = mgpu.utils.dtype_to_ir_type(dtype)
     shape = (128, columns)
-    ref_type = ir.MemRefType.get(shape, f8, memory_space=mgpu.utils.tmem())
+    ref_type = ir.MemRefType.get(
+        shape, element_type, memory_space=mgpu.utils.tmem()
+    )
     in_layout = layouts.to_layout_attr(in_layout)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       ref = mgpu.dialect.tmem_layout_cast(ref, in_layout)
       op = mgpu.dialect.AsyncLoadTmemOp(ref)
 
@@ -1323,7 +1554,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     out_layout = out_layout.to_layout_attr(shape, f32)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       ref = mgpu.dialect.tmem_layout_cast(ref, in_layout)
       op = mgpu.dialect.AsyncLoadTmemOp(ref)
       mgpu.dialect.layout_cast(op.result, out_layout)
@@ -1341,7 +1572,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     out_layout = layouts.to_layout_attr(fa.TCGEN05_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       ref = mgpu.dialect.tmem_layout_cast(ref, in_layout)
       op = mgpu.dialect.AsyncLoadTmemOp(ref)
       mgpu.dialect.layout_cast(op.result, out_layout)
@@ -1363,7 +1594,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     in_layout = layouts.to_layout_attr(in_layout)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       ref = mgpu.dialect.tmem_layout_cast(ref, in_layout)
       op = mgpu.dialect.AsyncLoadTmemOp(ref)
       invalid_layout = layouts.to_layout_attr(layout_factory(shape))
@@ -1383,7 +1614,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     out_layout = layouts.to_layout_attr(tcgen05.TMEM_NATIVE_LAYOUT)
 
     with ir.InsertionPoint(self.module.body):
-      [ref] = undefs(ref_type)
+      ref = undefs(ref_type)
       ref = mgpu.dialect.tmem_layout_cast(ref, in_layout)
       op = mgpu.dialect.AsyncLoadTmemOp(
           ref, reduce=mgpu.dialect.TMEMLoadReduction.Min
@@ -1438,10 +1669,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.checkInTmemLayouts(op, [dest_layout])
 
     expect_tiling = (8, 32) if dtype == ir.F32Type.get() else (8, 64)
-    expected_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get(expect_tiling),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-    ])
+    expected_transforms = transforms_attr(tiling=expect_tiling, swizzle=128)
     [in_transform] = inference_utils.in_transforms(op)
     self.assertSequenceEqual(in_transform, expected_transforms)
 
@@ -1451,9 +1679,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     dest_type = ir.MemRefType.get(shape, dtype, memory_space=mgpu.utils.tmem())
     src_type = ir.MemRefType.get(shape, dtype, memory_space=mgpu.utils.smem())
     dest_layout = tcgen05.tmem_default_layout(packing=2)
-    transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 8)),
-    ])
+    transforms = transforms_attr(tiling=(8, 8))
     with ir.InsertionPoint(self.module.body):
       [src, dest] = undefs(src_type, dest_type)
       src = mgpu.dialect.with_transforms(src, transforms)
@@ -1537,12 +1763,12 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.infer_layout(self.module)
 
   def test_async_store_smem_to_tmem_rejects_incompatible_tmem_packing(self):
-    f32 = ir.F32Type.get()
+    f16 = ir.F16Type.get()
     shape = (128, 128)
-    dest_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.tmem())
-    src_type = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.smem())
+    dest_type = ir.MemRefType.get(shape, f16, memory_space=mgpu.utils.tmem())
+    src_type = ir.MemRefType.get(shape, f16, memory_space=mgpu.utils.smem())
 
-    bad_packing = 2
+    bad_packing = 1  # Copies from SMEM require fully packed TMEM.
     dest_layout_bad_packing = tcgen05.tmem_default_layout(packing=bad_packing)
     dest_layout_attr = layouts.to_layout_attr(dest_layout_bad_packing)
 
@@ -1614,7 +1840,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     f32 = ir.F32Type.get()
     layout = ir.StridedLayoutAttr.get(0, strides)
     ref_ty = ir.MemRefType.get(shape, f32, layout=layout, memory_space=mgpu.utils.smem())
-    [ref] = undefs(ref_ty)
+    ref = undefs(ref_ty)
     value_site = layout_inference.ValueSite(
         operation=ref.owner,
         type=layout_inference.VariableType.RESULT,
@@ -1630,15 +1856,17 @@ class LayoutInferenceTest(parameterized.TestCase):
         optimized=False,
     )
     [(_, tiling)] = list(layout_inference.conjure_assignment(
-        {var}, cs.ConstraintSystem(constraints=[is_transferable]), arch=(9, 0)
+        {var},
+        cs.ConstraintSystem(constraints=[is_transferable]),
+        arch=mgpu.utils.HOPPER,
     ))
-    self.assertEqual(tiling, cs.SMEMTransforms(None, None))
+    self.assertEqual(tiling, cs.SMEMTransforms((), None))
 
   def test_conjure_smem_tiling_for_arbitrary_tiled_layout_transfer(self):
     shape = (128, 128)
     f32 = ir.F32Type.get()
     ref_ty = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.smem())
-    [ref] = undefs(ref_ty)
+    ref = undefs(ref_ty)
     value_site = layout_inference.ValueSite(
         operation=ref.owner,
         type=layout_inference.VariableType.RESULT,
@@ -1656,12 +1884,14 @@ class LayoutInferenceTest(parameterized.TestCase):
         optimized=False,
     )
     assignments = list(layout_inference.conjure_assignment(
-        {var}, cs.ConstraintSystem(constraints=[is_transferable]), arch=(9, 0)
+        {var},
+        cs.ConstraintSystem(constraints=[is_transferable]),
+        arch=mgpu.utils.HOPPER,
     ))
     # Empty tiling is always a possible assignment.
-    self.assertIn((var, cs.SMEMTransforms(None, None)), assignments)
+    self.assertIn((var, cs.SMEMTransforms((), None)), assignments)
     # Check that there is at least one non-empty tiling.
-    self.assertTrue(any(tiling.tiling is not None for _, tiling in assignments))
+    self.assertTrue(any(tiling.tiling for _, tiling in assignments))
 
   @parameterized.parameters([False, True])
   def test_conjure_smem_assignment_from_is_transferable(self, transposed):
@@ -1670,7 +1900,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     f32 = ir.F32Type.get()
     layout = ir.StridedLayoutAttr.get(0, [1, 128]) if transposed else None
     ref_ty = ir.MemRefType.get(shape, f32, layout=layout, memory_space=mgpu.utils.smem())
-    [ref] = undefs(ref_ty)
+    ref = undefs(ref_ty)
     strides, _ = ref_ty.get_strides_and_offset()
     value_site = layout_inference.ValueSite(
         operation=ref.owner,
@@ -1685,18 +1915,20 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     def conjure(constraints) -> list[tuple[cs.Variable, cs.Constant]]:
       system = cs.ConstraintSystem(constraints=constraints)
-      return list(layout_inference.conjure_assignment({var}, system, arch=(9, 0)))
+      return list(layout_inference.conjure_assignment(
+          {var}, system, arch=mgpu.utils.HOPPER
+      ))
 
     # Yield only empty tiling with no constraints.
     with self.subTest("no_constraints_yield_empty_tiling"):
-      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjure([]), [(var, cs.SMEMTransforms((), None))])
 
     # Yield empty if not a tiled layout.
     with self.subTest("not_tiled_layout_yield_empty_tiling"):
       layout = cs.RegisterLayout(fa.WGSplatFragLayout(shape))
       constraints = [transfer_constraint(layout)]
       conjured = conjure(constraints)
-      self.assertEqual(conjured, [(var, cs.SMEMTransforms(None, None))])
+      self.assertEqual(conjured, [(var, cs.SMEMTransforms((), None))])
 
     wgmma_layout = cs.RegisterLayout(fa.WGMMA_LAYOUT)
 
@@ -1712,12 +1944,12 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
     # Yield also valid tilings and max swizzle with Divides constraints.
@@ -1735,18 +1967,18 @@ class LayoutInferenceTest(parameterized.TestCase):
           (
               var,
               cs.SMEMTransforms(
-                  lc.TileTransform(t), (t[0] if transposed else t[1]) * 4
+                  t, (t[0] if transposed else t[1]) * 4
               ),
           )
           for t in expected_tilings
       ]
-      expected_assignments.append((var, cs.SMEMTransforms(None, None)))
+      expected_assignments.append((var, cs.SMEMTransforms((), None)))
       self.assertEqual(conjured, expected_assignments)
 
   def test_conjure_tries_high_priority_assignments_first(self):
     shape = (128, 128)
     f32 = ir.F32Type.get()
-    [val] = undefs(ir.VectorType.get(shape, f32))
+    val = undefs(ir.VectorType.get(shape, f32))
     value_site = layout_inference.ValueSite(
         operation=val.owner,
         type=layout_inference.VariableType.RESULT,
@@ -1774,7 +2006,9 @@ class LayoutInferenceTest(parameterized.TestCase):
     ]
 
     system = cs.ConstraintSystem(constraints=constraints)
-    ordered = list(layout_inference.conjure_assignment({var}, system, arch=(9, 0)))
+    ordered = list(layout_inference.conjure_assignment(
+        {var}, system, arch=mgpu.utils.HOPPER
+    ))
     expected = [
         (var, cs.RegisterLayout(fa.WGMMA_LAYOUT)),
         (var, cs.RegisterLayout(fa.WGSplatFragLayout((128, 128)))),
@@ -1794,7 +2028,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
       mgpu.infer_layout(self.module)
 
-      want = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+      want = ir.ArrayAttr.get([transforms_attr()])
       self.assertEqual(inference_utils.in_transforms(load_op), want)
       self.assertEqual(inference_utils.in_transforms(store_op), want)
 
@@ -1830,10 +2064,9 @@ class LayoutInferenceTest(parameterized.TestCase):
     mgpu.infer_layout(self.module)
 
     wgmma_layout = layouts.to_layout_attr(mgpu.WGMMA_LAYOUT)
-    arg_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, swizzle_elems)),
-        mgpu.dialect.SwizzleTransformAttr.get(int(swizzle)),
-    ])
+    arg_transforms = transforms_attr(
+        tiling=(8, swizzle_elems), swizzle=int(swizzle)
+    )
 
     in_layouts = [wgmma_layout]
     out_layouts = [wgmma_layout]
@@ -1967,14 +2200,12 @@ class LayoutInferenceTest(parameterized.TestCase):
     expected_layouts = [acc_layout, a_layout] if lhs_in_tmem else [acc_layout]
     self.checkInTmemLayouts(tcgen05_mma_op, expected_layouts)
 
-    arg_transforms_lhs = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, swizzle_elems_lhs)),
-        mgpu.dialect.SwizzleTransformAttr.get(int(swizzle_lhs)),
-    ])
-    arg_transforms_rhs = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, swizzle_elems_rhs)),
-        mgpu.dialect.SwizzleTransformAttr.get(int(swizzle_rhs)),
-    ])
+    arg_transforms_lhs = transforms_attr(
+        tiling=(8, swizzle_elems_lhs), swizzle=int(swizzle_lhs)
+    )
+    arg_transforms_rhs = transforms_attr(
+        tiling=(8, swizzle_elems_rhs), swizzle=int(swizzle_rhs)
+    )
     if lhs_in_tmem:
       transforms = [arg_transforms_rhs]
     else:
@@ -1996,14 +2227,8 @@ class LayoutInferenceTest(parameterized.TestCase):
       op = mgpu.dialect.TcGen05MMAOp(acc, lhs, rhs, accumulate)
 
     mgpu.infer_layout(self.module)
-    lhs_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(64),
-    ])
-    rhs_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 32)),
-        mgpu.dialect.SwizzleTransformAttr.get(32),
-    ])
+    lhs_transforms = transforms_attr(tiling=(8, 64), swizzle=64)
+    rhs_transforms = transforms_attr(tiling=(8, 32), swizzle=32)
     self.assertSequenceEqual(
         inference_utils.in_transforms(op), [lhs_transforms, rhs_transforms]
     )
@@ -2036,20 +2261,27 @@ class LayoutInferenceTest(parameterized.TestCase):
       a_layout = tcgen05._infer_tmem_layout((m, k), collective=False, packing=2)
       self.checkInTmemLayouts(mma, [acc_layout, a_layout, tcgen05.sparse_meta_layout()])
 
-  @parameterized.parameters(False, True)
-  def test_infer_tmem_layout_for_tcgen05_mma_with_scales(self, a_in_smem):
+  @parameterized.product(
+      a_in_smem=(False, True),
+      scale_type=(
+          ir.Float8E8M0FNUType,
+          ir.Float8E4M3FNType,
+          ir.Float8E5M3FNUType,
+      ),
+  )
+  def test_infer_tmem_layout_for_tcgen05_mma_with_scales(self, a_in_smem, scale_type):
     m = n = k = 128
     smem, tmem = mgpu.utils.smem(), mgpu.utils.tmem()
     with ir.InsertionPoint(self.module.body):
       f16 = ir.F16Type.get()
       f32 = ir.F32Type.get()
-      f8e8 = ir.Float8E8M0FNUType.get()
+      f8 = scale_type.get()
       acc_ty = ir.MemRefType.get((m, n), f32, memory_space=tmem)
       a_mem_space = smem if a_in_smem else tmem
       a_ty = ir.MemRefType.get((m, k), f16, memory_space=a_mem_space)
       b_ty = ir.MemRefType.get((k, n), f16, memory_space=smem)
-      scale_a_ty = ir.MemRefType.get((m, 4), f8e8, memory_space=tmem)
-      scale_b_ty = ir.MemRefType.get((n, 4), f8e8, memory_space=tmem)
+      scale_a_ty = ir.MemRefType.get((m, 4), f8, memory_space=tmem)
+      scale_b_ty = ir.MemRefType.get((n, 4), f8, memory_space=tmem)
       acc, a, b, scale_a, scale_b = undefs(acc_ty, a_ty, b_ty, scale_a_ty, scale_b_ty)
       accumulate = mgpu.utils.c(1, ir.IntegerType.get_signless(1))
       mma = mgpu.dialect.TcGen05MMAOp(
@@ -2065,9 +2297,54 @@ class LayoutInferenceTest(parameterized.TestCase):
       a_layout = tcgen05._infer_tmem_layout((m, k), collective=False, packing=2)
       self.checkInTmemLayouts(mma, [acc_layout, a_layout, tcgen05.scales_layout(), tcgen05.scales_layout()])
 
-  @parameterized.parameters(64, 128)
-  def test_infer_tmem_layout_for_tcgen05_collective_scaled_mma(self, m):
-    n = k = 128
+  def _build_tcgen05_mma_with_128_lane_a_scales(self, layout=None):
+    m = n = k = 128
+    smem, tmem = mgpu.utils.smem(), mgpu.utils.tmem()
+    with ir.InsertionPoint(self.module.body):
+      f16 = ir.F16Type.get()
+      f32 = ir.F32Type.get()
+      f8e8 = ir.Float8E8M0FNUType.get()
+      acc_ty = ir.MemRefType.get((m, n), f32, memory_space=tmem)
+      a_ty = ir.MemRefType.get((m, k), f16, memory_space=smem)
+      b_ty = ir.MemRefType.get((k, n), f16, memory_space=smem)
+      scale_a_ty = ir.MemRefType.get((m, 4), f8e8, memory_space=tmem)
+      scale_b_ty = ir.MemRefType.get((n, 4), f8e8, memory_space=tmem)
+      scale_a_reg_ty = ir.VectorType.get((m, 4), f8e8)
+      acc, a, b, scale_a, scale_b, scale_a_reg = undefs(
+          acc_ty, a_ty, b_ty, scale_a_ty, scale_b_ty, scale_a_reg_ty
+      )
+      if layout:
+        scale_a = mgpu.dialect.tmem_layout_cast(scale_a, layouts.to_layout_attr(layout))
+      store = mgpu.dialect.async_store_tmem(scale_a_reg, scale_a)
+      accumulate = mgpu.utils.c(1, ir.IntegerType.get_signless(1))
+      mma = mgpu.dialect.TcGen05MMAOp(
+          acc, a, b, accumulate, a_scale=scale_a, b_scale=scale_b
+      )
+    return store, mma
+
+  def test_infer_tmem_layout_for_tcgen05_mma_with_128_lane_a_scales(self):
+    store, mma = self._build_tcgen05_mma_with_128_lane_a_scales()
+
+    mgpu.infer_layout(self.module, arch=mgpu.utils.RUBIN)
+
+    a_scale_layout = tcgen05.scales_128_lane_layout()
+    self.checkInLayouts(store, [a_scale_layout.as_tiled_layout()])
+    self.checkInTmemLayouts(store, [a_scale_layout])
+    acc_layout = tcgen05._infer_tmem_layout((128, 128), collective=False, packing=1)
+    self.checkInTmemLayouts(
+        mma, [acc_layout, a_scale_layout, tcgen05.scales_layout()]
+    )
+
+  def test_infer_layout_rejects_128_lane_a_scales_before_sm107f(self):
+    self._build_tcgen05_mma_with_128_lane_a_scales(layout=tcgen05.scales_128_lane_layout())
+
+    with self.assertRaisesRegex(
+        ValueError, "Failed to infer a possible set of layouts."
+    ):
+      mgpu.infer_layout(self.module, arch=mgpu.utils.BLACKWELL)
+
+  def test_infer_layout_infers_pre_vr_scales_layout_for_collective_m64(self):
+    m, n, k = 64, 128, 128
     smem, tmem = mgpu.utils.smem(), mgpu.utils.tmem()
     with ir.InsertionPoint(self.module.body):
       f16 = ir.F16Type.get()
@@ -2077,8 +2354,49 @@ class LayoutInferenceTest(parameterized.TestCase):
       a_ty = ir.MemRefType.get((m, k), f16, memory_space=smem)
       b_ty = ir.MemRefType.get((k, n), f16, memory_space=smem)
       scale_a_ty = ir.MemRefType.get((128, 4), f8e8, memory_space=tmem)
+      scale_b_ty = ir.MemRefType.get((256, 4), f8e8, memory_space=tmem)
+      acc, a, b, scale_a, scale_b = undefs(
+          acc_ty, a_ty, b_ty, scale_a_ty, scale_b_ty
+      )
+      accumulate = mgpu.utils.c(1, ir.IntegerType.get_signless(1))
+      mma = mgpu.dialect.TcGen05MMAOp(
+          acc,
+          a,
+          b,
+          accumulate,
+          a_scale=scale_a,
+          b_scale=scale_b,
+          collective=True,
+      )
+
+    mgpu.infer_layout(self.module, arch=mgpu.utils.RUBIN)
+
+    acc_layout = tcgen05._infer_tmem_layout((m, n), collective=True, packing=1)
+    a_scales_layout = tcgen05.scales_layout()
+    b_scales_layout = tcgen05.b_scales_m64_collective_layout()
+    self.checkInTmemLayouts(mma, [acc_layout, a_scales_layout, b_scales_layout])
+
+  @parameterized.product(
+      m=(64, 128),
+      scale_type=(
+          ir.Float8E8M0FNUType,
+          ir.Float8E4M3FNType,
+          ir.Float8E5M3FNUType,
+      ),
+  )
+  def test_infer_tmem_layout_for_tcgen05_collective_scaled_mma(self, m, scale_type):
+    n = k = 128
+    smem, tmem = mgpu.utils.smem(), mgpu.utils.tmem()
+    with ir.InsertionPoint(self.module.body):
+      f16 = ir.F16Type.get()
+      f32 = ir.F32Type.get()
+      f8 = scale_type.get()
+      acc_ty = ir.MemRefType.get((m, n), f32, memory_space=tmem)
+      a_ty = ir.MemRefType.get((m, k), f16, memory_space=smem)
+      b_ty = ir.MemRefType.get((k, n), f16, memory_space=smem)
+      scale_a_ty = ir.MemRefType.get((128, 4), f8, memory_space=tmem)
       scale_b_ty = ir.MemRefType.get(
-          (256 if m == 64 else 128, 4), f8e8, memory_space=tmem
+          (256 if m == 64 else 128, 4), f8, memory_space=tmem
       )
       acc, a, b, scale_a, scale_b = undefs(
           acc_ty, a_ty, b_ty, scale_a_ty, scale_b_ty
@@ -2105,14 +2423,22 @@ class LayoutInferenceTest(parameterized.TestCase):
         mma, [acc_layout, tcgen05.scales_layout(), b_scale_layout]
     )
 
-  @parameterized.parameters(
-      ((2, 32, 32, 16), (256, 128), tcgen05.scales_layout()),
-      ((1, 32, 64, 16), (256, 128), tcgen05.b_scales_m64_collective_layout()),
+  @parameterized.product(
+      shape_and_layout=(
+          ((2, 32, 32, 16), (256, 128), tcgen05.scales_layout()),
+          ((1, 32, 64, 16), (256, 128), tcgen05.b_scales_m64_collective_layout()),
+      ),
+      scale_type=(
+          ir.Float8E8M0FNUType,
+          ir.Float8E4M3FNType,
+          ir.Float8E5M3FNUType,
+      ),
   )
   def test_async_store_scales_smem_to_tmem_infers_expected_src_dest_layouts(
-      self, src_shape, dest_shape, dest_layout
+      self, shape_and_layout, scale_type
   ):
-    dtype = ir.Float8E8M0FNUType.get()
+    src_shape, dest_shape, dest_layout = shape_and_layout
+    dtype = scale_type.get()
     smem, tmem = mgpu.utils.smem(), mgpu.utils.tmem()
     src_type = ir.MemRefType.get(src_shape, dtype, memory_space=smem)
     dest_type = ir.MemRefType.get(dest_shape, dtype, memory_space=tmem)
@@ -2162,10 +2488,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       barrier_ty = mgpu.dialect.BarrierType.get()
       gmem_ref, smem_ref, barrier = undefs(gmem_ty, smem_ty, barrier_ty)
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2205,10 +2528,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 16)),
-          mgpu.dialect.SwizzleTransformAttr.get(16),
-      ])
+      transforms = transforms_attr(tiling=(8, 16), swizzle=16)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2249,10 +2569,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 16)),
-          mgpu.dialect.SwizzleTransformAttr.get(16),
-      ])
+      transforms = transforms_attr(tiling=(8, 16), swizzle=16)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2291,10 +2608,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2333,10 +2647,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2377,10 +2688,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 16)),
-          mgpu.dialect.SwizzleTransformAttr.get(16),
-      ])
+      transforms = transforms_attr(tiling=(8, 16), swizzle=16)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2414,10 +2722,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           gmem_ty, smem_ty, barrier_ty, gather_indices_ty
       )
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       zero = arith.constant(ir.IntegerType.get_signless(32), 0)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2451,7 +2756,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
   def test_infer_transforms_for_query_cluster_cancel_op(self):
     with ir.InsertionPoint(self.module.body):
-      result, = undefs(ir.MemRefType.get([16], ir.IntegerType.get_signless(8), memory_space=mgpu.utils.smem()))
+      result = undefs(ir.MemRefType.get([16], ir.IntegerType.get_signless(8), memory_space=mgpu.utils.smem()))
       op_results = mgpu.dialect.query_cluster_cancel(result)
       op = op_results[0].owner
 
@@ -2471,9 +2776,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       barrier_ty = mgpu.dialect.BarrierType.get()
       gmem_ref, smem_ref, barrier = undefs(gmem_ty, smem_ty, barrier_ty)
 
-      transforms = ir.ArrayAttr.get(
-          [mgpu.dialect.TileTransformAttr.get((8, 32))]
-      )
+      transforms = transforms_attr(tiling=(8, 32))
       one = arith.constant(ir.IntegerType.get_signless(32), 1)
       smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
       if op_type == mgpu.dialect.AsyncLoadOp:
@@ -2503,10 +2806,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           (64, 64), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
       [ref, o0] = undefs(ref_ty, ir.IntegerType.get_signless(32))
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms = transforms_attr(tiling=(8, 64), swizzle=128)
       mgpu.dialect.with_transforms(ref, transforms)
       if multiple is not None:
         o0 = mgpu.dialect.assume_multiple(o0, multiple)
@@ -2539,17 +2839,14 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     with ir.InsertionPoint(self.module.body):
       smem_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
-      [smem_ref] = undefs(smem_ty)
+      smem_ref = undefs(smem_ty)
       op = mgpu.dialect.VectorLoadOp(smem_ref, optimized=optimized)
       layout_cast(op.result, layout)
 
     if isinstance(layout, fa.TiledLayout):
-      expected_transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      expected_transforms = transforms_attr(tiling=(8, 64), swizzle=128)
     else:
-      expected_transforms = ir.ArrayAttr.get([])
+      expected_transforms = transforms_attr()
 
     mgpu.infer_layout(self.module)
     self.assertSequenceEqual(
@@ -2571,12 +2868,9 @@ class LayoutInferenceTest(parameterized.TestCase):
       op = mgpu.dialect.VectorStoreOp(value_to_store, smem_ref, optimized=optimized)
 
     if isinstance(layout, fa.TiledLayout):
-      expected_transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      expected_transforms = transforms_attr(tiling=(8, 64), swizzle=128)
     else:
-      expected_transforms = ir.ArrayAttr.get([])
+      expected_transforms = transforms_attr()
 
     mgpu.infer_layout(self.module)
     self.assertSequenceEqual(
@@ -2611,10 +2905,7 @@ class LayoutInferenceTest(parameterized.TestCase):
         mgpu.infer_layout(self.module)
     else:
       self.assertIsInstance(layout, fa.TiledLayout)
-      expected_transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      expected_transforms = transforms_attr(tiling=(8, 64), swizzle=128)
       mgpu.infer_layout(self.module)
       self.assertSequenceEqual(
           inference_utils.in_transforms(op), [expected_transforms]
@@ -2632,10 +2923,7 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     # An unset `optimized` attribute requires an optimized transfer, so we
     # infer the transforms that make one possible.
-    expected_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-    ])
+    expected_transforms = transforms_attr(tiling=(8, 64), swizzle=128)
     self.assertSequenceEqual(
         inference_utils.in_transforms(store), [expected_transforms]
     )
@@ -2647,7 +2935,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
       slice_smem_op = mgpu.dialect.SliceSMEMOp(ref_ty, 0)
 
-      transforms = ir.ArrayAttr.get([])
+      transforms = transforms_attr()
       mgpu.infer_layout(self.module)
       self.assertSequenceEqual(
           inference_utils.out_transforms(slice_smem_op), [transforms]
@@ -2666,27 +2954,18 @@ class LayoutInferenceTest(parameterized.TestCase):
       ops[4].attributes["alias_id"] = ir.IntegerAttr.get(i32, 1)
       ops[5].attributes["alias_id"] = ir.IntegerAttr.get(i32, 1)
 
-      transforms_0 = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms_0 = transforms_attr(tiling=(8, 64), swizzle=128)
       mgpu.dialect.with_transforms(ops[0].result, transforms_0)
 
-      transforms_1 = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((16, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms_1 = transforms_attr(tiling=(16, 64), swizzle=128)
       mgpu.dialect.with_transforms(ops[2].result, transforms_1)
 
-      transforms_2 = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((32, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms_2 = transforms_attr(tiling=(32, 64), swizzle=128)
       mgpu.dialect.with_transforms(ops[5].result, transforms_2)
 
     mgpu.infer_layout(self.module)
 
-    empty_transforms = ir.ArrayAttr.get([])
+    empty_transforms = transforms_attr()
 
     self.assertSequenceEqual(inference_utils.out_transforms(ops[0]), [transforms_0])
     self.assertSequenceEqual(inference_utils.out_transforms(ops[1]), [empty_transforms])
@@ -2708,16 +2987,10 @@ class LayoutInferenceTest(parameterized.TestCase):
       ops[0].attributes["alias_id"] = ir.IntegerAttr.get(i32, 0)
       ops[1].attributes["alias_id"] = ir.IntegerAttr.get(i32, 0)
 
-      transforms_0 = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms_0 = transforms_attr(tiling=(8, 64), swizzle=128)
       mgpu.dialect.with_transforms(ops[0].result, transforms_0)
 
-      transforms_1 = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((16, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms_1 = transforms_attr(tiling=(16, 64), swizzle=128)
       mgpu.dialect.with_transforms(ops[1].result, transforms_1)
 
     with self.assertRaisesRegex(ValueError, "Failed to infer"):
@@ -2729,7 +3002,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       src_tmem_type = ir.MemRefType.get(
           (128, 512), i32, memory_space=mgpu.utils.tmem()
       )
-      [src] = undefs(src_tmem_type)
+      src = undefs(src_tmem_type)
 
       in_layout = layouts.to_layout_attr(tcgen05.tmem_default_layout(packing=1))
       src = mgpu.dialect.tmem_layout_cast(src, in_layout)
@@ -2764,7 +3037,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       src_tmem_type = ir.MemRefType.get(
           (128, 512), i32, memory_space=mgpu.utils.tmem()
       )
-      [src] = undefs(src_tmem_type)
+      src = undefs(src_tmem_type)
 
       in_layout = layouts.to_layout_attr(tcgen05.tmem_default_layout(packing=1))
       src = mgpu.dialect.tmem_layout_cast(src, in_layout)
@@ -2792,12 +3065,9 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
 
-      transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms = transforms_attr(tiling=(8, 64), swizzle=128)
       mgpu.dialect.with_transforms(ref, transforms)
 
     mgpu.infer_layout(self.module)
@@ -2811,16 +3081,10 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
 
-      transforms1 = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
-      transforms2 = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((16, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms1 = transforms_attr(tiling=(8, 64), swizzle=128)
+      transforms2 = transforms_attr(tiling=(16, 64), swizzle=128)
       mgpu.dialect.with_transforms(ref, transforms1)
       mgpu.dialect.with_transforms(ref, transforms2)
 
@@ -2849,7 +3113,119 @@ class LayoutInferenceTest(parameterized.TestCase):
 
     mgpu.infer_layout(self.module)
     [in_transform] = inference_utils.in_transforms(async_load_op)
-    self.assertSequenceEqual(in_transform, ir.ArrayAttr.get([]))
+    self.assertSequenceEqual(in_transform, transforms_attr())
+
+  @parameterized.named_parameters(
+      ("default", (32, 64), None, ((8, 64), 128)),
+      ("default_rank3", (2, 16, 64), None, ((8, 64), 128)),
+      ("default_no_swizzle", (32, 128), None, ((8, 128), None)),
+      ("default_no_tiling", (4, 64), None, (None, 128)),
+      ("untiled_unswizzled", (32, 64), (None, None), (None, None)),
+      ("tiled_unswizzled", (32, 64), ((8, 64), None), ((8, 64), None)),
+      ("single_column_tile", (32, 64), ((8, 64), 128), ((8, 64), 128)),
+  )
+  def test_infer_transforms_for_async_load_im2col_ok(
+      self, dst_shape, transforms, expected
+  ):
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i16 = ir.IntegerType.get_signless(16)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier, dyn_idx = undefs(
+          ir.MemRefType.get((2, 8, 8, dst_shape[-1]), elt_ty),
+          ir.MemRefType.get(dst_shape, elt_ty, memory_space=mgpu.utils.smem()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+          i32,
+      )
+      if transforms is not None:
+        smem_ref = mgpu.dialect.with_transforms(
+            smem_ref, transforms_attr(*transforms)
+        )
+      op = mgpu.dialect.AsyncLoadIm2colOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[dyn_idx] * 4,
+          filter_offsets=[arith.constant(i16, 1)] * 2,
+          window_lower_bounds=[0, 0],
+          window_upper_bounds=[0, 0],
+          window_strides=[1, 1],
+      )
+
+    mgpu.infer_layout(self.module)
+    self.assertSequenceEqual(
+        inference_utils.in_transforms(op), [transforms_attr(*expected)]
+    )
+
+  @parameterized.named_parameters(
+      ("split_channels", (32, 64), ((8, 32), 64)),
+      ("narrow_swizzle", (32, 64), ((8, 64), 64)),
+      ("narrow_swizzle_untiled", (32, 64), (None, 64)),
+      ("non_mma_row_tile", (32, 64), ((16, 64), 128)),
+      ("3d_tiling", (2, 16, 64), ((2, 8, 64), 128)),
+  )
+  def test_infer_transforms_for_async_load_im2col_invalid(
+      self, dst_shape, transforms
+  ):
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i16 = ir.IntegerType.get_signless(16)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier = undefs(
+          ir.MemRefType.get((2, 8, 8, dst_shape[-1]), elt_ty),
+          ir.MemRefType.get(dst_shape, elt_ty, memory_space=mgpu.utils.smem()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+      )
+      smem_ref = mgpu.dialect.with_transforms(
+          smem_ref, transforms_attr(*transforms)
+      )
+      mgpu.dialect.AsyncLoadIm2colOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[arith.constant(i32, 0)] * 4,
+          filter_offsets=[arith.constant(i16, 0)] * 2,
+          window_lower_bounds=[0, 0],
+          window_upper_bounds=[0, 0],
+          window_strides=[1, 1],
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "Failed to infer a possible set of layouts"
+    ):
+      mgpu.infer_layout(self.module)
+
+  def test_infer_transforms_for_async_load_im2col_non_contiguous(self):
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i16 = ir.IntegerType.get_signless(16)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, smem_ref, barrier = undefs(
+          ir.MemRefType.get((2, 8, 8, 64), elt_ty),
+          ir.MemRefType.get((32, 64), elt_ty, memory_space=mgpu.utils.smem()),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+      )
+      smem_ref = memref.subview(
+          smem_ref, offsets=[0, 0], sizes=[32, 32], strides=[1, 1]
+      )
+      mgpu.dialect.AsyncLoadIm2colOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[arith.constant(i32, 0)] * 4,
+          filter_offsets=[arith.constant(i16, 0)] * 2,
+          window_lower_bounds=[0, 0],
+          window_upper_bounds=[0, 0],
+          window_strides=[1, 1],
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, "requires the destination SMEM memref to be contiguous"
+    ):
+      mgpu.infer_layout(self.module)
 
   @parameterized.parameters([False, True])
   def test_infer_transforms_for_memref_cast_op(self, annotate_producer):
@@ -2857,12 +3233,9 @@ class LayoutInferenceTest(parameterized.TestCase):
       shape = (64, 64)
       elt_ty = ir.BF16Type.get()
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
 
-      transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms = transforms_attr(tiling=(8, 64), swizzle=128)
 
       if annotate_producer:
         ref = mgpu.dialect.with_transforms(ref, transforms)
@@ -2886,12 +3259,9 @@ class LayoutInferenceTest(parameterized.TestCase):
       in_ref_ty = ir.MemRefType.get(
           (2, 64, 64), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
-      [in_ref] = undefs(in_ref_ty)
+      in_ref = undefs(in_ref_ty)
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((32, 16)),
-          mgpu.dialect.SwizzleTransformAttr.get(32),
-      ])
+      transforms = transforms_attr(tiling=(32, 16), swizzle=32)
       out_ref = memref.subview(
           in_ref, offsets=[1, 0, 0], sizes=[2, 64, 8], strides=[1, 1, 1]
       )
@@ -2914,7 +3284,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       in_ref_ty = ir.MemRefType.get(
           (128, 64), ir.BF16Type.get(), memory_space=mgpu.utils.tmem()
       )
-      [in_ref] = undefs(in_ref_ty)
+      in_ref = undefs(in_ref_ty)
 
       layout = tcgen05.tmem_default_layout(packing=1)
       layout_attr = layouts.to_layout_attr(layout)
@@ -2965,7 +3335,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     slice3_ref_ty = ir.MemRefType.get(slice3_shape, elt_ty, memory_space=mgpu.utils.smem())
 
     with ir.InsertionPoint(self.module.body):
-      [source_ref] = undefs(source_ref_ty)
+      source_ref = undefs(source_ref_ty)
       subview_op0 = memref.SubViewOp(
           slice0_ref_ty,
           source_ref,
@@ -2977,10 +3347,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           static_strides=[1, 1],
       )
 
-      want = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((2 if even_offsets else 1, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      want = transforms_attr(tiling=(2 if even_offsets else 1, 64), swizzle=128)
       mgpu.dialect.WithTransformsOp(subview_op0.result, want)
 
       subview_op1 = memref.SubViewOp(
@@ -3046,12 +3413,9 @@ class LayoutInferenceTest(parameterized.TestCase):
       in_ref_ty = ir.MemRefType.get(
           (32, 32, 32, 32), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
-      [in_ref] = undefs(in_ref_ty)
+      in_ref = undefs(in_ref_ty)
 
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((4, 8, 16)),
-          mgpu.dialect.SwizzleTransformAttr.get(32),
-      ])
+      transforms = transforms_attr(tiling=(4, 8, 16), swizzle=32)
 
       if annotate_input:
         in_ref = mgpu.dialect.with_transforms(in_ref, transforms)
@@ -3083,7 +3447,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       in_ref_ty = ir.MemRefType.get(
           (128, 256), ir.BF16Type.get(), memory_space=mgpu.utils.tmem()
       )
-      [in_ref] = undefs(in_ref_ty)
+      in_ref = undefs(in_ref_ty)
 
       layout = tcgen05.tmem_default_layout(packing=1)
       layout_attr = layouts.to_layout_attr(layout)
@@ -3108,14 +3472,11 @@ class LayoutInferenceTest(parameterized.TestCase):
 
   def test_custom_primitive_op_retains_transforms(self):
     with ir.InsertionPoint(self.module.body):
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((64, 64)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms = transforms_attr(tiling=(64, 64), swizzle=128)
       ref_ty = ir.MemRefType.get(
           (128, 128), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       op = mgpu.dialect.custom_primitive(
           result=[],
           operands_=[ref],
@@ -3129,16 +3490,12 @@ class LayoutInferenceTest(parameterized.TestCase):
 
   def test_custom_primitive_op_with_conflicting_transforms_is_unsat(self):
     with ir.InsertionPoint(self.module.body):
-      transforms_a = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((64, 64)),
-      ])
-      transforms_b = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((32, 32)),
-      ])
+      transforms_a = transforms_attr(tiling=(64, 64))
+      transforms_b = transforms_attr(tiling=(32, 32))
       ref_ty = ir.MemRefType.get(
           (128, 128), ir.BF16Type.get(), memory_space=mgpu.utils.smem()
       )
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.custom_primitive(
           result=[],
           operands_=[ref, ref],
@@ -3176,12 +3533,9 @@ class LayoutInferenceTest(parameterized.TestCase):
     )
 
     with ir.InsertionPoint(self.module.body):
-      [in_ref] = undefs(in_ref_ty)
+      in_ref = undefs(in_ref_ty)
 
-      in_transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get(in_tile),
-          mgpu.dialect.SwizzleTransformAttr.get(32),
-      ])
+      in_transforms = transforms_attr(tiling=in_tile, swizzle=32)
 
       if annotate_input:
         in_ref = mgpu.dialect.with_transforms(in_ref, in_transforms)
@@ -3189,10 +3543,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       permutation = ir.AffineMap.get_permutation(perm)
       transpose_op = memref.TransposeOp(out_ref_ty, in_ref, permutation)
 
-      out_transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get(out_tile),
-          mgpu.dialect.SwizzleTransformAttr.get(32),
-      ])
+      out_transforms = transforms_attr(tiling=out_tile, swizzle=32)
 
       if not annotate_input:
         mgpu.dialect.with_transforms(transpose_op.result, out_transforms)
@@ -3237,7 +3588,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i16 = ir.IntegerType.get_signless(16)
       src_ty = ir.VectorType.get([128, 128], i16)
-      [src] = undefs(src_ty)
+      src = undefs(src_ty)
       src = mgpu.dialect.layout_cast(src, layout)
       dest_ty = ir.VectorType.get([64, 64], i16)
       op = vector.ExtractStridedSliceOp(dest_ty, src, [0, 64], [64, 64], [1, 1])
@@ -3273,7 +3624,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i16 = ir.IntegerType.get_signless(16)
       src_ty = ir.VectorType.get([128, 128], i16)
-      [src] = undefs(src_ty)
+      src = undefs(src_ty)
       layout_attr = layout.to_layout_attr(src_ty.shape, src_ty.element_type)
       src = mgpu.dialect.layout_cast(src, layout_attr)
       dest_shape = [i.stop - i.start for i in indices]
@@ -3328,7 +3679,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i16 = ir.IntegerType.get_signless(16)
       src_ty = ir.VectorType.get([2, 3, 64, 8], i16)
-      [src] = undefs(src_ty)
+      src = undefs(src_ty)
       src = mgpu.dialect.layout_cast(src, layout)
       op = vector.ExtractOp(src, dynamic_position=[], static_position=[1, 1])
     mgpu.infer_layout(self.module)
@@ -3339,7 +3690,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i16 = ir.IntegerType.get_signless(16)
       src_ty = ir.VectorType.get([64, 8], i16)
-      [src] = undefs(src_ty)
+      src = undefs(src_ty)
       op = vector.ExtractOp(src, dynamic_position=[], static_position=[1, 1])
     mgpu.infer_layout(self.module)
     self.checkInLayouts(op, [mgpu.WGSplatFragLayout(tuple(src_ty.shape))])
@@ -3350,7 +3701,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i16 = ir.IntegerType.get_signless(16)
       src_ty = ir.VectorType.get([64, 64], i16)
-      [src] = undefs(src_ty)
+      src = undefs(src_ty)
       src = mgpu.dialect.layout_cast(src, layout)
       vector.extract(src, dynamic_position=[], static_position=[0])
     with self.assertRaisesRegex(
@@ -3367,7 +3718,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       src_tmem_type = ir.MemRefType.get(
           (128, 512), i32, memory_space=mgpu.utils.tmem()
       )
-      [src] = undefs(src_tmem_type)
+      src = undefs(src_tmem_type)
       src = mgpu.dialect.tmem_layout_cast(src, in_layout)
       dst_tmem_type = ir.MemRefType.get(
           (128, 64), ir.BF16Type.get(), memory_space=mgpu.utils.tmem()
@@ -3409,7 +3760,7 @@ class LayoutInferenceTest(parameterized.TestCase):
   def test_infer_layout_for_print_register_layout_op(self):
     with ir.InsertionPoint(self.module.body):
       vec_ty = ir.VectorType.get((128, 128), ir.BF16Type.get())
-      [vec] = undefs(vec_ty)
+      vec = undefs(vec_ty)
       vec = layout_cast(vec, fa.WGMMA_LAYOUT)
       op = mgpu.dialect.PrintLayoutOp("{}", vec)
     mgpu.infer_layout(self.module)
@@ -3421,7 +3772,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       ref_ty = ir.MemRefType.get(
           (128, 128), ir.BF16Type.get(), memory_space=mgpu.utils.tmem()
       )
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       ref = mgpu.dialect.tmem_layout_cast(ref, layouts.to_layout_attr(layout))
       op = mgpu.dialect.PrintLayoutOp("{}", ref)
     mgpu.infer_layout(self.module)
@@ -3519,10 +3870,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       [in_ref, idx] = undefs(ref_ty, ir.IndexType.get())
 
       if has_transforms:
-        transforms = ir.ArrayAttr.get([
-            mgpu.dialect.TileTransformAttr.get((32, 32)),
-            mgpu.dialect.SwizzleTransformAttr.get(64),
-        ])
+        transforms = transforms_attr(tiling=(32, 32), swizzle=64)
         in_ref = mgpu.dialect.with_transforms(in_ref, transforms)
       else:
         transforms = []
@@ -3549,14 +3897,14 @@ class LayoutInferenceTest(parameterized.TestCase):
   def test_infer_out_layout_for_memref_collapse_shape_no_reassociation(self):
     shape = (32, 64, 128)
     out_shape = (32, 64, 128)
-    no_transforms = ir.ArrayAttr.get([])
+    no_transforms = transforms_attr()
 
     with ir.InsertionPoint(self.module.body):
       elt_ty = ir.BF16Type.get()
       smem = mgpu.utils.smem()
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
       res_ty = ir.MemRefType.get(out_shape, elt_ty, memory_space=smem)
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.with_transforms(ref, no_transforms)
       op = memref.collapse_shape(res_ty, ref, [[0], [1], [2]]).owner
 
@@ -3567,17 +3915,14 @@ class LayoutInferenceTest(parameterized.TestCase):
   def test_infer_out_layout_for_memref_collapse_shape_with_non_reassociable_tiling_fails(self):
     shape = (32, 64, 128)
     out_shape = (32, 64 * 128)
-    transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((32, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-    ])
+    transforms = transforms_attr(tiling=(32, 64), swizzle=128)
 
     with ir.InsertionPoint(self.module.body):
       elt_ty = ir.BF16Type.get()
       smem = mgpu.utils.smem()
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
       res_ty = ir.MemRefType.get(out_shape, elt_ty, memory_space=smem)
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.with_transforms(ref, transforms)
       memref.collapse_shape(res_ty, ref, [[0], [1, 2]])
 
@@ -3589,41 +3934,46 @@ class LayoutInferenceTest(parameterized.TestCase):
   def test_infer_out_layout_for_memref_collapse_shape_with_reassociable_tiling(self):
     shape = (32, 64, 128)
     out_shape = (32, 64 * 128)
-    transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((1, 64)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-    ])
+    transforms = transforms_attr(tiling=(1, 64), swizzle=128)
 
     with ir.InsertionPoint(self.module.body):
       elt_ty = ir.BF16Type.get()
       smem = mgpu.utils.smem()
       ref_ty = ir.MemRefType.get(shape, elt_ty, memory_space=smem)
       res_ty = ir.MemRefType.get(out_shape, elt_ty, memory_space=smem)
-      [ref] = undefs(ref_ty)
+      ref = undefs(ref_ty)
       mgpu.dialect.with_transforms(ref, transforms)
       op = memref.collapse_shape(res_ty, ref, [[0], [1, 2]]).owner
 
     mgpu.infer_layout(self.module)
     [out_transforms] = inference_utils.out_transforms(op)
-    self.assertSequenceEqual(out_transforms, ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((64,)),
-        mgpu.dialect.SwizzleTransformAttr.get(128),
-    ]))
+    self.assertSequenceEqual(
+        out_transforms, transforms_attr(tiling=(64,), swizzle=128)
+    )
 
   def test_layout_cast_incompatible_with_vector_shape_is_unsatisfiable(self):
     with ir.InsertionPoint(self.module.body):
-      [vec] = undefs(ir.VectorType.get((4, 4), ir.BF16Type.get()))
+      vec = undefs(ir.VectorType.get((4, 4), ir.BF16Type.get()))
       mgpu.dialect.layout_cast(vec, layouts.to_layout_attr(fa.WGMMA_LAYOUT))
     with self.assertRaisesRegex(
         ValueError, "Cannot cast to layout"
     ):
       mgpu.infer_layout(self.module)
 
-  def test_tmem_layout_cast_incompatible_with_ref_shape_is_unsatisfiable(self):
+  @parameterized.named_parameters(
+      ("shape", (4, 4), jnp.float16),
+      ("packing_f32", (128, 128), jnp.float32),
+      ("packing_int8", (128, 128), jnp.int8),
+  )
+  def test_tmem_layout_cast_rejects_layout_incompatible_with_ref(
+      self, shape, dtype
+  ):
     with ir.InsertionPoint(self.module.body):
-      f32 = ir.F32Type.get()
-      ref_ty = ir.MemRefType.get((4, 4), f32, memory_space=mgpu.utils.tmem())
-      [ref] = undefs(ref_ty)
+      element_type = mgpu.utils.dtype_to_ir_type(dtype)
+      ref_ty = ir.MemRefType.get(
+          shape, element_type, memory_space=mgpu.utils.tmem()
+      )
+      ref = undefs(ref_ty)
       mgpu.dialect.tmem_layout_cast(
           ref, layouts.to_layout_attr(mgpu.TMEM_NATIVE_LAYOUT)
       )
@@ -3636,10 +3986,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       f32 = ir.F32Type.get()
       ref_ty = ir.MemRefType.get((4, 4), f32, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 2)),
-      ])
+      ref = undefs(ref_ty)
+      transforms = transforms_attr(tiling=(8, 2))
       mgpu.dialect.with_transforms(ref, transforms)
     with self.assertRaisesRegex(
         ValueError, "Cannot apply tiling"
@@ -3655,10 +4003,7 @@ class LayoutInferenceTest(parameterized.TestCase):
       self, swizzle, side, transpose_other_side
   ):
     shape = (64, 64)
-    transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get((8, swizzle // 2)),
-        mgpu.dialect.SwizzleTransformAttr.get(swizzle),
-    ])
+    transforms = transforms_attr(tiling=(8, swizzle // 2), swizzle=swizzle)
     with ir.InsertionPoint(self.module.body):
       bf16 = ir.BF16Type.get()
       f32 = ir.F32Type.get()
@@ -3668,10 +4013,9 @@ class LayoutInferenceTest(parameterized.TestCase):
       mgpu.dialect.with_transforms(lhs if side == "lhs" else rhs, transforms)
       lhs_transforms, rhs_transforms = transforms, transforms
       if transpose_other_side:
-        transposed_transforms = ir.ArrayAttr.get([
-            mgpu.dialect.TileTransformAttr.get((swizzle // 2, 8)),
-            mgpu.dialect.SwizzleTransformAttr.get(swizzle),
-        ])
+        transposed_transforms = transforms_attr(
+            tiling=(swizzle // 2, 8), swizzle=swizzle
+        )
         if side == "lhs":
           rhs = mgpu.utils.memref_transpose(rhs, (1, 0))
           rhs_transforms = transposed_transforms
@@ -3699,13 +4043,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       bf16 = ir.BF16Type.get()
       ref_ty = ir.MemRefType.get(shape, bf16, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
-      attrs = []
-      if tiling is not None:
-        attrs.append(mgpu.dialect.TileTransformAttr.get(tiling))
-      if swizzle is not None:
-        attrs.append(mgpu.dialect.SwizzleTransformAttr.get(swizzle))
-      in_transforms = ir.ArrayAttr.get(attrs)
+      ref = undefs(ref_ty)
+      in_transforms = transforms_attr(tiling, swizzle)
       mgpu.dialect.with_transforms(ref, in_transforms)
 
     mgpu.infer_layout(self.module)
@@ -3730,13 +4069,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       bf16 = ir.BF16Type.get()
       ref_ty = ir.MemRefType.get(shape, bf16, memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
-      attrs = []
-      if tiling is not None:
-        attrs.append(mgpu.dialect.TileTransformAttr.get(tiling))
-      if swizzle is not None:
-        attrs.append(mgpu.dialect.SwizzleTransformAttr.get(swizzle))
-      transforms = ir.ArrayAttr.get(attrs)
+      ref = undefs(ref_ty)
+      transforms = transforms_attr(tiling, swizzle)
       mgpu.dialect.with_transforms(ref, transforms)
 
     with self.assertRaisesRegex(ValueError, "Cannot apply.*tiling"):
@@ -3761,14 +4095,14 @@ class LayoutInferenceTest(parameterized.TestCase):
       ref_ty = ir.MemRefType.get(shape, bf16, memory_space=mgpu.utils.smem())
       acc_ty = ir.MemRefType.get(shape, f32, memory_space=mgpu.utils.tmem())
       acc, lhs, rhs = undefs(acc_ty, ref_ty, ref_ty)
-      mgpu.dialect.with_transforms(lhs, ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, lhs_swizzle // 2)),
-          mgpu.dialect.SwizzleTransformAttr.get(lhs_swizzle),
-      ]))
-      mgpu.dialect.with_transforms(rhs, ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, rhs_swizzle // 2)),
-          mgpu.dialect.SwizzleTransformAttr.get(rhs_swizzle),
-      ]))
+      mgpu.dialect.with_transforms(
+          lhs,
+          transforms_attr(tiling=(8, lhs_swizzle // 2), swizzle=lhs_swizzle),
+      )
+      mgpu.dialect.with_transforms(
+          rhs,
+          transforms_attr(tiling=(8, rhs_swizzle // 2), swizzle=rhs_swizzle),
+      )
 
       if transpose_lhs:
         lhs = mgpu.utils.memref_transpose(lhs, (1, 0))
@@ -3782,14 +4116,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     lhs_tiling = (lhs_swizzle // 2, 8) if transpose_lhs else (8, lhs_swizzle // 2)
     rhs_tiling = (rhs_swizzle // 2, 8) if transpose_rhs else (8, rhs_swizzle // 2)
 
-    lhs_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get(lhs_tiling),
-        mgpu.dialect.SwizzleTransformAttr.get(lhs_swizzle),
-    ])
-    rhs_transforms = ir.ArrayAttr.get([
-        mgpu.dialect.TileTransformAttr.get(rhs_tiling),
-        mgpu.dialect.SwizzleTransformAttr.get(rhs_swizzle),
-    ])
+    lhs_transforms = transforms_attr(lhs_tiling, lhs_swizzle)
+    rhs_transforms = transforms_attr(rhs_tiling, rhs_swizzle)
     tcgen05_mma_transforms = inference_utils.in_transforms(tcgen05_mma_op)
     self.assertSequenceEqual(tcgen05_mma_transforms, [lhs_transforms, rhs_transforms])
 
@@ -3803,10 +4131,7 @@ class LayoutInferenceTest(parameterized.TestCase):
           mgpu.dialect.BarrierType.get(),
       )
       args = undefs(*args_ty)
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((32,)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      transforms = transforms_attr(tiling=(32,), swizzle=128)
       args = [mgpu.dialect.with_transforms(a, transforms) for a in args]
       op = mgpu.dialect.WarpMapOp(operands=args)
       with ir.InsertionPoint(op.body):
@@ -3828,11 +4153,8 @@ class LayoutInferenceTest(parameterized.TestCase):
     with ir.InsertionPoint(self.module.body):
       i32 = ir.IntegerType.get_signless(32)
       ref_ty = ir.MemRefType.get((2, 128), i32, memory_space=mgpu.utils.smem())
-      ref, = undefs(ref_ty)
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((32,)),
-          mgpu.dialect.SwizzleTransformAttr.get(128),
-      ])
+      ref = undefs(ref_ty)
+      transforms = transforms_attr(tiling=(32,), swizzle=128)
       ref = mgpu.dialect.with_transforms(ref, transforms)
       op = mgpu.dialect.WarpMapOp(operands=[ref, ref])
       with ir.InsertionPoint(op.body):
@@ -3844,18 +4166,18 @@ class LayoutInferenceTest(parameterized.TestCase):
     self.assertSequenceEqual(in_transforms, [transforms] * 2)
 
   @parameterized.product(
-      arch=((9, 0), (10, 0),),
+      arch=(mgpu.utils.HOPPER, mgpu.utils.BLACKWELL),
       shape=((128, 128), (64, 64),),
   )
   def test_conjure_mma_layout_for_tiled_ref_transfer(self, arch, shape):
-    layout = fa.WGMMA_LAYOUT if arch == (9, 0) or shape[0] < 128 else fa.TCGEN05_LAYOUT
+    if arch == mgpu.utils.HOPPER or shape[0] < 128:
+      layout = fa.WGMMA_LAYOUT
+    else:
+      layout = fa.TCGEN05_LAYOUT
     with ir.InsertionPoint(self.module.body):
       ref_ty = ir.MemRefType.get(shape, ir.BF16Type.get(), memory_space=mgpu.utils.smem())
-      [ref] = undefs(ref_ty)
-      transforms = ir.ArrayAttr.get([
-          mgpu.dialect.TileTransformAttr.get((8, 32)),
-          mgpu.dialect.SwizzleTransformAttr.get(64),
-      ])
+      ref = undefs(ref_ty)
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
       ref = mgpu.dialect.with_transforms(ref, transforms)
       v = mgpu.dialect.vector_load(ref)
     mgpu.infer_layout(self.module, arch=arch)

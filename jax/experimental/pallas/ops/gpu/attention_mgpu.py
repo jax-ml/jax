@@ -16,14 +16,14 @@
 import dataclasses
 import functools
 import itertools
+import jax.pallas as pl
+import jax.pallas.mosaic_gpu as plgpu
 import math
 import jax
 from jax import lax
 from jax._src import test_util as jtu  # noqa: F401
 from jax._src.lib import cuda_versions  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-import jax.experimental.pallas as pl
-import jax.experimental.pallas.mosaic_gpu as plgpu
 import jax.numpy as jnp
 import numpy as np
 from functools import partial

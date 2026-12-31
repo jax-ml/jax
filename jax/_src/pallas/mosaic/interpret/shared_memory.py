@@ -114,12 +114,18 @@ class Semaphore:
     """Signal the semaphore on `(device_id, core_id)` by `inc`.
 
     Args:
-      inc: A positive integer.  The amount by which to increment the semaphore
-        on the target device.
+      inc: A non-negative integer.  The amount by which to increment the
+        semaphore on the target device.
       global_core_id: The ID of the target core.
       clock: The vector clock of the signaling device at the time of the signal.
       logging_info: Information about the source of the signal.
     """
+    if inc == 0:
+      return
+    if inc < 0:
+      raise ValueError(
+          f"Semaphore signal increment must be non-negative, got {inc}"
+      )
     global_core_id = int(global_core_id)
     with self.cv:
       self.count_by_core[global_core_id] += inc
@@ -153,6 +159,10 @@ class Semaphore:
       has_tasks=False,
       logging_info: interpret_utils.LoggingInfo | None = None,
   ):
+    if value == 0:
+      return
+    assert value > 0
+
     global_core_id = int(global_core_id)
     thread = self.shared_memory.global_core_id_to_thread(global_core_id)
 
@@ -836,6 +846,7 @@ class SharedMemory(
       buffer_bounds: Literal["logical", "padded"] | None = None,
       logging_mode: params.LoggingMode | None = None,
       num_cores_per_device: int,
+      exact_dma_clock_slots: int | None = None,
   ):
     clocks = {
         (device_id, core_id): self.VectorClock(vector_clock_size)
@@ -856,6 +867,10 @@ class SharedMemory(
         logging_mode=logging_mode,
     )
     self.num_cores_per_device = num_cores_per_device
+    if not self.detect_races:
+      exact_dma_clock_slots = None
+    self.exact_dma_clock_slots = exact_dma_clock_slots
+    self.next_exact_dma_clock_slot = 0
     self.sem = {}
     self.next_semaphore_id = collections.defaultdict(lambda: 2000)
     self.fixed_id_sem = {}
@@ -884,7 +899,6 @@ class SharedMemory(
     return (device_id, local_core_id)
 
   def print(self, device_id: int):
-    device_id = int(device_id)
     if device_id == 0:
       with self.lock:
         print(self.mem)
@@ -938,6 +952,22 @@ class SharedMemory(
     # as ordered by the happens-before relation, but the corresponding events
     # are not actually ordered.
     return np.random.randint(self.num_cores, self.vector_clock_size)
+
+  def get_dma_virtual_device_id(self) -> int:
+    """Returns the virtual device ID (vector clock entry) for a new DMA."""
+    if self.exact_dma_clock_slots is None:
+      return self.get_random_virtual_device_id()
+    with self.lock:
+      slot = self.next_exact_dma_clock_slot
+      if slot >= self.exact_dma_clock_slots:
+        raise RuntimeError(
+            f"exact_dma_clock_slots={self.exact_dma_clock_slots} exhausted:"
+            f" more than {self.exact_dma_clock_slots} DMAs in total, over all"
+            " devices and cores, were started. Increase"
+            " `exact_dma_clock_slots` in the `InterpretParams`."
+        )
+      self.next_exact_dma_clock_slot = slot + 1
+    return self.num_cores + slot
 
   def get_semaphores_and_increment_clock(
       self, sem_ids: Sequence[int | None], global_core_id: int

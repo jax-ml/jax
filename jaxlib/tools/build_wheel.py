@@ -213,6 +213,7 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
           f"{source_file_prefix}jaxlib/version.py",
           f"{source_file_prefix}jaxlib/xla_client.py",
           f"{source_file_prefix}jaxlib/weakref_lru_cache.{pyext}",
+          f"{source_file_prefix}jaxlib/_gpu_spec.{pyext}",
           f"{source_file_prefix}jaxlib/_hlo.{pyext}",
           f"{source_file_prefix}jaxlib/_ifrt_proxy.{pyext}",
           f"{source_file_prefix}jaxlib/_jax.{pyext}",
@@ -232,6 +233,7 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
       dst_dir=jaxlib_dir / "cpu",
       src_files=[
           f"{source_file_prefix}jaxlib/cpu/_lapack.{pyext}",
+          f"{source_file_prefix}jaxlib/cpu/_math.{pyext}",
           f"{source_file_prefix}jaxlib/cpu/_sparse.{pyext}",
       ],
   )
@@ -400,15 +402,7 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
           f"{source_file_prefix}jaxlib/_mlirDialectsLLVM.{pyext}",
           f"{source_file_prefix}jaxlib/_mlirDialectsNVGPU.{pyext}",
           f"{source_file_prefix}jaxlib/_mlirGPUPasses.{pyext}",
-      ]
-      + (
-          []
-          if build_utils.is_windows()
-          else [
-              f"{source_file_prefix}jaxlib/_triton_ext.{pyext}",
-              f"{source_file_prefix}jaxlib/mlir/_mlir_libs/_triton_ext.pyi",
-          ]
-      ),
+      ],
   )
   copy_files(
       dst_dir=mlir_libs_dir / "_mlir",
@@ -420,27 +414,6 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
       ]
   )
 
-  triton_dir = jaxlib_dir / "triton"
-  copy_files(
-      dst_dir=triton_dir,
-      src_files=[
-          f"{source_file_prefix}jaxlib/triton/__init__.py",
-          f"{source_file_prefix}jaxlib/triton/dialect.py",
-      ],
-  )
-  patch_copy_mlir_import(
-      f"{source_file_prefix}jaxlib/triton/_triton_enum_gen.py",
-      dst_dir=triton_dir,
-      runfiles=r,
-      wheel_sources_map=wheel_sources_map,
-  )
-  patch_copy_mlir_import(
-      f"{source_file_prefix}jaxlib/triton/_triton_ops_gen.py",
-      dst_dir=triton_dir,
-      runfiles=r,
-      wheel_sources_map=wheel_sources_map,
-  )
-
   if wheel_sources:
     xla_ffi_files = [
         "xla/ffi/api/c_api.h",
@@ -448,6 +421,8 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
         "xla/ffi/api/ffi.h",
         "xla/ffi/api/collectives_c_api.h",
         "xla/ffi/api/collectives_api.h",
+        "xla/ffi/api/kernel_c_api.h",
+        "xla/ffi/api/kernel_api.h",
         "xla/ffi/api/record_c_api.h",
         "xla/ffi/api/record_api.h",
     ]
@@ -458,6 +433,8 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
         f"{source_file_prefix}jaxlib/include/xla/ffi/api/ffi.h",
         f"{source_file_prefix}jaxlib/include/xla/ffi/api/collectives_c_api.h",
         f"{source_file_prefix}jaxlib/include/xla/ffi/api/collectives_api.h",
+        f"{source_file_prefix}jaxlib/include/xla/ffi/api/kernel_c_api.h",
+        f"{source_file_prefix}jaxlib/include/xla/ffi/api/kernel_api.h",
         f"{source_file_prefix}jaxlib/include/xla/ffi/api/record_c_api.h",
         f"{source_file_prefix}jaxlib/include/xla/ffi/api/record_api.h",
     ]

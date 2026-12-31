@@ -20,11 +20,11 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
@@ -32,7 +32,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "nanobind/make_iterator.h"
 #include "nanobind/nanobind.h"
-#include "nanobind/stl/set.h"  // IWYU pragma: keep
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "jaxlib/hash_util.h"
@@ -43,8 +42,8 @@ limitations under the License.
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
+#include "xla/python/nb_absl_flat_hash_set.h"  // IWYU pragma: keep
 #include "xla/python/types.h"
-#include "xla/python/version.h"
 #include "xla/util.h"
 
 namespace jax {
@@ -64,15 +63,15 @@ PyDeviceList::PyDeviceList(nb::tuple py_device_assignment)
   absl::InlinedVector<xla::ifrt::Device*, 1> devices;
   devices.reserve(py_device_assignment.size());
   for (nb::handle obj : py_device_assignment) {
-    if (!nb::isinstance<PyDevice>(obj.ptr())) {
+    PyDevice* py_device = nullptr;
+    if (!nb::try_cast(obj, py_device) || py_device == nullptr) {
       // Non-`PyDevice` is used on an alternative JAX backend with device
       // duck typing. Use Python device objects already set in `device_list_`.
       return;
     }
-    auto py_device = nb::cast<PyDevice*>(obj);
-    if (py_client_.get() == nullptr) {
+    if (py_client_.ptr() == nullptr) {
       py_client_ = py_device->client();
-    } else if (py_device->client().get() != py_client_.get()) {
+    } else if (py_device->client().ptr() != py_client_.ptr()) {
       // If the list contains multiple clients, fall back to device duck typing.
       return;
     }
@@ -193,13 +192,12 @@ nb::object PyDeviceList::GetSlice(nb::slice slice) {
                                &step, &slicelength) != 0) {
         throw nb::python_error();
       }
-      nb::tuple out = nb::steal<nb::tuple>(PyTuple_New(slicelength));
+      nb::tuple_builder out(slicelength);
       for (size_t i = 0; i < slicelength; ++i) {
-        nb::object d = py_client_->GetPyDevice(devices[start]);
-        PyTuple_SET_ITEM(out.ptr(), i, d.release().ptr());
+        out.put(py_client_->GetPyDevice(devices[start]));
         start += step;
       }
-      return std::move(out);
+      return out.commit();
     }
     case 1:
       return std::get<1>(device_list_).attr("__getitem__")(slice);
@@ -212,14 +210,11 @@ nb::tuple PyDeviceList::AsTuple() const {
   switch (device_list_.index()) {
     case 0: {
       const xla::ifrt::DeviceListRef& device_list = std::get<0>(device_list_);
-      nb::tuple out = nb::steal<nb::tuple>(PyTuple_New(device_list->size()));
-      int i = 0;
+      nb::tuple_builder out(device_list->size());
       for (xla::ifrt::Device* device : device_list->devices()) {
-        nb::object d = py_client_->GetPyDevice(device);
-        PyTuple_SET_ITEM(out.ptr(), i, d.release().ptr());
-        ++i;
+        out.put(py_client_->GetPyDevice(device));
       }
-      return out;
+      return out.commit();
     }
     case 1:
       return std::get<1>(device_list_);
@@ -275,7 +270,9 @@ bool PyDeviceList::IsFullyAddressable() {
   if (!is_fully_addressable_.has_value()) {
     ProcessIndices();
     CHECK(process_indices_.has_value());
-    if (process_indices_->size() > 1) {
+    if (process_indices_->empty()) {
+      is_fully_addressable_ = true;
+    } else if (process_indices_->size() > 1) {
       is_fully_addressable_ = false;
     } else {
       CHECK_EQ(process_indices_->size(), 1);
@@ -347,26 +344,30 @@ bool PyDeviceList::IsFullyAddressable() {
   return nb::cast<nb_class_ptr<PyDeviceList>>(*self->addressable_device_list_);
 }
 
-const std::set<int>& PyDeviceList::ProcessIndices() {
-  if (!process_indices_.has_value()) {
-    process_indices_ = std::set<int>{};
-    switch (device_list_.index()) {
-      case 0: {
-        for (const xla::ifrt::Device* device :
-             std::get<0>(device_list_)->devices()) {
-          process_indices_->insert(device->ProcessIndex());
-        }
-        break;
+const absl::flat_hash_set<int>& PyDeviceList::ProcessIndices() {
+  if (process_indices_.has_value()) {
+    return *process_indices_;
+  }
+  absl::flat_hash_set<int> process_indices;
+  switch (device_list_.index()) {
+    case 0: {
+      for (const xla::ifrt::Device* device :
+           std::get<0>(device_list_)->devices()) {
+        process_indices.insert(device->ProcessIndex());
       }
-      case 1: {
-        for (nb::handle device : std::get<1>(device_list_)) {
-          process_indices_->insert(nb::cast<int>(device.attr("process_index")));
-        }
-        break;
-      }
-      default:
-        throw nb::value_error("Unrecognized DeviceList type");
+      break;
     }
+    case 1: {
+      for (nb::handle device : std::get<1>(device_list_)) {
+        process_indices.insert(nb::cast<int>(device.attr("process_index")));
+      }
+      break;
+    }
+    default:
+      throw nb::value_error("Unrecognized DeviceList type");
+  }
+  if (!process_indices_.has_value()) {
+    process_indices_ = std::move(process_indices);
   }
   return *process_indices_;
 }
@@ -408,28 +409,13 @@ void PyDeviceList::PopulateMemoryKindInfo() {
     memory_kind_info_ = default_memory.status();
     return;
   }
-#if JAX_IFRT_VERSION_NUMBER >= 64
   info.default_memory_kind = nb::cast((*default_memory)->Kind().value());
-  nb::tuple memory_kinds =
-      nb::steal<nb::tuple>(PyTuple_New(device->Memories().size()));
-  for (size_t i = 0; i < device->Memories().size(); ++i) {
-    auto* memory = device->Memories()[i];
-    nb::str s =
-        nb::str(memory->Kind().value().data(), memory->Kind().value().size());
-    PyTuple_SET_ITEM(memory_kinds.ptr(), i, s.release().ptr());
+  nb::tuple_builder memory_kinds(device->Memories().size());
+  for (xla::ifrt::Memory* memory : device->Memories()) {
+    memory_kinds.put(
+        nb::str(memory->Kind().value().data(), memory->Kind().value().size()));
   }
-#else
-  info.default_memory_kind = nb::cast(*(*default_memory)->Kind().memory_kind());
-  nb::tuple memory_kinds =
-      nb::steal<nb::tuple>(PyTuple_New(device->Memories().size()));
-  for (size_t i = 0; i < device->Memories().size(); ++i) {
-    auto* memory = device->Memories()[i];
-    nb::str s = nb::str(memory->Kind().memory_kind()->data(),
-                        memory->Kind().memory_kind()->size());
-    PyTuple_SET_ITEM(memory_kinds.ptr(), i, s.release().ptr());
-  }
-#endif
-  info.memory_kinds = std::move(memory_kinds);
+  info.memory_kinds = memory_kinds.commit();
   memory_kind_info_ = std::move(info);
 }
 

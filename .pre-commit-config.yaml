@@ -38,8 +38,8 @@ repos:
   hooks:
   - id: ruff
 
-- repo: https://github.com/facebook/pyrefly-pre-commit
-  rev: a77f80030f5102b796b8131f70959375ee0f4bea  # frozen: v1.3.2
+- repo: https://github.com/pyrefly-org/pyrefly-pre-commit
+  rev: e75cb0d2b7ba6fb6f774954f08f6e2a45dc6cf1d  # frozen: v1.5.3
   hooks:
     - id: pyrefly-check
       name: Pyrefly (type checking)
@@ -48,7 +48,7 @@ repos:
         - absl-py==2.4.0
         - types-requests~=2.32.0
         - numpy~=2.4.0
-        - ml_dtypes~=0.5.0
+        - ml_dtypes~=0.7.0
         - opt-einsum~=3.4.0
         - tensorstore
         - scipy-stubs

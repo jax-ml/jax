@@ -215,6 +215,69 @@ class EighTest(jtu.JaxTestCase):
           85 * eps * np.linalg.norm(a),
       )
 
+  @jtu.sample_product(shift=[0.0, 5.0])
+  # TODO(phawkins): Re-enable on CUDA; cuSOLVER (cusolverDnXsyevBatched) loses
+  # orthogonality and residual accuracy for shift=0.0 on B200 (CUDA 13.2).
+  @jtu.skip_on_devices("cuda")
+  def testEighEigenvalueAtDiagonalMedian(self, shift):
+    # https://github.com/jax-ml/jax/issues/43429
+    half = 158
+    n = 2 * half
+    a = np.zeros((n, n), dtype=np.float32)
+    a[:half, half:] = a[half:, :half] = 1.0
+    a += shift * np.eye(n, dtype=np.float32)
+    w, v = jnp.linalg.eigh(a)
+    eps = np.finfo(np.float32).eps
+    norm_a = np.linalg.norm(a)
+    expected = np.r_[shift - half, np.full(n - 2, shift), shift + half].astype(
+        np.float32
+    )
+    self.assertAllClose(w, expected, atol=80 * eps * norm_a)
+    self.assertAllClose(
+        np.eye(n, dtype=np.float32),
+        np.matmul(T(v), v),
+        atol=2 * n * eps,
+    )
+    with jax.numpy_rank_promotion("allow"):
+      self.assertLessEqual(
+          np.linalg.norm(np.matmul(a, v) - w * v), 150 * eps * norm_a
+      )
+
+  @jtu.sample_product(
+      dtype=float_types + complex_types,
+      kind=["nan_diag", "nan_offdiag", "all_nan", "inf_diag", "inf_offdiag"],
+  )
+  @jtu.run_on_devices("tpu")
+  def testEighNonFiniteLarge(self, dtype, kind):
+    # https://github.com/jax-ml/jax/issues/43429
+    n = 316
+    a = np.eye(n, dtype=dtype)
+    if kind == "nan_diag":
+      a[0, 0] = np.nan
+    elif kind == "nan_offdiag":
+      a[1, 0] = a[0, 1] = np.nan
+    elif kind == "all_nan":
+      a[:] = np.nan
+    elif kind == "inf_diag":
+      a[0, 0] = np.inf
+    elif kind == "inf_offdiag":
+      a[:] = 0
+      a[1, 0] = a[0, 1] = np.inf
+    w, v = jnp.linalg.eigh(a)
+    self.assertTrue(np.all(np.isnan(np.asarray(w))))
+    v_np = np.asarray(v)
+    self.assertTrue(np.all(np.isnan(v_np.real)))
+    if np.issubdtype(dtype, np.complexfloating):
+      self.assertTrue(np.all(np.isnan(v_np.imag)))
+
+  @jtu.run_on_devices("tpu")
+  def testEighIgnoresNanInUnusedTriangle(self):
+    n = 316
+    a = np.eye(n, dtype=np.float32)
+    a[0, 1] = np.nan
+    w, _ = jnp.linalg.eigh(a, UPLO="L", symmetrize_input=False)
+    self.assertAllClose(w, np.ones(n, dtype=np.float32))
+
   @jtu.sample_product(
     n=[0, 4, 5, 50, 512],
     dtype=float_types + complex_types,

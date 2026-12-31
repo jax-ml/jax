@@ -82,7 +82,7 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
   nb::gil_scoped_acquire gil;
   auto callback = nb::borrow<nb::callable>(
       static_cast<PyObject*>(callbacks->callbacks[index]));
-  auto nb_args = nb::steal<nb::tuple>(PyTuple_New(args.size()));
+  nb::tuple_builder nb_args(args.size());
   for (size_t i = 0; i < args.size(); ++i) {
     auto arg = args.get<ffi::AnyBuffer>(i);
     auto ptype = static_cast<xla::PrimitiveType>(arg->element_type());
@@ -93,7 +93,7 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
                                         xla::PrimitiveType_Name(ptype)));
     }
     if (ptype == xla::TOKEN) {
-      PyTuple_SET_ITEM(nb_args.ptr(), i, nb::none().release().ptr());
+      nb_args.put(nb::none());
       continue;
     }
     auto maybe_dtype = xla::PrimitiveTypeToNbDtype(ptype);
@@ -113,18 +113,17 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
       // assume that 2-bit and 4-bit types are packed.
       size_t size_bytes =
           xla::CeilOfRatio<size_t>(arg->element_count() * bits_per_element, 8);
-      auto* new_buffer = new char[arg->element_count()];
+      buffer = std::make_unique_for_overwrite<char[]>(arg->element_count());
       xla::UnpackIntN(
           bits_per_element,
           absl::MakeConstSpan(static_cast<const char*>(data), size_bytes),
-          absl::MakeSpan(new_buffer, arg->element_count()));
-      buffer.reset(new_buffer);
+          absl::MakeSpan(buffer.get(), arg->element_count()));
       data = buffer.get();
     }
     // We pass in data using default numpy layout i.e., std::nullopt.
     auto array = xla::nb_numpy_ndarray(dtype, dims, std::nullopt, data);
     array.attr("flags").attr("writeable") = nb::bool_(false);
-    PyTuple_SET_ITEM(nb_args.ptr(), i, array.release().ptr());
+    nb_args.put(std::move(array));
   }
 
   // TODO(dsuo): Change this to use the Python vectorcall protocol, which allows
@@ -133,7 +132,7 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
   {
     xla::HostCallbackScope scope;
     try {
-      auto result_object = callback(*nb::borrow<nb::args>(nb_args));
+      auto result_object = callback(*nb::borrow<nb::args>(nb_args.commit()));
       result_tuple = nb::cast<nb::tuple>(result_object);
     } catch (nb::python_error& e) {
       return ffi::Error::Internal(
@@ -194,7 +193,7 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
       if (bits_per_element == 2 || bits_per_element == 4) {
         // NOTE(dsuo): If the data needs to be unpacked, don't use return buffer
         // supplied by FFI directly.
-        buffer = std::make_unique<char[]>(size_bytes);
+        buffer = std::make_unique_for_overwrite<char[]>(size_bytes);
         plan->Execute(data, buffer.get());
         data = buffer.get();
       } else {
@@ -211,12 +210,12 @@ ffi::Error XlaFfiPythonCpuCallback(xla::FfiLoadedHostCallbacks* callbacks,
       // assume that 2-bit and 4-bit types are packed.
       const int64_t packed_size =
           xla::CeilOfRatio<size_t>(size_bytes * bits_per_element, 8);
-      auto* new_buffer = new char[packed_size];
+      auto new_buffer = std::make_unique_for_overwrite<char[]>(packed_size);
       xla::PackIntN(
           bits_per_element,
           absl::MakeConstSpan(static_cast<const char*>(data), size_bytes),
-          absl::MakeSpan(new_buffer, packed_size));
-      buffer.reset(new_buffer);
+          absl::MakeSpan(new_buffer.get(), packed_size));
+      buffer = std::move(new_buffer);
       data = buffer.get();
       size_bytes = packed_size;
     }

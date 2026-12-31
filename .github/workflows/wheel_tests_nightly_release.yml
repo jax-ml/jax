@@ -36,7 +36,10 @@ on:
         description: 'Should this workflow run wait for a remote connection? (yes/no)'
         required: false
         default: 'no'
-        type: string
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
       git_commit:
         description: "Commit SHA to check out for running tests"
         required: false
@@ -54,7 +57,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}-${{ inputs.gcs_download_uri }}
   cancel-in-progress: true
 permissions: {}
 
@@ -62,15 +65,105 @@ env:
   UV_DEFAULT_INDEX: "https://us-python.pkg.dev/ml-oss-artifacts-published/pypi-mirror/simple"
 
 jobs:
-  run-pytest-cpu:
+  preflight-gcs-wheels:
     if: github.repository_owner == 'jax-ml'
+    name: "Preflight GCS wheels check"
+    runs-on: linux-x86-n4-16
+    container: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest"  # zizmor: ignore[unpinned-images]
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      has_base_wheels: ${{ steps.check.outputs.has_base_wheels }}
+      has_cuda12_wheels: ${{ steps.check.outputs.has_cuda12_wheels }}
+      has_cuda13_wheels: ${{ steps.check.outputs.has_cuda13_wheels }}
+    steps:
+      - name: Check wheel availability in GCS
+        id: check
+        env:
+          CLOUDSDK_AUTH_DISABLE_CREDENTIALS: 1
+          GCS_URI: ${{ inputs.gcs_download_uri }}
+          SKIP_JAXLIB: ${{ inputs.skip-download-jaxlib-and-plugins-from-gcs }}
+        run: |
+          set -uo pipefail
+          uri="${GCS_URI%/}"
+          listing=""
+          listing=$(gcloud storage ls "${uri}/" 2>&1) || listing=""
+
+          has_jax="false"
+          if grep -Eq '/jax[^/]*py3[^/]*none[^/]*any\.whl$' <<< "$listing"; then
+            has_jax="true"
+          fi
+
+          if [[ "$SKIP_JAXLIB" == "1" ]]; then
+            has_jaxlib="true"
+            has_cuda12="true"
+            has_cuda13="true"
+          else
+            has_jaxlib="false"
+            has_cuda12="false"
+            has_cuda13="false"
+            if grep -Eq '/jaxlib[^/]*\.whl$' <<< "$listing"; then
+              has_jaxlib="true"
+            fi
+            if grep -Eq '/jax[^/]*cuda12[^/]*plugin[^/]*\.whl$' <<< "$listing" && \
+               grep -Eq '/jax[^/]*cuda12[^/]*pjrt[^/]*\.whl$' <<< "$listing"; then
+              has_cuda12="true"
+            fi
+            if grep -Eq '/jax[^/]*cuda13[^/]*plugin[^/]*\.whl$' <<< "$listing" && \
+               grep -Eq '/jax[^/]*cuda13[^/]*pjrt[^/]*\.whl$' <<< "$listing"; then
+              has_cuda13="true"
+            fi
+          fi
+
+          has_base="false"
+          if [[ "$has_jax" == "true" && "$has_jaxlib" == "true" ]]; then
+            has_base="true"
+          fi
+          if [[ "$has_base" != "true" ]]; then
+            has_cuda12="false"
+            has_cuda13="false"
+          fi
+
+          {
+            echo "has_base_wheels=${has_base}"
+            echo "has_cuda12_wheels=${has_cuda12}"
+            echo "has_cuda13_wheels=${has_cuda13}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### GCS Wheel Preflight (\`${uri}\`)"
+            echo ""
+            echo "| Artifact group | Available |"
+            echo "| --- | --- |"
+            echo "| \`jax\` + \`jaxlib\` base wheels | \`${has_base}\` |"
+            echo "| CUDA 12 plugin + PJRT wheels | \`${has_cuda12}\` |"
+            echo "| CUDA 13 plugin + PJRT wheels | \`${has_cuda13}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail preflight if any expected wheel group is missing
+        env:
+          GCS_URI: ${{ inputs.gcs_download_uri }}
+          HAS_BASE: ${{ steps.check.outputs.has_base_wheels }}
+          HAS_CUDA12: ${{ steps.check.outputs.has_cuda12_wheels }}
+          HAS_CUDA13: ${{ steps.check.outputs.has_cuda13_wheels }}
+        run: |
+          if [[ "$HAS_BASE" != "true" || "$HAS_CUDA12" != "true" || "$HAS_CUDA13" != "true" ]]; then
+            echo "::error::Missing expected wheel artifacts under ${GCS_URI%/} (base=${HAS_BASE}, cuda12=${HAS_CUDA12}, cuda13=${HAS_CUDA13}). Affected downstream suites will be skipped."
+            exit 1
+          fi
+
+  run-pytest-cpu:
+    needs: [preflight-gcs-wheels]
+    if: ${{ !cancelled() && github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true' }}
     uses: ./.github/workflows/pytest_cpu.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Runner OS and Python values need to match the matrix stategy of our internal CI jobs
           # that build the wheels.
-          runner: ["linux-x86-n4-64", "linux-arm64-t2a-48", "windows-x86-n2-64"]
+          runner: ["linux-x86-n4-64", "linux-arm64-c4a-48", "windows-x86-n2-64"]
           python: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
           enable-x64: [0]
           exclude:
@@ -86,20 +179,18 @@ jobs:
       skip-download-jaxlib-from-gcs: ${{inputs.skip-download-jaxlib-and-plugins-from-gcs}}
       gcs_download_uri: ${{inputs.gcs_download_uri}}
       halt-for-connection: ${{inputs.halt-for-connection}}
-      # TODO(b/456203132): Increase to more than 16 processes if this works
-      #  (56 prior to this).
-      max-processes: ${{ contains(matrix.runner, 'windows-x86') && '16' || '' }}
       git_commit: ${{ inputs.git_commit }}
 
   run-bazel-test-cpu:
-    if: github.repository_owner == 'jax-ml'
+    needs: [preflight-gcs-wheels]
+    if: ${{ !cancelled() && github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true' }}
     uses: ./.github/workflows/bazel_cpu.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Runner OS and Python values need to match the matrix stategy of our internal CI jobs
           # that build the wheels.
-          runner: ["linux-x86-n4-64", "linux-arm64-t2a-48"]
+          runner: ["linux-x86-n4-16", "linux-arm64-c4a-48"]
           python: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
           enable-x64: [0]
     name: "Bazel CPU tests with ${{ format('{0}', 'build_jaxlib=false') }}"
@@ -115,14 +206,23 @@ jobs:
       git_commit: ${{ inputs.git_commit }}
 
   run-pytest-cuda:
-    if: github.repository_owner == 'jax-ml'
+    needs: [preflight-gcs-wheels]
+    if: >-
+      ${{
+        !cancelled()
+        && github.repository_owner == 'jax-ml'
+        && (
+          needs.preflight-gcs-wheels.outputs.has_cuda12_wheels == 'true'
+          || needs.preflight-gcs-wheels.outputs.has_cuda13_wheels == 'true'
+        )
+      }}
     uses: ./.github/workflows/pytest_cuda.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Runner OS and Python values need to match the matrix stategy of our internal CI jobs
           # that build the wheels.
-          runner: ["linux-x86-g2-48-l4-4gpu",  "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
           python: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
           cuda: [
             {cuda-version: "12.1", use-nvidia-pip-wheels: false},
@@ -131,10 +231,29 @@ jobs:
           ]
           enable-x64: [0]
           exclude:
-            # H100 runs only CUDA 12.9 and min and max Python versions.
+            - cuda:
+                cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda12_wheels != 'true' && '12.1' || 'none' }}
+            - cuda:
+                cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda12_wheels != 'true' && '12.9' || 'none' }}
+            - cuda:
+                cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda13_wheels != 'true' && '13' || 'none' }}
+            # CUDA 12 is scoped to pre-Ampere GPUs (T4); Ampere+ runs CUDA 13 only.
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda:
+                cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                cuda-version: "12.1"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                cuda-version: "12.9"
+            # H100 runs only CUDA 13 and min and max Python versions.
             - runner: "linux-x86-a3-8g-h100-8gpu"
               cuda:
                 cuda-version: "12.1"
+            - runner: "linux-x86-a3-8g-h100-8gpu"
+              cuda:
+                cuda-version: "12.9"
             - runner: "linux-x86-a3-8g-h100-8gpu"
               python: "3.13"
             - runner: "linux-x86-a3-8g-h100-8gpu"
@@ -143,10 +262,13 @@ jobs:
               python: "3.14t"
             - runner: "linux-x86-a3-8g-h100-8gpu"
               python: "3.15t"
-            # B200 runs only CUDA 12.9 and min and max Python versions.
+            # B200 runs only CUDA 13 and min and max Python versions.
             - runner: "linux-x86-a4-224-b200-1gpu"
               cuda:
                 cuda-version: "12.1"
+            - runner: "linux-x86-a4-224-b200-1gpu"
+              cuda:
+                cuda-version: "12.9"
             - runner: "linux-x86-a4-224-b200-1gpu"
               python: "3.13"
             - runner: "linux-x86-a4-224-b200-1gpu"
@@ -168,17 +290,33 @@ jobs:
       git_commit: ${{ inputs.git_commit }}
 
   run-bazel-test-cuda:
-    if: github.repository_owner == 'jax-ml'
+    needs: [preflight-gcs-wheels]
+    if: >-
+      ${{
+        !cancelled()
+        && github.repository_owner == 'jax-ml'
+        && (
+          needs.preflight-gcs-wheels.outputs.has_cuda12_wheels == 'true'
+          || needs.preflight-gcs-wheels.outputs.has_cuda13_wheels == 'true'
+        )
+      }}
     uses: ./.github/workflows/bazel_cuda.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Runner OS and Python values need to match the matrix stategy of our internal CI jobs
           # that build the wheels.
-          runner: ["linux-x86-g2-48-l4-4gpu"]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
           cuda-version: [12, 13]
           enable-x64: [0]
+          exclude:
+            - cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda12_wheels != 'true' && 12 || 0 }}
+            - cuda-version: ${{ needs.preflight-gcs-wheels.outputs.has_cuda13_wheels != 'true' && 13 || 0 }}
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: 13
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: 12
     name: "Bazel CUDA Non-RBE with ${{ format('{0}', 'build_jaxlib=false') }}"
     with:
       runner: ${{ matrix.runner }}
@@ -202,7 +340,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -214,8 +351,8 @@ jobs:
           artifact: ${{ (github.repository_owner == 'ROCm' && fromJSON('["jax-rocm-plugin", "jax-rocm-pjrt", "jax", "jaxlib"]')) || fromJSON('["jax-rocm-plugin", "jax-rocm-pjrt"]') }}
           python: ["3.12", "3.13", "3.14", "3.15"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", manylinux-image: "ghcr.io/rocm/jax-manylinux_2_28-therock-10.0:latest" },
-            {label: "TheRock Next (pre-release)", wheel-version: "10", release-version: "therock-latest", manylinux-image: "ghcr.io/rocm/jax-manylinux_2_28-therock-latest:latest"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0"},
+            {label: "TheRock Next (pre-release)", wheel-version: "10", release-version: "therock-latest"},
           ]
           exclude:
             # pjrt and jax are not per-Python; one build per ROCm variant covers every version.
@@ -241,7 +378,6 @@ jobs:
       python: ${{ matrix.python }}
       rocm-version: ${{ matrix.rocm.wheel-version }}
       rocm-release-version: ${{ matrix.rocm.release-version }}
-      manylinux-image: ${{ matrix.rocm.manylinux-image }}
       clone_main_xla: 0
       upload_artifacts_to_s3: true
       s3_upload_uri: 's3://jax-ci-amd/rocm-wheels/${{ github.repository }}/${{ github.ref_name }}/${{ matrix.rocm.release-version }}/wheel-tests-nightly/${{ github.run_number }}/${{ github.run_attempt }}'
@@ -250,12 +386,19 @@ jobs:
       wheel-version-suffix: ${{ inputs.wheel-version-suffix }}
 
   run-pytest-rocm:
-    if: ${{ !cancelled() && (github.repository_owner == 'jax-ml' || github.repository_owner == 'ROCm') }}
-    needs: [build-rocm-artifacts]
+    if: >-
+      ${{
+        !cancelled()
+        && needs.build-rocm-artifacts.result == 'success'
+        && (
+          github.repository_owner == 'ROCm'
+          || (github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true')
+        )
+      }}
+    needs: [preflight-gcs-wheels, build-rocm-artifacts]
     permissions:
       id-token: write
       contents: read
-      checks: write
     uses: ./.github/workflows/pytest_rocm.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
@@ -263,7 +406,7 @@ jobs:
           runner: ["amd-do-linux.jax.gpu.gfx950.1", "amd-do-linux.jax.gpu.gfx950.4", "amd-do-linux.jax.gpu.gfx950.8"]
           python: ["3.12", "3.13", "3.14", "3.15"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", tag: "therock-10.0"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0", tag: "therock-10.2"},
             {label: "TheRock Next (pre-release)", wheel-version: "10", release-version: "therock-latest", tag: "therock-latest"},
           ]
           exclude:
@@ -286,19 +429,26 @@ jobs:
       jax-jaxlib-source: ${{ github.repository_owner == 'ROCm' && 'vendor' || 'upstream' }}
 
   run-bazel-test-rocm:
-    if: ${{ !cancelled() && (github.repository_owner == 'jax-ml' || github.repository_owner == 'ROCm') }}
-    needs: [build-rocm-artifacts]
+    if: >-
+      ${{
+        !cancelled()
+        && needs.build-rocm-artifacts.result == 'success'
+        && (
+          github.repository_owner == 'ROCm'
+          || (github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true')
+        )
+      }}
+    needs: [preflight-gcs-wheels, build-rocm-artifacts]
     permissions:
-      id-token: write
       contents: read
     uses: ./.github/workflows/bazel_rocm.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
-          runner: ["amd-do-linux.jax.gpu.gfx950.1"]
+          runner: ["amd-do-linux-jax-bzl-gpu-gfx950-1"]
           python: ["3.12", "3.13", "3.14", "3.15"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", tag: "therock-10.0"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0", tag: "therock-10.2"},
             {label: "TheRock Next (pre-release)", wheel-version: "10", release-version: "therock-latest", tag: "therock-latest"},
           ]
           enable-x64: [0]
@@ -328,7 +478,8 @@ jobs:
       jax-jaxlib-source: ${{ github.repository_owner == 'ROCm' && 'vendor' || 'upstream' }}
 
   run-pytest-tpu:
-    if: github.repository_owner == 'jax-ml'
+    needs: [preflight-gcs-wheels]
+    if: ${{ !cancelled() && github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true' }}
     uses: ./.github/workflows/pytest_tpu.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
@@ -392,7 +543,8 @@ jobs:
       git_commit: ${{ inputs.git_commit }}
 
   run-bazel-test-tpu:
-    if: github.repository_owner == 'jax-ml'
+    needs: [preflight-gcs-wheels]
+    if: ${{ !cancelled() && github.repository_owner == 'jax-ml' && needs.preflight-gcs-wheels.outputs.has_base_wheels == 'true' }}
     uses: ./.github/workflows/bazel_test_tpu.yml
     strategy:
         fail-fast: false # don't cancel all jobs on failure
@@ -472,6 +624,7 @@ jobs:
         # Set the shell to bash as GitHub actions runs with /bin/sh by default
         shell: bash
     runs-on: linux-x86-n4-16
+    timeout-minutes: 30
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
@@ -484,40 +637,66 @@ jobs:
 
     env:
       PYTHON: "python${{ matrix.python }}"
+      MATRIX_PYTHON: "${{ matrix.python }}"
+      MATRIX_CUDA_VERSION: "${{ matrix.cuda-version }}"
 
     steps:
       - name: Download release wheels from GCS
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          resolve_single_wheel() {
+            local label="$1"
+            shift
+            if (( $# != 1 )); then
+              echo "::error::Expected exactly 1 ${label} wheel, found $#" >&2
+              exit 1
+            fi
+            local wheel_path="$1"
+            local wheel_re='^dist/[A-Za-z0-9][A-Za-z0-9._+-]*\.whl$'
+            if [[ ! "${wheel_path}" =~ ${wheel_re} ]]; then
+              echo "::error::Refusing unexpected ${label} wheel path: ${wheel_path}" >&2
+              exit 1
+            fi
+            printf '%s\n' "${wheel_path}"
+          }
+
           mkdir -p "$(pwd)/dist"
           final_gcs_download_uri="${INPUTS_GCS_DOWNLOAD_URI}"
 
           # Get the major and minor version of Python.
           # E.g if python=3.12, then python_major_minor=312
           # E.g if python=3.14t, then python_major_minor=314t
-          python_major_minor='${{ matrix.python }}'
+          python_major_minor="${MATRIX_PYTHON}"
           python_major_minor="$(echo "${python_major_minor//-nogil/t}" | tr -d '.')"
           python_major_minor="cp${python_major_minor%t}-cp${python_major_minor}-"
 
           gcloud storage cp -r "${final_gcs_download_uri}"/jax*py3*none*any.whl "$(pwd)/dist/"
 
-          jax_wheel="$(ls dist/jax*py3*none*any.whl 2>/dev/null)"
+          jax_wheels=(dist/jax*py3*none*any.whl)
+          jax_wheel="$(resolve_single_wheel "jax" "${jax_wheels[@]}")"
           {
-            echo "JAX_WHEEL=$jax_wheel"
+            echo "JAX_WHEEL=${jax_wheel}"
           } >> "$GITHUB_ENV"
 
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" != "1" ]]; then
             gcloud storage cp -r "${final_gcs_download_uri}/jaxlib*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
-            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${{ matrix.cuda-version }}*plugin*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
-            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${{ matrix.cuda-version }}*pjrt*linux*x86_64*.whl" "$(pwd)/dist/"
+            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${MATRIX_CUDA_VERSION}*plugin*${python_major_minor}*linux*x86_64*.whl" "$(pwd)/dist/"
+            gcloud storage cp -r "${final_gcs_download_uri}/jax*cuda${MATRIX_CUDA_VERSION}*pjrt*linux*x86_64*.whl" "$(pwd)/dist/"
 
-            jaxlib_wheel="$(ls dist/jaxlib*"${python_major_minor}"*linux*x86_64*.whl 2>/dev/null)"
-            jax_cuda_plugin_wheel="$(ls dist/jax*cuda${{ matrix.cuda-version }}*plugin*"${python_major_minor}"*linux*x86_64*.whl 2>/dev/null)"
-            jax_cuda_pjrt_wheel="$(ls dist/jax*cuda${{ matrix.cuda-version }}*pjrt*linux*x86_64*.whl 2>/dev/null)"
+            jaxlib_wheels=(dist/jaxlib*"${python_major_minor}"*linux*x86_64*.whl)
+            jax_cuda_plugin_wheels=(dist/jax*cuda"${MATRIX_CUDA_VERSION}"*plugin*"${python_major_minor}"*linux*x86_64*.whl)
+            jax_cuda_pjrt_wheels=(dist/jax*cuda"${MATRIX_CUDA_VERSION}"*pjrt*linux*x86_64*.whl)
+
+            jaxlib_wheel="$(resolve_single_wheel "jaxlib" "${jaxlib_wheels[@]}")"
+            jax_cuda_plugin_wheel="$(resolve_single_wheel "jax-cuda-plugin" "${jax_cuda_plugin_wheels[@]}")"
+            jax_cuda_pjrt_wheel="$(resolve_single_wheel "jax-cuda-pjrt" "${jax_cuda_pjrt_wheels[@]}")"
 
             {
-              echo "JAXLIB_WHEEL=$jaxlib_wheel"
-              echo "JAX_CUDA_PLUGIN_WHEEL=$jax_cuda_plugin_wheel"
-              echo "JAX_CUDA_PJRT_WHEEL=$jax_cuda_pjrt_wheel"
+              echo "JAXLIB_WHEEL=${jaxlib_wheel}"
+              echo "JAX_CUDA_PLUGIN_WHEEL=${jax_cuda_plugin_wheel}"
+              echo "JAX_CUDA_PJRT_WHEEL=${jax_cuda_pjrt_wheel}"
             } >> "$GITHUB_ENV"
           fi
         env:
@@ -552,9 +731,9 @@ jobs:
           # shellcheck disable=SC1090
           "$PYTHON" -m uv venv ~/test_cuda_pip && source ~/test_cuda_pip/bin/activate
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}]"
           else
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}]" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "${JAX_CUDA_PLUGIN_WHEEL}[with-cuda]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}]" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "${JAX_CUDA_PLUGIN_WHEEL}[with-cuda]"
           fi
         env:
           INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS: ${{ inputs.skip-download-jaxlib-and-plugins-from-gcs }}
@@ -565,7 +744,7 @@ jobs:
           # shellcheck disable=SC1090
           "$PYTHON" -m uv venv ~/test_cuda_local && source ~/test_cuda_local/bin/activate
           if [[ "${INPUTS_SKIP_DOWNLOAD_JAXLIB_AND_PLUGINS_FROM_GCS}" == "1" ]]; then
-            uv pip install "${JAX_WHEEL}[cuda${{ matrix.cuda-version }}-local]"
+            uv pip install "${JAX_WHEEL}[cuda${MATRIX_CUDA_VERSION}-local]"
           else
             uv pip install "$JAX_WHEEL" "$JAXLIB_WHEEL" "$JAX_CUDA_PJRT_WHEEL" "$JAX_CUDA_PLUGIN_WHEEL"
           fi

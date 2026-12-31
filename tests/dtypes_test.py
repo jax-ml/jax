@@ -31,6 +31,7 @@ from jax._src import dtypes
 from jax._src import earray
 from jax._src import literals
 from jax._src import test_util as jtu
+from jax._src.interpreters import mlir
 from jax._src.lax import lax as lax_internal
 import numpy as np
 
@@ -46,14 +47,12 @@ np_unsigned_dtypes = [np.dtype('uint8'), np.dtype('uint16'), np.dtype('uint32'),
                      np.dtype('uint64')]
 unsigned_dtypes = list(np_unsigned_dtypes)
 
-intn_dtypes = [np.dtype('int2'), np.dtype('uint2'), np.dtype('int4'), np.dtype('uint4')]
-signed_dtypes += [np.dtype('int2'), np.dtype('int4')]
-unsigned_dtypes += [np.dtype('uint2'), np.dtype('uint4')]
-if dtypes.int1 is not None:
-  assert dtypes.uint1 is not None
-  intn_dtypes[:0] = [np.dtype('int1'), np.dtype('uint1')]
-  signed_dtypes[:0] = [np.dtype('int1')]
-  unsigned_dtypes[:0] = [np.dtype('uint1')]
+intn_dtypes = [np.dtype('int1'), np.dtype('uint1'), np.dtype('int2'),
+               np.dtype('uint2'), np.dtype('int4'), np.dtype('uint4')]
+signed_dtypes = [np.dtype('int1'), *signed_dtypes, np.dtype('int2'),
+                 np.dtype('int4')]
+unsigned_dtypes = [np.dtype('uint1'), *unsigned_dtypes, np.dtype('uint2'),
+                   np.dtype('uint4')]
 
 np_float_dtypes = [np.dtype('float16'), np.dtype('float32'), np.dtype('float64')]
 
@@ -62,14 +61,14 @@ custom_float_dtypes = [np.dtype(dtypes.bfloat16)]
 
 fp8_dtypes = [np.dtype(dtypes.float8_e4m3b11fnuz), np.dtype(dtypes.float8_e4m3fn),
               np.dtype(dtypes.float8_e4m3fnuz), np.dtype(dtypes.float8_e5m2),
-              np.dtype(dtypes.float8_e5m2fnuz), np.dtype(dtypes.float8_e3m4),
-              np.dtype(dtypes.float8_e4m3), np.dtype(dtypes.float8_e8m0fnu)]
+              np.dtype(dtypes.float8_e5m2fnuz),
+              np.dtype(dtypes.float8_e3m4), np.dtype(dtypes.float8_e4m3),
+              np.dtype(dtypes.float8_e8m0fnu),
+              np.dtype(dtypes.float8_e5m3fnu)]
 float_dtypes += fp8_dtypes
 custom_float_dtypes += fp8_dtypes
 
-fp4_dtypes = []
-if dtypes.float4_e2m1fn is not None:
-  fp4_dtypes += [np.dtype(dtypes.float4_e2m1fn)]
+fp4_dtypes = [np.dtype(dtypes.float4_e2m1fn)]
 float_dtypes += fp4_dtypes
 custom_float_dtypes += fp4_dtypes
 
@@ -80,16 +79,21 @@ custom_float_dtypes += fp6_dtypes
 x64_dtypes = [np.dtype('int64'), np.dtype('uint64'), np.dtype('float64'),
               np.dtype('complex128')]
 
-complex_dtypes = [np.dtype('complex64'), np.dtype('complex128')]
+np_complex_dtypes = [np.dtype('complex64'), np.dtype('complex128')]
+custom_complex_dtypes = [np.dtype(dtypes.bcomplex32),
+                         np.dtype(dtypes.complex32)]
+complex_dtypes = custom_complex_dtypes + np_complex_dtypes
 
 
 all_dtypes = (bool_dtypes + signed_dtypes + unsigned_dtypes + float_dtypes +
               complex_dtypes)
 
+custom_complex_scalar_types = [jnp.bcomplex32, jnp.complex32]
+
 scalar_types = [jnp.bool_, jnp.int4, jnp.int8, jnp.int16, jnp.int32, jnp.int64,
                 jnp.uint4, jnp.uint8, jnp.uint16, jnp.uint32, jnp.uint64,
                 jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64,
-                jnp.complex64, jnp.complex128]
+                *custom_complex_scalar_types, jnp.complex64, jnp.complex128]
 
 dtype_kinds = {
   'bool': bool_dtypes,
@@ -240,11 +244,21 @@ class DtypesTest(jtu.JaxTestCase):
       self.assertRaisesRegex, jax.dtypes.TypePromotionError, msg,
       dtypes.promote_types)
 
-    # Check that strong types have diagonal promotion table:
+    # Check that strong types only promote on the diagonal, except when
+    # promoting a float type to the complex type with matching element type:
+    allowed_promotions = {
+      (np.dtype(np.float32), np.dtype(np.complex64)): np.dtype(np.complex64),
+      (np.dtype(np.complex64), np.dtype(np.float32)): np.dtype(np.complex64),
+      (np.dtype(np.float64), np.dtype(np.complex128)): np.dtype(np.complex128),
+      (np.dtype(np.complex128), np.dtype(np.float64)): np.dtype(np.complex128),
+    }
     for t1 in all_dtypes:
       for t2 in all_dtypes:
         if t1 == t2:
           self.assertEqual(t1, dtypes.promote_types(t1, t2))
+        elif (t1, t2) in allowed_promotions:
+          self.assertEqual(allowed_promotions[t1, t2],
+                           dtypes.promote_types(t1, t2))
         else:
           assertTypePromotionError(t1, t2)
 
@@ -260,7 +274,7 @@ class DtypesTest(jtu.JaxTestCase):
         self.assertEqual(lattice_dtype,
                          dtypes.canonicalize_dtype(py_result_dtype))
 
-    # Check that weak promotion only works if strong value is not cast:
+    # Check that weak promotion only works if strong value precision is preserved:
     for t1 in bool_dtypes:
       assertTypePromotionError(t1, int)
       assertTypePromotionError(t1, float)
@@ -272,11 +286,56 @@ class DtypesTest(jtu.JaxTestCase):
     for t1 in float_dtypes:
       self.assertEqual(dtypes.promote_types(t1, int), t1)
       self.assertEqual(dtypes.promote_types(t1, float), t1)
-      assertTypePromotionError(t1, complex)
+      if t1 == np.dtype(np.float32):
+        self.assertEqual(dtypes.promote_types(t1, complex), np.dtype(np.complex64))
+      elif t1 == np.dtype(np.float64):
+        self.assertEqual(dtypes.promote_types(t1, complex), np.dtype(np.complex128))
+      else:
+        assertTypePromotionError(t1, complex)
     for t1 in complex_dtypes:
       self.assertEqual(dtypes.promote_types(t1, int), t1)
       self.assertEqual(dtypes.promote_types(t1, float), t1)
       self.assertEqual(dtypes.promote_types(t1, complex), t1)
+
+  @parameterized.named_parameters(
+    {"testcase_name": f"_{swap=}_{jit=}", "swap": swap, "jit": jit}
+    for swap in [False, True] for jit in [False, True])
+  @jax.numpy_dtype_promotion('strict')
+  def testBinaryFloatComplexPromotionStrict(self, swap, jit):
+    op = jax.jit(operator.add) if jit else operator.add
+
+    valid_cases = [
+      (jnp.array(1.0, dtype=jnp.float32), jnp.array(2.0j, dtype=jnp.complex64), jnp.complex64),
+      (jnp.array(1.0, dtype=jnp.float32), 2.0j, jnp.complex64),
+    ]
+    invalid_cases = [
+      (jnp.array(1.0, dtype=jnp.float16), jnp.array(2.0j, dtype=jnp.complex64)),
+      (jnp.array(1.0, dtype=jnp.bfloat16), jnp.array(2.0j, dtype=jnp.complex64)),
+      (jnp.array(1.0, dtype=jnp.float16), 2.0j),
+      (jnp.array(1.0, dtype=jnp.bfloat16), 2.0j),
+    ]
+    if config.enable_x64.value:
+      valid_cases.extend([
+        (jnp.array(1.0, dtype=jnp.float64), jnp.array(2.0j, dtype=jnp.complex128), jnp.complex128),
+        (jnp.array(1.0, dtype=jnp.float64), 2.0j, jnp.complex128),
+      ])
+      invalid_cases.extend([
+        (jnp.array(1.0, dtype=jnp.float32), jnp.array(2.0j, dtype=jnp.complex128)),
+        (jnp.array(1.0, dtype=jnp.float64), jnp.array(2.0j, dtype=jnp.complex64)),
+      ])
+
+    for x, y, expected_dtype in valid_cases:
+      lhs, rhs = (y, x) if swap else (x, y)
+      out = op(lhs, rhs)
+      self.assertEqual(out.dtype, expected_dtype)
+      self.assertAllClose(out, jnp.asarray(1.0 + 2.0j, dtype=expected_dtype))
+
+    msg = ("Input dtypes .* have no available implicit dtype promotion "
+           "path when jax_numpy_dtype_promotion=strict")
+    for x, y in invalid_cases:
+      lhs, rhs = (y, x) if swap else (x, y)
+      with self.assertRaisesRegex(jax.dtypes.TypePromotionError, msg):
+        op(lhs, rhs)
 
   @jax.numpy_dtype_promotion('standard')
   def testPromoteDtypesStandard(self):
@@ -288,13 +347,14 @@ class DtypesTest(jtu.JaxTestCase):
     )
 
     small_fp_dtypes = set(fp8_dtypes + fp6_dtypes + fp4_dtypes)
+    small_complex_dtypes = set(custom_complex_dtypes)
     implicit_int_dtypes = set(signed_dtypes + unsigned_dtypes) - set(intn_dtypes)
 
     for t1 in all_dtypes:
       self.assertEqual(t1, dtypes.promote_types(t1, t1))
       self.assertEqual(t1, dtypes.promote_types(t1, np.bool_))
       # TODO(zhangqiaorjc): Consider more dtype promotion rules for fp8.
-      if t1 in small_fp_dtypes or t1 in intn_dtypes:
+      if t1 in small_fp_dtypes or t1 in small_complex_dtypes or t1 in intn_dtypes:
         assertTypePromotionError(t1, np.complex128)
       else:
         self.assertEqual(
@@ -311,7 +371,9 @@ class DtypesTest(jtu.JaxTestCase):
                 t1 in intn_dtypes or
                 t2 in intn_dtypes or
                 (t1 in small_fp_dtypes and t2 not in implicit_int_dtypes) or
-                (t2 in small_fp_dtypes and t1 not in implicit_int_dtypes)
+                (t2 in small_fp_dtypes and t1 not in implicit_int_dtypes) or
+                (t1 in small_complex_dtypes and t2 not in implicit_int_dtypes) or
+                (t2 in small_complex_dtypes and t1 not in implicit_int_dtypes)
             )
         ):
           assertTypePromotionError(t1, t2)
@@ -333,9 +395,14 @@ class DtypesTest(jtu.JaxTestCase):
         else:
           self.assertEqual(t, dtypes.promote_types(t, i))
 
+    for t in custom_complex_dtypes:
+      for w in [int, float, complex]:
+        self.assertEqual(t, dtypes.promote_types(t, w))
+        self.assertEqual(t, dtypes.promote_types(w, t))
+
     # Promotions between exact types, or between inexact types, match NumPy.
     for groups in [bool_dtypes + np_signed_dtypes + np_unsigned_dtypes,
-                   np_float_dtypes + complex_dtypes]:
+                   np_float_dtypes + np_complex_dtypes]:
       for t1, t2 in itertools.combinations(groups, 2):
         expected = np.promote_types(t1, t2)
         if (
@@ -373,7 +440,7 @@ class DtypesTest(jtu.JaxTestCase):
       self.assertTrue(dtypes.issubdtype(np.dtype(t).type, t))
       self.assertTrue(dtypes.issubdtype(t, np.dtype(t).type))
       self.assertTrue(dtypes.issubdtype(t, np.dtype(t)))
-      if t in [jnp.int4, jnp.uint4, jnp.bfloat16]:
+      if t in [jnp.int4, jnp.uint4, jnp.bfloat16, *custom_complex_scalar_types]:
         # These dtype have no equivalent in NumPy.
         continue
       for category in [np.generic, jnp.inexact, jnp.integer, jnp.signedinteger,
@@ -395,6 +462,21 @@ class DtypesTest(jtu.JaxTestCase):
       self.assertTrue(dtypes.issubdtype(dt, np.generic))
       self.assertFalse(dtypes.issubdtype(dt, object))
       self.assertFalse(dtypes.issubdtype(dt, np.float64))
+      self.assertFalse(dtypes.issubdtype(np.generic, dt))
+
+  @parameterized.product(dtype=custom_complex_dtypes)
+  def testIsSubdtypeCustomComplex(self, dtype):
+    for dt in [dtype, dtype.type, str(dtype)]:
+      self.assertTrue(dtypes.issubdtype(dt, dt))
+      self.assertTrue(dtypes.issubdtype(dt, dtype))
+      self.assertTrue(dtypes.issubdtype(dt, str(dtype)))
+      self.assertTrue(dtypes.issubdtype(dt, np.complexfloating))
+      self.assertTrue(dtypes.issubdtype(dt, np.inexact))
+      self.assertTrue(dtypes.issubdtype(dt, np.number))
+      self.assertTrue(dtypes.issubdtype(dt, np.generic))
+      self.assertFalse(dtypes.issubdtype(dt, np.floating))
+      self.assertFalse(dtypes.issubdtype(dt, object))
+      self.assertFalse(dtypes.issubdtype(dt, np.complex64))
       self.assertFalse(dtypes.issubdtype(np.generic, dt))
 
   @parameterized.product(dtype=intn_dtypes)
@@ -538,7 +620,7 @@ class DtypesTest(jtu.JaxTestCase):
       jax.jit(f)(x)
 
   @parameterized.parameters(
-      *([(jnp.int1, 1)] if dtypes.int1 is not None else []),
+      (jnp.int1, 1),
       (jnp.int2, 2),
       (jnp.int4, 4),
       (jnp.int8, 8),
@@ -550,9 +632,35 @@ class DtypesTest(jtu.JaxTestCase):
       (jnp.float16, 16),
       (jnp.float32, 32),
       (jnp.float64, 64),
+      *[(c_dtype, 32) for c_dtype in custom_complex_dtypes],
+      (jnp.complex64, 64),
+      (jnp.complex128, 128),
   )
   def test_itemsize_bits(self, dtype, expected_bitwidth):
     self.assertEqual(dtypes.itemsize_bits(dtype), expected_bitwidth)
+
+  @parameterized.product(dtype=custom_complex_dtypes)
+  def testCustomComplexDtypeHelpers(self, dtype):
+    self.assertIs(dtypes.scalar_type_of(dtype.type(0)), complex)
+    self.assertTrue(dtypes.supports_inf(dtype))
+    expected_float = (
+        np.dtype(dtypes.bfloat16)
+        if dtype == np.dtype(dtypes.bcomplex32)
+        else np.dtype(np.float16)
+    )
+    self.assertEqual(dtypes.finfo(dtype).dtype, expected_float)
+    self.assertEqual(dtypes.to_floating_dtype(dtype), expected_float)
+    for scalar in [1, 1.0, 1j]:
+      self.assertEqual(dtypes.result_type(dtype, scalar), dtype)
+    with mlir.make_ir_context():
+      ir_type = mlir.dtype_to_ir_type(dtype)
+      self.assertIsInstance(ir_type, mlir.ir.ComplexType)
+      expected_ir_elem = (
+          mlir.ir.BF16Type.get()
+          if dtype == np.dtype(dtypes.bcomplex32)
+          else mlir.ir.F16Type.get()
+      )
+      self.assertEqual(ir_type.element_type, expected_ir_elem)
 
   def test_itemsize_none_raises(self):
     with self.assertRaisesRegex(ValueError, 'dtype cannot be None'):
@@ -797,6 +905,72 @@ class ExtendedDTypeTest(jtu.JaxTestCase):
       return jax.grad(loss_fn)(w_fl)
     x = jnp.ones((10,), dtype=jnp.float32)
     _ = train_step(w_float, x, True)  # don't crash
+
+  def test_primal_tangent_dtype_stop_gradient(self):
+    dt = dtypes.primal_tangent_dtype(jnp.int8, jnp.bfloat16)
+
+    @jax.custom_jvp
+    def to_pt(w):
+      return w.astype(jnp.int8).astype(dt)
+    def to_pt_jvp(primals, tangents):
+      (w,), (t,) = primals, tangents
+      return to_pt(w), t
+    to_pt.defjvp(to_pt_jvp)
+
+    @jax.custom_jvp
+    def from_pt(w_pt):
+      return w_pt.astype(jnp.int8).astype(jnp.bfloat16)
+    def from_pt_jvp(primals, tangents):
+      (w_pt,), (t,) = primals, tangents
+      return from_pt(w_pt), t
+    from_pt.defjvp(from_pt_jvp)
+
+    def loss(w):
+      w_pt = to_pt(w)
+      return jnp.sum(from_pt(w_pt) + 2 * from_pt(jax.lax.stop_gradient(w_pt)))
+
+    w = jnp.arange(1, 4, dtype=jnp.bfloat16)
+    ones = jnp.ones_like(w)
+    self.assertArraysEqual(jax.jit(jax.grad(loss))(w), ones)
+    self.assertArraysEqual(jax.jit(jax.grad(jax.jit(loss)))(w), ones)
+
+    def jvp_fn(w):
+      return jax.jvp(loss, (w,), (ones,))
+    _, y_dot = jax.jit(jvp_fn)(w)
+    self.assertArraysEqual(y_dot, jnp.bfloat16(3))
+
+  def test_stop_gradient_float0_extended_dtype(self):
+    dt = dtypes.primal_tangent_dtype(jnp.int8, dtypes.float0)
+
+    @jax.custom_gradient
+    def f(x):
+      def bwd(_):
+        return (jnp.ones_like(x),)
+      return (x, x.astype(jnp.int8).astype(dt)), bwd
+
+    @jax.jit
+    def g(x):
+      def loss(x):
+        y, q = f(x)
+        y_sg, q_sg = jax.lax.stop_gradient((y, q))
+        self.assertIs(type(y_sg), type(q_sg))
+        return jnp.sum(y)
+      return jax.grad(loss)(x)
+
+    x = jnp.arange(1., 4., dtype=jnp.float32)
+    self.assertArraysEqual(g(x), jnp.ones_like(x))
+
+  def test_stop_gradient_extended_dtype_key_and_no_tangent(self):
+    key = jax.random.key(0)
+    self.assertArraysEqual(
+        jax.random.key_data(jax.jit(jax.lax.stop_gradient)(key)),
+        jax.random.key_data(key),
+    )
+    self.assertEmpty(
+        jax.make_jaxpr(jax.lax.stop_gradient)(
+            jax.ShapeDtypeStruct((), core.bint(4))
+        ).eqns
+    )
 
   @parameterized.parameters(itertools.product([(), (2,), (3, 4)], repeat=2))
   def test_edtype_conversion(self, shape_prefix, shape_suffix):
@@ -1170,6 +1344,10 @@ class TestPromotionTables(jtu.JaxTestCase):
     # Regression test for https://github.com/jax-ml/jax/issues/6051
     if dtype in intn_dtypes:
       self.skipTest('XLA support for int1, int2 and int4 is incomplete.')
+    if dtype == dtypes.float8_e5m3fnu:
+      self.skipTest("XLA does not support float8_e5m3fnu.")
+    if dtype in custom_complex_dtypes:
+      self.skipTest("XLA does not support complex32 or bcomplex32.")
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest("TPU does not support float8_e8m0fnu.")
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1199,6 +1377,8 @@ class TestPromotionTables(jtu.JaxTestCase):
   )
   @jax.numpy_dtype_promotion('standard')
   def testFloatPromotionError(self, dtype, bit_width):
+    if dtype == dtypes.float8_e5m3fnu:
+      self.skipTest('XLA does not support float8_e5m3fnu.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest('TPU does not support float8_e8m0fnu.')
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1211,9 +1391,27 @@ class TestPromotionTables(jtu.JaxTestCase):
     ):
       x + y
 
+  @parameterized.parameters(custom_complex_dtypes)
+  @jax.numpy_dtype_promotion('standard')
+  def testCustomComplexPromotionError(self, dtype):
+    for other in ['float16', 'bfloat16', 'float32', 'complex64']:
+      with self.assertRaisesRegex(
+          jax.dtypes.TypePromotionError,
+          '.*32-bit complex floats do not support implicit promotion',
+      ):
+        dtypes.promote_types(dtype, other)
+    if len(custom_complex_dtypes) == 2:
+      with self.assertRaisesRegex(
+          jax.dtypes.TypePromotionError,
+          '.*32-bit complex floats do not support implicit promotion',
+      ):
+        dtypes.promote_types(*custom_complex_dtypes)
+
   @parameterized.parameters(float_dtypes)
   @config.explicit_x64_dtypes('allow')
   def testFloatArrayCreation(self, dtype):
+    if dtype == dtypes.float8_e5m3fnu:
+      self.skipTest('XLA does not support float8_e5m3fnu.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest('TPU does not support float8_e8m0fnu.')
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1251,6 +1449,8 @@ class TestPromotionTables(jtu.JaxTestCase):
       self.skipTest("XLA support for float4 is incomplete.")
     if dtype in intn_dtypes:
       self.skipTest("XLA support for int2 and int4 is incomplete.")
+    if dtype in custom_complex_dtypes:
+      self.skipTest("XLA does not support complex32 or bcomplex32.")
     # Regression test for https://github.com/jax-ml/jax/issues/6051
     dtype = dtypes.canonicalize_dtype(dtype)
     x = lax_internal._convert_element_type(0, dtype, weak_type=weak_type)
@@ -1280,6 +1480,10 @@ class TestPromotionTables(jtu.JaxTestCase):
         self.skipTest('XLA support for int4 is incomplete.')
       if dtypes.iinfo(dtype).bits <= 2:
         self.skipTest('XLA support for int2 is incomplete.')
+    if dtype == dtypes.float8_e5m3fnu:
+      self.skipTest('XLA does not support float8_e5m3fnu.')
+    if dtype in custom_complex_dtypes:
+      self.skipTest('XLA does not support complex32 or bcomplex32.')
     if dtype == dtypes.float8_e8m0fnu and jtu.test_device_matches(['tpu']):
       self.skipTest('TPU does not support float8_e8m0fnu.')
     if dtype == dtypes.float4_e2m1fn and jtu.test_device_matches(['tpu']):
@@ -1321,6 +1525,210 @@ class TestPromotionTables(jtu.JaxTestCase):
       else:
         self.assertEqual(dtypes.result_type(output_dtype) == result_dtype,
                          dtypes.safe_to_cast(input_dtype, output_dtype))
+
+  @parameterized.product(
+      dtype=intn_dtypes,
+      rng_factory=[
+          jtu.rand_default,
+          jtu.rand_nonzero,
+          jtu.rand_positive,
+          jtu.rand_not_small,
+          jtu.rand_some_equal,
+      ],
+  )
+  def testRandDtypeNarrowIntegers(self, dtype, rng_factory):
+    rng = rng_factory(self.rng())
+    with jtu.test_warning_util.raise_on_warnings():
+      x = rng((64,), dtype)
+    self.assertEqual(x.dtype, dtype)
+    self.assertEqual(x.shape, (64,))
+
+
+class CustomComplexTest(jtu.JaxTestCase):
+
+  def _skip_if_stablehlo_too_old(self):
+    # Also checks jaxlib's own StableHLO, since CPU reports no plugin version.
+    required = '1.27.0'
+    if not jtu.stablehlo_version_at_least(required) or (
+        mlir.hlo.get_smaller_version(
+            mlir.hlo.get_current_version(), required
+        )
+        != required
+    ):
+      self.skipTest(
+          f'complex32/bcomplex32 lowering requires StableHLO >= {required}'
+      )
+
+  @parameterized.parameters(custom_complex_dtypes)
+  def testCustomComplexPredicates(self, dtype):
+    scalar = dtype.type(1 + 2j)
+    self.assertTrue(jnp.iscomplexobj(scalar))
+    self.assertFalse(jnp.isrealobj(scalar))
+    # List inputs fall back to jnp.asarray; trace to avoid XLA execution.
+    list_results = []
+    jax.make_jaxpr(
+        lambda: list_results.extend([
+            jnp.iscomplexobj([scalar, scalar]),
+            jnp.isrealobj([scalar, scalar]),
+        ])
+    )()
+    self.assertEqual(list_results, [True, False])
+    arr = np.zeros((2,), dtype=dtype)
+    self.assertTrue(jnp.iscomplexobj(arr))
+    self.assertFalse(jnp.isrealobj(arr))
+    sds = jax.ShapeDtypeStruct((2,), dtype)
+    self.assertTrue(jnp.iscomplexobj(sds))
+    self.assertFalse(jnp.isrealobj(sds))
+
+  @parameterized.parameters(
+      (np.dtype(dtypes.complex32), np.dtype(np.float16), 'complex<f16>'),
+      (np.dtype(dtypes.bcomplex32), np.dtype(dtypes.bfloat16), 'complex<bf16>'),
+  )
+  def testCustomComplexConstruction(self, complex_dtype, real_dtype, mlir_ty):
+    r = jax.ShapeDtypeStruct((4,), real_dtype)
+    self.assertEqual(jax.eval_shape(jax.lax.complex, r, r).dtype, complex_dtype)
+
+    # lax.conj on float16/bfloat16 produces complex32/bcomplex32, while
+    # jnp.conj/jnp.real/jnp.imag preserve real dtypes.
+    self.assertEqual(jax.eval_shape(jax.lax.conj, r).dtype, complex_dtype)
+    self.assertEqual(jax.eval_shape(jnp.conj, r).dtype, real_dtype)
+    self.assertEqual(jax.eval_shape(jnp.real, r).dtype, real_dtype)
+    self.assertEqual(jax.eval_shape(jnp.imag, r).dtype, real_dtype)
+
+    self._skip_if_stablehlo_too_old()
+    lowered_complex = jax.jit(jax.lax.complex).lower(r, r).as_text()
+    self.assertIn('stablehlo.complex', lowered_complex)
+    self.assertIn(mlir_ty, lowered_complex)
+
+    lowered_conj = jax.jit(jax.lax.conj).lower(r).as_text()
+    self.assertIn('stablehlo.complex', lowered_conj)
+    self.assertIn(mlir_ty, lowered_conj)
+    jax.jit(lambda x: jax.jvp(jax.lax.conj, (x,), (x,))).lower(r)
+    jax.jit(
+        lambda x, ct: jax.vjp(jax.lax.conj, x)[1](ct)
+    ).lower(r, jax.ShapeDtypeStruct((4,), complex_dtype))
+
+    def roundtrip(re, im):
+      c = jnp.conj(jax.lax.complex(re, im))
+      return jnp.real(c) + jnp.imag(c)
+
+    def vjp_fn(re, im, ct):
+      _, pullback = jax.vjp(roundtrip, re, im)
+      return pullback(ct)
+
+    vjp_lowered = jax.jit(vjp_fn).lower(r, r, r).as_text()
+    self.assertIn(mlir_ty, vjp_lowered)
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), np.dtype(np.float16), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), np.dtype(dtypes.bfloat16), 'complex<bf16>'),
+      ],
+      op_info=[
+          ('lax_real', jax.lax.real, False, 'stablehlo.real'),
+          ('jnp_real', jnp.real, False, 'stablehlo.real'),
+          ('lax_imag', jax.lax.imag, False, 'stablehlo.imag'),
+          ('jnp_imag', jnp.imag, False, 'stablehlo.imag'),
+          ('lax_conj', jax.lax.conj, True, 'stablehlo.complex'),
+          ('jnp_conj', jnp.conj, True, 'stablehlo.complex'),
+          ('lax_abs', jax.lax.abs, False, 'stablehlo.abs'),
+          ('jnp_abs', jnp.abs, False, 'stablehlo.abs'),
+      ],
+  )
+  def testCustomComplexExtractors(self, dtype_info, op_info):
+    complex_dtype, real_dtype, mlir_ty = dtype_info
+    _, fn, returns_complex, expected_hlo_op = op_info
+    expected_dtype = complex_dtype if returns_complex else real_dtype
+    z = jax.ShapeDtypeStruct((4,), complex_dtype)
+    ct = jax.ShapeDtypeStruct((4,), expected_dtype)
+
+    self.assertEqual(jax.eval_shape(fn, z).dtype, expected_dtype)
+    self._skip_if_stablehlo_too_old()
+    lowered = jax.jit(fn).lower(z).as_text()
+    self.assertIn(expected_hlo_op, lowered)
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda x: jax.jvp(fn, (x,), (x,))).lower(z)
+    jax.jit(lambda x, c: jax.vjp(fn, x)[1](c)).lower(z, ct)
+    jax.jit(jax.vmap(fn)).lower(jax.ShapeDtypeStruct((2, 4), complex_dtype))
+
+  @parameterized.parameters(custom_complex_dtypes)
+  def testCustomComplexRfftRejected(self, dtype):
+    z = jax.ShapeDtypeStruct((4,), dtype)
+    with self.assertRaisesRegex(ValueError, 'only real valued inputs'):
+      jax.eval_shape(lambda x: jax.lax.fft(x, 'rfft', (4,)), z)
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+      ],
+      op=[
+          jax.lax.neg,
+          jax.lax.sign,
+          jax.lax.exp,
+          jax.lax.exp2,
+          jax.lax.log,
+          jax.lax.log2,
+          jax.lax.expm1,
+          jax.lax.log1p,
+          jax.lax.sin,
+          jax.lax.cos,
+          jax.lax.tan,
+          jax.lax.sinh,
+          jax.lax.cosh,
+          jax.lax.tanh,
+          jax.lax.sqrt,
+          jax.lax.rsqrt,
+      ],
+  )
+  def testCustomComplexUnaryOpsLowering(self, dtype_info, op):
+    self._skip_if_stablehlo_too_old()
+    dtype, mlir_ty = dtype_info
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    lowered = jax.jit(op).lower(x).as_text()
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda a: jax.jvp(op, (a,), (a,))).lower(x)
+    jax.jit(jax.vmap(op)).lower(jax.ShapeDtypeStruct((2, 4), dtype))
+
+  @jtu.sample_product(
+      dtype_info=[
+          (np.dtype(dtypes.complex32), 'complex<f16>'),
+          (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+      ],
+      op=[
+          jax.lax.add,
+          jax.lax.sub,
+          jax.lax.mul,
+          jax.lax.div,
+          jax.lax.pow,
+      ],
+  )
+  def testCustomComplexBinaryOpsLowering(self, dtype_info, op):
+    self._skip_if_stablehlo_too_old()
+    dtype, mlir_ty = dtype_info
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    lowered = jax.jit(op).lower(x, x).as_text()
+    self.assertIn(mlir_ty, lowered)
+    jax.jit(lambda a, b: jax.jvp(op, (a, b), (a, b))).lower(x, x)
+    jax.jit(jax.vmap(op)).lower(
+        jax.ShapeDtypeStruct((2, 4), dtype),
+        jax.ShapeDtypeStruct((2, 4), dtype),
+    )
+
+  @parameterized.parameters(
+      (np.dtype(dtypes.complex32), 'complex<f16>'),
+      (np.dtype(dtypes.bcomplex32), 'complex<bf16>'),
+  )
+  def testCustomComplexReductionAndDotLowering(self, dtype, mlir_ty):
+    self._skip_if_stablehlo_too_old()
+    x = jax.ShapeDtypeStruct((4,), dtype)
+    mat = jax.ShapeDtypeStruct((4, 4), dtype)
+    sum_lowered = jax.jit(jnp.sum).lower(x).as_text()
+    self.assertIn(mlir_ty, sum_lowered)
+    dot_lowered = jax.jit(
+        lambda a, b: jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())))
+    ).lower(mat, mat).as_text()
+    self.assertIn(mlir_ty, dot_lowered)
 
 
 if __name__ == "__main__":

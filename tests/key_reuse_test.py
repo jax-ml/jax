@@ -41,6 +41,7 @@ primitives_with_static_signatures = {
   consume_p: (consume, key),
   random.random_clone_p: (random.clone, key),
   prng.random_bits_p: (jax.random.bits, key),
+  prng.raw_bits_p: (partial(prng.raw_bits, shape=()), key),
   # prng.random_fold_in_p: (jax.random.fold_in, key, 2),
   prng.random_seed_p: (jax.random.key, 0),
   prng.random_split_p: (jax.random.split, key),
@@ -49,6 +50,7 @@ primitives_with_static_signatures = {
   jax.random.random_gamma_p: (jax.random.gamma, key, 1.0),
   jax.lax.broadcast_in_dim_p: (lambda key: key[None], key),
   jax.lax.copy_p: (jnp.array, key),
+  jax.lax.stop_gradient_p: (jax.lax.stop_gradient, key),
   jax.lax.convert_element_type_p: (lambda key: jnp.array(key, dtype=key.dtype), key),
   jax.lax.reshape_p: (lambda key: key.reshape((1,)), key),
   jax.lax.squeeze_p: (jnp.squeeze, key1D),
@@ -688,6 +690,14 @@ class KeyReuseEagerTest(jtu.JaxTestCase):
     keys = jax.random.split(jax.random.key(0), 0)
     self.assertEqual(keys.shape, (0,))
     jax.vmap(f)(keys)  # does not raise
+
+  def test_stop_gradient_eager(self):
+    key = jax.random.key(0)
+    key2 = jax.lax.stop_gradient(key)
+    self.assertFalse(key._consumed)
+    self.assertFalse(key2._consumed)
+    _ = jax.random.bits(key2)
+    self.assertTrue(key._consumed)
 
 
 class KeyReuseImplementationTest(jtu.JaxTestCase):

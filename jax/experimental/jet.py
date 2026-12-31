@@ -60,15 +60,15 @@ from functools import partial
 import numpy as np
 
 from jax import lax
-from jax import api_util
 import jax.numpy as jnp
 from jax.tree_util import (register_pytree_node, tree_structure,
                            treedef_is_leaf, tree_flatten, tree_unflatten,)
 
 from jax._src import ad_util
+from jax._src import api
 from jax._src import core
 from jax._src import dispatch
-from jax._src import linear_util as lu
+from jax._src import flattree as ft
 from jax._src import pjit
 from jax._src import sharding_impls
 from jax._src.interpreters import partial_eval as pe
@@ -148,31 +148,29 @@ def jet(fun, primals, series, factorial_scaled=True, **_):
       if not treedef_is_leaf(treedef):
         raise ValueError(f"term {j} for argument {i} is not an array")
 
-  @lu.transformation_with_aux2
-  def flatten_fun_output(f, store, *args):
-    ans = f(*args)
+  out_tree_cell = []
+  def f(*args):
+    ans = fun(*args)
     ans, tree = tree_flatten(ans)
-    store.store(tree)
+    out_tree_cell.append(tree)
     return ans
 
-  f, out_tree = flatten_fun_output(
-      lu.wrap_init(fun,
-                   debug_info=api_util.debug_info("jet", fun, primals, {})))
   if factorial_scaled:
     series = [[(term / fact(order + 1)) for order, term in enumerate(terms)]
       for terms in series]
-  out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+  out_primals, out_terms = jet_fun(
+      partial(jet_subtrace, f), order, primals, series)
+  out_tree, = out_tree_cell
   if factorial_scaled:
     out_terms = [[term * fact(order + 1) for order, term in enumerate(terms)]
       for terms in out_terms]
-  return tree_unflatten(out_tree(), out_primals), tree_unflatten(out_tree(), out_terms)
+  return tree_unflatten(out_tree, out_primals), tree_unflatten(out_tree, out_terms)
 
 jet2 = partial(jet, factorial_scaled=False)
 
 def fact(n):
   return lax.exp(lax.lgamma(n+1.))
 
-@lu.transformation2
 def jet_fun(f, order, primals, series):
   tag = core.TraceTag()
   out_primals, out_terms = f(tag, order, primals, series)
@@ -180,7 +178,6 @@ def jet_fun(f, order, primals, series):
                for p, s in zip(out_primals, out_terms)]
   return out_primals, out_terms
 
-@lu.transformation2
 def jet_subtrace(f, tag, order, primals, series):
   with core.take_current_trace() as parent_trace:
     trace = JetTrace(tag, parent_trace, order)
@@ -191,13 +188,11 @@ def jet_subtrace(f, tag, order, primals, series):
     out_primals, out_terms = unzip2(map(trace.to_primal_terms_pair, ans))
     return out_primals, out_terms
 
-@lu.transformation_with_aux2
-def traceable(f, store, in_tree_def, *primals_and_series):
+def traceable(f, in_tree_def, *primals_and_series):
   primals_in, series_in = tree_unflatten(in_tree_def, primals_and_series)
   primals_out, series_out = f(primals_in, series_in)
   out_flat, out_tree_def = tree_flatten((primals_out, series_out))
-  store.store(out_tree_def)
-  return out_flat
+  return ft.flatten_list(out_flat).with_aux(out_tree_def)
 
 
 class JetTracer(core.Tracer['JetTrace']):
@@ -315,6 +310,8 @@ defzero(lax.ceil_p)
 defzero(lax.round_p)
 defzero(lax.sign_p)
 defzero(ad_util.stop_gradient_p)
+jet_rules[lax_internal.fix_value_p] = lambda primals, series: (
+    lax_internal.fix_value_p.bind(primals[0]), series[0])
 defzero(lax.is_finite_p)
 defzero(lax.shift_left_p)
 defzero(lax.shift_right_arithmetic_p)
@@ -453,7 +450,7 @@ def _polynomial_jet_rule(primals_in, series_in, *, unroll=None):
 jet_rules[lax.polynomial_p] = _polynomial_jet_rule
 
 def_comp(lax.rsqrt_p, lambda x: x ** -0.5)
-def_comp(lax.asinh_p, lambda x: lax.log(x + lax.sqrt(lax.square(x) + 1)))
+def_deriv(lax.asinh_p, lambda x: lax_internal._asinh_jvp(lax_internal._ones(x), x))
 def_comp(lax.acosh_p, lambda x: lax.log(x + lax.sqrt(x - 1) * lax.sqrt(x + 1)))
 def_comp(lax.atanh_p, lambda x: 0.5 * lax.log(lax.div(1 + x, 1 - x)))
 def_comp(lax.erfc_p, lambda x: 1 - lax.erf(x))
@@ -636,6 +633,91 @@ jet_rules[lax.cos_p] = _get_ind(partial(_sinusoidal_rule, -1, (lax.sin, lax.cos)
 jet_rules[lax.sinh_p] = _get_ind(partial(_sinusoidal_rule, 1, (lax.sinh, lax.cosh)), 0)
 jet_rules[lax.cosh_p] = _get_ind(partial(_sinusoidal_rule, 1, (lax.sinh, lax.cosh)), 1)
 
+def _sinpi_cospi_rule(ind, primals_in, series_in, **_):
+  series, = series_in
+  scaled_series = [np.pi * s for s in series]
+  return _sinusoidal_rule(-1, (lax.sinpi, lax.cospi), primals_in, (scaled_series,))[ind]
+
+jet_rules[lax.sinpi_p] = partial(_sinpi_cospi_rule, 0)
+jet_rules[lax.cospi_p] = partial(_sinpi_cospi_rule, 1)
+
+def _tanpi_taylor(primals_in, series_in, **_):
+  x, = primals_in
+  series, = series_in
+  u = [x] + [np.pi * s for s in series]
+  v: list[Any] = [lax.tanpi(x)] + [None] * len(series)
+  e: list[Any] = [1.0 + v[0] * v[0]] + [None] * len(series)
+  for k in range(1, len(v)):
+    v[k] = sum(j * e[k - j] * u[j] for j in range(1, k + 1)) / k
+    e[k] = sum(v[j] * v[k - j] for j in range(0, k + 1))
+  primal_out, *series_out = v
+  return primal_out, series_out
+
+jet_rules[lax.tanpi_p] = _tanpi_taylor
+
+def_deriv(
+    lax.exp2m1_p,
+    lambda x: lax.mul(
+        lax_internal._const(x, float(np.log(2.0))),
+        lax.exp(lax.mul(x, lax_internal._const(x, float(np.log(2.0))))),
+    ),
+)
+def_deriv(
+    lax.log2p1_p,
+    lambda x: lax.div(
+        lax_internal._const(x, 1),
+        lax.mul(
+            lax.add(x, lax_internal._const(x, 1)),
+            lax_internal._const(x, float(np.log(2.0))),
+        ),
+    ),
+)
+def_deriv(
+    lax.asinpi_p,
+    lambda x: lax.mul(
+        lax_internal._const(x, 1.0 / np.pi), lax.rsqrt(lax.one_minus_square(x))
+    ),
+)
+def_deriv(
+    lax.acospi_p,
+    lambda x: lax.mul(
+        lax_internal._const(x, -1.0 / np.pi), lax.rsqrt(lax.one_minus_square(x))
+    ),
+)
+def_deriv(
+    lax.atanpi_p,
+    lambda x: lax.div(lax_internal._const(x, 1.0 / np.pi), 1 + lax.square(x)),
+)
+
+
+def _atan2pi_taylor(primals_in, series_in):
+  x, y = primals_in
+  x_series, y_series = series_in
+  primal_out = lax.atan2pi(x, y)
+  if not x_series:
+    return primal_out, []
+  k_max = len(x_series)
+  dx_series = [(j + 1) * x_series[j] for j in range(k_max)]
+  dy_series = [(j + 1) * y_series[j] for j in range(k_max)]
+  num0, nums = jet2(
+      lambda x, y, dx, dy: lax.sub(lax.mul(y, dx), lax.mul(x, dy)),
+      (x, y, dx_series[0], dy_series[0]),
+      (x_series[:-1], y_series[:-1], dx_series[1:], dy_series[1:]),
+  )
+  den0, dens = jet2(
+      lambda x, y: lax.mul(
+          lax_internal._const(x, np.pi), lax.add(lax.square(x), lax.square(y))
+      ),
+      (x, y),
+      (x_series[:-1], y_series[:-1]),
+  )
+  q0, qs = jet2(lax.div, (num0, den0), (nums, dens))
+  series_out = [q / (j + 1) for j, q in enumerate([q0] + qs)]
+  return primal_out, series_out
+
+
+jet_rules[lax.atan2pi_p] = _atan2pi_taylor
+
 def _bilinear_taylor_rule(prim, primals_in, series_in, **params):
   x, y = primals_in
   x_terms, y_terms = series_in
@@ -651,6 +733,23 @@ jet_rules[lax.dot_general_p] = partial(_bilinear_taylor_rule, lax.dot_general_p)
 jet_rules[lax.mul_p] = partial(_bilinear_taylor_rule, lax.mul_p)
 jet_rules[lax.conv_general_dilated_p] = partial(_bilinear_taylor_rule, lax.conv_general_dilated_p)
 
+def _fma_taylor_rule(op, primals_in, series_in):
+  a, b, c = primals_in
+  a_terms, b_terms, c_terms = series_in
+  u = [a] + a_terms
+  w = [b] + b_terms
+  z = [c] + c_terms
+  v: list[Any] = []
+  for k in range(len(u)):
+    acc = z[k]
+    for j in range(k + 1):
+      acc = op(u[j], w[k - j], acc)
+    v.append(acc)
+  primal_out, *series_out = v
+  return primal_out, series_out
+jet_rules[lax.fma_p] = partial(_fma_taylor_rule, lax.fma)
+jet_rules[lax.fmuladd_p] = partial(_fma_taylor_rule, lax.fmuladd)
+
 def _gather_taylor_rule(primals_in, series_in, **params):
   operand, start_indices = primals_in
   gs, _ = series_in
@@ -663,6 +762,9 @@ def _gen_reduce_choose_taylor_rule(chooser_fun):
   def chooser_taylor_rule(primals_in, series_in, **params):
     operand, = primals_in
     gs, = series_in
+    if params.get("gradient_convention") == "first":
+      primal_out, f_jvp = api.linearize(partial(chooser_fun, **params), operand)
+      return primal_out, [f_jvp(g) for g in gs]
     primal_out = chooser_fun(operand, **params)
     axes = params.pop("axes", None)
     primal_dtype = gs[0].dtype
@@ -719,7 +821,7 @@ def _lax_max_taylor_rule(primal_in, series_in):
 jet_rules[lax.max_p] = _lax_max_taylor_rule
 
 def _lax_min_taylor_rule(primal_in, series_in):
-    x, y = primal_in
+    x, y = jnp.broadcast_arrays(*primal_in)
     xgy = x < y   # less than mask
     xey = x == y  # equal to mask
     primal_out = lax.select(xgy, x, y)
@@ -730,7 +832,7 @@ def _lax_min_taylor_rule(primal_in, series_in):
         min_i = lax.select(xey, (x_i + y_i)/2, min_i)
         return min_i
 
-    series_out = [select_min_and_avg_eq(*terms_in) for terms_in in zip(*series_in)]
+    series_out = [select_min_and_avg_eq(*jnp.broadcast_arrays(*terms_in)) for terms_in in zip(*series_in)]
     return primal_out, series_out
 jet_rules[lax.min_p] = _lax_min_taylor_rule
 
@@ -750,14 +852,16 @@ jet_rules[lax.scatter_add_p] = _scatter_add_rule
 
 @weakref_lru_cache
 def _jet_jaxpr(
-    jaxpr: core.ClosedJaxpr, order: int, primals_and_series_avals, in_tree_def
-) -> tuple[core.ClosedJaxpr, Any]:
-  f = lu.wrap_init(core.jaxpr_as_fun(jaxpr),
-                   debug_info=jaxpr.debug_info.with_unknown_names())
-  f_jet, out_tree_def = traceable(jet_fun(jet_subtrace(f), order), in_tree_def)
-  jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
-      f_jet, primals_and_series_avals)
-  return jaxpr_jet.with_consts(consts), out_tree_def
+    jaxpr: core.Jaxpr, order: int, primals_and_series_avals, in_tree_def
+) -> tuple[core.Jaxpr, Any]:
+  f = core.jaxpr_as_fun(jaxpr)
+  f_jet = partial(
+      traceable, partial(jet_fun, partial(jet_subtrace, f), order), in_tree_def)
+  jaxpr_jet, out_avals = pe.trace_to_jaxpr_nocache(
+      f_jet, ft.flatten_args(*primals_and_series_avals),
+      jaxpr.debug_info.with_unknown_names(), fun_returns_flat_tree=True)
+  _, out_tree_def = out_avals.unpack_aux()
+  return jaxpr_jet, out_tree_def
 
 
 def _pjit_jet_rule(primals_in, series_in, **params):
@@ -783,6 +887,6 @@ def _pjit_jet_rule(primals_in, series_in, **params):
       'donated_invars': params['donated_invars'] + (False,) * num_series_in,
   }
   result = pjit.jit_p.bind(*primals_and_series, **new_params)
-  return tree_unflatten(out_tree_def(), result)
+  return tree_unflatten(out_tree_def, result)
 
 jet_rules[pjit.jit_p] = _pjit_jet_rule

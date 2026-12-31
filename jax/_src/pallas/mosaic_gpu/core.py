@@ -31,7 +31,6 @@ from jax._src import api
 from jax._src import config
 from jax._src import core as jax_core
 from jax._src import custom_batching
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import frozen_dict
@@ -45,6 +44,7 @@ from jax._src.pallas import helpers as pallas_helpers
 from jax._src.pallas import primitives as pallas_primitives
 from jax._src.pallas import utils as pallas_utils
 from jax._src.state import indexing
+from jax._src.state import primitives as state_primitives
 from jax._src.state import types as state_types
 import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import tcgen05
@@ -124,9 +124,13 @@ class CompilerParams:
     profile_dir: The directory to which profiling traces will be written to.
     profile_trace_scope: The scope at which traces are collected (WARP or
       WARPGROUP).
-    profile_bounds_check: If True, profiler events past profile_space are
+    profile_bounds_check: If True, profiler events exceeding ``profile_space`` are
       dropped (the trace is truncated) instead of corrupting SMEM, at the cost
-      of a slightly higher per-event profiling overhead.
+      of a slightly higher per-event profiling overhead. If False, profiler events
+      are written without bounds checking. To avoid possible SMEM errors during
+      profiling, it is advised to reduce the grid size or other related parameters
+      to collect fewer profiler events. Defaults to False, to avoid the overhead
+      related from bounds checking which may distort performance measurements.
     skip_device_barrier: If True, skips the cross-device barrier before kernel
       launch. Improper use of this flag can lead to race conditions. !!!Use with
       caution!!! Defaults to False.
@@ -136,6 +140,12 @@ class CompilerParams:
       AbstractMesh, as with a concrete Mesh in standard JIT compilation,
       multi-process execution is detected automatically from the mesh devices.
       Defaults to False.
+    collective_id: The ID of the collective kernel. Kernels with different
+      collective IDs will not share the same semaphores when using
+      plgpu.get_barrier_semaphore. If two kernels use a barrier semaphore, they
+      must have a different collective_id if they perform communication between
+      different sets of devices (e.g. if one kernel does neighbor comms on mesh
+      axis x, while another does neighbor comms on mesh axis y).
   """
   approx_math: bool = False
   dimension_semantics: Sequence[DimensionSemantics] | None = None
@@ -149,8 +159,17 @@ class CompilerParams:
   lowering_semantics: mgpu.core.LoweringSemantics = mgpu.core.LoweringSemantics.Warpgroup
   skip_device_barrier: bool = False
   is_multi_process: bool = False
+  collective_id: int | None = None
 
   def __post_init__(self):
+    if self.collective_id is not None and not (
+        0 <= self.collective_id < mgpu.launch_context.MAX_COLLECTIVE_IDS
+    ):
+      raise ValueError(
+          "collective_id must be in [0,"
+          f" {mgpu.launch_context.MAX_COLLECTIVE_IDS}), got"
+          f" {self.collective_id}"
+      )
     if self.dimension_semantics is not None:
       object.__setattr__(
           self, "dimension_semantics", tuple(self.dimension_semantics)
@@ -239,7 +258,7 @@ class SemaphoreType(enum.Enum):
   def get_array_aval(self) -> jax_core.ShapedArray:
     return self(()).get_array_aval()
 
-  def get_ref_aval(self) -> _Ref:
+  def get_ref_aval(self) -> state.AbstractRef:
     return self(()).get_ref_aval()
 
 def _check_no_semaphore_outputs(out_type) -> None:
@@ -504,74 +523,24 @@ class GPUMemoryRef(pallas_core.MemoryRef):
     assert (self.layout is not None) == is_tmem
     assert (self.collective is not None) == is_tmem
 
-  def get_ref_aval(self) -> _Ref:
-    aval: Any = jax_core.ShapedArray(self.shape, self.dtype)
-    physical_aval = state_types.transform_type(self.transforms, aval)
+  def get_ref_aval(self) -> state.AbstractRef:
+    aval = jax_core.ShapedArray(self.shape, self.dtype)
+    # Also validates that `self.transforms` are compatible with `aval`.
+    _ = state_types.transform_type(self.transforms, aval)
     if self.memory_space == MemorySpace.TMEM:
-      aval = AbstractTMEMRef(
+      return AbstractTMEMRef(
           aval, self.memory_space, self.layout, self.collective
       )
-      physical_ref_aval = AbstractTMEMRef(
-          physical_aval, self.memory_space, self.layout, self.collective
-      )
-    else:
-      aval = state.AbstractRef(aval, memory_space=self.memory_space)
-      physical_ref_aval = state.AbstractRef(physical_aval, memory_space=self.memory_space)
-    transforms: list[state_types.Transform] = pallas_core.undo_transforms(
-        aval, self.transforms
-    )
-    ref = state_types.TransformedRef(physical_ref_aval, tuple(transforms))
-    if not ref.transforms:
-      return ref.ref
-    return ref
+    return state.AbstractRef(aval, memory_space=self.memory_space)
+
+  def get_ref_transforms(self) -> tuple[state_types.Transform, ...]:
+    return tuple(self.transforms)
 
 
 def align_to(x: int, alignment: int):
   if rem := x % alignment:
     return x + alignment - rem
   return x
-
-
-# A tree of `GPUMemoryRef`s.
-_GPUMemoryRefTree = Any
-
-
-def _ref_group_size(refs: _GPUMemoryRefTree) -> int:
-  size = 0
-  for ref in jax.tree.leaves(refs):
-    # Make sure that the start of each ref is aligned with `SMEM_ALIGNMENT`.
-    size = align_to(size, SMEM_ALIGNMENT)
-    if jnp.issubdtype(ref.dtype, jnp.integer):
-      nbits = jnp.iinfo(ref.dtype).bits
-    elif jnp.issubdtype(ref.dtype, jnp.floating):
-      nbits = jnp.finfo(ref.dtype).bits
-    else:
-      raise NotImplementedError(f"Unsupported dtype: {ref.dtype}")
-    ref_bits = math.prod(ref.shape) * nbits
-    if ref_bits % 8:
-      raise ValueError(
-          "Only byte-aligned shapes are supported. Got shape:"
-          f" {ref.dtype}{ref.shape}"
-      )
-    size += ref_bits // 8
-  return size
-
-
-def _ref_group_tmem_col_size(refs: _GPUMemoryRefTree) -> int:
-  """Returns the total number of TMEM columns used by a group of aliased Refs.
-  """
-  ncols = 0
-  for ref in jax.tree.leaves(refs):
-    # Refs with leading batch dimensions are collapsed to 2D in TMEM (see
-    # `CollapseLeadingBatchDimensionsTransform`), so we compute the column count
-    # on the collapsed shape.
-    shape = ref.shape
-    if len(shape) > 2:
-      shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
-    ref_ncols = ref.layout.cols_in_shape(shape,
-                                         dtypes.itemsize_bits(ref.dtype))
-    ncols += align_to(ref_ncols, TMEM_COL_ALIGNMENT)
-  return ncols
 
 
 def infer_tmem_layout(
@@ -586,192 +555,6 @@ def infer_tmem_layout(
   else:
     packing = 1
   return tcgen05._infer_tmem_layout(shape, collective=collective, packing=packing)
-
-
-def flatten_ref_union(ref_union: AbstractRefUnion) -> tuple[_Ref, ...]:
-  """Flattens a union of trees of references into a tuple of references.
-
-  This is the moral equivalent of `jax.tree.leaves` for aliased references.
-  """
-  flat_refs = []
-  ref_union_mem_space = (ref_union.memory_space
-                         if isinstance(ref_union, AbstractRefUnion) else
-                         jax_core.typeof(ref_union).memory_space)
-  if ref_union_mem_space == SMEM:
-    union_bytes = 0
-    for group_idx, ref_group in enumerate(ref_union.refs):
-      byte_offset = 0
-      def unflatten(ref):
-        nonlocal byte_offset
-        byte_offset = align_to(byte_offset, SMEM_ALIGNMENT)
-        assert isinstance(ref, state.AbstractRef) or isinstance(
-            ref, pallas_core.TransformedRef
-        )
-        if not isinstance(ref, pallas_core.TransformedRef):
-          ref = pallas_core.TransformedRef(ref, transforms=())
-        transform = ExtractAliasedRef.from_transformed_ref(ref, byte_offset, group_idx)
-        result = pallas_core.TransformedRef(
-            ref_union, transforms=(transform, *ref.transforms)
-        )
-        if jnp.issubdtype(ref.dtype, jnp.integer):
-          nbits = jnp.iinfo(ref.dtype).bits
-        elif jnp.issubdtype(ref.dtype, jnp.floating):
-          nbits = jnp.finfo(ref.dtype).bits
-        else:
-          raise NotImplementedError(f"Unsupported dtype: {ref.dtype}")
-        ref_bits = math.prod(ref.shape) * nbits
-        if ref_bits % 8:
-          raise ValueError(
-              "Only byte-aligned shapes are supported. Got shape:"
-              f" {ref.dtype}{ref.shape}"
-          )
-        byte_offset += ref_bits // 8
-        return result
-      flat_refs.append(jax.tree.map(unflatten, ref_group))
-      union_bytes = max(union_bytes, byte_offset)
-    assert union_bytes == ref_union.shape[0]
-  elif ref_union_mem_space == TMEM:
-    union_cols = 0
-    for group_idx, ref_group in enumerate(ref_union.refs):
-      col_offset = 0
-      def unflatten(ref):
-        nonlocal col_offset
-        col_offset = align_to(col_offset, TMEM_COL_ALIGNMENT)
-        if not isinstance(ref, pallas_core.TransformedRef):
-          ref = pallas_core.TransformedRef(ref, transforms=())
-        # `ref.ref.shape` is the physical (collapsed to 2D) TMEM shape, whereas
-        # `ref.shape` may carry leading batch dimensions.
-        ncols = ref.layout.cols_in_shape(ref.ref.shape,
-                                         dtypes.itemsize_bits(ref.dtype))
-        transform = ExtractAliasedRef.from_transformed_ref(
-            ref, col_offset, group_idx, layout=ref.layout)
-        result = pallas_core.TransformedRef(
-            ref_union, transforms=(transform, *ref.transforms)
-        )
-        col_offset += ncols
-        return result
-      flat_refs.append(jax.tree.map(unflatten, ref_group))
-      union_cols = max(union_cols, col_offset)
-    assert union_cols == ref_union.shape[1], (union_cols, ref_union.shape[1])
-  else:
-    raise NotImplementedError("Only SMEM and TMEM refs are supported.")
-  return tuple(flat_refs)
-
-
-class AbstractRefUnion(state.AbstractRef):
-  refs: Sequence[_GPUMemoryRefTree]
-
-  def __init__(
-      self,
-      aval,
-      refs: Sequence[_GPUMemoryRefTree],
-      memory_space,
-  ):
-    self.refs = refs
-    super().__init__(aval, memory_space=memory_space)
-
-  def _iter(self, tracer):
-    return iter(flatten_ref_union(tracer))
-
-  def _getitem(self, tracer, idx):
-    return list(iter(tracer))[idx]
-
-  def _setitem(self, tracer, idx, value):
-    del tracer, idx, value  # Unused.
-    raise ValueError("Ref unions can't be assigned to.")
-
-  def update(self, inner_aval=None, memory_space=None, kind=None):
-    ref = super().update(inner_aval, memory_space, kind)
-    return AbstractRefUnion(ref.inner_aval, self.refs, self.memory_space)
-
-  @functools.cached_property
-  def layout(self) -> tcgen05.TMEMLayout:
-    if self.memory_space != TMEM:
-      raise ValueError("layout attribute is only defined for TMEM refs")
-    return tcgen05.tmem_default_layout(packing=1)
-
-  @functools.cached_property
-  def collective(self) -> bool:
-    if self.memory_space != TMEM:
-      raise ValueError("collective attribute is only defined for TMEM refs")
-    ref_leaves = jax.tree.leaves(self.refs)
-    first_ref = ref_leaves[0]
-    assert all(ref.collective == first_ref.collective for ref in ref_leaves)
-    return first_ref.collective
-
-  def __eq__(self, other):
-    return (
-        type(self) is type(other)
-        and self.inner_aval == other.inner_aval
-        and self.memory_space == other.memory_space
-        and self.refs == other.refs
-    )
-
-  def __hash__(self):
-    # `flatten_ref_union(self)` creates `TransformedRef`s that refer to `self`,
-    # so we extract the transforms from the `TransformedRef`s in order to avoid
-    # infinite recursion.
-    all_transforms = tuple(
-        ref.transforms if isinstance(ref, pallas_core.TransformedRef) else ()
-        for ref in flatten_ref_union(self)
-    )
-    return hash((self.inner_aval, self.memory_space, all_transforms))
-
-
-@dataclasses.dataclass(init=False, frozen=True)
-class RefUnion(GPUMemoryRef):
-  """A sequence of trees of refs that are allowed to reuse the same memory.
-
-  One should not make assumptions as to how each ref will map to the underlying
-  memory region, since arbitrary padding may be applied in between different
-  refs.
-
-  As such, ref unions are only safe to use when the groups of refs that we
-  intend to alias have disjoint lifetimes (i.e. one should never attempt to read
-  data using a different ref than the one that was used to write the data).
-  """
-  refs: Sequence[_GPUMemoryRefTree] = ()
-
-  def __init__(self, *refs: _GPUMemoryRefTree):
-    ref_leaves = jax.tree.leaves(refs)
-    if all(ref.memory_space == SMEM for ref in ref_leaves):
-      object.__setattr__(self, "refs", refs)
-      num_bytes = max(map(_ref_group_size, self.refs))
-      super().__init__(
-          inner_aval=jax_core.ShapedArray(
-              (num_bytes,), jnp.int8
-          ),
-          memory_space=SMEM,
-          transforms=(),
-      )
-    elif all(ref.memory_space == TMEM for ref in ref_leaves):
-      object.__setattr__(self, "refs", refs)
-      max_cols = max(map(_ref_group_tmem_col_size, self.refs))
-      is_collective = ref_leaves[0].collective
-      if any(r.collective != is_collective for r in ref_leaves):
-        raise ValueError(
-            "Some aliased TMEM references are collective and some are not."
-        )
-      super().__init__(
-          inner_aval=jax_core.ShapedArray(
-              shape=(128, max_cols,),
-              dtype=jnp.int32,
-          ),
-          memory_space=TMEM,
-          transforms=(),
-          layout=tcgen05.tmem_default_layout(packing=1),
-          collective=all(ref.collective for ref in ref_leaves),
-      )
-    else:
-      raise NotImplementedError(
-          "All aliased Refs must have the same memory space (SMEM or TMEM). "
-          f"Got {(ref.memory_space for ref in ref_leaves)}.")
-
-  def get_ref_aval(self) -> AbstractRefUnion:
-    inner_aval = jax.core.ShapedArray(self.shape, self.dtype)
-    refs_aval = jax.tree.map(lambda ref: ref.get_ref_aval(), self.refs)
-    return AbstractRefUnion(inner_aval, refs_aval,
-                            memory_space=self.memory_space)
 
 
 Index = mgpu.DynamicSlice | slice | int | ir.Value
@@ -795,7 +578,11 @@ class TilingTransform(state_types.Transform):
           return x
         leading_dims = shape[: -len(self.tiling) :]
         tiled_dims = shape[-len(self.tiling) :]
-        assert all(d % t == 0 for d, t in zip(tiled_dims, self.tiling))
+        if not all(d % t == 0 for d, t in zip(tiled_dims, self.tiling)):
+          raise ValueError(
+              f"Input shape {shape} has tiled dimensions {tiled_dims} "
+              f"which are not divisible by tiling sizes: {self.tiling}"
+          )
         num_tiles = [d // t for d, t in zip(tiled_dims, self.tiling)]
         new_shape = (*leading_dims, *num_tiles, *self.tiling)
         return x.update(shape=new_shape)
@@ -818,7 +605,11 @@ class UntilingTransform(state_types.Transform):
         shape = x.shape
         if shape is None:
           return x
-        assert shape[-len(self.tiling) :] == self.tiling, (shape, self.tiling)
+        if shape[-len(self.tiling) :] != self.tiling:
+          raise ValueError(
+              f"Input shape {shape} has tiled dimensions {shape[-len(self.tiling) :]} "
+              f"which should be equal to tiling sizes: {self.tiling}"
+          )
         shape = shape[: -len(self.tiling)]  # Drop tiling
         new_shape = shape[: -len(self.tiling)] + tuple(
             block_dim * tiling_dim
@@ -1106,18 +897,17 @@ class MulticastRef(state_types.Transform):
 
 def remote_ref(
     ref: _Ref,
-    device_id: jax.typing.ArrayLike,
+    device_id: pallas_primitives.DeviceId,
     device_id_type: pallas_primitives.DeviceIdType | None = None,
 ) -> pallas_core.TransformedRef:
   """Translate memref to a symmetric memref on a peer device."""
+  # TODO(jakevdp): remove device_id_type argument for JAX v0.14.
   if device_id_type is not None:
-    deprecations.warn(
-        "jax-pallas-device-id-type",
-        "device_id_type is deprecated and will be removed in a future release.",
-        stacklevel=2,
+    raise ValueError(
+        "device_id_type was deprecated in JAX v0.12.0 and removed in JAX"
+        " v0.13.0."
     )
-  else:
-    device_id_type = pallas_primitives.DeviceIdType.MESH
+  device_id = pallas_primitives.canonicalize_device_id(device_id)
   if not isinstance(ref, pallas_core.TransformedRef):
     if not isinstance(jax_core.typeof(ref), state_types.AbstractRef):
       raise TypeError("ref must be a reference")
@@ -1125,7 +915,8 @@ def remote_ref(
   if any(isinstance(t, MulticastRef) for t in ref.transforms):
     raise ValueError("Can't make a multicast reference into a peer reference.")
   return pallas_core.TransformedRef(
-      ref.ref, (*ref.transforms, PeerMemRef(device_id, device_id_type)),
+      ref.ref,
+      (*ref.transforms, PeerMemRef(device_id, pallas_primitives.DeviceIdType.MESH)),
   )
 
 
@@ -1190,48 +981,149 @@ def multicast_ref(
   )
 
 
-def transpose_ref(
-    ref: pallas_core.TransformedRef | Any,
-    permutation: tuple[int, ...],
-) -> pallas_core.TransformedRef:
-  assert hasattr(ref, "memory_space")
-  if ref.memory_space == MemorySpace.TMEM:
-    raise ValueError("Can't transpose a TMEM reference.")
-  return ref.transpose(permutation)
-
-
 @tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class ExtractAliasedRef(state_types.Transform):
-  """Bitcasts the underlying ref at the given offset to the given shape and dtype."""
-  dtype: dtypes.DType = jax.tree.static()
-  shape: tuple[int, ...] = jax.tree.static()
-  offset: int = jax.tree.static()
+class Im2ColTransform(state_types.Transform):
+  window_shape: tuple[int, ...] = jax.tree.static()
+  padding: tuple[tuple[int, int], ...] = jax.tree.static()
 
-  # The index of the group of this aliased ref within the input RefUnion.
-  alias_group_idx: int = jax.tree.static()
+  def __post_init__(self):
+    num_spatial = len(self.window_shape)
+    if num_spatial not in (1, 2, 3):
+      raise ValueError(
+          "im2col_ref requires 1, 2, or 3 spatial dimensions, got"
+          f" {num_spatial} ({self.window_shape})"
+      )
+    if len(self.padding) != num_spatial:
+      raise ValueError(
+          f"Expected {num_spatial} (pad_lo, pad_hi) pairs in padding, got"
+          f" {len(self.padding)}"
+      )
+    max_window_size = 1 << (16 // num_spatial)
+    max_bound = max_window_size // 2
+    for i, (k, (pad_lo, pad_hi)) in enumerate(
+        zip(self.window_shape, self.padding)
+    ):
+      # Filter offsets must fit the im2col TMA offset range.
+      if not 1 <= k <= max_window_size:
+        raise ValueError(
+            f"window_shape[{i}] must be in [1, {max_window_size}] with"
+            f" {num_spatial} spatial dims, got {k}"
+        )
+      # Window start bounds must fit the im2col TMA bounding box range.
+      if pad_lo < 0 or pad_hi < 0:
+        raise ValueError(
+            f"padding[{i}] must be non-negative, got ({pad_lo}, {pad_hi})"
+        )
+      if pad_lo > max_bound:
+        raise ValueError(
+            f"padding[{i}][0] must be at most {max_bound} with {num_spatial}"
+            f" spatial dims, got {pad_lo}"
+        )
+      min_pad_hi = max(0, k - 1 - max_bound)
+      max_pad_hi = k - 2 + max_bound
+      if not min_pad_hi <= pad_hi <= max_pad_hi:
+        raise ValueError(
+            f"padding[{i}][1] must be in [{min_pad_hi}, {max_pad_hi}] with"
+            f" window_shape[{i}]={k} and {num_spatial} spatial dims, got"
+            f" {pad_hi}"
+        )
 
-  # TMEM-specific params
-  layout: tcgen05.TMEMLayout | None = jax.tree.static()
+  @property
+  def window_start_bounds(self) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (-pad_lo, pad_hi - k + 1)
+        for k, (pad_lo, pad_hi) in zip(self.window_shape, self.padding)
+    )
 
-  @classmethod
-  def from_transformed_ref(
-      cls,
-      ref: pallas_core.TransformedRef,
-      byte_offset: int,
-      alias_group_idx: int,
-      layout: tcgen05.TMEMLayout | None = None,
-  ):
-    return cls(dtypes.dtype(ref.dtype), ref.ref.shape, byte_offset, alias_group_idx, layout)
+  def spatial_out_shape(self, gmem_shape: Sequence[int]) -> tuple[int, ...]:
+    spatial_in = gmem_shape[1:-1]
+    return tuple(
+        s + hi - lo
+        for s, (lo, hi) in zip(spatial_in, self.window_start_bounds, strict=True)
+    )
 
   def transform_type(self, x):
     match x:
       case state_types.AbstractRef():
         return x.update(inner_aval=self.transform_type(x.inner_aval))
       case jax_core.ShapedArray():
-        return x.update(shape=self.shape, dtype=self.dtype)
+        expected_ndim = len(self.window_shape) + 2
+        if x.ndim != expected_ndim:
+          raise ValueError(
+              f"im2col_ref with {len(self.window_shape)} spatial dims requires"
+              f" a rank-{expected_ndim} (N, *spatial, C) reference, got shape"
+              f" {x.shape}"
+          )
+        spatial_out = self.spatial_out_shape(x.shape)
+        for i, s_out in enumerate(spatial_out):
+          if s_out < 1:
+            raise ValueError(
+                f"im2col_ref spatial dim {i} has non-positive output size"
+                f" {s_out} for input size {x.shape[i + 1]}, window size"
+                f" {self.window_shape[i]}, and padding {self.padding[i]}"
+            )
+        num_windows = x.shape[0] * math.prod(spatial_out)
+        return x.update(shape=(num_windows, *self.window_shape, x.shape[-1]))
       case _:
         raise TypeError(f"Unsupported type: {x}")
+
+
+def im2col_ref(
+    ref: _Ref,
+    *,
+    window_shape: Sequence[int],
+    padding: Sequence[tuple[int, int]] | None = None,
+) -> pallas_core.TransformedRef:
+  """Returns an im2col view of a GMEM reference for TMA copies.
+
+  For ``ref`` of shape ``(N, *spatial_in, C)`` with 1, 2 or 3 spatial
+  dimensions, the view has shape
+  ``(N * math.prod(spatial_out), *window_shape, C)``, where
+  ``spatial_out[i] = spatial_in[i] + sum(padding[i]) - window_shape[i] + 1``
+  is the number of window positions along spatial dimension ``i``. Each row
+  ``view[r]`` is one window of the zero-padded input, ``padded``. With 2
+  spatial dimensions, for example::
+
+    n, h, w = np.unravel_index(r, (N, *spatial_out))
+    view[r, dh, dw, c] == padded[n, h + dh, w + dw, c]
+
+  The view can only be read by
+  :func:`jax.pallas.mosaic_gpu.copy_gmem_to_smem`, and must be
+  indexed as ``view.at[rows, *window_offsets, channels]``, where:
+
+  * ``rows`` is a unit-stride slice selecting up to 1024 windows;
+  * ``window_offsets`` are scalars, one per spatial dimension, selecting the
+    pixel to load from each window;
+  * ``channels`` is a unit-stride slice selecting up to 256 channels of that
+    pixel.
+
+  The destination must be a 2D SMEM reference with one row per selected
+  window and one column per selected channel. If it is tiled, its tiles must
+  span all columns. Rows and channels past the end of the view read as zeros.
+
+  Args:
+    ref: A channels-last GMEM reference of shape ``(N, *spatial_in, C)``. Sliced
+      or otherwise transformed references and sub-byte dtypes are not supported.
+    window_shape: The window size along each spatial dimension.
+    padding: The ``(lo, hi)`` zero padding along each spatial dimension. Must be
+      non-negative. Defaults to no padding.
+  """
+  window_shape = tuple(window_shape)
+  if padding is None:
+    padding = ((0, 0),) * len(window_shape)
+  else:
+    padding = tuple((lo, hi) for lo, hi in padding)
+  ref, transforms = state_primitives.get_ref_and_transforms(
+      ref, None, "im2col_ref"
+  )
+  if transforms:
+    raise TypeError("im2col_ref must be applied to an untransformed reference")
+  res = pallas_core.TransformedRef(
+      ref, (Im2ColTransform(window_shape=window_shape, padding=padding),)
+  )
+  _ = res.type  # Eagerly validate the ref shape.
+  return res
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1494,7 +1386,8 @@ class BlockSpec(pallas_core.BlockSpec):
           "collective_axes is not supported in pallas_call. Use plgpu.kernel"
           " with plgpu.emit_pipeline_warp_specialized instead."
       )
-    bm = super().to_block_mapping(
+    assert not self.transforms
+    return super().to_block_mapping(
         origin,
         array_aval,
         index_map_avals=index_map_avals,
@@ -1503,15 +1396,6 @@ class BlockSpec(pallas_core.BlockSpec):
         vmapped_dims=vmapped_dims,
         allow_captured_consts=allow_captured_consts,
         debug=debug,
-    )
-    block_inner_aval = bm.block_aval.inner_aval
-    for t in self.transforms:
-      block_inner_aval = t.transform_type(block_inner_aval)
-    return bm.replace(
-        transformed_block_aval=bm.block_aval.update(
-            inner_aval=block_inner_aval
-        ),
-        transforms=self.transforms,
     )
 
 
@@ -1676,20 +1560,34 @@ class WGMMAAbstractAccumulatorRef(state.AbstractRef):
 
 
 class AbstractTMEMRef(state.AbstractRef):
-  __slots__ = ["inner_aval", "memory_space", "layout", "collective"]
+  __slots__ = ["layout", "collective"]
 
-  def __init__(self, inner_aval, memory_space, layout, collective):
-    super().__init__(inner_aval, memory_space)
+  def __init__(self, inner_aval, memory_space, layout, collective, kind=None):
+    super().__init__(inner_aval, memory_space, kind=kind)
     self.layout = layout
     self.collective = collective
 
   def __repr__(self) -> str:
     return f'TMEM({self.inner_aval.str_short()}, layout={self.layout}, collective={self.collective})'
 
+  def __eq__(self, other):
+    return (
+        super().__eq__(other)
+        and self.layout == other.layout
+        and self.collective == other.collective
+    )
+
+  def __hash__(self):
+    return hash((super().__hash__(), self.layout, self.collective))
+
   def update(self, inner_aval=None, memory_space=None, kind=None):
-    ref = super().update(inner_aval, memory_space, kind)
+    ref: state.AbstractRef = super().update(inner_aval, memory_space, kind)
     return AbstractTMEMRef(
-        ref.inner_aval, ref.memory_space, self.layout, self.collective
+        ref.inner_aval,
+        ref.memory_space,
+        self.layout,
+        self.collective,
+        ref.kind,
     )
 
 
@@ -1752,9 +1650,6 @@ class Mesh(pallas_core.Mesh):
           (*self.grid, *self.cluster),
       )
     return collections.OrderedDict(pairs)
-
-  def discharges_effect(self, effect: jax_core.Effect) -> bool:
-    return effect is _wgmma_pipeline_effect or effect is _memory_effect
 
   def check_is_compatible_with(self, other_mesh):
     raise NotImplementedError()
@@ -1937,8 +1832,11 @@ class Layout(SomeLayout, enum.Enum):
   # TODO(b/435159109): Remove this once LLVM regression is addressed.
   _WGMMA_ACC_32BIT = enum.auto()  # Temporarily exposed to work around LLVM bugs
 
+  #: LHS operand layout for SM8x ``mma.sync``
   MMA_LHS = enum.auto()
+  #: RHS operand layout for SM8x ``mma.sync``
   MMA_RHS = enum.auto()
+  #: Accumulator's layout for SM8x ``mma.sync``
   MMA_ACC = enum.auto()
 
   def __call__(self, *args, **kwargs) -> ParameterizedLayout:

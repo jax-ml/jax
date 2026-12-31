@@ -1251,6 +1251,43 @@ class BatchingTest(jtu.JaxTestCase):
     y = f(x)
     self.assertTrue(dtypes.is_weakly_typed(y))
 
+  def test_batch_jaxpr_preserves_debug_info(self):
+    from jax._src.interpreters import batching as batching_internal
+
+    def single(x):
+      return x + 1.0
+
+    def dict_out(u, v):
+      return {'a': u + v, 'b': u * v}
+
+    axis_data = batching_internal.AxisData(core.no_axis_name, 3, None, None)
+    x = jnp.ones((2,), dtype=jnp.float32)
+
+    j_single = make_jaxpr(single)(x)
+    self.assertEqual(j_single.debug_info.result_paths, ('result',))
+    b_single2, _ = batching_internal.batch_jaxpr2(j_single, axis_data, (0,))
+    b_single_axes, _ = batching_internal.batch_jaxpr_axes(
+        j_single, axis_data, (0,), (0,))
+    self.assertEqual(b_single2.debug_info, j_single.debug_info)
+    self.assertEqual(b_single_axes.debug_info, j_single.debug_info)
+
+    j_dict = make_jaxpr(dict_out)(x, x)
+    self.assertEqual(
+        j_dict.debug_info.result_paths, ("result['a']", "result['b']"))
+    b_dict2, _ = batching_internal.batch_jaxpr2(j_dict, axis_data, (0, None))
+    b_dict_axes, _ = batching_internal.batch_jaxpr_axes(
+        j_dict, axis_data, (0, None), (0, 0))
+    self.assertEqual(b_dict2.debug_info, j_dict.debug_info)
+    self.assertEqual(b_dict_axes.debug_info, j_dict.debug_info)
+
+    j_none = j_single.replace(
+        debug_info=j_single.debug_info._replace(result_paths=None))
+    b_none2, _ = batching_internal.batch_jaxpr2(j_none, axis_data, (0,))
+    b_none_axes, _ = batching_internal.batch_jaxpr_axes(
+        j_none, axis_data, (0,), (0,))
+    self.assertIsNone(b_none2.debug_info.result_paths)
+    self.assertIsNone(b_none_axes.debug_info.result_paths)
+
 
 Array = Any
 ArrayElt = Any

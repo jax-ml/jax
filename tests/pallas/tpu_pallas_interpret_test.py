@@ -26,13 +26,16 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import pallas as pl
 from jax._src import config
+from jax._src import deprecations
 from jax._src import test_util as jtu
+from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as mosaic_interpret
+from jax._src.pallas.mosaic.interpret import race_detection_state
 from jax._src.pallas.mosaic.interpret import utils as interpret_utils
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 
@@ -108,12 +111,6 @@ class InterpretTest(jtu.JaxTestCase):
 
   def setUp(self):
     super().setUp()
-    self.enter_context(
-        jtu.ignore_warning(
-            category=DeprecationWarning,
-            message='jax.experimental.pallas.core_map is deprecated',
-        )
-    )
 
     if not jtu.test_device_matches(['cpu']):
       self.skipTest('CPU-only test')
@@ -122,6 +119,16 @@ class InterpretTest(jtu.JaxTestCase):
     if self.num_devices > 1:
       # Workaround for https://github.com/jax-ml/jax/issues/25671
       self.skipTest(f'requires 1 device, found {self.num_devices}')
+
+  def tearDown(self):
+    super().tearDown()
+    try:
+      # If an exception was thrown by a jitted computation during the test,
+      # we observe/consume exception here to avoid propagating it to the
+      # next test.
+      jax.effects_barrier()
+    except:
+      pass
 
   @parameterized.parameters(pltpu.HBM, pl.ANY)
   def test_revisiting_is_an_error(self, memory_space):
@@ -535,6 +542,40 @@ class InterpretTest(jtu.JaxTestCase):
       self.assertTrue(np.isnan(out[2:, :]).all())
       self.assertTrue(np.isnan(out[:, 22:]).all())
 
+  def test_padded_buffer_bounds_do_not_depend_on_the_callers_mesh(self):
+    # The padding depends on the TPU that the lowering context targets, not on
+    # the context that runs the compiled kernel.
+    def kernel(i_ref, j_ref, x_ref, o_ref, s_ref):
+      # On TPU v6e, the padded shape of the (10, 150) scratch is (16, 256).
+      rows = pl.ds(pl.multiple_of(i_ref[0], 8), 8)
+      lanes = pl.ds(pl.multiple_of(j_ref[0], 128), 128)
+      s_ref[rows, lanes] = x_ref[...]
+      o_ref[...] = s_ref[rows, lanes]
+
+    @jax.jit
+    def f(i, j, x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          scratch_shapes=[pltpu.VMEM((10, 150), jnp.float32)],
+          interpret=pltpu.InterpretParams(
+              buffer_bounds='padded', out_of_bounds_reads='uninitialized'
+          ),
+      )(i, j, x)
+
+    i = jnp.array([8], jnp.int32)
+    j = jnp.array([128], jnp.int32)
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+      compiled = f.lower(i, j, x).compile()
+    out = compiled(i, j, x)
+    np.testing.assert_array_equal(out[:2, :22], 1.0)
+    self.assertTrue(np.isnan(out[2:, :]).all())
+    self.assertTrue(np.isnan(out[:, 22:]).all())
+
   def test_scalar_prefetch_example(self):
     def dynamic_slice_kernel(indices, x_ref, o_ref):
       del indices
@@ -676,22 +717,21 @@ class InterpretTest(jtu.JaxTestCase):
             detect_races=True, dma_execution_mode=dma_execution_mode
         ),
     )(x).block_until_ready()
-    self.assertFalse(mosaic_interpret.races.races_found)
     np.testing.assert_allclose(y, x + 1.0)
 
-    pl.pallas_call(
-        kernel_with_race,
-        out_shape=jax.ShapeDtypeStruct.like(x),
-        in_specs=[pl.BlockSpec(memory_space=hbm_memory_space)],
-        scratch_shapes=[
-            pltpu.VMEM(x.shape, x.dtype),
-            pltpu.SemaphoreType.DMA,
-        ],
-        interpret=pltpu.InterpretParams(
-            detect_races=True, dma_execution_mode=dma_execution_mode
-        ),
-    )(x).block_until_ready()
-    self.assertTrue(mosaic_interpret.races.races_found)
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'RACE DETECTED'):
+      pl.pallas_call(
+          kernel_with_race,
+          out_shape=jax.ShapeDtypeStruct.like(x),
+          in_specs=[pl.BlockSpec(memory_space=hbm_memory_space)],
+          scratch_shapes=[
+              pltpu.VMEM(x.shape, x.dtype),
+              pltpu.SemaphoreType.DMA,
+          ],
+          interpret=pltpu.InterpretParams(
+              detect_races=True, dma_execution_mode=dma_execution_mode
+          ),
+      )(x).block_until_ready()
 
   def test_skip_floating_point_ops(self):
     def matmul_kernel(x_ref, y_ref, z_ref):
@@ -714,6 +754,50 @@ class InterpretTest(jtu.JaxTestCase):
 
     lowered = jax.jit(matmul).lower(x, y).as_text(dialect='stablehlo')
     self.assertNotIn('dot_general', lowered)
+
+  @parameterized.parameters('jit', 'cond', 'fori_loop')
+  def test_skip_floating_point_ops_with_float_literal_in_nested_jaxpr(
+      self, nesting
+  ):
+    # The float literal 1.0 is passed into the nested jaxpr as a Python scalar,
+    # which has a dtype but no shape.
+    def fn(x):
+      return jnp.where(x == 0, 1.0, x)
+
+    def kernel(x_ref, o_ref):
+      x = x_ref[...]
+      if nesting == 'jit':
+        o_ref[...] = jax.jit(fn)(x)
+      elif nesting == 'cond':
+        o_ref[...] = jax.lax.cond(x[0, 0] > 1.0, fn, lambda x: x, x)
+      else:
+        o_ref[...] = jax.lax.fori_loop(0, 2, lambda i, x: fn(x), x)
+
+    x = jnp.zeros((8, 128), jnp.float32)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        interpret=pltpu.InterpretParams(skip_floating_point_ops=True),
+    )(x)
+    np.testing.assert_array_equal(y, jnp.full_like(y, jnp.inf))
+
+  def test_trace_value(self):
+    def kernel(s_ref, x_ref, o_ref):
+      pltpu.trace_value('s', s_ref[0])
+      o_ref[...] = x_ref[...] + s_ref[0]
+
+    s = jnp.array([3], jnp.int32)
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )(s, x)
+    np.testing.assert_array_equal(y, x + 3)
 
   @parameterized.parameters('nan', 'zero')
   def test_uninitialized_memory(self, uninitialized_memory):
@@ -883,44 +967,43 @@ class InterpretTest(jtu.JaxTestCase):
       num_cores=[1, 2, 4],
       use_context_manager=[False, True],
   )
-  def test_core_map(self, num_cores, use_context_manager):
+  def test_kernel(self, num_cores, use_context_manager):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=num_cores)
     interpret = False if use_context_manager else pltpu.InterpretParams()
+    slc_size = 16 // mesh.shape['x']
 
     @jax.jit
     def f(x):
-      y = jnp.zeros_like(x)
-      def inner(refs):
-        x_ref, y_ref = refs
-        @pl.core_map(mesh, interpret=interpret)
-        def _():
-          num_cores = jax.lax.axis_size('x')
-          slc_size = 16 // num_cores
-          def alloc(x_vmem_ref, y_vmem_ref, dma_sem, sem):
-            # Barrier so we deadlock unless the core_map is actually parallel.
-            for i in range(num_cores):
-              pl.semaphore_signal(sem, 1, core_index=i)
-            pl.semaphore_wait(sem, num_cores)
-
-            core_index = jax.lax.axis_index('x')
-            slc = pl.ds(core_index * slc_size, slc_size)
-            pltpu.async_copy(
-                x_ref.at[slc],
-                x_vmem_ref,
-                dma_sem,
-            ).wait()
-            y = x_vmem_ref[...] + jax.lax.axis_index('x') + 1
-            y_vmem_ref[...] = y
-            pltpu.async_copy(y_vmem_ref, y_ref.at[slc], dma_sem).wait()
-          pl.run_scoped(
-              alloc,
-              pltpu.VMEM((slc_size, 128), x_ref.dtype),
-              pltpu.VMEM((slc_size, 128), y_ref.dtype),
+      @pl.kernel(
+          out_type=x,
+          mesh=mesh,
+          scratch_types=[
+              pltpu.VMEM((slc_size, 128), x.dtype),
+              pltpu.VMEM((slc_size, 128), x.dtype),
               pltpu.SemaphoreType.DMA,
               pltpu.SemaphoreType.REGULAR,
-          )
-      _, y = pl.run_state(inner)((x, y))
-      return y
+          ],
+          interpret=interpret,
+      )
+      def kernel(x_ref, y_ref, x_vmem_ref, y_vmem_ref, dma_sem, sem):
+        num_cores = jax.lax.axis_size('x')
+        slc_size = 16 // num_cores
+        # Barrier so we deadlock unless the core_map is actually parallel.
+        for i in range(num_cores):
+          pl.semaphore_signal(sem, 1, core_index=i)
+        pl.semaphore_wait(sem, num_cores)
+
+        core_index = jax.lax.axis_index('x')
+        slc = pl.ds(core_index * slc_size, slc_size)
+        pltpu.async_copy(
+            x_ref.at[slc],
+            x_vmem_ref,
+            dma_sem,
+        ).wait()
+        y = x_vmem_ref[...] + jax.lax.axis_index('x') + 1
+        y_vmem_ref[...] = y
+        pltpu.async_copy(y_vmem_ref, y_ref.at[slc], dma_sem).wait()
+      return kernel(x)
 
     x = jnp.arange(16 * 128, dtype=jnp.int32).reshape((16, 128))
     expected_out = (
@@ -935,7 +1018,7 @@ class InterpretTest(jtu.JaxTestCase):
       y = f(x)
     np.testing.assert_array_equal(y, expected_out)
 
-  def test_core_map_exception_no_hang(self):
+  def test_kernel_exception_no_hang(self):
     @pl.kernel(
         mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=2),
         out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
@@ -966,35 +1049,45 @@ class InterpretTest(jtu.JaxTestCase):
     with self.assertRaises(jax.errors.JaxRuntimeError):
       kernel(x).block_until_ready()
 
+  def test_kernel_under_disable_jit(self):
+    disable_jit_seen = []
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+        interpret=pltpu.InterpretParams(),
+    )
+    def kernel(x_ref, o_ref):
+      disable_jit_seen.append(config.disable_jit.value)
+      pltpu.sync_copy(x_ref, o_ref)
+
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    with jax.disable_jit():
+      np.testing.assert_array_equal(kernel(x), x)
+    self.assertEqual(set(disable_jit_seen), {False})
+
   @parameterized.parameters(pltpu.HBM, pl.ANY)
   def test_hbm_allocation_in_run_scoped_raises(self, hbm_memory_space):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=1)
 
     @jax.jit
     def f(x):
-      y = jnp.zeros_like(x)
+      @pl.kernel(
+          out_type=x,
+          mesh=mesh,
+          interpret=pltpu.InterpretParams(),
+      )
+      def kernel(x_ref, y_ref):
+        def copy(hbm):
+          pltpu.sync_copy(x_ref, hbm)
+          pltpu.sync_copy(hbm, y_ref)
 
-      def inner(x):
-        x_ref, y_ref = x
-
-        @pl.core_map(
-            mesh,
-            interpret=pltpu.InterpretParams(
-                allow_hbm_allocation_in_run_scoped=False
-            ),
+        pl.run_scoped(
+            copy,
+            hbm_memory_space(x_ref.shape, x_ref.dtype),
         )
-        def _():
-          def copy(hbm):
-            pltpu.sync_copy(x_ref, hbm)
-            pltpu.sync_copy(hbm, y_ref)
 
-          pl.run_scoped(
-              copy,
-              hbm_memory_space(x_ref.shape, x_ref.dtype),
-          )
-
-      _, y =  pl.run_state(inner)((x, y))
-      return y
+      return kernel(x)
 
     with self.assertRaisesRegex(
         ValueError, r'Cannot allocate HBM in `run_scoped`.'
@@ -1004,76 +1097,55 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       first_core_to_copy=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_core_map(
-      self, first_core_to_copy, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_without_race(
+      self, first_core_to_copy, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
     second_core_to_copy = 1 if first_core_to_copy == 0 else 0
 
     @jax.jit
     def f(x):
-      y = jnp.zeros_like(x)
+      # Thanks to the semaphore `sem` below, this test is race-free: both cores
+      # allocate a per-core VMEM buffer in the nested `run_scoped` and access
+      # the shared HBM output `y_ref` entirely sequentially.
+      @pl.kernel(
+          out_type=x,
+          mesh=mesh,
+          interpret=pltpu.InterpretParams(
+              detect_races=True,
+              dma_execution_mode=dma_execution_mode,
+          ),
+      )
+      def kernel(x_ref, y_ref):
+        def body(sem):
+          @pl.when(jax.lax.axis_index('x') == second_core_to_copy)
+          def _():
+            pl.semaphore_wait(sem, 1)
 
-      def inner(refs):
-        x_ref, y_ref = refs
-        # Thanks to the semaphore `sem` below, this test is race-free, and both
-        # cores access the shared HBM buffer entirely sequentially. If the
-        # runtime management of buffers were not done carefully, two issues
-        # could arise, each resulting in an attempt to access unallocated
-        # memory:
-        #  1. The first core to reach the `copy` function, inside the nested
-        #     `run_scoped`, might find that the shared HBM buffer has not been
-        #     allocated yet. This could happen if the other core were
-        #     repsonsible for allocating the HBM buffer when entering the nested
-        #     `run_scoped`; but that other core has not reached the nested
-        #     `run_scoped` yet, and hence has not allocated the HBM buffer yet.
-        #  2. The second core to reach the `copy` function might find that the
-        #     shared HBM buffer has been deallocated already. This could happen
-        #     if the other core (i.e. the first one to reach the `copy`
-        #     function) were responsible for deallocating the HBM buffer when
-        #     exiting the nested `run_scoped`. If that other core has already
-        #     run ahead to the end of the nested `run_scoped`, it will have
-        #     deallocated the HBM buffer.
-        @pl.core_map(
-            mesh,
-            interpret=pltpu.InterpretParams(
-                detect_races=True, allow_hbm_allocation_in_run_scoped=True,
-                dma_execution_mode=dma_execution_mode,
-            ),
-        )
-        def _():
-          def body(sem):
-            @pl.when(jax.lax.axis_index('x') == second_core_to_copy)
-            def _():
-              pl.semaphore_wait(sem, 1)
-
-            def copy(x_hbm_ref):
-              pltpu.sync_copy(x_ref, x_hbm_ref)
-              pltpu.sync_copy(x_hbm_ref, y_ref)
-
-            pl.run_scoped(
-                copy,
-                hbm_memory_space(x_ref.shape, x_ref.dtype),
-            )
-
-            @pl.when(jax.lax.axis_index('x') == first_core_to_copy)
-            def _():
-              pl.semaphore_signal(sem, 1, core_index=second_core_to_copy)
+          def copy(x_vmem_ref):
+            pltpu.sync_copy(x_ref, x_vmem_ref)
+            pltpu.sync_copy(x_vmem_ref, y_ref)
 
           pl.run_scoped(
-              body,
-              pltpu.SemaphoreType.REGULAR,
+              copy,
+              pltpu.VMEM(x_ref.shape, x_ref.dtype),
           )
 
-      _, y = pl.run_state(inner)((x, y))
-      return y
+          @pl.when(jax.lax.axis_index('x') == first_core_to_copy)
+          def _():
+            pl.semaphore_signal(sem, 1, core_index=second_core_to_copy)
+
+        pl.run_scoped(
+            body,
+            pltpu.SemaphoreType.REGULAR,
+        )
+
+      return kernel(x)
 
     x = jnp.arange(16 * 128, dtype=jnp.int32).reshape((16, 128))
     y = f(x)
     np.testing.assert_array_equal(y, x)
-    self.assertFalse(mosaic_interpret.races.races_found)
 
   def test_grid_names(self):
     def kernel(x, y):
@@ -1083,15 +1155,13 @@ class InterpretTest(jtu.JaxTestCase):
     @jax.jit
     def f(x):
       return pl.pallas_call(
-        kernel,
-        grid_spec=pl.GridSpec(
-            grid=(('foo', 2), ('bar', 4)),
-            in_specs=[pl.BlockSpec((8, 128), lambda i, j: (i, j))],
-            out_specs=pl.BlockSpec((8, 128), lambda i, j: (i, j)),
-        ),
-        out_shape=jax.ShapeDtypeStruct((2 * 8, 4 * 128), jnp.float32),
-        interpret=pltpu.InterpretParams(),
-    )(x)
+          kernel,
+          grid=(('foo', 2), ('bar', 4)),
+          in_specs=[pl.BlockSpec((8, 128), lambda i, j: (i, j))],
+          out_specs=pl.BlockSpec((8, 128), lambda i, j: (i, j)),
+          out_shape=jax.ShapeDtypeStruct((2 * 8, 4 * 128), jnp.float32),
+          interpret=pltpu.InterpretParams(),
+      )(x)
 
     x = jnp.zeros((2 * 8, 4 * 128), dtype=jnp.float32)
     y = f(x)
@@ -1103,59 +1173,51 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.product(
       slow_core=[0, 1],
       dma_execution_mode=['eager', 'on_wait'],
-      hbm_memory_space=[pltpu.HBM, pl.ANY],
   )
-  def test_allocate_shared_buffer_in_core_map_with_race(
-      self, slow_core, dma_execution_mode, hbm_memory_space
+  def test_megacore_kernel_with_hbm_out_with_race(
+      self, slow_core, dma_execution_mode
   ):
     mesh = pltpu.TensorCoreMesh(axis_name='x', num_cores=2)
 
     @jax.jit
     def f(x, y):
-      z = jnp.zeros_like(x)
-      o = jnp.zeros((y.shape[0], y.shape[0]), dtype=y.dtype)
-
-      def inner(refs):
+      @pl.kernel(
+          out_type=(
+              x,
+              jax.ShapeDtypeStruct((y.shape[0], y.shape[0]), dtype=y.dtype),
+          ),
+          mesh=mesh,
+          interpret=pltpu.InterpretParams(
+              detect_races=True,
+              dma_execution_mode=dma_execution_mode,
+              on_race='warn',
+          ),
+      )
+      def kernel(x_ref, y_ref, z_ref, o_ref):
         """Copies `x_ref` to `z_ref` and computes `y_ref @ y_ref^t` into `o_ref`."""
-        x_ref, y_ref, z_ref, o_ref = refs
-        @pl.core_map(
-            mesh,
-            interpret=pltpu.InterpretParams(
-                detect_races=True,
-                allow_hbm_allocation_in_run_scoped=True,
-                dma_execution_mode=dma_execution_mode,
-            ),
+        # The slow core performs an expensive matrix multiplication, and then
+        # copies from `x_ref` to the shared HBM output `z_ref` through a
+        # per-core VMEM buffer. The other core (the fast core) proceeds directly
+        # to copying from `x_ref` to `z_ref` without synchronizing, causing a
+        # write-write race on the shared HBM output `z_ref`.
+        def body(x_vmem_ref, vmem_ref_0, vmem_ref_1):
+          @pl.when(jax.lax.axis_index('x') == slow_core)
+          def _():
+            pltpu.sync_copy(y_ref, vmem_ref_0)
+            vmem_ref_1[...] = vmem_ref_0[...] @ jnp.transpose(vmem_ref_0[...])
+            pltpu.sync_copy(vmem_ref_1, o_ref)
+
+          pltpu.sync_copy(x_ref, x_vmem_ref)
+          pltpu.sync_copy(x_vmem_ref, z_ref)
+
+        pl.run_scoped(
+            body,
+            pltpu.VMEM(x.shape, x.dtype),
+            pltpu.VMEM(y.shape, dtype=y.dtype),
+            pltpu.VMEM((y.shape[0], y.shape[0]), dtype=y.dtype),
         )
-        def _():
-          # The slow core performs an expensive matrix multiplication, and then
-          # copies from `x_ref` to `z_ref`, going through an HBM buffer that is
-          # shared between the two cores. The other core, aka. the fast core,
-          # proceeds directly to copying from `x_ref` to `z_ref`, going through
-          # the same shared HBM buffer. If the shared buffer were, incorrectly,
-          # deallocated by the fast core (once it is done copying from `x_ref`
-          # to `z_ref`) and then reallocated by the slow core (before it starts
-          # copying from `x_ref` to `z_ref`), we would not see any attempts of
-          # accessing unallocated memory. However, we would also not detect any
-          # races since the cores would operate on separate buffers.
-          def body(x_hbm_ref, vmem_ref_0, vmem_ref_1):
-            @pl.when(jax.lax.axis_index('x') == slow_core)
-            def _():
-              pltpu.sync_copy(y_ref, vmem_ref_0)
-              vmem_ref_1[...] = vmem_ref_0[...] @ jnp.transpose(vmem_ref_0[...])
-              pltpu.sync_copy(vmem_ref_1, o_ref)
 
-            pltpu.sync_copy(x_ref, x_hbm_ref)
-            pltpu.sync_copy(x_hbm_ref, z_ref)
-
-          pl.run_scoped(
-              body,
-              hbm_memory_space(x.shape, x.dtype),
-              pltpu.VMEM(y.shape, dtype=y.dtype),
-              pltpu.VMEM((y.shape[0], y.shape[0]), dtype=y.dtype),
-          )
-
-      _, _, z, o = pl.run_state(inner)((x, y, z, o))
-      return z, o
+      return kernel(x, y)
 
     x = jnp.arange(16 * 128, dtype=jnp.int32).reshape((16, 128))
     y = jax.random.randint(
@@ -1163,7 +1225,7 @@ class InterpretTest(jtu.JaxTestCase):
     )
     _, o = f(x, y)
     # We do not assert that the first result of `f` must be equal to `x`. This
-    # is because of the copying from `x` to the first result of `f` is racy, and
+    # is because the copying from `x` to the first result of `f` is racy, and
     # we should therefore not expect the first result of `f` to have a
     # well-defined value.
     np.testing.assert_array_equal(o, y @ jnp.transpose(y))
@@ -1198,7 +1260,6 @@ class InterpretTest(jtu.JaxTestCase):
       )(x)
 
     y = f(x).block_until_ready()
-    self.assertFalse(mosaic_interpret.races.races_found)
     np.testing.assert_allclose(y, 2.0 * x)
 
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(
@@ -1206,7 +1267,6 @@ class InterpretTest(jtu.JaxTestCase):
         detect_races=True,
     )):
       y = f(x).block_until_ready()
-    self.assertFalse(mosaic_interpret.races.races_found)
     np.testing.assert_allclose(y, 2.0 * x)
     self.assertEqual(trace_count[0], 2)
 
@@ -1214,9 +1274,8 @@ class InterpretTest(jtu.JaxTestCase):
         num_cores_or_threads=2,
         detect_races=True,
     )):
-      y = f(x).block_until_ready()
-    self.assertTrue(mosaic_interpret.races.races_found)
-    np.testing.assert_allclose(y, 2.0 * x)
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'RACE DETECTED'):
+        f(x).block_until_ready()
     self.assertEqual(trace_count[0], 3)
 
   def test_two_cores_along_parallel_dimension_no_race(self):
@@ -1250,7 +1309,6 @@ class InterpretTest(jtu.JaxTestCase):
             dimension_semantics=('parallel',)
         ),
     )(x).block_until_ready()
-    self.assertFalse(mosaic_interpret.races.races_found)
     np.testing.assert_allclose(y, 2.0 * x)
 
   def test_parallel_dimension_and_multiple_cores(self):
@@ -1620,7 +1678,6 @@ class InterpretTest(jtu.JaxTestCase):
         out_specs=pl.BlockSpec(memory_space=None),
         grid=(1,),
         interpret=pltpu.InterpretParams(
-            allow_hbm_allocation_in_run_scoped=True,
             uninitialized_memory='zero',
         ),
     )()
@@ -1681,6 +1738,7 @@ class InterpretTest(jtu.JaxTestCase):
   @parameterized.named_parameters(
       ('in_bounds_int', (5,), (10,), False),
       ('out_of_bounds_int', (10,), (10,), True),
+      ('negative_int', (-1,), (10,), True),
       ('in_bounds_slice_no_step', (slice(0, 10),), (10,), False),
       ('out_of_bounds_slice_no_step', (slice(0, 11),), (10,), True),
       ('in_bounds_slice_with_step', (slice(0, 10, 2),), (10,), False),
@@ -1695,23 +1753,200 @@ class InterpretTest(jtu.JaxTestCase):
         interpret_utils.is_range_out_of_bounds_for_shape(rnge, shape), expected
     )
 
+  def test_clip_range_to_shape_negative_int(self):
+    self.assertIsNone(interpret_utils.clip_range_to_shape((-1,), (10,)))
+
+  def test_clip_range_to_shape_empty_slice(self):
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape(
+            (slice(0, 0, 1), slice(0, 128, 1)), (0, 128)
+        ),
+        (slice(0, 0, 1), slice(0, 128, 1)),
+    )
+    self.assertEqual(
+        interpret_utils.clip_range_to_shape((slice(8, 8, 1),), (8,)),
+        (slice(0, 0, 1),),
+    )
+
+  @parameterized.named_parameters(
+      ('disjoint_adjacent', slice(0, 2), slice(2, 8), False),
+      ('overlapping', slice(0, 3), slice(2, 8), True),
+      ('contained', slice(3, 4), slice(2, 8), True),
+      ('zero_length_at_start_of_other', slice(2, 2), slice(2, 8), False),
+      ('zero_length_inside_other', slice(5, 5), slice(0, 8), False),
+      ('other_zero_length', slice(0, 8), slice(5, 5), False),
+      ('both_zero_length', slice(3, 3), slice(3, 3), False),
+      ('int_inside_slice', 4, slice(2, 8), True),
+      ('int_outside_slice', 1, slice(2, 8), False),
+      ('int_vs_zero_length', 2, slice(2, 2), False),
+      ('full_slice_both', slice(None), slice(None), True),
+      ('full_slice_vs_nonempty', slice(None), slice(2, 8), True),
+      ('full_slice_vs_zero_length', slice(None), slice(2, 2), False),
+      ('full_slice_vs_int', slice(None), 4, True),
+  )
+  def test_slices_overlap(self, s1, s2, expected):
+    self.assertEqual(race_detection_state._slices_overlap(s1, s2), expected)
+    self.assertEqual(race_detection_state._slices_overlap(s2, s1), expected)
+
+  def test_ranges_overlap_ignores_zero_length_dma_rows(self):
+    # Two DMAs into consecutive rows of one buffer, where the first copies zero
+    # rows (a source that sent 0 tokens): these must not be reported as racing.
+    empty_write = (2, slice(2, 2, 1), slice(0, 8, 1), slice(0, 384, 1))
+    next_write = (2, slice(2, 8, 1), slice(0, 8, 1), slice(0, 384, 1))
+    self.assertFalse(
+        race_detection_state._ranges_overlap(empty_write, next_write)
+    )
+    self.assertTrue(
+        race_detection_state._ranges_overlap(
+            (2, slice(1, 3, 1), slice(0, 8, 1), slice(0, 384, 1)), next_write
+        )
+    )
+
+  @parameterized.parameters('eager', 'on_wait')
+  def test_zero_byte_dma_does_not_leak_task_on_reused_semaphore(
+      self, dma_execution_mode
+  ):
+    # Reproduces a bug where an un-cleared 0-byte DMA task on `sem` referencing
+    # a deallocated `run_scoped` buffer gets popped (LIFO) when `real_copy`
+    # later waits on `sem`. Also covers boundary empty slices (start == dim)
+    # and starting a 0-byte DMA without waiting.
+    def kernel(x_ref, o_ref, sem):
+      real_copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      real_copy.start()
+
+      def scoped_fn(tmp_ref):
+        zero_copy = pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(8), jnp.int32(0))],
+            sem,
+        )
+        zero_copy.start()
+        zero_copy.wait()
+        pltpu.make_async_copy(
+            x_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            tmp_ref.at[pl.ds(jnp.int32(0), jnp.int32(0))],
+            sem,
+        ).start()
+
+      pl.run_scoped(scoped_fn, pltpu.VMEM((8, 128), jnp.float32))
+      real_copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    y = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.SemaphoreType.DMA],
+        interpret=pltpu.InterpretParams(
+            dma_execution_mode=dma_execution_mode, detect_races=True
+        ),
+    )(x)
+    np.testing.assert_array_equal(y, x)
+
+  @parameterized.parameters('logical', 'padded')
+  def test_zero_element_base_buffer_dma(self, buffer_bounds):
+    def kernel(x_ref, o_ref, sem):
+      pltpu.sync_copy(x_ref, o_ref)
+      copy = pltpu.make_async_copy(x_ref, o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    @jax.jit
+    def f(x):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((0, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(
+              detect_races=True, buffer_bounds=buffer_bounds
+          ),
+      )(x)
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    if buffer_bounds == 'padded':
+      abstract_mesh = jax.sharding.AbstractMesh(
+          (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+      )
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        compiled = f.lower(x).compile()
+      y = compiled(x)
+    else:
+      y = f(x)
+    self.assertEqual(y.shape, (0, 128))
+
+  def test_zero_element_base_buffer_oob_dynamic_index_raises(self):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(x_ref.at[jnp.int32(0)], o_ref, sem)
+      copy.start()
+      copy.wait()
+
+    x = jnp.zeros((0, 128), dtype=jnp.float32)
+    with self.assertRaisesRegex(Exception, 'Out-of-bounds read'):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
+
+  @parameterized.parameters(
+      ('src_empty', (0, 128), (2, 128), True, 'must match'),
+      ('dst_empty', (2, 128), (0, 128), True, 'must match'),
+      ('negative_size', (-2, 128), (-2, 128), True, 'negative dimensions'),
+      ('negative_vs_empty', (-2, 128), (0, 128), True, 'negative dimensions'),
+      ('two_neg_start', (-2, -4), (-2, -4), True, 'negative dimensions'),
+      ('two_neg_wait', (-2, -4), (-2, -4), False, 'negative dimensions'),
+  )
+  def test_zero_byte_dma_invalid_shape_raises(
+      self, _, src_shape, dst_shape, call_start, expected_regex
+  ):
+    def kernel(x_ref, o_ref, sem):
+      copy = pltpu.make_async_copy(
+          x_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(src_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(src_shape[1])),
+          ],
+          o_ref.at[
+              pl.ds(jnp.int32(2), jnp.int32(dst_shape[0])),
+              pl.ds(jnp.int32(0), jnp.int32(dst_shape[1])),
+          ],
+          sem,
+      )
+      if call_start:
+        copy.start()
+      copy.wait()
+
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+    with self.assertRaisesRegex(Exception, expected_regex):
+      pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+          scratch_shapes=[pltpu.SemaphoreType.DMA],
+          interpret=pltpu.InterpretParams(detect_races=True),
+      )(x).block_until_ready()
+    pltpu.reset_tpu_interpret_mode_state()
+
   @parameterized.named_parameters(
       ('interpret_params', pltpu.InterpretParams()),
       ('interpret_true', True),
   )
   def test_emit_pipeline_in_kernel(self, interpret):
-    if jax.config.jax_enable_x64:
-      self.skipTest(
-          'emit_pipeline has a pre-existing int32/int64 while_loop carry'
-          ' mismatch when x64 is enabled'
-      )
     abstract_mesh = jax.sharding.AbstractMesh(
         (), (),
         abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
     )
     with config.use_emit_pipeline_primitive(True):
       with jax.sharding.use_abstract_mesh(abstract_mesh):
-        def pipeline_body(x_ref, o_ref):
+        def pipeline_body(step, x_ref, o_ref):
+          del step  # Unused.
           o_ref[...] = x_ref[...] + 1.0
 
         @pl.kernel(
@@ -1725,6 +1960,7 @@ class InterpretTest(jtu.JaxTestCase):
               grid=(4,),
               in_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
               out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+              _explicit_indices=True,
           )(x_hbm_ref, o_hbm_ref)
 
         x = jnp.arange(4 * 8 * 128, dtype=jnp.float32).reshape(4 * 8, 128)
@@ -1736,19 +1972,14 @@ class InterpretTest(jtu.JaxTestCase):
       ('interpret_true', True),
   )
   def test_emit_pipeline_in_kernel_with_program_id(self, interpret):
-    if jax.config.jax_enable_x64:
-      self.skipTest(
-          'emit_pipeline has a pre-existing int32/int64 while_loop carry'
-          ' mismatch when x64 is enabled'
-      )
     abstract_mesh = jax.sharding.AbstractMesh(
         (), (),
         abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
     )
     with config.use_emit_pipeline_primitive(True):
       with jax.sharding.use_abstract_mesh(abstract_mesh):
-        def pipeline_body(x_ref, o_ref):
-          i = pl.program_id(0)
+        def pipeline_body(step, x_ref, o_ref):
+          i = step.index[0]
           o_ref[...] = x_ref[...] + i
 
         @pl.kernel(
@@ -1762,6 +1993,7 @@ class InterpretTest(jtu.JaxTestCase):
               grid=(4,),
               in_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
               out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+              _explicit_indices=True,
           )(x_hbm_ref, o_hbm_ref)
 
         x = jnp.zeros((4 * 8, 128), dtype=jnp.int32)
@@ -1776,19 +2008,14 @@ class InterpretTest(jtu.JaxTestCase):
       ('interpret_true', True),
   )
   def test_vmap_emit_pipeline(self, interpret):
-    if jax.config.jax_enable_x64:
-      # TODO(ivyzheng, rdyro): Fix this.
-      self.skipTest(
-          'emit_pipeline has a pre-existing int32/int64 while_loop carry'
-          ' mismatch when x64 is enabled'
-      )
     abstract_mesh = jax.sharding.AbstractMesh(
         (), (),
         abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
     )
     with config.use_emit_pipeline_primitive(True):
       with jax.sharding.use_abstract_mesh(abstract_mesh):
-        def pipeline_body(x_ref, o_ref):
+        def pipeline_body(step, x_ref, o_ref):
+          del step  # Unused.
           o_ref[...] = x_ref[...] + 1.0
 
         @pl.kernel(
@@ -1802,11 +2029,446 @@ class InterpretTest(jtu.JaxTestCase):
               grid=(4,),
               in_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
               out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+              _explicit_indices=True,
           )(x_hbm_ref, o_hbm_ref)
 
         x = jnp.arange(1 * 4 * 8 * 128, dtype=jnp.float32).reshape(1, 4 * 8, 128)
         out = jax.vmap(kernel)(x)
         np.testing.assert_array_equal(out, x + 1)
+
+  @parameterized.product(
+      use_primitive=[False, True],
+      no_pipelining=[False, True],
+  )
+  def test_emit_pipeline_multicore_no_pipelining(
+      self, use_primitive, no_pipelining
+  ):
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (),
+        abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
+    )
+    with config.use_emit_pipeline_primitive(use_primitive):
+      with jax.sharding.use_abstract_mesh(abstract_mesh):
+        def pipeline_body(step, x_ref, o_ref):
+          del step  # Unused.
+          o_ref[...] = x_ref[...] + 1.0
+
+        @pl.kernel(
+            out_type=jax.ShapeDtypeStruct((4 * 8, 128), jnp.float32),
+            mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=2),
+            interpret=pltpu.InterpretParams(),
+        )
+        def kernel(x_hbm_ref, o_hbm_ref):
+          pltpu.emit_pipeline(
+              pipeline_body,
+              grid=(4,),
+              in_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+              out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+              core_axis_name='core',
+              dimension_semantics=(pltpu.PARALLEL,),
+              no_pipelining=no_pipelining,
+              _explicit_indices=True,
+          )(x_hbm_ref, o_hbm_ref)
+
+        x = jnp.arange(4 * 8 * 128, dtype=jnp.float32).reshape(4 * 8, 128)
+        out = kernel(x)
+        np.testing.assert_array_equal(out, x + 1)
+
+  @parameterized.product(
+      use_prim=[False, True],
+      mode=['interpret_true', 'interpret_params', 'tpu_lowering'],
+  )
+  def test_emit_pipeline_explicit_indices_captured_ref_and_outer_program_id(
+      self, use_prim, mode
+  ):
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
+    )
+
+    def kernel(x_hbm, o_hbm, scratch_vmem):
+      c = pl.program_id(0)
+      scratch_vmem[...] = jnp.zeros_like(scratch_vmem)
+
+      def body(step: pltpu.PipelineStep, x_ref, o_ref):
+        # TODO(rdyro): hlo_interpreter (interpret=True) lowers run_scoped_p
+        # outside grid_env, so outer pl.program_id inside run_scoped is tested
+        # under InterpretParams and TPU lowering, while interpret_true exercises
+        # pipeline_body_discharge_rule's consts_should write-back on
+        # scratch_vmem.
+        outer_pid = (
+            jnp.float32(0.0)
+            if mode == 'interpret_true'
+            else pl.program_id(0).astype(jnp.float32)
+        )
+        scratch_vmem[...] = scratch_vmem[...] + x_ref[...]
+        o_ref[...] = (
+            scratch_vmem[...]
+            + step.index[0].astype(jnp.float32)
+            + outer_pid * 100.0
+        )
+
+      pltpu.emit_pipeline(
+          body,
+          grid=(2,),
+          in_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+          out_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+          _explicit_indices=True,
+      )(x_hbm.at[c], o_hbm.at[c])
+
+    x = jnp.ones((2, 16, 128), dtype=jnp.float32)
+    interpret = (
+        True
+        if mode == 'interpret_true'
+        else (pltpu.InterpretParams() if mode == 'interpret_params' else False)
+    )
+    with (
+        config.use_emit_pipeline_primitive(use_prim),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      fn = pl.pallas_call(
+          kernel,
+          grid=(2,),
+          in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          out_shape=jax.ShapeDtypeStruct((2, 16, 128), jnp.float32),
+          scratch_shapes=[pltpu.VMEM((8, 128), jnp.float32)],
+          interpret=interpret,
+      )
+      if mode == 'tpu_lowering':
+        jax.jit(fn).trace(x).lower(lowering_platforms=('tpu',)).compiler_ir()
+      else:
+        out = fn(x)
+        np.testing.assert_allclose(out[0, :8], 1.0)
+        np.testing.assert_allclose(out[0, 8:], 3.0)
+        if mode != 'interpret_true':
+          np.testing.assert_allclose(out[1, :8], 101.0)
+          np.testing.assert_allclose(out[1, 8:], 103.0)
+
+  @parameterized.product(
+      use_prim=[False, True],
+      mode=['interpret_true', 'interpret_params', 'tpu_lowering'],
+  )
+  @jtu.ignore_warning(category=DeprecationWarning)
+  def test_emit_pipeline_dynamic_and_megacore_num_programs(
+      self, use_prim, mode
+  ):
+    if deprecations.is_accelerated('jax-pallas-tpu-emit-pipeline-indices'):
+      self.skipTest('Implicit pipeline indices are disallowed.')
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu'),
+    )
+    interpret = (
+        True
+        if mode == 'interpret_true'
+        else (pltpu.InterpretParams() if mode == 'interpret_params' else False)
+    )
+    with (
+        config.use_emit_pipeline_primitive(use_prim),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      # 1. Dynamic grid num_programs in body
+      def dyn_kernel(n_ref, x_hbm, o_hbm):
+        def body(x_ref, o_ref):
+          nprogs = jnp.asarray(pl.num_programs(0), jnp.float32)
+          o_ref[...] = x_ref[...] + nprogs
+
+        pltpu.emit_pipeline(
+            body,
+            grid=(n_ref[0],),
+            in_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+            out_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+            _explicit_indices=False,
+        )(x_hbm, o_hbm)
+
+      n = jnp.array([2], dtype=jnp.int32)
+      x = jnp.ones((16, 128), dtype=jnp.float32)
+      dyn_fn = pl.pallas_call(
+          dyn_kernel,
+          in_specs=[
+              pl.BlockSpec(memory_space=pltpu.SMEM),
+              pl.BlockSpec(memory_space=pltpu.HBM),
+          ],
+          out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+          out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          interpret=interpret,
+      )
+      if mode == 'tpu_lowering':
+        jax.jit(dyn_fn).trace(n, x).lower(
+            lowering_platforms=('tpu',)
+        ).compiler_ir()
+      else:
+        np.testing.assert_allclose(dyn_fn(n, x), x + 2.0)
+
+      # 2. Megacore partitioned num_programs in body
+      if mode != 'interpret_true':
+        mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=2)
+
+        @pl.kernel(
+            out_type=jax.ShapeDtypeStruct((32, 128), jnp.float32),
+            mesh=mesh,
+            interpret=interpret,
+        )
+        def mega_kernel(x_hbm, o_hbm):
+          def body(x_ref, o_ref):
+            nprogs = jnp.asarray(pl.num_programs(0), jnp.float32)
+            o_ref[...] = x_ref[...] + nprogs
+
+          pltpu.emit_pipeline(
+              body,
+              grid=(4,),
+              in_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+              out_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+              core_axis_name='core',
+              dimension_semantics=(pltpu.PARALLEL,),
+              _explicit_indices=False,
+          )(x_hbm, o_hbm)
+
+        x_mega = jnp.ones((32, 128), dtype=jnp.float32)
+        if mode == 'tpu_lowering':
+          jax.jit(mega_kernel).trace(x_mega).lower(
+              lowering_platforms=('tpu',)
+          ).compiler_ir()
+        else:
+          np.testing.assert_allclose(mega_kernel(x_mega), x_mega + 2.0)
+
+      # 3. Megacore vmap over emit_pipeline: late partitioning partitions the
+      # vmap PARALLEL batch axis (size 2 across 2 cores) rather than the inner
+      # grid axis (size 3).
+      if use_prim and mode != 'interpret_true':
+        mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=2)
+
+        @pl.kernel(
+            out_type=jax.ShapeDtypeStruct((2, 24, 128), jnp.float32),
+            mesh=mesh,
+            interpret=interpret,
+        )
+        def vmap_mega_kernel(x_hbm, o_hbm):
+          core_id = jnp.asarray(jax.lax.axis_index('core'), jnp.float32)
+
+          def body(x_ref, o_ref):
+            nprogs = jnp.asarray(pl.num_programs(0), jnp.float32)
+            o_ref[...] = x_ref[...] + nprogs + 100.0 * core_id
+
+          jax.vmap(
+              pltpu.emit_pipeline(
+                  body,
+                  grid=(3,),
+                  in_specs=(
+                      pl.BlockSpec(
+                          (8, 128), lambda i: (pl.num_programs(0) - 1 - i, 0)
+                      ),
+                  ),
+                  out_specs=(
+                      pl.BlockSpec(
+                          (8, 128), lambda i: (pl.num_programs(0) - 1 - i, 0)
+                      ),
+                  ),
+                  core_axis_name='core',
+                  dimension_semantics=(pltpu.PARALLEL,),
+                  _explicit_indices=False,
+              )
+          )(x_hbm, o_hbm)
+
+        x_vmap = jnp.arange(2 * 24 * 128, dtype=jnp.float32).reshape(
+            (2, 24, 128)
+        )
+        if mode == 'tpu_lowering':
+          jax.jit(vmap_mega_kernel).trace(x_vmap).lower(
+              lowering_platforms=('tpu',)
+          ).compiler_ir()
+        else:
+          expected_vmap = (
+              x_vmap
+              + 3.0
+              + 100.0 * jnp.arange(2, dtype=jnp.float32)[:, None, None]
+          )
+          np.testing.assert_allclose(vmap_mega_kernel(x_vmap), expected_vmap)
+
+      # 4. Calling pl.program_id() inside an emit_pipeline BlockSpec index_map
+      # raises a clear ValueError on the primitive path.
+      if use_prim:
+
+        def bad_kernel(x_hbm, o_hbm):
+          pltpu.emit_pipeline(
+              lambda x_ref, o_ref: None,
+              grid=(2,),
+              in_specs=(
+                  pl.BlockSpec((8, 128), lambda i: (pl.program_id(0), 0)),
+              ),
+              out_specs=(pl.BlockSpec((8, 128), lambda i: (i, 0)),),
+              _explicit_indices=False,
+          )(x_hbm, o_hbm)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r'pl\.program_id\(\) is not supported inside emit_pipeline'
+            r' BlockSpec index_map',
+        ):
+          pl.pallas_call(
+              bad_kernel,
+              in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+              out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+              out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+              interpret=interpret,
+          )(x)
+
+  @parameterized.named_parameters(
+      ('interpret_params', pltpu.InterpretParams()),
+      ('interpret_true', True),
+  )
+  def test_emit_pipeline_index_map_concrete_consts(self, interpret):
+    # BufferedRef.get_dma_slice calls tpu_info.infer_tiling, which requires a
+    # TPU AbstractDevice when running on a CPU test backend.
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (), (), abstract_device=jax.sharding.AbstractDevice('TPU v6e', 1, 'tpu')
+    )
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+
+    def run_kernel(lut):
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+          mesh=mesh,
+          interpret=interpret,
+      )
+      def kernel(x_hbm, o_hbm):
+        pltpu.emit_pipeline(
+            lambda _, a, b: b.__setitem__(..., a[...]),
+            grid=(2,),
+            in_specs=pl.BlockSpec((8, 128), lambda i: (lut[i], 0)),
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            _explicit_indices=True,
+        )(x_hbm, o_hbm)
+
+      return kernel(x)
+
+    with (
+        config.use_emit_pipeline_primitive(True),
+        jax.sharding.use_abstract_mesh(abstract_mesh),
+    ):
+      lut = jnp.array([1, 0], dtype=jnp.int32)
+      if interpret is True:
+        out = run_kernel(jax.new_ref(lut))
+        np.testing.assert_array_equal(out[:8], x[8:])
+        np.testing.assert_array_equal(out[8:], x[:8])
+
+      with self.assertRaisesRegex(
+          ValueError, 'captures non-scalar array constants'
+      ):
+        run_kernel(lut)
+
+  def test_tagged_barrier_semaphore_validation_errors(self):
+    def _run(kernel, compiler_params=None):
+      return pl.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+          compiler_params=compiler_params,
+          interpret=pltpu.InterpretParams(),
+      )()
+
+    def multi_tag_kernel(o_ref):
+      bar_a = pltpu.get_barrier_semaphore('tag_a')
+      bar_b = pltpu.get_barrier_semaphore('tag_b')
+      pl.semaphore_signal(bar_a, 1)
+      pl.semaphore_wait(bar_a, 1)
+      pl.semaphore_signal(bar_b, 1)
+      pl.semaphore_wait(bar_b, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'multiple distinct'):
+      _run(multi_tag_kernel)
+
+    def tagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore('tag_a')
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'Conflicting collective_id'):
+      _run(tagged_kernel, compiler_params=pltpu.CompilerParams(collective_id=0))
+
+    with config.jax_pallas_auto_assign_collective_ids('override'):
+      out = _run(
+          tagged_kernel,
+          compiler_params=pltpu.CompilerParams(collective_id=0),
+      )
+    np.testing.assert_array_equal(out, jnp.zeros((8, 128), jnp.float32))
+
+    def untagged_kernel(o_ref):
+      bar = pltpu.get_barrier_semaphore()
+      pl.semaphore_signal(bar, 1)
+      pl.semaphore_wait(bar, 1)
+      o_ref[...] = jnp.zeros_like(o_ref)
+
+    with self.assertRaisesRegex(ValueError, 'collective_id has to be specified'):
+      _run(untagged_kernel)
+
+  def test_force_tpu_interpret_mode_delayed_lookup(self):
+    def pallas_call_kernel(x_ref, o_ref):
+      o_ref[0] = x_ref[0] + 1.0
+
+    # Construct callables outside force_tpu_interpret_mode so we verify the
+    # context manager is consulted at trace/call time, not construction time.
+    pallas_call_fn = pl.pallas_call(
+        pallas_call_kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    def decorated_kernel_fn(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    def partial_copy_kernel(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[0:1], o_ref.at[0:1])
+
+    direct_kernel_fn = pl.kernel(
+        partial_copy_kernel,
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=mesh,
+    )
+    mpmd_fn = mpmd.mpmd_map(
+        [(mesh, partial_copy_kernel)],
+        out_types=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )
+
+    x = jnp.ones((8, 128), jnp.float32)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='zero')
+    ):
+      y_pallas_zero = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_zero = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_zero = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_zero = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_zero[0], x[0] + 1.0)
+    np.testing.assert_allclose(y_pallas_zero[1:], 0.0)
+    for y_zero in (y_dec_zero, y_dir_zero, y_mpmd_zero):
+      np.testing.assert_allclose(y_zero[0], x[0])
+      np.testing.assert_allclose(y_zero[1:], 0.0)
+
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(uninitialized_memory='nan')
+    ):
+      y_pallas_nan = jax.jit(pallas_call_fn)(x).block_until_ready()
+      y_dec_nan = jax.jit(decorated_kernel_fn)(x).block_until_ready()
+      y_dir_nan = jax.jit(direct_kernel_fn)(x).block_until_ready()
+      y_mpmd_nan = jax.jit(mpmd_fn)(x).block_until_ready()
+
+    np.testing.assert_allclose(y_pallas_nan[0], x[0] + 1.0)
+    self.assertTrue(np.all(np.isnan(y_pallas_nan[1:])))
+    for y_nan in (y_dec_nan, y_dir_nan, y_mpmd_nan):
+      np.testing.assert_allclose(y_nan[0], x[0])
+      self.assertTrue(np.all(np.isnan(y_nan[1:])))
 
 
 if __name__ == '__main__':

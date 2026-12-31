@@ -62,6 +62,7 @@ limitations under the License.
 #include "jaxlib/py_executable.h"
 #include "jaxlib/py_host_callback.h"
 #include "jaxlib/py_memory_space.h"
+#include "jaxlib/py_relocatable.h"
 #include "jaxlib/py_user_context.h"
 #include "jaxlib/python_ref_manager.h"
 #include "jaxlib/traceback.h"
@@ -71,9 +72,9 @@ limitations under the License.
 #include "xla/pjrt/exceptions.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
+#include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/attribute_map.h"
@@ -94,7 +95,9 @@ limitations under the License.
 #include "xla/python/nb_numpy.h"
 #include "xla/python/pjrt_ifrt/pjrt_array.h"
 #include "xla/python/pjrt_ifrt/pjrt_client.h"
+#include "xla/python/pjrt_ifrt/pjrt_compiler.h"
 #include "xla/python/pjrt_ifrt/pjrt_host_callback.h"
+#include "xla/python/pjrt_ifrt/pjrt_topology.h"
 #include "xla/python/pjrt_ifrt/xla_compiler.h"
 #include "xla/python/types.h"
 #include "xla/python/version.h"
@@ -479,6 +482,158 @@ absl::StatusOr<nb_class_ptr<PyExecutable>> PyClient::Compile(
                              std::move(options), ifrt::DeviceListRef());
 }
 
+namespace {
+
+absl::Status ValidateTopologyForClient(const PyClient& client,
+                                       const xla::ifrt::Topology& topology) {
+  if (topology.platform_id() != client.ifrt_client()->platform_id()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Topology platform (", topology.platform_name(),
+                     ") does not match client platform (",
+                     client.raw_platform_name(), ")."));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateRelocatableClient(const PyClient& linking_client,
+                                       const PyRelocatable& relocatable,
+                                       std::string_view role) {
+  if (relocatable.client().get() != &linking_client) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        role, " relocatable '", relocatable.name(),
+        "' came from a different runtime (",
+        relocatable.client()->runtime_type(), ", ",
+        relocatable.client()->raw_platform_name(),
+        ") than the linking runtime (", linking_client.runtime_type(), ", ",
+        linking_client.raw_platform_name(), ")."));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<nb_class_ptr<PyRelocatable>> CompileToRelocatableOnTopology(
+    nb_class_ptr<PyClient> client, mlir::ModuleOp module,
+    const xla::ifrt::Topology& topology, std::string_view name,
+    bool is_entrypoint, xla::CompileOptions options,
+    ifrt::DeviceListRef devices) {
+  ABSL_RETURN_IF_ERROR(ValidateTopologyForClient(*client, topology));
+  auto* ifrt_pjrt_compiler = xla::ifrt::dyn_cast_or_null<ifrt::PjRtCompiler>(
+      client->ifrt_client()->GetDefaultCompiler());
+  if (ifrt_pjrt_compiler == nullptr) {
+    return absl::UnimplementedError(
+        "CompileToRelocatable requires a PjRt-backed IFRT compiler.");
+  }
+  mlir::OwningOpRef<mlir::ModuleOp> clone(module.clone());
+  options.allow_in_place_mlir_modification = true;
+  auto xla_options = std::make_unique<ifrt::XlaCompileOptions>(
+      std::move(options), std::move(devices));
+  std::unique_ptr<xla::PjRtRelocatable> relocatable;
+  {
+    nb::gil_scoped_release gil_release;
+    ABSL_ASSIGN_OR_RETURN(
+        relocatable,
+        ifrt_pjrt_compiler->CompileToRelocatable(
+            std::make_unique<xla::ifrt::HloProgram>(std::move(clone)), topology,
+            std::move(xla_options), name, is_entrypoint));
+  }
+  return make_nb_class<PyRelocatable>(
+      std::move(client),
+      std::shared_ptr<const xla::PjRtRelocatable>(std::move(relocatable)));
+}
+
+absl::StatusOr<nb_class_ptr<PyExecutable>> LinkRelocatablesWithTopology(
+    nb_class_ptr<PyClient> client, nb_class_ptr<PyRelocatable> entrypoint,
+    absl::Span<const nb_class_ptr<PyRelocatable>> dependencies,
+    const xla::ifrt::Topology& topology, xla::CompileOptions options,
+    ifrt::DeviceListRef devices) {
+  ABSL_RETURN_IF_ERROR(ValidateTopologyForClient(*client, topology));
+  if (entrypoint.get() == nullptr) {
+    return absl::InvalidArgumentError(
+        "LinkRelocatables requires a non-null entrypoint relocatable.");
+  }
+  ABSL_RETURN_IF_ERROR(
+      ValidateRelocatableClient(*client, *entrypoint, "Entrypoint"));
+  std::vector<std::shared_ptr<const xla::PjRtRelocatable>>
+      dependent_relocatables;
+  dependent_relocatables.reserve(dependencies.size());
+  for (const auto& dependency : dependencies) {
+    if (dependency.get() == nullptr) {
+      return absl::InvalidArgumentError(
+          "LinkRelocatables requires non-null dependent relocatables.");
+    }
+    ABSL_RETURN_IF_ERROR(
+        ValidateRelocatableClient(*client, *dependency, "Dependent"));
+    dependent_relocatables.push_back(dependency->relocatable());
+  }
+
+  auto xla_options = std::make_unique<ifrt::XlaCompileOptions>(
+      std::move(options), std::move(devices),
+      /*loaded_host_callbacks=*/
+      std::vector<tsl::RCReference<ifrt::LoadedHostCallback>>{},
+      entrypoint->relocatable(), std::move(dependent_relocatables));
+  ifrt::ExecutableRef ifrt_executable;
+  {
+    nb::gil_scoped_release gil_release;
+    ABSL_ASSIGN_OR_RETURN(
+        ifrt_executable,
+        client->ifrt_client()
+            ->GetDefaultCompiler()
+            ->Compile(/*program=*/nullptr, topology, std::move(xla_options))
+            .Await());
+  }
+  return make_nb_class<PyExecutable>(std::move(ifrt_executable));
+}
+
+}  // namespace
+
+absl::StatusOr<nb_class_ptr<PyRelocatable>> PyClient::CompileToRelocatable(
+    nb_class_ptr<PyClient> client, mlir::ModuleOp module,
+    ifrt::DeviceListRef executable_devices, std::string_view name,
+    bool is_entrypoint, xla::CompileOptions options) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto topology,
+      client->ifrt_client()->GetTopologyForDevices(executable_devices));
+  return CompileToRelocatableOnTopology(std::move(client), module, *topology,
+                                        name, is_entrypoint, std::move(options),
+                                        std::move(executable_devices));
+}
+
+absl::StatusOr<nb_class_ptr<PyRelocatable>> PyClient::CompileToRelocatable(
+    nb_class_ptr<PyClient> client, mlir::ModuleOp module,
+    std::shared_ptr<xla::ifrt::Topology> topology, std::string_view name,
+    bool is_entrypoint, xla::CompileOptions options) {
+  if (topology == nullptr) {
+    return absl::InvalidArgumentError("Topology must not be null.");
+  }
+  return CompileToRelocatableOnTopology(std::move(client), module, *topology,
+                                        name, is_entrypoint, std::move(options),
+                                        ifrt::DeviceListRef());
+}
+
+absl::StatusOr<nb_class_ptr<PyExecutable>> PyClient::LinkRelocatables(
+    nb_class_ptr<PyClient> client, nb_class_ptr<PyRelocatable> entrypoint,
+    absl::Span<const nb_class_ptr<PyRelocatable>> dependencies,
+    ifrt::DeviceListRef executable_devices, xla::CompileOptions options) {
+  ABSL_ASSIGN_OR_RETURN(
+      auto topology,
+      client->ifrt_client()->GetTopologyForDevices(executable_devices));
+  return LinkRelocatablesWithTopology(
+      std::move(client), std::move(entrypoint), dependencies, *topology,
+      std::move(options), std::move(executable_devices));
+}
+
+absl::StatusOr<nb_class_ptr<PyExecutable>> PyClient::LinkRelocatables(
+    nb_class_ptr<PyClient> client, nb_class_ptr<PyRelocatable> entrypoint,
+    absl::Span<const nb_class_ptr<PyRelocatable>> dependencies,
+    std::shared_ptr<xla::ifrt::Topology> topology,
+    xla::CompileOptions options) {
+  if (topology == nullptr) {
+    return absl::InvalidArgumentError("Topology must not be null.");
+  }
+  return LinkRelocatablesWithTopology(
+      std::move(client), std::move(entrypoint), dependencies, *topology,
+      std::move(options), ifrt::DeviceListRef());
+}
+
 /* static */ absl::StatusOr<nb_class_ptr<PyLoadedExecutable>>
 PyClient::CompileAndLoad(nb_class_ptr<PyClient> client, mlir::ModuleOp module,
                          ifrt::DeviceListRef executable_devices,
@@ -770,7 +925,7 @@ absl::StatusOr<nb::object> PyClient::CreateHloOutputCallback(
           absl::Span<std::shared_ptr<const xla::Literal> const> literals) {
         nb::gil_scoped_acquire acquire;
         nb::callable callable = nb::borrow<nb::callable>(callable_ref);
-        nb::list py_list = nb::steal<nb::list>(PyList_New(literals.size()));
+        nb::list_builder py_list(literals.size());
         for (size_t i = 0; i < literals.size(); ++i) {
           if (literals[i] != nullptr) {
             absl::StatusOr<nb::object> nbobj = xla::LiteralToPython(
@@ -779,12 +934,12 @@ absl::StatusOr<nb::object> PyClient::CreateHloOutputCallback(
               LOG(ERROR) << "LiteralToPython failed: " << nbobj.status();
               return;
             }
-            py_list[i] = std::move(*nbobj);
+            py_list.put(std::move(*nbobj));
           } else {
-            py_list[i] = nb::none();
+            py_list.put(nb::none());
           }
         }
-        callable(replica_id, partition_id, py_list);
+        callable(replica_id, partition_id, py_list.commit());
       };
   tsl::RCReference<ifrt::PjRtHloOutputLoadedHostCallback> loaded_host_callback =
       tsl::MakeRef<ifrt::PjRtHloOutputLoadedHostCallback>(ifrt_client(),
@@ -811,6 +966,9 @@ absl::StatusOr<nb::object> PyClient::CreateHloOutputCallback(
 }
 
 /* static */ int PyClient::tp_clear(PyObject* self) {
+  if (!nb::inst_ready(self)) {
+    return 0;
+  }
   PyClient* c = nb::inst_ptr<PyClient>(self);
   absl::flat_hash_map<ifrt::Device*, nb_class_ptr<PyDevice>> devices;
   std::swap(devices, c->devices_);
@@ -927,6 +1085,129 @@ PyType_Slot PyClient::slots_[] = {
               ") -> Executable"
               // clang-format on
               ))
+      .def(
+          "compile_to_relocatable",
+          [](nb_class_ptr<PyClient> client, PyModule& mlir_module,
+             PyDeviceList& py_executable_devices, std::string_view name,
+             bool is_entrypoint, xla::CompileOptions options) {
+            ifrt::DeviceListRef executable_devices =
+                xla::ValueOrThrow(py_executable_devices.ifrt_device_list());
+            return xla::ValueOrThrow(PyClient::CompileToRelocatable(
+                std::move(client), unwrap(mlir_module.get()),
+                std::move(executable_devices), name, is_entrypoint,
+                std::move(options)));
+          },
+          nb::arg("computation"), nb::arg("executable_devices"),
+          nb::arg("name"), nb::arg("is_entrypoint"),
+          nb::arg("compile_options") = xla::CompileOptions(),
+          nb::sig(
+              // clang-format off
+              "def compile_to_relocatable("
+              "self, "
+              "computation: object, "
+              "executable_devices: DeviceList, "
+              "name: str, "
+              "is_entrypoint: bool, "
+              "compile_options: CompileOptions = ..."
+              ") -> Relocatable"
+              // clang-format on
+              ),
+          "Compiles a module to a relocatable.\n\n"
+          "Relocatables may be called by other relocatables with a\n"
+          "relocatable_call custom call HLO. Relocatables that reference one\n"
+          "another may be linked together with link_relocatables.\n"
+          "Set is_entrypoint to true if this relocatable will be the\n"
+          "entrypoint in the executable.")
+      .def(
+          "compile_to_relocatable",
+          [](nb_class_ptr<PyClient> client, PyModule& mlir_module,
+             std::shared_ptr<xla::ifrt::Topology> topology,
+             std::string_view name, bool is_entrypoint,
+             xla::CompileOptions options) {
+            return xla::ValueOrThrow(PyClient::CompileToRelocatable(
+                std::move(client), unwrap(mlir_module.get()),
+                std::move(topology), name, is_entrypoint, std::move(options)));
+          },
+          nb::arg("computation"), nb::arg("topology"), nb::arg("name"),
+          nb::arg("is_entrypoint"),
+          nb::arg("compile_options") = xla::CompileOptions(),
+          nb::sig(
+              // clang-format off
+              "def compile_to_relocatable("
+              "self, "
+              "computation: object, "
+              "topology: DeviceTopology, "
+              "name: str, "
+              "is_entrypoint: bool, "
+              "compile_options: CompileOptions = ..."
+              ") -> Relocatable"
+              // clang-format on
+              ),
+          "Compiles a module to a relocatable.\n\n"
+          "Relocatables may be called by other relocatables with a\n"
+          "relocatable_call custom call HLO. Relocatables that reference one\n"
+          "another may be linked together with link_relocatables.\n"
+          "Set is_entrypoint to true if this relocatable will be the\n"
+          "entrypoint in the executable.")
+      .def(
+          "link_relocatables",
+          [](nb_class_ptr<PyClient> client,
+             nb_class_ptr<PyRelocatable> entrypoint,
+             std::vector<nb_class_ptr<PyRelocatable>> dependencies,
+             PyDeviceList& py_executable_devices, xla::CompileOptions options) {
+            ifrt::DeviceListRef executable_devices =
+                xla::ValueOrThrow(py_executable_devices.ifrt_device_list());
+            return xla::ValueOrThrow(PyClient::LinkRelocatables(
+                std::move(client), std::move(entrypoint), dependencies,
+                std::move(executable_devices), std::move(options)));
+          },
+          nb::arg("entrypoint"), nb::arg("dependencies"),
+          nb::arg("executable_devices"),
+          nb::arg("compile_options") = xla::CompileOptions(),
+          nb::sig(
+              // clang-format off
+              "def link_relocatables("
+              "self, "
+              "entrypoint: Relocatable, "
+              "dependencies: Sequence[Relocatable], "
+              "executable_devices: DeviceList, "
+              "compile_options: CompileOptions = ..."
+              ") -> Executable"
+              // clang-format on
+              ),
+          "Links together relocatables into an executable.\n\n"
+          "The entrypoint relocatable must have been compiled with\n"
+          "is_entrypoint set to True, while dependencies must have\n"
+          "had is_entrypoint set to False at compile time.\n")
+      .def(
+          "link_relocatables",
+          [](nb_class_ptr<PyClient> client,
+             nb_class_ptr<PyRelocatable> entrypoint,
+             std::vector<nb_class_ptr<PyRelocatable>> dependencies,
+             std::shared_ptr<xla::ifrt::Topology> topology,
+             xla::CompileOptions options) {
+            return xla::ValueOrThrow(PyClient::LinkRelocatables(
+                std::move(client), std::move(entrypoint), dependencies,
+                std::move(topology), std::move(options)));
+          },
+          nb::arg("entrypoint"), nb::arg("dependencies"), nb::arg("topology"),
+          nb::arg("compile_options") = xla::CompileOptions(),
+          nb::sig(
+              // clang-format off
+              "def link_relocatables("
+              "self, "
+              "entrypoint: Relocatable, "
+              "dependencies: Sequence[Relocatable], "
+              "topology: DeviceTopology, "
+              "compile_options: CompileOptions = ..."
+              ") -> Executable"
+              // clang-format on
+              ),
+          "Links together relocatables into an executable.\n\n"
+          "The entrypoint relocatable must have been compiled with\n"
+          "is_entrypoint set to True, while dependencies must have\n"
+          "had is_entrypoint set to False at compile time.\n")
+
       .def(
           "compile_and_load",
           [](nb_class_ptr<PyClient> client, PyModule& mlir_module,

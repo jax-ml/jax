@@ -43,6 +43,7 @@ from jax._src.interpreters import ad
 from jax._src.interpreters import batching
 from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
+from jax._src.interpreters import pxla
 from jax._src.interpreters import remat
 from jax._src.lax import lax
 from jax._src.traceback_util import api_boundary
@@ -118,6 +119,7 @@ def switch(index, branches: Sequence[Callable], *operands: Any,
   if index_dtype.kind not in 'iu':
     raise TypeError(
         f"Index type must be an integer, got {index} as {index_dtype}")
+  _check_index_not_unreduced('switch', index)
 
   branches = tuple(branches)
 
@@ -258,6 +260,7 @@ def cond(pred, true_fun: Callable, false_fun: Callable, *operands,
   except TypeError as err:
     msg = ("Pred type must be either boolean or number, got {}.")
     raise TypeError(msg.format(pred)) from err
+  _check_index_not_unreduced('cond', pred)
 
   if pred_dtype.kind != 'b':
     if pred_dtype.kind in 'iuf':
@@ -346,15 +349,15 @@ def _check_branch_outputs(
     paths, _ = unzip2(leaves_and_paths)
     component = lambda p: f' at path {keystr(p)}' if p else ''
 
-  if out_avals1.tree != out_avals2.tree:
+  # Trees that differ only in aux data (e.g. computed from the leaves) have the
+  # same structure, so don't raise here and still compare the types below.
+  if out_avals1.tree != out_avals2.tree and (errs := list(
+      equality_errors_pytreedef(out_avals1.tree, out_avals2.tree))):
     diffs = [f'{name1} output{component(p)} is a {thing1} but '
              f'{name2} output{component(p)} is a {thing2}, so {expl}'
-             for p, thing1, thing2, expl
-             in equality_errors_pytreedef(out_avals1.tree, out_avals2.tree)]
+             for p, thing1, thing2, expl in errs]
 
-    if len(diffs) == 0:
-      return  # the trees may have different aux data, but structures are same
-    elif len(diffs) == 1:
+    if len(diffs) == 1:
       differences = f'{diffs[0]}.\n'
     else:
       differences = ('\n'.join(f'  * {d};\n' for d in diffs[:-1])
@@ -383,16 +386,17 @@ def _check_branch_outputs(
                      + f'\n  * {diffs[-1]}.\n')
 
     # TODO(rdyro): extend this to also cover reduced and unreduced.
-    pvary_applications = [
-        f"applying `jax.lax.pcast(..., "
-        f"{tuple(a1.mat.varying - a2.mat.varying)}, to='varying')` to the"
-        f" output of {n}{component(p)}"
-        for p, aval1, aval2 in zip(paths, out_avals1, out_avals2)
-        for n, a1, a2 in [(name1, aval2, aval1), (name2, aval1, aval2)]
-        if not core.typematch(a1, a2) and
-        isinstance(a1, core.ShapedArray) and isinstance(a2, core.ShapedArray)
-        and a1.mat.varying != a2.mat.varying
-        and a2.mat.varying - a1.mat.varying]
+    pvary_applications = []
+    for p, out1, out2 in zip(paths, out_avals1, out_avals2):
+      if not (isinstance(out1, core.ShapedArray) and
+              isinstance(out2, core.ShapedArray)):
+        continue
+      union = out1.mat.varying | out2.mat.varying
+      for name, out in [(name1, out1), (name2, out2)]:
+        if missing := union - out.mat.varying:
+          pvary_applications.append(
+              f"applying `jax.lax.pcast(..., {tuple(missing)}, "
+              f"to='varying')` to the output of {name}{component(p)}")
 
     if not pvary_applications:
       pvary_msg = ''
@@ -427,6 +431,14 @@ def _join_cond_effects(branches: Sequence[core.Jaxpr]) -> effects.Effects:
         eff = eff.replace(eff.input + 1)
       joined_effects.add(eff)
   return joined_effects
+
+def _check_index_not_unreduced(api_name, index):
+  # Each device would pick a branch from its partial sum, not the logical value.
+  idx_aval = core.typeof(index)
+  if core.getu(idx_aval, None)[0]:
+    raise core.ShardingTypeError(
+        f'{api_name} index/predicate cannot be unreduced. Got'
+        f' {idx_aval.str_short()}')
 
 def _cond_abstract_eval(*avals: core.AbstractValue,
                         branches: Sequence[core.Jaxpr], **_):
@@ -527,30 +539,36 @@ def _cond_batching_rule(axis_data, args, dims, *, branches, **params):
 def _cond_linearize(is_vjp, nzs, *primals_in, branches, **params):
   idx_nz, *nzs = nzs
   assert not idx_nz
-  nzs_out = [ad.linearize_jaxpr(jaxpr, nzs, allow_fwds=False, is_vjp=is_vjp)[2]
+  nzs_out = [ad.linearize_jaxpr(jaxpr, nzs, is_vjp=is_vjp)[2]
              for jaxpr in branches]
   nzs_out = map(any, zip(*nzs_out))
   fwd_jaxprs, tangent_jaxprs, branch_ures_avals, branch_sres_avals = [], [], [], []
+  branch_in_fwd_res = []
   for jaxpr in branches:
-    fwd_jaxpr, fwd_out_tree, _, _, tangent_jaxpr = \
-        ad.linearize_jaxpr(jaxpr, nzs, instantiate=nzs_out, allow_fwds=False, is_vjp=is_vjp)
+    fwd_jaxpr, fwd_out_tree, _, in_fwd_res, tangent_jaxpr = \
+        ad.linearize_jaxpr(jaxpr, nzs, instantiate=nzs_out, is_vjp=is_vjp)
     _, ures_avals, sres_avals = fwd_out_tree.unpack()
     fwd_jaxprs.append(fwd_jaxpr)
     tangent_jaxprs.append(tangent_jaxpr)
     branch_ures_avals.append(ures_avals.unflatten())
     branch_sres_avals.append(sres_avals)
+    branch_in_fwd_res.append(in_fwd_res)
   branch_sres_avals = ft.pack(tuple(branch_sres_avals))
 
   merged_ures_avals, ures_aval_indices = _merge_branch_residuals(branch_ures_avals)
   fwd_jaxprs = _join_cond_outputs(
       fwd_jaxprs, merged_ures_avals, ures_aval_indices, branch_sres_avals, len(nzs_out))
+  fwd_vals, tangent_ures_indices = _join_cond_fwd_res(
+      branches, branch_in_fwd_res, ures_aval_indices, len(merged_ures_avals), primals_in[1:])
+  all_ures_avals = [*merged_ures_avals, *map(typeof, fwd_vals)]
   tangent_jaxprs = _join_cond_pe_staged_jaxpr_inputs(
-      tangent_jaxprs, merged_ures_avals, ures_aval_indices, branch_sres_avals, sum(nzs))
+      tangent_jaxprs, all_ures_avals, tangent_ures_indices, branch_sres_avals, sum(nzs))
   tangent_avals_out = [a.to_tangent_aval() for a in jaxpr.out_avals]
 
   primals_res_out = cond_p.bind(*primals_in, branches=(*fwd_jaxprs,), **params)
   primals, res = split_list(primals_res_out, [len(nzs_out)])
   ures, sres_flat = split_list_checked(res, [len(merged_ures_avals), len(branch_sres_avals)])
+  ures = [*ures, *fwd_vals]
 
   def tangent_fun(res, sres, *tangents_in):
     if sres is None:
@@ -560,8 +578,9 @@ def _cond_linearize(is_vjp, nzs, *primals_in, branches, **params):
       idx = sres.index
       sres_flat = tree_leaves(sres.branches)
     nz_tangents_in = [t for t in tangents_in if not isinstance(t, ad.Zero)]
-    nz_tangents_out = cond_p.bind(idx, *res, *nz_tangents_in, *sres_flat,
-                                  branches=(*tangent_jaxprs,), **params)
+    prim = ad.vjp_node(cond_p) if is_vjp else cond_p
+    nz_tangents_out = prim.bind(idx, *res, *nz_tangents_in, *sres_flat,
+                                branches=(*tangent_jaxprs,), **params)
     nz_tangents_out_ = iter(nz_tangents_out)
     tangents_out = [next(nz_tangents_out_) if nz else ad.Zero(aval)
                    for (aval, nz) in zip(tangent_avals_out, nzs_out)]
@@ -617,18 +636,20 @@ def _cond_partial_eval(trace, *tracers, branches, **params):
 
   branches_out_uks = []
   for branch_jaxpr in branches:
-    _, _, out_uks, _ = pe.partial_eval_jaxpr_nounits(
+    _, _, out_uks, _, _ = pe.partial_eval_jaxpr_nounits_fwd(
         branch_jaxpr, ops_uk, instantiate=False)
     branches_out_uks.append(out_uks)
   out_uks = [any(uks) for uks in zip(*branches_out_uks)]
 
   branches_known, branches_unknown, branch_res_avals = [], [], []
+  branch_in_fwd_res = []
   for branch_jaxpr in branches:
-    branch_jaxpr_known, branch_jaxpr_unknown, _, res_avals = \
-        pe.partial_eval_jaxpr_nounits(branch_jaxpr, ops_uk, instantiate=out_uks)
+    branch_jaxpr_known, branch_jaxpr_unknown, _, res_avals, in_fwd_res = \
+        pe.partial_eval_jaxpr_nounits_fwd(branch_jaxpr, ops_uk, instantiate=out_uks)
     branches_known.append(branch_jaxpr_known)
     branches_unknown.append(branch_jaxpr_unknown)
     branch_res_avals.append(res_avals)
+    branch_in_fwd_res.append(in_fwd_res)
 
   all_res_avals, res_avals_per_branch = _merge_branch_residuals(branch_res_avals)
   num_res = len(all_res_avals)
@@ -637,15 +658,19 @@ def _cond_partial_eval(trace, *tracers, branches, **params):
   dummy = ft.flatten([[]] * len(branches_known))
   branches_known = _join_cond_outputs(
       branches_known, all_res_avals, res_avals_per_branch, dummy, num_known_outs)
+  in_consts = [t.pval.get_known() for t in tracers if t.pval.is_known()]
+  fwd_vals, unknown_res_indices = _join_cond_fwd_res(
+      branches, branch_in_fwd_res, res_avals_per_branch, num_res, in_consts[1:])
+  all_unknown_res_avals = [*all_res_avals, *map(typeof, fwd_vals)]
   branches_unknown = _join_cond_pe_staged_jaxpr_inputs(
-      branches_unknown, all_res_avals, res_avals_per_branch, dummy, sum(ops_uk))
+      branches_unknown, all_unknown_res_avals, unknown_res_indices, dummy, sum(ops_uk))
   assert all(all(map(core.typematch, j.out_avals, branches_known[0].out_avals))
              for j in branches_known[1:])
 
-  in_consts = [t.pval.get_known() for t in tracers if t.pval.is_known()]
   out_consts_res = cond_p.bind(*in_consts, branches=(*branches_known,),
                                **params)
   out_consts, res = split_list(out_consts_res, [len(out_consts_res) - num_res])
+  res = [*res, *fwd_vals]
 
   idx_tracer = trace.instantiate_const(tracers[0])
   ops_tracers = [trace.instantiate_const(t)
@@ -694,12 +719,23 @@ def _cond_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   branches_known_ : list[core.Jaxpr] = []
   branches_staged_: list[core.Jaxpr] = []
   branch_res_avals: list[list[core.AbstractValue]] = []
+  num_known_outs = len(unks_out) - sum(unks_out)
+  inst_out: list[bool] = [True] * len(eqn.outvars)
   for jaxpr in branches:
     jaxpr_known, jaxpr_staged, _, inst_out, num_res = \
         pe.partial_eval_jaxpr_custom(
             jaxpr, in_unknowns=ops_uk, in_inst=True,
             ensure_out_unknowns=unks_out, ensure_out_inst=True,
             saveable=saveable)
+    # DCE each branch before merging residuals across branches: once
+    # _merge_branch_residuals aliases residuals of the same aval across
+    # branches, outer DCE cannot tell which branch actually uses a merged slot.
+    jaxpr_staged, in_used_staged = pe.dce_jaxpr(
+        jaxpr_staged, True, instantiate=[False] * num_res + [True] * len(ops_uk))
+    used_res = in_used_staged[:num_res]
+    jaxpr_known, _ = pe.dce_jaxpr(
+        jaxpr_known, [True] * num_known_outs + used_res, instantiate=True)
+    num_res = sum(used_res)
     branches_known_.append(jaxpr_known)
     branches_staged_.append(jaxpr_staged)
     branch_res_avals.append(branches_staged_[-1].in_avals[:num_res])
@@ -708,7 +744,6 @@ def _cond_partial_eval_custom(saveable, unks_in, inst_in, eqn):
   # residuals to join the outputs of all branches to the same type.
   all_res_avals, res_avals_per_branch = _merge_branch_residuals(branch_res_avals)
   num_res = len(all_res_avals)
-  num_known_outs = len(unks_out) - sum(unks_out)
   dummy = ft.flatten([[]] * len(branches_known_))
   branches_known = _join_cond_outputs(
       branches_known_, all_res_avals, res_avals_per_branch, dummy, num_known_outs)
@@ -777,6 +812,30 @@ def _merge_branch_residuals(branch_ures_avals):
   all_avals = [x for x, _ in all_tagged_avals]
   return all_avals, branch_indices
 
+def _join_cond_fwd_res(branches, branch_in_fwd_res, ures_aval_indices,
+                       num_merged_ures, shared_ins):
+  fwd_vals: list[Any] = []
+  fwd_key_to_idx: dict[tuple[int | None, int], int] = {}
+  res_indices: list[list[int]] = []
+  for b_idx, (jaxpr, in_fwd_res, ures_idxs) in enumerate(
+      zip(branches, branch_in_fwd_res, ures_aval_indices)):
+    ures_idxs_iter = iter(ures_idxs)
+    t_idxs: list[int] = []
+    num_consts = len(jaxpr.consts)
+    for f in in_fwd_res:
+      if f is None:
+        t_idxs.append(next(ures_idxs_iter))
+      else:
+        key = (b_idx, f) if f < num_consts else (None, f - num_consts)
+        if (idx := fwd_key_to_idx.get(key)) is None:
+          idx = fwd_key_to_idx[key] = num_merged_ures + len(fwd_vals)
+          val = jaxpr.consts[f] if f < num_consts else shared_ins[f - num_consts]
+          fwd_vals.append(val)
+        t_idxs.append(idx)
+    assert next(ures_idxs_iter, None) is None
+    res_indices.append(t_idxs)
+  return fwd_vals, res_indices
+
 # This function augments branch outputs to agree with the merged residual
 # format: each branch is made to return zero-filled values in the places of
 # residual outputs that it does not populate.
@@ -841,6 +900,9 @@ def _cond_dce_rule(used_outputs: list[bool], live_ins: list[bool],
   dce_branches = [pe.dce_jaxpr(jaxpr, used_outputs, instantiate=used_inputs,
                                live_inputs=live_ops)[0]
                   for jaxpr in branches]
+  if (all(used_inputs) and all(used_outputs) and
+      all(d is b for d, b in zip(dce_branches, branches))):
+    return [True, *used_inputs], eqn
 
   # Finally, update parameters and form the new eqn.
   new_params = dict(eqn.params, branches=tuple(dce_branches))
@@ -871,6 +933,18 @@ class CondSum:
 
 
 
+def _matching_log_specs(branch_specs):
+  spec0 = branch_specs[0]
+  if spec0 is None:
+    return False
+  treedef0, avals0 = spec0
+  return all(
+      s is not None and s[0] == treedef0 and len(s[1]) == len(avals0)
+      and all(map(core.typematch, avals0, s[1]))
+      for s in branch_specs[1:]
+  )
+
+
 def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
   assert not isinstance(index, ad.GradAccum)
   primals_ctrefs, specs = ad.project_accums(args)
@@ -885,8 +959,9 @@ def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
   branch_cts, branch_logs = unzip2(outs)
   out_nzs = [[not isinstance(x, ad.Zero) for x in cts] for cts in branch_cts]
   out_nz = tuple(map(partial(functools.reduce, operator.or_), zip(*out_nzs)))
-  # Each key logged by any branch gets one slot per branch (see CondSum), so
-  # the branches needn't agree about keys or types.
+  # Each key logged by any branch gets one slot per branch (see CondSum) unless
+  # all branches log it with matching pytree structure and types, in which case
+  # we return the logged value directly without wrapping in CondSum.
   log_spec = []
   for k in sorted({k for logs in branch_logs for k in logs}):
     branch_specs = []
@@ -896,7 +971,9 @@ def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
         branch_specs.append((treedef, tuple(avals)))
       else:
         branch_specs.append(None)  # type: ignore
-    log_spec.append((k, tuple(branch_specs)))
+    log_spec.append(
+        (k, None if _matching_log_specs(branch_specs) else tuple(branch_specs))
+    )
   log_spec = tuple(log_spec)
   trans_branches, out_trees = unzip2(
       _transpose_jaxpr_fancy(j, in_tree, in_avals, specs, out_nz, log_spec, b)
@@ -906,7 +983,8 @@ def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
   cts_out, logs = tree_unflatten(out_tree, outs)
   for x, ct in zip(args, cts_out):
     if isinstance(x, ad.ValAccum): x.accum(ct)
-  return {k: CondSum(index, slots) for k, slots in logs.items()}
+  return {k: logs[k] if branch_specs is None else CondSum(index, logs[k])
+          for k, branch_specs in log_spec}
 
 @util.weakref_lru_cache
 def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs, inst_out, log_spec,
@@ -920,10 +998,12 @@ def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs, inst_out, log_spec,
                else None for x, inst in zip(args, inst_out)]
     if log_spec is None:
       return cts_out, raw_logs
-    # If this jaxpr runs, this branch was the one taken: its slot holds its
-    # live values, other branches' slots hold zeros (or None for keys they
-    # don't log).
-    logs = {k: [raw_logs.get(k) if b == which_branch else
+    # If this jaxpr runs, this branch was the one taken: when branches disagree
+    # on a key's presence or type, its slot holds its live values and other
+    # branches' slots hold zeros (or None for keys they don't log). When all
+    # branches agree, we emit the value directly without CondSum wrapping.
+    logs = {k: raw_logs[k] if branch_specs is None else
+               [raw_logs.get(k) if b == which_branch else
                 None if spec is None else
                 tree_unflatten(spec[0], map(ad_util.zeros_like_aval, spec[1]))
                 for b, spec in enumerate(branch_specs)]
@@ -940,6 +1020,7 @@ def _cond_typecheck(bind_time, *in_atoms, branches, **params):
   del params
   if not bind_time:
     _, *in_atoms = in_atoms
+  core.check_distinct_refs(cond_p, in_atoms)
   avals = [x.aval for x in in_atoms]
   tc = partial(_typecheck_param, 'cond')
   tc(
@@ -1063,10 +1144,29 @@ def _cond_to_lojax(pred, *hi_args, branches, **kwds):
 
 cond_p.to_lojax = _cond_to_lojax
 
+def _platform_branch_lowering(ctx, jaxpr, args):
+  """`jaxpr`, a platform_dependent conditional's one kept branch, lowered in
+  place of the conditional."""
+  ordered_effects = list(effects.ordered_effects.filter_in(jaxpr.effects))
+  tokens_in = ctx.tokens_in.subset(ordered_effects)
+  consts = mlir.ir_consts(jaxpr.consts, [v.aval for v in jaxpr.constvars])
+  out_vals, tokens_out = mlir.jaxpr_subcomp(
+      ctx.module_context, jaxpr, ctx.name_stack.extend('platform'), tokens_in,
+      consts, *args, dim_var_values=ctx.dim_var_values,
+      const_lowering=ctx.const_lowering, outer_traceback=ctx.traceback)
+  ctx.set_tokens_out(tokens_out)
+  return [mlir.lower_with_sharding_in_types(ctx, o, aval)
+          for o, aval in zip(out_vals, ctx.avals_out)]
+
+
 def _cond_lowering(ctx, index, *args, branches, **params):
+  # The lowering platforms of each branch, if this is a multi-platform
+  # lowering of a `platform_dependent` conditional.
+  branches_lowering_platforms: list[tuple[str, ...]] | None = None
   if (branches_platforms := params.get("branches_platforms", None)) is not None:
     branches_kept: list[core.Jaxpr] = []
     index_to_kept_index: dict[int, int] = {}
+    kept_platforms: list[list[str]] = []
     for p in mlir._platforms_for_eqn(ctx):
       # Each `p` must appear in exactly one branches_platforms, or in the
       # last default branch. Otherwise, platform_index lowering would have
@@ -1076,9 +1176,16 @@ def _cond_lowering(ctx, index, *args, branches, **params):
           if b_idx not in index_to_kept_index:
             index_to_kept_index[b_idx] = len(branches_kept)
             branches_kept.append(branches[b_idx])
+            kept_platforms.append([])
+          kept_platforms[index_to_kept_index[b_idx]].append(p)
           break
       else:
         assert False, p
+
+    if len(branches_kept) == 1:
+      # Inline the sole surviving branch: its index cannot affect execution on
+      # the selected platforms.
+      return _platform_branch_lowering(ctx, branches_kept[0], args)
 
     # Compute the new index into branches_keep
     i32_type = ir.RankedTensorType.get([], mlir.dtype_to_ir_type(dtypes.dtype(np.int32)))
@@ -1093,6 +1200,7 @@ def _cond_lowering(ctx, index, *args, branches, **params):
 
     index = kept_index_case_op
     branches = branches_kept
+    branches_lowering_platforms = [tuple(ps) for ps in kept_platforms]
     assert branches, "platform_index lowering should have failed first"
 
   joined_effects = core.join_effects(*(branch.effects for branch in branches))
@@ -1112,11 +1220,20 @@ def _cond_lowering(ctx, index, *args, branches, **params):
   name_stack = ctx.name_stack.extend('cond')
   for i, jaxpr in enumerate(branches):
     branch = case_op.regions[i].blocks.append()
+    # Lower each branch of a multi-platform `platform_dependent` only for the
+    # platforms it runs on, e.g. so that a TPU-only kernel in the 'tpu' branch
+    # is not lowered for CPU.
+    branch_module_context = (
+        ctx.module_context.replace(platforms=branches_lowering_platforms[i])
+        if branches_lowering_platforms is not None
+        else ctx.module_context
+    )
     with ir.InsertionPoint(branch):
       consts = mlir.ir_consts(
-          jaxpr.consts, [v.aval for v in jaxpr.constvars])
+          jaxpr.consts, [v.aval for v in jaxpr.constvars],
+          const_lowering=ctx.const_lowering)
       out_vals, tokens_out = mlir.jaxpr_subcomp(
-          ctx.module_context, jaxpr, name_stack.extend(f'branch_{i}_fun'),
+          branch_module_context, jaxpr, name_stack.extend(f'branch_{i}_fun'),
           tokens_in, consts, *args,
           dim_var_values=ctx.dim_var_values, const_lowering=ctx.const_lowering,
           outer_traceback=ctx.traceback)
@@ -1132,7 +1249,13 @@ def _cond_lowering(ctx, index, *args, branches, **params):
   ctx.set_tokens_out(mlir.TokenSet(dict(zip(ordered_effects, tokens))))
   return outputs
 
+def _cond_partition_rule(in_avals, out_avals, *args, branches, **params):
+  del in_avals, out_avals
+  return cond_p.bind(
+      *args, branches=tuple(map(pxla.partition_jaxpr, branches)), **params)
+
 mlir.register_lowering(cond_p, _cond_lowering)
+core.decompose_partition_rules[cond_p] = _cond_partition_rule
 
 @register_discharge_rule(cond_p)
 def _cond_state_discharge_rule(ctx, index, *args,
@@ -1299,3 +1422,5 @@ def _platform_index_lowering(ctx: mlir.LoweringRuleContext,
     platform_rules, default_rule, effects.no_effects)
 
 mlir.register_lowering(platform_index_p, _platform_index_lowering)
+core.collective_rules[platform_index_p] = (
+    lambda *_, **__: core.PartitioningRule())

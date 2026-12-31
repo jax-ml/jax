@@ -23,8 +23,9 @@ import sys
 from typing import cast as type_cast
 
 from jax._src import config
-from jax._src.lib import version_str as jaxlib_version_str
 from jax._src.lib import _jax
+from jax._src.lib import jaxlib_extension_version
+from jax._src.lib import version_str as jaxlib_version_str
 from jax._src.lib import xla_client
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir import passmanager as pm
@@ -66,7 +67,7 @@ def custom_hook() -> str:
 
 def get(
     module: ir.Module,
-    devices: np.ndarray,
+    devices: xla_client.DeviceList,
     compile_options: xla_client.CompileOptions,
     backend: xla_client.Client,
     compression_algorithm: str = "zstandard",
@@ -79,7 +80,7 @@ def get(
 
   Args:
     module: the input program
-    devices: an array of accelerator devices that the program will run on
+    devices: a DeviceList of accelerator devices that the program will run on
     compile_options: options passed to the XLA compiler
     backend: description of the platform (e.g., TPU version)
     compression_algorithm: a string representing the compression algorithm used
@@ -100,7 +101,7 @@ def get(
       (
           "jax_lib version",
           lambda hash_obj: hash_obj.update(
-              bytes(jaxlib_version_str.encode("utf-8"))
+              jaxlib_version_str.encode("utf-8")
           ),
       ),
       (
@@ -116,9 +117,10 @@ def get(
           lambda hash_obj: _hash_serialized_compile_options(
               hash_obj,
               compile_options,
-              # In case of GPU multi-process tasks we need to strip device
-              # assignment to use cache key as invariant between processes.
-              strip_device_assignment=(backend.platform == "gpu"),
+              # In case of GPU and CPU multi-process tasks we need to strip
+              # device assignment to use cache key as invariant between
+              # processes.
+              strip_device_assignment=(backend.platform in ("gpu", "cpu")),
           ),
       ),
       (
@@ -262,17 +264,14 @@ def _hash_computation(hash_obj, module, ignore_custom_partitioning: bool):
   hash_obj.update(canonical_ir)
 
 
-def _hash_devices(hash_obj, devices: np.ndarray) -> None:
-  for device in devices.flat:
+def _hash_devices(hash_obj, devices: xla_client.DeviceList) -> None:
+  for device in devices:
     _hash_string(hash_obj, device.device_kind)
 
 
-def _hash_accelerator_config(hash_obj, accelerators: np.ndarray):
-  accelerator_devices = []
-  for accelerator in accelerators.flat:
-    accelerator_devices.append(accelerator)
+def _hash_accelerator_config(hash_obj, accelerators: xla_client.DeviceList):
   try:
-    topology = xla_client.get_topology_for_devices(accelerator_devices)
+    topology = xla_client.get_topology_for_devices(list(accelerators))
     hash_obj.update(topology.fingerprint().to_bytes(8, byteorder="big"))
   except _jax.JaxRuntimeError as ex:
     # Fall back for those backends that do not support serialized
@@ -309,6 +308,8 @@ xla_flags_to_exclude_from_cache_key = [
     "--xla_gpu_cuda_data_dir",
     "--xla_gpu_experimental_autotune_cache_mode",
     "--xla_gpu_per_fusion_autotune_cache_dir",
+    "--xla_autotune_cache_mode",
+    "--xla_autotune_cache_dir",
     "--xla_tpu_compiler_variant",
 ]
 
@@ -358,6 +359,9 @@ def _hash_serialized_compile_options(hash_obj, compile_options_obj,
   # here.
   debug_options.xla_gpu_cuda_data_dir = ""
   debug_options.xla_gpu_per_fusion_autotune_cache_dir = ""
+  if jaxlib_extension_version >= 541:
+    debug_options.xla_autotune_cache_mode = 0
+    debug_options.xla_autotune_cache_dir = ""
   # LINT.ThenChange(:xla_flags)
 
   compile_options_copy.env_option_overrides = [
@@ -369,7 +373,7 @@ def _hash_serialized_compile_options(hash_obj, compile_options_obj,
     replica_count = compile_options_copy.device_assignment.replica_count()
     computation_count = compile_options_copy.device_assignment.computation_count()
     compile_options_copy.device_assignment = xla_client.DeviceAssignment.create(
-        np.arange(replica_count * computation_count).reshape(  # pyrefly: ignore[bad-argument-type]
+        np.arange(replica_count * computation_count).reshape(
           [replica_count, computation_count])
     )
   return hash_obj.update(compile_options_copy.SerializeAsString())
@@ -398,12 +402,32 @@ def _hash_xla_flags(hash_obj, extra_flag_prefixes: list[str]):
 
   # N.B. all XLA flags that take an argument must use '=' and not a space
   # (e.g. --xla_force_host_platform_device_count=8) (I think).
-  for flag in sorted(xla_flags):
-    if flag.split("=")[0] in xla_flags_to_exclude_from_cache_key:
+  flags_by_name: dict[str, list[str]] = {}
+  for flag in xla_flags:
+    name, eq, _ = flag.partition("=")
+    if name.startswith("-"):
+      # Canonicalize -foo and Abseil --nofoo boolean negation so variants of
+      # the same flag share a bucket and match excluded flags.
+      name = name[2:] if name.startswith("--") else name[1:]
+      if not eq and name.startswith("no") and len(name) > 2:
+        name = name[2:]
+      name = f"--{name}"
+    if name in xla_flags_to_exclude_from_cache_key:
       logger.debug("Not including XLA flag in cache key: %s", flag)
       continue
-    logger.debug("Including XLA flag in cache key: %s", flag)
-    _hash_string(hash_obj, flag)
+    flags_by_name.setdefault(name, []).append(flag)
+
+  # Preserve the existing sort order and hash for distinct flags, while keeping
+  # all repeated occurrences in input order. Keeping all occurrences handles
+  # both last-value-wins flags and accumulating/delta XLA_FLAGS (such as
+  # --xla_disable_hlo_passes and --xla_backend_extra_options).
+  for flags in sorted(flags_by_name.values(), key=min):
+    for flag in flags:
+      logger.debug("Including XLA flag in cache key: %s", flag)
+      if len(flags) > 1:
+        # Avoid reusing old keys that ignored the order of repeated flags.
+        hash_obj.update(b"\0")
+      _hash_string(hash_obj, flag)
 
 
 def _hash_string(hash_obj, str_var):

@@ -19,7 +19,6 @@ import contextlib
 import dataclasses
 import functools
 import inspect
-import itertools
 import threading
 from typing import Any
 
@@ -172,15 +171,9 @@ def _initialize_shared_memory(
   num_blocks_per_cluster_as_int = int(num_blocks_per_cluster)
   del num_gpus, num_threads_per_block, num_blocks_per_cluster
 
-  num_total_concurrent_threads = (
-      num_gpus_as_int
-      * num_threads_per_block_as_int
-      * num_blocks_per_cluster_as_int
-  )
-
   with _shared_memory_init_lock:
     if _shared_memory is None:
-      _races = GPURaceDetectionState(num_cores=num_total_concurrent_threads)
+      _races = GPURaceDetectionState(on_race=interpret_params.on_race)
       _shared_memory = memory.GPUSharedMemory(
           num_devices=num_gpus_as_int,
           num_threads_per_block=num_threads_per_block_as_int,
@@ -628,7 +621,6 @@ def _get(
   allocation_key = HostAllocationKey.from_array(allocation_key_as_array)
   del allocation_key_as_array
 
-  transforms = _remove_noop_transforms(transforms)
   _validate_transforms(transforms)
   transforms = jax.tree.map(int, transforms)
 
@@ -727,7 +719,6 @@ def _swap(
   allocation_key = HostAllocationKey.from_array(allocation_key_as_array)
   del allocation_key_as_array
 
-  transforms = _remove_noop_transforms(transforms)
   _validate_transforms(transforms)
   transforms = jax.tree.map(int, transforms)
 
@@ -849,6 +840,7 @@ def _allocate_barriers(
 
     shared_memory.allocate_barrier(
         key,
+        thread,
         ref_count=ref_count_as_int,
         num_arrivals=num_arrivals_as_int,
         orders_tensor_core=orders_tensor_core_as_bool,
@@ -929,6 +921,7 @@ def _deallocate_barrier(
     barrier_allocation_key = HostAllocationKey.from_array(key)
     deallocate_fn(
         barrier_allocation_key,
+        thread,
         logging_info=memory.GPULoggingInfo(mesh_location, thread, source_info),
     )
   return token
@@ -1167,6 +1160,7 @@ def _allocate_cluster_barriers(
 
     shared_memory.allocate_cluster_barrier(
         key,
+        thread,
         axes_dims=axes_dims,
         is_axis_collective=is_axis_collective,
         ref_count=ref_count_as_int,
@@ -1488,20 +1482,6 @@ class AsyncCopySmemToGmemTask(AsyncCopyTask):
       )
 
 
-# Buffers are allocated at their logical shape (see
-# `jaxpr_interpret.apply_layout_transforms`), so the transforms that describe
-# how they are laid out are identities on an access and are dropped here.
-NOOP_TRANSFORMS = memory.LAYOUT_TRANSFORMS
-
-
-def _remove_noop_transforms(transforms: tuple[Any, ...]) -> tuple[Any, ...]:
-  # TODO(jburnim): Instead of just filtering out these transforms, should we
-  # check that every access of a buffer uses untiling and/or unswizzling
-  # transforms that match how the buffer was allocated?
-  return tuple(itertools.dropwhile(lambda t: isinstance(t, NOOP_TRANSFORMS),
-                                   transforms))
-
-
 @fail_on_exception
 def wgmma(
     *,
@@ -1514,27 +1494,34 @@ def wgmma(
     a_transforms: tuple[Any, ...],
     b_allocation_key_as_array: jax.Array,
     b_transforms: tuple[Any, ...],
+    a_is_value: bool = False,
     source_info: source_info_util.SourceInfo | None = None,
 ):
+  """WGMMA (Hopper only). If `a_is_value`, the A operand is the registers'
+  contents themselves rather than a ref's allocation key."""
   # TODO(jburnim): Vector clocks.
   # TODO(jburnim): Async wgmma.
 
   acc_allocation_key = HostAllocationKey.from_array(acc_allocation_key_as_array)
-  a_allocation_key = HostAllocationKey.from_array(a_allocation_key_as_array)
   b_allocation_key = HostAllocationKey.from_array(b_allocation_key_as_array)
-  a_transforms = jax.tree.map(int, _remove_noop_transforms(a_transforms))
-  b_transforms = jax.tree.map(int, _remove_noop_transforms(b_transforms))
-  acc_transforms = jax.tree.map(int, _remove_noop_transforms(acc_transforms))
+  b_transforms = jax.tree.map(int, b_transforms)
+  acc_transforms = jax.tree.map(int, acc_transforms)
 
   shared_memory = _get_shared_memory()
 
   logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
-  a, _, _ = shared_memory.get_buffer_content(
-      a_allocation_key,
-      shared_memory.access(a_allocation_key, a_transforms),
-      thread,
-      logging_info=logging_info,
-  )
+  # This is necessary because the input can be a value or a ref.
+  if a_is_value:
+    a = np.asarray(a_allocation_key_as_array)
+  else:
+    a_allocation_key = HostAllocationKey.from_array(a_allocation_key_as_array)
+    a_transforms = jax.tree.map(int, a_transforms)
+    a, _, _ = shared_memory.get_buffer_content(
+        a_allocation_key,
+        shared_memory.access(a_allocation_key, a_transforms),
+        thread,
+        logging_info=logging_info,
+    )
   b, _, _ = shared_memory.get_buffer_content(
       b_allocation_key,
       shared_memory.access(b_allocation_key, b_transforms),
@@ -1610,9 +1597,9 @@ def copy_smem_to_gmem(
   # TODO(jburnim,paulbib): Implement commit_group.
   del commit_group
   src_allocation_key = HostAllocationKey.from_array(src_allocation_key_as_array)
-  src_transforms = jax.tree.map(int, _remove_noop_transforms(src_transforms))
+  src_transforms = jax.tree.map(int, src_transforms)
   dst_allocation_key = HostAllocationKey.from_array(dst_allocation_key_as_array)
-  dst_transforms = jax.tree.map(int, _remove_noop_transforms(dst_transforms))
+  dst_transforms = jax.tree.map(int, dst_transforms)
 
   if predicate is not None:
     raise NotImplementedError("predicate not supported")
@@ -1671,9 +1658,9 @@ def copy_gmem_to_smem(
     barrier_allocation_key_as_array: jax.Array,
     source_info: source_info_util.SourceInfo | None = None,
 ):
-  src_transforms = jax.tree.map(int, _remove_noop_transforms(src_transforms))
+  src_transforms = jax.tree.map(int, src_transforms)
   src_allocation_key = HostAllocationKey.from_array(src_allocation_key_as_array)
-  dst_transforms = jax.tree.map(int, _remove_noop_transforms(dst_transforms))
+  dst_transforms = jax.tree.map(int, dst_transforms)
   dst_allocation_key = HostAllocationKey.from_array(dst_allocation_key_as_array)
   barrier_allocation_key = HostAllocationKey.from_array(
       barrier_allocation_key_as_array
@@ -1907,22 +1894,18 @@ def tcgen05_mma(
       a_sparse_metadata_allocation_key_as_array
   )
 
-  acc_transforms = jax.tree.map(int, _remove_noop_transforms(acc_transforms))
-  a_transforms = jax.tree.map(int, _remove_noop_transforms(a_transforms))
-  b_transforms = jax.tree.map(int, _remove_noop_transforms(b_transforms))
+  acc_transforms = jax.tree.map(int, acc_transforms)
+  a_transforms = jax.tree.map(int, a_transforms)
+  b_transforms = jax.tree.map(int, b_transforms)
   if a_scale_transforms is not None:
-    a_scale_transforms = jax.tree.map(
-        int, _remove_noop_transforms(a_scale_transforms)
-    )
+    a_scale_transforms = jax.tree.map(int, a_scale_transforms)
   if b_scale_transforms is not None:
-    b_scale_transforms = jax.tree.map(
-        int, _remove_noop_transforms(b_scale_transforms)
-    )
+    b_scale_transforms = jax.tree.map(int, b_scale_transforms)
   if a_sparse_metadata_transforms is not None:
     a_sparse_metadata_transforms = jax.tree.map(
-        int, _remove_noop_transforms(a_sparse_metadata_transforms)
+        int, a_sparse_metadata_transforms
     )
-  accumulate: bool = bool(accumulate)  # pyrefly: ignore[redefinition]
+  accumulate: bool = bool(accumulate)
 
   barrier_key = _maybe_key(barrier_allocation_key_as_array)
 
@@ -2053,8 +2036,8 @@ def async_copy_smem_to_tmem(
   tmem_allocation_key = HostAllocationKey.from_array(
       tmem_allocation_key_as_array
   )
-  smem_transforms = jax.tree.map(int, _remove_noop_transforms(smem_transforms))
-  tmem_transforms = jax.tree.map(int, _remove_noop_transforms(tmem_transforms))
+  smem_transforms = jax.tree.map(int, smem_transforms)
+  tmem_transforms = jax.tree.map(int, tmem_transforms)
 
   shared_memory = _get_shared_memory()
   if shared_memory.detect_races:
@@ -2137,7 +2120,7 @@ def async_store_tmem(
     source_info: source_info_util.SourceInfo | None = None,
 ):
   dst_allocation_key = HostAllocationKey.from_array(dst_allocation_key_as_array)
-  dst_transforms = jax.tree.map(int, _remove_noop_transforms(dst_transforms))
+  dst_transforms = jax.tree.map(int, dst_transforms)
   logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
 
   def f(tma_thread_id: int):
@@ -2179,7 +2162,7 @@ def async_load_tmem(
     source_info: source_info_util.SourceInfo | None = None,
 ):
   src_allocation_key = HostAllocationKey.from_array(src_allocation_key_as_array)
-  src_transforms = jax.tree.map(int, _remove_noop_transforms(src_transforms))
+  src_transforms = jax.tree.map(int, src_transforms)
   logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
 
   def f(tma_thread_id: int):

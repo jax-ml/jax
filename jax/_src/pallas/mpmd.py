@@ -71,6 +71,7 @@ def mpmd_map_tracing_context(
       mesh.tracing_context(),
       jax_core.extend_axis_env_nd(super_mesh_shape.items()),
       config._check_vma(False),
+      config.disable_jit(False),
       xla_metadata.clear_xla_metadata(),
   ):
     yield
@@ -111,17 +112,26 @@ def _mpmd_map_abstract_eval(
     for eff in jaxpr.effects:
       if mesh.discharges_effect(eff):
         continue
-      if pallas_core.kernel_local_effects.contains(eff):
-        continue
       if isinstance(eff, effects.JaxprInputEffect):
         # We emit an effect if we have a Ref input that has been written to in
         # the kernel.
         assert not jaxpr.constvars
         index = jaxpr.invars.index(eff.input)
-        if index < len(in_avals) and isinstance(
-            in_avals[index], state.AbstractRef
-        ):
+        if index >= len(in_avals):
+          continue
+        if isinstance(in_avals[index], state.AbstractRef):
           effs.add(eff.replace(index))
+        elif (
+            isinstance(eff, (state.WriteEffect, state.AccumEffect))
+            and index not in input_output_aliases
+        ):
+          arg_name = jaxpr.debug_info.safe_arg_names(len(jaxpr.invars))[index]
+          raise ValueError(
+              f"The kernel {jaxpr.debug_info.func_src_info} writes to input"
+              f" {arg_name} of type {in_avals[index]}, which was passed as an"
+              " array. Pass a Ref (e.g. `jax.new_ref(x)`) to update it in"
+              " place, or return it as an output via `out_type`."
+          )
         continue
       if not isinstance(eff, jax_core.NamedAxisEffect):
         effs.add(eff)
@@ -137,10 +147,12 @@ def _mpmd_map_abstract_eval(
   #                    f"got {get_abstract_mesh().axis_types}")
 
   # NOTE(mattjj,yashkatariya): this doesn't catch auto-mode non-manual axes
-  if not (all(p is None for a in in_avals if isinstance(a, jax_core.ShapedArray)
-              for p in a.sharding.spec) and
-          all(p is None for a in out_avals if isinstance(a, jax_core.ShapedArray)
-              for p in a.sharding.spec)):
+  if not (all(not a.sharding.spec.unreduced and not a.sharding.spec.reduced and
+              all(p is None for p in a.sharding.spec)
+              for a in in_avals if isinstance(a, jax_core.ShapedArray)) and
+          all(not a.sharding.spec.unreduced and not a.sharding.spec.reduced and
+              all(p is None for p in a.sharding.spec)
+              for a in out_avals if isinstance(a, jax_core.ShapedArray))):
     raise ValueError(
         "mpmd_map requires all mesh axes to be Manual, got"
         f" {get_abstract_mesh().axis_types}"
@@ -191,6 +203,9 @@ jax_core.custom_typechecks[mpmd_map_p] = _mpmd_map_typecheck_rule
 
 def _default_memory_space(meshes: Sequence[pallas_core.Mesh]):
   defaults = {mesh.default_memory_space for mesh in meshes}
+  if len(defaults) > 1:
+    # TensorCore defaults to ANY while SparseCore defaults to HBM.
+    defaults.discard(pallas_core.MemorySpace.ANY)
   if len(defaults) != 1:
     raise ValueError(
         "Multiple meshes with different default memory spaces are not"
@@ -324,18 +339,16 @@ def _mpmd_map_discharge_rule(
   ans, updated_refs = util.split_list(res, [num_out_orig])
   new_invals = [None] * len(ctx.in_avals)
   for out_idx, in_idx in enumerate(write_indices):
-    ms = in_memory_spaces[in_idx]
+    ms = pallas_core.get_memory_space_aval(ctx.in_avals[in_idx])
     new_invals[in_idx] = state_discharge.constrain(
-        updated_refs[out_idx], ms, ctx.strip_memory_space,
-        neutral_ms=(default_memory_space,),
+        updated_refs[out_idx], ms, ctx.strip_memory_space
     )
   # constrain aliased outputs
   for in_idx, out_idx in input_output_aliases.items():
     if isinstance(ctx.in_avals[in_idx], state.AbstractRef):
-      ms = in_memory_spaces[in_idx]
+      ms = pallas_core.get_memory_space_aval(ctx.in_avals[in_idx])
       ans[out_idx] = state_discharge.constrain(
-          ans[out_idx], ms, ctx.strip_memory_space,
-          neutral_ms=(default_memory_space,),
+          ans[out_idx], ms, ctx.strip_memory_space
       )
 
   return new_invals, ans
@@ -347,6 +360,10 @@ state_discharge.register_discharge_rule(mpmd_map_p)(_mpmd_map_discharge_rule)
 def _mpmd_map_dce_rule(
     used_outs: list[bool], live_ins: list[bool], eqn: pe.JaxprEqn
 ) -> tuple[list[bool], pe.JaxprEqn | None]:
+  if (not any(used_outs) and
+      not pe.has_effects(eqn, live_ins) and
+      not pallas_call._has_side_effects(eqn.params["compiler_params"])):
+    return [False] * len(eqn.invars), None
   return [True] * len(eqn.invars), eqn
 
 pe.dce_rules[mpmd_map_p] = _mpmd_map_dce_rule
@@ -641,9 +658,11 @@ def _mpmd_map_batching_rule(
 batching.fancy_primitive_batchers[mpmd_map_p] = _mpmd_map_batching_rule
 
 
-def _mpmd_map_is_high(*args, jaxprs, **params):
-  del args, params
-  return any(jaxpr.is_high for jaxpr in jaxprs)
+def _mpmd_map_is_high(*avals, jaxprs, out_avals, **params):
+  del params
+  return (any(jaxpr.is_high for jaxpr in jaxprs) or
+          any(a.is_high for a in avals) or
+          any(a.is_high for a in out_avals))
 
 
 mpmd_map_p.is_high = _mpmd_map_is_high
@@ -894,9 +913,6 @@ def mpmd_map(
     name: str | None = None,
     metadata: dict[str, str] | None = None,
 ) -> Callable[..., Any]:
-  interpret = (
-      config.pallas_tpu_interpret_mode_context_manager.value or interpret
-  )
   return _mpmd_map(
       meshes_and_fns,
       out_types,
@@ -1078,6 +1094,9 @@ def _mpmd_map(
   )
 
   def wrapper(*args):
+    effective_interpret = (
+        config.pallas_tpu_interpret_mode_context_manager.value or interpret
+    )
     flat_args_ft = ft.flatten(args)
     flat_args, in_tree = flat_args_ft.vals, flat_args_ft.tree
 
@@ -1092,7 +1111,6 @@ def _mpmd_map(
     # TODO(sharadmv): Use in_paths for debugging info.
     flat_avals = tuple(map(jax_core.typeof, flat_args))
 
-    external_meshes = []
     meshes = tuple(mesh for mesh, _ in meshes_and_fns)
 
     flat_scratch_types, scratch_tree = tree_util.tree_flatten(scratch_types)
@@ -1118,25 +1136,6 @@ def _mpmd_map(
               f" a `core_type` specified, but {scratch_type=} is missing it."
           )
 
-    # Kernels may have Refs that belong to external meshes (usually for
-    # async kernels). For example, the SC ScalarSubcore may have a Reference
-    # to a TC semaphore that it is signaling. There is no explicit TC mesh as
-    # part of the user-provided meshes, and are instead snuck in via the aval.
-    for aval in [*flat_avals, *flat_out_avals, *flat_scratch_types]:
-      if (
-          isinstance(aval, jax_core.ShapedArray)
-          and isinstance(aval.memory_space, pallas_core.CoreMemorySpace)
-          and aval.memory_space.mesh not in it.chain(meshes, external_meshes)
-      ):
-        external_meshes.append(aval.memory_space.mesh)
-
-    all_meshes = (*meshes, *external_meshes)
-    # Check that meshes are compatible with each other (e.g, have a consistent
-    # core axis name in the sparsecore).
-    for i, mesh in enumerate(all_meshes):
-      for other_mesh in list(all_meshes)[i + 1 :]:
-        mesh.check_is_compatible_with(other_mesh)
-
     unflat_in_avals = in_tree.unflatten(flat_avals)
     unflat_out_avals = out_tree.unflatten(flat_out_avals)
     unflat_scratch_types = scratch_tree.unflatten(flat_scratch_types)
@@ -1158,8 +1157,37 @@ def _mpmd_map(
         (kernel_arg_avals, kernel_kwarg_avals),
         is_leaf=lambda x: isinstance(x, state.TransformedRef),
     )
-    in_avals_ft = ft.flatten(unflat_kernel_avals)
+    # Strip manual_axis_type unconditionally (wrappers like plgpu.kernel set
+    # _check_vma=False) so mat.unreduced doesn't mark kernel Refs high and
+    # trigger a to_lojax rewrite on the kernel (only custom HiTypes should).
+    in_avals_ft = ft.flatten(unflat_kernel_avals).map(
+        lambda a: a.update_manual_axis_type(jax_core.empty_mat)
+    )
     flat_kernel_avals = list(in_avals_ft.vals)
+
+    # Check that meshes are compatible with each other (e.g, have a consistent
+    # core axis name in the sparsecore).
+    for mesh, other_mesh in it.combinations(meshes, 2):
+      mesh.check_is_compatible_with(other_mesh)
+
+    # Kernels may have Refs that belong to external meshes (usually for
+    # async kernels). For example, the SC ScalarSubcore may have a Reference
+    # to a TC semaphore that it is signaling. There is no explicit TC mesh as
+    # part of the user-provided meshes, and are instead snuck in via the aval.
+    all_meshes = list(meshes)
+
+    def _collect_external_meshes(avals):
+      for aval in avals:
+        ms = pallas_core.get_memory_space_aval(aval)
+        if (
+            isinstance(ms, pallas_core.CoreMemorySpace)
+            and ms.mesh not in all_meshes
+        ):
+          for existing in all_meshes:
+            existing.check_is_compatible_with(ms.mesh)
+          all_meshes.append(ms.mesh)
+
+    _collect_external_meshes(flat_kernel_avals)
 
     jaxprs: list[jax_core.Jaxpr] = []
     consts_per_fn = []
@@ -1174,7 +1202,7 @@ def _mpmd_map(
       debug_infos = [di.replace_func_name(f"{di.func_name}__{mesh.core_type}")
                      for di, mesh in zip(debug_infos, meshes)]
     for (mesh, fn), debug_info in zip(meshes_and_fns, debug_infos):
-      with mpmd_map_tracing_context(mesh, all_meshes):
+      with mpmd_map_tracing_context(mesh, tuple(all_meshes)):
         jaxpr, out_avals = pe.trace_to_jaxpr(
             fn, in_avals_ft, debug_info
         )
@@ -1190,6 +1218,9 @@ def _mpmd_map(
       consts_per_fn.append(jaxpr.consts)
 
     if any(consts_per_fn):
+      _collect_external_meshes(
+          jax_core.typeof(c) for fn_consts in consts_per_fn for c in fn_consts
+      )
       # If we close over any constants in the kernel functions, we need to
       # deduplicate them and then unify the jaxpr signatures.
       jaxprs, consts = _dedup_consts_and_unify_jaxpr_signatures(
@@ -1200,7 +1231,7 @@ def _mpmd_map(
           unflat_out_avals,
           flat_kernel_avals,
           meshes,
-          all_meshes,
+          tuple(all_meshes),
       )
     else:
       consts: list[Array] = []
@@ -1220,11 +1251,11 @@ def _mpmd_map(
           *consts,
           meshes=tuple(meshes),
           jaxprs=tuple(jaxprs),
-          external_meshes=tuple(external_meshes),
+          external_meshes=tuple(all_meshes[len(meshes):]),
           out_avals=flat_out_avals,
           input_output_aliases=FrozenDict(input_output_aliases),
           compiler_params=compiler_params,
-          interpret=interpret,
+          interpret=effective_interpret,
           debug=debug,
           cost_estimate=cost_estimate,
           metadata=FrozenDict(metadata) if metadata is not None else None,

@@ -77,6 +77,29 @@ class PythonCallbackTest(jtu.JaxTestCase):
     out = f(0.)
     self.assertEqual(out, 1.)
 
+  @with_pure_and_io_callbacks
+  def test_callback_computations_ignore_mesh_of_dispatching_thread(
+      self, *, callback
+  ):
+    if jax.device_count() < 2:
+      self.skipTest("Needs at least 2 devices.")
+
+    # A program can run on the thread that dispatched it, and so can its
+    # callback. The callback's arguments are on a CPU device, so its
+    # computations must not use the mesh that thread set.
+    def cb(x):
+      self.assertTrue(jax.sharding.get_abstract_mesh().empty)
+      return np.asarray(jnp.asarray(x) * 2.0 + 1.0)
+
+    f = jax.jit(
+        lambda x: callback(cb, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+    )
+    device = jax.devices()[1]
+    x = jax.device_put(jnp.zeros((8, 128), jnp.float32), device)
+    with jax.set_mesh(Mesh(np.array([device]), ("x",))):
+      y = f(x)
+    np.testing.assert_array_equal(y, np.ones((8, 128), np.float32))
+
   @parameterized.named_parameters(
       dict(
           testcase_name=f"{flavor}_expect_dtype_{expect_dtype}",
@@ -734,6 +757,26 @@ class PythonCallbackTest(jtu.JaxTestCase):
     result = f(x)
     np.testing.assert_array_equal(x, result)
 
+  @with_pure_and_io_callbacks
+  def test_callback_preserves_subnormals(self, *, callback):
+    def cb(x):
+      # Test that multiplying to produce a subnormal float32 doesn't flush to zero
+      a = np.array([1e-38], dtype=np.float32)
+      b = np.array([0.1], dtype=np.float32)
+      self.assertNotEqual((a * b)[0], 0.0)
+
+      # Test that operating on an existing subnormal float32 preserves it
+      sub = np.nextafter(np.float32(0), np.float32(1))
+      c = np.array([sub], dtype=np.float32)
+      self.assertNotEqual((c * np.float32(1.0))[0], 0.0)
+      return x
+
+    f = jax.jit(
+        lambda x: callback(cb, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+    )
+    f(np.float32(1.0))
+    jax.effects_barrier()
+
 
 class PureCallbackTest(jtu.JaxTestCase):
 
@@ -1065,6 +1108,24 @@ class PureCallbackTest(jtu.JaxTestCase):
         out, np.arange(jax.local_device_count()) * 2
     )
 
+  def test_pure_callback_sharding_device_not_in_device_assignment(self):
+    if jax.device_count() < 2:
+      self.skipTest("Test requires at least 2 devices.")
+    mesh = Mesh(np.array(jax.devices()[:1]), axis_names=('x',))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('x'))
+    callback_device = jax.devices()[-1]
+
+    def f(x):
+      return jax.pure_callback(
+          lambda v: v * 2, x, x,
+          sharding=make_single_device_sharding(callback_device))
+
+    with self.assertRaisesRegex(
+        ValueError, "that is not in the device assignment"):
+      jax.jit(f, in_shardings=sharding, out_shardings=sharding)(
+          jnp.arange(1.0))
+
   def test_can_shard_pure_callback_maximally_with_sharding(self):
     mesh = Mesh(np.array(jax.devices()), axis_names=('x',))
 
@@ -1075,7 +1136,9 @@ class PureCallbackTest(jtu.JaxTestCase):
       return x + np.arange(x.shape[0], dtype=x.dtype)
 
     callback_device = jax.devices()[-1]
-    callback_device_index = sharding._device_assignment.index(callback_device)
+    callback_device_index = tuple(sharding._device_assignment).index(
+        callback_device
+    )
 
     def f(x):
       sharding = make_single_device_sharding(callback_device)
@@ -1090,18 +1153,22 @@ class PureCallbackTest(jtu.JaxTestCase):
         out, np.arange(jax.local_device_count()) * 2
     )
     stablehlo_ir = f_jit.lower(inp).as_text()
-    if config.use_shardy_partitioner.value:
-      self.assertIn(
-          "sdy.sharding ="
-          f" #sdy.sharding_per_value<[<@maximal_mesh_{callback_device_index},"
-          " []>]>",
-          stablehlo_ir)
-      self.assertIn(
-          f"sdy.mesh @maximal_mesh_{callback_device_index} = <[],"
-          f" device_ids=[{callback_device_index}]>",
-          stablehlo_ir)
-    else:
-      self.assertIn(f"{{maximal device={callback_device_index}}}", stablehlo_ir)
+    mesh_name_prefix = (
+        "single_device"
+        if f"@single_device_{callback_device_index}" in stablehlo_ir
+        else "maximal_mesh"
+    )
+    self.assertIn(
+        "sdy.sharding ="
+        f" #sdy.sharding_per_value<[<@{mesh_name_prefix}_{callback_device_index},"
+        " []>]>",
+        stablehlo_ir,
+    )
+    self.assertIn(
+        f"sdy.mesh @{mesh_name_prefix}_{callback_device_index} = <[],"
+        f" device_ids=[{callback_device_index}]>",
+        stablehlo_ir,
+    )
 
   def test_can_shard_pure_callback_manually(self):
 
@@ -1385,20 +1452,26 @@ class IOCallbackTest(jtu.JaxTestCase):
       for v in expected:
         self.assertIn(v, _collected)
 
-    callback_device_index = in_spec._device_assignment.index(callback_device)
+    callback_device_index = tuple(in_spec._device_assignment).index(
+        callback_device
+    )
     stablehlo_ir = f.lower(x).as_text()
-    if config.use_shardy_partitioner.value:
-      self.assertIn(
-          "sdy.sharding ="
-          f" #sdy.sharding_per_value<[<@maximal_mesh_{callback_device_index},"
-          " []>]>",
-          stablehlo_ir)
-      self.assertIn(
-          f"sdy.mesh @maximal_mesh_{callback_device_index} = <[],"
-          f" device_ids=[{callback_device_index}]>",
-          stablehlo_ir)
-    else:
-      self.assertIn(f"{{maximal device={callback_device_index}}}", stablehlo_ir)
+    mesh_name_prefix = (
+        "single_device"
+        if f"@single_device_{callback_device_index}" in stablehlo_ir
+        else "maximal_mesh"
+    )
+    self.assertIn(
+        "sdy.sharding ="
+        f" #sdy.sharding_per_value<[<@{mesh_name_prefix}_{callback_device_index},"
+        " []>]>",
+        stablehlo_ir,
+    )
+    self.assertIn(
+        f"sdy.mesh @{mesh_name_prefix}_{callback_device_index} = <[],"
+        f" device_ids=[{callback_device_index}]>",
+        stablehlo_ir,
+    )
 
   def test_ordered_io_callback_maximal_token(self):
     devices = jax.devices()
@@ -1407,8 +1480,7 @@ class IOCallbackTest(jtu.JaxTestCase):
     def cb(x):
       return x + 1.0
 
-    @functools.partial(
-        jax.jit,
+    @jax.jit(
         in_shardings=jax.NamedSharding(mesh, jax.P("x")),
         out_shardings=jax.NamedSharding(mesh, jax.P()),
     )
@@ -1550,6 +1622,71 @@ class IOCallbackTest(jtu.JaxTestCase):
 
     jax.vmap(f)(jnp.arange(3.))  # don't crash
     jax.effects_barrier()
+
+  def test_execute_sharded_token(self):
+    if jax.local_device_count() < 2:
+      self.skipTest("Test requires >= 2 local devices.")
+    mesh = Mesh(np.array(jax.local_devices()[:2]), ("x",))
+    spec = jax.sharding.PartitionSpec("x")
+    sharding = jax.sharding.NamedSharding(mesh, spec)
+    x = jax.device_put(jnp.arange(2, dtype=jnp.int32), sharding)
+
+    started, release, completed = (threading.Event() for _ in range(3))
+
+    def gated(v):
+      if int(np.asarray(v).item()) == 0:
+        started.set()
+        if release.wait(timeout=5.0):
+          completed.set()
+
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
+    @shard_map(mesh=mesh, in_specs=spec, out_specs=spec)
+    def gated_fn(v):
+      io_callback(gated, None, v, ordered=False)
+      return v + 1
+
+    def unblocker():
+      if started.wait(timeout=5.0):
+        time.sleep(0.02)
+        release.set()
+
+    gated_exec = gated_fn.lower(x).compile().runtime_executable()
+    releaser = threading.Thread(target=unblocker, daemon=True)
+    releaser.start()
+    try:
+      results = gated_exec.execute_sharded([x], with_tokens=True)
+      token = results.consume_token()
+      with self.assertRaises(ValueError):
+        results.consume_token()
+      token.block_until_ready()
+      self.assertTrue(completed.is_set())
+      jax.block_until_ready(results.disassemble_into_single_device_arrays())
+    finally:
+      release.set()
+      releaser.join(timeout=5.0)
+
+    token.block_until_ready()
+
+    empty_results = gated_exec.execute_sharded([x], with_tokens=False)
+    empty_token = empty_results.consume_token()
+    empty_token.block_until_ready()
+    jax.block_until_ready(empty_results.disassemble_into_single_device_arrays())
+
+    def fail(_):
+      raise RuntimeError("boom")
+
+    @jax.jit(in_shardings=sharding, out_shardings=sharding)
+    @shard_map(mesh=mesh, in_specs=spec, out_specs=spec)
+    def failing(v):
+      io_callback(fail, None, v, ordered=False)
+      return v
+
+    fail_exec = failing.lower(x).compile().runtime_executable()
+    fail_token = fail_exec.execute_sharded(
+        [x], with_tokens=True
+    ).consume_token()
+    with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "boom"):
+      fail_token.block_until_ready()
 
   def test_create_hlo_output_callback(self):
     client = xla_client.make_cpu_client(asynchronous=False)

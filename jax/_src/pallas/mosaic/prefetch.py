@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import dataclasses
+import math
 
 import jax
 from jax._src import state
@@ -29,7 +30,10 @@ from jax._src.pallas.mosaic import tpu_info
 
 
 def _allocate_bref(
-    bref: pipeline.BufferedRef, mesh: pallas_core.Mesh, input_val,
+    bref: pipeline.BufferedRef,
+    mesh: pallas_core.Mesh | None,
+    input_val,
+    no_pipelining=False,
 ) -> pipeline.BufferedRef:
   if not bref.is_buffered:
     return bref
@@ -43,29 +47,31 @@ def _allocate_bref(
         and bref.tiling is not tpu_info.Tiling.SPARSE_CORE
         else (bref.buffer_count, *block_shape)
     )
-  core_type = getattr(mesh, "core_type", tpu_core.CoreType.TC)
   mem_space = bref.spec.memory_space or tpu_core.MemorySpace.VMEM
-  mem_space = tpu_core.memory_space_to_tpu_memory_space(mem_space, core_type)
-  target_mem_space = pallas_core.CoreMemorySpace(mem_space, mesh)
+  sem_space = tpu_core.MemorySpace.SEMAPHORE
+  if mesh is not None:
+    core_type = getattr(mesh, "core_type", tpu_core.CoreType.TC)
+    mem_space = tpu_core.memory_space_to_tpu_memory_space(mem_space, core_type)
+    mem_space = pallas_core.CoreMemorySpace(mem_space, mesh)
+    sem_space = pallas_core.CoreMemorySpace(sem_space, mesh)
   window_out = jax.empty_ref(
       jax.ShapeDtypeStruct(buf_shape, input_val.dtype),
-      memory_space=target_mem_space,
+      memory_space=mem_space,
   )
-  if bref.is_trivial_windowing and bref.prefetched_count == 0:
+  if (no_pipelining
+      or (bref.is_trivial_windowing and bref.prefetched_count == 0)):
     sem_out = None
   else:
     sem_out = jax.empty_ref(
         jax.ShapeDtypeStruct((bref.buffer_count,), tpu_core.DMASemaphore()),
-        memory_space=pallas_core.CoreMemorySpace(
-            tpu_core.MemorySpace.SEMAPHORE, mesh
-        ),
+        memory_space=sem_space,
     )
   return dataclasses.replace(
       bref,
       window_ref=window_out,
       sem_recvs=sem_out if bref.buffer_type.is_input else None,
       sem_sends=sem_out if bref.buffer_type.is_output else None,
-      await_prefetch=bref.prefetched_count > 0,
+      await_prefetch=bref.prefetched_count > 0 and not no_pipelining,
   )
 
 
@@ -75,7 +81,7 @@ def emit_pipeline_with_async_prefetch(
     grid: tuple[int | jax.Array, ...],
     in_specs=(),
     out_specs=(),
-    mesh: pallas_core.Mesh,
+    mesh: pallas_core.Mesh | None = None,
     tiling: tpu_info.Tiling | None = None,
     core_axis: tuple[int, ...] | int | None = None,
     core_axis_name: tuple[str, ...] | str | None = None,
@@ -84,7 +90,7 @@ def emit_pipeline_with_async_prefetch(
     ) = None,
     trace_scopes: bool = True,
     no_pipelining: bool = False,
-    _explicit_indices: bool = False,
+    _explicit_indices: bool | None = None,
 ) -> tuple[Callable, Callable]:
 
   pipeline_fn = pipeline.emit_pipeline(
@@ -100,6 +106,10 @@ def emit_pipeline_with_async_prefetch(
       no_pipelining=no_pipelining,
       _explicit_indices=_explicit_indices,
   )
+  # emit_pipeline has already warned about implicit indices.
+  _explicit_indices = pipeline._resolve_explicit_indices(
+      _explicit_indices, warn=False
+  )
 
   def async_prefetch(*inputs):
     in_specs_norm = pipeline._normalize_specs(in_specs)
@@ -107,18 +117,24 @@ def emit_pipeline_with_async_prefetch(
         in_specs_norm, inputs
     )
     # TODO(rdyro): Support TransformedRefs.
-    inputs_flat = [
-        x
-        if isinstance(x, (state.AbstractRef, state.TransformedRef))
-        else jax.new_ref(x)
-        for x in jax.tree.leaves(filt_inputs)
-    ]
+    inputs_flat = []
+    for x in jax.tree.leaves(filt_inputs):
+      if isinstance(x, (jax.Ref, state.AbstractRef, state.TransformedRef)):
+        inputs_flat.append(x)
+      elif mesh is None:
+        raise ValueError(
+            "Expected Ref inputs when mesh is None, got"
+            f" {type(x).__name__}."
+        )
+      else:
+        inputs_flat.append(jax.new_ref(x))
     in_specs_flat = jax.tree.leaves(filt_in_specs)
     raw_allocs = pipeline._make_pipeline_allocations(
-        *inputs_flat, in_specs=in_specs_flat, out_specs=(), grid=grid
+        *inputs_flat, in_specs=in_specs_flat, tiling=tiling, grid=grid
     )
     allocs_flat = [
-        _allocate_bref(b, mesh, x) for b, x in zip(raw_allocs, inputs_flat)
+        _allocate_bref(b, mesh, x, no_pipelining)
+        for b, x in zip(raw_allocs, inputs_flat)
     ]
     allocations = jax.tree.unflatten(
         jax.tree.structure(filt_in_specs), allocs_flat
@@ -128,7 +144,7 @@ def emit_pipeline_with_async_prefetch(
         (b.prefetched_count for b in allocs_flat if b.is_buffered),
         default=0,
     )
-    if max_prefetch == 0:
+    if no_pipelining or max_prefetch == 0:
       return allocations
 
     def _prefetch_kernel(*in_refs):
@@ -143,32 +159,41 @@ def emit_pipeline_with_async_prefetch(
           (2, *(b.in_buffer_count for b in allocs_flat if b.is_buffered)),
           default=2,
       )
-      scheduler = pipeline.Scheduler(
-          0,
-          (0,) * len(partitioned_grid),
-          partitioned_grid,
-          grid_offsets=grid_offsets,
-          num_stages=max_buffer_count,
-          trace_scopes=trace_scopes,
-          _explicit_indices=_explicit_indices,
-      )
-      brefs = [
-          dataclasses.replace(b, prefetched_count=0).initialize_slots()
-          if b.is_buffered
-          else b
-          for b in allocs_flat
-      ]
-      with scheduler.grid_env():
-        for step in range(max_prefetch):
-          for i, (b, orig_b, in_ref) in enumerate(
-              zip(brefs, allocs_flat, in_refs_list, strict=True)
-          ):
-            if orig_b.buffer_type.is_input and orig_b.prefetched_count > step:
-              brefs[i] = scheduler.initialize_step(
-                  b, in_ref, step=step, init_limit=orig_b.prefetched_count
-              )
+      lo, hi = pipeline._grid_bounds(partitioned_grid, grid_offsets)
 
-    helpers.kernel(_prefetch_kernel, mesh=mesh)(*inputs_flat)
+      @helpers.when(math.prod(partitioned_grid) > 0)
+      def _():
+        scheduler = pipeline.Scheduler(
+            0,
+            lo,
+            partitioned_grid,
+            lo=lo,
+            hi=hi,
+            num_stages=max_buffer_count,
+            trace_scopes=trace_scopes,
+            _explicit_indices=_explicit_indices,
+        )
+        brefs = [
+            dataclasses.replace(b, prefetched_count=0).initialize_slots()
+            if b.is_buffered
+            else b
+            for b in allocs_flat
+        ]
+        with scheduler.grid_env():
+          for step in range(max_prefetch):
+            for i, (b, orig_b, in_ref) in enumerate(
+                zip(brefs, allocs_flat, in_refs_list, strict=True)
+            ):
+              if orig_b.buffer_type.is_input and orig_b.prefetched_count > step:
+                brefs[i] = scheduler.initialize_step(
+                    b, in_ref, step=step, init_limit=orig_b.prefetched_count
+                )
+
+    if mesh is None:
+      # Already inside a kernel: issue the prefetch DMAs directly.
+      _prefetch_kernel(*inputs_flat)
+    else:
+      helpers.kernel(_prefetch_kernel, mesh=mesh)(*inputs_flat)
     return allocations
 
   return pipeline_fn, async_prefetch

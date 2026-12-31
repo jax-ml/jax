@@ -15,7 +15,7 @@
 load(
     "//jaxlib:jax.bzl",
     "if_building_jaxlib",
-    "pytype_strict_library",
+    "py_library",
 )
 
 package(
@@ -23,7 +23,7 @@ package(
     default_visibility = ["//jax:jax_extend_users"],
 )
 
-pytype_strict_library(
+py_library(
     name = "dialects",
     srcs = ["__init__.py"],
     deps = [
@@ -42,73 +42,73 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "arithmetic_dialect",
     srcs = ["arith.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:arithmetic_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "builtin_dialect",
     srcs = ["builtin.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:builtin_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "chlo_dialect",
     srcs = ["chlo.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:chlo_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "func_dialect",
     srcs = ["func.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:func_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "math_dialect",
     srcs = ["math.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:math_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "memref_dialect",
     srcs = ["memref.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:memref_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "mpmd_dialect",
     srcs = ["mpmd.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:mpmd_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "scf_dialect",
     srcs = ["scf.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:scf_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "sparse_tensor_dialect",
     srcs = ["sparse_tensor.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:sparse_tensor_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "sdy_dialect",
     srcs = ["sdy.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:sdy_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "stablehlo_dialect",
     srcs = ["stablehlo.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:stablehlo_dialect"]),
 )
 
-pytype_strict_library(
+py_library(
     name = "vector_dialect",
     srcs = ["vector.py"],
     deps = if_building_jaxlib(["//jaxlib/mlir:vector_dialect"]),

@@ -71,16 +71,16 @@ def _reduce_window(
 
   if len(flat_operands) == 0:
     raise ValueError("reduce_window must have at least one operand.")
+  if window_strides is None:
+    window_strides = (1,) * len(window_dimensions)
   if isinstance(padding, str):
     dilated_window_dims = (
         window_dimensions if window_dilation is None else
         lax._dilate_shape(window_dimensions, window_dilation))
     padding = tuple(lax.padtype_to_pads(
-        flat_operands[0].shape, dilated_window_dims, window_strides or [], padding))
+        flat_operands[0].shape, dilated_window_dims, window_strides, padding))
   else:
     padding = tuple((x, y) for x, y in padding)
-  if window_strides is None:
-    window_strides = (1,) * len(window_dimensions)
   if base_dilation is None:
     base_dilation = (1,) * len(window_dimensions)
   if window_dilation is None:
@@ -186,13 +186,19 @@ def _get_monoid_window_reducer(
   if core.is_concrete(x) and aval.shape == ():
     val = core.to_concrete_value(x)
     if monoid_op is lax.add:
-      return val == 0 and _reduce_window_sum
+      return _reduce_window_sum if np.equal(val, 0) else None
     elif monoid_op is lax.max:
-      return (val == lax._get_max_identity(aval.dtype)
-              and _reduce_window_max)
+      return (
+          _reduce_window_max
+          if np.equal(val, lax._get_max_identity(aval.dtype))
+          else None
+      )
     elif monoid_op is lax.min:
-      return (val == lax._get_min_identity(aval.dtype)
-              and _reduce_window_min)
+      return (
+          _reduce_window_min
+          if np.equal(val, lax._get_min_identity(aval.dtype))
+          else None
+      )
   return None
 
 
@@ -372,15 +378,23 @@ def _reduce_window_abstract_eval_rule(
   out_shape = _common_reduce_window_shape_rule(
       operand_avals[0], window_dimensions, window_strides, padding,
       base_dilation, window_dilation)
-  out_sharding = reduce_window_sharding_rule(
-      operand_avals[0], window_dimensions, window_strides, padding,
-      base_dilation, window_dilation)
+  out_sharding = lax.lax_utils.call_sharding_rule(
+      reduce_window_p, reduce_window_sharding_rule, None, None,
+      operand_avals[0], window_dimensions=window_dimensions,
+      window_strides=window_strides, padding=padding,
+      base_dilation=base_dilation, window_dilation=window_dilation)
   vma = core.standard_vma_rule('reduce_window', *operand_avals)
-  if any(core.getu(a) or core.getr(a) for a in operand_avals):
+  if any(core.getu(a)[0] or core.getr(a) for a in operand_avals):
     raise NotImplementedError
-  return tuple(ShapedArray(out_shape, op.dtype, sharding=out_sharding,
+  out_avals = [ShapedArray(out_shape, op.dtype, sharding=out_sharding,
                            manual_axis_type=op.mat.update(varying=vma))
-               for op in operand_avals)
+               for op in operand_avals]
+  out_layouts = lax.lax_utils.call_layout_rule(
+      reduce_window_p, None, avals, out_avals,
+      jaxpr=jaxpr, consts=consts, window_dimensions=window_dimensions,
+      window_strides=window_strides, padding=padding,
+      base_dilation=base_dilation, window_dilation=window_dilation)
+  return tuple(o.update(layout=l) for o, l in zip(out_avals, out_layouts))
 
 
 def _generic_reduce_window_batch_rule(
@@ -920,7 +934,7 @@ def _select_and_gather_add_lowering(
   init = -np.inf if select_prim is lax.ge_p else np.inf
   _, out = reduce_window(
     (operand, tangents),
-    (np.array(init, dtype=operand.dtype), np.array(0, dtype=operand.dtype)),
+    (lax._const(operand, init), lax._const(operand, 0)),
     reducer, window_dimensions, window_strides, padding, base_dilation,
     window_dilation)
   return out

@@ -16,6 +16,7 @@
 # See PEP 484 & https://github.com/jax-ml/jax/issues/7570
 
 from jax._src.lax.lax import (
+  BlockScaling as BlockScaling,
   DotDimensionNumbers as DotDimensionNumbers,
   RaggedDotDimensionNumbers as RaggedDotDimensionNumbers,
   AccuracyMode as AccuracyMode,
@@ -26,6 +27,7 @@ from jax._src.lax.lax import (
   DotAlgorithmPreset as DotAlgorithmPreset,
   RandomAlgorithm as RandomAlgorithm,
   RoundingMethod as RoundingMethod,
+  StructuredSparsity as StructuredSparsity,
   abs as abs,
   abs_p as abs_p,
   acos as acos,
@@ -95,6 +97,7 @@ from jax._src.lax.lax import (
   div_p as div_p,
   dot as dot,
   dot_general as dot_general,
+  dot_general_ext as dot_general_ext,
   dot_general_p as dot_general_p,
   dtype as dtype,
   eq as eq,
@@ -109,6 +112,10 @@ from jax._src.lax.lax import (
   expm1_p as expm1_p,
   floor as floor,
   floor_p as floor_p,
+  fma as fma,
+  fma_p as fma_p,
+  fmuladd as fmuladd,
+  fmuladd_p as fmuladd_p,
   full as full,
   full_like as full_like,
   ge as ge,
@@ -364,6 +371,10 @@ from jax._src.lax.control_flow import (
   while_loop as while_loop,
   while_p as while_p,
   platform_dependent as platform_dependent,
+  TpuPipelineParams as TpuPipelineParams,
+  block_slice as block_slice,
+  block_update as block_update,
+  nd_loop as nd_loop,
 )
 from jax._src.lax.fft import (
   fft as fft,
@@ -387,8 +398,6 @@ from jax._src.lax.parallel import (
   pmin_p as pmin_p,
   ppermute as ppermute,
   ppermute_p as ppermute_p,
-  psend as _deprecated_psend,
-  precv as _deprecated_precv,
   pshuffle as pshuffle,
   psum as psum,
   psum_p as psum_p,
@@ -414,27 +423,50 @@ from jax._src.pjit import with_sharding_constraint as with_sharding_constraint
 from jax._src.pjit import sharding_constraint_p as sharding_constraint_p
 from jax._src.dispatch import device_put_p as device_put_p
 from jax._src.lax.scaled_dot import scaled_dot as scaled_dot
+from jax._src.lax.exp_log import (
+  exp2m1 as exp2m1,
+  exp2m1_p as exp2m1_p,
+  log2p1 as log2p1,
+  log2p1_p as log2p1_p,
+)
+from jax._src.lax.trig import (
+  acospi as acospi,
+  acospi_p as acospi_p,
+  asinpi as asinpi,
+  asinpi_p as asinpi_p,
+  atan2pi as atan2pi,
+  atan2pi_p as atan2pi_p,
+  atanpi as atanpi,
+  atanpi_p as atanpi_p,
+  cospi as cospi,
+  cospi_p as cospi_p,
+  sinpi as sinpi,
+  sinpi_p as sinpi_p,
+  tanpi as tanpi,
+  tanpi_p as tanpi_p,
+)
 
 _deprecations = {
-    # Added Oct 1, 2026
+    # Added Oct 1, 2026; finalized in JAX v0.13.0 (remove after v0.14.0).
     "psend": (
-        "jax.lax.psend is deprecated.",
-        _deprecated_psend,
+        (
+            "jax.lax.psend was deprecated in JAX v0.12.0 and removed in JAX"
+            " v0.13.0."
+        ),
+        None,
     ),
     "precv": (
-        "jax.lax.precv is deprecated.",
-        _deprecated_precv,
+        (
+            "jax.lax.precv was deprecated in JAX v0.12.0 and removed in JAX"
+            " v0.13.0."
+        ),
+        None,
     ),
 }
 
 import typing as _typing
-if _typing.TYPE_CHECKING:
-  psend = _deprecated_psend
-  precv = _deprecated_precv
-else:
+if not _typing.TYPE_CHECKING:
   from jax._src.deprecations import deprecation_getattr as _deprecation_getattr
   __getattr__ = _deprecation_getattr(__name__, _deprecations)
   del _deprecation_getattr
-  del _deprecated_psend
-  del _deprecated_precv
 del _typing

@@ -4,7 +4,7 @@
 
 <!--* freshness: { reviewed: '2026-06-23' } *-->
 
-This is the list of changes specific to {class}`jax.experimental.pallas`.
+This is the list of changes specific to {mod}`jax.pallas`.
 For the overall JAX change log see [here](https://docs.jax.dev/en/latest/changelog.html).
 
 <!--
@@ -12,6 +12,172 @@ Remember to align the itemized text with the first line of an item within a list
 -->
 
 ## Unreleased
+
+* Removals
+
+  * Removed the previously deprecated `jax.experimental.pallas.core_map`. Use
+    {func}`jax.pallas.kernel` instead.
+  * Removed the previously deprecated `jax.experimental.pallas.reciprocal`.
+    Use {func}`jax.pallas.tpu.reciprocal` instead.
+  * Removed the previously deprecated `jax.experimental.pallas.DeviceIdType`
+    (deprecated in JAX v0.12.0).
+  * Passing a non-`None` `device_id_type` to {func}`jax.pallas.semaphore_signal`,
+    {func}`jax.pallas.tpu.make_async_remote_copy`, or
+    {func}`jax.pallas.mosaic_gpu.remote_ref` now raises a `ValueError` instead of
+    a deprecation warning (deprecated in JAX v0.12.0).
+* Deprecations
+
+  * {func}`jax.pallas.select_ref` is deprecated; use {func}`jax.lax.cond` or
+    {func}`jax.lax.switch` instead.
+
+### TPU
+
+* Removals
+
+  * Removed the previously deprecated `jax.pallas.tpu_sc.bitcast` (deprecated in
+    JAX v0.12.0). Use `jax.pallas.tpu.bitcast(x, dtype, dim=-1)` instead.
+  * Removed the previously deprecated `jax.pallas.tpu.BufferType.MANUAL`
+    (deprecated in JAX v0.12.0).
+  * Removed the previously deprecated
+    `jax.experimental.pallas.tpu.BufferedRefBase` (deprecated in JAX v0.12.0).
+
+### Mosaic GPU
+
+* Removals
+
+  * Using {func}`jax.pallas.program_id` in Mosaic GPU kernels now raises a
+    `ValueError` instead of a deprecation warning (deprecated in JAX v0.11.2).
+    Use {func}`jax.lax.axis_index` instead.
+
+## Released with JAX 0.12.2 (December 21, 2026)
+
+* New features
+
+  * Moved {class}`jax.pallas.mosaic_gpu.RefUnion` to
+    {class}`jax.pallas.RefUnion`.
+  * {func}`jax.pallas.fuser.pull_block_spec` and
+    {func}`jax.pallas.fuser.push_pull_block_spec` now accept
+    `extra_index_maps`, and {class}`jax.pallas.fuser.custom_fusion` adds
+    `def_pull_block_spec_with_ctx`.
+
+### TPU
+
+* New features
+
+  * {func}`jax.pallas.run_scoped` now supports {class}`jax.pallas.RefUnion` for
+    VMEM and SMEM allocations on TensorCore.
+  * {func}`jax.pallas.kernel` now supports combining
+    {class}`jax.pallas.tpu.TensorCoreMesh` and SparseCore meshes in a single
+    kernel.
+  * {func}`jax.pallas.tpu.emit_pipeline_with_async_prefetch` now accepts
+    `mesh=None` to prefetch inside an active kernel.
+  * Matrix multiplications in Pallas TPU kernels now support
+    {class}`jax.lax.DotAlgorithmPreset` values `BF16_BF16_F32_X3`,
+    `BF16_BF16_F32_X6`, and `BF16_BF16_F32_X9`.
+  * Added lowering for in-register {func}`jax.lax.dynamic_slice` on TensorCore
+    and SparseCore vector subcores.
+  * {data}`jax.pallas.tpu.VMEM` block specs now support second-minor block
+    sizes of `1`, `2`, or `4` across all input tilings when the size is at
+    least `32 // dtype_bitwidth`.
+  * SparseCore vector subcore kernels now support arbitrary-shape 32-bit
+    {func}`jax.lax.iota`, and {func}`jax.pallas.tpu_sc.all_reduce_ffs` now
+    supports layout passes and multi-vector masks.
+  * TPU interpret mode adds `exact_dma_clock_slots` on
+    {class}`jax.pallas.tpu.InterpretParams` for exact DMA race detection and
+    supports tagged {func}`jax.pallas.tpu.get_barrier_semaphore` and
+    {func}`jax.pallas.tpu.touch`.
+
+* Deprecations
+
+  * Implicit indices in {func}`jax.pallas.tpu.emit_pipeline`,
+    {func}`jax.pallas.tpu.emit_pipeline_with_allocations`, and
+    {func}`jax.pallas.tpu.emit_pipeline_with_async_prefetch` are deprecated.
+    Pass the temporary `_explicit_indices=True` parameter (or enable
+    `jax_pallas_tpu_pipeline_explicit_indices`) and accept
+    {class}`jax.pallas.tpu.PipelineStep` as the first body argument instead of
+    calling {func}`jax.pallas.program_id`.
+  * `allow_hbm_allocation_in_run_scoped` on
+    {class}`jax.pallas.tpu.InterpretParams` is deprecated and is now a no-op.
+
+### Triton
+
+The previously deprecated {mod}`jax.experimental.pallas.triton` module has been
+removed. To keep using Pallas on GPU, please migrate to
+{mod}`jax.pallas.mosaic_gpu`. To keep using Triton, switch to the official
+Triton bindings and [`jax-triton`](https://github.com/jax-ml/jax-triton).
+
+### Mosaic GPU
+
+* New features
+
+  * {func}`jax.pallas.mosaic_gpu.dynamic_scheduling_loop` now accepts an
+    `allocations` argument (produced by its `get_allocations` method), letting
+    each thread run its own loop over a shared dynamic schedule (for single
+    use per thread).
+  * {func}`jax.pallas.mosaic_gpu.tcgen05_mma` now supports TF32 matrix
+    multiplications on Blackwell for `float32` operands.
+  * Loop lowering ({func}`jax.lax.fori_loop`, {func}`jax.pallas.loop`, and
+    {func}`jax.lax.scan`) now supports static `unroll` factors that do not
+    evenly divide the trip count as well as zero-trip loops.
+
+* Deprecations
+
+  * {class}`jax.pallas.mosaic_gpu.RefUnion` is deprecated; use
+    {class}`jax.pallas.RefUnion` instead.
+
+## Released with JAX 0.12.1 (November 18, 2026)
+
+* Deprecations
+
+  * `jax.experimental.pallas.pallas_call_p` is deprecated and will be removed
+    from the public API in a future version of JAX.
+
+* New features
+  * The Pallas API is now available as `jax.pallas`. Existing imports from
+    `jax.experimental.pallas` remain valid.
+
+### TPU
+
+* New features
+
+  * Added {func}`jax.pallas.tpu.request_p_state` to request a TensorCore
+    P-state transition on TPU7x+ targets.
+
+* Removals
+
+  * Removed the previously deprecated
+    {class}`jax.experimental.pallas.tpu.create_tensorcore_mesh`. Use
+    {class}`jax.pallas.tpu.TensorCoreMesh` instead.
+
+### Triton
+
+* Removals
+  * Removed the previously deprecated Pallas Triton ops in
+    {mod}`jax.experimental.pallas.ops.gpu`.
+
+### Mosaic GPU
+
+* New features
+
+  * {func}`jax.experimental.pallas.mosaic_gpu.tcgen05_commit_arrive` now accepts
+    a keyword-only `commit_a_read_only` boolean flag (defaulting to `False`) to
+    track completion of SMEM reads of the `a` operand of preceding
+    {func}`jax.experimental.pallas.mosaic_gpu.tcgen05_mma` calls on `sm_107f`.
+  * {class}`jax.experimental.pallas.mosaic_gpu.RefType` now accepts keyword-only
+    `read` and `write` boolean flags (both defaulting to `True`) to declare
+    which memory effects {func}`jax.experimental.pallas.mosaic_gpu.inline_mgpu`
+    has on each reference argument.
+
+* Removals
+
+  * Removed the previously deprecated
+    {func}`jax.experimental.pallas.mosaic_gpu.transpose_ref`. Use
+    `ref.transpose(...)` or `ref.T` directly instead.
+
+## Released with JAX 0.12.0 (October 19, 2026)
+
+* New features
+  * Added `ref.memory_space_cast` to cast the memory space of a reference.
 
 * Deprecations
 
@@ -46,6 +212,14 @@ Remember to align the itemized text with the first line of an item within a list
   `jax.numpy` functions, but add an `accumulator_ilp` parameter.
   * Added {func}`jax.experimental.pallas.mosaic_gpu.alloc_semaphore`, which
     allocates GMEM semaphores that can be shared across kernel invocations.
+  * {func}`jax.experimental.pallas.mosaic_gpu.copy_gmem_to_smem` with
+    `leader_tracked=CopyPartition.PARTITIONED(...)` or
+    `leader_tracked=CopyPartition.REPLICATED` now support clusters of total size
+    greater than 2, provided the collective axis is the minormost cluster
+    dimension and has size 2.
+  * Added support for im2col TMA copies to
+    {func}`jax.experimental.pallas.mosaic_gpu.copy_gmem_to_smem` via the
+    {func}`jax.experimental.pallas.mosaic_gpu.im2col_ref` transformation.
 
 * Deprecations
 
@@ -60,11 +234,18 @@ Remember to align the itemized text with the first line of an item within a list
 
 ### TPU
 
+* New features
+
+  * Added {func}`jax.experimental.pallas.tpu.has_memory_space` to dynamically
+    query the memory space of an `ANY` reference.
+
 * Deprecations
 
   * The `device_id_type` parameter of
     {func}`jax.experimental.pallas.tpu.async_remote_copy` and
     {func}`jax.experimental.pallas.tpu.make_async_remote_copy` is deprecated.
+  * {class}`jax.experimental.pallas.tpu.BufferedRefBase` and
+    {data}`jax.experimental.pallas.tpu.BufferType.MANUAL` are deprecated.
 
 ## Released with JAX 0.11.2 (September 17, 2026)
 

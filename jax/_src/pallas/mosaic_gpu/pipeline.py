@@ -27,6 +27,7 @@ from typing import Any, Protocol
 import jax
 from jax import api_util
 from jax import lax
+from jax import pallas as pl
 from jax._src import core
 from jax._src import flattree as ft
 from jax._src import state
@@ -35,7 +36,6 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 import jax.numpy as jnp
 
@@ -280,9 +280,9 @@ def emit_pipeline[T](
       ``carry`` -- the carry from the previous iteration. It must then return
       the next carry value.
     grid: The grid dimensions for the pipeline.
-    in_specs: A sequence of :class:`~jax.experimental.pallas.BlockSpec`\s
+    in_specs: A sequence of :class:`~jax.pallas.BlockSpec`\s
       for inputs.
-    out_specs: A sequence of :class:`~jax.experimental.pallas.BlockSpec`\s
+    out_specs: A sequence of :class:`~jax.pallas.BlockSpec`\s
       for outputs.
     max_concurrent_steps: Maximum concurrently active pipeline stages.
     init_carry: Optional initial carry. If provided, ``body`` handles
@@ -326,7 +326,7 @@ def emit_pipeline[T](
   # Shrink ``max_concurrent_steps`` if the total number of steps is lower to
   # reduce the size of the refs allocated in SMEM.
   if not has_dynamic_grid and max_concurrent_steps > num_steps:
-    max_concurrent_steps = int(num_steps)
+    max_concurrent_steps = num_steps
 
   if is_cp_async := mgpu_utils._infer_arch() < (9, 0):
     if out_specs:
@@ -815,7 +815,7 @@ def emit_pipeline_warp_specialized(
   # Shrink ``max_concurrent_steps`` if the total number of steps is lower to
   # reduce the size of the refs allocated in SMEM.
   if not has_dynamic_grid and max_concurrent_steps > num_steps:
-    max_concurrent_steps = int(num_steps)
+    max_concurrent_steps = num_steps
 
   def _get_scoped_allocs(*gmem_refs: AbstractRefPytree):
     in_gmem_refs = gmem_refs[:len(in_specs)]

@@ -35,11 +35,13 @@
 name: CI - Wheel Tests (Continuous)
 permissions:
   contents: read
-  actions: read
 
 on:
   schedule:
-    - cron: "0 */3 * * *" # Run once every 3 hours
+    # Run 8 times daily, shifting the 12:00 UTC slot to 13:00 UTC (and later
+    # slots by +1h) to avoid overlapping the typical
+    # wheel_tests_nightly_release.yml 4xL4 burst on shared GPU runners.
+    - cron: "0 0,3,6,9,13,16,19,22 * * *"
   workflow_dispatch: # allows triggering the workflow run manually
     inputs:
       halt-for-connection:
@@ -75,8 +77,8 @@ on:
       - main
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: ${{ !contains(github.ref, 'release/') && github.ref != 'main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') && github.ref != 'refs/heads/main' }}
 
 jobs:
   check-trigger:
@@ -111,6 +113,8 @@ jobs:
 
           # PR runs only exercise build/Bazel jobs; pytest jobs are disabled for PRs.
           TRIGGER_PATTERNS=(
+            ".bazelrc"
+            "MODULE.bazel"
             "build/requirements_lock_*.txt"
             ".github/workflows/wheel_tests_continuous.yml"
             ".github/workflows/scripts/select_continuous_wheel_test_jobs.py"
@@ -200,7 +204,7 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
             # Runner OS and Python values need to match the matrix stategy in the CPU tests job
-            runner: ["linux-x86-n4-16", "linux-arm64-t2a-48", "windows-x86-n2-16"]
+            runner: ["linux-x86-n4-16", "linux-arm64-c4a-48", "windows-x86-n2-16"]
             artifact: ["jaxlib"]
             python: ["3.12"]
     # Note: For reasons unknown, Github actions groups jobs with the same top-level name in the
@@ -261,7 +265,7 @@ jobs:
         matrix:
           # Runner OS and Python values need to match the matrix stategy in the
           # build_jaxlib_artifact job above
-          runner: ["linux-x86-n4-64", "linux-arm64-t2a-48", "windows-x86-n2-64"]
+          runner: ["linux-x86-n4-64", "linux-arm64-c4a-48", "windows-x86-n2-64"]
           python: ["3.12",]
           enable-x64: [1, 0]
     name: "Pytest CPU (JAX artifacts version = ${{ format('{0}', 'head') }})"
@@ -288,7 +292,7 @@ jobs:
         matrix:
           # Python values need to match the matrix stategy in the artifact build jobs above
           # See exlusions for what is fully tested
-          runner: ["linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu", "linux-x86-a3-8g-h100-8gpu", "linux-x86-a4-224-b200-1gpu"]
           python: ["3.12",]
           cuda: [
             {version: "12.1", use-nvidia-pip-wheels: false},
@@ -297,16 +301,32 @@ jobs:
             ]
           enable-x64: [1, 0]
           exclude:
-            # H100 runs only a single config, CUDA 12.9 Enable x64 1
+            # CUDA 12 is scoped to pre-Ampere GPUs (T4); Ampere+ runs CUDA 13 only.
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda:
+                version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.1"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda:
+                version: "12.9"
+            # H100 runs only a single config, CUDA 13 Enable x64 1
             - runner: "linux-x86-a3-8g-h100-8gpu"
               cuda:
                 version: "12.1"
             - runner: "linux-x86-a3-8g-h100-8gpu"
+              cuda:
+                version: "12.9"
+            - runner: "linux-x86-a3-8g-h100-8gpu"
               enable-x64: "0"
-            # B200 runs only a single config, CUDA 12.9 Enable x64 1
+            # B200 runs only a single config, CUDA 13 Enable x64 1
             - runner: "linux-x86-a4-224-b200-1gpu"
               cuda:
                 version: "12.1"
+            - runner: "linux-x86-a4-224-b200-1gpu"
+              cuda:
+                version: "12.9"
             - runner: "linux-x86-a4-224-b200-1gpu"
               enable-x64: "0"
 
@@ -334,7 +354,7 @@ jobs:
     strategy:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
-          runner: ["linux-x86-n4-16", "linux-arm64-t2a-48", "windows-x86-n2-16"]
+          runner: ["linux-x86-n4-16", "linux-arm64-c4a-48", "windows-x86-n2-16"]
           python: ["3.12",]
           enable-x64: [1, 0]
     name: "Bazel CPU tests with ${{ format('{0}', 'build_jaxlib=wheel') }}"
@@ -363,11 +383,16 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12",]
           cuda-version: ["12", "13"]
           jaxlib-version: ["head", "pypi_latest"]
           enable-x64: [1, 0]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with build_jaxlib=false, (jax version = ${{ format('{0}', 'head') }})"
     with:
       runner: ${{ matrix.runner }}
@@ -401,10 +426,15 @@ jobs:
         fail-fast: false # don't cancel all jobs on failure
         matrix:
           # Python values need to match the matrix stategy in the build artifacts job above
-          runner: ["linux-x86-g2-48-l4-4gpu",]
+          runner: ["linux-x86-n1-64-t4-4gpu", "linux-x86-g2-48-l4-4gpu"]
           python: ["3.12"]
           cuda-version: ["12", "13"]
           enable-x64: [1]
+          exclude:
+            - runner: "linux-x86-n1-64-t4-4gpu"
+              cuda-version: "13"
+            - runner: "linux-x86-g2-48-l4-4gpu"
+              cuda-version: "12"
     name: "Bazel CUDA Non-RBE with ${{ format('{0}', 'build_jaxlib=wheel') }}"
     with:
       runner: ${{ matrix.runner }}
@@ -500,7 +530,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
@@ -508,7 +537,7 @@ jobs:
           artifact: ["jax-rocm-plugin", "jax-rocm-pjrt"]
           python: ["3.12", "3.13", "3.14", "3.15"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", manylinux-image: "ghcr.io/rocm/jax-manylinux_2_28-therock-10.0:latest" },
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0"},
           ]
           exclude:
             - artifact: "jax-rocm-pjrt"
@@ -524,7 +553,6 @@ jobs:
       python: ${{ matrix.python }}
       rocm-version: ${{ matrix.rocm.wheel-version }}
       rocm-release-version: ${{ matrix.rocm.release-version }}
-      manylinux-image: ${{ matrix.rocm.manylinux-image }}
       clone_main_xla: 0
       halt-for-connection: 'no'
       upload_artifacts_to_s3: true
@@ -544,14 +572,13 @@ jobs:
     permissions:
       id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
           runner: ["amd-do-linux.jax.gpu.gfx950.1", "amd-do-linux.jax.gpu.gfx950.4", "amd-do-linux.jax.gpu.gfx950.8"]
           python: ["3.12"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", tag: "therock-10.0"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0", tag: "therock-10.2"},
           ]
     name: "Pytest ROCm ${{ matrix.rocm.label }}"
     with:
@@ -577,16 +604,14 @@ jobs:
       }}
     uses: ./.github/workflows/bazel_rocm.yml
     permissions:
-      id-token: write
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
-          runner: ["amd-do-linux.jax.gpu.gfx950.4"]
+          runner: ["amd-do-linux-jax-bzl-gpu-gfx950-1"]
           python: ["3.12"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", tag: "therock-10.0"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0", tag: "therock-10.2"},
           ]
           enable-x64: [0]
     name: "Bazel ROCm ${{ matrix.rocm.label }}"
@@ -619,14 +644,13 @@ jobs:
     uses: ./.github/workflows/bazel_rocm.yml
     permissions:
       contents: read
-      actions: read
     strategy:
         fail-fast: false
         matrix:
-          runner: ["amd-do-linux.jax.gpu.gfx950.4"]
+          runner: ["amd-do-linux-jax-bzl-gpu-gfx950-1"]
           python: ["3.12"]
           rocm: [
-            {label: "TheRock 10.0.0", wheel-version: "10", release-version: "10.0.0", tag: "therock-10.0"},
+            {label: "TheRock 10.2.0", wheel-version: "10", release-version: "10.2.0", tag: "therock-10.2"},
           ]
           enable-x64: [0]
     name: "Bazel ROCm PyPI ${{ matrix.rocm.label }}"

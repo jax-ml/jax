@@ -1218,6 +1218,15 @@ class RooflineTest(jtu.JaxTestCase):
     _, result = roofline.roofline(f)(x, y)
     self.assertGreater(result.flops, 0)
 
+  def test_peak_hbm_duplicate_invar(self):
+    def f(x):
+      y = x + x
+      return jnp.concatenate([y, y])
+
+    x = jnp.zeros((8,), dtype=jnp.float32)
+    _, result = roofline.roofline(f)(x)
+    self.assertEqual(result.peak_hbm_bytes, 2 * x.nbytes)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

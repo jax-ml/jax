@@ -16,7 +16,728 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+* Breaking changes
+  * Dropped support for NumPy 2.2; JAX now requires NumPy 2.3 or newer.
+  * JAX CUDA 12 wheels (`jax[cuda12]`) now support pre-Ampere GPUs only
+    (`sm_50` through `sm_75`, including V100 and T4) and raise an error on
+    Ampere (`sm_80`) and newer GPUs. Use `jax[cuda13]` (now also the default
+    for `jax[cuda]`) on Ampere and newer GPUs.
+  * Removed `jax.lax.psend` and `jax.lax.precv`, which were deprecated in
+    JAX v0.12.0.
+
+* Deprecations
+  * `jax.experimental.thunky` is deprecated; use {mod}`jax.executor` instead
+    (`jax.executor.call_executor_p` replaces `call_thunky_p`).
+
+* Bug fixes
+  * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
+    returning exact zeros for large `p` ({jax-issue}`#43694`).
+
+## JAX 0.12.2 (December 21, 2026)
+
 * New features
+  * Promoted `jax.experimental.thunky` to {mod}`jax.executor` (available via
+    explicit `import jax.executor`) for authoring, inspecting, splicing, and
+    executing XLA GPU `ThunkExecutor` programs, with integration support added
+    for the oneAPI PJRT plugin.
+  * Added {func}`jax.lax.dot_general_ext` along with
+    {class}`jax.lax.BlockScaling` and {class}`jax.lax.StructuredSparsity`,
+    extending {func}`jax.lax.dot_general` with per-block scale factors (and
+    optional zero points and `block_sizes`) and `1:m` structured sparsity.
+  * Added {func}`jax.execution_options` to pass runtime-defined custom options
+    to each execution of jitted and AOT-compiled functions without retracing or
+    recompiling. Nested contexts merge their options, with inner values taking
+    precedence.
+  * Setting configuration option `jax_embedded_constants_max_bytes=-1` now
+    embeds all closed-over constants in the lowered HLO code (disabling hoisting
+    constants as executable arguments). Use this instead of the removed
+    `jax_use_simplified_jaxpr_constants=False`; see {ref}`constants-note`.
+  * Added configuration option `jax_allowed_constants_max_bytes` to enforce an
+    upper limit on closed-over constant size in lowered code, raising an error
+    identifying the first use site when exceeded; see {ref}`constants-note`.
+  * Added the `jax_cpu_flush_subnormals` boolean configuration option (default
+    `True`); set `False` to disable flushing subnormal floats to zero on CPU.
+  * Added `grad` and `reread` keyword options to {func}`jax.ref.new_ref`
+    to disable differentiation (`grad=False`) or allow {func}`jax.remat` (under
+    `jax_remat3=True`) to re-read an unmutated `Ref` in the backward pass
+    (`reread=True`).
+  * {func}`jax.scipy.linalg.polar` with `method="qdwh"` now supports all matrix
+    shapes and both `side="right"` and `side="left"`.
+  * Added {func}`jax.scipy.special.cosm1` to accurately compute `cos(x) - 1`
+    for small `x` (and near multiples of `2 * pi`), with forward-, reverse-,
+    and higher-order differentiation and `bfloat16`/`float16` support.
+  * Added {func}`jax.scipy.special.betaincinv`, the inverse of the regularized
+    incomplete beta function in its last argument, with gradients with respect
+    to that argument only, like {func}`jax.scipy.special.betainc`.
+  * Added {func}`jax.scipy.stats.truncnorm.ppf` and
+    {func}`jax.scipy.stats.truncnorm.isf` with forward-, reverse-, and
+    higher-order differentiation, and added `bfloat16` and `float16` support
+    across {mod}`jax.scipy.stats.truncnorm` (evaluated internally in `float32`).
+  * Enabled `complex32` and `bcomplex32` (`float16` and `bfloat16` complex
+    types) in {func}`jax.lax.complex`, {func}`jax.lax.real`,
+    {func}`jax.lax.imag`, {func}`jax.lax.conj`, {func}`jax.lax.abs`, and
+    {func}`jax.numpy.iscomplexobj`.
+  * Added `float8_e5m3fnu` support to {mod}`jax.ffi`, and
+    declared oneAPI linear algebra and `threefry2x32` FFI targets stable for
+    {mod}`jax.export`.
+
+* Breaking changes
+  * `scipy` is no longer a required runtime dependency of `jax` or `jaxlib`;
+    install `scipy` explicitly if your code or optional SciPy-backed helpers
+    (e.g. `jax.experimental.sparse.linalg`) depend on it.
+  * `jax` and `jaxlib` now require `ml_dtypes` version 0.7.0 or newer; `int1`,
+    `uint1`, `float8_e5m3fnu`, `complex32`, and `bcomplex32` are now
+    unconditionally exported in {mod}`jax.numpy`.
+  * Removed the previously deprecated `jax.experimental.pallas.triton` module
+    and `jaxlib.triton` MLIR bindings. Migrate GPU Pallas kernels to
+    {mod}`jax.pallas.mosaic_gpu` (see {ref}`pallas-changelog`), or use the
+    official Triton bindings and
+    [`jax-triton`](https://github.com/jax-ml/jax-triton).
+  * Removed the `jax_use_simplified_jaxpr_constants` configuration option (and
+    `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS` environment variable). To embed all
+    closed-over constants instead of hoisting them as executable arguments
+    (formerly `jax_use_simplified_jaxpr_constants=False`), set
+    `jax_embedded_constants_max_bytes=-1`. See {ref}`constants-note` for
+    details.
+  * Removed the temporary `jax_accurate_default_erfc` configuration option; the
+    single-branch polynomial default lowering of {func}`jax.lax.erfc` enabled
+    in JAX 0.12.1 is now permanent.
+  * Input buffers marked for donation (`donate_argnums` / `donate_argnames`)
+    in {func}`jax.jit` are now always marked deleted after execution on CPU,
+    GPU, and TPU, even when XLA does not alias a donated input to an output
+    buffer.
+  * oneAPI Linux plugin wheels now target `manylinux_2_35` (`glibc >= 2.35`),
+    up from `manylinux_2_31`.
+
+* Deprecations
+  * Calling {func}`jax.numpy.dot` with `a.ndim >= 2` and `b.ndim > 2` is now
+    deprecated (following NumPy 2.6). Use {func}`jax.numpy.tensordot` with
+    `axes=(-1, -2)` to preserve the current behavior, or
+    {func}`jax.numpy.matmul` for batched matrix multiplication.
+  * Passing `mode="full"` to {func}`jax.numpy.linalg.qr` is now deprecated in
+    favor of `mode="reduced"` (following its removal in NumPy 2.6).
+  * Passing an incompatible `preferred_element_type` to {func}`jax.lax.dot`,
+    {func}`jax.lax.dot_general`, {func}`jax.lax.ragged_dot`,
+    {func}`jax.lax.ragged_dot_general`, or higher-level contractions such as
+    {func}`jax.numpy.matmul` and {func}`jax.numpy.einsum` is now deprecated and
+    will raise a `TypeError` in a future release ({jax-issue}`#42951`,
+    {jax-issue}`#43455`).
+
+* Changes
+  * Bumped the pinned `libtpu` dependency for `jax[tpu]` from `0.0.53.*` to
+    `0.0.55.*`.
+  * `jaxlib` now builds and links 64-bit (ILP64) Reference LAPACK 3.12.1 from
+    source instead of loading `scipy.linalg` at runtime, fixing 32-bit integer
+    overflows on large matrices ({jax-issue}`#10411`, {jax-issue}`#10420`,
+    {jax-issue}`#20904`, {jax-issue}`#35919`) and running batched CPU LAPACK
+    calls in parallel ({jax-issue}`#36927`).
+  * CPU and GPU PJRT devices (and TPU PJRT devices with `libtpu >= 0.0.56`) now
+    always expose the transfer-only `"swap"` addressable memory space.
+  * Disabled `jax_captured_constants_warn_bytes` by default (now `-1`).
+  * Differentiating {func}`jax.lax.scan` no longer hoists loop-invariant body
+    expressions during partial evaluation, keeping zero-argument callbacks
+    inside the loop under {func}`jax.grad` ({jax-issue}`#16637`) and avoiding
+    stacked copies of loop-invariant residuals ({jax-issue}`#43346`).
+  * Operations in {func}`jax.custom_vjp` backward rules now include their
+    backward-rule source frames ahead of the forward call site.
+  * Rewrote {mod}`jax.scipy.stats.truncnorm` (`logpdf`, `pdf`, `logcdf`, `cdf`,
+    `logsf`, and `sf`) with custom derivatives, improving accuracy on narrow
+    intervals and in the tails, avoiding upfront broadcasting of `(a, b)` to
+    the shape of `x`, and supporting accurate higher-order differentiation.
+  * {func}`jax.random.gumbel` (and {func}`jax.random.categorical`) with
+    `dtype=float32` and `mode="highest"` now draws two bit streams in a single
+    PRNG pass (`num_streams=2`), changing the exact random values produced for
+    a fixed key under multi-stream PRNGs (the output distribution is
+    unchanged).
+  * A {func}`jax.jit`-decorated function with `compiler_options` can now be
+    called inside another `jit` or transformed with, e.g., {func}`jax.grad` or
+    {func}`jax.linearize`. Under top-level transformations its
+    `compiler_options` still apply; inside another `jit` they are ignored
+    (logged at `WARNING` when `jax_log_compiles` is enabled). Previously this
+    raised a `ValueError`.
+  * `jax_numpy_dtype_promotion='strict'` now allows promotion between real and
+    complex floating-point dtypes when the real dtype matches the complex
+    element dtype (`float32` with `complex64`, and `float64` with `complex128`),
+    as well as between `float32` or `float64` and weakly-typed Python `complex`
+    scalars. Promotions that change floating-point precision (such as `float32`
+    with `complex128`, or `float16` with `complex64`) still raise a
+    {class}`~jax.dtypes.TypePromotionError`.
+  * On CPU, {func}`jax.lax.exp2` ({func}`jax.numpy.exp2`) now uses vectorized
+    SIMD kernels (within 1.0 ULP, relaxed from 0.5 ULP) and {func}`jax.lax.exp`
+    uses YNNPACK SIMD kernels (`float64` error tightened from 2.0 to 1.5 ULPs);
+    also improved accuracy in {func}`jax.scipy.special.kl_div` and
+    {mod}`jax.scipy.stats.cauchy`.
+  * Packaging updates: Linux wheels dynamically link `libgcc_s.so.1` instead of
+    bundling `libunwind` (`manylinux_2_27` unchanged), Windows builds move to
+    C++20 / LLVM 22, hermetic CUDA builds use NCCL 2.32.7, and ROCm 10 builds
+    target ROCm 10.2.
+
+* Bug fixes
+  * Duplicate indices in `argnums` now raise `ValueError` in {func}`jax.grad`,
+    {func}`jax.value_and_grad`, {func}`jax.jacfwd`, {func}`jax.jacrev`, and
+    {func}`jax.fwd_and_bwd` ({jax-issue}`#42952`).
+  * Fixed {func}`jax.numpy.linalg.eigh` and {func}`jax.lax.linalg.eigh` on TPU
+    for matrices larger than 256 rows: singular or trivial QDWH split points
+    are now retried with perturbed shifts instead of silently returning wrong
+    eigenvalues, and non-finite inputs now return `nan` instead of hanging
+    ({jax-issue}`#43429`).
+  * Added a custom JVP rule for {func}`jax.numpy.linalg.lstsq` (fixing `nan`
+    gradients at repeated singular values) and fixed batched JVP column
+    permutation in pivoted {func}`jax.lax.linalg.qr`.
+  * Fixed intermediate gradient overflow in {func}`jax.lax.rsqrt`
+    ({jax-issue}`#43279`) and {func}`jax.scipy.special.xlogy` /
+    {func}`jax.scipy.special.xlog1py` ({jax-issue}`#43242`), plus a `float32`
+    GPU step-error inconsistency in `jax.experimental.ode.odeint`.
+  * Fixed {func}`jax.shard_map` and {func}`jax.vmap` reusing cached mesh/axis
+    state across calls, `AbstractMesh` reshaping in {func}`jax.shard_map`
+    ({jax-issue}`#43492`), and `jax.experimental.multihost_utils` collectives
+    when `jax.devices()` is not grouped by `process_index`.
+  * Made jaxpr tracing deterministic regardless of Python cyclic GC timing
+    ({jax-issue}`#43435`).
+  * Fixed persistent compilation cache keys for multi-process CPU runs
+    ({jax-issue}`#42734`) and Python 3.14+ `compression.zstd`.
+  * {func}`jax.numpy.logspace` now broadcasts a non-scalar `base` against
+    `start` and `stop` and expands it along `axis`, as NumPy does. Previously
+    it returned the wrong shape or values, or raised an error.
+  * Fixed {mod}`jax.scipy.stats.truncnorm` bugs: functions now return `nan`
+    when `scale <= 0` (matching SciPy), `logpdf` and `pdf` no longer return
+    `nan`, `-inf`, or `0` when `scale**2` underflows or overflows, and
+    derivatives no longer produce `nan` at infinite bounds, in the tails, or at
+    or outside the support boundaries.
+  * Fixed second-order differentiation of {func}`jax.scipy.special.erfcx` on
+    non-scalar arrays.
+  * Fixed {func}`jax.scipy.signal.stft`, {func}`jax.scipy.signal.csd` and
+    {func}`jax.scipy.signal.welch` passing transposed segments to a callable
+    `detrend`, which produced incorrect results; segments are now passed in the
+    same layout as in SciPy ({jax-issue}`#42599`).
+  * {func}`jax.numpy.polyfit` now accepts integer coordinates when using the
+    default `rcond` ({jax-issue}`#43102`).
+  * {func}`jax.scipy.sparse.linalg.cg`, {func}`~jax.scipy.sparse.linalg.gmres`
+    and {func}`~jax.scipy.sparse.linalg.bicgstab` can now be differentiated in
+    reverse mode when used as the tangent solve of {func}`jax.lax.custom_root`
+    or inside a {func}`jax.custom_jvp` rule, which previously raised
+    `NotImplementedError` ({jax-issue}`#33872`, {jax-issue}`#5309`), and
+    `gmres` no longer computes a `nan` tolerance when the right-hand side has
+    zero norm.
+  * Fixed {func}`jax.numpy.linalg.tensorsolve` with unsorted `axes`, complex
+    {func}`jax.numpy.logaddexp` and {func}`jax.numpy.logaddexp2` overflow and
+    infinite-input handling ({jax-issue}`#42942`), {func}`jax.nn.one_hot` index
+    wraparound on narrow integer inputs, and {func}`jax.scipy.special.hyp2f1`
+    hangs for large `|a|` ({jax-issue}`#42939`).
+  * Fixed free-threaded Python race conditions in `jaxlib` caches, a Windows
+    `ImportError` when importing `jaxlib._jax`, and warm {func}`jax.jit` calls
+    silently accepting non-native byte-order NumPy arrays
+    ({jax-issue}`#42712`).
+  * Included XLA:GPU and ROCm fixes for batched TRSM chunking above 65,535
+    entries, RCCL symmetric memory, packed `float16`/`bfloat16` scatter atomic
+    adds, per-card SMI device queries, and non-adjacent batch dimensions in
+    `GemmFusion` transpose rewriting.
+
+## JAX 0.12.1 (November 18, 2026)
+
+* New features
+  * Pallas APIs are now available under `jax.pallas` (`jax.pallas`,
+    `jax.pallas.tpu`, `jax.pallas.tpu_sc`, `jax.pallas.mosaic_gpu`, and
+    `jax.pallas.fuser`, via explicit `import jax.pallas`). Existing imports from
+    `jax.experimental.pallas` remain valid, while `triton` and `ops` stay under
+    `jax.experimental.pallas`. See {ref}`pallas-changelog` for Pallas-specific
+    changes.
+  * Added a keyword-only `with_logs` option to {func}`jax.grad` and
+    {func}`jax.value_and_grad`, returning backward-pass logs alongside
+    gradients without calling {func}`jax.vjp` directly. With `with_logs=True`,
+    `grad` returns `(grad, logs)` (or `(grad, aux, logs)` when `has_aux=True`),
+    and `value_and_grad` returns `(val, (grad, logs))` (or
+    `((val, aux), (grad, logs))`).
+  * Added `jax.avals` (along with `Mesh.axes` and `AbstractMesh.axes`) for
+    concise construction of abstract array types (`ShapedArray`) with
+    optional sharding annotations, such as `f32[3@X]` and `f32[()]`.
+  * On Python 3.14 and later, {func}`jax.debug.print` now accepts PEP 750
+    template strings (for example, `jax.debug.print(t"hello {x}")`)
+    ({jax-issue}`#41565`).
+  * Added `F8E4M3FN_F8E4M3FN_F32_X3` and `F8E4M3FN_F8E4M3FN_F32_X4` to
+    {class}`jax.lax.DotAlgorithmPreset` (and `jax_default_matmul_precision`)
+    for emulating `bfloat16` precision matrix multiplications on `bfloat16` or
+    `float32` inputs using 3 or 4 `float8_e4m3fn` products accumulated in
+    `float32`.
+  * Added CPU support for `jax.lax.DotAlgorithmPreset.F16_F16_F32`, fixing
+    {func}`jax.nn.dot_product_attention` with `implementation="xla"` and
+    `float16` inputs under `jit` and `grad` on CPU.
+  * Added {func}`jax.lax.fma` and {func}`jax.lax.fmuladd` for fused
+    multiply-add (`a * b + c`). `fma` performs a single-rounding fused
+    multiply-add where supported; `fmuladd` uses fused multiply-add when
+    available and falls back safely otherwise ({jax-issue}`#23919`).
+    {func}`jax.lax.polynomial` now uses `fmuladd` for floating-point evaluation.
+  * Added {func}`jax.lax.sinpi`, {func}`jax.lax.cospi`, and
+    {func}`jax.lax.tanpi`, which compute `sin(pi * x)`, `cos(pi * x)`, and
+    `tan(pi * x)` more accurately than multiplying by `pi` first. They return
+    exact values at integers and half-integers and stay accurate for large
+    inputs. Window functions ({func}`jax.numpy.blackman`,
+    {func}`jax.numpy.hamming`, {func}`jax.numpy.hanning`),
+    {func}`jax.scipy.signal.stft`, {func}`jax.scipy.special.fresnel`, and
+    Lanczos {func}`jax.image.resize` now use them for better accuracy.
+  * Added {func}`jax.lax.asinpi`, {func}`jax.lax.acospi`,
+    {func}`jax.lax.atanpi`, and {func}`jax.lax.atan2pi`, which compute the
+    inverse trigonometric functions divided by `pi` (`asin(x) / pi`,
+    `acos(x) / pi`, `atan(x) / pi`, and `atan2(x, y) / pi`).
+  * Added {func}`jax.lax.exp2m1` and {func}`jax.lax.log2p1`, which compute
+    `2**x - 1` and `log2(1 + x)` without losing precision near `x = 0`.
+  * Added {func}`jax.scipy.special.gammaincinv` and
+    {func}`jax.scipy.special.gammainccinv`, the inverses of the regularized
+    lower and upper incomplete gamma functions, with gradients with respect to
+    both arguments ({jax-issue}`#5350`).
+  * Added {func}`jax.scipy.special.jn`, {func}`jax.scipy.special.yn`,
+    {func}`jax.scipy.special.iv`, and {func}`jax.scipy.special.kn`, providing
+    accurate evaluation of integer-order Bessel functions and modified Bessel
+    functions of the first and second kind (for static integer orders, with
+    support for real and complex inputs and automatic differentiation).
+  * Added {func}`jax.scipy.special.ndtri_exp`, the inverse of
+    {func}`jax.scipy.special.log_ndtr` (`ndtri(exp(y))` without underflow or
+    cancellation in log-probability space), supporting accurate forward-,
+    reverse-, and higher-order differentiation.
+  * {func}`jax.numpy.histogram_bin_edges` and {func}`jax.numpy.histogram` now
+    accept `bins="sqrt"` and `bins="sturges"` to choose bin counts
+    automatically, matching NumPy ({jax-issue}`#42199`).
+  * Added the keyword-only `device` argument to {func}`jax.numpy.logspace` and
+    {func}`jax.numpy.geomspace` ({jax-issue}`#41659`).
+  * Added the keyword-only `correction` argument (NumPy 2.0 alias for `ddof`)
+    to {func}`jax.numpy.nanvar` and {func}`jax.numpy.nanstd`
+    ({jax-issue}`#41696`).
+  * Added an optional `mode` keyword argument to {func}`jax.random.normal`
+    (controlled by the new `jax_random_normal_mode` config option, default
+    `"low"`). `"low"` keeps existing behavior (truncating around ±5.3 standard
+    deviations in `float32`); `"high"` uses more random bits per sample (~±6.3
+    in `float32`, ±9.4 in `float64`), and `"highest"` uses two random streams
+    to reach roughly ±9.1 in `float32` without enabling `x64`.
+  * Added an optional keyword-only `mode` argument to
+    {func}`jax.random.truncated_normal` (default `"low"`). Setting `mode="high"`
+    improves tail accuracy and eliminates boundary clamping spikes at extreme
+    truncation bounds and in 16-bit floating-point types.
+  * Added a keyword-only `num_streams` argument to {func}`jax.random.bits` to
+    generate a tuple of `1`, `2`, or `4` independent unsigned integer arrays in
+    parallel from the underlying generator's native bit streams.
+  * Added optional `out_sharding` support to {func}`jax.lax.scatter` (and
+    `scatter_add`, `scatter_sub`, `scatter_mul`, `scatter_min`, `scatter_max`,
+    `scatter_apply`), {func}`jax.lax.gather`, {func}`jax.numpy.take`
+    (`Array.take`), {func}`jax.numpy.take_along_axis`, {func}`jax.numpy.sum`,
+    {func}`jax.numpy.max`, {func}`jax.numpy.quantile`,
+    {func}`jax.numpy.nanquantile`, and {func}`jax.numpy.nanpercentile` (and
+    native pass-through in {func}`jax.numpy.percentile`).
+  * {func}`jax.lax.top_k`, {func}`jax.lax.approx_max_k`, and
+    {func}`jax.lax.approx_min_k` now support sharded reduction axes under
+    explicit sharding.
+  * {func}`jax.dlpack.from_dlpack` (and {func}`jax.numpy.from_dlpack`) now
+    accept `jax.experimental.layout.Format` in their `device` argument to
+    specify device-local layouts (such as a linear layout `tiling=((1,),)` for
+    TPU pinned host memory buffers, `kDLTPUHost`; `Layout.AUTO` is not
+    supported). When `copy=None`, importing `kDLTPUHost` buffers now falls back
+    to copying if zero-copy sharing is not possible.
+  * {func}`jax.experimental.serialize_executable.serialize` now supports saving
+    and loading compiled functions that capture large constant arrays (see
+    Breaking changes regarding format version).
+  * [ROCm] Added `pip` extras (`jax[rocm]`, `jax[rocm7]`, `jax[rocm10]`, and
+    per-GPU-target `jax[rocm7-device-<gfxNNN>]` /
+    `jax[rocm10-device-<gfxNNN>]`) to install AMD's TheRock ROCm wheels directly
+    from AMD's package index without a pre-installed system ROCm
+    (`jax[rocm7-local]` remains for pre-installed ROCm) ({jax-issue}`#41331`).
+
+* Breaking changes
+  * The `jax_use_simplified_jaxpr_constants` configuration flag is now `True`
+    by default. Non-scalar constant arrays captured from outside a jitted
+    function are now passed as separate inputs to compiled executables rather
+    than embedded inline, reducing executable size and avoiding host copies
+    during lowering. See {ref}`constants-note` for details, including how to
+    recognize a breakage and migrate your code. You can temporarily set
+    `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=False` to restore the previous behavior;
+    the flag will be removed in a future release.
+  * Removed support for the legacy GSPMD partitioner
+    (`jax_use_shardy_partitioner=False`). JAX now always uses the Shardy
+    partitioner, which has been the default for about a year. Custom
+    partitioning rules in `jax.experimental.custom_partitioning` that only
+    implement legacy GSPMD callbacks (instead of `sharding_rule`) now raise
+    `NotImplementedError`.
+  * Updated the binary format written by
+    {func}`jax.experimental.serialize_executable.serialize` to version 3 to
+    support captured constant arrays. Loading executables saved with JAX
+    `0.12.0` or earlier via
+    {func}`jax.experimental.serialize_executable.deserialize_and_load` now
+    raises `ValueError`.
+  * `jax.random` samplers now propagate `out_sharding` directly per shard
+    instead of falling back to automatic sharding or inserting hidden
+    all-gathers. Requesting an `out_sharding` that shards non-key dimensions
+    now requires a partitionable generator (`threefry2x32`, `rbg`, or
+    `unsafe_rbg`, with `jax_threefry_partitionable=True`), raising
+    `NotImplementedError` otherwise. Conflicting parameter shardings or
+    sharding non-batch axes in composite samplers (`permutation`,
+    `categorical`, `multivariate_normal`, `orthogonal`, `poisson`) now raise
+    `ShardingTypeError`.
+  * {func}`jax.random.poisson` with `method="exact"` (the default) now keeps
+    the first accepted sample per element so draws do not depend on how the
+    array is sharded across devices. This can change the exact integer values
+    drawn for multi-element arrays when `lam >= 10`.
+  * {func}`jax.numpy.histogram` now requires `out_sharding` to be fully
+    replicated (raising `ShardingTypeError` otherwise) and, under explicit
+    sharding, requires `weights` to match the sharding of `a`.
+  * {func}`jax.scipy.signal.welch` and {func}`jax.scipy.signal.csd` (as well as
+    {func}`jax.scipy.signal.stft` when explicitly passed `nperseg=None`) now
+    default `nperseg` to `256` when `window` is a string or tuple, matching
+    SciPy and the documentation. Previously, inputs longer than `256` used the
+    full signal length, so output shapes and values may change
+    ({jax-issue}`#40012`).
+
+* Deprecations
+  * {class}`jax.sharding.SingleDeviceSharding` is deprecated. Use
+    `jax.sharding.make_single_device_sharding` to construct a single-device
+    sharding, and `jax.sharding.is_single_device_sharding` to check whether a
+    sharding targets a single device (replacing
+    `isinstance(..., SingleDeviceSharding)`).
+  * The `jax_use_shardy_partitioner` configuration flag is deprecated and is now
+    a no-op (setting it to `False` is silently ignored). JAX always uses the
+    Shardy partitioner, and the flag will be removed in a future release.
+  * `jax.scipy.special.bessel_jn` is deprecated; use
+    {func}`jax.scipy.special.jn` instead, which is more accurate and evaluates
+    only the single `n`-th Bessel function directly (note that `bessel_jn`
+    returned all orders `0..v`, whereas `jn(n, z)` returns only order `n`).
+
+* Changes
+  * On GPU, when neither `XLA_CLIENT_MEM_FRACTION` nor its deprecated alias
+    `XLA_PYTHON_CLIENT_MEM_FRACTION` is set, JAX now preallocates 75% of GPU
+    memory at startup and allows the default GPU memory pool to grow up to
+    available device memory as needed for ordinary (non-collective) buffers
+    (XLA's `0.75+` policy). Set `XLA_CLIENT_MEM_FRACTION=0.75` to keep the
+    previous fixed limit. Explicit XLA memory-policy flags take precedence, and
+    allocator modes that do not support growth retain their existing behavior
+    ({jax-issue}`#41831`).
+  * Cached per-primitive compiled wrappers when running {func}`jax.shard_map`
+    eagerly (outside `jax.jit` or under `jax.disable_jit()`), avoiding repeated
+    recompilation ({jax-issue}`#42470`).
+  * {meth}`jax.sharding.NamedSharding.shard_shape` now supports meshes with
+    manual axes.
+  * Enabled the custom derivative rule for {func}`jax.nn.softmax` (and
+    {func}`jax.scipy.special.softmax`) by default
+    (`jax_softmax_custom_jvp=True`), improving memory use and numerical
+    stability during differentiation. Set
+    `jax.config.update("jax_softmax_custom_jvp", False)` to temporarily restore
+    the previous behavior.
+  * On CPU, {func}`jax.lax.log` and {func}`jax.lax.log1p` now use vectorized
+    kernels on x86-64 (AVX2/AVX-512) and ARM64 (NEON), speeding up `float64` by
+    1.7×–4.4× and `float32` by 19%–37%. This improves `float32` accuracy for
+    `log1p`, `log10`, `logit`, `acosh`, `asinh`, and `atanh`, and relaxes
+    `float64` CPU `log` max error from 0.5 to 1.5 units in the last place
+    (ULPs), matching GPU; CPU tests expecting bit-exact `float64` `log` may see
+    ~1 ULP shifts.
+  * On GPU and TPU, `accumulate` for {func}`jax.numpy.bitwise_and`,
+    {func}`jax.numpy.bitwise_or`, {func}`jax.numpy.bitwise_xor`,
+    {func}`jax.numpy.logical_and`, {func}`jax.numpy.logical_or`,
+    {func}`jax.numpy.logical_xor`, {func}`jax.numpy.maximum`, and
+    {func}`jax.numpy.minimum` now uses a parallel prefix scan for integer and
+    boolean outputs, which is much faster for long axes ({jax-issue}`#28097`).
+  * {func}`jax.scipy.fft.dct` and {func}`jax.scipy.fft.idct`
+    ({func}`jax.scipy.fft.idctn`) now use real FFTs (`rfft` / `irfft`) instead
+    of full complex FFTs, speeding up batched `idct` by up to 2.7× on GPU and
+    9.4× on CPU ({jax-issue}`#42467`, {jax-issue}`#42583`).
+  * Simplified gradients of {func}`jax.numpy.logaddexp` and
+    {func}`jax.numpy.logaddexp2` using {func}`jax.lax.logistic`, making
+    gradient evaluation ~2–3× faster on CPU. Note that the gradient at
+    `(inf, inf)` now returns `nan` instead of `1.0` ({jax-issue}`#41914`).
+  * Replaced large elementwise computations for {func}`jax.lax.lgamma`
+    ({func}`jax.scipy.special.gammaln`) and {func}`jax.lax.digamma`
+    ({func}`jax.scipy.special.digamma`) with dedicated vectorized CPU kernels
+    (using `highway`, added as a `MODULE.bazel` dependency) and GPU kernels
+    (CUDA/ROCm), improving compile time and speed while keeping error within
+    0.5 ULP (`bfloat16`) and 1.0 ULP (`float16`, `float32`, `float64`) across
+    CPU, GPU, and TPU. Also preserves very small (subnormal) inputs on GPU
+    instead of returning `±inf`.
+  * Mixed real and complex {func}`jax.numpy.add`, {func}`jax.numpy.subtract`,
+    {func}`jax.numpy.multiply`, and {func}`jax.numpy.true_divide`
+    (`complex / real`) no longer convert the real input to complex before
+    operating. This avoids unnecessary operations on zeros and fixes edge cases
+    with infinities and signed zeros (for example, `0.5 * (inf + 1j)` now
+    returns `inf + 0.5j` instead of `inf + nan*j`).
+  * Enabled a more accurate default implementation of {func}`jax.lax.erfc` (and
+    {func}`jax.scipy.special.erfc`) (`jax_accurate_default_erfc=True`). It uses
+    fewer operations, preserves very small (subnormal) outputs on CPU and GPU,
+    returns `1.0` at `±0.0`, and reduces worst-case rounding error (`float32`:
+    from ~66 down to ≤7.0 ULPs on CPU, ≤7.5 on GPU, ≤9.5 on TPU v6e/7x, and
+    ≤69.0 on TPU v2–v5p; `float64`: from ≥350 down to ≤10.0 on CPU and GPU).
+    With `accuracy=jax.lax.AccuracyMode.HIGHEST`, worst-case error drops to
+    ≤1.5–2.0 ULPs with fewer operations, and `bfloat16` drops from 63 to 25 ops
+    with identical results. Set `jax_accurate_default_erfc=False` to temporarily
+    restore the previous behavior.
+  * Enabled the more accurate implementation of {func}`jax.lax.erf_inv` by
+    default (`jax_accurate_erf_inv=True`), fixing large precision loss near
+    `|x| = 1` (`float32`: ~65 down to ≤2.0 ULPs on CPU, ≤2.5 on GPU/TPU v6e/7x,
+    and ≤5.5 on TPU v5p; `float64`: ~500,000 down to ≤2.5 ULPs on CPU and GPU).
+    Also improved first- and higher-order derivative accuracy near `|x| = 1`.
+    Callers such as {func}`jax.scipy.special.erfinv`,
+    {func}`jax.scipy.special.ndtri`, and default normal random samplers may see
+    small last-bit numerical changes; set `jax_accurate_erf_inv=False` to
+    temporarily restore the previous behavior.
+  * {func}`jax.lax.exp2` / {func}`jax.numpy.exp2` and {func}`jax.lax.log2` /
+    {func}`jax.numpy.log2` now lower directly to native operations and support
+    `accuracy=jax.lax.AccuracyMode.HIGHEST`, greatly reducing rounding error
+    across dtypes and backends (for example, `exp2` `float32` CPU: 68.5 → 0.5
+    ULP, GPU: 69.0 → 2.5 ULP; `float64` CPU: 719.0 → 0.5 ULP, GPU: 719.0 → 1.0
+    ULP).
+  * Improved numerical accuracy across several math and special functions:
+    * {func}`jax.scipy.special.gamma` and {func}`jax.scipy.special.factorial`:
+      ≤0.5 ULP (`bfloat16`) and ≤1.0 ULP (`float16`/`float32`/`float64`) across
+      CPU, GPU, and TPU; exact `factorial` up to `34!` (`float32`) and `170!`
+      (`float64`); preserves subnormal inputs on GPU.
+    * {func}`jax.lax.sinh` and {func}`jax.lax.cosh`: vectorized CPU/TPU
+      implementations cut `float32` error to ≤1.0 ULP (down from 25 ULPs on CPU
+      and up to ~1794 ULPs on TPU) and `float64` CPU error from 496 to ≤2.0
+      ULPs, and fix premature `sinh` overflow near `±89.4`.
+    * {func}`jax.lax.asin` and {func}`jax.lax.acos`: improved CPU and TPU
+      `float32` error to ≤1.0 ULP and stopped flushing tiny normal inputs to
+      zero in `asin` on TPU.
+    * {func}`jax.lax.rsqrt`: tightened `float32` CPU error to ≤1.0 ULP on AVX
+      x86-64 CPUs (≤1.5 ULP on ARM) by always running two refinement steps on
+      both Intel and AMD CPUs.
+    * {func}`jax.lax.bessel_i0e` and {func}`jax.lax.bessel_i1e`: faster
+      implementation (~32 vs 85 ops in `float32`) cutting `float32` error from
+      8.0 / 15.5 down to ≤2.0–3.0 ULPs and `float64` from 7.5–10.5 down to ≤2.0
+      ULPs.
+    * {func}`jax.scipy.special.logit`: fixed severe precision loss near `0.5`
+      and `1` (≤2.0–3.0 ULPs in `float32`, ≤1.5 ULPs in `float64` on CPU/GPU).
+    * {func}`jax.scipy.special.betaln` and {func}`jax.scipy.stats.t.logpdf`:
+      rewritten `betaln` improves accuracy for extreme ratios and negative or
+      tiny inputs (raising `ValueError` for complex inputs), and `t.logpdf`
+      avoids catastrophic cancellation for large degrees of freedom and in
+      `float32` on TPU ({jax-issue}`#38243`, {jax-issue}`#39106`,
+      {jax-issue}`#41203`).
+    * {func}`jax.scipy.special.ndtr` and {func}`jax.scipy.special.log_ndtr`:
+      fixed large negative-tail error, positive-input precision loss, premature
+      overflow, and derivative `NaN`s, with accurate higher-order derivatives
+      ({jax-issue}`#41676`).
+    * {func}`jax.lax.logistic` ({func}`jax.nn.sigmoid`,
+      {func}`jax.scipy.special.expit`): avoids overflow for large negative
+      inputs on GPU and in `float16` across all backends, preserving very small
+      (subnormal) outputs instead of flushing prematurely to `0.0`.
+  * JAX now uses Bazel 9.3.1 to build from source.
+  * Linux and macOS source builds now compile with C++20 (Windows remains on
+    C++17). Linux wheels are built with LLVM 22, statically linked `libc++`,
+    and a `glibc 2.27` (`manylinux_2_27`) sysroot. Hermetic CUDA 13 builds
+    upgraded from CUDA `13.0.0` to `13.4.1`, and CUDA 12 source builds now
+    compile device code with Clang.
+  * Bumped the pinned `libtpu` dependency for `jax[tpu]` from `0.0.50.*` to
+    `0.0.53.*` ({jax-issue}`#42544`).
+  * Added support for building `jaxlib` against 64-bit integer BLAS/LAPACK
+    libraries (`-DJAX_LAPACK_ILP64`), and fixed
+    {func}`jax.scipy.linalg.lu_solve` when SciPy uses 64-bit integer LAPACK
+    with `jax_enable_x64=True`.
+  * [oneAPI] Plugin wheels are now built with C++20 and target
+    `manylinux_2_31` (`glibc 2.31`), allowing installation on older Linux
+    distributions ({jax-issue}`#42568`).
+
+* Bug fixes
+  * Fixed separate {func}`jax.jit` instances of the same function that differ
+    only in `static_argnums`, `static_argnames`, or `keep_unused` sharing
+    internal dispatch cache entries, which could run the executable compiled
+    for one instance with the arguments of another and return wrong results
+    ({jax-issue}`#42313`).
+  * Added `jax_high_dynamic_range_gumbel` to the `jax.jit` cache key
+    ({jax-issue}`#40609`).
+  * Fixed collective operations inside CPU loops ({func}`jax.lax.while_loop`)
+    and conditionals ({func}`jax.lax.cond`) overlapping with later collectives,
+    which could swap messages across processes or crash.
+  * Fixed a thread-pool deadlock when multiple batched CPU linear algebra
+    (LAPACK) calls run concurrently.
+  * Fixed a crash (`SIGSEGV`) during complex GPU eigendecomposition
+    ({func}`jax.lax.linalg.eig` / {func}`jax.numpy.linalg.eig`) when using
+    MAGMA due to insufficient host buffer alignment.
+  * Fixed a crash (`std::bad_function_call`) in `jaxlib` when transferring
+    duplicate host shards with forced copying enabled (for example,
+    `jax.device_put(..., may_alias=False)`).
+  * Fixed a potential crash when registering multi-stage foreign function
+    interface (FFI) targets via {func}`jax.ffi.register_ffi_target` (where the
+    `record` callback pointer was left uninitialized), and added support for
+    the `"record"` handler stage.
+  * Fixed CPU Python callbacks ({func}`jax.pure_callback`,
+    {func}`jax.experimental.io_callback`, and
+    `jax.experimental.buffer_callback`) flushing very small (subnormal)
+    floating-point values to zero.
+  * Fixed XLA compiler and runtime issues shipped in `jaxlib`:
+    * Out-of-memory failures for large GPU allocations (> 1 GiB) on WSL
+      despite sufficient free memory, by falling back to 1 GiB physical chunks
+      mapped into one contiguous virtual address range
+      (https://github.com/openxla/xla/pull/52820).
+    * Wrong numerical results on CPU when fusing a matrix multiplication with a
+      broadcasted constant right-hand operand and a reduction
+      ({jax-issue}`#41414`, {jax-issue}`#42549`).
+    * Wrong numerical results on ARM64 SME/SME2 CPUs when fusing a matrix
+      multiplication with a constant left-hand operand and a reduction
+      ({jax-issue}`#42651`).
+    * Wrong results on Hopper/Blackwell NVIDIA GPUs (`sm_90+`, CUDA 13.4+) for
+      large-stride `float64` column scatter overwrites ({jax-issue}`#41888`).
+    * Crash compiling a full-slice update (`.at[:].set(...)`) immediately
+      followed by reversing the array (`[::-1]`) ({jax-issue}`#41497`).
+    * `lax.log(lax.pow(a, b))` returning finite values instead of `NaN` for
+      negative bases under `jax.jit` ({jax-issue}`#41261`).
+    * Properly marks donated CPU buffers as deleted when an active host view
+      forces a copy, and marks multi-device arrays as deleted when donating a
+      non-first shard ({jax-issue}`#41256`).
+  * Fixed {func}`jax.lax.pmean` and constant {func}`jax.lax.psum` dividing or
+    multiplying every group by the first group's size when `axis_index_groups`
+    has uneven group sizes ({jax-issue}`#41132`).
+  * Fixed batching, autodiff, and sharding bugs in
+    {func}`jax.lax.ragged_all_to_all` ({jax-issue}`#41697`).
+  * Fixed {func}`jax.lax.while_loop` seeing stale values or dropping final
+    writes when `cond_fun` reads or writes a mutable `Ref`
+    ({jax-issue}`#41073`).
+  * Fixed {func}`jax.lax.polynomial` errors inside {func}`jax.shard_map` with
+    mixed constant and varying inputs ({jax-issue}`#41853`).
+  * Prevented silent wrong results (counting constants once per device) when
+    mixing unreduced or reduced arrays (under explicit sharding or `shard_map`)
+    with replicated constants in `pad`, `concatenate`/`stack`, and `select_n`.
+  * Fixed `out_sharding` being silently ignored when array indexing lowers to
+    static or dynamic slicing.
+  * Fixed `full_like` / `empty_like` in partially manual {func}`jax.shard_map`,
+    mesh context mismatches when differentiating `jax.jit` with `explicit_axes`,
+    and false-positive `ForbiddenCollectiveError` in
+    `jax.sharding.no_collectives` on 3-operand `einsum`.
+  * Fixed `jax.ref.new_ref(..., pin=True)` errors when reading/writing pinned
+    references ({jax-issue}`#41846`) or pinning buffers to TPU VMEM
+    ({jax-issue}`#41843`).
+  * Fixed sharded `philox2x32` / `philox4x32` (`lax.mulhi`) forward-compatibility
+    export and compatibility with older `jaxlib` builds.
+  * Fixed `jax.export` dropping `weak_type` on outputs across `serialize` and
+    `deserialize` (bumping serialization format from 12 to 13,
+    backward-compatible with older payloads) ({jax-issue}`#41007`), baking
+    caller stack traces into exported MLIR modules (causing non-deterministic
+    exports and cache misses), and lowering `jax.lax.platform_dependent`
+    branches for incompatible platforms during multi-platform export.
+  * Fixed gradient `Ref` accumulator forwarding in
+    `jax.custom_vjp.defvjp_with_accums` and
+    `jax.custom_gradient(with_accums=...)` through `checkpoint`, `jit`, `scan`,
+    and `checkify`; also fixed `remat` with tuple `prevent_cse` and closed-over
+    constants, improved leaked-tracer error messages, and avoided copying in
+    {func}`jax.numpy.moveaxis` when no axes move ({jax-issue}`#41717`).
+  * Fixed {func}`jax.vmap` of {func}`jax.numpy.stack` emitting an unnecessary
+    transpose when stacking along the batched axis ({jax-issue}`#41794`).
+  * Fixed out-of-bounds unsigned integer indices (such as large `uint64` or
+    `uint32` values) wrapping around modulo `2**32` instead of clamping when
+    cast to signed `int32` during indexing ({jax-issue}`#42657`).
+  * Fixed overflow when wrapping negative indices of narrow signed integer
+    dtypes (such as `int8(-1)`) on long axes across indexing, dynamic slicing,
+    {func}`jax.numpy.take`, and {func}`jax.numpy.put`; also made `jax.ds`
+    slices consistent between eager and `jit` execution ({jax-issue}`#42354`,
+    {jax-issue}`#42377`).
+  * Fixed {func}`jax.numpy.interp` returning `nan` at and around sample points
+    whose `fp` value is infinite; it now returns the sample value or the signed
+    infinity, matching NumPy. For complex `fp`, the real and imaginary parts
+    are now interpolated separately, as in NumPy ({jax-issue}`#42318`). Also
+    fixed `interp` mishandling narrow intervals, duplicate trailing `xp`
+    coordinates, `NaN` query inputs, and `NaN` derivatives at narrow or
+    duplicate boundaries ({jax-issue}`#42650`).
+  * Fixed {func}`jax.numpy.modf` returning `nan` as the fractional part for
+    infinite inputs; it now returns a signed zero, matching NumPy
+    ({jax-issue}`#41102`).
+  * Fixed {func}`jax.numpy.nonzero`, {func}`jax.numpy.flatnonzero`, and
+    {func}`jax.numpy.argwhere` ignoring `fill_value` on empty arrays
+    ({jax-issue}`#42233`).
+  * Fixed {func}`jax.numpy.nan_to_num` overwriting custom replacement values a
+    second time when replacing `NaN` with infinity ({jax-issue}`#42406`).
+  * Fixed infinite loops in {func}`jax.numpy.gcd` and {func}`jax.numpy.lcm` for
+    minimum representable signed integers such as `int32(-2**31)`
+    ({jax-issue}`#40840`).
+  * Fixed {func}`jax.numpy.choose` wrapping indices when the number of choices
+    exceeds a narrow index dtype's maximum ({jax-issue}`#42464`).
+  * Fixed {func}`jax.numpy.kron` and {func}`jax.numpy.vander` failing on
+    boolean inputs ({jax-issue}`#42462`).
+  * Fixed weighted {func}`jax.numpy.quantile`, {func}`jax.numpy.nanquantile`,
+    {func}`jax.numpy.percentile`, and {func}`jax.numpy.nanpercentile` (with
+    `method="inverted_cdf"`) returning zero-weight elements at `q=0`
+    ({jax-issue}`#42190`).
+  * {func}`jax.scipy.linalg.polar` with `method="qdwh"` now honors
+    `max_iterations` and accepts `eps`, as documented; previously
+    `max_iterations` was silently ignored and any non-`None` `eps` raised a
+    `ValueError`. Both `eps` and `max_iterations` are now static arguments of
+    `polar` (for all `method` values), so passing a traced value for either
+    raises an error ({jax-issue}`#41917`).
+  * Fixed wrong forward-mode derivatives (`jvp`) of pivoted QR decomposition
+    ({func}`jax.lax.linalg.qr`, {func}`jax.scipy.linalg.qr`) for wide matrices
+    (`m < n`) ({jax-issue}`#42634`).
+  * Fixed {func}`jax.scipy.linalg.toeplitz` and {func}`jax.scipy.linalg.hankel`
+    spreading a single `NaN` or `inf` across the entire output matrix
+    ({jax-issue}`#38635`, {jax-issue}`#38636`).
+  * Fixed {func}`jax.scipy.sparse.linalg.cg` producing `NaN`s or stopping early
+    when the right-hand side or initial guess has very small or very large
+    magnitude (for example, during differentiation with a preconditioner)
+    ({jax-issue}`#40254`).
+  * Fixed {func}`jax.scipy.signal.convolve`, `convolve2d`, `correlate`, and
+    `correlate2d` raising `ValueError` on mixed-size multidimensional arrays
+    for `mode="full"` and `mode="same"`, matching SciPy ({jax-issue}`#42063`).
+  * Fixed wrong derivatives for padded entries in
+    {func}`jax.experimental.sparse.coo_fromdense` and
+    {func}`jax.experimental.sparse.csr_fromdense` (`COO`/`CSR`/`CSC.fromdense`)
+    when `nse > nnz` ({jax-issue}`#40624`).
+  * Fixed {func}`jax.experimental.sparse.bcoo_reshape` (`BCOO.reshape`)
+    miscomputing shapes for sparse arrays with dense dimensions
+    ({jax-issue}`#24795`).
+  * Fixed overflow and underflow in derivatives of division (`x / y`,
+    {func}`jax.lax.div`) for very large or very small denominators
+    ({jax-issue}`#37909`).
+  * Fixed overflow, cancellation in higher-order derivatives, and `NaN`
+    gradients at single-axis infinities for complex {func}`jax.numpy.abs`,
+    {func}`jax.numpy.hypot`, and {func}`jax.numpy.arctan2`
+    ({func}`jax.lax.atan2`) ({jax-issue}`#25681`).
+  * Fixed {func}`jax.nn.soft_sign` returning `NaN` at `±inf` (now returns `±1`)
+    and losing derivative accuracy for large inputs.
+  * Fixed {func}`jax.nn.softmax` with `where` leaking `NaN` into gradients when
+    masked-out positions have `NaN` or infinite tangents/cotangents.
+  * Fixed overflow and out-of-domain derivatives in {func}`jax.nn.log1mexp`.
+  * Fixed overflow and precision loss in {func}`jax.nn.squareplus` for large
+    inputs in `float16` ({jax-issue}`#41647`).
+  * Fixed a shape/broadcasting error in
+    {func}`jax.nn.get_scaled_dot_general_config` for `'nvfp4'`
+    ({jax-issue}`#42025`).
+  * Fixed wrong higher-order derivatives of {func}`jax.scipy.special.fresnel`
+    at odd integers and `0`.
+  * Fixed premature overflow in {func}`jax.scipy.special.i0`
+    ({func}`jax.numpy.i0`) and {func}`jax.scipy.special.i1` for large finite
+    inputs ({jax-issue}`#39770`, {jax-issue}`#39772`).
+  * Fixed {func}`jax.scipy.special.expi` returning `NaN` instead of `inf` at
+    `+inf` ({jax-issue}`#38519`).
+  * Fixed {func}`jax.scipy.special.loggamma` returning `NaN` instead of `inf` at
+    `0.0` and `-0.0` ({jax-issue}`#38240`).
+  * Fixed {func}`jax.scipy.special.zeta` and
+    {func}`jax.scipy.special.polygamma` for large or infinite `q`
+    ({jax-issue}`#41366`).
+  * Fixed `NaN` gradients in {mod}`jax.scipy.stats.pareto` methods outside the
+    distribution's domain ({jax-issue}`#41445`).
+  * Fixed `float32` precision loss in {func}`jax.scipy.stats.nbinom.logpmf`
+    ({jax-issue}`#42145`).
+  * Fixed `logpmf` and `pmf` for discrete distributions in `jax.scipy.stats`
+    (`betabinom`, `bernoulli`, `binom`, `geom`, and `nbinom`) to return `-inf`
+    (`0` for `pmf`) for non-integer `k - loc`, matching SciPy; also fixed `loc`
+    bound checks in `betabinom` ({jax-issue}`#41745`, {jax-issue}`#41960`).
+  * Fixed {func}`jax.random.poisson` returning undefined values or raising
+    under `jax.debug_nans(True)` when `lam` is infinite or non-finite
+    ({jax-issue}`#38335`).
+  * Fixed {func}`jax.random.multivariate_normal` with `method="eigh"` returning
+    `NaN` on singular or near-singular covariance matrices ({jax-issue}`#14345`).
+  * Fixed {func}`jax.random.choice` dropping other array dimensions when
+    drawing zero samples ({jax-issue}`#42429`).
+  * Fixed {func}`jax.debug.breakpoint` with `backend="web"` crashing under
+    `web-pdb` 2.x.
+  * Preserved operation name (`op_name`) metadata in compiled HLO when
+    `jax_include_full_tracebacks_in_locations=False` ({jax-issue}`#41587`).
+  * Fixed crashes in `jax_explain_cache_misses=True` when `debug_info` is
+    passed as a keyword argument ({jax-issue}`#41455`) or argument names are
+    unknown.
+
+## JAX 0.12.0.1 (October 23, 2026)
+
+* Bug fixes
+  * Built C++-generated intrinsic LLVM IR on Windows with `clang-cl` instead of
+    emitting empty bitcode, enabling vectorized CPU intrinsics on Windows
+    (https://github.com/openxla/xla/commit/3af77b5776fbc41a65d54876cc837bdc57540005).
+
+## JAX 0.12.0 (October 19, 2026)
+
+* New features
+  * Added {func}`jax.scipy.special.erfcinv` for the inverse complementary
+    error function.
   * Added {func}`jax.lax.polynomial` for polynomial evaluation. The polynomial
     primitive is faster and uses less memory when computing gradients.
   * Added {func}`jax.custom_vjp.defremat`, which customizes how a
@@ -27,6 +748,53 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     {func}`jax.custom_vjp.defremat` rules with closures.
   * `arr.at[...].get()` now accepts a `strategy` argument that allows choosing
     whether the operation lowers to `gather`, `dynamic_slice`, or `slice`.
+  * Added a `generic_batching` option to {func}`jax.custom_vjp.defvjp`, for
+    batching under {func}`jax.vmap` when a primal output is shared across the
+    batch. See {ref}`jax-301-vmap-shared-outputs`.
+  * {func}`jax.nn.get_scaled_dot_general_config` accepts `'mxfp4'`: E2M1
+    elements with one E8M0 scale per block of 32, for
+    {func}`jax.nn.scaled_dot_general`. The quantization is executed natively
+    on AMD gfx950 GPUs and by a dequantize-and-dot fallback elsewhere.
+  * JAX now registers a `proxy` backend, which connects to an IFRT Proxy server
+    such as [Pathways on Cloud](https://docs.cloud.google.com/ai-hypercomputer/docs/workloads/pathways-on-cloud/pathways-intro).
+    To use it, set `JAX_PLATFORMS=proxy` and set `JAX_BACKEND_TARGET` to the
+    server address, e.g. `grpc://localhost:29000`.
+  * Added {func}`jax.sharding.no_collectives`, a context manager that raises an
+    error at trace time in explicit sharding mode if an operation or
+    {func}`jax.sharding.reshard` introduces a collective across any specified
+    mesh axis.
+  * Added {func}`jax.custom_vjp.defremat_with_logs`, allowing
+    {func}`jax.custom_vjp.defremat` rules (and {func}`jax.custom_gradient` with
+    `remat=True` and `with_logs=True`) to log values from the backward pass
+    ({jax-issue}`#40956`).
+  * {func}`jax.scipy.linalg.eigh` now supports generalized Hermitian
+    eigenproblems (`b != None`) for problem types `type=1`, `2`, and `3`
+    ({jax-issue}`#41162`, {jax-issue}`#41197`).
+  * Added {class}`jax.profiler.ProfileSession` and
+    {func}`jax.profiler.export_profile_data` for session- and
+    context-manager-based profiling.
+  * Added {meth}`jax.experimental.layout.Layout.for_array` to query the default
+    device layout for an array.
+  * Added a `strict_in_out` argument to {func}`jax.experimental.program_order`
+    to place optimization barriers on the first input and/or last output of the
+    scope.
+  * Added {mod}`jax.experimental.thunky` for authoring, inspecting, splicing,
+    and executing XLA:GPU `ThunkExecutor` programs directly from Python.
+  * Added JVP rule for {func}`jax.lax.nextafter`, enabling forward- and
+    reverse-mode autodiff through `nextafter` ({jax-issue}`#38679`).
+  * Widened {func}`jax.random.ball`'s `p` parameter type from `float` to
+    `RealArray`, allowing array-valued norm orders ({jax-issue}`#41546`).
+  * Added support for DLPack 1.0 (`DLManagedTensorVersioned`) and read-only
+    DLPack tensors ({jax-issue}`#40789`).
+  * [oneAPI GPU] Added SYCL/oneMKL kernels for
+    {func}`jax.lax.linalg.lu_pivots_to_permutation`,
+    {func}`jax.lax.linalg.cholesky_update`,
+    {func}`jax.lax.linalg.tridiagonal_solve` (with `perturb_singular=True`),
+    {func}`jax.lax.linalg.tridiagonal` (`sytrd`/`hetrd`), symmetric rank-$k$
+    updates (`syrk`), and `scaled_matmul`, and set `jax_oneapi_visible_devices`
+    in {func}`jax.distributed.initialize`.
+  * [ROCm] Added `gfx1250` to the default target architectures in ROCm builds
+    ({jax-issue}`#40877`).
 
 * Breaking changes
   * Removed `jax.custom_remat`. Use {func}`jax.custom_vjp.defremat` instead:
@@ -39,11 +807,34 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * {func}`jax.numpy.atleast_1d`, {func}`jax.numpy.atleast_2d`, and
     {func}`jax.numpy.atleast_3d` now return tuples of arrays rather than
     lists, matching the behavior in NumPy 2.0+.
+  * The `shape` argument of {func}`jax.random.multinomial` is now the batch
+    shape, as documented and as in NumPy: the result has shape
+    `(*shape, p.shape[-1])`. Previously `shape` had to include the outcome
+    axis. Code that passed the full output shape should drop its last entry.
+  * Under {func}`jax.vmap`, a {func}`jax.custom_vjp` function with a primal
+    output that doesn't depend on any batched input could get gradients that
+    counted that output's cotangent once per example. That case now raises an
+    error explaining how to resolve it, for example with the new
+    `generic_batching` option. See {ref}`jax-301-vmap-shared-outputs`.
+  * Dropped support for NumPy 2.1; JAX now requires NumPy 2.2 or newer.
+  * {func}`jax.numpy.cross` no longer accepts 2D vector inputs, completing a
+    deprecation started in JAX 0.11.0 ({jax-issue}`#40876`).
+  * The `copy`, `order`, and `ndmin` arguments to {func}`jax.numpy.array` are
+    now keyword-only, completing a deprecation started in an earlier release
+    ({jax-issue}`#40878`).
+  * {class}`jax.profiler.ProfileOptions` now raises `AttributeError` when
+    unknown attributes are assigned to it.
+  * {func}`jax.checkpoint`, {func}`jax.custom_vjp`, and {func}`jax.shard_map`
+    now raise an error if the same `Ref` is passed as more than one argument or
+    is both closed over and passed as an argument.
 
 * Deprecations
   * {func}`jax.lax.psend` and {func}`jax.lax.precv` are deprecated.
 
 * Changes
+  * Improved the numerical accuracy of {func}`jax.scipy.special.ndtri` and its
+    derivatives by replacing the piecewise rational approximations with
+    minimax polynomial approximations and a custom JVP rule.
   * JAX now uses Bazel 9.2.0 to build from source.
   * Improved the numerical accuracy of complex {func}`jax.numpy.abs` and
     {func}`jax.lax.abs` by lowering through power-of-two scaled `hypot`.
@@ -58,11 +849,6 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     normal floating-point numbers, replacing floating-point arithmetic with
     bitwise operations. Subnormal inputs and underflowing outputs are flushed to
     signed zero.
-  * {obj}`jax.numpy.int32`, {obj}`jax.numpy.float32`, and other scalar constructors
-    now have proper type annotations; prior to v0.12.0 they were typed `Any`.
-    This may lead to new typecheck errors in cases where they were being misused;
-    for example, if they were assumed to be instances of `jnp.dtype` (which they
-    are not) or used as annotations for arrays of a given type (which is invalid).
   * Several {mod}`jax.numpy` functions are now implemented in terms of HiJax
     primitives (see {ref}`jax-301-hijax-types`). This includes
     {func}`~jax.numpy.searchsorted`, {func}`~jax.numpy.nonzero`,
@@ -76,15 +862,133 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
     16). This avoids long compile times for sorts with many keys. Fixes the
     poor performance of {func}`jax.numpy.unique` for high-dimensional arrays
     ({jax-issue}`#17370`).
+  * Reimplemented {func}`jax.scipy.special.erfcx` and added
+    `accuracy=jax.lax.AccuracyMode.HIGHEST` support for {func}`jax.lax.erfc`,
+    improving worst-case `float32` accuracy to $\le 3.5\text{–}5.5$ ULPs across
+    CPU, GPU, and TPU (and $\le 2.5\text{–}3.0$ ULPs in `float64`) with accurate
+    first- and higher-order derivatives.
+  * Improved `float32` accuracy of {func}`jax.lax.lgamma`
+    ({func}`jax.scipy.special.gammaln`) to $\le 4$ ULPs across CPU, GPU, and TPU
+    ({jax-issue}`#21284`).
+  * Improved `float32` and `float64` accuracy of {func}`jax.lax.expm1` on CPU to
+    $< 1$ ULP, and tightened `expm1` and `log1p` `float32` accuracy on TPU v5p,
+    v6e, and 7x (with `libtpu >= 0.0.50`).
+  * Improved precision of {func}`jax.lax.asin` fallback expansions near zero
+    under flush-to-zero mode.
+  * {func}`jax.scipy.special.betainc` now stops its continued fraction iteration
+    per element as each element converges rather than running until all batch
+    elements converge ({jax-issue}`#28547`).
+  * {func}`jax.pure_callback` and {func}`jax.experimental.io_callback` now clear
+    the caller's concrete and abstract mesh when invoking host callbacks,
+    matching {func}`jax.debug.callback`.
+  * {func}`jax.numpy.quantile` and {func}`jax.numpy.percentile` now use an
+    unstable sort when `weights=None`, avoiding a companion index sort.
+  * {func}`jax.numpy.minmax` now lowers via a single-pass {func}`jax.lax.reduce`.
+  * Implemented `__reversed__` on {class}`jax.Array` using chunked slicing,
+    matching `__iter__` for faster reverse iteration in eager mode.
+  * Updated minimum pinned `libtpu` version to `0.0.50`.
+  * When cache key equality comparison fails in `weakref_lru_cache`, JAX now
+    raises a descriptive `ValueError` reporting the non-comparable key types
+    ({jax-issue}`#21825`).
+
+* Type annotation improvements
+  * {obj}`jax.numpy.int32`, {obj}`jax.numpy.float32`, and other scalar constructors
+    now have proper type annotations; prior to v0.12.0 they were typed `Any`.
+    This may lead to new typecheck errors in cases where they were being misused;
+    for example, if they were assumed to be instances of `jnp.dtype` (which they
+    are not) or used as annotations for arrays of a given type (which is invalid).
+  * {func}`jax.Array.__iter__` and {func}`jax.Array.__reversed__` are now annotated
+    as returning `Iterator[Self]` rather than `Any`.
+  * {obj}`jax.random.Key` was introduced as an `Array` type alias. Starting in JAX
+    v0.13.0, this will be the return type for {func}`jax.random.key`,
+    {func}`jax.random.split`, and {func}`jax.random.fold_in`.
+  * Unary {class}`jax.Array` methods, {meth}`jax.Array.astype`, and
+    `arr.at[...].set()` now use `Self` return type annotations
+    ({jax-issue}`#41055`, {jax-issue}`#41324`).
 
 * Bug fixes
   * Fixed the gradient of {func}`jax.numpy.ldexp` at `x = 0.0`, which previously
     returned `1.0` instead of `2**n`.
+  * {func}`jax.nn.scaled_dot_general` keeps its FP8/FP4 quantization when XLA
+    expands the scaled matmul into a dequantize-and-dot (previously the
+    rounding could be folded away under `xla_allow_excess_precision`) and
+    computes MX block scales in float32 regardless of the input dtype.
   * Fixed the derivative of {func}`jax.lax.sign` and {func}`jax.numpy.sign` for
     complex inputs, which was previously always zero ({jax-issue}`#41000`).
   * {func}`jax.scipy.linalg.lu` now accepts batched inputs of shape
     `(..., M, N)`, as documented; previously it raised a `ValueError` for any
     input with more than two dimensions.
+  * Fixed reverse-mode autodiff for {func}`jax.experimental.sparse.coo_matvec`,
+    {func}`jax.experimental.sparse.coo_matmat`,
+    {func}`jax.experimental.sparse.csr_matvec`, and
+    {func}`jax.experimental.sparse.csr_matmat` when `transpose=True`
+    ({jax-issue}`#40625`).
+  * Fixed {func}`jax.numpy.linalg.svd` with `hermitian=True` breaking unitarity
+    when a singular value is zero ({jax-issue}`#41547`).
+  * Fixed gradient cancellation in {func}`jax.lax.expm1`, {func}`jax.nn.elu`,
+    and {func}`jax.nn.selu` for large negative inputs ({jax-issue}`#39794`,
+    {jax-issue}`#39795`, {jax-issue}`#39796`).
+  * Fixed numerical overflow in {func}`jax.lax.asinh` gradients for large
+    inputs.
+  * Fixed precision, overflow, and `NaN`/`inf` handling in
+    {func}`jax.scipy.special.rel_entr` and {func}`jax.scipy.special.kl_div`
+    ({jax-issue}`#38239`, {jax-issue}`#38262`, {jax-issue}`#41200`).
+  * Fixed domain, boundary, and overflow issues in
+    {func}`jax.scipy.special.expn` and {func}`jax.scipy.special.expi` at `x = 0`
+    ({jax-issue}`#41221`).
+  * Fixed {func}`jax.scipy.special.betaln` Hessian when `a == b`.
+  * Fixed {func}`jax.scipy.special.zeta`'s JVP rule returning finite primal
+    values outside its domain (`x < 1`) where `zeta` returns `NaN`
+    ({jax-issue}`#40968`).
+  * Fixed {func}`jax.scipy.stats.norm.isf` losing precision and returning `inf`
+    for small tail probabilities ({jax-issue}`#41262`).
+  * Fixed {func}`jax.scipy.stats.expon.logcdf` returning `-inf` for small
+    positive inputs ({jax-issue}`#40965`).
+  * Fixed `NaN` gradients in {func}`jax.scipy.stats.laplace.cdf` in the tails
+    ({jax-issue}`#40966`) and in {func}`jax.scipy.stats.poisson.entropy`
+    ({jax-issue}`#40969`).
+  * Fixed domain handling and tail accuracy in {func}`jax.scipy.stats.cauchy.ppf`
+    and {func}`jax.scipy.stats.cauchy.isf` ({jax-issue}`#38318`).
+  * Fixed {func}`jax.scipy.stats.vonmises.logpdf` at `kappa = 0`
+    ({jax-issue}`#38621`) and {func}`jax.scipy.stats.chi2.logpdf` at `x = 0` and
+    `x = inf` for `df = 2` ({jax-issue}`#38316`).
+  * Fixed {func}`jax.scipy.stats.multinomial.logpmf` and `pmf` for batched `x`
+    and `n` ({jax-issue}`#38605`), {func}`jax.scipy.stats.poisson.logpmf` for
+    fractional `loc` ({jax-issue}`#41220`), {func}`jax.scipy.stats.pareto`
+    support checks when `scale` is below the floating-point resolution of `loc`
+    ({jax-issue}`#40964`), and `NaN` propagation in
+    {mod}`jax.scipy.stats.uniform` and {mod}`jax.scipy.stats.truncnorm`
+    ({jax-issue}`#38317`, {jax-issue}`#38606`).
+  * Fixed parameter broadcasting in {func}`jax.random.f`.
+  * Fixed {meth}`jax.Array.sum` to forward the `initial` parameter to
+    {func}`jax.numpy.sum` ({jax-issue}`#41137`).
+  * Fixed {meth}`jax.numpy.ufunc.reduceat` ignoring the specified `dtype` when
+    casting inputs before accumulation ({jax-issue}`#41247`).
+  * Fixed {func}`jax.numpy.partition`, {func}`jax.numpy.argpartition`, and
+    {func}`jax.lax.top_k` returning incorrect results for signed integer
+    minimum values (e.g. `INT_MIN`).
+  * Fixed transpose rule for {func}`jax.lax.select_n` with out-of-range integer
+    indices or a single case ({jax-issue}`#10993`).
+  * Propagated `mode`, `indices_are_sorted`, and `unique_indices` through
+    {func}`jax.lax.scatter_max` and {func}`jax.lax.scatter_min` JVP rules
+    ({jax-issue}`#40626`).
+  * Fixed input shape validation in {func}`jax.numpy.linalg.eigh`,
+    {func}`jax.scipy.linalg.eigh`, and {func}`jax.numpy.linalg.cholesky`, and
+    raised `NotImplementedError` for unimplemented JVP of
+    {func}`jax.lax.linalg.svd` with partial `subset_by_index` and
+    `compute_uv=True` ({jax-issue}`#41210`).
+  * Fixed handling of negative `static_argnums` and `donate_argnums` with named
+    parameters in {func}`jax.jit` ({jax-issue}`#40988`), and fixed keyword
+    argument forwarding in {func}`jax.fwd_and_bwd` ({jax-issue}`#41156`).
+  * Fixed indexing and iteration over fully replicated multi-device arrays and
+    out-of-bounds slice validation when `start = 0`.
+  * Fixed {func}`jax.vmap` of {func}`jax.lax.scan` closing over a `Ref` batched
+    on a non-leading axis.
+  * Fixed {mod}`jax.experimental.checkify` error code dtype mismatches under
+    nested `jax.enable_x64()` scopes ({jax-issue}`#40482`).
+  * Fixed a regression where cached host-transfer CPU buffers prevented buffer
+    donation, and prevented a failing ordered `io_callback` from permanently
+    poisoning effect tokens.
 
 
 ## JAX 0.11.2 (September 17, 2026)

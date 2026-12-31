@@ -272,8 +272,6 @@ class PagedAttentionKernelTest(jtu.JaxTestCase):
       # weight and scale tensors for quantized tensors. When enabled on TPUv4,
       # the tests sometimes failed with resource exhausted error.
       self.skipTest("Quantization is not supported on TPU v4")
-    if jtu.is_device_tpu_at_least(6) and are_kv_quantized:
-      self.skipTest("Quantization is not supported on TPU v6")
     if megacore_mode and not _megacore_enabled():
       self.skipTest("Megacore is only available on TPU v4 or TPU v5p")
     if num_kv_heads % 2 != 0 and megacore_mode == "kv_head":
@@ -320,6 +318,49 @@ class PagedAttentionKernelTest(jtu.JaxTestCase):
         o_ref[np.where(seq_lens > 0)].astype(jnp.float32),
         atol=atol,
         rtol=rtol,
+    )
+
+  def test_paged_attention_zero_length_non_inline(self):
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest("Only supports TPU generation 4 or above")
+    page_size = 16
+    max_kv_len = 64
+    block_size = 32
+    num_kv_heads = 1
+    num_q_heads = 8
+    head_dim = 128
+    seq_lens = np.asarray([0, 32, 0], dtype=np.int32)
+    q, k_pages, v_pages, page_indices = _generate_random_qkv(
+        seq_lens,
+        page_size,
+        max_kv_len,
+        num_kv_heads,
+        num_q_heads,
+        head_dim,
+        jax.random.key(0),
+        jnp.float32,
+    )
+    o = paged_attention.paged_attention(
+        q,
+        k_pages,
+        v_pages,
+        seq_lens,
+        page_indices,
+        pages_per_compute_block=block_size // page_size,
+        inline_seq_dim=False,
+    )
+    k = _reconstruct_kv(page_indices, k_pages)
+    v = _reconstruct_kv(page_indices, v_pages)
+    o_ref = util.grouped_query_attention_reference(q, k, v, seq_lens)
+    np.testing.assert_allclose(
+        o[1].astype(jnp.float32),
+        o_ref[1].astype(jnp.float32),
+        atol=1e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_array_equal(
+        o[np.where(seq_lens == 0)].astype(jnp.float32),
+        np.zeros_like(o[np.where(seq_lens == 0)], dtype=np.float32),
     )
 
 

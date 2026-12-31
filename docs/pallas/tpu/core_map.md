@@ -23,8 +23,8 @@ from functools import partial
 import jax
 from jax.sharding import NamedSharding
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
-from jax.experimental.pallas import tpu_sc as plsc
+from jax.pallas import tpu as pltpu
+from jax.pallas import tpu_sc as plsc
 import jax.numpy as jnp
 import numpy as np
 
@@ -48,7 +48,7 @@ mesh = jax.make_mesh((jax.device_count(),), ('device',))
 print(mesh)
 
 # Mesh of cores, within a JAX device
-tc_mesh = pltpu.create_tensorcore_mesh('core')
+tc_mesh = pltpu.TensorCoreMesh(axis_name='core')
 print(tc_mesh)
 
 num_devices = mesh.size

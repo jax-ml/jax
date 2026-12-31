@@ -22,9 +22,9 @@ import jax
 from jax import lax
 from jax._src import test_util as jtu  # noqa: F401
 from jax.experimental.mosaic.gpu import profiler
-import jax.experimental.pallas as pl
-import jax.experimental.pallas.mosaic_gpu as plgpu
 import jax.numpy as jnp
+import jax.pallas as pl
+import jax.pallas.mosaic_gpu as plgpu
 import numpy as np
 
 class MatmulDimension(enum.IntEnum):
@@ -104,7 +104,15 @@ def matmul_kernel(a, b, config: TuningConfig):
     cluster_idx = lax.axis_index("x")
     is_lead_block = cluster_idx == 0
 
-    @plgpu.dynamic_scheduling_loop(grid_names=("mn_linear",), thread_axis="wg")
+    # With collective MMAs both CTAs of a cluster must work on the same tile, so
+    # the cluster has to fetch work as a unit (cluster_axes). Otherwise each
+    # CTA cancels a different cluster, and the pair deadlocks on its shared
+    # barriers as soon as a cluster processes a second tile.
+    @plgpu.dynamic_scheduling_loop(
+        grid_names=("mn_linear",),
+        thread_axis="wg",
+        cluster_axes=("x",) if collective else (),
+    )
     def mn_loop(loop_info: plgpu.NDLoopInfo):
       (lin_idx,) = loop_info.index
       local_index = loop_info.local_index

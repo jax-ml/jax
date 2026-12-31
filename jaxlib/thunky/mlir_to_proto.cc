@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -58,6 +59,7 @@ limitations under the License.
 #include "jaxlib/thunky/thunk_proto_util.h"
 #include "riegeli/bytes/string_reader.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.pb.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/copy_thunk.pb.h"
 #include "xla/backends/gpu/runtime/p2p_thunk_common.h"
@@ -65,6 +67,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/core/collectives/reduction_kind.pb.h"
 #include "xla/ffi/attribute_map.h"
+#include "xla/ffi/attribute_map.pb.h"
 #include "xla/ffi/execution_state.pb.h"
 #include "xla/literal.h"
 #include "xla/mlir/utils/type_util.h"
@@ -491,6 +494,28 @@ CollectiveBufferProto MakeCollectiveBufferProto(
   return proto;
 }
 
+// Validates that `config.replica_groups()` (if non-empty) has non-empty groups
+// of uniform size and returns that group size, or 0 if `replica_groups` is
+// empty.
+absl::StatusOr<int64_t> ValidateUniformReplicaGroupSize(
+    absl::string_view op_name, const CollectiveConfigProto& config) {
+  if (config.replica_groups().empty()) {
+    return 0;
+  }
+  int64_t group_size = config.replica_groups(0).replica_ids_size();
+  if (group_size <= 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(op_name, " requires non-empty replica groups"));
+  }
+  for (const ReplicaGroup& rg : config.replica_groups()) {
+    if (rg.replica_ids_size() != group_size) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(op_name, " requires uniform replica group sizes"));
+    }
+  }
+  return group_size;
+}
+
 // Rewrites the 0-based operand allocation indices inside a `ThunkProto` (from a
 // `thunky.call_thunk_proto` op) to the virtual `BufferAllocationSliceProto`s of
 // the `thunky` module, adding the operand slice's base offset.
@@ -499,7 +524,7 @@ absl::Status RebaseBufferSliceProtos(
     absl::Span<const BufferAllocationSliceProto> operand_slices) {
   return ForEachBufferSlice(thunk, [&](auto* slice) {
     int64_t idx = slice->buffer_allocation_index();
-    if (idx >= 0 && idx < static_cast<int64_t>(operand_slices.size())) {
+    if (idx >= 0 && idx < std::ssize(operand_slices)) {
       const BufferAllocationSliceProto& base = operand_slices[idx];
       slice->set_buffer_allocation_index(base.buffer_allocation_index());
       slice->set_offset(base.offset() + slice->offset());
@@ -561,12 +586,27 @@ absl::Status LowerBlockToThunkProtos(
       llvm::ArrayRef<int64_t> grid = ptx_op.getGridDim();
       llvm::ArrayRef<int64_t> block_dim = ptx_op.getBlockDim();
       int64_t shmem_bytes = ptx_op.getShmemBytesAttr().getInt();
+      auto args = ptx_op.getBuffers();
+      llvm::ArrayRef<bool> written_flags = ptx_op.getWritten();
+      if (written_flags.size() != args.size()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "thunky.ptx_kernel written length (", written_flags.size(),
+            ") must match number of buffers (", args.size(), ")"));
+      }
+      if (grid.size() != 3) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("thunky.ptx_kernel grid_dim must have length 3, got ",
+                         grid.size()));
+      }
+      if (block_dim.size() != 3) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("thunky.ptx_kernel block_dim must have length 3, got ",
+                         block_dim.size()));
+      }
 
       ThunkProto& tp = *out_thunks->Add();
       tp.mutable_thunk_info()->set_thunk_id(next_thunk_id++);
       auto* ckt = tp.mutable_custom_kernel_thunk();
-      auto args = ptx_op.getBuffers();
-      llvm::ArrayRef<bool> written_flags = ptx_op.getWritten();
       for (size_t i = 0; i < args.size(); ++i) {
         const BufferAllocationSliceProto& slice = value_to_slice.at(args[i]);
         Shape shape = ShapeUtil::MakeShape(U8, {slice.size()});
@@ -634,7 +674,9 @@ absl::Status LowerBlockToThunkProtos(
         *ck->mutable_block_dims() = kt.launch_dimensions().block_counts();
         *ck->mutable_thread_dims() =
             kt.launch_dimensions().thread_counts_per_block();
-        if (kt.has_cluster_dim()) {
+        if (kt.launch_dimensions().has_cluster_dims()) {
+          *ck->mutable_cluster_dim() = kt.launch_dimensions().cluster_dims();
+        } else if (kt.has_cluster_dim()) {
           *ck->mutable_cluster_dim() = kt.cluster_dim();
         }
         ck->set_shared_memory_bytes(kt.shmem_bytes());
@@ -697,8 +739,7 @@ absl::Status LowerBlockToThunkProtos(
       for (int64_t i = 0; i < num_cc_operands; ++i) {
         const BufferAllocationSliceProto& slice = value_to_slice.at(buffers[i]);
         mlir::Attribute shape_attr = nullptr;
-        if (operand_shapes_attr &&
-            static_cast<size_t>(i) < operand_shapes_attr.size()) {
+        if (operand_shapes_attr && i < std::ssize(operand_shapes_attr)) {
           shape_attr = operand_shapes_attr[i];
         }
         ABSL_ASSIGN_OR_RETURN(xla::Shape shape,
@@ -710,8 +751,7 @@ absl::Status LowerBlockToThunkProtos(
         const BufferAllocationSliceProto& slice =
             value_to_slice.at(buffers[num_cc_operands + i]);
         mlir::Attribute shape_attr = nullptr;
-        if (result_shapes_attr &&
-            static_cast<size_t>(i) < result_shapes_attr.size()) {
+        if (result_shapes_attr && i < std::ssize(result_shapes_attr)) {
           shape_attr = result_shapes_attr[i];
         }
         ABSL_ASSIGN_OR_RETURN(xla::Shape shape,
@@ -804,6 +844,31 @@ absl::Status LowerBlockToThunkProtos(
           MakeCollectiveConfigProto(all_gather_op.getElementType(),
                                     all_gather_op.getReplicaGroups(),
                                     all_gather_op.getGroupMode()));
+      ABSL_ASSIGN_OR_RETURN(
+          int64_t group_size,
+          ValidateUniformReplicaGroupSize("thunky.all_gather", config));
+      const BufferAllocationSliceProto& src_slice =
+          value_to_slice.at(all_gather_op.getSrc());
+      const BufferAllocationSliceProto& dst_slice =
+          value_to_slice.at(all_gather_op.getDst());
+      if (group_size > 0 &&
+          (dst_slice.size() % group_size != 0 ||
+           dst_slice.size() / group_size != src_slice.size())) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "thunky.all_gather dst buffer size (", dst_slice.size(),
+            " bytes) must equal src buffer size (", src_slice.size(),
+            " bytes) * group_size (", group_size, ")"));
+      }
+      if (group_size == 0 &&
+          (src_slice.size() == 0
+               ? dst_slice.size() != 0
+               : (dst_slice.size() < src_slice.size() ||
+                  dst_slice.size() % src_slice.size() != 0))) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "thunky.all_gather dst buffer size (", dst_slice.size(),
+            " bytes) must be a positive multiple of src buffer size (",
+            src_slice.size(), " bytes)"));
+      }
       PrimitiveType elem_type =
           static_cast<PrimitiveType>(config.operand_element_type(0));
       ThunkProto& tp = *out_thunks->Add();
@@ -811,9 +876,8 @@ absl::Status LowerBlockToThunkProtos(
       auto* agt = tp.mutable_all_gather_thunk();
       *agt->mutable_collective_config() = std::move(config);
       agt->set_collectives_mode(DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
-      *agt->add_buffers() = MakeCollectiveBufferProto(
-          value_to_slice.at(all_gather_op.getSrc()),
-          value_to_slice.at(all_gather_op.getDst()), elem_type);
+      *agt->add_buffers() =
+          MakeCollectiveBufferProto(src_slice, dst_slice, elem_type);
     } else if (auto reduce_scatter_op =
                    mlir::dyn_cast<mlir::thunky::ReduceScatterOp>(op)) {
       ABSL_ASSIGN_OR_RETURN(
@@ -821,6 +885,31 @@ absl::Status LowerBlockToThunkProtos(
           MakeCollectiveConfigProto(reduce_scatter_op.getElementType(),
                                     reduce_scatter_op.getReplicaGroups(),
                                     reduce_scatter_op.getGroupMode()));
+      ABSL_ASSIGN_OR_RETURN(
+          int64_t group_size,
+          ValidateUniformReplicaGroupSize("thunky.reduce_scatter", config));
+      const BufferAllocationSliceProto& src_slice =
+          value_to_slice.at(reduce_scatter_op.getSrc());
+      const BufferAllocationSliceProto& dst_slice =
+          value_to_slice.at(reduce_scatter_op.getDst());
+      if (group_size > 0 &&
+          (src_slice.size() % group_size != 0 ||
+           src_slice.size() / group_size != dst_slice.size())) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "thunky.reduce_scatter src buffer size (", src_slice.size(),
+            " bytes) must equal dst buffer size (", dst_slice.size(),
+            " bytes) * group_size (", group_size, ")"));
+      }
+      if (group_size == 0 &&
+          (dst_slice.size() == 0
+               ? src_slice.size() != 0
+               : (src_slice.size() < dst_slice.size() ||
+                  src_slice.size() % dst_slice.size() != 0))) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "thunky.reduce_scatter src buffer size (", src_slice.size(),
+            " bytes) must be a positive multiple of dst buffer size (",
+            dst_slice.size(), " bytes)"));
+      }
       ABSL_ASSIGN_OR_RETURN(
           xla::ReductionKindProto reduction_kind,
           StringToReductionKind(reduce_scatter_op.getReductionKind()));
@@ -831,9 +920,8 @@ absl::Status LowerBlockToThunkProtos(
       auto* rst = tp.mutable_reduce_scatter_thunk();
       *rst->mutable_collective_config() = std::move(config);
       rst->set_reduction_kind(reduction_kind);
-      *rst->add_buffers() = MakeCollectiveBufferProto(
-          value_to_slice.at(reduce_scatter_op.getSrc()),
-          value_to_slice.at(reduce_scatter_op.getDst()), elem_type);
+      *rst->add_buffers() =
+          MakeCollectiveBufferProto(src_slice, dst_slice, elem_type);
     } else if (auto all_to_all_op =
                    mlir::dyn_cast<mlir::thunky::AllToAllOp>(op)) {
       ABSL_ASSIGN_OR_RETURN(
@@ -851,7 +939,7 @@ absl::Status LowerBlockToThunkProtos(
                               ? 0
                               : config.replica_groups(0).replica_ids_size();
       if (!all_to_all_op.getHasSplitDimension() &&
-          static_cast<int64_t>(src_vals.size()) != num_ranks) {
+          std::ssize(src_vals) != num_ranks) {
         return absl::InvalidArgumentError(absl::StrCat(
             "all_to_all with has_split_dimension=false requires ", num_ranks,
             " buffer pairs (one per peer rank), got ", src_vals.size()));
@@ -1048,7 +1136,7 @@ GpuExecutableProtoToThunkyModule(const GpuExecutableProto& gpu_proto,
                                     param_alloc_indices.end());
   std::vector<int64_t> fresh_out_alloc_indices;
   for (int64_t idx : out_alloc_indices) {
-    if (param_alloc_set.find(idx) == param_alloc_set.end()) {
+    if (!param_alloc_set.contains(idx)) {
       fresh_out_alloc_indices.push_back(idx);
     }
   }
@@ -1076,10 +1164,8 @@ GpuExecutableProtoToThunkyModule(const GpuExecutableProto& gpu_proto,
 
   std::vector<int64_t> internal_alloc_indices;
   for (const auto& alloc : gpu_proto.buffer_allocations().values()) {
-    if (param_or_out_indices.find(alloc.index()) ==
-            param_or_out_indices.end() &&
-        constant_alloc_indices.find(alloc.index()) ==
-            constant_alloc_indices.end()) {
+    if (!param_or_out_indices.contains(alloc.index()) &&
+        !constant_alloc_indices.contains(alloc.index())) {
       internal_alloc_indices.push_back(alloc.index());
     }
   }
@@ -1132,7 +1218,7 @@ GpuExecutableProtoToThunkyModule(const GpuExecutableProto& gpu_proto,
       ABSL_ASSIGN_OR_RETURN(std::string const_bytes,
                             ExtractConstantBytes(c, symbol_to_instr));
       int64_t base_size = alloc_sizes.at(idx);
-      if (static_cast<int64_t>(const_bytes.size()) < base_size) {
+      if (std::ssize(const_bytes) < base_size) {
         const_bytes.resize(base_size, '\0');
       }
       auto const_op = mlir::thunky::ConstantOp::create(
@@ -1406,12 +1492,14 @@ GpuExecutableProtoToThunkyModule(const GpuExecutableProto& gpu_proto,
       }
       std::string thunk_bytes = local_thunk.SerializeAsString();
 
-      std::string kernel_name =
-          local_thunk.has_kernel_thunk()
-              ? local_thunk.kernel_thunk().kernel_name()
-              : (local_thunk.has_custom_kernel_thunk()
-                     ? local_thunk.custom_kernel_thunk().custom_kernel().name()
-                     : "thunk");
+      std::string kernel_name = local_thunk.has_kernel_thunk()
+                                    ? local_thunk.kernel_thunk().kernel_name()
+                                    : (local_thunk.has_custom_kernel_thunk()
+                                           ? local_thunk.custom_kernel_thunk()
+                                                 .custom_kernel()
+                                                 .spec()
+                                                 .name()
+                                           : "thunk");
       mlir::thunky::CallThunkProtoOp::create(
           builder, loc, operands, builder.getStringAttr(kernel_name),
           builder.getStringAttr(thunk_bytes),

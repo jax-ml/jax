@@ -93,7 +93,7 @@ import jaxlib.xla_client as xla_client  # noqa: F401
 # number that can be used to perform changes without breaking the main
 # branch on the Jax github.
 jaxlib_extension_version: int = getattr(xla_client, '_version', 0)
-ifrt_version: int = getattr(xla_client, '_ifrt_version', 0)
+xla_version: int = getattr(xla_client, '_xla_version', 0)
 
 import jaxlib.lapack as lapack  # noqa: F401
 import jaxlib.utils as utils  # noqa: F401
@@ -103,15 +103,22 @@ import jaxlib._xla as _xla  # noqa: F401
 
 
 import jaxlib.mlir._mlir_libs._jax_mlir_ext as jax_mlir_ext  # noqa: F401
+
+from jaxlib._jax import donation_recovery as donation_recovery  # noqa: F401
 from jaxlib._jax import guard_lib as guard_lib  # noqa: F401
 from jaxlib._jax import jax_jit as jax_jit  # noqa: F401
 from jaxlib._jax import pytree as pytree  # noqa: F401
 from jaxlib._jax import Device as Device  # noqa: F401
 from jaxlib import _profiler as _profiler  # noqa: F401
 from jaxlib import _profile_data as _profile_data  # noqa: F401
+from jaxlib import _gpu_spec as _gpu_spec  # noqa: F401
 
 from jaxlib._jax import ffi as ffi  # noqa: F401
+import jaxlib.plugin_support as plugin_support
 import jaxlib.cpu_sparse as cpu_sparse  # noqa: F401
+import jaxlib.cpu._math as cpu_math  # noqa: F401
+cuda_math: ModuleType | None = plugin_support.import_from_plugin('cuda', '_math')
+hip_math: ModuleType | None = plugin_support.import_from_plugin('rocm', '_math')
 
 import jaxlib.weakref_lru_cache as weakref_lru_cache  # noqa: F401
 import jaxlib._pretty_printer as _pretty_printer  # noqa: F401
@@ -146,10 +153,7 @@ import jaxlib.gpu_rnn as gpu_rnn  # noqa: F401
 import jaxlib.gpu_triton as gpu_triton  # noqa: F401
 
 import jaxlib.mosaic.python.mosaic_gpu as mosaic_gpu_dialect  # noqa: F401
-if jaxlib_extension_version >= 503:
-  import jaxlib.thunky.python.thunky as thunky_dialect  # noqa: F401
-else:
-  thunky_dialect = None  # noqa: F401
+import jaxlib.thunky.python.thunky as thunky_dialect  # noqa: F401
 
 import jaxlib.mosaic.python.tpu as tpu  # noqa: F401
 

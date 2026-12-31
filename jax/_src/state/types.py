@@ -30,7 +30,7 @@ from jax._src import pretty_printer as pp
 from jax._src import traceback_util
 from jax._src import tree
 from jax._src import tree_util
-from jax._src.tree_util import tracing_registry, _registry, _RegistryEntry
+from jax._src.tree_util import tracing_registry
 from jax._src.typing import Array
 from jax._src.util import safe_map, safe_zip
 import numpy as np
@@ -237,6 +237,27 @@ class TransposeTransform(Transform):
 
 @tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, slots=True)
+class MemorySpaceCastTransform(Transform):
+  memory_space: Any = tree.static()
+
+  def transform_type(self, x):
+    match x:
+      case AbstractRef():
+        return x.update(memory_space=self.memory_space)
+      case core.ShapedArray():
+        return x
+      case _:
+        raise TypeError(
+            f"Cannot cast memory space of {x} to {self.memory_space}"
+        )
+
+  def pretty_print(self, context: core.JaxprPpContext) -> pp.Doc:
+    del context  # Unused.
+    return pp.text(f"{{memory_space_cast({self.memory_space})}}")
+
+
+@tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
 class SelectTransform(MultiRefTransform):
   idx: Array | int
 
@@ -260,8 +281,9 @@ class SelectTransform(MultiRefTransform):
     raise NotImplementedError(type(self))
 
   def pretty_print(self, context: core.JaxprPpContext) -> pp.Doc:
-    del context  # Unused.
-    return pp.text(f"{{select({self.idx=})}}")
+    assert isinstance(self.idx, (core.Var, core.Literal))
+    idx = core.pp_var(self.idx, context, print_literal_dtype=False)
+    return pp.concat([pp.text("{select("), idx, pp.text(")}")])
 
   def getattr(self, name: str, xs: Sequence[core.AbstractValue]) -> Any:
     attrs = [getattr(x, name) for x in xs]
@@ -280,13 +302,20 @@ class RefIndexer:
       slc = (slc,)
     from jax._src.state import indexing
     indexer = indexing.NDIndexer.from_indices_shape(slc, self.ref_or_view.shape)
-    if (
-        isinstance(self.ref_or_view, TransformedRef)
-        and not self.ref_or_view.multiref
-    ):
-      view = self.ref_or_view
-      return TransformedRef(view.ref, (*view.transforms, indexer))
-    return TransformedRef(self.ref_or_view, (indexer,))
+    return apply_transform(self.ref_or_view, indexer)
+
+
+def apply_transform(ref_or_view: Any, transform: Transform) -> TransformedRef:
+  if not isinstance(ref_or_view, TransformedRef):
+    return TransformedRef(ref_or_view, (transform,))
+  if not ref_or_view.multiref:
+    return TransformedRef(ref_or_view.ref, (*ref_or_view.transforms, transform))
+  t, = ref_or_view.transforms  # multiref enforces len(transforms) == 1.
+  # Single-ref views distribute over select, unlike general MultiRefTransforms.
+  if isinstance(t, SelectTransform):
+    refs = tuple(apply_transform(r, transform) for r in ref_or_view.ref)
+    return TransformedRef(refs, (t,))
+  raise NotImplementedError(type(t))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,6 +330,12 @@ class TransformedRef:
       )
     if any(isinstance(t, MultiRefTransform) for t in self.transforms):
       assert self.multiref and len(self.transforms) == 1
+    if isinstance(self.ref, TransformedRef):
+      raise ValueError(f"TransformedRef cannot wrap a TransformedRef: {self}")
+    num_casts = sum(
+        isinstance(t, MemorySpaceCastTransform) for t in self.transforms)
+    if num_casts > 1:
+      raise ValueError("Multiple memory_space_casts are not allowed.")
 
   @property
   def multiref(self) -> bool:
@@ -358,9 +393,7 @@ class TransformedRef:
           "Bitcast ref with dynamic size is not supported."
       )
     dtype = dtypes.dtype(dtype)
-    if self.multiref:
-      return TransformedRef(self, (BitcastTransform(dtype),))
-    return TransformedRef(self.ref, (*self.transforms, BitcastTransform(dtype)))
+    return apply_transform(self, BitcastTransform(dtype))
 
   def reshape(self, *shape):
     if self.is_dynamic_size:
@@ -371,17 +404,13 @@ class TransformedRef:
       shape = shape[0]
     input_shape = tuple(operator.index(s) for s in self.shape)
     shape = _canonicalize_reshape(input_shape, shape)
-    if self.multiref:
-      return TransformedRef(self, (ReshapeTransform(shape),))
-    return TransformedRef(self.ref, (*self.transforms, ReshapeTransform(shape)))
+    return apply_transform(self, ReshapeTransform(shape))
 
   def transpose(self, permutation: Sequence[int]):
-    if self.multiref:
-      raise NotImplementedError("Transpose with multiref is not supported.")
-    transposer = TransposeTransform(tuple(permutation))
-    if self.multiref:
-      return TransformedRef(self, (transposer,))
-    return TransformedRef(self.ref, (*self.transforms, transposer))
+    return apply_transform(self, TransposeTransform(tuple(permutation)))
+
+  def memory_space_cast(self, memory_space: Any):
+    return apply_transform(self, MemorySpaceCastTransform(memory_space))
 
   def set(self, value, idx=()):
     from jax._src.state.primitives import ref_set  # pyrefly: ignore[missing-import]
@@ -395,22 +424,15 @@ class TransformedRef:
     from jax._src.state.primitives import ref_get  # pyrefly: ignore[missing-import]
     return ref_get(self, idx)
 
+  def addupdate(self, value, idx=()):
+    from jax._src.state.primitives import ref_addupdate  # pyrefly: ignore[missing-import]
+    ref_addupdate(self, idx, value)
+
   @property
   def memory_space(self):
-    def _mem_space(ref):
-      if isinstance(ref, TransformedRef):
-        return ref.memory_space
-      return core.typeof(ref).memory_space if hasattr(ref, "aval") else ref.memory_space
-
-    if self.multiref:
-      ms, *rest = tuple(_mem_space(r) for r in self.ref)
-      if not all(m == ms for m in rest):
-        raise ValueError(
-            f"Found inconsistent memory spaces in multiref: {self.ref}"
-        )
-      return ms
-
-    return _mem_space(self.ref)
+    if not hasattr(self.type, "memory_space"):
+      raise AttributeError(f"{self!r} has no `memory_space`.") from None
+    return self.type.memory_space
 
   def __getattr__(self, name):
     if self.multiref:
@@ -436,11 +458,8 @@ core.pytype_aval_mappings[TransformedRef] = disallow_transformed_ref_avals
 # We register the TransformedRefs with the tracing registry here, but not other
 # registries. This allows us to treat TransformedRefs as pytree nodes
 # internally, but as leaves in user code.
-unflatten_func = lambda meta, data: TransformedRef(*data)
-flatten_func = lambda x: ((x.ref, x.transforms), None)
 tracing_registry.register_dataclass_node(TransformedRef,
                                          ["ref", "transforms"], [])
-_registry[TransformedRef] = _RegistryEntry(flatten_func, unflatten_func)
 
 
 def transform_type(
@@ -478,7 +497,7 @@ class AbstractRef(core.AbstractValue):
       # Hide the inner_aval memory space.
       self.inner_aval = inner_aval.update(memory_space=core.MemorySpace.Device)
     self.memory_space = memory_space
-    self.kind = kind
+    self.kind: core.RefKind = core._normalize_ref_kind(kind)
 
   @property
   def is_high(self):
@@ -490,13 +509,13 @@ class AbstractRef(core.AbstractValue):
   def lower_val(self, ref, /):
     if not self.is_high:
       return [ref]
-    return self.inner_aval.lower_val(ref._refs)  # pyrefly: ignore[missing-attribute]
+    return self.inner_aval.lower_val(ref._refs)
 
   def raise_val(self, *vals):
     if not self.is_high:
       ref, = vals
       return ref
-    return core.Ref(self, self.inner_aval.raise_val(*vals))  # pyrefly: ignore[missing-attribute]
+    return core.Ref(self, self.inner_aval.raise_val(*vals))
 
   @property
   def weak_type(self) -> bool:
@@ -519,7 +538,7 @@ class AbstractRef(core.AbstractValue):
   ndim = property(lambda self: len(self.shape))
   size = property(lambda self: math.prod(self.shape))
 
-  def _len(self, ignored_tracer) -> int:
+  def _len(self, ignored_tracer, /) -> int:
     try:
       return self.shape[0]
     except IndexError as err:
@@ -581,6 +600,10 @@ class AbstractRef(core.AbstractValue):
   def transpose(self, *permutation):
     return TransformedRef(self, ()).transpose(*permutation)
 
+  @core.aval_method
+  def memory_space_cast(self, memory_space):
+    return TransformedRef(self, ()).memory_space_cast(memory_space)
+
   @core.aval_property
   def T(self):
     return TransformedRef(self, ()).T
@@ -626,8 +649,11 @@ class AbstractRef(core.AbstractValue):
         short_dtypes=short_dtypes,
         mesh_axis_types=mesh_axis_types,
     )
-    if self.memory_space is not None:
-      return f'Ref<{self.memory_space}>{{{inner_aval_str}}}'
+    attrs = ([*([] if self.memory_space is None else [str(self.memory_space)]),
+              *([] if self.kind.grad else ['grad=False']),
+              *(['reread=True'] if self.kind.reread else [])])
+    if attrs:
+      return f"Ref<{','.join(attrs)}>{{{inner_aval_str}}}"
     return f'Ref{{{inner_aval_str}}}'
 
   def __repr__(self) -> str:
@@ -635,19 +661,18 @@ class AbstractRef(core.AbstractValue):
   __str__ = __repr__
 
   def to_tangent_aval(self):
-    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_tangent_aval(), self.memory_space)
 
   def to_ct_aval(self):
-    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space,
-                       kind=self.kind)
+    return AbstractRef(self.inner_aval.to_ct_aval(), self.memory_space)
 
   def __eq__(self, other):
     return (type(self) is type(other) and self.inner_aval == other.inner_aval
-            and self.memory_space == other.memory_space)
+            and self.memory_space == other.memory_space
+            and self.kind == other.kind)
 
   def __hash__(self):
-    return hash((self.__class__, self.inner_aval, self.memory_space))
+    return hash((self.__class__, self.inner_aval, self.memory_space, self.kind))
 
 def _map_ref(size, axis, ref_aval):
   return AbstractRef(core.mapped_aval(size, axis, ref_aval.inner_aval),
@@ -666,7 +691,7 @@ def shaped_array_ref(
 
 def _shard_ref(mesh, auto, check_rep, names, ref_aval: AbstractRef):
   aval = core.shard_aval(mesh, auto, check_rep, names, ref_aval.inner_aval)
-  return AbstractRef(aval)
+  return AbstractRef(aval, ref_aval.memory_space, ref_aval.kind)
 core.shard_aval_handlers[AbstractRef] = _shard_ref
 
 def _unshard_ref(mesh, check_rep, names, ref_aval: AbstractRef):

@@ -18,10 +18,12 @@ import numpy as np
 
 import jax
 from jax._src import test_util as jtu
+from jax._src.typing import DLDeviceType
 from jax.experimental import buffer_callback
 import jax.numpy as jnp
 
 jax.config.parse_flags_with_absl()
+jtu.request_cpu_devices(2)
 
 
 class BufferCallbackTest(jtu.JaxTestCase):
@@ -41,6 +43,7 @@ class BufferCallbackTest(jtu.JaxTestCase):
         ctx.stream
 
       self.assertEqual(ctx.stage, buffer_callback.ExecutionStage.EXECUTE)
+      self.assertEqual(ctx.device_ordinal, out.__dlpack_device__()[1])
       self.assertEqual(arg.shape, shape)
       self.assertEqual(arg.dtype, dtype)
       self.assertEqual(out.shape, shape)
@@ -73,6 +76,8 @@ class BufferCallbackTest(jtu.JaxTestCase):
 
     def callback(ctx, out, arg):
       del ctx  # unused
+      self.assertEqual(arg.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
+      self.assertEqual(out.__dlpack_device__(), (DLDeviceType.kDLCPU, 0))
 
       x = np.from_dlpack(arg)
       self.assertArraysEqual(x, data)
@@ -84,13 +89,18 @@ class BufferCallbackTest(jtu.JaxTestCase):
     rng = jtu.rand_default(self.rng())
     shape = (3, 4)
     data = rng(shape, dtype)
-    fun = buffer_callback.buffer_callback(
-        callback, jax.ShapeDtypeStruct.like(data)
+    sharding = jax.sharding.make_single_device_sharding(jax.devices("cpu")[-1])
+    x_dev = jax.device_put(data, sharding)
+    fun = jax.jit(
+        buffer_callback.buffer_callback(
+            callback, jax.ShapeDtypeStruct.like(data)
+        ),
+        out_shardings=sharding,
     )
 
     # We can't actually test the output because numpy doesn't support writable
     # DLPack tensors.
-    jax.block_until_ready(fun(data))
+    jax.block_until_ready(fun(x_dev))
 
   @parameterized.product(
       dtype=jtu.dtypes.all, command_buffer_compatible=[True, False]
@@ -103,6 +113,7 @@ class BufferCallbackTest(jtu.JaxTestCase):
       ctx.stream  # doesn't crash
 
       self.assertEqual(ctx.stage, buffer_callback.ExecutionStage.EXECUTE)
+      self.assertEqual(ctx.device_ordinal, out.__dlpack_device__()[1])
       self.assertEqual(arg.shape, shape)
       self.assertEqual(arg.dtype, dtype)
       self.assertEqual(out.shape, shape)
@@ -203,6 +214,25 @@ class BufferCallbackTest(jtu.JaxTestCase):
         callback, jax.ShapeDtypeStruct((), jnp.float32), has_side_effect=True)
     jax.block_until_ready(fun())
     self.assertTrue(called)
+
+  @jtu.run_on_devices("cpu")
+  def test_callback_preserves_subnormals(self):
+    def callback(ctx, out, arg):
+      del ctx  # unused
+      a = np.array([1e-38], dtype=np.float32)
+      b = np.array([0.1], dtype=np.float32)
+      self.assertNotEqual((a * b)[0], 0.0)
+
+      sub = np.nextafter(np.float32(0), np.float32(1))
+      c = np.array([sub], dtype=np.float32)
+      self.assertNotEqual((c * np.float32(1.0))[0], 0.0)
+      np.asarray(out)[...] = np.asarray(arg)
+
+    data = np.array([1.0], dtype=np.float32)
+    fun = buffer_callback.buffer_callback(
+        callback, jax.ShapeDtypeStruct.like(data)
+    )
+    jax.block_until_ready(jax.jit(fun)(data))
 
 
 if __name__ == "__main__":

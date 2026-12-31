@@ -44,7 +44,9 @@ from jax._src import test_util as jtu
 from jax._src import test_warning_util
 from jax._src import xla_bridge
 from jax._src.compilation_cache_interface import CacheInterface
+from jax._src.lib import jaxlib_extension_version
 from jax._src.lib import xla_client as xc
+from jax.interpreters import pxla
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
@@ -54,16 +56,35 @@ config.parse_flags_with_absl()
 FAKE_COMPILE_TIME = 10
 _counts = Counter()  # Map event name to count
 
+
 def increment_event_count(event):
   _counts[event] += 1
-
-monitoring.register_event_listener(increment_event_count)
 
 
 def msg_exists_in_logs(msg: str, records: list[logging.LogRecord],
                        level: int | None = None) -> bool:
   return any(msg in record.getMessage() for record in records
              if level is None or level == record.levelno)
+
+
+# The autotune cache directory XLA will use: the new field if set, otherwise
+# the deprecated xla_gpu_* field.
+def _autotune_cache_dir(debug_options) -> str:
+  if jaxlib_extension_version >= 541 and debug_options.xla_autotune_cache_dir:
+    return debug_options.xla_autotune_cache_dir
+  return debug_options.xla_gpu_per_fusion_autotune_cache_dir
+
+
+# The autotune cache mode XLA will use: the new field if set, otherwise the
+# deprecated xla_gpu_* field.
+def _autotune_cache_mode(debug_options):
+  if (
+      jaxlib_extension_version >= 541
+      and debug_options.xla_autotune_cache_mode
+      != xc.AutotuneCacheMode.UNSPECIFIED
+  ):
+    return debug_options.xla_autotune_cache_mode
+  return debug_options.xla_gpu_experimental_autotune_cache_mode
 
 
 # Returns a tuple of (cleaned HLO string, list of backend configs).
@@ -127,6 +148,8 @@ class CompilationCacheTestCase(jtu.JaxTestCase):
     super().setUp()
     cc.reset_cache()
     cc._cache = InMemoryCache()
+    monitoring.register_event_listener(increment_event_count)
+    self.addCleanup(monitoring.unregister_event_listener, increment_event_count)
 
   def tearDown(self):
     cc.reset_cache()
@@ -141,26 +164,48 @@ class CompilationCacheTestCase(jtu.JaxTestCase):
 )
 class CompilationCacheTest(CompilationCacheTestCase):
   def setUp(self):
-    super().setUp()
+    # Skip before calling the base setUp, which replaces the compilation cache
+    # object. If setUp raises, tearDown does not run, so the cache would never
+    # be reset.
     supported_platforms = ["tpu", "gpu", "cpu"]
 
     if not jtu.test_device_matches(supported_platforms):
       raise SkipTest(
           "serialize executable only works on " + ",".join(supported_platforms)
       )
+    super().setUp()
 
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
-    devices = np.array([[jax.local_devices()[0]]])
+    devices = xc.DeviceList((jax.local_devices()[0],))
     compile_options = compiler.get_compile_options(
         num_replicas=1, num_partitions=1
     )
     backend = xla_bridge.get_backend()
     key = cc.get_cache_key(computation, devices, compile_options, backend)
     executable, compile_time = cc.get_executable_and_time(
-        key, compile_options, backend, xc.DeviceList(tuple(devices.flat)))
+        key, compile_options, backend, devices)
     self.assertIsNone(executable)
     self.assertIsNone(compile_time)
+
+  def test_create_compile_options_device_list_and_ndarray(self):
+    def add(x, y):
+      return x + y
+
+    computation = jax.jit(add).lower(1, 1).compiler_ir()
+    local_devs = tuple(jax.local_devices())
+    da = xc.DeviceList(local_devs)
+    np_devs = np.array(local_devs, dtype=object)
+    backend = xla_bridge.get_backend()
+    opts_from_dl = pxla.create_compile_options(
+        computation, False, [False, False], [False], backend, da, {}
+    )
+    opts_from_np = pxla.create_compile_options(
+        computation, False, [False, False], [False], backend, np_devs, {}
+    )
+    self.assertEqual(
+        opts_from_dl.SerializeAsString(), opts_from_np.SerializeAsString()
+    )
 
   def test_diff_executables(self):
     computation1 = str(jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir())
@@ -191,19 +236,18 @@ class CompilationCacheTest(CompilationCacheTestCase):
         .lower(np.int32(1), np.int32(1))
         .compiler_ir()
     )
-    devices = np.array([[jax.local_devices()[0]]])
+    devices = xc.DeviceList((jax.local_devices()[0],))
     compile_options = compiler.get_compile_options(
         num_replicas=1, num_partitions=1
     )
     backend = xla_bridge.get_backend()
-    executable_devices = xc.DeviceList(tuple(devices.flat))
     executable = backend.compile_and_load(
-        str(computation), executable_devices, compile_options)
+        str(computation), devices, compile_options)
     key = cc.get_cache_key(computation, devices, compile_options, backend)
     cc.put_executable_and_time(
         key, "alambda", executable, backend, FAKE_COMPILE_TIME)
     executable_retrieved, compile_time_retrieved = cc.get_executable_and_time(
-        key, compile_options, backend, executable_devices)
+        key, compile_options, backend, devices)
     inputs_to_executable = (
         jnp.array(1, dtype=np.int32),
         jnp.array(2, dtype=np.int32),
@@ -223,8 +267,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
     self.assertEqual(count_cache_items(), 2)
     # TODO: create a test for calling pmap with the same input more than once
 
-  def test_pmap_with_consts(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_pmap_with_consts(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43], dtype=np.int32)
     clear_cache()
     f = pmap(lambda x: x - lax.psum(x, "i") + const[0], axis_name="i")
@@ -234,7 +284,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143], dtype=np.int32)  # another const
     f1 = pmap(lambda x: x - lax.psum(x, "i") + const1[0], axis_name="i")
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(lambda: f1(x),
                            lowering=1,
                            compilation_after_persistent_cache_miss=expected_compilations)
@@ -267,8 +317,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
       f(x, x + 1)
       self.assertEqual(count_cache_items(), 2)
 
-  def test_jit_with_constants(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_jit_with_constants(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43])  #  A distinctive shape
     clear_cache()
     f = jit(lambda x: x * const[0])
@@ -277,7 +333,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143])  # The closed over const can be different
     f1 = jit(lambda x: x * const1[0])
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(
         lambda: f1(3), lowering=1,
         compilation_after_persistent_cache_miss=expected_compilations)
@@ -677,29 +733,69 @@ class CompilationCacheTest(CompilationCacheTestCase):
           num_replicas=1, num_partitions=1
         )
         self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, "")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, "")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+        self.assertEqual(
+            _autotune_cache_dir(
+                compile_options.executable_build_options.debug_options
+            ),
+            "",
+        )
+        self.assertEqual(
+            _autotune_cache_mode(
+                compile_options.executable_build_options.debug_options
+            ),
+            xc.AutotuneCacheMode.UPDATE,
+        )
       with config.persistent_cache_enable_xla_caches("all"):
         compile_options = compiler.get_compile_options(
           num_replicas=1, num_partitions=1
         )
         self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, f"jax-cache{s}xla_gpu_kernel_cache_file")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, f"jax-cache{s}xla_gpu_per_fusion_autotune_cache_dir")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+        self.assertEqual(
+            _autotune_cache_dir(
+                compile_options.executable_build_options.debug_options
+            ),
+            f"jax-cache{s}xla_gpu_per_fusion_autotune_cache_dir",
+        )
+        self.assertEqual(
+            _autotune_cache_mode(
+                compile_options.executable_build_options.debug_options
+            ),
+            xc.AutotuneCacheMode.UPDATE,
+        )
       with config.persistent_cache_enable_xla_caches("xla_gpu_kernel_cache_file"):
         compile_options = compiler.get_compile_options(
           num_replicas=1, num_partitions=1
         )
         self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, f"jax-cache{s}xla_gpu_kernel_cache_file")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, "")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+        self.assertEqual(
+            _autotune_cache_dir(
+                compile_options.executable_build_options.debug_options
+            ),
+            "",
+        )
+        self.assertEqual(
+            _autotune_cache_mode(
+                compile_options.executable_build_options.debug_options
+            ),
+            xc.AutotuneCacheMode.UPDATE,
+        )
       with config.persistent_cache_enable_xla_caches("xla_gpu_per_fusion_autotune_cache_dir"):
         compile_options = compiler.get_compile_options(
           num_replicas=1, num_partitions=1
         )
         self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, "")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, f"jax-cache{s}xla_gpu_per_fusion_autotune_cache_dir")
-        self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+        self.assertEqual(
+            _autotune_cache_dir(
+                compile_options.executable_build_options.debug_options
+            ),
+            f"jax-cache{s}xla_gpu_per_fusion_autotune_cache_dir",
+        )
+        self.assertEqual(
+            _autotune_cache_mode(
+                compile_options.executable_build_options.debug_options
+            ),
+            xc.AutotuneCacheMode.UPDATE,
+        )
 
   @jtu.skip_on_devices("tpu") # TPU backend does not dump on deserialize
   def test_dump_on_cache_hit(self):
@@ -782,6 +878,83 @@ class CompilationCacheTest(CompilationCacheTestCase):
         cache, _ = cc.get_file_cache(cache_dir)
         self.assertIsInstance(cache, cc.VerificationCache)
 
+  @parameterized.named_parameters(
+      ("unsupported_serialization", "tpu", False, "pjrt_ifrt"),
+      ("unsupported_runtime", "tpu", True, "unsupported_runtime"),
+      ("unsupported_platform", "other", True, "pjrt_ifrt"),
+  )
+  def test_is_cache_used_per_backend(
+      self,
+      unsupported_platform,
+      supports_executable_serialization,
+      runtime_type,
+  ):
+    supported_backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    unsupported_backend = mock.Mock(
+        platform=unsupported_platform,
+        supports_executable_serialization=supports_executable_serialization,
+        runtime_type=runtime_type,
+    )
+    with mock.patch.object(
+        cc, "_UNSUPPORTED_RUNTIMES", {"unsupported_runtime"}
+    ):
+      # Supported backend first must not latch cache use for unsupported ones.
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+
+      # Unsupported backend first must not latch cache off for supported ones.
+      cc.reset_cache()
+      before_count = _counts["/jax/compilation_cache/tasks_using_cache"]
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+
+  def test_is_cache_used_dynamic_disable(self):
+    backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    self.assertTrue(cc.is_cache_used(backend))
+    with config.enable_compilation_cache(False):
+      self.assertFalse(cc.is_cache_used(backend))
+    self.assertTrue(cc.is_cache_used(backend))
+
+  def test_get_cache_key_compression_algorithm(self):
+    computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
+    devices = xc.DeviceList((jax.local_devices()[0],))
+    compile_options = compiler.get_compile_options(
+        num_replicas=1, num_partitions=1
+    )
+    backend = xla_bridge.get_backend()
+
+    # Verify get_cache_key hashes the same compression algorithm that
+    # compress_executable actually produces (zstd frame magic: 0xFD2FB528 LE).
+    compressed = cc.compress_executable(b"test")
+    expected_algorithm = (
+        "zstandard" if compressed.startswith(b"\x28\xb5\x2f\xfd") else "zlib"
+    )
+    expected_key = cc.cache_key.get(
+        computation, devices, compile_options, backend, expected_algorithm
+    )
+    self.assertEqual(
+        cc.get_cache_key(computation, devices, compile_options, backend),
+        expected_key,
+    )
+
 
 @jtu.with_config(
     jax_enable_compilation_cache=False,
@@ -823,8 +996,18 @@ class CompilationCacheDisabledTest(CompilationCacheTestCase):
         num_replicas=1, num_partitions=1
       )
       self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, "")
-      self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, "")
-      self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+      self.assertEqual(
+          _autotune_cache_dir(
+              compile_options.executable_build_options.debug_options
+          ),
+          "",
+      )
+      self.assertEqual(
+          _autotune_cache_mode(
+              compile_options.executable_build_options.debug_options
+          ),
+          xc.AutotuneCacheMode.UPDATE,
+      )
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

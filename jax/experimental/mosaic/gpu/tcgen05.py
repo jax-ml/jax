@@ -15,13 +15,10 @@
 
 from __future__ import annotations
 
-import contextlib
+from collections.abc import Iterator
 import dataclasses
-import functools
-import itertools
 import math
-from typing import Any, cast, Literal, overload
-from collections.abc import Callable, Iterator
+from typing import Any, Literal, cast, overload
 
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith
@@ -38,17 +35,34 @@ from .launch_context import LaunchContext
 
 TMEM_ROWS = 128
 TMEM_MAX_COLS = 512
-TCGEN05_SMEM_DESCRIPTOR_BIT = 1 << 46
+# On sm_107f, TMEM has 576 columns per CTA. However, the columns past
+# `TMEM_MAX_COLS` can only be used through an exclusive allocation
+# (`tcgen05.alloc.exclusive`), which must be the only TMEM allocation that
+# exists at any point in time.
+TMEM_EXCLUSIVE_MAX_COLS = 576
 LAYOUT = fa.TCGEN05_LAYOUT
+LAYOUT_8BIT = fa.TCGEN05_LAYOUT_8BIT
 TRANSPOSED_LAYOUT = fa.TCGEN05_TRANSPOSED_LAYOUT
 ROW_LAYOUT = fa.TCGEN05_ROW_LAYOUT
 COL_LAYOUT = fa.TCGEN05_COL_LAYOUT
 TMEM_NATIVE_LAYOUT = fa.TMEM_NATIVE_LAYOUT
 
 
+def _create_smem_descriptor(*args, **kwargs) -> mma_utils.SmemDescriptor:
+  # Bits 46-48 of a tcgen05 shared memory descriptor hold the constant 0b001:
+  # https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-shared-memory-descriptor
+  return mma_utils.create_descriptor(*args, **kwargs, const_init=1 << 46)
+
+
+def _encode_smem_descriptor(*args, **kwargs) -> ir.Value:
+  # Same version field in bits 46-48 as `_create_smem_descriptor`.
+  return mma_utils.encode_descriptor(*args, **kwargs, const_init=1 << 46)
+
+
 def create_instr_descriptor(
     m: int,
     n: int,
+    k: int,
     acc_dtype,
     a_dtype,
     b_dtype,
@@ -82,6 +96,9 @@ def create_instr_descriptor(
     elif ty == ir.BF16Type.get():
       assert acc_dtype == f32
       return 1
+    elif ty == ir.FloatTF32Type.get():
+      assert acc_dtype == f32
+      return 2
     elif ty == ir.Float8E4M3FNType.get():
       assert acc_dtype in {f16, f32}
       return 0
@@ -107,7 +124,12 @@ def create_instr_descriptor(
   if m % 16 or m > 256:
     raise ValueError(f"M must be a multiple of 16 and <= 256, got: {m}")
   desc |= (m >> 4) << 24  # M >> 4, bits 24-28
-  # Bit 29 is reserved
+  # Bit 29 encodes the K dimension for dense .kind::f8f6f4: zero means K=32 and
+  # one means K=64 (sm_107f).
+  is_f8 = isinstance(a_dtype, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+  if is_f8 and sparsity_selector is None:
+    assert isinstance(b_dtype, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+    desc |= {32: 0, 64: 1}[k] << 29
   # We ignore max shift under .ws, bits 30-31
   return arith.constant(ir.IntegerType.get_signless(32), desc)
 
@@ -119,7 +141,7 @@ def _mxf4_sparsity_version() -> int:
   """
   arch = utils.get_arch()
   assert arch.major in {10, 11}, arch
-  return int(arch.major == 10 and arch.minor >= 7)
+  return int(arch == utils.RUBIN)
 
 
 def sparse_group_elems(element_type: ir.Type) -> int:
@@ -131,9 +153,9 @@ def sparse_group_elems(element_type: ir.Type) -> int:
 
 
 def _create_scaled_instr_descriptor(
-    get_input_encoding: Callable[[ir.Type], int],
     m: int,
     n: int,
+    k: int,
     a_type: ir.Type,
     b_type: ir.Type,
     a_scale_idx: int,
@@ -142,14 +164,34 @@ def _create_scaled_instr_descriptor(
     transpose_b: bool,
     scale_type: ir.Type,
     sparse: bool = False,
+    a_scale_128_lane: bool = False,
 ) -> ir.Value:
-  # Use .kind::mxf4 and .kind::mxf4nvf4 encoding for 4-bit types
+  arch = utils.get_arch()
+  is_sm107f = arch.major == 10 and arch.minor >= 7
+  if a_scale_128_lane and not is_sm107f:
+    raise ValueError(
+        "TMEM row-per-lane A scales layout supported only for sm107f."
+    )
+  # Use .kind::mxf4 and .kind::mxf4nvf4 encoding for 4-bit types.
   is_fp4 = utils.bitwidth(a_type) == 4 and utils.bitwidth(b_type) == 4
+  if not is_fp4 and (
+      utils.bitwidth(a_type) == 4 or utils.bitwidth(b_type) == 4
+  ):
+    raise NotImplementedError(
+        f"Mixed 4-bit types not supported: {a_type}, {b_type}"
+    )
+
+  def get_input_encoding(ty: ir.Type) -> int:
+    if ty == ir.Float8E4M3FNType.get():
+      return 0
+    if ty == ir.Float8E5M2Type.get() or ty == ir.Float4E2M1FNType.get():
+      return 1
+    raise NotImplementedError(f"Unsupported input dtype: {ty}")
+
   desc = 0
   # Bits 0, 1 are reserved and must be 0
   desc |= sparse << 2  # Sparsity, bit 2
-  # Bit 3 is the upper bit of the encoded K dimension .kind::mxf4 and
-  # .kind::mxf4nvf4
+  # Bit 3 is the upper bit of the encoded K dimension (set below with bit 31).
   assert 0 <= b_scale_idx < 4
   desc |= b_scale_idx << 4  # B scale factor data ID, bits 4-5
   # Bit 6 is reserved
@@ -170,43 +212,31 @@ def _create_scaled_instr_descriptor(
     scale_encoding = 1
   elif scale_type == ir.Float8E4M3FNType.get():
     scale_encoding = 0
+  elif scale_type == ir.Float8E5M3FNUType.get():
+    scale_encoding = 2
   else:
     raise NotImplementedError(f"Unsupported scale type: {scale_type}")
   desc |= scale_encoding << 23  # Scale matrix type
-  # Bits 24-26 are reserved
-  if m % 128 or m > 256:
-    raise ValueError(f"M must be a multiple of 16 and <= 256, got: {m}")
+  desc |= a_scale_128_lane << 26  # Matrix A scale factor layout
+  # Bits 24-25 are reserved.
+  # See: docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-instuction-desc-kind-mxf8f6f4
+  if m not in (128, 256):
+    raise ValueError(f"M must be 128 or 256, got: {m}")
   desc |= (m >> 7) << 27  # M >> 7, bits 27-28
+  assert 0 <= a_scale_idx < 4
   desc |= a_scale_idx << 29  # A scale factor data ID, bits 29-30
-  # Bit 31 is the lowest bit of the encoded K dimension for .kind::mxf4,
-  # .kind::mxf4nvf4, and .kind::mxf8f6f4. Zero means Dense K=64 / Sparse
-  # K=128 for .kind::mxf4 and .kind::mxf4nvf4 and Dense K=32 / Sparse K=64
-  # for .kind::mxf8f6f4.
+  # K is encoded as a 2-bit value, with bit 3 as the upper bit and bit 31 as
+  # the lower bit:
+  # - .kind::mxf4 and .kind::mxf4nvf4: 0 is dense K=64 / sparse K=128, 1 is
+  #   dense K=96 (sm_103a and sm_107a) and 2 is dense K=128 (sm_107f).
+  # - .kind::mxf8f6f4: 0 is dense K=32 / sparse K=64 and 1 is dense K=64
+  #   (sm_107f).
+  # We only issue sparse instructions with encoding 0.
+  if not sparse:
+    k_encoding = ({64: 0, 96: 1, 128: 2} if is_fp4 else {32: 0, 64: 1})[k]
+    desc |= (k_encoding >> 1) << 3
+    desc |= (k_encoding & 1) << 31
   return arith.constant(ir.IntegerType.get_signless(32), desc)
-
-
-def create_scaled_f8f6f4_instr_descriptor(*args, **kwargs) -> ir.Value:
-  def get_input_encoding(ty):
-    # The instruction descriptor encoding logic implemented above assumes
-    # that 4-bit types come through .kind::mxf4 or .kind::mxf4nvf4.
-    if utils.bitwidth(ty) == 4:
-      raise NotImplementedError(f"4-bit type {ty} not supported via f8f6f4")
-    if ty == ir.Float8E4M3FNType.get():
-      return 0
-    elif ty == ir.Float8E5M2Type.get():
-      return 1
-    else:
-      raise NotImplementedError(f"Unsupported input dtype: {ty}")
-  return _create_scaled_instr_descriptor(get_input_encoding, *args, **kwargs)
-
-
-def create_scaled_f4_instr_descriptor(*args, **kwargs) -> ir.Value:
-  def get_input_encoding(ty):
-    if ty == ir.Float4E2M1FNType.get():
-      return 1
-    else:
-      raise NotImplementedError(f"Unsupported input dtype: {ty}")
-  return _create_scaled_instr_descriptor(get_input_encoding, *args, **kwargs)
 
 
 def mma(
@@ -379,14 +409,20 @@ def mma(
   else:
     raise NotImplementedError(f"Unsupported element type: {elem_type_str}")
 
-  # Step 2. Decide on the instruction shapes we'll use. Note that with swizzles,
-  # instructions must be issued in groups that are a multiple of swizzle.
-  m_group_elems = m  # We have already verified M is supported above.
-  k_group_elems = 8 * max(a_swizzle * (1 + is_sparse), b_swizzle) // utils.bitwidth(a_element_type)
-  if is_sparse and k_group_elems < 64:
+  # Step 2. Decide on the instruction shapes we'll use.
+  # The code below relies on a single instruction covering all of M: we have
+  # already verified above that M is one of the supported instruction sizes.
+  # K is covered by a sequence of instructions issued in `_do_mma`, while N may
+  # be split into multiple instruction groups.
+  assert m in (64, 128)
+  # By default, every instruction consumes 32B of A and B along K (twice as
+  # many K elements if sparse).
+  base_instr_k = (1 + is_sparse) * 8 * 32 // utils.bitwidth(a_element_type)
+  required_k_multiple = base_instr_k
+  if is_sparse and required_k_multiple < 64:
     # This is a limitation of the implementation below. We could relax it if we
     # ever need to support k=32.
-    k_group_elems = 64
+    required_k_multiple = 64
   scale_block: int | None = None
   if is_scaled:
     assert a_scale is not None
@@ -396,15 +432,16 @@ def mma(
           f" {a_scale.shape[1]}"
       )
     scale_block = k // a_scale.shape[1]
-    k_group_elems = max(k_group_elems, 4 * scale_block)  # pyrefly: ignore[unsupported-operation]
-  required_multiple = 16 if collective else 8
+    # Each TMEM scale column holds 4 scales.
+    required_k_multiple = max(required_k_multiple, 4 * scale_block)  # pyrefly: ignore[unsupported-operation]
+  required_multiple = (16 if collective else 8) * n_lane_groups
   mode_name = "2 CTA" if collective else "1 CTA"
   if d.dtype == s32:
     required_multiple *= 2
     mode_name += " integer"
   if n_lane_groups > 1:
     mode_name += f" with {n_lane_groups} lane groups"
-  if (n // n_lane_groups) % required_multiple != 0:
+  if n % required_multiple != 0:
     raise ValueError(
         f"In {mode_name} MMA, N must be a multiple of {required_multiple},"
         f" got N={n}"
@@ -430,15 +467,14 @@ def mma(
   elif n > 512:
     raise ValueError("Only N <= 512 are supported for MMA")
   n_group_elems = min(n // n_lane_groups, 256 // num_cta)
-  if m % m_group_elems:
-    raise ValueError(f"M must be a multiple of {m_group_elems}, got: {m}")
-  if k % k_group_elems:
-    raise ValueError(f"K must be a multiple of {k_group_elems}, got: {k}")
+  if k % required_k_multiple:
+    raise ValueError(f"K must be a multiple of {required_k_multiple}, got: {k}")
   if n % n_group_elems:
     raise ValueError(f"N must be a multiple of {n_group_elems}, got: {n}")
-  m_groups = m // m_group_elems
-  k_groups = k // k_group_elems
   n_groups = n // n_group_elems
+  # On sm_100, the MMA truncates the mantissas of f32 operands to the 10 bits of
+  # TF32 instead of rounding them. Callers that want round-to-nearest TF32
+  # inputs must round the operands first, e.g. with `jax.lax.reduce_precision`.
   # TODO(apaszke): Require users to bitcast input refs to tf32 before MMA.
   mma_b_element_type = (
       ir.FloatTF32Type.get() if b_element_type == ir.F32Type.get() else b_element_type
@@ -449,6 +485,7 @@ def mma(
 
   # Check that the shapes and element types are correct for block scaling.
   scale_element_type = None
+  a_scale_128_lane = False
   if is_scaled:
     assert a_scale is not None and b_scale is not None
     scale_element_type = a_scale.dtype
@@ -458,6 +495,7 @@ def mma(
           f" got {b_scale.dtype}"
       )
     assert scale_block is not None
+    arch = utils.get_arch()
     base_scale_block = scale_block // (2 if is_sparse else 1)
     if isinstance(a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType)):
       if not isinstance(scale_element_type, ir.Float8E8M0FNUType):
@@ -472,24 +510,34 @@ def mma(
             f" {scale_block}"
         )
     elif isinstance(a_element_type, ir.Float4E2M1FNType):
-      if isinstance(scale_element_type, ir.Float8E4M3FNType):
-        if base_scale_block != 16:
-          expected = 32 if is_sparse else 16
-          raise ValueError(
-              f"Scale block size mismatch: expected {expected}, got"
-              f" {scale_block}"
-          )
-      elif isinstance(scale_element_type, ir.Float8E8M0FNUType):
-        if base_scale_block not in (16, 32):
-          expected = "32 or 64" if is_sparse else "16 or 32"
-          raise ValueError(
-              f"Scale block size mismatch: expected {expected}, got"
-              f" {scale_block}"
-          )
-      else:
+      if not isinstance(
+          scale_element_type,
+          (ir.Float8E8M0FNUType, ir.Float8E4M3FNType, ir.Float8E5M3FNUType),
+      ):
         raise ValueError(
-            "Scale element type mismatch: expected f8e8m0fnu or f8e4m3fn, got"
-            f" {scale_element_type}"
+            "Scale element type mismatch: expected f8e8m0fnu, f8e4m3fn, or"
+            f" f8e5m3fnu, got {scale_element_type}"
+        )
+      if isinstance(scale_element_type, ir.Float8E5M3FNUType) and not (
+          arch.major == 10 and arch.minor >= 7
+      ):
+        raise ValueError(
+            "E5M3FNU scale factors are only supported on sm_107f, got"
+            f" sm_{arch.major}{arch.minor}."
+        )
+      if isinstance(scale_element_type, ir.Float8E4M3FNType) and not (
+          arch.major == 10 and arch.minor >= 7
+      ):
+        allowed_base_blocks = (16,)
+      else:
+        allowed_base_blocks = (16, 32)
+      if base_scale_block not in allowed_base_blocks:
+        expected = " or ".join(
+            str(b * (2 if is_sparse else 1)) for b in allowed_base_blocks
+        )
+        raise ValueError(
+            f"Scale block size mismatch: expected {expected}, got"
+            f" {scale_block}"
         )
     else:
       raise NotImplementedError(
@@ -501,8 +549,21 @@ def mma(
           f"A scale shape mismatch: expected ({TMEM_ROWS}, {k_scales}), got"
           f" {a_scale.shape}"
       )
-    if a_scale.layout != scales_layout():
+    a_scale_128_lane = a_scale.layout == scales_128_lane_layout()
+    if a_scale.layout != scales_layout() and not a_scale_128_lane:
       raise ValueError(f"A scale layout {a_scale.layout} is not supported")
+    if a_scale_128_lane:
+      if not (arch.major == 10 and arch.minor >= 7):
+        raise ValueError(
+            "128-lane A scale layout is only supported on sm_107f, got"
+            f" sm_{arch.major}{arch.minor}."
+        )
+      # TODO(olechwierowicz): Lift this restriction once collective M=128 MMAs
+      # with 128-lane A scales are tested.
+      if collective and m == 64:
+        raise NotImplementedError(
+            "128-lane A scale layout is not supported for collective M=128 MMA."
+        )
     if collective and m == 64:
       if b_scale.layout != b_scales_m64_collective_layout():
         raise ValueError(
@@ -541,36 +602,22 @@ def mma(
       )
 
   # Step 3. Compute the operand descriptors.
-  if not isinstance(a, TMEMRef):
-    # Both dense and sparse matmul consume A with a K bytewidth of 32, only
-    # the group size is halved when it's sparse.
-    (
-        (a_desc_base, a_k_instr_strides),
-        (a_m_group_stride, a_k_group_stride),
-        a_fastest,
-    ) = mma_utils.create_descriptor(
+  if isinstance(a, TMEMRef):
+    a_operand = a.address
+    a_fastest = mma_utils.Dim.K
+  else:
+    a_operand = _create_smem_descriptor(
         a,
         swizzle=a_swizzle,
-        group_size=(m_group_elems, k_group_elems // (1 + is_sparse)),
+        mn_size=m,
         logical_k_major=False,
-        mma_bytewidth_k=32,
-        split_const=True,
     )
-  else:
-    a_fastest = mma_utils.Dim.K
-    a_k_instr_strides = None
-    a_m_group_stride = a_k_group_stride = a_desc_base = None
-  (
-      (b_desc_base, b_k_instr_strides),
-      (b_n_group_stride, b_k_group_stride),
-      b_fastest,
-  ) = mma_utils.create_descriptor(
+    a_fastest = a_operand.fastest_dim
+  b_desc = _create_smem_descriptor(
       b,
       swizzle=b_swizzle,
-      group_size=(k_group_elems, n_group_elems),
+      mn_size=n_group_elems,
       logical_k_major=True,
-      mma_bytewidth_k=64 if is_sparse else 32,
-      split_const=True,
   )
 
   if is_scaled and utils.bitwidth(mma_a_element_type) == 4:
@@ -578,121 +625,129 @@ def mma(
       raise ValueError(
           "4-bit block scaled MMA only supports K-fastest operands, but A is M-fastest"
       )
-    if b_fastest != mma_utils.Dim.K:
+    if b_desc.fastest_dim != mma_utils.Dim.K:
       raise ValueError(
           "4-bit block scaled MMA only supports K-fastest operands, but B is N-fastest"
       )
-  if is_sparse:
-    if b_swizzle == 32 and b_fastest == mma_utils.Dim.K:
+  if isinstance(mma_a_element_type, ir.FloatTF32Type):
+    # M- or N-fastest TF32 operands need the 128B swizzle with 32B atoms.
+    if a_fastest != mma_utils.Dim.K:
       raise NotImplementedError(
-          "B tiling too small. Increase swizzle or transpose the input."
+          "MMA with f32 inputs only supports K-fastest operands, but A is"
+          " M-fastest"
       )
+    if b_desc.fastest_dim != mma_utils.Dim.K:
+      raise NotImplementedError(
+          "MMA with f32 inputs only supports K-fastest operands, but B is"
+          " N-fastest"
+      )
+  if is_sparse and b_swizzle == 32 and b_desc.fastest_dim == mma_utils.Dim.K:
+    raise NotImplementedError(
+        "B tiling too small. Increase swizzle or transpose the input."
+    )
 
   # Step 4. Issue the instructions.
-  true = arith.constant(ir.IntegerType.get_signless(1), 1)
   n_collective_group_elems = n_group_elems * num_cta
   n_col_groups = n_groups // n_lane_groups
   assert d.layout.base_tile_shape[0] % 4 == 0
   lanes_per_n_group = d.layout.base_tile_shape[0] // 4
-  a_sparse_addr_base = a_sparse_metadata.address if is_sparse else None
-  a_scale_addr_base = a_scale.address if is_scaled else None  # pyrefly: ignore[missing-attribute]
-  b_scale_addr_base = b_scale.address if is_scaled else None  # pyrefly: ignore[missing-attribute]
-  # B scales are padded when N is short, so it can't be derived from n_collective_group_elems.
-  # Same for A scales when M is short.
+  a_sparse_addr = a_sparse_metadata.address if is_sparse else None
   if is_scaled:
     assert isinstance(a_scale, TMEMRef) and isinstance(b_scale, TMEMRef)
+    a_scale_addr = a_scale.address
+    b_scale_addr = b_scale.address
+    # B scales are padded when N is short, so it can't be derived from n_collective_group_elems.
+    # Same for A scales when M is short.
     a_scale_m_stride = a_scale.layout.cols_in_shape((a_scale.shape[0], 4), bitwidth=8)
     b_scale_n_stride = b_scale.layout.cols_in_shape((b_scale.shape[0], 4), bitwidth=8)
   else:
+    a_scale_addr = b_scale_addr = None
     a_scale_m_stride = b_scale_n_stride = None
-  for mi, ni, ki in np.ndindex(m_groups, n_groups, k_groups):
-    if isinstance(a, TMEMRef):
-      if m_groups != 1:
-        raise NotImplementedError("A address calculation for multiple M tiles")
-      a_k_group_elems = k_group_elems // (1 + is_sparse)
-      a_mk = a.slice(slice(None), utils.ds(ki * a_k_group_elems, a_k_group_elems)).address
-    else:
-      assert a_desc_base is not None
-      a_offset = mi * a_m_group_stride + ki * a_k_group_stride
-      a_mk = (a_desc_base[0], a_desc_base[1] + mma_utils.encode_addr(a_offset))
-    b_offset = ni * b_n_group_stride + ki * b_k_group_stride
-    b_nk = (b_desc_base[0], b_desc_base[1] + mma_utils.encode_addr(b_offset))
-    if a_sparse_addr_base is not None:
-      if n_groups != 1 or m_groups != 1:
-        raise NotImplementedError("A sparse metadata address calculation for multiple tiles")
-      # Each sparse group has 2 entries, each TMEM column holds 16 i2 entries.
-      cols_per_k_group = k_group_elems // sparse_group_elems(mma_a_element_type) * 2 // 16
-      a_sparse_addr = arith.addi(a_sparse_addr_base, utils.c(ki * cols_per_k_group, i32))
-    else:
-      a_sparse_addr = None
-    if a_scale_addr_base is not None and b_scale_addr_base is not None:
-      if m_groups != 1:
-        raise NotImplementedError("A scale address calculation for multiple M tiles")
-      if n_groups != 1:
-        raise NotImplementedError("B scale address calculation for multiple N tiles")
-      assert scale_block is not None  # For type checkers.
-      assert k_group_elems % (scale_block * 4) == 0
-      assert m_group_elems % 32 == 0 and n_group_elems % (8 * num_cta) == 0
-      k_scales_per_group = k_group_elems // (scale_block * 4)
-      a_scale_addr = arith.addi(
-          a_scale_addr_base,
-          utils.c(ki * k_scales_per_group * a_scale_m_stride, i32),
-      )
-      b_scale_addr = arith.addi(
-          b_scale_addr_base,
-          utils.c(ki * k_scales_per_group * b_scale_n_stride, i32)
-      )
-    else:
-      a_scale_addr = b_scale_addr = None
-    acc = accumulate if ki == 0 else true
-    ni_lane_group, ni_col = ni // n_col_groups, ni % n_col_groups
+  # TODO(allanrenucci): Support larger K values on newer hardware
+  supported_instr_ks = {base_instr_k}
+  arch = utils.get_arch()
+  # Dense 4-bit block-scaled MMA can issue larger steps than K=64 (32B).
+  if (
+      a_scale is not None and b_scale is not None
+      and isinstance(mma_a_element_type, ir.Float4E2M1FNType)
+      and not is_sparse
+      # The K decomposition in `_do_mma` assumes 128B swizzle atoms.
+      and a_swizzle == b_swizzle == 128
+      and b_scale.layout == scales_layout()
+      # Because of how `scales_layout()` lays out scales in TMEM, larger steps
+      # only work if B scales are padded along N to exactly 128 rows (for an
+      # instruction N of at most 128) or 256 rows (otherwise).
+      and b_scale.shape[0] == (256 if n_collective_group_elems > 128 else 128)
+  ):
+    if arch in (utils.Arch(10, 3), utils.RUBIN):
+      supported_instr_ks.add(96)
+    if arch.is_sm107f and collective and m == 128:
+      supported_instr_ks.add(128)
+  # On sm_107f, dense 8-bit floating-point MMA can issue K=64 (64B) steps in
+  # addition to K=32 (32B) steps.
+  if (
+      isinstance(mma_a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType))
+      and not is_sparse
+      and arch.is_sm107f
+      # K=64 is only available for full-M instructions.
+      and m == 128
+      # A K=64 (64B) step must not cross a swizzle atom of a K-fastest operand.
+      # TODO(allanrenucci): Relax this for M/N-fastest operands, whose K
+      # dimension is tiled in 8-row atoms regardless of the swizzle.
+      and a_swizzle >= 64 and b_swizzle >= 64
+  ):
+    supported_instr_ks.add(64)
+  if is_sparse and n_groups != 1:
+    raise NotImplementedError(
+        "A sparse metadata address calculation for multiple tiles"
+    )
+  if is_scaled and n_groups != 1:
+    raise NotImplementedError(
+        "B scale address calculation for multiple N tiles"
+    )
+  for ni in range(n_groups):
+    ni_lane_group, ni_col = divmod(ni, n_col_groups)
     d_offset = (
         ((ni_lane_group * lanes_per_n_group) << 16)
         + ni_col * n_collective_group_elems
     )
-    if m_groups != 1:
-      raise NotImplementedError("D address calculation for multiple M tiles")
     _do_mma(
         arith.addi(d.address, arith.constant(i32, d_offset)),
-        a_mk,
-        b_nk,
+        a_operand,
+        b_desc,
+        n_start=ni * n_group_elems,
         d_type=d.dtype,
-        m=m_group_elems,
-        n=n_group_elems,
-        k=k_group_elems,
+        instr_m=m,
+        instr_n=n_group_elems,
+        k=k,
         collective=collective,
-        a_transpose=a_fastest != mma_utils.Dim.K,
-        b_transpose=b_fastest != mma_utils.Dim.K,
-        a_k_strides=a_k_instr_strides,
-        b_k_strides=b_k_instr_strides,
         a_scale_addr=a_scale_addr,
         b_scale_addr=b_scale_addr,
         a_scale_m_stride=a_scale_m_stride,
         b_scale_n_stride=b_scale_n_stride,
         a_sparse_addr=a_sparse_addr,
-        accumulate=acc,
+        accumulate=accumulate,
         a_element_type=mma_a_element_type,
         b_element_type=mma_b_element_type,
         scale_element_type=scale_element_type,
         scale_block=scale_block,
+        a_scale_128_lane=a_scale_128_lane,
+        supported_instr_ks=supported_instr_ks,
     )
 
 
 def _do_mma(
     d_addr: ir.Value,
-    a_desc_or_addr: tuple[ir.Value, int] | ir.Value,  # TMEM address if a_k_stride is None
-    b_desc: tuple[ir.Value, int],
-    a_transpose: bool,
-    b_transpose: bool,
-    a_k_strides: tuple[tuple[int, ...], tuple[int, ...]] | None,
-    b_k_strides: tuple[tuple[int, ...], tuple[int, ...]],
+    a_desc_or_addr: mma_utils.SmemDescriptor | ir.Value,
+    b_desc: mma_utils.SmemDescriptor,
+    n_start: int,
     a_scale_addr: ir.Value | None,
     b_scale_addr: ir.Value | None,
     a_scale_m_stride: int | None,
     b_scale_n_stride: int | None,
     a_sparse_addr: ir.Value | None,
-    m: int,
-    n: int,
+    instr_m: int,
+    instr_n: int,
     k: int,
     a_element_type: ir.Type,
     b_element_type: ir.Type,
@@ -701,61 +756,60 @@ def _do_mma(
     d_type: ir.Type,
     accumulate: ir.Value,
     collective: bool,
+    supported_instr_ks: set[int],
+    a_scale_128_lane: bool = False,
 ) -> None:
+  """Issues the MMA instructions covering the full K extent of the operands.
+
+  Every instruction has shape `instr_m x instr_n x instr_k`, where `instr_k` is
+  one of `supported_instr_ks`, and the instructions step through all `k`
+  elements of the K dimension. `n_start` is the N offset of this instruction
+  group in B.
+
+  `accumulate` only applies to the first instruction. All subsequent
+  instructions always accumulate into D.
+  """
   i1 = ir.IntegerType.get_signless(1)
   i32 = ir.IntegerType.get_signless(32)
-  a_k_idx_tiling, a_k_strides = a_k_strides or (None, None)  # pyrefly: ignore[bad-assignment]
-  b_k_idx_tiling, b_k_strides = b_k_strides  # pyrefly: ignore[bad-assignment]
-  assert all(
-      s % 16 == 0   # pyrefly: ignore[unsupported-operation]
-      for s in itertools.chain(a_k_strides or (), b_k_strides)
-  )
   assert (a_scale_addr is None) == (b_scale_addr is None)
   is_scaled = a_scale_addr is not None
   is_sparse = a_sparse_addr is not None
+  num_cta = 2 if collective else 1
+  if isinstance(a_desc_or_addr, ir.Value):
+    assert a_desc_or_addr.type == i32
+    a_in_tmem = True
+    a_transpose = False
+    a_addr_base = a_desc_or_addr
+  else:
+    a_in_tmem = False
+    a_transpose = a_desc_or_addr.fastest_dim != mma_utils.Dim.K
+    a_addr_base = a_desc_or_addr.addr_base
+  b_transpose = b_desc.fastest_dim != mma_utils.Dim.K
+  b_addr_base = b_desc.addr_base
   elem_bitwidth = utils.bitwidth(a_element_type)
-  # TODO: support larger K values on newer hardware
-  instr_k = (1 + is_sparse) * 8 * 32 // elem_bitwidth
   packing = 8 * 4 // elem_bitwidth
 
-  scale_steps = None
-  kind = None
   if is_scaled:
     assert scale_block is not None
-    if isinstance(a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType)):
-      assert isinstance(scale_element_type, ir.Float8E8M0FNUType)
-      kind = "mxf8f6f4.block_scale.scale_vec::1X"
-      scale_steps = 4
-      create_scaled_instr_descriptor = functools.partial(
-          create_scaled_f8f6f4_instr_descriptor,
-          scale_type=scale_element_type,
-          sparse=is_sparse,
-      )
-    elif isinstance(a_element_type, ir.Float4E2M1FNType):
-      assert not a_transpose and not b_transpose
-      create_scaled_instr_descriptor = functools.partial(
-          create_scaled_f4_instr_descriptor,
-          scale_type=scale_element_type,
-          sparse=is_sparse,
-      )
-      base_scale_block = scale_block // (2 if is_sparse else 1)
-      assert base_scale_block in (16, 32)
-      if base_scale_block == 32:
-        assert isinstance(scale_element_type, ir.Float8E8M0FNUType)
-        kind = "mxf4nvf4.block_scale.scale_vec::2X"
-        scale_steps = 2
-      else:
-        kind = "mxf4nvf4.block_scale.scale_vec::4X"
-        scale_steps = 1
+    base_kind = {8: "mxf8f6f4", 4: "mxf4nvf4"}[elem_bitwidth]
+    base_scale_block = scale_block // (1 + is_sparse)
+    # .blockN is an alias for .scale_vec::NX available on sm_103 or later.
+    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-valid-comb-detail
+    if utils.get_arch() >= utils.Arch(10, 3):
+      scale_vec = f"block{base_scale_block}"
     else:
-      raise NotImplementedError(
-          f"Unsupported element type for block scaling: {a_element_type}"
-      )
+      scale_vec = {
+          ("mxf8f6f4", 32): "scale_vec::1X",
+          ("mxf4nvf4", 32): "scale_vec::2X",
+          ("mxf4nvf4", 16): "scale_vec::4X",
+      }[base_kind, base_scale_block]
+    kind = f"{base_kind}.block_scale.{scale_vec}"
     extra_ptx = "[$5], [$6], "
-    extra_constraints = ",r,r"
   else:
     if isinstance(a_element_type, (ir.F16Type, ir.BF16Type)):
       kind = "f16"
+    elif isinstance(a_element_type, ir.FloatTF32Type):
+      kind = "tf32"
     elif isinstance(a_element_type, (ir.Float8E5M2Type, ir.Float8E4M3FNType)):
       kind = "f8f6f4"
     elif (
@@ -768,106 +822,137 @@ def _do_mma(
       raise NotImplementedError(
           f"Unsupported input element type: {a_element_type}"
       )
-    extra_constraints = extra_ptx = ""
+    extra_ptx = ""
 
-    def create_scaled_instr_descriptor(*args):
-      raise NotImplementedError
-
-  num_cta = 2 if collective else 1
-  a_in_tmem = a_k_strides is None
   a_ptx = "[a_desc]" if a_in_tmem else "a_desc"
   sparse_mod = ".sp" if is_sparse else ""
-  sparse_meta_ptx = ""
-  if is_sparse:
-    sparse_meta_idx = 5 + (2 if is_scaled else 0)
-    sparse_meta_ptx = f"[${sparse_meta_idx}], "
-    extra_constraints += ",r"
+  sparse_meta_ptx = f"[${5 + (2 if is_scaled else 0)}], " if is_sparse else ""
   sp_selector = None
   sparse_addr: tuple[Any, ...] = ()
   scales_addrs: tuple[Any, ...] = ()
-  def _get_offset(idx: int, idx_tiling: tuple[int, ...], strides: tuple[int, ...]):
-    assert len(idx_tiling) + 1 == len(strides)
-    idxs = []
-    for t in idx_tiling:
-      idxs.append(idx // t)
-      idx = idx % t
-    idxs.append(idx)
-    offset = sum(i * s for i, s in zip(idxs, strides, strict=True))
-    return offset >> 4
-  for k_step in range(k // instr_k):
+
+  if 128 in supported_instr_ks:
+    # K=128 steps (64B) evenly divide 128B swizzle atoms.
+    assert k % 128 == 0
+    instr_ks = [128] * (k // 128)
+  elif {64, 96}.issubset(supported_instr_ks):
+    assert k % 64 == 0
+    # Every 192 elems are covered by 2 K=96 steps instead of 3 K=64 steps; any
+    # remaining 1 or 2 K=64 steps go at the end so they stay within the last
+    # 128B swizzle atom.
+    q, r = divmod(k, 192)
+    instr_ks = [96] * (2 * q) + [64] * (r // 64)
+  elif {32, 64}.issubset(supported_instr_ks):
+    assert k % 32 == 0
+    # Every 64 elems are covered by a K=64 step instead of 2 K=32 steps; any
+    # remaining K=32 step goes at the end.
+    q, r = divmod(k, 64)
+    instr_ks = [64] * q + [32] * (r // 32)
+  else:
+    instr_k = min(supported_instr_ks)
+    assert k % instr_k == 0
+    instr_ks = [instr_k] * (k // instr_k)
+
+  k_elem_offset = 0
+  for instr_k in instr_ks:
     if is_sparse:
       assert a_sparse_addr is not None
-      # Sparse metadata is organised as 32-row columns of 32-bit cells in TMEM; 4 bits
-      # of metadata map to 2 (1:2 sparsity), 4 (2:4 sparsity) or 8 (4:8 sparsity)
-      # of the `instr_k` columns in A consumed by each tcgen05.mma.sp instruction.
-      meta_cols_per_instr = instr_k // sparse_group_elems(a_element_type) * 2 // 16
+      # Sparse metadata is organised as 32-row columns of 32-bit cells in TMEM
+      # (8 4-bit metadata groups per column), where each 4-bit group maps to
+      # `sparse_group_elems(a_element_type)` elements along the K dimension
+      # (4 for 2:4 sparsity or 8 for 4:8 sparsity).
+      elems_per_meta_col = sparse_group_elems(a_element_type) * 8
+      assert k_elem_offset % elems_per_meta_col == 0
       # The metadata operand always names a column pair, and the descriptor's
       # sparsity selector picks which half of that pair to read if needed. This
       # selector is only non-zero for wider types (smaller instr_k) that only
       # have one metadata column per instruction (e.g. .kind::f16).
-      meta_col = k_step * meta_cols_per_instr
+      meta_col = k_elem_offset // elems_per_meta_col
       sp_selector = meta_col % 2
       sparse_addr = (arith.addi(a_sparse_addr, utils.c(meta_col // 2 * 2, i32)),)
     if is_scaled:
-      assert scale_steps is not None
-      scale_vec_width = 4 // scale_steps
-      scale_id = (k_step % scale_steps) * scale_vec_width
+      assert scale_block is not None and scale_element_type is not None
       assert sp_selector in {None, 0}  # Scaled instr descriptor has no selector
-      i_desc = create_scaled_instr_descriptor(
-          m * num_cta, n * num_cta, a_element_type, b_element_type,
-          scale_id, scale_id, a_transpose, b_transpose
+      assert k_elem_offset % scale_block == 0
+      scale_offset = k_elem_offset // scale_block
+      scale_id = scale_offset % 4
+      scale_col_step = scale_offset // 4
+      i_desc = _create_scaled_instr_descriptor(
+          instr_m * num_cta,
+          instr_n * num_cta,
+          instr_k,
+          a_element_type,
+          b_element_type,
+          scale_id,
+          scale_id,
+          a_transpose,
+          b_transpose,
+          scale_element_type,
+          sparse=is_sparse,
+          a_scale_128_lane=a_scale_128_lane,
       )
-      assert (m == 64 and collective) or m == 128
-      assert n % (8 * num_cta) == 0
-      assert a_scale_addr is not None
-      assert b_scale_addr is not None
-      assert a_scale_m_stride is not None
-      assert b_scale_n_stride is not None
+      assert (instr_m == 64 and collective) or instr_m == 128
+      assert instr_n % (8 * num_cta) == 0
+      assert a_scale_addr is not None and b_scale_addr is not None
+      assert a_scale_m_stride is not None and b_scale_n_stride is not None
       # A scales are sharded, B scales are replicated across CTAs.
-      a_scale_addr_offset = arith.constant(i32, k_step // scale_steps * a_scale_m_stride)
-      b_scale_addr_offset = arith.constant(i32, k_step // scale_steps * b_scale_n_stride)
+      a_scale_addr_offset = arith.constant(
+          i32, scale_col_step * a_scale_m_stride
+      )
+      b_scale_addr_offset = arith.constant(
+          i32, scale_col_step * b_scale_n_stride
+      )
       scales_addrs = (
           arith.addi(a_scale_addr, a_scale_addr_offset),
           arith.addi(b_scale_addr, b_scale_addr_offset),
       )
-    elif is_sparse:
-      i_desc = create_instr_descriptor(
-          m * num_cta, n * num_cta, d_type, a_element_type, b_element_type, a_transpose, b_transpose, sparsity_selector=sp_selector
-      )
     else:
       i_desc = create_instr_descriptor(
-          m * num_cta, n * num_cta, d_type, a_element_type, b_element_type, a_transpose, b_transpose
+          instr_m * num_cta,
+          instr_n * num_cta,
+          instr_k,
+          d_type,
+          a_element_type,
+          b_element_type,
+          a_transpose,
+          b_transpose,
+          sparsity_selector=sp_selector,
       )
+    assert k_elem_offset % (1 + is_sparse) == 0
+    a_k_offset = k_elem_offset // (1 + is_sparse)
+    a_instr_k = instr_k // (1 + is_sparse)
     if a_in_tmem:
-      cols_per_k_group = instr_k // packing // (1 + is_sparse)
-      a_offset = k_step * cols_per_k_group
-      assert isinstance(a_desc_or_addr, ir.Value)
-      assert a_desc_or_addr.type == ir.IntegerType.get_signless(32)
-      a_enc_addr_base = a_desc_or_addr
+      assert a_k_offset % packing == 0
+      a_base_scale, a_offset = 1, a_k_offset // packing
     else:
-      assert not isinstance(a_desc_or_addr, ir.Value)
-      assert a_k_idx_tiling is not None and a_k_strides is not None
-      a_enc_addr_base, a_offset = a_desc_or_addr
-      a_offset += _get_offset(k_step, a_k_idx_tiling, a_k_strides)  # pyrefly: ignore[bad-argument-type]
-    b_enc_addr_base, b_offset = b_desc
-    b_offset += _get_offset(k_step, b_k_idx_tiling, b_k_strides)  # pyrefly: ignore[bad-argument-type]
+      assert isinstance(a_desc_or_addr, mma_utils.SmemDescriptor)
+      a_base_scale, a_offset = a_desc_or_addr.encoded_offset(
+          0, a_k_offset, a_instr_k
+      )
+    b_base_scale, b_offset = b_desc.encoded_offset(
+        n_start, k_elem_offset, instr_k
+    )
+    k_elem_offset += instr_k
     a_offset_low, a_offset_high = a_offset & 0xFFFFFFFF, a_offset >> 32
     b_offset_low, b_offset_high = b_offset & 0xFFFFFFFF, b_offset >> 32
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        [d_addr, a_enc_addr_base, b_enc_addr_base, i_desc, accumulate, *scales_addrs, *sparse_addr],
+    utils.inline_ptx(
         f"""{{
-            .reg .b32 a_desc_low, a_desc_high, b_desc_low, b_desc_high;
+            .reg .b32 a_desc_low, b_desc_low;
             .reg {".b32" if a_in_tmem else ".b64"} a_desc;
             .reg .b64 b_desc;
-            add.s32 a_desc_low, $1, {a_offset_low};
-            add.s32 b_desc_low, $2, {b_offset_low};
+            mad.lo.u32 a_desc_low, $1, {a_base_scale}, {a_offset_low};
+            mad.lo.u32 b_desc_low, $2, {b_base_scale}, {b_offset_low};
             mov.b64 b_desc, {{b_desc_low, {b_offset_high}}};
             {"mov.b32 a_desc, a_desc_low;" if a_in_tmem else f"mov.b64 a_desc, {{a_desc_low, {a_offset_high}}};"}
             tcgen05.mma{sparse_mod}.cta_group::{num_cta}.kind::{kind} [$0], {a_ptx}, b_desc, {sparse_meta_ptx}$3, {extra_ptx}$4;
         }}""",
-        "r,r,r,r,b" + extra_constraints,
-        has_side_effects=True,
+        d_addr,
+        a_addr_base,
+        b_addr_base,
+        i_desc,
+        accumulate,
+        *scales_addrs,
+        *sparse_addr,
     )
     accumulate = arith.constant(i1, 1)
 
@@ -878,7 +963,15 @@ def commit_arrive(
     ctx: LaunchContext | None = None,
     *,
     predicate: ir.Value | None = None,
+    commit_a_read_only: bool = False,
 ) -> None:
+  if commit_a_read_only:
+    arch = utils.get_arch()
+    if arch.major != utils.RUBIN.major or arch.minor < utils.RUBIN.minor:
+      raise NotImplementedError(
+          "SMEM-read-only commit for operand A requires sm_107f, got"
+          f" sm_{arch.major}{arch.minor}"
+      )
   if isinstance(barrier, utils.BarrierRef):
     barrier = barrier.get_ptr()
   elif barrier.type != llvm.PointerType.get(address_space=3):
@@ -886,10 +979,8 @@ def commit_arrive(
         "barrier must be a Mosaic barrier or a SMEM pointer, got:"
         f" {barrier.type}"
     )
-  if predicate is None:
-    predicate_ctx = contextlib.nullcontext()
-  else:
-    predicate_ctx = utils.when(predicate)
+
+  ptx_mod = ".sync_restrict::shared::read::mma::a" if commit_a_read_only else ""
   if collective:
     if ctx is None:
       raise ValueError("ctx must be provided for collective barriers")
@@ -905,46 +996,71 @@ def commit_arrive(
       block_idx = arith.index_castui(i16, utils.cluster_idx())
       even_block_idx = arith.andi(block_idx, arith.constant(i16, ~1))
       mask = arith.shli(arith.constant(i16, 0b11), even_block_idx)
-    # We emit the LLVM intrinsic directly instead of using inline PTX because
-    # there seems to be a miscompilation when using inline PTX. The main
-    # difference is that, when we use a llvm.inline_asm block, the generated
-    # PTX stores the address of the barrier in a register, while otherwise the
-    # instruction is emitted with the immediate `[__dynamic_smem+0x0FF537]` as
-    # the barrier address.
-    #
-    # While it seems like this shouldn't change anything, it appears that ptxas
-    # messes up in that case, producing incorrect code.
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, "llvm.nvvm.tcgen05.commit.mc.cg2", [barrier, mask], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster{ptx_mod}.multicast::cluster.b64 [$0], $1;",
+        barrier,
+        mask,
+        predicate=predicate,
+        convergent=True,
+    )
   else:
-    with predicate_ctx:
-      llvm.call_intrinsic(
-          None, "llvm.nvvm.tcgen05.commit.cg1", [barrier], [], []
-      )
+    utils.inline_ptx(
+        f"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster{ptx_mod}.b64 [$0];",
+        barrier,
+        predicate=predicate,
+        convergent=True,
+    )
+
+
+def supports_tmem_alloc_expanded_columns() -> bool:
+  arch = utils.get_arch()
+  return arch.major == utils.RUBIN.major and arch.minor >= utils.RUBIN.minor
 
 
 def tmem_alloc_exact_ncols(ncols: int, exact: bool) -> int:
   """Returns the exact number of columns to allocate in TMEM.
 
-  The number of columns is rounded up to the nearest power of 2.
+  If `exact` is false, `ncols` is rounded up to the nearest power of 2 that is
+  at least 32. On sm_107f, `ncols` within (512, 576] is instead rounded up to
+  `TMEM_EXCLUSIVE_MAX_COLS`, which requires an exclusive allocation. Since no
+  other TMEM allocation can coexist with an exclusive one, there is no point in
+  allocating fewer than all the TMEM columns in that case.
+
+  If `exact` is true, `ncols` is returned as is, provided that it is valid.
 
   Args:
     ncols: The number of columns to allocate.
     exact: If true, throws an error if the number of columns is not a power of 2
-      and within [32, 512].
+      within [32, 512] or, additionally on sm_107f, a multiple of 32 within
+      (512, 576].
   """
-  if exact:
-    if ncols.bit_count() != 1 or not 32 <= ncols <= 512:
-      raise ValueError(f"ncols must be a power of 2 and within [32, 512], got: {ncols}")
+  if supports_tmem_alloc_expanded_columns():
+    max_cols = TMEM_EXCLUSIVE_MAX_COLS
   else:
-    ncols = max(32, 1 << (ncols - 1).bit_length())
-    if ncols > 512:
-      raise ValueError(
-          f"After rounding up, got {ncols} columns, exceeding the limit of 512"
-      )
-  return ncols
+    max_cols = TMEM_MAX_COLS
+  alloc_alignment = 32
+  if exact:
+    if ncols.bit_count() == 1 and 32 <= ncols <= TMEM_MAX_COLS:
+      return ncols
+    if TMEM_MAX_COLS < ncols <= max_cols and ncols % alloc_alignment == 0:
+      return ncols  # Exclusive allocation.
+    exclusive_range = (
+        f" or a multiple of {alloc_alignment} within ({TMEM_MAX_COLS}, {max_cols}]"
+        if max_cols > TMEM_MAX_COLS
+        else ""
+    )
+    raise ValueError(
+        f"ncols must be a power of 2 and within [32, {TMEM_MAX_COLS}]"
+        f"{exclusive_range}, got: {ncols}"
+    )
+  if ncols <= TMEM_MAX_COLS:
+    return max(alloc_alignment, 1 << (ncols - 1).bit_length())
+  if ncols <= max_cols:
+    return TMEM_EXCLUSIVE_MAX_COLS  # Exclusive allocation.
+  raise ValueError(
+      f"After rounding up, got {1 << (ncols - 1).bit_length()} columns,"
+      f" exceeding the limit of {max_cols}"
+  )
 
 
 def tmem_alloc(
@@ -963,10 +1079,22 @@ def tmem_alloc(
   elif tmem_addr.type != llvm.PointerType.get(address_space=3):
     raise ValueError(f"tmem_addr must be an SMEM pointer or a memref, got: {tmem_addr.type}")
   ncols = tmem_alloc_exact_ncols(ncols, exact)
+  # Exclusive allocations must be the only TMEM allocation of the CTA, and
+  # must be deallocated with `.exclusive` as well.
+  is_exclusive = ncols > TMEM_MAX_COLS
+  if is_exclusive and not supports_tmem_alloc_expanded_columns():
+    raise ValueError(
+        f"Trying to allocate {ncols} TMEM columns. Allocating > {TMEM_MAX_COLS}"
+        " requires exclusive allocation and sm_107f architecture."
+    )
+  exclusive = ".exclusive" if is_exclusive else ""
   cta_group = "2" if collective else "1"
   i32 = ir.IntegerType.get_signless(32)
-  ptx = f"tcgen05.alloc.cta_group::{cta_group}.sync.aligned.shared::cta.b32 [$0], $1;"
-  utils.inline_ptx(ptx, tmem_addr, utils.c(ncols, i32))
+  ptx = (
+      f"tcgen05.alloc{exclusive}.cta_group::{cta_group}.sync.aligned"
+      ".shared::cta.b32 [$0], $1;"
+  )
+  utils.inline_ptx(ptx, tmem_addr, utils.c(ncols, i32), convergent=True)
   return ncols
 
 
@@ -974,16 +1102,17 @@ def tmem_dealloc(tmem_addr: ir.Value, ncols: int, collective: bool = False, exac
   if tmem_addr.type != ir.IntegerType.get_signless(32):
     raise ValueError(f"tmem_addr must be an i32, got: {tmem_addr.type}")
   ncols = tmem_alloc_exact_ncols(ncols, exact)
+  exclusive = ".exclusive" if ncols > TMEM_MAX_COLS else ""
   cta_group = "2" if collective else "1"
   i32 = ir.IntegerType.get_signless(32)
-  ptx = f"tcgen05.dealloc.cta_group::{cta_group}.sync.aligned.b32 $0, $1;"
-  utils.inline_ptx(ptx, tmem_addr, utils.c(ncols, i32))
+  ptx = f"tcgen05.dealloc{exclusive}.cta_group::{cta_group}.sync.aligned.b32 $0, $1;"
+  utils.inline_ptx(ptx, tmem_addr, utils.c(ncols, i32), convergent=True)
 
 
 def tmem_relinquish_alloc_permit(collective: bool) -> None:
   cta_group = "2" if collective else "1"
   ptx = f"tcgen05.relinquish_alloc_permit.cta_group::{cta_group}.sync.aligned;"
-  utils.inline_ptx(ptx)
+  utils.inline_ptx(ptx, convergent=True)
 
 
 def _tmem_access_helper(shape, num) -> tuple[int, str]:
@@ -1041,39 +1170,25 @@ def _tmem_load(
     num_out_regs += 1
   else:
     suffix = ".b32"
-  if num_out_regs == 1:
-    asm_out_ty = i32
-  else:
-    asm_out_ty = llvm.StructType.get_literal([i32] * num_out_regs)
 
   red_mod = red_reg_arg = ""
   if reduce is not None:
     red_mod = ".red"
     red_reg_arg = f", ${num_out_regs - 1}"
-  regs = llvm.inline_asm(
-      asm_out_ty,
-      [tmem_addr],
+  return utils.inline_ptx(
       f"tcgen05.ld{red_mod}.sync.aligned.{shape}.x{num}{suffix} {regs_vector}{red_reg_arg}, [${num_out_regs}];",
-      "=r," * num_out_regs + "r",
+      tmem_addr,
+      result_types=[i32] * num_out_regs,
       has_side_effects=True,
+      convergent=True,
   )
-  assert isinstance(regs, ir.Value)
-  if num_out_regs == 1:
-    return [regs]
-  else:
-    return [llvm.extractvalue(i32, regs, [i]) for i in range(num_out_regs)]
 
 
 def _tmem_store(tmem_addr, shape, num, regs, unpack: bool) -> None:
   num_out_regs, regs_vector = _tmem_access_helper(shape, num)
   pack_mod = ".unpack::16b" if unpack else ""
-  llvm.inline_asm(
-      ir.Type.parse("!llvm.void"),
-      [*regs, tmem_addr],
-      f"tcgen05.st.sync.aligned.{shape}.x{num}{pack_mod}.b32 [${num_out_regs}], {regs_vector};",
-      "r," * num_out_regs + "r",
-      has_side_effects=True,
-  )
+  ptx = f"tcgen05.st.sync.aligned.{shape}.x{num}{pack_mod}.b32 [${num_out_regs}], {regs_vector};"
+  utils.inline_ptx(ptx, *regs, tmem_addr, convergent=True)
 
 
 class TMEMLayout(fa.TiledLayout):
@@ -1224,6 +1339,29 @@ def scales_layout() -> TMEMLayout:
   )
 
 
+def scales_128_lane_layout() -> TMEMLayout:
+  """A 128-lane TMEM layout for A scales (sm_107f only).
+
+  Applies to A scales only; B scales always use ``scales_layout()`` (or
+  ``b_scales_m64_collective_layout()``). It is selected by bit 26 of the scaled
+  instruction descriptor, which is only available on sm_107f.
+
+  Row ``r`` of the ``(128, K // block_size)`` A scale matrix lives in TMEM lane
+  ``r``, with 4 consecutive k-scales packed into each 32-bit column. Unlike
+  ``scales_layout()``, nothing is replicated across the four 32-lane TMEM
+  sub-partitions, so it uses 4x fewer columns.
+
+  Copy the scales from SMEM with ``async_copy_scales_smem_to_tmem``, laid out
+  in unswizzled ``(8, 16)`` tiles like any other 8-bit operand, which requires
+  ``K // block_size`` to be a multiple of 16. Alternatively, fill it from
+  registers with ``TMEMRef.store`` (``tcgen05.st``) of an array in
+  ``fa.tmem_native_layout(4)``.
+
+  See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-factor-a
+  """
+  return tmem_default_layout(packing=4)
+
+
 def b_scales_m64_collective_layout() -> TMEMLayout:
   """A TMEM layout for B scales in 2CTA M=128 (.scale_vec::1X) configuration.
 
@@ -1254,6 +1392,107 @@ def sparse_meta_layout() -> TMEMLayout:
       warp_dims=(-8,),
       lane_dims=(-2, -4, -6),
       vector_dim=-7,
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class TMEMTransferPlan:
+  """Describes how to transfer an array between registers and TMEM.
+
+  Attributes:
+    instr_shape: The shape of the `tcgen05.ld` / `tcgen05.st` instructions.
+    tmem_cols: The number of TMEM columns accessed by each repeat of an
+      instruction.
+    packed: Whether TMEM is packed.
+    register_order: The position in the register array of every 32-bit register
+      used by the instructions. Has shape [row steps, repeats, registers per
+      repeat].
+  """
+
+  instr_shape: str
+  tmem_cols: int
+  packed: bool
+  register_order: np.ndarray
+
+
+def plan_tmem_transfer(
+    tmem_layout: TMEMLayout,
+    reg_layout: fa.TiledLayout,
+    shape: tuple[int, int],
+    bitwidth: int,
+) -> TMEMTransferPlan | None:
+  """Plans a transfer between registers and TMEM, in either direction.
+
+  Returns `None` if the transfer is not supported.
+  """
+  packing = tmem_layout.vector_length
+  assert packing in {1, 32 // bitwidth}
+  has_default_layout = tmem_layout == tmem_default_layout(packing)
+  is_at_least_16b = bitwidth in {16, 32}
+  columns = shape[1]
+  try:
+    regs_shape = reg_layout.registers_shape(shape)
+  except ValueError:  # The shape is not divisible into tiles.
+    return None
+
+  # Arrange the positions of the vector registers into the order in which they are
+  # transferred. When a row is split across 4 lanes, each lane holds 4 groups of
+  # registers, 8 rows apart. Otherwise, there is only one.
+  vregs = np.arange(math.prod(regs_shape)).reshape(regs_shape)
+  if has_default_layout and (
+      (reg_layout == LAYOUT and is_at_least_16b)
+      or (reg_layout == LAYOUT_8BIT and bitwidth == 8 and packing == 4)
+  ):
+    vregs = vregs.T.reshape(4, -1)
+  elif reg_layout == tmem_layout.as_tiled_layout() and packing * bitwidth == 32:
+    vregs = vregs.reshape(1, -1)
+  # TODO(apaszke): Support the case where we have a long vector length in the
+  # FA more generally, not just for 2x32b.
+  # 16-bit types are special, because the instructions can (un)pack them.
+  elif (
+      reg_layout == TMEM_NATIVE_LAYOUT
+      and has_default_layout
+      and ((bitwidth == 16 and packing == 1) or bitwidth == 32)
+  ):
+    vregs = vregs.reshape(1, -1)
+  elif is_at_least_16b and columns % 16 == 0 and packing <= columns // 2 and (
+      reg_layout == fa.WGMMA_LAYOUT
+      and tmem_layout == tmem_half_lane_layout(columns, packing)
+  ):
+    vregs = vregs.T.reshape(2, -1)
+    vregs = np.concatenate(np.split(vregs, 2, axis=1), axis=0)
+  elif is_at_least_16b and columns % 16 == 0 and packing <= 8 and (
+      reg_layout == fa_m64_collective_layout(columns)
+      and tmem_layout == tmem_m64_collective_layout(columns, packing)
+  ):
+    vregs = vregs.reshape(4, -1)
+  else:
+    return None
+
+  # Split vectors into 32-bit registers.
+  elems_per_reg = 32 // bitwidth
+  assert reg_layout.vector_length % elems_per_reg == 0
+  regs_per_vreg = reg_layout.vector_length // elems_per_reg
+  regs = vregs[..., None] * regs_per_vreg + np.arange(regs_per_vreg)
+  if regs.shape[0] == 1:
+    instr_shape = "32x32b"
+    regs_per_row = 1
+    register_order = regs.reshape(1, -1, 1)
+  else:
+    # From a single lane perspective a num tile has 2 vectors, 8 rows apart.
+    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
+    # and https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
+    instr_shape = "16x256b" if bitwidth == 32 else "16x128b"
+    regs_per_row = 4 * regs_per_vreg
+    register_order = regs.reshape(2, 2, -1, regs_per_vreg).swapaxes(1, 2)
+    register_order = register_order.reshape(2, -1, 2 * regs_per_vreg)
+  packed = packing == elems_per_reg
+  assert packed or bitwidth == 16  # Only 16-bit types can be (un)packed.
+  return TMEMTransferPlan(
+      instr_shape,
+      tmem_cols=regs_per_row * elems_per_reg // packing,
+      packed=packed,
+      register_order=register_order,
   )
 
 
@@ -1383,19 +1622,18 @@ class TMEMRef:
       is_signed: bool | None = None,
       reduce: LoadReduceOp | None = None,  # Reduction operator for the minor dimension.
   ) -> fa.FragmentedArray | tuple[fa.FragmentedArray, fa.FragmentedArray]:
-    packing = self.packing
     bitwidth = utils.bitwidth(self.dtype)
-    is_at_least_16b = bitwidth in {16, 32}
     columns = self.shape[1]
     if layout is None:
-      if is_at_least_16b and self.layout == tmem_default_layout(packing):
-        layout = LAYOUT
-      elif is_at_least_16b and packing <= columns // 2 and self.layout == tmem_half_lane_layout(columns, packing):
-        layout = fa.WGMMA_LAYOUT
-      elif is_at_least_16b and columns % 16 == 0 and self.layout == tmem_m64_collective_layout(columns, packing):
-        layout = fa_m64_collective_layout(columns)
-      elif packing * bitwidth == 32:
-        layout = self.layout.as_tiled_layout()
+      # Pick the first register layout this TMEM layout can be loaded into.
+      candidates = [LAYOUT, fa.WGMMA_LAYOUT]
+      if columns % 16 == 0:
+        candidates.append(fa_m64_collective_layout(columns))
+      candidates.append(self.layout.as_tiled_layout())
+      for candidate in candidates:
+        if plan_tmem_transfer(self.layout, candidate, self.shape, bitwidth):
+          layout = candidate
+          break
       else:
         raise ValueError(f"TMEM layout {self.layout} is not supported")
     if reduce is not None:
@@ -1416,7 +1654,6 @@ class TMEMRef:
       else:
         raise ValueError(f"Unsupported dtype for reduction: {self.dtype}")
 
-    has_default_layout = self.layout == tmem_default_layout(packing)
     regs_shape = layout.registers_shape(self.shape)
     # TODO(olechwierowicz): `sparse_meta_layout()` does not really describe the
     # actual TMEM layout of the result of `async_copy_sparse_smem_to_tmem`.
@@ -1428,85 +1665,26 @@ class TMEMRef:
       raise NotImplementedError("Sparse meta layout loads unsupported.")
     if regs_shape[0] != 1:  # We'll need to issue multiple loads below.
       raise NotImplementedError("Loading multiple row tiles")
-    if (
-        layout == LAYOUT
-        and self.layout == tmem_default_layout(packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError(
-            "Fused load-reduce is not supported for this layout"
-        )
-      reduced_reg = None
-      registers = _load_32xcols(
-          self.address, columns, self.dtype, packing
-      ).T.reshape(regs_shape)
-    elif layout == self.layout.as_tiled_layout() and packing * bitwidth == 32:
-      # TODO(apaszke): We raise NotImplemented here because technically for some
-      # layouts this does make sense. I think only for those where all
-      # dimensions that map to columns map only to columns.
-      if reduce is not None:
-        raise NotImplementedError(
-            "Fused load-reduce is not supported for this layout"
-        )
-      assert len(layout.base_tile_shape) == 2
-      cols = math.prod(regs_shape) * packing
-      flat_registers, reduced_reg = _load_32xcols_native(
-          self.address, cols, self.dtype, packing, packing, reduce=None
-      )
-      assert reduced_reg is None
-      registers = flat_registers.reshape(regs_shape)
-    # TODO(apaszke): Support the case where we have a long vector length in the
-    # FA more generally, not just for 2x32b.
-    # 16-bit types are special, because the store instruction can unpack them.
-    elif layout == TMEM_NATIVE_LAYOUT and has_default_layout and (
-        (bitwidth == 16 and packing == 1)
-        or (bitwidth == 32 and layout.vector_length == 2)
-    ):
-      flat_registers, reduced_reg = _load_32xcols_native(
-          self.address, columns, self.dtype, packing, TMEM_NATIVE_LAYOUT.vector_length, reduce=reduce
-      )
-      registers = flat_registers.reshape(regs_shape)
-    elif (
-        layout == fa.WGMMA_LAYOUT
-        and self.layout == tmem_half_lane_layout(columns, packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError("Fused load-reduce is not supported for this layout")
-      reduced_reg = None
-      # Load half the columns, since they are folded over lanes.
-      raw_registers = _load_32xcols(
-          self.address, columns // 2, self.dtype, packing
-      )
-      assert raw_registers.shape[0] == 4
-      registers = np.concatenate([raw_registers[:2], raw_registers[2:]], axis=1)
-      registers = registers.T.reshape(regs_shape)
-    elif (
-        layout == fa_m64_collective_layout(columns)
-        and self.layout == tmem_m64_collective_layout(columns, packing)
-        and is_at_least_16b
-    ):
-      if reduce is not None:
-        raise ValueError("Fused load-reduce is not supported for this layout")
-      reduced_reg = None
-      regs_shape = layout.registers_shape(self.shape)
-      # We take half the columns, because they are split over halves of TMEM.
-      registers = _load_32xcols(
-          self.address, columns // 2, self.dtype, packing
-      ).reshape(regs_shape)
-    else:
+    plan = plan_tmem_transfer(self.layout, layout, self.shape, bitwidth)
+    if plan is None:
       raise ValueError(
           f"Loads from TMEM layout {self.layout} to register layout"
           f" {layout} are not supported"
       )
+    # TODO(apaszke): We raise NotImplemented here because technically for some
+    # layouts this does make sense. I think only for those where all
+    # dimensions that map to columns map only to columns.
+    if reduce is not None and layout != TMEM_NATIVE_LAYOUT:
+      raise NotImplementedError(
+          "Fused load-reduce is not supported for this layout"
+      )
+    registers, reduced_reg = _load_registers(
+        self.address, plan, self.dtype, regs_shape, reduce
+    )
     result = fa.FragmentedArray(
         _registers=registers, _layout=layout, _is_signed=is_signed
     )
     if reduce is None:
-      # The None assignments in the branches let us use the linter to ensure
-      # that we didn't forget to handle reduce in any of the cases.
-      assert reduced_reg is None
       return result
     reduced_layout = layout.reduce((len(layout.base_tile_shape) - 1,))
     assert reduced_layout.vector_length == 1
@@ -1542,47 +1720,15 @@ class TMEMRef:
     # vector dims.
     if self.layout == sparse_meta_layout():
       raise NotImplementedError("Sparse meta layout stores unsupported.")
-    packing = self.packing
-    has_default_layout = self.layout == tmem_default_layout(packing=packing)
-    bitwidth = utils.bitwidth(self.dtype)
-    is_at_least_16b = bitwidth in {16, 32}
-    if value.layout == LAYOUT and has_default_layout and is_at_least_16b:
-      _store_32xcols(
-          self.address, value.registers.T.reshape((4, -1)), packing
-      )
-    elif value.layout == self.layout.as_tiled_layout() and packing * bitwidth == 32:
-      _store_32xcols_native(self.address, value.registers.reshape(-1), packing)
-    # TODO(apaszke): Support the case where we have a long vector length in the
-    # FA more generally, not just for 2x32b.
-    # TODO(apaszke): Support a wider range of layouts when dealing with unpacking.
-    # 16-bit types are special, because the store instruction can unpack them.
-    elif (
-        value.layout == TMEM_NATIVE_LAYOUT
-        and has_default_layout
-        and ((bitwidth == 16 and packing == 1) or bitwidth == 32)
-    ):
-      _store_32xcols_native(self.address, value.registers.reshape(-1), packing)
-    elif (
-        value.layout == fa.WGMMA_LAYOUT
-        and self.layout == tmem_half_lane_layout(self.shape[1], packing=packing)
-        and is_at_least_16b
-    ):
-      registers = value.registers.T.reshape(2, -1)
-      registers = np.concatenate(np.split(registers, 2, axis=1), axis=0)
-      _store_32xcols(self.address, registers, packing)
-    elif (
-        value.layout == fa_m64_collective_layout(self.shape[1])
-        and self.layout == tmem_m64_collective_layout(
-            self.shape[1], packing=packing
-        )
-        and is_at_least_16b
-    ):
-      _store_32xcols(self.address, value.registers.reshape(4, -1), packing)
-    else:
+    plan = plan_tmem_transfer(
+        self.layout, value.layout, self.shape, utils.bitwidth(self.dtype)
+    )
+    if plan is None:
       raise ValueError(
           f"Storing from register layout {value.layout} to TMEM layout"
           f" {self.layout} is not supported"
       )
+    _store_registers(self.address, plan, value.registers)
 
   def _debug_print(self) -> None:
     i32 = ir.IntegerType.get_signless(32)
@@ -1605,219 +1751,74 @@ class TMEMRef:
       utils.debug_print(f"[{{}}, {c}]: {{}}", lane, val, uniform=False)
 
 
-def _transfer_32xcols(
-    base_addr: ir.Value,
-    cols: int,
-    atom_shape: tuple[int, int],
-    tmem_packing: int,
-    reg_packing: int,
-) -> Iterator[tuple[ir.Value, int, int, slice]]:
-  """Generates a sequence of parameters for a given TMEM read or write.
-
-  Arguments:
-    base_addr: The base address of the TMEM region.
-    cols: The number of logical columns to transfer.
-    atom_shape: The logical shape of the tile written by the warp in a single
-      TMEM transfer.
-    tmem_packing: Packing degree in TMEM. When packing is 1, but the data is
-      16-bit, we expect that each transfer actually involves double the number
-      of physical columns.
-    reg_packing: The number of elements that fit in a single 32-bit register.
-  """
+def _transfer_steps(
+    base_addr: ir.Value, plan: TMEMTransferPlan
+) -> Iterator[tuple[ir.Value, int, np.ndarray]]:
+  """Yields the address, repeat count and register order of every instruction."""
   i32 = ir.IntegerType.get_signless(32)
-  atom_rows, atom_cols = atom_shape
-  assert cols % atom_cols == 0
-  total_num = cols // atom_cols
-  regs_per_instr = atom_shape[0] * atom_shape[1] // (utils.WARP_SIZE * reg_packing)
-  assert 32 % atom_rows == 0
-  num_row_steps = 32 // atom_rows
+  num_row_steps, total_num, regs_per_instr = plan.register_order.shape
   # We artificially lower the instr_num compared to its limits, because higher
   # values can lead to register spills..
   max_num = 1 << (total_num.bit_length() - 1)  # power of 2 <= than total_num
   max_num = min(max_num, 32 // regs_per_instr)
-  for lane_step in range(num_row_steps):
-    addr_row = arith.addi(base_addr, utils.c((lane_step * atom_rows) << 16, i32))
+  for row_step, order in enumerate(plan.register_order):
+    row = row_step * (fa.WARP_SIZE // num_row_steps)
+    addr_row = arith.addi(base_addr, utils.c(row << 16, i32))
     num_processed = 0
     instr_num = max_num
     while (remaining := total_num - num_processed) > 0:
       while instr_num > remaining:
         instr_num //= 2
-      num_slice = slice(num_processed, num_processed + instr_num)
-      addr_row_col = arith.addi(
-          addr_row, utils.c(num_processed * atom_cols // tmem_packing, i32)
-      )
-      yield addr_row_col, instr_num, lane_step, num_slice
+      addr = arith.addi(addr_row, utils.c(num_processed * plan.tmem_cols, i32))
+      instr_order = order[num_processed : num_processed + instr_num].ravel()
+      yield addr, instr_num, instr_order
       num_processed += instr_num
-    assert num_processed == total_num
 
 
-def _store_32xcols(base_addr, vector_regs, tmem_packing) -> None:
+def _store_registers(
+    base_addr: ir.Value, plan: TMEMTransferPlan, vector_regs: np.ndarray
+) -> None:
   i32 = ir.IntegerType.get_signless(32)
-  assert vector_regs.ndim == 2 and vector_regs.shape[0] == 4
-  cols = vector_regs.shape[1] * 8
-
-  reg_packing = 64 // utils.bitwidth(vector_regs.flat[0].type)
-  if reg_packing == 1:
-    store_shape = "16x256b"  # 4 threads * 64 bits per vreg = 256 bits
-    regs = np.empty((4, vector_regs.shape[1], 2), dtype=object)
-    c0 = arith.constant(i32, 0)
-    c1 = arith.constant(i32, 1)
-    for idx, vreg in np.ndenumerate(vector_regs):
-      regs[(*idx, 0)] = llvm.extractelement(vreg, c0)
-      regs[(*idx, 1)] = llvm.extractelement(vreg, c1)
-    regs = regs.reshape(2, 2, vector_regs.shape[1], 2).swapaxes(1, 2)
-    # From a single lane perspective a num tile consists of a 2x2, with the
-    # minor dim traversing columns and major being 8 rows apart.
-    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
-    assert regs.shape[-2:] == (2, 2)
-    assert tmem_packing == 1
-    unpack = False
-  elif reg_packing == 2:
-    store_shape = "16x128b"  # 4 threads * 32 bits per vreg = 128 bits
-    # From a single lane perspective a num tile has 2 registers, 8 rows apart.
-    # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
-    regs = vector_regs.reshape(2, 2, vector_regs.shape[1]).swapaxes(1, 2)
-    assert 1 <= tmem_packing <= 2
-    unpack = tmem_packing == 1
-  else:
-    raise NotImplementedError(reg_packing)
-
-  it = _transfer_32xcols(base_addr, cols, (16, 8), tmem_packing, reg_packing)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    regs_slice = regs[lane_step, num_slice].flat
-    _tmem_store(addr_row_col, store_shape, instr_num, regs_slice, unpack)
+  num_i32 = utils.bitwidth(vector_regs.flat[0].type) // 32
+  vec_i32 = ir.VectorType.get((num_i32,), i32)
+  idxs = [arith.constant(i32, i) for i in range(num_i32)]
+  regs = []
+  for vreg in vector_regs.flat:
+    vreg = utils.bitcast(vreg, vec_i32)
+    regs.extend(llvm.extractelement(vreg, i) for i in idxs)
+  for addr, num, order in _transfer_steps(base_addr, plan):
+    _tmem_store(
+        addr,
+        plan.instr_shape,
+        num,
+        [regs[i] for i in order],
+        unpack=not plan.packed,
+    )
 
 
-def _store_32xcols_native(base_addr, vector_regs, tmem_packing) -> None:
-  i32 = ir.IntegerType.get_signless(32)
-  assert vector_regs.ndim == 1
-  vec_ty = ir.VectorType(vector_regs.flat[0].type)
-  [vector_length] = vec_ty.shape
-  elt_bitwidth = utils.bitwidth(vec_ty.element_type)
-  reg_packing = 32 // elt_bitwidth
-  store_atom_shape = (32, reg_packing)
-  # TODO(apaszke): More general register splitting code, not just 2x32b.
-  if reg_packing == 1:
-    if vector_length == 2:
-      # Transform data such that each reg is 32 bits wide.
-      regs: list[ir.Value | None] = [None] * (len(vector_regs) * 2)
-      c0 = arith.constant(i32, 0)
-      c1 = arith.constant(i32, 1)
-      for idx, vreg in enumerate(vector_regs):
-        regs[2 * idx] = llvm.extractelement(vreg, c0)
-        regs[2 * idx + 1] = llvm.extractelement(vreg, c1)
-    else:
-      regs = [utils.bitcast(r, i32) for r in vector_regs]
-    assert tmem_packing == 1
-    unpack = False
-  elif reg_packing == 2:
-    assert vector_length == 2
-    # In this case, registers are already packed into 32-bit registers.
-    regs = [utils.bitcast(r, i32) for r in vector_regs]
-    if elt_bitwidth == 16:
-      assert 1 <= tmem_packing <= 2
-      unpack = tmem_packing == 1
-    else:
-      if tmem_packing == 1 and elt_bitwidth != 32:
-        raise NotImplementedError(
-            f"Unsupported packing: {tmem_packing} for element type {elt_bitwidth}"
-        )
-      assert tmem_packing == 32 // elt_bitwidth
-      unpack = False
-  else:
-    if tmem_packing != reg_packing:
-      raise NotImplementedError(
-          f"Only {reg_packing} packing supported for bitwidth {elt_bitwidth},"
-          f" but got TMEM packing of {tmem_packing}"
-      )
-    assert utils.bitwidth(vec_ty) == 32
-    regs = [utils.bitcast(r, i32) for r in vector_regs]
-    unpack = False
-  cols = len(regs) * reg_packing
-  it = _transfer_32xcols(base_addr, cols, store_atom_shape, tmem_packing, reg_packing)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    assert lane_step == 0
-    regs_slice = regs[num_slice]
-    _tmem_store(addr_row_col, "32x32b", instr_num, regs_slice, unpack)
-
-
-def _load_32xcols(base_addr, cols, dtype, tmem_packing) -> np.ndarray:
-  i32 = ir.IntegerType.get_signless(32)
-  vec_ty = ir.VectorType.get((2,), dtype)
-  reg_packing = 32 // utils.bitwidth(dtype)
-  if reg_packing == 1:
-    load_shape = "16x256b"  # 4 threads * 64 bits per vreg = 256 bits
-    assert tmem_packing == 1
-    pack = False
-  elif reg_packing == 2:
-    load_shape = "16x128b"  # 4 threads * 32 bits per vreg = 128 bits
-    assert 1 <= tmem_packing <= 2
-    pack = tmem_packing == 1
-  else:
-    raise NotImplementedError(reg_packing)
-
-  vector_regs = np.ndarray((4, cols // 8), dtype=object)
-
-  it = _transfer_32xcols(base_addr, cols, (16, 8), tmem_packing, reg_packing)
-  c0 = arith.constant(i32, 0)
-  c1 = arith.constant(i32, 1)
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    regs = _tmem_load(addr_row_col, load_shape, instr_num, pack)
-    row_slice = slice(lane_step * 2, (lane_step + 1) * 2)
-    # This aliases the original array, so updates will be reflected there.
-    vector_regs_update = vector_regs[row_slice, num_slice]
-    assert vector_regs_update.shape == (2, instr_num), (vector_regs_update.shape, instr_num)
-    if reg_packing == 1:
-      regs = [llvm.bitcast(dtype, r) for r in regs]
-      # From a single lane perspective a num tile consists of a 2x2, with the
-      # minor dim traversing columns and major being 8 rows apart.
-      # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16256b
-      regs = np.asarray(regs, dtype=object).reshape(instr_num, 2, 2).swapaxes(0, 1)
-      undef = llvm.mlir_undef(vec_ty)
-      assert regs.shape == (*vector_regs_update.shape, 2)
-      for idx in np.ndindex(vector_regs_update.shape):
-        high_undef = llvm.insertelement(undef, regs[(*idx, 0)], c0)
-        vreg = llvm.insertelement(high_undef, regs[(*idx, 1)], c1)
-        vector_regs_update[idx] = vreg
-    else:
-      assert reg_packing == 2
-      regs = [llvm.bitcast(vec_ty, r) for r in regs]
-      # From a single lane perspective a num tile has 2 registers, 8 rows apart.
-      # See https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-fragments-shape-16128b
-      regs = np.asarray(regs, dtype=object).reshape(instr_num, 2).swapaxes(0, 1)
-      vector_regs_update[...] = regs
-
-  return vector_regs
-
-
-def _load_32xcols_native(
-    base_addr, cols, dtype, tmem_packing, vector_length, reduce: LoadReduceOp | None
+def _load_registers(
+    base_addr: ir.Value,
+    plan: TMEMTransferPlan,
+    dtype: ir.Type,
+    regs_shape: tuple[int, ...],
+    reduce: LoadReduceOp | None,
 ) -> tuple[np.ndarray, ir.Value | None]:
-  i32 = ir.IntegerType.get_signless(32)
-  vec_ty = ir.VectorType.get((vector_length,), dtype)
-  reg_packing = 32 // utils.bitwidth(dtype)
-  assert vector_length % reg_packing == 0
-  load_shape = "32x32b"
-  load_atom_shape = (32, reg_packing)
-  if reg_packing == 2:
-    assert 1 <= tmem_packing <= 2
-    pack = tmem_packing == 1
-  else:
-    if tmem_packing != reg_packing:
-      raise NotImplementedError(
-          f"Only {reg_packing} supported for element type {dtype}, but got"
-          f" TMEM packing of {tmem_packing}"
-      )
-    pack = False
+  """Returns the loaded registers, and the result of the reduction.
 
-  it = _transfer_32xcols(base_addr, cols, load_atom_shape, tmem_packing, reg_packing)
-  c0 = arith.constant(i32, 0)
-  c1 = arith.constant(i32, 1)
-  regs = [None] * (cols // reg_packing)
+  The registers are vectors of `dtype`, in an array of shape `regs_shape`.
+  """
+  i32 = ir.IntegerType.get_signless(32)
+  regs = np.empty(plan.register_order.size, dtype=object)
   red_reg = None
-  for addr_row_col, instr_num, lane_step, num_slice in it:
-    assert lane_step == 0, lane_step
-    instr_regs = _tmem_load(addr_row_col, load_shape, instr_num, pack, reduce, dtype)
+  for addr, num, order in _transfer_steps(base_addr, plan):
+    instr_regs = _tmem_load(
+        addr,
+        plan.instr_shape,
+        num,
+        pack=not plan.packed,
+        reduce=reduce,
+        dtype=dtype,
+    )
     if reduce:
       *instr_regs, instr_red_reg = instr_regs
       instr_red_reg = utils.bitcast(instr_red_reg, dtype)
@@ -1846,21 +1847,21 @@ def _load_32xcols_native(
             raise ValueError(f"Unsupported reduction kind: {reduce}")
       else:
         raise ValueError(f"Unsupported reduction dtype: {dtype}")
-    if reg_packing == 1 and vector_length == 2:
-      regs[num_slice] = [llvm.bitcast(dtype, r) for r in instr_regs]
-    else:
-      regs[num_slice] = [utils.bitcast(r, vec_ty) for r in instr_regs]
+    for i, reg in zip(order, instr_regs, strict=True):
+      regs[i] = reg
 
-  if reg_packing == 1 and vector_length == 2:
-    vector_regs = np.ndarray((cols // 2,), dtype=object)
-    undef = llvm.mlir_undef(vec_ty)
-    for idx in range(vector_regs.size):
-      high_undef = llvm.insertelement(undef, regs[2 * idx], c0)
-      vreg = llvm.insertelement(high_undef, regs[2 * idx + 1], c1)
-      vector_regs[idx] = vreg
-  else:
-    assert vector_length == reg_packing
-    vector_regs = np.asarray(regs, dtype=object)
+  # Every vector register is assembled from `num_i32` 32-bit registers.
+  num_i32, remainder = divmod(regs.size, math.prod(regs_shape))
+  assert remainder == 0
+  vec_i32 = ir.VectorType.get((num_i32,), i32)
+  vec_ty = ir.VectorType.get((num_i32 * 32 // utils.bitwidth(dtype),), dtype)
+  idxs = [arith.constant(i32, i) for i in range(num_i32)]
+  vector_regs = np.empty(regs_shape, dtype=object)
+  for i, vec_regs in enumerate(regs.reshape(-1, num_i32)):
+    vreg = llvm.mlir_undef(vec_i32)
+    for idx, reg in zip(idxs, vec_regs, strict=True):
+      vreg = llvm.insertelement(vreg, reg, idx)
+    vector_regs.flat[i] = utils.bitcast(vreg, vec_ty)
 
   if red_reg is not None:
     red_reg = vector.broadcast(ir.VectorType.get((1,), dtype), red_reg)
@@ -1869,12 +1870,12 @@ def _load_32xcols_native(
 
 
 def commit_tmem() -> None:
-  utils.inline_ptx("tcgen05.wait::st.sync.aligned;")
+  utils.inline_ptx("tcgen05.wait::st.sync.aligned;", convergent=True)
   utils.warpgroup_barrier()
 
 
 def wait_load_tmem() -> None:
-  utils.inline_ptx("tcgen05.wait::ld.sync.aligned;")
+  utils.inline_ptx("tcgen05.wait::ld.sync.aligned;", convergent=True)
   utils.warpgroup_barrier()
 
 
@@ -1900,7 +1901,7 @@ def async_copy_scales_smem_to_tmem(
   on the chosen ``Barrier``. However, if TMEM reference is to be consumed by a
   MMA issued in the same thread, no additional synchronization is needed.
 
-  Two TMEM layouts are supported:
+  Three TMEM layouts are supported:
 
   **scales_layout()**: The standard layout for A and B scales. The ``smem_ref``
   must be contiguous with shape ``(MN // 128, K // 4, 32, 16)`` for 8-bit
@@ -1933,13 +1934,34 @@ def async_copy_scales_smem_to_tmem(
           .reshape(1, k // 4, 64, columns_per_cta * 4),
           ((0, 0), (0, 0), (0, 0), (0, 16 - columns_per_cta * 4)),
       )
+
+  **scales_128_lane_layout()**: Used for A scales in the 128-lane configuration
+  (sm_107f only). This is the standard fully packed TMEM layout, so the scales
+  are copied like any other 8-bit operand: the TMEM ref is expected to have
+  shape ``(128, K // block_size)`` and the ``smem_ref`` must have shape
+  ``(16, (K // block_size) // 16, 8, 16)``, i.e. the array of scales in
+  unswizzled ``(8, 16)`` tiles, which requires ``K // block_size`` to be a
+  multiple of 16. No host-side formatting is needed if the scales are loaded
+  into SMEM with ``gmem_transform=TileTransform((8, 16))``.
   """
   i32 = ir.IntegerType.get_signless(32)
   smem_ty = ir.MemRefType(smem_ref.type)
   if (dtype := smem_ty.element_type) != tmem_ref.dtype:
     raise ValueError(f"Incompatible dtypes: SMEM has {dtype}, TMEM has {tmem_ref.dtype}")
-  if dtype not in {ir.Float8E8M0FNUType.get(), ir.Float8E4M3FNType.get()}:
-    raise ValueError(f"Unsupported dtype: {dtype}, only f8e8m0fnu and f8e4m3fn are supported")
+  if dtype not in {
+      ir.Float8E8M0FNUType.get(),
+      ir.Float8E4M3FNType.get(),
+      ir.Float8E5M3FNUType.get(),
+  }:
+    raise ValueError(
+        f"Unsupported dtype: {dtype}, only f8e8m0fnu, f8e4m3fn, and f8e5m3fnu"
+        " are supported"
+    )
+  if tmem_ref.layout == scales_128_lane_layout():
+    # The 128-lane layout is the standard fully packed TMEM layout, so this is
+    # a regular unswizzled operand copy.
+    async_copy_smem_to_tmem(smem_ref, tmem_ref, swizzle=16, collective=collective)
+    return
   if tmem_ref.shape[0] % TMEM_ROWS:
     raise ValueError(f"TMEM reference must have a multiple of {TMEM_ROWS} rows, but got {tmem_ref.shape[0]}")
   if tmem_ref.shape[1] % 4:
@@ -1967,7 +1989,7 @@ def async_copy_scales_smem_to_tmem(
       store_addr = arith.addi(
           tmem_ref.address, arith.constant(i32, 4 * k_tile),
       )
-      desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+      desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
       _tcgen05_cp(
           "64x128b", store_addr, desc, multicast="warpx2::01_23", collective=collective,
       )
@@ -1976,7 +1998,8 @@ def async_copy_scales_smem_to_tmem(
   if tmem_ref.layout != scales_layout():
     raise ValueError(
         f"TMEM layout {tmem_ref.layout} is not supported for scale copies. Only"
-        " scales_layout() and b_scales_m64_collective_layout() are supported."
+        " scales_layout(), b_scales_m64_collective_layout() and"
+        " scales_128_lane_layout() are supported."
     )
 
   expected_smem_shape = (tmem_ref.shape[0] // TMEM_ROWS, tmem_ref.shape[1] // 4, 32, 16)
@@ -2007,7 +2030,7 @@ def async_copy_scales_smem_to_tmem(
         arith.constant(i32, 4 * smem_shape[0] * k_tile + 4 * mn_tile),
     )
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp(
         "32x128b", store_addr, desc, multicast="warpx4", collective=collective,
     )
@@ -2051,7 +2074,7 @@ def async_copy_sparse_metadata_smem_to_tmem(
     )
     store_ptr = arith.addi(tmem_ref.address, arith.constant(i32, 4 * k_tile))
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
-    desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
+    desc = _encode_smem_descriptor(load_ptr, 0, 8 * 16, swizzle=None)
     _tcgen05_cp("128x128b", store_ptr, desc, collective=collective)
 
 
@@ -2132,7 +2155,7 @@ def async_copy_smem_to_tmem(
           smem_minor_tile * cps_per_smem_minor_tile + cp_idx
       ) * tmem_cols_per_cp
       store_addr = arith.addi(tmem_ref.address, arith.constant(i32, tmem_col))
-      desc = mma_utils.encode_descriptor(
+      desc = _encode_smem_descriptor(
           load_ptr, leading_byte_offset, stride_byte_offset, swizzle
       )
       _tcgen05_cp(cp_shape, store_addr, desc, collective=collective)

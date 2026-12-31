@@ -34,6 +34,7 @@ from jax.experimental.sparse import _lowerings
 from jax import jit
 from jax import vmap
 from jax._src import test_util as jtu
+from jax._src.lib import jaxlib_extension_version
 import jax.numpy as jnp
 from jax._src.util import split_list
 import numpy as np
@@ -59,7 +60,7 @@ class cuSparseTest(sptu.SparseTestCase):
       dtype=all_dtypes,
   )
   def test_csr_todense(self, shape, dtype):
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
 
     args = (M.data, M.indices, M.indptr)
@@ -118,18 +119,49 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertArraysEqual(primals[2], f(M)[2])
     self.assertArraysEqual(M_out, M)
 
+  @parameterized.named_parameters(
+      {"testcase_name": "_CSR", "cls": sparse.CSR},
+      {"testcase_name": "_CSC", "cls": sparse.CSC},
+  )
+  def test_csr_fromdense_ad_with_padding(self, cls):
+    M = jnp.array([[1., 0., 2.], [0., 0., 3.]])
+    nse = 5  # Two padded entries.
+    f = lambda M: cls.fromdense(M, nse=nse).data
+    mask = (M != 0).astype(M.dtype)
+
+    # Forward-mode: padded entries have zero tangent.
+    _, data_dot = jax.jvp(f, [M], [jnp.ones_like(M)])
+    self.assertArraysEqual(data_dot, jnp.array([1., 1., 1., 0., 0.]))
+
+    # Reverse-mode: padded entries do not contribute to the gradient.
+    grad = jax.grad(lambda M: f(M).sum())(M)
+    self.assertArraysEqual(grad, mask)
+
+    # Second-order: padded entries do not contribute to the hessian.
+    expected_hess = 2 * jnp.diag(mask.ravel()).reshape(M.shape + M.shape)
+    self.assertArraysEqual(
+        jax.hessian(lambda M: (f(M) ** 2).sum())(M), expected_hess)
+    self.assertArraysEqual(
+        jax.jacfwd(jax.jacfwd(lambda M: (f(M) ** 2).sum()))(M), expected_hess)
+
   @jtu.sample_product(
-    [dict(shape=shape, bshape=bshape)
-      for shape in [(5, 8), (8, 5), (5, 5), (8, 8)]
-      for bshape in [shape[-1:] + s for s in [(), (1,), (3,)]]
-    ],
-    dtype=jtu.dtypes.floating + jtu.dtypes.complex,
+      [
+          dict(shape=shape, bshape=bshape, transpose=transpose)
+          for shape in [(5, 8), (8, 5), (5, 5), (8, 8)]
+          for transpose in [True, False]
+          for bshape in [
+              (shape[:1] if transpose else shape[-1:]) + s
+              for s in [(), (1,), (3,)]
+          ]
+      ],
+      dtype=jtu.dtypes.floating + jtu.dtypes.complex,
   )
   @jax.default_matmul_precision("float32")
-  def test_csr_matmul_ad(self, shape, dtype, bshape):
+  def test_csr_matmul_ad(self, shape, dtype, bshape, transpose):
     csr_matmul = sparse_csr._csr_matvec if len(bshape) == 1 else sparse_csr._csr_matmat
     tol = {np.float32: 2E-5, np.float64: 1E-12, np.complex64: 1E-5,
            np.complex128: 1E-12}
+    op = lambda M: M.T if transpose else M
 
     rng = sptu.rand_sparse(self.rng(), post=jnp.array)
     rng_b = jtu.rand_default(self.rng())
@@ -140,8 +172,10 @@ class cuSparseTest(sptu.SparseTestCase):
     xdot = rng_b(bshape, dtype)
 
     # Forward-mode with respect to the vector
-    f_dense = lambda x: M @ x
-    f_sparse = lambda x: csr_matmul(data, indices, indptr, x, shape=M.shape)
+    f_dense = lambda x: op(M) @ x
+    f_sparse = lambda x: csr_matmul(
+        data, indices, indptr, x, shape=M.shape, transpose=transpose
+    )
     v_sparse, t_sparse = jax.jvp(f_sparse, [x], [xdot])
     v_dense, t_dense = jax.jvp(f_dense, [x], [xdot])
     self.assertAllClose(v_sparse, v_dense, atol=tol, rtol=tol)
@@ -156,8 +190,15 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertAllClose(out_dense, out_sparse, atol=tol, rtol=tol)
 
     # Forward-mode with respect to nonzero elements of the matrix
-    f_sparse = lambda data: csr_matmul(data, indices, indptr, x, shape=M.shape)
-    f_dense = lambda data: sparse_csr._csr_todense(data, indices, indptr, shape=M.shape) @ x
+    f_sparse = lambda data: csr_matmul(
+        data, indices, indptr, x, shape=M.shape, transpose=transpose
+    )
+    f_dense = (
+        lambda data: op(
+            sparse_csr._csr_todense(data, indices, indptr, shape=M.shape)
+        )
+        @ x
+    )
     data = rng((len(data),), data.dtype)
     data_dot = rng((len(data),), data.dtype)
     v_sparse, t_sparse = jax.jvp(f_sparse, [data], [data_dot])
@@ -181,7 +222,7 @@ class cuSparseTest(sptu.SparseTestCase):
   def test_csr_fromdense(self, shape, dtype):
     rng = sptu.rand_sparse(self.rng())
     M = rng(shape, dtype)
-    M_csr = scipy.sparse.csr_matrix(M)
+    M_csr = scipy.sparse.csr_array(M)
 
     nse = M_csr.nnz
     index_dtype = jnp.int32
@@ -208,7 +249,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     v_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
     v = v_rng(op(M).shape[1], dtype)
 
@@ -228,7 +269,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     B_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.csr_array)
     M = rng(shape, dtype)
     B = B_rng((op(M).shape[1], 4), dtype)
 
@@ -244,7 +285,7 @@ class cuSparseTest(sptu.SparseTestCase):
       dtype=all_dtypes,
   )
   def test_coo_todense(self, shape, dtype):
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
 
     args = (M.data, M.row, M.col)
@@ -261,7 +302,7 @@ class cuSparseTest(sptu.SparseTestCase):
   def test_coo_fromdense(self, shape, dtype):
     rng = sptu.rand_sparse(self.rng())
     M = rng(shape, dtype)
-    M_coo = scipy.sparse.coo_matrix(M)
+    M_coo = scipy.sparse.coo_array(M)
 
     nse = M_coo.nnz
     index_dtype = jnp.int32
@@ -279,6 +320,23 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertArraysEqual(row, M_coo.row.astype(index_dtype))
     self.assertArraysEqual(col, M_coo.col.astype(index_dtype))
 
+  @parameterized.named_parameters(
+      {"testcase_name": "_csr", "fromdense": sparse.csr_fromdense},
+      {"testcase_name": "_coo", "fromdense": sparse.coo_fromdense},
+  )
+  @jtu.run_on_devices("gpu")
+  def test_fromdense_nse_too_small(self, fromdense):
+    if jaxlib_extension_version < 540:
+      self.skipTest("Requires jaxlib_extension_version >= 540")
+    M = jnp.ones((4, 4), dtype=np.float32)
+    with self.assertRaisesRegex(
+        jax.errors.JaxRuntimeError,
+        r"number of nonzeros \(16\) exceeds nse \(2\)",
+    ):
+      jit(partial(fromdense, nse=2, index_dtype=np.int32))(
+          M
+      ).block_until_ready()
+
   @jtu.sample_product(
       shape=[(5, 8), (8, 5), (5, 5), (8, 8)],
       dtype=all_dtypes,
@@ -288,7 +346,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     v_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
     v = v_rng(op(M).shape[1], dtype)
 
@@ -308,7 +366,7 @@ class cuSparseTest(sptu.SparseTestCase):
     op = lambda M: M.T if transpose else M
 
     B_rng = jtu.rand_default(self.rng())
-    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_matrix)
+    rng = sptu.rand_sparse(self.rng(), post=scipy.sparse.coo_array)
     M = rng(shape, dtype)
     B = B_rng((op(M).shape[1], 4), dtype)
 
@@ -456,17 +514,39 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertArraysEqual(primals[2], f(M)[2])
     self.assertArraysEqual(M_out, M)
 
+  def test_coo_fromdense_ad_with_padding(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/40624
+    M = jnp.array([[1., 0., 2.], [0., 0., 3.]])
+    nse = 5  # Two padded entries.
+    f = lambda M: sparse_coo._coo_fromdense(M, nse=nse)[0]
+    mask = (M != 0).astype(M.dtype)
+
+    # Forward-mode: padded entries have zero tangent.
+    _, data_dot = jax.jvp(f, [M], [jnp.ones_like(M)])
+    self.assertArraysEqual(data_dot, jnp.array([1., 1., 1., 0., 0.]))
+
+    # Reverse-mode: padded entries do not contribute to the gradient.
+    grad = jax.grad(lambda M: f(M).sum())(M)
+    self.assertArraysEqual(grad, mask)
+
+    # Second-order: padded entries do not contribute to the hessian.
+    hess = jax.hessian(lambda M: (f(M) ** 2).sum())(M)
+    self.assertArraysEqual(
+        hess, 2 * jnp.diag(mask.ravel()).reshape(M.shape + M.shape))
+
   @jtu.sample_product(
-    [dict(shape=shape, bshape=bshape)
+    [dict(shape=shape, bshape=bshape, transpose=transpose)
       for shape in [(5, 8), (8, 5), (5, 5), (8, 8)]
-      for bshape in [shape[-1:] + s for s in [(), (1,), (3,)]]
+      for transpose in [True, False]
+      for bshape in [(shape[:1] if transpose else shape[-1:]) + s for s in [(), (1,), (3,)]]
     ],
     dtype=jtu.dtypes.floating + jtu.dtypes.complex,
   )
   @jax.default_matmul_precision("float32")
-  def test_coo_matmul_ad(self, shape, dtype, bshape):
+  def test_coo_matmul_ad(self, shape, dtype, bshape, transpose):
     coo_matmul = sparse_coo._coo_matvec if len(bshape) == 1 else sparse_coo._coo_matmat
     tol = {np.float32: 1E-5, np.float64: 1E-12, np.complex64: 1E-5, np.complex128: 1E-12}
+    op = lambda M: M.T if transpose else M
 
     rng = sptu.rand_sparse(self.rng(), post=jnp.array)
     rng_b = jtu.rand_default(self.rng())
@@ -478,8 +558,8 @@ class cuSparseTest(sptu.SparseTestCase):
     spinfo = sparse_coo.COOInfo(shape=M.shape, rows_sorted=True)
 
     # Forward-mode with respect to the vector
-    f_dense = lambda x: M @ x
-    f_sparse = lambda x: coo_matmul(data, row, col, x, spinfo=spinfo)
+    f_dense = lambda x: op(M) @ x
+    f_sparse = lambda x: coo_matmul(data, row, col, x, spinfo=spinfo, transpose=transpose)
     v_sparse, t_sparse = jax.jvp(f_sparse, [x], [xdot])
     v_dense, t_dense = jax.jvp(f_dense, [x], [xdot])
     self.assertAllClose(v_sparse, v_dense, atol=tol, rtol=tol)
@@ -494,8 +574,8 @@ class cuSparseTest(sptu.SparseTestCase):
     self.assertAllClose(out_dense, out_sparse, atol=tol, rtol=tol)
 
     # Forward-mode with respect to nonzero elements of the matrix
-    f_sparse = lambda data: coo_matmul(data, row, col, x, spinfo=spinfo)
-    f_dense = lambda data: sparse_coo._coo_todense(data, row, col, spinfo=spinfo) @ x
+    f_sparse = lambda data: coo_matmul(data, row, col, x, spinfo=spinfo, transpose=transpose)
+    f_dense = lambda data: op(sparse_coo._coo_todense(data, row, col, spinfo=spinfo)) @ x
     data = rng((len(data),), data.dtype)
     data_dot = rng((len(data),), data.dtype)
     v_sparse, t_sparse = jax.jvp(f_sparse, [data], [data_dot])
@@ -1079,8 +1159,8 @@ class SparseObjectTest(sptu.SparseTestCase):
 
   @jtu.sample_product(
     cls=[sparse.BCOO, sparse.BCSR],
-    input_type=[scipy.sparse.coo_matrix, scipy.sparse.csr_matrix,
-                scipy.sparse.csc_matrix],
+    input_type=[scipy.sparse.coo_array, scipy.sparse.csr_array,
+                scipy.sparse.csc_array],
     shape=[(5, 8), (8, 5), (5, 5), (8, 8)],
     dtype=jtu.dtypes.floating + jtu.dtypes.complex,
   )
@@ -1206,7 +1286,12 @@ class SparseSolverTest(sptu.SparseTestCase):
         jnp.matmul(a, x, precision=jax.lax.Precision.HIGHEST),
         b,
         rtol=1e-2,
-        atol=1e-3,
+        atol={
+            np.float32: 2e-3,
+            np.complex64: 2e-3,
+            np.float64: 1e-3,
+            np.complex128: 1e-3,
+        },
     )
     self._CompileAndCheck(sparse_solve, args_maker)
 

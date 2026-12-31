@@ -43,6 +43,7 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mosaic/serde.h"
+#include "xla/python/version.h"
 
 namespace mosaic::gpu {
 
@@ -58,11 +59,20 @@ constexpr llvm::StringRef kMangledDialect = "stable_mosaic_gpu.";
 constexpr llvm::StringRef kVersionAttrName = "stable_mosaic_gpu.version";
 // When this is bumped, we should file a TODO to update the forward-compatible
 // version in Mosaic GPU lowering in a month!
-// TODO(bchetioui): Update the forward-compatible version to 9 in Mosaic GPU
-// lowering after 2026-10-11.
-constexpr int kVersion = 9;
+// TODO(bchetioui): Update the forward-compatible version to 10 in Mosaic GPU
+// lowering after 2027-01-23.
+constexpr int kVersion = 10;
 
-using SerdeRuleType = jaxlib::mosaic::SerdeRuleType;
+// TODO(phawkins): Simplify to JAX_XLA_VERSION_NUMBER >= 82 once pinned XLA
+// defines JAX_XLA_VERSION_NUMBER.
+#if (defined(JAX_XLA_VERSION_NUMBER) && JAX_XLA_VERSION_NUMBER >= 82) || \
+    (defined(JAX_IFRT_VERSION_NUMBER) && JAX_IFRT_VERSION_NUMBER >= 82)
+using UpgradeRuleType = jaxlib::mosaic::UpgradeRuleType;
+using DowngradeRuleType = jaxlib::mosaic::DowngradeRuleType;
+#else
+using UpgradeRuleType = jaxlib::mosaic::SerdeRuleType;
+using DowngradeRuleType = jaxlib::mosaic::SerdeRuleType;
+#endif
 
 std::optional<mlir::Attribute> MakeNvvmProperty(llvm::StringRef tag,
                                                 llvm::StringRef inner,
@@ -144,6 +154,10 @@ std::optional<mlir::Attribute> MakeNvvmProperty(llvm::StringRef tag,
   } else if (tag == "reduction_kind") {
     if (auto val = mlir::NVVM::symbolizeReductionKind(inner)) {
       return mlir::NVVM::ReductionKindAttr::get(ctx, *val);
+    }
+  } else if (tag == "mbarrier_phase") {
+    if (auto val = mlir::NVVM::symbolizeMBarrierPhase(inner)) {
+      return mlir::NVVM::MBarrierPhaseAttr::get(ctx, *val);
     }
   }
 
@@ -269,61 +283,6 @@ LogicalResult nvvm_cp_async_bulk_tensor_global_shared_cta_upgrade(
   return success();
 }
 
-LogicalResult nvvm_attrs_downgrade(Operation* op, int version, bool& erased) {
-  if (version < 8) {
-    for (auto named_attr : op->getAttrs()) {
-      auto attr = named_attr.getValue();
-      if (auto opaque = mlir::dyn_cast<mlir::OpaqueAttr>(attr);
-          !opaque || opaque.getDialectNamespace() != "nvvm") {
-        continue;
-      }
-
-      std::string attr_str;
-      llvm::raw_string_ostream os(attr_str);
-      attr.print(os);
-      // Ensure that the attribute can be represented as parsable attributes,
-      // and error otherwise.
-      if (!llvm::StringRef(attr_str).contains('<') ||
-          !llvm::StringRef(attr_str).contains('>')) {
-        return op->emitOpError(
-                   "Can't downgrade: NVVM attribute cannot be serialized to "
-                   "pre-v8 "
-                   "format: ")
-               << attr_str;
-      }
-    }
-  }
-  return success();
-}
-
-LogicalResult nvvm_cp_async_bulk_tensor_global_shared_cta_downgrade(
-    Operation* op, int version, bool& erased) {
-  if (failed(nvvm_attrs_downgrade(op, version, erased))) {
-    return mlir::failure();
-  }
-  // A new operand was added in
-  // https://github.com/llvm/llvm-project/pull/155435/commits/216550ca2169677dd6fc33bc47c3e1ba6d93fc20
-  if (version < 3) {
-    auto sizes_attr =
-        op->getAttrOfType<mlir::DenseI32ArrayAttr>("operandSegmentSizes");
-    if (!sizes_attr) {
-      return op->emitOpError(
-          "Missing or invalid operandSegmentSizes attribute");
-    }
-    if (sizes_attr.getSize() != 5) {
-      return op->emitOpError("operandSegmentSizes attribute has wrong size");
-    }
-    auto new_sizes = sizes_attr.asArrayRef().vec();
-    if (*(new_sizes.end() - 2) != 0) {
-      return op->emitOpError("Can't downgrade: l2 hint operand is present");
-    }
-    new_sizes.erase(new_sizes.end() - 2);
-    op->setAttr("operandSegmentSizes",
-                mlir::DenseI32ArrayAttr::get(op->getContext(), new_sizes));
-  }
-  return success();
-}
-
 LogicalResult vector_splat_upgrade(Operation* op, int version, bool& erased) {
   if (version < 4) {
     // vector.splat was removed in
@@ -377,6 +336,27 @@ LogicalResult nvvm_mbarrier_try_wait_parity_shared_upgrade(Operation* op,
   return success();
 }
 
+template <typename OpT = mlir::NVVM::MBarrierArriveExpectTxOp>
+OpT create_mbarrier_arrive_expect_tx(mlir::ImplicitLocOpBuilder& b,
+                                     mlir::TypeRange result_types,
+                                     mlir::Value addr, mlir::Value txcount,
+                                     mlir::Value predicate) {
+  // TODO(bchetioui): Remove the `else` branch once the minimum supported LLVM
+  // revision in OSS JAX includes
+  // https://github.com/llvm/llvm-project/pull/240753.
+  if constexpr (OpT::template hasTrait<
+                    mlir::OpTrait::AttrSizedOperandSegments>()) {
+    return OpT::create(b, result_types, addr, txcount,
+                       /*multicastMask=*/mlir::Value{},
+                       mlir::NVVM::MemScopeKind::CTA, /*relaxed=*/false,
+                       predicate);
+  } else {
+    return OpT::create(b, result_types, addr, txcount,
+                       mlir::NVVM::MemScopeKind::CTA, /*relaxed=*/false,
+                       predicate);
+  }
+}
+
 LogicalResult nvvm_mbarrier_arrive_expect_tx_shared_upgrade(Operation* op,
                                                             int version,
                                                             bool& erased) {
@@ -387,14 +367,50 @@ LogicalResult nvvm_mbarrier_arrive_expect_tx_shared_upgrade(Operation* op,
   if (version < 6) {
     mlir::ImplicitLocOpBuilder b(op->getLoc(), op->getParentRegion());
     b.setInsertionPointAfter(op);
-    auto new_op = mlir::NVVM::MBarrierArriveExpectTxOp::create(
+    auto new_op = create_mbarrier_arrive_expect_tx(
         b, op->getResultTypes(), op->getOperand(0), op->getOperand(1),
-        mlir::NVVM::MemScopeKind::CTA,
-        /*relaxed=*/false,
         op->getNumOperands() < 3 ? mlir::Value{} : op->getOperand(2));
     op->replaceAllUsesWith(new_op);
     op->erase();
     erased = true;
+  }
+  return success();
+}
+
+LogicalResult nvvm_mbarrier_arrive_expect_tx_upgrade(Operation* op, int version,
+                                                     bool& erased) {
+  if (failed(nvvm_attrs_upgrade(op, version, erased))) {
+    return mlir::failure();
+  }
+  if constexpr (mlir::NVVM::MBarrierArriveExpectTxOp::hasTrait<
+                    mlir::OpTrait::AttrSizedOperandSegments>()) {
+    // https://github.com/llvm/llvm-project/pull/240753 added an optional
+    // `multicastMask` operand between `txcount` and `predicate`, and made the
+    // op `AttrSizedOperandSegments`. Modules serialized before that change have
+    // no `operandSegmentSizes`, so their operands are
+    // `addr, txcount[, predicate]`. This is not keyed on `version`, since
+    // modules serialized at the current version now carry
+    // `operandSegmentSizes`.
+    auto sizes_attr =
+        op->getAttrOfType<mlir::DenseI32ArrayAttr>("operandSegmentSizes");
+    int64_t num_operands_in_segments = 0;
+    if (sizes_attr) {
+      for (int32_t size : sizes_attr.asArrayRef()) {
+        num_operands_in_segments += size;
+      }
+    }
+    if (!sizes_attr || sizes_attr.getSize() != 4 ||
+        num_operands_in_segments != op->getNumOperands()) {
+      if (op->getNumOperands() < 2 || op->getNumOperands() > 3) {
+        return op->emitOpError("Unexpected number of operands: ")
+               << op->getNumOperands();
+      }
+      const int32_t num_predicates =
+          static_cast<int32_t>(op->getNumOperands()) - 2;
+      op->setAttr("operandSegmentSizes",
+                  mlir::DenseI32ArrayAttr::get(op->getContext(),
+                                               {1, 1, 0, num_predicates}));
+    }
   }
   return success();
 }
@@ -420,53 +436,8 @@ LogicalResult gpu_launch_upgrade(Operation* op, int version, bool& erased) {
   return success();
 }
 
-LogicalResult gpu_launch_downgrade(Operation* op, int version, bool& erased) {
-  // https://github.com/llvm/llvm-project/commit/056dae16f7d219f0dc943828dccd6cc3773d2674
-  if (version < 7) {
-    auto sizes_attr =
-        op->getAttrOfType<mlir::DenseI32ArrayAttr>("operandSegmentSizes");
-    if (!sizes_attr) {
-      return op->emitOpError(
-          "Missing or invalid operandSegmentSizes attribute");
-    }
-
-    if (sizes_attr.getSize() != 12) {
-      return op->emitOpError("operandSegmentSizes attribute has wrong size");
-    }
-    auto new_sizes = sizes_attr.asArrayRef().vec();
-    if (new_sizes.back() != 0) {
-      return op->emitOpError("Can't downgrade: asyncObject operand is present");
-    }
-    new_sizes.pop_back();
-    op->setAttr("operandSegmentSizes",
-                mlir::DenseI32ArrayAttr::get(op->getContext(), new_sizes));
-  }
-  return success();
-}
-
-LogicalResult gpu_dimension_downgrade(Operation* op, int version,
-                                      bool& erased) {
-  // https://github.com/llvm/llvm-project/pull/220608
-  if (version < 9) {
-    auto dimension = op->getAttrOfType<mlir::gpu::DimensionAttr>("dimension");
-    if (!dimension) {
-      return op->emitOpError("Missing or invalid dimension attribute");
-    }
-    auto* ctx = op->getContext();
-    op->setAttr(
-        "dimension",
-        mlir::OpaqueAttr::get(
-            mlir::StringAttr::get(ctx,
-                                  mlir::gpu::GPUDialect::getDialectNamespace()),
-            ("dim " + mlir::gpu::stringifyDimension(dimension.getValue()))
-                .str(),
-            mlir::NoneType::get(ctx)));
-  }
-  return success();
-}
-
-const llvm::StringMap<SerdeRuleType>& upgrade_rules() {
-  static auto rules = new llvm::StringMap<SerdeRuleType>{
+const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
+  static auto rules = new llvm::StringMap<UpgradeRuleType>{
       {::llvm::StringLiteral("vector.extractelement"),
        vector_extractelement_upgrade},
       {::llvm::StringLiteral("vector.insertelement"),
@@ -488,7 +459,7 @@ const llvm::StringMap<SerdeRuleType>& upgrade_rules() {
        nvvm_attrs_upgrade},
       {::llvm::StringLiteral("nvvm.mbarrier.init"), nvvm_attrs_upgrade},
       {::llvm::StringLiteral("nvvm.mbarrier.arrive.expect_tx"),
-       nvvm_attrs_upgrade},
+       nvvm_mbarrier_arrive_expect_tx_upgrade},
       {::llvm::StringLiteral("nvvm.mbarrier.test.wait"), nvvm_attrs_upgrade},
       {::llvm::StringLiteral("nvvm.mbarrier.try_wait.parity"),
        nvvm_attrs_upgrade},
@@ -512,47 +483,26 @@ const llvm::StringMap<SerdeRuleType>& upgrade_rules() {
   return *rules;
 }
 
-const llvm::StringMap<SerdeRuleType>& downgrade_rules() {
-  static auto rules = new llvm::StringMap<SerdeRuleType>{
-      {::llvm::StringLiteral("nvvm.cp.async.bulk.tensor.global.shared.cta"),
-       nvvm_cp_async_bulk_tensor_global_shared_cta_downgrade},
-      {::llvm::StringLiteral("gpu.launch"), gpu_launch_downgrade},
-      {::llvm::StringLiteral("gpu.block_dim"), gpu_dimension_downgrade},
-      {::llvm::StringLiteral("gpu.block_id"), gpu_dimension_downgrade},
-      {::llvm::StringLiteral("gpu.cluster_block_id"), gpu_dimension_downgrade},
-      {::llvm::StringLiteral("gpu.cluster_dim_blocks"),
-       gpu_dimension_downgrade},
-      {::llvm::StringLiteral("gpu.grid_dim"), gpu_dimension_downgrade},
-      {::llvm::StringLiteral("gpu.thread_id"), gpu_dimension_downgrade},
-      // TODO(bchetioui): delete nvvm ops out of the Mosaic GPU codebase, and
-      // get rid of the downgrade rules.
-      {::llvm::StringLiteral("nvvm.shfl.sync"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.vote.sync"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.fence.proxy"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.cp.async.bulk.tensor.shared.cluster.global"),
-       nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.mbarrier.init"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.mbarrier.arrive.expect_tx"),
-       nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.mbarrier.test.wait"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.mbarrier.try_wait.parity"),
-       nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.alloc"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.dealloc"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.relinquish_alloc_permit"),
-       nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.commit"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.cp"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.ld"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.st"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.stmatrix"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.ldmatrix"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.setmaxregister"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.fence"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.tcgen05.wait"), nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.cp.async.shared.global"),
-       nvvm_attrs_downgrade},
-      {::llvm::StringLiteral("nvvm.redux.sync"), nvvm_attrs_downgrade},
+LogicalResult nvvm_mbarrier_test_wait_downgrade(Operation* op, int version) {
+  if (version < 10) {
+    if (mlir::Attribute attr = op->getAttr("mbarrierPhase")) {
+      auto phase_attr = mlir::dyn_cast<mlir::NVVM::MBarrierPhaseAttr>(attr);
+      if (!phase_attr ||
+          phase_attr.getValue() != mlir::NVVM::MBarrierPhase::NONE) {
+        return op->emitOpError(
+                   "Can't downgrade: non-default mbarrierPhase attribute: ")
+               << attr;
+      }
+      op->removeAttr("mbarrierPhase");
+    }
+  }
+  return success();
+}
+
+const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
+  static auto rules = new llvm::StringMap<DowngradeRuleType>{
+      {::llvm::StringLiteral("nvvm.mbarrier.test.wait"),
+       nvvm_mbarrier_test_wait_downgrade},
   };
   return *rules;
 }

@@ -18,10 +18,11 @@ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@com_github_google_flatbuffers//:build_defs.bzl", _flatbuffer_cc_library = "flatbuffer_cc_library")
 load("@com_google_protobuf//bazel:cc_proto_library.bzl", _cc_proto_library = "cc_proto_library")
 load("@com_google_protobuf//bazel:proto_library.bzl", _proto_library = "proto_library")
+load("@config_rocm_hipcc//rocm:build_defs.bzl", _rocm_library = "rocm_library")
 load("@jax_wheel//:wheel.bzl", "WHEEL_VERSION")
 load("@jax_wheel_version_suffix//:wheel_version_suffix.bzl", "WHEEL_VERSION_SUFFIX")
 load("@local_config_cuda//cuda:build_defs.bzl", _cuda_library = "cuda_library", _if_cuda_is_configured = "if_cuda_is_configured")
-load("@local_config_rocm//rocm:build_defs.bzl", _if_rocm_is_configured = "if_rocm_is_configured", _rocm_library = "rocm_library")
+load("@local_config_rocm//rocm:build_defs.bzl", _if_rocm_is_configured = "if_rocm_is_configured")
 
 # TODO(Intel-tf): Update `sycl` with `oneapi` when xla changes to use `oneapi`.
 load("@local_config_sycl//sycl:build_defs.bzl", _if_oneapi_is_configured = "if_sycl_is_configured", _oneapi_library = "sycl_library")
@@ -58,8 +59,8 @@ jax_extend_internal_users = []
 experimental_transfer_users = []
 mosaic_gpu_internal_users = []
 mosaic_internal_users = []
-pallas_triton_internal_users = []
 pallas_sc_internal_users = []
+pallas_tpu_ops_users = []
 pallas_fuser_users = []
 serialize_executable_internal_users = []
 buffer_callback_internal_users = []
@@ -70,13 +71,19 @@ jax_internal_test_harnesses_visibility = []
 jax_test_util_visibility = []
 loops_visibility = []
 
+# Keys: (OS, CPU, accelerator); "none" means CPU-only.
 PLATFORM_TAGS_DICT = {
-    ("Linux", "x86_64"): ("manylinux_2_27", "x86_64"),
-    ("Linux", "aarch64"): ("manylinux_2_27", "aarch64"),
-    ("Linux", "ppc64le"): ("manylinux2014", "ppc64le"),
-    ("Darwin", "x86_64"): ("macosx_11_0", "x86_64"),
-    ("Darwin", "arm64"): ("macosx_11_0", "arm64"),
-    ("Windows", "AMD64"): ("win", "amd64"),
+    ("Linux", "x86_64", "none"): ("manylinux_2_27", "x86_64"),
+    ("Linux", "x86_64", "cuda"): ("manylinux_2_27", "x86_64"),
+    ("Linux", "x86_64", "rocm"): ("manylinux_2_27", "x86_64"),
+    # oneAPI uses libstdc++ from the glibc 2.35 sysroot.
+    ("Linux", "x86_64", "oneapi"): ("manylinux_2_35", "x86_64"),
+    ("Linux", "aarch64", "none"): ("manylinux_2_27", "aarch64"),
+    ("Linux", "aarch64", "cuda"): ("manylinux_2_27", "aarch64"),
+    ("Linux", "ppc64le", "none"): ("manylinux2014", "ppc64le"),
+    ("Darwin", "x86_64", "none"): ("macosx_11_0", "x86_64"),
+    ("Darwin", "arm64", "none"): ("macosx_11_0", "arm64"),
+    ("Windows", "AMD64", "none"): ("win", "amd64"),
 }
 
 _py_deps = {
@@ -140,35 +147,27 @@ jax_extra_deps = []
 jax_gpu_support_deps = []
 jax2tf_deps = []
 
-def py_library(name, **kwargs):
+def _strip_google_py_kwargs(kwargs):
     kwargs.pop("strict_deps", None)
-    _py_library(name = name, **kwargs)
+    kwargs.pop("type_checking", None)
+    kwargs.pop("lazy_imports", None)
+    kwargs.pop("pyi_deps", None)
+    pyi_srcs = kwargs.pop("pyi_srcs", None)
+    if pyi_srcs:
+        kwargs["data"] = pyi_srcs + (kwargs.get("data") or [])
+    return kwargs
+
+def py_library(name, **kwargs):
+    _py_library(name = name, **_strip_google_py_kwargs(kwargs))
 
 def py_binary(name, **kwargs):
-    kwargs.pop("strict_deps", None)
-    _py_binary(name = name, **kwargs)
+    _py_binary(name = name, **_strip_google_py_kwargs(kwargs))
 
 def py_test(name, **kwargs):
-    kwargs.pop("strict_deps", None)
-    _py_test(name = name, **kwargs)
+    _py_test(name = name, **_strip_google_py_kwargs(kwargs))
 
-def pytype_library(name, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    _py_library(name = name, data = data, **new_kwargs)
-
-def pytype_strict_library(name, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    _py_library(name = name, data = data, **new_kwargs)
-
-def py_library_providing_imports_info(*, name, lib_rule = _py_library, pytype_srcs = [], **kwargs):
-    data = pytype_srcs + (kwargs["data"] if "data" in kwargs else [])
-    new_kwargs = {k: v for k, v in kwargs.items() if k != "data"}
-    new_kwargs.pop("lazy_imports", None)
-    lib_rule(name = name, data = data, **new_kwargs)
+def py_library_providing_imports_info(*, name, lib_rule = py_library, **kwargs):
+    lib_rule(name = name, **_strip_google_py_kwargs(kwargs))
 
 def nanobind_extension(
         name,
@@ -194,7 +193,14 @@ def nanobind_extension(
 def py_extension(name, srcs, copts, deps, linkopts = []):
     nanobind_extension(name, srcs = srcs, copts = copts, linkopts = linkopts, deps = deps, module_name = name)
 
-ALL_BACKENDS = ["cpu", "gpu", "tpu"]
+ALL_BACKENDS = ["cpu", "cpu_subnormals", "gpu", "tpu"]
+DEFAULT_DISABLED_BACKENDS = ["cpu_subnormals"]
+BACKEND_DUT = {
+    "cpu_subnormals": "cpu",
+}
+BACKEND_FLAGS = {
+    "cpu_subnormals": ["--jax_cpu_flush_subnormals=false"],
+}
 TEST_SUITE_SUFFIX = "_tests"
 BACKEND_INDEPENDENT_TESTS = "backend_independent_tests"
 
@@ -294,14 +300,15 @@ def jax_multiplatform_test(
         enable_backends = None,
         backend_variant_args = {},
         backend_tags = {},  # buildifier: disable=unused-variable
-        disable_configs = None,  # buildifier: disable=unused-variable
+        disable_configs = None,
         enable_configs = [],
         config_tags_overrides = None,  # buildifier: disable=unused-variable
         tags = [],
         main = None,
         size = None,  # buildifier: disable=unused-variable
         pjrt_c_api_bypass = False):  # buildifier: disable=unused-variable
-    # enable_configs and disable_configs do not do anything in OSS, only in Google's CI.
+    # In OSS, `disable_configs` only applies to `DEFAULT_DISABLED_BACKENDS`;
+    # non-default-disabled backends ignore `disable_configs` here.
     # The order in which `enable_backends`, `enable_configs`, and `disable_configs` are applied is
     # as follows:
     # 1. `enable_backends` is applied first, enabling all test configs for the given backends.
@@ -318,27 +325,35 @@ def jax_multiplatform_test(
     env.setdefault("PYTHONWARNINGS", "error")
 
     for backend in ALL_BACKENDS:
+        dut = BACKEND_DUT.get(backend, backend)
         test_shard_count = minimal_shard_count if USE_MINIMAL_SHARD_COUNT else shard_count
         if test_shard_count == None or type(test_shard_count) == type(0):
             test_shards = test_shard_count
         else:
-            test_shards = test_shard_count.get(backend, 1)
+            test_shards = test_shard_count.get(backend, test_shard_count.get(dut, 1))
         test_args = list(args) + [
-            "--jax_test_dut=" + backend,
-            "--jax_platform_name=" + backend,
-        ]
-        test_args += backend_variant_args.get(backend, [])
-        test_tags = list(tags) + ["jax_test_%s" % backend] + backend_tags.get(backend, [])
-        if enable_backends != None and backend not in enable_backends and not any([config.startswith(backend) for config in enable_configs]):
+            "--jax_test_dut=" + dut,
+            "--jax_platform_name=" + dut,
+        ] + BACKEND_FLAGS.get(backend, [])
+        test_args += backend_variant_args.get(backend, backend_variant_args.get(dut, []))
+        test_tags = list(tags) + ["jax_test_%s" % backend] + backend_tags.get(backend, backend_tags.get(dut, []))
+        if backend in DEFAULT_DISABLED_BACKENDS:
+            if backend not in enable_configs and (
+                enable_backends == None or
+                backend not in enable_backends or
+                (disable_configs != None and backend in disable_configs)
+            ):
+                test_tags.append("manual")
+        elif enable_backends != None and backend not in enable_backends and not any([config.startswith(backend) for config in enable_configs]):
             test_tags.append("manual")
         test_deps = _cpu_test_deps() + _get_jax_test_deps([
             "//jax",
             "//jax/_src:test_util",
-        ] + deps + backend_deps.get(backend, []))
-        if backend == "gpu":
+        ] + deps + backend_deps.get(backend, backend_deps.get(dut, [])))
+        if dut == "gpu":
             test_deps += _gpu_test_deps()
             test_tags += tf_cuda_tests_tags()
-        elif backend == "tpu":
+        elif dut == "tpu":
             test_deps += ["@pypi//libtpu"]
         _py_test(
             name = name + "_" + backend,
@@ -367,7 +382,7 @@ def get_test_suite_list(paths, backends = []):
     """
     test_suite_list = []
     if not backends:
-        backends = ALL_BACKENDS
+        backends = [b for b in ALL_BACKENDS if b not in DEFAULT_DISABLED_BACKENDS]
     for path in paths:
         for backend in backends:
             test_suite_list.append("//{}:{}{}".format(path, backend, TEST_SUITE_SUFFIX))
@@ -383,9 +398,11 @@ def jax_generate_backend_suites(backends = []):
     if not backends:
         backends = ALL_BACKENDS
     for backend in backends:
+        suite_tags = ["jax_test_%s" % backend]
+        suite_tags.append("manual" if backend in DEFAULT_DISABLED_BACKENDS else "-manual")
         native.test_suite(
             name = backend + TEST_SUITE_SUFFIX,
-            tags = ["jax_test_%s" % backend, "-manual"],
+            tags = suite_tags,
             visibility = jax_visibility(backend + TEST_SUITE_SUFFIX),
         )
     native.test_suite(
@@ -401,7 +418,8 @@ def _get_full_wheel_name(
         platform_name,
         cpu_name,
         wheel_version,
-        py_freethreaded):
+        py_freethreaded,
+        accelerator = "none"):
     if no_abi or platform_independent:
         wheel_name_template = "{package_name}-{wheel_version}-py{major_python_version}-none-{wheel_platform_tag}.whl"
     else:
@@ -413,7 +431,7 @@ def _get_full_wheel_name(
         major_python_version = python_version[0],
         wheel_version = wheel_version,
         wheel_platform_tag = "any" if platform_independent else "_".join(
-            PLATFORM_TAGS_DICT[platform_name, cpu_name],
+            PLATFORM_TAGS_DICT[platform_name, cpu_name, accelerator],
         ),
         free_threaded_suffix = "t" if py_freethreaded.lower() == "yes" else "",
     )
@@ -423,6 +441,15 @@ def _get_source_package_name(package_name, wheel_version):
         package_name = package_name,
         wheel_version = wheel_version,
     )
+
+def _get_accelerator(attr):
+    if attr.enable_cuda:
+        return "cuda"
+    if attr.enable_rocm:
+        return "rocm"
+    if attr.enable_oneapi:
+        return "oneapi"
+    return "none"
 
 def _jax_wheel_impl(ctx):
     include_cuda_libs = ctx.attr.include_cuda_libs[BuildSettingInfo].value
@@ -477,6 +504,7 @@ def _jax_wheel_impl(ctx):
                 cpu_name = cpu,
                 wheel_version = full_wheel_version,
                 py_freethreaded = py_freethreaded,
+                accelerator = _get_accelerator(ctx.attr),
             )
             wheel_file = ctx.actions.declare_file(output_path +
                                                   "/" + wheel_name)
@@ -708,13 +736,7 @@ def jax_py_test(
     deps = kwargs.get("deps", [])
     test_deps = _cpu_test_deps() + _get_jax_test_deps(deps)
     kwargs["deps"] = test_deps
-    _py_test(name = name, env = env, **kwargs)
-
-def pytype_test(name, **kwargs):
-    deps = kwargs.get("deps", [])
-    test_deps = _cpu_test_deps() + _get_jax_test_deps(deps)
-    kwargs["deps"] = test_deps
-    _py_test(name = name, **kwargs)
+    py_test(name = name, env = env, **kwargs)
 
 def if_oss(oss_value, google_value = []):
     """Returns one of the arguments based on the non-configurable build env.

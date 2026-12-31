@@ -25,7 +25,6 @@ from typing import Any, TypeVar
 from jax._src import traceback_util
 from jax._src.lib import pytree
 from jax._src.util import safe_zip, set_module
-from jax._src.util import unzip2
 
 
 export = set_module('jax.tree_util')
@@ -326,11 +325,26 @@ def register_pytree_node(
     >>> jax.jit(f)(m)
     Array([1., 2., 3., 4., 5.], dtype=float32)
   """
-  for registry in _all_registries:
-    registry.register_node(
+  _register_pytree_node(
+      nodetype, flatten_func, unflatten_func, flatten_with_keys_func
+  )
+
+
+def _register_pytree_node(
+    nodetype: type[T],
+    flatten_func: Callable[[T], tuple[_Children, _AuxData]],
+    unflatten_func: Callable[[_AuxData, _Children], T],
+    flatten_with_keys_func: (
+        Callable[[T], tuple[KeyLeafPairs, _AuxData]] | None
+    ) = None,
+    *,
+    registry: pytree.PyTreeRegistry | None = None,
+) -> None:
+  registries = _all_registries if registry is None else (registry,)
+  for reg in registries:
+    reg.register_node(
         nodetype, flatten_func, unflatten_func, flatten_with_keys_func
     )
-  _registry[nodetype] = _RegistryEntry(flatten_func, unflatten_func)
 
 
 @export
@@ -412,12 +426,22 @@ def tree_transpose(outer_treedef: PyTreeDef, inner_treedef: PyTreeDef | None,
   """Alias of :func:`jax.tree.transpose`."""
   flat, treedef = tree_flatten(pytree_to_transpose)
   if inner_treedef is None:
-    inner_treedef = tree_structure(outer_treedef.flatten_up_to(pytree_to_transpose)[0])
+    outer_leaves = outer_treedef.flatten_up_to(pytree_to_transpose)
+    if not outer_leaves:
+      raise ValueError(
+          "Cannot infer inner_treedef when outer_treedef has no leaves."
+      )
+    inner_treedef = tree_structure(outer_leaves[0])
   inner_size = inner_treedef.num_leaves
   outer_size = outer_treedef.num_leaves
   if treedef.num_leaves != (inner_size * outer_size):
     expected_treedef = outer_treedef.compose(inner_treedef)
     raise TypeError(f"Mismatch\n{treedef}\n != \n{expected_treedef}")
+  if outer_size == 0:
+    return tree_unflatten(
+        inner_treedef,
+        (tree_unflatten(outer_treedef, ()) for _ in range(inner_size)),
+    )
   iter_flat = iter(flat)
   lol = [
       [next(iter_flat) for _ in range(inner_size)] for __ in range(outer_size)
@@ -425,19 +449,6 @@ def tree_transpose(outer_treedef: PyTreeDef, inner_treedef: PyTreeDef | None,
   transposed_lol = zip(*lol)
   subtrees = map(functools.partial(tree_unflatten, outer_treedef), transposed_lol)
   return tree_unflatten(inner_treedef, subtrees)
-
-
-# TODO(mattjj): remove the Python-side registry when the C++-side registry is
-# sufficiently queryable that we can express _replace_nones. That may mean once
-# we have a flatten_one function.
-_RegistryEntry = collections.namedtuple("_RegistryEntry", ["to_iter", "from_iter"])
-_registry: dict[type[Any], _RegistryEntry] = {
-    tuple: _RegistryEntry(lambda xs: (xs, None), lambda _, xs: tuple(xs)),
-    list: _RegistryEntry(lambda xs: (xs, None), lambda _, xs: list(xs)),
-    dict: _RegistryEntry(lambda xs: unzip2(sorted(xs.items()))[::-1],
-                         lambda keys, xs: dict(zip(keys, xs))),
-    type(None): _RegistryEntry(lambda z: ((), None), lambda _, xs: None),
-}
 
 
 class Unspecified:
@@ -945,14 +956,31 @@ def register_pytree_with_keys(
     >>> m = MyContainer(4)
     >>> leaves, treedef = jax.tree_util.tree_flatten_with_path(m)
   """
+  _register_pytree_with_keys(
+      nodetype, flatten_with_keys, unflatten_func, flatten_func
+  )
+
+
+def _register_pytree_with_keys(
+    nodetype: type[T],
+    flatten_with_keys: Callable[[T], tuple[Iterable[KeyLeafPair], _AuxData]],
+    unflatten_func: Callable[[_AuxData, Iterable[Any]], T],
+    flatten_func: None | (Callable[[T], tuple[Iterable[Any], _AuxData]]) = None,
+    *,
+    registry: pytree.PyTreeRegistry | None = None,
+):
   if not flatten_func:
     def flatten_func_impl(tree):
       key_children, treedef = flatten_with_keys(tree)
       return [c for _, c in key_children], treedef
     flatten_func = flatten_func_impl
 
-  register_pytree_node(
-      nodetype, flatten_func, unflatten_func, flatten_with_keys
+  _register_pytree_node(
+      nodetype,
+      flatten_func,
+      unflatten_func,
+      flatten_with_keys,
+      registry=registry,
   )
 
 
@@ -1112,6 +1140,17 @@ def register_dataclass(
     >>> compiled_func(m)
     Array([1., 2., 3.], dtype=float32)
   """
+  return _register_dataclass(nodetype, data_fields, meta_fields, drop_fields)
+
+
+def _register_dataclass(
+    nodetype: Typ,
+    data_fields: Sequence[str] | None = None,
+    meta_fields: Sequence[str] | None = None,
+    drop_fields: Sequence[str] = (),
+    *,
+    registry: pytree.PyTreeRegistry | None = None,
+) -> Typ:
   if data_fields is None or meta_fields is None:
     if (data_fields is None) != (meta_fields is None):
       raise TypeError("register_dataclass: data_fields and meta_fields must both be specified"
@@ -1133,11 +1172,8 @@ def register_dataclass(
   assert meta_fields is not None
   assert data_fields is not None
 
-  # Store inputs as immutable tuples in this scope, because we close over them
-  # for later evaluation. This prevents potentially confusing behavior if the
-  # caller were to pass in lists that are later mutated.
-  meta_fields = tuple(meta_fields)
-  data_fields = tuple(data_fields)
+  meta_fields = list(meta_fields)
+  data_fields = list(data_fields)
 
   if dataclasses.is_dataclass(nodetype):
     init_fields = {f.name for f in dataclasses.fields(nodetype) if f.init}
@@ -1162,20 +1198,9 @@ def register_dataclass(
         f" {overlap}."
     )
 
-  def unflatten_func(meta, data):
-    meta_args = tuple(zip(meta_fields, meta))
-    data_args = tuple(zip(data_fields, data))
-    kwargs = dict(meta_args + data_args)
-    return nodetype(**kwargs)
-
-  def flatten_func(x):
-    meta = tuple(getattr(x, name) for name in meta_fields)
-    data = tuple(getattr(x, name) for name in data_fields)
-    return data, meta
-
-  for registry in _all_registries:
-    registry.register_dataclass_node(nodetype, list(data_fields), list(meta_fields))
-  _registry[nodetype] = _RegistryEntry(flatten_func, unflatten_func)
+  registries = _all_registries if registry is None else (registry,)
+  for reg in registries:
+    reg.register_dataclass_node(nodetype, data_fields, meta_fields)
   return nodetype
 
 
@@ -1228,9 +1253,17 @@ def register_static(cls: type[H]) -> type[H]:
     >>> f(1, 2, StaticStr('add'))
     Array(3, dtype=int32, weak_type=True)
   """
+  return _register_static(cls)
+
+
+def _register_static(
+    cls: type[H],
+    *,
+    registry: pytree.PyTreeRegistry | None = None,
+) -> type[H]:
   flatten = lambda obj: ((), obj)
   unflatten = lambda obj, empty_iter_children: obj
-  register_pytree_with_keys(cls, flatten, unflatten)
+  _register_pytree_with_keys(cls, flatten, unflatten, registry=registry)
   return cls
 
 

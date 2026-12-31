@@ -22,8 +22,8 @@ from jax._src.pjit import explicit_layout
 from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.mosaic.gpu.mma import MMALayouts
-from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 
 
 GPUTiledLayout = layout_rules.GPUTiledLayout

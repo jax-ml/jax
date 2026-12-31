@@ -167,7 +167,7 @@ def compute_epsilon(steps, num_examples=60000, target_delta=1e-5):
   if num_examples * target_delta > 1.:
     warnings.warn('Your delta might be too high.')
   q = _BATCH_SIZE.value / float(num_examples)
-  orders = list(jnp.linspace(1.1, 10.9, 99)) + list(range(11, 64))
+  orders = jnp.linspace(1.1, 10.9, 99).tolist() + list(range(11, 64))
   accountant = rdp.rdp_privacy_accountant.RdpAccountant(orders)
   accountant.compose(
       dp_event.PoissonSampledDpEvent(

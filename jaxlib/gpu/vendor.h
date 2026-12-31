@@ -302,6 +302,7 @@ typedef cusparseDnVecDescr_t gpusparseDnVecDescr_t;
 #define gpusparseSetStream cusparseSetStream
 #define gpusparseSparseToDense cusparseSparseToDense
 #define gpusparseSparseToDense_bufferSize cusparseSparseToDense_bufferSize
+#define gpusparseSpMatGetSize cusparseSpMatGetSize
 #define gpusparseSpMM cusparseSpMM
 #define gpusparseSpMM_bufferSize cusparseSpMM_bufferSize
 #define gpusparseSpMV cusparseSpMV
@@ -775,6 +776,7 @@ inline hipsparseStatus_t gpusparseCreate(gpusparseHandle_t* handle) {
 #define gpusparseDnMatSetStridedBatch hipsparseDnMatSetStridedBatch
 #define gpusparseSparseToDense hipsparseSparseToDense
 #define gpusparseSparseToDense_bufferSize hipsparseSparseToDense_bufferSize
+#define gpusparseSpMatGetSize hipsparseSpMatGetSize
 #define gpusparseSpMM hipsparseSpMM
 #define gpusparseSpMM_bufferSize hipsparseSpMM_bufferSize
 #define gpusparseSpMV hipsparseSpMV

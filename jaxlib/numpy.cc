@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 
 #include "nanobind/nanobind.h"
+#include "xla/python/bytes_dtype.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/safe_static_init.h"
 #include "xla/tsl/python/lib/core/numpy.h"
@@ -44,6 +45,7 @@ const NumpyTypes& NumpyTypes::Get() {
     d->complex64_dtype = descr_from_type(NPY_COMPLEX64);
     d->complex128_dtype = descr_from_type(NPY_COMPLEX128);
     d->string_dtype = descr_from_type(NPY_VSTRING);
+    d->bytes_dtype = xla::BytesDType();
     d->numpy_generic = nb::borrow(&PyGenericArrType_Type);
     return d;
   });

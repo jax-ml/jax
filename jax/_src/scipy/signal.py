@@ -170,7 +170,7 @@ def _convolve_nd(in1: Array, in2: Array, mode: ModeString, *, precision: Precisi
 
   no_swap = all(s1 >= s2 for s1, s2 in zip(in1.shape, in2.shape))
   swap = all(s1 <= s2 for s1, s2 in zip(in1.shape, in2.shape))
-  if not (no_swap or swap):
+  if mode == 'valid' and not (no_swap or swap):
     raise ValueError("One input must be smaller than the other in every dimension.")
 
   shape_o = in2.shape
@@ -544,7 +544,7 @@ def detrend(data: ArrayLike, axis: int = -1, type: str = 'linear',
       Npts = bp_arr[m + 1] - bp_arr[m]
       A = jnp.vstack([
         jnp.ones(Npts, dtype=data_arr.dtype),
-        jnp.arange(1, Npts + 1, dtype=data_arr.dtype) / Npts.astype(data_arr.dtype)
+        jnp.arange(1, Npts + 1, dtype=data_arr.dtype) / jnp.asarray(Npts, dtype=data_arr.dtype)
       ]).T
       sl = slice(bp_arr[m], bp_arr[m + 1])
       coef, *_ = linalg.lstsq(A, data_arr[sl])
@@ -652,6 +652,7 @@ def _spectral_helper(x: Array, y: ArrayLike | None, fs: ArrayLike = 1.0,
         f"must be one of: {list(boundary_funcs.keys())}")
 
   axis = core.concrete_or_error(operator.index, axis, "axis of windowed-FFT")
+  user_axis = axis
   axis = canonicalize_axis(axis, x.ndim)
 
   if y is None:
@@ -665,7 +666,8 @@ def _spectral_helper(x: Array, y: ArrayLike | None, fs: ArrayLike = 1.0,
     check_arraylike('spectral_helper', x, y)
     x, y_arr = promote_dtypes_inexact(x, y)
     if x.ndim != y_arr.ndim:
-      raise ValueError("two-arguments must have the same rank ({x.ndim} vs {y.ndim}).")
+      raise ValueError("two-arguments must have the same rank "
+                       f"({x.ndim} vs {y_arr.ndim}).")
     # Check if we can broadcast the outer axes together
     try:
       outershape = jnp.broadcast_shapes(tuple_delete(x.shape, axis),
@@ -752,13 +754,13 @@ def _spectral_helper(x: Array, y: ArrayLike | None, fs: ArrayLike = 1.0,
   if isinstance(detrend_type, str):
     detrend_func = partial(detrend, type=detrend_type, axis=-1)
   elif callable(detrend_type):
-    if axis != -1:
+    if user_axis != -1:
       # Wrap this function so that it receives a shape that it could
       # reasonably expect to receive.
       def detrend_func(d):
-        d = jnp.moveaxis(d, axis, -1)
+        d = jnp.moveaxis(d, -1, user_axis)
         d = detrend_type(d)
-        return jnp.moveaxis(d, -1, axis)
+        return jnp.moveaxis(d, user_axis, -1)
     else:
       detrend_func = detrend_type
   elif not detrend_type:
@@ -1145,7 +1147,7 @@ def istft(Zxx: Array, fs: ArrayLike = 1.0, window: str = 'hann',
   # Get window as array
   if isinstance(window, str) and window == 'hann':
     # Implement the default case without scipy
-    win = jnp.array([1.0]) if nperseg_int == 1 else jnp.sin(jnp.linspace(0, np.pi, nperseg_int, endpoint=False)) ** 2
+    win = jnp.array([1.0]) if nperseg_int == 1 else lax.sinpi(jnp.linspace(0, 1, nperseg_int, endpoint=False)) ** 2
     win = win.astype(xsubs.dtype)
   elif isinstance(window, (str, tuple)):
     # TODO(jakevdp): implement get_window() in JAX to remove optional scipy dependency

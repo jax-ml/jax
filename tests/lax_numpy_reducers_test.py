@@ -358,6 +358,16 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, rtol=tol, atol=tol)
 
+  @jtu.sample_product(name=["any", "all"], dtype=complex_dtypes)
+  def testAnyAllImaginary(self, name, dtype):
+    # Values whose real part is zero are still truthy.
+    x = np.array([[0, 0], [0, 1j], [1j, 1j]], dtype=dtype)
+    np_fun = partial(getattr(np, name), axis=1)
+    jnp_fun = partial(getattr(jnp, name), axis=1)
+    args_maker = lambda: [x]
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
+
   @jtu.sample_product(rec = JAX_REDUCER_INITIAL_RECORDS)
   def testReducerBadInitial(self, rec):
     jnp_op = get_jnp_op(rec.name, rec.use_method)
@@ -711,31 +721,44 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     self.assertTrue(np.isnan(jnp_fn(x, ddof=size + 2)))
 
   @jtu.sample_product(
+    test_fn=['nanvar', 'nanstd'],
     shape=[(5,), (10, 5)],
     dtype=all_dtypes,
     out_dtype=inexact_dtypes,
     axis=[None, 0, -1],
-    ddof=[0, 1, 2],
+    ddof_correction=[(None, None), (0, None), (1, None), (2, None),
+                     (None, 0), (None, 1), (None, 2), (0, 0), (1, 0)],
     keepdims=[False, True],
   )
-  def testNanVar(self, shape, dtype, out_dtype, axis, ddof, keepdims):
+  def testNanStdOrVar(self, test_fn, shape, dtype, out_dtype, axis, ddof_correction, keepdims):
+    np_fn = getattr(np, test_fn)
+    jnp_fn = getattr(jnp, test_fn)
+    ddof, correction = ddof_correction
     rng = jtu.rand_some_nan(self.rng())
     args_maker = self._GetArgsMaker(rng, [shape], [dtype])
     @jtu.ignore_warning(category=RuntimeWarning,
                         message="Degrees of freedom <= 0 for slice.")
     @jtu.ignore_warning(category=np.exceptions.ComplexWarning)
     def np_fun(x):
+      ddof_correction_kwargs = {}
+      if ddof is not None:
+        ddof_correction_kwargs["ddof"] = ddof
+      if correction is not None:
+        ddof_correction_kwargs["correction"] = correction
       # Numpy fails with bfloat16 inputs
-      out = np.nanvar(x.astype(np.float32 if dtype == dtypes.bfloat16 else dtype),
-                      dtype=np.float32 if out_dtype == dtypes.bfloat16 else out_dtype,
-                      axis=axis, ddof=ddof, keepdims=keepdims)
+      out = np_fn(x.astype(np.float32 if dtype == dtypes.bfloat16 else dtype),
+                  dtype=np.float32 if out_dtype == dtypes.bfloat16 else out_dtype,
+                  axis=axis, keepdims=keepdims, **ddof_correction_kwargs)
       return out.astype(out_dtype)
-    jnp_fun = partial(jnp.nanvar, dtype=out_dtype, axis=axis, ddof=ddof, keepdims=keepdims)
+    jnp_fun = partial(jnp_fn, dtype=out_dtype, axis=axis, ddof=ddof, correction=correction,
+                      keepdims=keepdims)
     tol = jtu.tolerance(out_dtype, {np.float16: 1e-1, np.float32: 1e-3,
                                     np.float64: 1e-3, np.complex64: 1e-3,
                                     np.complex128: 5e-4})
     if (jnp.issubdtype(dtype, jnp.complexfloating) and
         not jnp.issubdtype(out_dtype, jnp.complexfloating)):
+      self.assertRaises(ValueError, lambda: jnp_fun(*args_maker()))
+    elif ddof is not None and correction is not None:
       self.assertRaises(ValueError, lambda: jnp_fun(*args_maker()))
     else:
       self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker,
@@ -893,6 +916,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     ],
     [dict(a_shape=a_shape, axis=axis)
       for a_shape, axis in (
+        ((), None),
+        ((), ()),
         ((7,), None),
         ((6, 7,), None),
         ((47, 7), 0),
@@ -938,6 +963,15 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
                             tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, rtol=tol)
 
+  @jtu.sample_product(
+    op=["quantile", "nanquantile"],
+    q=[0, 1, np.array([0, 1], dtype=np.int32), True],
+  )
+  def testQuantileIntegerQ(self, op, q):
+    a = jnp.arange(20, dtype=jnp.float32).reshape(5, 4)
+    with self.assertRaisesRegex(TypeError, "q to be a floating-point value"):
+      getattr(jnp, op)(a, q, axis=0)
+
   @unittest.skipIf(not config.enable_x64.value, "test requires X64")
   @jtu.run_on_devices("cpu")  # test is for CPU float64 precision
   def testPercentilePrecision(self):
@@ -948,6 +982,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
   @jtu.sample_product(
     [dict(a_shape=a_shape, axis=axis)
       for a_shape, axis in (
+        ((), None),
+        ((), ()),
         ((7,), None),
         ((6, 7,), None),
         ((47, 7), 0),
@@ -964,6 +1000,8 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     else:
       a_rng = jtu.rand_some_nan(self.rng())
     args_maker = lambda: [a_rng(a_shape, a_dtype)]
+    @jtu.ignore_warning(category=RuntimeWarning,
+                        message="All-NaN slice encountered")
     def np_fun(*args):
       args = [x if jnp.result_type(x) != jnp.bfloat16 else
               np.asarray(x, np.float32) for x in args]
@@ -1158,13 +1196,20 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
       [reduce_sum_p, div_p])
 
   @jtu.sample_product(
+    [dict(shape=shape, axis=axis)
+      for shape, axis in (
+        ((), None),
+        ((), ()),
+        *((s, ax) for s in [(10,), (4, 3, 5), (2, 3, 4, 5)] for ax in [0, -1, None]),
+      )
+    ],
     opname=["quantile", "nanquantile", "percentile", "nanpercentile"],
-    shape=[(10,), (4, 3, 5), (2, 3, 4, 5)],
-    axis=[0, -1, None],
     dtype=jtu.dtypes.floating,
     keepdims=[False, True],
   )
   def testWeightedQuantile(self, opname, shape, axis, dtype, keepdims):
+    if isinstance(axis, tuple) and jtu.numpy_version() < (2, 4, 0):
+      self.skipTest("NumPy < 2.4 does not support tuple axis with weights.")
     if "nan" in opname:
       a_rng = jtu.rand_some_nan(self.rng())
     else:
@@ -1194,6 +1239,36 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     tol = {jnp.float16: 1e-2, dtypes.bfloat16: 1e-1, jnp.float32: 1e-5}
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker, tol=tol)
     self._CompileAndCheck(jnp_fun, args_maker, tol=tol)
+
+  @jtu.sample_product(
+    opname=['quantile', 'nanquantile', 'percentile', 'nanpercentile'],
+    case=[
+      ((1., 10.), (0., 1.)),
+      ((1., 2., 10.), (0., 0., 1.)),
+      ((1., 2., 10.), (0., 1., 0.)),
+      ((10., 1., 2.), (1., 0., 1.)),
+    ],
+    vector_q=[False, True],
+  )
+  def testWeightedQuantileZeroWeight(self, opname, case, vector_q):
+    values, weights = (np.asarray(x, dtype=np.float32) for x in case)
+    q = np.asarray([0., 0.5, 1.] if vector_q else 0., dtype=np.float32)
+    if 'percentile' in opname:
+      q = q * 100
+
+    def args_maker():
+      return [values, q, weights]
+
+    def np_fun(data, q, weights):
+      return getattr(np, opname)(
+          data, q, weights=weights, method='inverted_cdf')
+
+    def jnp_fun(data, q, weights):
+      return getattr(jnp, opname)(
+          data, q, weights=weights, method='inverted_cdf')
+
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
 
   @jtu.sample_product(
     [dict(shape=shape, axis=axis)
@@ -1260,6 +1335,14 @@ class JaxNumpyReducerTests(jtu.JaxTestCase):
     jaxpr = jax.make_jaxpr(jnp.minmax)(x)
     reduce_eqns = [eqn for eqn in jaxpr.eqns if eqn.primitive is jax.lax.reduce_p]
     self.assertLen(reduce_eqns, 1)
+
+  def testTracedAxisErrorNamesFunction(self):
+    # https://github.com/jax-ml/jax/issues/10493
+    x = jnp.ones((3, 2))
+    axis = jnp.array([0, 1, 0])
+    with self.assertRaisesRegex(
+        jax.errors.ConcretizationTypeError, r"axis argument to jnp\.sum\(\)"):
+      jax.vmap(jnp.sum)(x, axis)
 
 
 if __name__ == "__main__":

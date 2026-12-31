@@ -28,6 +28,7 @@ import jax
 import jax.experimental.mosaic.gpu as mgpu
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import arith
+from jaxlib.mlir.dialects.arith import RoundingMode
 from jaxlib.mlir.dialects import gpu
 from jaxlib.mlir.dialects import llvm
 from jaxlib.mlir.dialects import math as mlir_math
@@ -284,7 +285,7 @@ class Rounding(enum.Enum):
         return "rz"
 
   @property
-  def arith(self) -> arith.RoundingMode:
+  def arith(self) -> RoundingMode:
     match self:
       case Rounding.TO_NEAREST_EVEN:
         return arith.RoundingMode.to_nearest_even
@@ -499,7 +500,7 @@ class TiledLayout:
     Inverse to `registers_shape`.
     """
     tiled_tiling = self.tiled_tiling_shape
-    shape: list[int] = list(shape)  # pyrefly: ignore[redefinition]
+    shape: list[int] = list(shape)
     for d in self.partitioned_warp_dims:
       shape[d] = tiled_tiling[d]
     for d in self.partitioned_lane_dims:
@@ -1029,6 +1030,13 @@ TCGEN05_LAYOUT = TiledLayout(
     lane_dims=(-3, -2),
     vector_dim=-1,
 )
+# Like WGMMA_LAYOUT_8BIT, only each warp holds a 32xN strip instead of 16xN.
+TCGEN05_LAYOUT_8BIT = TiledLayout(
+    Tiling(((128, 16), (32, 16), (8, 16), (4,))),
+    warp_dims=(-7,),
+    lane_dims=(-3, -2),
+    vector_dim=-1,
+)
 # Like WGMMA_TRANSPOSED_LAYOUT, only each warp holds a 32xN strip instead of 16xN.
 TCGEN05_TRANSPOSED_LAYOUT = TiledLayout(
     Tiling(((128, 8), (32, 8), (8, 8), (2, 2), (2, 1))),
@@ -1235,6 +1243,8 @@ class FragmentedArray:
       total_bits = layout.vec_size * bitwidth
       if total_bits % 8 != 0:
         raise NotImplementedError("Vector length should be a multiple of byte size")
+      total_bytes = total_bits // 8
+      alignment = total_bytes & (~total_bytes + 1)
       int_ty = ir.IntegerType.get_signless(bitwidth)
       int_vec_ty = ir.VectorType.get((layout.vec_size,), int_ty)
       for _get, update, transfer_ref, idx in cls.transfer_strided(ref, layout.vec_size):
@@ -1244,7 +1254,7 @@ class FragmentedArray:
         vec_flat_idx = arith.divui(elem_flat_idx, arith.constant(index, layout.vec_size))
         vec_flat_idx = arith.index_cast(i64, vec_flat_idx)
         ptr = utils.getelementptr(base_ptr, [vec_flat_idx], int_vec_ty)
-        loaded_val = llvm.load(int_vec_ty, ptr)
+        loaded_val = llvm.load(int_vec_ty, ptr, alignment=alignment)
         if not isinstance(ref_ty.element_type, ir.IntegerType):
           loaded_val = vector.bitcast(vec_ty, loaded_val)
         update(registers, loaded_val)
@@ -1677,6 +1687,7 @@ class FragmentedArray:
               *other[:i],
               *other[i + 1 :],
               output_is_signed=output_is_signed,
+              restrict_bitwidth=restrict_bitwidth,
               distributes_over=distributes_over,
           )
         else:
@@ -1687,6 +1698,7 @@ class FragmentedArray:
             op,
             *other,
             output_is_signed=output_is_signed,
+            restrict_bitwidth=restrict_bitwidth,
             distributes_over=distributes_over,
         )
 
@@ -1740,15 +1752,50 @@ class FragmentedArray:
       # -(a + b) = (-a) + (-b)
       return self._pointwise(arith.negf, distributes_over=("add",))
     elif isinstance(self.mlir_dtype, ir.IntegerType):
+      if utils.bitwidth(self.mlir_dtype) == 8:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        # PTX 9.4 only defines neg.s8x4 (valid for signed and unsigned two's-complement).
+        return self._pointwise(
+            self._lift_fast_packed_instr("neg.s8x4"),
+            restrict_bitwidth=False,
+            distributes_over=("add",),
+        )
       return 0 - self
     else:
       return NotImplemented
 
   def __add__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(addf, other, distributes_over=("add",))
+      return self._pointwise(
+          addf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
-      return self._pointwise(arith.addi, other, distributes_over=("add",))
+      is_8bit = utils.bitwidth(self.mlir_dtype) == 8
+      if is_8bit:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        sign = "s" if self.is_signed else "u"
+        addi = self._lift_fast_packed_instr(f"add.{sign}8x4")
+      else:
+        addi = arith.addi
+      return self._pointwise(
+          addi,
+          other,
+          restrict_bitwidth=not is_8bit,
+          distributes_over=("add",),
+      )
     else:
       return NotImplemented
 
@@ -1757,7 +1804,14 @@ class FragmentedArray:
 
   def __mul__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(mulf, other, distributes_over=("prod",))
+      return self._pointwise(
+          mulf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("prod",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       return self._pointwise(arith.muli, other, distributes_over=("prod",))
     else:
@@ -1769,20 +1823,62 @@ class FragmentedArray:
   def __sub__(self, other):
     # (a + b) - (c + d) = (a - c) + (b - d)
     if isinstance(self.mlir_dtype, ir.FloatType):
-      return self._pointwise(subf, other, distributes_over=("add",))
+      return self._pointwise(
+          subf,
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
+      )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
-      return self._pointwise(arith.subi, other, distributes_over=("add",))
+      is_8bit = utils.bitwidth(self.mlir_dtype) == 8
+      if is_8bit:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        sign = "s" if self.is_signed else "u"
+        subi = self._lift_fast_packed_instr(f"sub.{sign}8x4")
+      else:
+        subi = arith.subi
+      return self._pointwise(
+          subi,
+          other,
+          restrict_bitwidth=not is_8bit,
+          distributes_over=("add",),
+      )
     else:
       return NotImplemented
 
   def __rsub__(self, other):
     if isinstance(self.mlir_dtype, ir.FloatType):
       return self._pointwise(
-          lambda s, o: subf(o, s), other, distributes_over=("add",)
+          lambda s, o: subf(o, s),
+          other,
+          restrict_bitwidth=not isinstance(
+              self.mlir_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type)
+          ),
+          distributes_over=("add",),
       )
     elif isinstance(self.mlir_dtype, ir.IntegerType):
+      is_8bit = utils.bitwidth(self.mlir_dtype) == 8
+      if is_8bit:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        sign = "s" if self.is_signed else "u"
+        subi = self._lift_fast_packed_instr(f"sub.{sign}8x4")
+      else:
+        subi = arith.subi
       return self._pointwise(
-          lambda s, o: arith.subi(o, s), other, distributes_over=("add",)
+          lambda s, o: subi(o, s),
+          other,
+          restrict_bitwidth=not is_8bit,
+          distributes_over=("add",),
       )
     else:
       return NotImplemented
@@ -2022,13 +2118,22 @@ class FragmentedArray:
       return self._pointwise(maximumf, other, distributes_over=("max",))
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       width = utils.bitwidth(self.mlir_dtype)
-      if width == 16:
-        sign = "s" if self.is_signed else "u"
+      sign = "s" if self.is_signed else "u"
+      if width == 8:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        instr = self._lift_fast_packed_instr(f"max.{sign}8x4")
+      elif width == 16:
         instr = self._lift_fast_packed_instr(f"max.{sign}16x2", f"max.{sign}16")
-        return self._pointwise(instr, other, distributes_over=("max",))
+      else:
+        instr = arith.maxsi if self.is_signed else arith.maxui
       return self._pointwise(
-          arith.maxsi if self.is_signed else arith.maxui,
+          instr,
           other,
+          restrict_bitwidth=width != 8,
           distributes_over=("max",),
       )
     else:
@@ -2046,13 +2151,22 @@ class FragmentedArray:
       return self._pointwise(minimumf, other, distributes_over=("min",))
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       width = utils.bitwidth(self.mlir_dtype)
-      if width == 16:
-        sign = "s" if self.is_signed else "u"
+      sign = "s" if self.is_signed else "u"
+      if width == 8:
+        if not (arch := utils.get_arch()).is_sm107f:
+          raise NotImplementedError(
+              "Packed 8-bit integer ALU instructions require sm_107f, got"
+              f" sm_{arch.major}{arch.minor}"
+          )
+        instr = self._lift_fast_packed_instr(f"min.{sign}8x4")
+      elif width == 16:
         instr = self._lift_fast_packed_instr(f"min.{sign}16x2", f"min.{sign}16")
-        return self._pointwise(instr, other, distributes_over=("min",))
+      else:
+        instr = arith.minsi if self.is_signed else arith.minui
       return self._pointwise(
-          arith.minsi if self.is_signed else arith.minui,
+          instr,
           other,
+          restrict_bitwidth=width != 8,
           distributes_over=("min",),
       )
     else:
@@ -2161,7 +2275,9 @@ class FragmentedArray:
     if approx and self.mlir_dtype != ir.F32Type.get():
       raise NotImplementedError
     return self._pointwise(
-        self._lift_fast_instr("sqrt.approx.f32") if approx else mlir_math.sqrt
+        self._lift_fast_instr("sqrt.approx.ftz.f32")
+        if approx
+        else mlir_math.sqrt
     )
 
   def abs(self) -> FragmentedArray:
@@ -2180,6 +2296,8 @@ class FragmentedArray:
         mask = (1 << (bitwidth - 1)) - 1
         res_i = i_arr & mask
         return res_i.bitcast(self.mlir_dtype)
+      elif isinstance(self.mlir_dtype, ir.Float8E5M3FNUType):
+        return self
       return self._pointwise(absf)
     elif isinstance(self.mlir_dtype, ir.IntegerType):
       if self.is_signed:
@@ -2227,10 +2345,8 @@ class FragmentedArray:
       assert all(a.type == arg_ty for a in args)
       if arg_ty == f32:
         if isinstance(instr, str):
-          args_ptx = ", ".join(f"${i}" for i in range(len(args) + 1))
-          return llvm.inline_asm(
-              f32, args, f"{instr} {args_ptx};", "=f" + ",f" * len(args)
-          )
+          ptx = f"{instr} {", ".join(f"${i}" for i in range(len(args) + 1))};"
+          return utils.inline_ptx(ptx, *args, result_types=f32)
         else:
           return instr(*args)
       elif isinstance(arg_ty, ir.VectorType):
@@ -2259,38 +2375,42 @@ class FragmentedArray:
 
   @staticmethod
   def _lift_fast_packed_instr(
-      packed_instr: str, single_instr: str,
-  ) -> Callable[[ir.Value, ir.Value], ir.Value]:
+      packed_instr: str,
+      single_instr: str | None = None,
+      out_el_ty: ir.Type | None = None,
+  ) -> Callable[..., ir.Value]:
     def fast_instr(*args):
-      arg_ty = original_arg_ty = args[0].type
-      assert all(a.type == arg_ty for a in args)
-      if not isinstance(arg_ty, ir.VectorType):
-        args = [vector.broadcast(ir.VectorType.get((1,), arg_ty), a) for a in args]
+      is_vec = isinstance(args[0].type, ir.VectorType)
+      if not is_vec:
+        args = [vector.broadcast(ir.VectorType.get((1,), a.type), a) for a in args]
       arg_ty = ir.VectorType(args[0].type)
-      [vec_len] = arg_ty.shape
-      vec_bitwidth = vec_len * utils.bitwidth(arg_ty.element_type)
-      if vec_len == 1 or vec_bitwidth == 32:
-        assert vec_bitwidth.bit_count() == 1
-        if vec_bitwidth == 32:
-          cstr = "r"
-        elif vec_bitwidth == 16:
-          cstr = "h"
-        else:
-          raise NotImplementedError(vec_bitwidth)
-        int_ty = ir.IntegerType.get_signless(vec_bitwidth)
-        args_ptx = ", ".join(f"${i}" for i in range(len(args) + 1))
-        args_int = [utils.bitcast(a, int_ty) for a in args]
-        result_int = llvm.inline_asm(
-            int_ty,
-            args_int,
-            f"{single_instr if vec_len == 1 else packed_instr} {args_ptx};",
-            f"={cstr}" + f",{cstr}" * len(args)
-        )
-        assert isinstance(result_int, ir.Value)
-        return utils.bitcast(result_int, original_arg_ty)
+      if out_el_ty is None:
+        assert all(a.type == arg_ty for a in args)
       else:
-        assert vec_bitwidth > 32
-        slice_len = 32 // utils.bitwidth(arg_ty.element_type)
+        assert all(ir.VectorType(a.type).shape == arg_ty.shape for a in args)
+      [vec_len] = arg_ty.shape
+      res_el_ty = arg_ty.element_type if out_el_ty is None else out_el_ty
+      res_ty = ir.VectorType.get((vec_len,), res_el_ty) if is_vec else res_el_ty
+      vec_bitwidth = vec_len * utils.bitwidth(res_el_ty)
+      if (vec_len == 1 and single_instr is not None) or (
+          vec_bitwidth == 32 and vec_len != 1
+      ):
+        if vec_bitwidth not in (16, 32):
+          raise NotImplementedError(vec_bitwidth)
+        instr = single_instr if vec_len == 1 else packed_instr
+        ptx = f"{instr} {", ".join(f"${i}" for i in range(len(args) + 1))};"
+        # Bitcast to signless integers because llvm.inline_asm requires
+        # LLVM-compatible types and does not support f8/f4 vectors directly.
+        int_args = (
+            utils.bitcast(a, ir.IntegerType.get_signless(utils.bitwidth(a.type)))
+            for a in args
+        )
+        res = utils.inline_ptx(
+            ptx, *int_args, result_types=ir.IntegerType.get_signless(vec_bitwidth)
+        )
+        return utils.bitcast(res, res_ty)
+      elif vec_bitwidth > 32:
+        slice_len = 32 // utils.bitwidth(res_el_ty)
         offset = 0
         slices = []
         while offset < vec_len:
@@ -2299,6 +2419,11 @@ class FragmentedArray:
           slices.append(fast_instr(*args_slice))
           offset = slice_end
         return utils.vector_concat(slices)
+      else:
+        raise NotImplementedError(
+            f"Instruction {packed_instr} is not supported for {arg_ty}"
+            f" ({vec_bitwidth}-bit vector)"
+        )
     return fast_instr
 
   def bitcast(
@@ -2435,6 +2560,7 @@ class FragmentedArray:
     f8e4m3fn = ir.Float8E4M3FNType.get()
     f8e5m2 = ir.Float8E5M2Type.get()
     f8e8m0fnu = ir.Float8E8M0FNUType.get()
+    f8e5m3fnu = ir.Float8E5M3FNUType.get()
     f4e2m1fn = ir.Float4E2M1FNType.get()
 
     cur_dtype = self.mlir_dtype
@@ -2534,18 +2660,16 @@ class FragmentedArray:
           sign = arith.shrui(sign, c(16, i32))
 
         prmt_sign_pattern = arith.ori(sign, c(0x32103210, i32))
-        return llvm.inline_asm(
-            i32,
-            [lut_idx, prmt_sign_pattern],
-            f"""
-            {{
+        ptx = f"""
+        {{
             .reg .b32 pos_f8s, neg_f8s;
             prmt.b32 pos_f8s, {lut[0]}, {lut[1]}, $1;
             prmt.b32 neg_f8s, {lut[2]}, {lut[3]}, $1;
             prmt.b32 $0, pos_f8s, neg_f8s, $2;
-            }}
-            """,
-            "=r,r,r",
+        }}
+        """
+        return utils.inline_ptx(
+            ptx, lut_idx, prmt_sign_pattern, result_types=i32
         )
       new_registers = np.empty_like(self.registers)
 
@@ -2596,14 +2720,12 @@ class FragmentedArray:
 
         def upcast_i4_to_bf16(reg: ir.Value, part: int):
           assert 0 <= part < 4
+          bf16x2 = ir.VectorType.get((2,), bf16)
 
           # `cvt` with `.s2f6x2` instruction type introduced in PTX ISA v9.1
-          if utils.get_arch().major >= 10 and ptx_isa_version >= 91:
-            int_reg = llvm.inline_asm(
-                i32,
-                [reg],
-                f"""
-                {{
+          if utils.get_arch() >= utils.BLACKWELL and ptx_isa_version >= 91:
+            ptx = f"""
+            {{
                 .reg .b32 evens, odds, lo, hi;
                 .reg .b16 part<4>;
                 .reg .b16 scale;
@@ -2616,10 +2738,9 @@ class FragmentedArray:
                 mov.b32 {{part2, part3}}, hi;
                 mov.b16 scale, 0x8181;
                 cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $0, part{part}, scale;
-                }}
-                """,
-                "=r,r",
-            )
+            }}
+            """
+            return utils.inline_ptx(ptx, reg, result_types=bf16x2)
           else:
             # The algorithm here is largely the same as CUTLASS's
             # NumericArrayConverter specialization for int4 -> bf16 casts.
@@ -2634,22 +2755,18 @@ class FragmentedArray:
             # positive int4s will end up larger than negative int4s, with a bias of
             # 8. Use use the sub to subtract the base (our initial exponent) and the
             # bias coming from flipping the sign bit which is 136 (0x4308 as bits).
-            int_reg = llvm.inline_asm(
-                i32,
-                [reg, arith.shrui(reg, c(4, i32))],
-                f"""
-                {{
+            ptx = f"""
+            {{
                 .reg .b32 s<4>;
                 prmt.b32 s1, $1, $2, 0xF{part + 4}F{part};
                 lop3.b32 s2, s1, 0x000F000F, 0x43084308, (0xf0 & 0xcc) ^ 0xaa;
                 mov.b32 s3, 0x43084308;
                 sub.bf16x2 $0, s2, s3;
-                }}
-                """,
-                "=r,r,r",
+            }}
+            """
+            return utils.inline_ptx(
+                ptx, reg, arith.shrui(reg, c(4, i32)), result_types=bf16x2
             )
-          assert isinstance(int_reg, ir.Value)
-          return utils.bitcast(int_reg, ir.VectorType.get((2,), bf16))
 
         [group_size] = ir.VectorType(reg.type).shape
         assert group_size % vector_len == 0
@@ -2702,11 +2819,8 @@ class FragmentedArray:
           # Note: (0xf0 & 0xaa) | (0xcc & ~0xaa) = 0xe4. lop3 acts as a blend.
           # Below xN means the value of nibble N, sN means that all 4 bits are
           # equal to the sign bit of nibble N, and 00 means an all 0 nibble.
-          out_struct = llvm.inline_asm(
-              llvm.StructType.get_literal([i32, i32]),
-              [reg],
-              f"""
-              {{
+          ptx = f"""
+          {{
               .reg .b32 high_even;  // $2 is high_odd
               .reg .b32 low_odd;    // $2 is low_even
               .reg .b32 sign_even, sign_odd;
@@ -2719,16 +2833,11 @@ class FragmentedArray:
               lop3.b32 i8_even, sign_even, $2, 0xf0f0f0f0, 0xe4;     // s6x6s4x4s2x2s0x0
               prmt.b32 $0, i8_even, i8_odd, 0x{low_prmt};            // s3x3s2x2s1x2s0x0
               prmt.b32 $1, i8_even, i8_odd, 0x{high_prmt};           // s7x7s6x5s4x4s3x3
-              }}
-              """,
-              "=r,=r,r",
-          )
-          assert isinstance(out_struct, ir.Value)
-          i8_vec = ir.VectorType.get((4,), i8)
-          return utils.vector_concat([
-              utils.bitcast(llvm.extractvalue(i32, out_struct, (i,)), i8_vec)
-              for i in range(2)
-          ])
+          }}
+          """
+          i8x4 = ir.VectorType.get((4,), i8)
+          out_regs = utils.inline_ptx(ptx, reg, result_types=(i8x4, i8x4))
+          return utils.vector_concat(out_regs)
         [group_size] = ir.VectorType(reg.type).shape
         assert group_size % vector_len == 0
         assert group_size * 4 <= 32
@@ -2770,20 +2879,17 @@ class FragmentedArray:
         # lsb of the exponent (msb of the second byte) is zero, which allows us
         # to losslesly pack the msb there. When 1, it doubles the value of s2,
         # making the result negative.
-        return llvm.inline_asm(
-            i32,
-            [reg],
-            f"""
-            {{
+        ptx = f"""
+        {{
             .reg .b32 s<3>;
             prmt.b32 s0, $1, 0x43, {0x4342 if high else 0x4140};
             and.b32 s1, s0, 0xff7fff7f;
             and.b32 s2, s0, 0xff80ff80;
             sub.bf16x2 $0, s1, s2;
-            }}
-            """,
-            "=r,r",
-        )
+        }}
+        """
+        return utils.inline_ptx(ptx, reg, result_types=i32)
+
       empty_vec_32 = llvm.mlir_undef(ir.VectorType.get((vector_len // 2,), i32))
       pad_vec_16 = llvm.mlir_undef(ir.VectorType.get((1,), i16))
       for idx, reg in np.ndenumerate(self.registers):
@@ -2828,15 +2934,8 @@ class FragmentedArray:
         src_vec_bitwidth = src_bitwidth * convert_vec_len
         tgt_vec_bitwidth = tgt_bitwidth * convert_vec_len
 
-        def get_ptx_constraint(bitwidth):
-          if bitwidth <= 16:
-            return "h", 1
-          return "r", bitwidth // 32
-        src_ptx_constraint, src_regs = get_ptx_constraint(src_vec_bitwidth)
-        tgt_ptx_constraint, tgt_regs = get_ptx_constraint(tgt_vec_bitwidth)
-        ptx_constraints = ["=" + tgt_ptx_constraint] * tgt_regs
-        ptx_constraints += [src_ptx_constraint] * src_regs
-        ptx_constraints = ",".join(ptx_constraints)
+        src_regs = 1 if src_vec_bitwidth <= 16 else src_vec_bitwidth // 32
+        tgt_regs = 1 if tgt_vec_bitwidth <= 16 else tgt_vec_bitwidth // 32
 
         ptx_lines = ["{"]
         src_packing = 32 // src_bitwidth
@@ -2896,15 +2995,10 @@ class FragmentedArray:
 
         tgt_packing = 32 // tgt_bitwidth
         if tgt_vec_bitwidth > 32:
-          ptx_result_ty = llvm.StructType.get_literal(
-            [i32] * (convert_vec_len // tgt_packing)
-          )
+          ptx_result_types = [i32] * (convert_vec_len // tgt_packing)
           def process_ptx_result(ptx_result):
             vec_32 = ir.VectorType.get((tgt_packing,), tgt_int_ty)
-            elements = [
-                utils.bitcast(llvm.extractvalue(i32, ptx_result, [i]), vec_32)
-                for i in range(convert_vec_len // tgt_packing)
-            ]
+            elements = [utils.bitcast(el, vec_32) for el in ptx_result]
             return utils.vector_concat(elements)
           assert tgt_packing >= 2
           ptx_targets_per_out = tgt_packing // 2
@@ -2918,7 +3012,7 @@ class FragmentedArray:
               mov_src = f"{{ {', '.join(out_targets) } }}"
             ptx_lines.append(f"mov.b32 ${out_vec_idx}, {mov_src};")
         elif tgt_vec_bitwidth >= 16:
-          ptx_result_ty = ir.IntegerType.get_signless(tgt_vec_bitwidth)
+          ptx_result_types = ir.IntegerType.get_signless(tgt_vec_bitwidth)
           def process_ptx_result(ptx_result):
             return utils.bitcast(
               ptx_result, ir.VectorType.get((convert_vec_len,), tgt_int_ty)
@@ -2929,7 +3023,7 @@ class FragmentedArray:
             mov_src = f"{{ {', '.join(ptx_targets) } }}"
           ptx_lines.append(f"mov.b{tgt_vec_bitwidth} $0, {mov_src};")
         elif tgt_vec_bitwidth == 8:  # NVPTX inline_asm has no support for 8-bit registers...
-          ptx_result_ty = i16
+          ptx_result_types = i16
           def process_ptx_result(ptx_result):
             ptx_result = arith.trunci(i8, ptx_result)
             return utils.bitcast(
@@ -2942,8 +3036,8 @@ class FragmentedArray:
 
         ptx_lines.append("}")
         ptx = "\t" + "\n\t".join(ptx_lines)
-        ptx_result = llvm.inline_asm(
-            ptx_result_ty, get_ptx_operands(vec), ptx, ptx_constraints
+        ptx_result = utils.inline_ptx(
+            ptx, *get_ptx_operands(vec), result_types=ptx_result_types
         )
         result = process_ptx_result(ptx_result)
         assert result.type == ir.VectorType.get((convert_vec_len,), tgt_int_ty)
@@ -2979,24 +3073,33 @@ class FragmentedArray:
 
     # Here we handle all conversions involving f8 types.
     # TODO(apaszke): Figure out proper satfinite control.
+    arch = utils.get_arch()
     supported_f8_f16: dict[ir.Type, tuple[ir.Type, ...]] = {
-        f8e4m3fn: (f16,), f8e5m2: (f16,), f8e8m0fnu: (bf16,)
+        f8e4m3fn: (f16,),
+        f8e5m2: (f16,),
+        f8e8m0fnu: (bf16,),
+        f8e5m3fnu: (bf16, f16),
     }
-    if ptx_isa_version >= 92:
+    if ptx_isa_version >= 92 and arch >= utils.BLACKWELL:
       # Technically those downcasts are already supported in 91, but the casts
       # only become symmetric in 92 so that's what we use as the cutoff.
       supported_f8_f16[f8e4m3fn] += (bf16,)
       supported_f8_f16[f8e5m2] += (bf16,)
     f8_ptx_names: dict[ir.Type, str] = {
-        f8e4m3fn: "e4m3", f8e5m2: "e5m2", f8e8m0fnu: "ue8m0"
+        f8e4m3fn: "e4m3",
+        f8e5m2: "e5m2",
+        f8e8m0fnu: "ue8m0",
+        f8e5m3fnu: "ue5m3",
     }
     f16_ptx_names: dict[ir.Type, str] = {f16: "f16", bf16: "bf16"}
     f8_types = f8_ptx_names.keys()
     f16_types = f16_ptx_names.keys()
-    if f8e8m0fnu in {cur_dtype, new_dtype} and utils.get_arch().major < 10:
+    if f8e8m0fnu in {cur_dtype, new_dtype} and arch < utils.BLACKWELL:
       raise ValueError(
           "f8e8m0fnu type only supported on Blackwell and newer GPUs"
       )
+    if f8e5m3fnu in {cur_dtype, new_dtype} and not arch.is_sm107f:
+      raise ValueError("f8e5m3fnu type only supported on sm_107f GPUs")
 
     def check_supported_rounding(allowed_roundings, hw_limitation: bool = True):
       if rounding is None:
@@ -3008,24 +3111,36 @@ class FragmentedArray:
             f" rounding mode{'' if len(allowed_roundings) == 1 else 's'} are"
             f" supported for {cur_dtype} -> {new_dtype}, but got {rounding}"
         )
-    def get_fp8_rounding(fp8_type: ir.Type) -> str:
-      assert fp8_type in f8_types
+    def get_narrow_fp_rounding(narrow_type: ir.Type) -> str:
+      assert narrow_type in f8_types or narrow_type == f4e2m1fn
       allowed_rounding: tuple[Rounding, ...]
-      if fp8_type == f8e8m0fnu:
+      if narrow_type == f8e8m0fnu:
         if rounding is None:
           return Rounding.TO_POSITIVE_INFINITY.ptx
         allowed_rounding = (Rounding.TO_ZERO, Rounding.TO_POSITIVE_INFINITY)
+      elif narrow_type == f8e5m3fnu:
+        if rounding is None:
+          return Rounding.TO_NEAREST_EVEN.ptx
+        allowed_rounding = (
+            Rounding.TO_NEAREST_EVEN,
+            Rounding.TO_ZERO,
+            Rounding.TO_POSITIVE_INFINITY,
+        )
       else:
         if rounding is None:
           return Rounding.TO_NEAREST_EVEN.ptx
         allowed_rounding = (Rounding.TO_NEAREST_EVEN,)
+        # .rz rounding for cvt.{e4m3x2,e5m2x2,e2m1x2}.{f32,f16x2,bf16x2} was
+        # added in PTX ISA 9.4 and is only supported on sm_107f.
+        if arch.is_sm107f and ptx_isa_version >= 94:
+          allowed_rounding += (Rounding.TO_ZERO,)
       check_supported_rounding(allowed_rounding)
       return rounding.ptx
 
     # f8 <-> f32
     if cur_dtype == f32 and new_dtype in f8_types:
       name_8 = f8_ptx_names[new_dtype]
-      ptx_round = get_fp8_rounding(new_dtype)
+      ptx_round = get_narrow_fp_rounding(new_dtype)
       return pairwise_convert(f"cvt.{ptx_round}.satfinite.{name_8}x2.f32")
     # No f8 type supports direct conversion to f32, so we go via 16-bit floats.
     if cur_dtype in f8_types and new_dtype == f32:
@@ -3035,7 +3150,7 @@ class FragmentedArray:
     if new_dtype in f8_types and cur_dtype in supported_f8_f16[new_dtype]:
       name_16 = f16_ptx_names[cur_dtype]
       name_8 = f8_ptx_names[new_dtype]
-      ptx_round = get_fp8_rounding(new_dtype)
+      ptx_round = get_narrow_fp_rounding(new_dtype)
       return pairwise_convert(f"cvt.{ptx_round}.satfinite.{name_8}x2.{name_16}x2")
     if cur_dtype in f8_types and new_dtype in supported_f8_f16[cur_dtype]:
       name_8 = f8_ptx_names[cur_dtype]
@@ -3050,7 +3165,11 @@ class FragmentedArray:
       supported_16 = supported_f8_f16[cur_dtype if cur_dtype in f8_types else new_dtype]
       ok_new_dtype = " or ".join(map(str, supported_16))
       ptx_hint = ""
-      if ptx_isa_version < 92 and f8e8m0fnu not in {cur_dtype, new_dtype}:
+      if (
+          ptx_isa_version < 92
+          and arch >= utils.BLACKWELL
+          and f8e8m0fnu not in {cur_dtype, new_dtype}
+      ):
         ptx_hint = (
             " This conversion would be supported if a newer CUDA (ptxas)"
             " version was available."
@@ -3070,13 +3189,13 @@ class FragmentedArray:
           None
       )
       if common_f16 is not None:
-        return self.astype(common_f16).astype(new_dtype)
+        return self.astype(common_f16).astype(new_dtype, rounding=rounding)
       raise NotImplementedError(
           f"Conversion from {cur_dtype} to {new_dtype} must go through f32,"
           " which is expensive. Cast to f32 explicitly if you really want it."
       )
     # f4e2m1fn casts
-    if f4e2m1fn in {cur_dtype, new_dtype} and utils.get_arch().major < 10:
+    if f4e2m1fn in {cur_dtype, new_dtype} and utils.get_arch() < utils.BLACKWELL:
       raise ValueError(
           "f4e2m1fn casts only supported on Blackwell and newer GPUs"
       )
@@ -3088,21 +3207,23 @@ class FragmentedArray:
         new_dtype == f4e2m1fn and cur_dtype in f8_ptx_names
     ):
       f8_type = new_dtype if cur_dtype == f4e2m1fn else cur_dtype
-      if f16 in supported_f8_f16[f8_type]:
-        return self.astype(f16).astype(new_dtype)
-      if ptx_isa_version >= 92:
-        assert bf16 in supported_f8_f16[f8_type]
-        return self.astype(bf16).astype(new_dtype)
-      return self.astype(f32).astype(new_dtype)
+      f16_type = supported_f8_f16[f8_type][0]
+      if f16_type == f16 or ptx_isa_version >= 92:
+        return self.astype(f16_type).astype(new_dtype, rounding=rounding)
+      return self.astype(f32).astype(new_dtype, rounding=rounding)
     if cur_dtype == f4e2m1fn and new_dtype == f32:
       return self.astype(f16).astype(f32)
     if new_dtype == f4e2m1fn and cur_dtype in {bf16, f16}:
       if ptx_isa_version >= 91:
-        return pairwise_convert(f"cvt.rn.satfinite.e2m1x2.{f16_ptx_names[cur_dtype]}x2")
+        ptx_round = get_narrow_fp_rounding(new_dtype)
+        return pairwise_convert(
+            f"cvt.{ptx_round}.satfinite.e2m1x2.{f16_ptx_names[cur_dtype]}x2"
+        )
       else:
-        return self.astype(f32).astype(f4e2m1fn)
+        return self.astype(f32).astype(f4e2m1fn, rounding=rounding)
     if new_dtype == f4e2m1fn and cur_dtype == f32:
-      return pairwise_convert("cvt.rn.satfinite.e2m1x2.f32")
+      ptx_round = get_narrow_fp_rounding(new_dtype)
+      return pairwise_convert(f"cvt.{ptx_round}.satfinite.e2m1x2.f32")
     if new_dtype == f4e2m1fn or cur_dtype == f4e2m1fn:
       raise NotImplementedError(f"Unimplemented cast from {cur_dtype} to {new_dtype}")
 
@@ -4048,6 +4169,8 @@ class FragmentedArray:
         total_bits = vec_size * bitwidth
         if total_bits % 8 != 0:
           raise NotImplementedError("Vector length should be a multiple of byte size")
+        total_bytes = total_bits // 8
+        alignment = total_bytes & (~total_bytes + 1)
         # pyrefly: ignore[bad-argument-type]
         for get, _update, transfer_ref, idx in self.transfer_strided(ref, vec_size):
           if isinstance(transfer_ref, utils.MultimemRef):
@@ -4085,7 +4208,7 @@ class FragmentedArray:
             stored_val = get(self.registers)
             if not isinstance(self.mlir_dtype, ir.IntegerType):
               stored_val = vector.bitcast(int_vec_ty, stored_val)
-            llvm.store(stored_val, ptr)
+            llvm.store(stored_val, ptr, alignment=alignment)
       case TiledLayout():
         ref_shape = ir.MemRefType(ref.type).shape
         ref = utils.memref_reshape(ref, (*(1 for _ in ref_shape), *ref_shape))
@@ -4153,11 +4276,16 @@ class FragmentedArray:
       )
       return
 
-    vec_size = 64 // mgpu.bitwidth(self.mlir_dtype)
-    if np.prod(self.shape) < vec_size * WARPGROUP_SIZE:
-      vec_size = 1
+    if (bitwidth := mgpu.bitwidth(self.mlir_dtype)) > 64:
+      raise NotImplementedError(
+          f"Storing splat arrays with {bitwidth}-bit elements is not supported"
+      )
 
-    if np.prod(self.shape) % WARPGROUP_SIZE * vec_size:
+    vec_size = math.gcd(
+        64 // bitwidth,
+        np.prod(self.shape) // WARPGROUP_SIZE,
+    )
+    if np.prod(self.shape) % (WARPGROUP_SIZE * vec_size):
       raise NotImplementedError(
           "Arrays with the splat layout can only be stored when they have a"
           f" single element or a multiple of {WARPGROUP_SIZE} elements"
@@ -4231,22 +4359,15 @@ class FragmentedArray:
         reg = vector.bitcast(ir.VectorType.get(reg_ty.shape, narrow_int), reg)
       reg_bitwidth = utils.bitwidth(reg_ty)
       if reg_bitwidth == 32:
-        ptx_constraint = "r"
         ptx_type = "b32"
         reg = utils.bitcast(reg, i32)
       elif reg_bitwidth == 64:
-        ptx_constraint = "l"
         ptx_type = "b64"
         reg = utils.bitcast(reg, i64)
       else:
         raise NotImplementedError(f"Unsupported register bitwidth: {reg_bitwidth}")
-      llvm.inline_asm(
-          ir.Type.parse("!llvm.void"),
-          [cluster_ptr, reg, cluster_barrier_ptr],
-          f"st.async.cluster.shared::cluster.mbarrier::complete_tx::bytes.{ptx_type} [$0], $1, [$2];",
-          f"l,{ptx_constraint},l",
-          has_side_effects=True,
-      )
+      ptx = f"st.async.cluster.shared::cluster.mbarrier::complete_tx::bytes.{ptx_type} [$0], $1, [$2];"
+      utils.inline_ptx(ptx, cluster_ptr, reg, cluster_barrier_ptr)
 
   def _store_register_atomic(
       self,
@@ -4265,18 +4386,15 @@ class FragmentedArray:
       red = "red.async"
       scope = "cluster.shared::cluster.mbarrier::complete_tx::bytes"
       space = ""
-      ptr_constraint = "l"
     elif multimem:
       assert not is_smem
       red = "multimem.red"
       scope = "sys"
       space = ".global"
-      ptr_constraint = "l"
     else:
       red = "red"
       scope = "cta" if is_smem else "gpu"
       space = ".shared::cta" if is_smem else ".global"
-      ptr_constraint = "r" if is_smem else "l"
       if not is_smem and base_ptr.type.address_space != 1:
         if base_ptr.type.address_space != 0:
           raise ValueError(
@@ -4294,11 +4412,19 @@ class FragmentedArray:
       if atomic != "add":
         raise NotImplementedError(f"f32 only supports add atomics, got {atomic}")
       ptx_type = "f32"
-    elif isinstance(element_type, ir.IntegerType) and element_bitwidth == 32:
+    elif isinstance(element_type, ir.IntegerType) and element_bitwidth in (32, 64):
+      if cluster_barrier_ptr is not None and element_bitwidth == 64:
+        raise NotImplementedError("64-bit types are not supported for async atomics")
+      if multimem and element_bitwidth == 64:
+        raise NotImplementedError("64-bit types are not supported for multimem atomics")
       if atomic in ("and", "or", "xor"):
-        ptx_type = "b32"
+        ptx_type = f"b{element_bitwidth}"
+      elif atomic == "add" and element_bitwidth == 64:
+        # PTX has no atom.add.s64 / red.add.s64; two's-complement addition is
+        # identical for signed and unsigned 64-bit integers.
+        ptx_type = "u64"
       else:
-        ptx_type = "s32" if self.is_signed else "u32"
+        ptx_type = f"{'s' if self.is_signed else 'u'}{element_bitwidth}"
     elif isinstance(element_type, (ir.F16Type, ir.BF16Type)):
       if cluster_barrier_ptr is not None:
         raise NotImplementedError("f16/bf16 not supported for async atomics")
@@ -4316,30 +4442,29 @@ class FragmentedArray:
       raise NotImplementedError(
           f"Unsupported element type for atomic stores: {element_type}"
       )
-    [vec_len] = vreg.type.shape
     if element_bitwidth == 16:
+      [vec_len] = vreg.type.shape
       if vec_len % 2 != 0:
         raise NotImplementedError(
             f"f16/bf16 atomic stores require even vector length,"
             f" got {vec_len}"
         )
-    i32_vec_len = vec_len * element_bitwidth // 32
-    vreg = utils.bitcast(vreg, ir.VectorType.get(
-        (i32_vec_len,), i32,
-    ))
+      vreg = utils.bitcast(vreg, ir.VectorType.get((vec_len // 2,), i32))
+    reg_ty = vreg.type.element_type
+    [vec_len] = vreg.type.shape
     regs = [
         llvm.extractelement(vreg, arith.constant(i32, i))
-        for i in range(i32_vec_len)
+        for i in range(vec_len)
     ]
     width = 1
     if not is_smem and element_bitwidth == 16:
       for vec_width in (4, 2):
-        if i32_vec_len % vec_width == 0:
+        if vec_len % vec_width == 0:
           width = vec_width
           break
-    for start in range(0, i32_vec_len, width):
+    for start in range(0, vec_len, width):
       regs_slice = regs[start:start + width]
-      ptr = utils.getelementptr(base_ptr, [start], i32)
+      ptr = utils.getelementptr(base_ptr, [start], reg_ty)
       if element_bitwidth == 16 and not is_smem:
         # Annoyingly, the global atomics don't support v1, so we have to
         # use unpacked registers with .v2 and hope that ptxas optimizes it.
@@ -4348,43 +4473,26 @@ class FragmentedArray:
           vec2xi16 = ir.VectorType.get((2,), i16)
           [reg] = regs_slice
           pair = llvm.bitcast(vec2xi16, reg)
-          llvm.inline_asm(
-              ir.Type.parse("!llvm.void"),
-              [
-                  ptr,
-                  llvm.extractelement(pair, arith.constant(i32, 0)),
-                  llvm.extractelement(pair, arith.constant(i32, 1)),
-              ],
+          utils.inline_ptx(
               f"{red}{space}.relaxed.{scope}.{atomic}{noftz}.v2.{element_type} [$0], {{$1, $2}};",
-              f"{ptr_constraint},h,h",
-              has_side_effects=True,
+              ptr,
+              llvm.extractelement(pair, arith.constant(i32, 0)),
+              llvm.extractelement(pair, arith.constant(i32, 1)),
           )
         else:
           operands = "{" + ", ".join(f"${i + 1}" for i in range(width)) + "}"
-          llvm.inline_asm(
-              ir.Type.parse("!llvm.void"),
-              [ptr, *regs_slice],
-              f"{red}{space}.relaxed.{scope}.{atomic}{noftz}.v{width}.{element_type}x2 [$0], {operands};",
-              f"{ptr_constraint}" + ",r" * width,
-              has_side_effects=True,
-          )
+          ptx = f"{red}{space}.relaxed.{scope}.{atomic}{noftz}.v{width}.{element_type}x2 [$0], {operands};"
+          utils.inline_ptx(ptx, ptr, *regs_slice)
       else:
         ptx_t = f"{element_type}x2" if element_bitwidth == 16 else ptx_type
         [reg] = regs_slice
         operands = [ptr, reg]
         barrier_op = ""
-        constraints = f"{ptr_constraint},r"
         if cluster_barrier_ptr is not None:
           operands.append(cluster_barrier_ptr)
           barrier_op = ", [$2]"
-          constraints += ",l"
-        llvm.inline_asm(
-            ir.Type.parse("!llvm.void"),
-            operands,
-            f"{red}{space}.relaxed.{scope}.{atomic}{noftz}.{ptx_t} [$0], $1{barrier_op};",
-            constraints,
-            has_side_effects=True,
-        )
+        ptx = f"{red}{space}.relaxed.{scope}.{atomic}{noftz}.{ptx_t} [$0], $1{barrier_op};"
+        utils.inline_ptx(ptx, *operands)
 
   def store_tiled(
       self,
@@ -4427,7 +4535,7 @@ class FragmentedArray:
         utils.multimem_store(ptr, get(self.registers))
     else:
       try:
-        if utils.get_arch().major < 9:
+        if utils.get_arch() < utils.HOPPER:
           raise TxMatrixIneligible("TxMatrix not supported on pre-Hopper GPUs")
         stores = self.transfer_tiled(
             ref, swizzle, layout, shape, optimized, ref_tiling_rank=tiling_rank, use_txmatrix=True,
@@ -4453,17 +4561,19 @@ class FragmentedArray:
       stores = self.transfer_tiled(
           ref, swizzle, layout, shape, optimized, ref_tiling_rank=tiling_rank
       )
+      element_bitwidth = utils.bitwidth(self.mlir_dtype)
+      transfer_bytes = (layout.vector_length * element_bitwidth) // 8
+      alignment = transfer_bytes & (~transfer_bytes + 1)
       for get, _update, _idx, ptr in stores:
         reg = get(self.registers)
         reg_ty = ir.VectorType(reg.type)
-        element_bitwidth = utils.bitwidth(reg_ty.element_type)
         if (
             isinstance(reg_ty.element_type, ir.FloatType)
             and element_bitwidth <= 8
         ):
           narrow_int = ir.IntegerType.get_signless(element_bitwidth)
           reg = vector.bitcast(ir.VectorType.get(reg_ty.shape, narrow_int), reg)
-        llvm.store(reg, ptr)
+        llvm.store(reg, ptr, alignment=alignment)
 
   @classmethod
   def load_tiled(
@@ -4500,7 +4610,7 @@ class FragmentedArray:
         )
       if not tiling_rank:
         raise ValueError(
-            "Tiling rank for reference of shape {tiled_shape} must be at least"
+            f"Tiling rank for reference of shape {tiled_shape} must be at least"
             " 1"
         )
     tiling = Tiling((tuple(tiled_shape[-tiling_rank:]),))
@@ -4555,6 +4665,10 @@ class FragmentedArray:
     loads = cls.transfer_tiled(
         ref, swizzle, layout, shape, optimized, ref_tiling_rank=tiling_rank
     )
+    if _load_fun is llvm.load:
+      transfer_bytes = (layout.vector_length * bitwidth) // 8
+      alignment = transfer_bytes & (~transfer_bytes + 1)
+      _load_fun = functools.partial(llvm.load, alignment=alignment)
     for _get, update, _idx, ptr in loads:
       loaded_reg = _load_fun(transfer_ty, ptr)
       if is_narrow_float and _narrow_float_as_int:
@@ -4715,7 +4829,7 @@ class FragmentedArray:
       # formed by pair_tile_dim and major_lane_dim, while the other is formed by
       # minor_lane_dim and vector_dim.
       if is_col_txmatrix_mem_layout and utils.bitwidth(dtype) == 8:
-        if utils.get_arch().major < 10:
+        if utils.get_arch() < utils.BLACKWELL:
           raise TxMatrixIneligible(
               "Transposed 8-bit loads and stores are not supported on"
               " pre-Blackwell architectures"
@@ -4798,6 +4912,11 @@ class FragmentedArray:
 
     if swizzle not in {16, 32, 64, 128}:
       raise ValueError("Only swizzled transfers supported")
+    if swizzle > 16 and 16 % transfer_bytes != 0:
+      raise UnsupportedTransferError(
+          f"Swizzled transfers require transfer_bytes ({transfer_bytes}) to"
+          " divide 16"
+      )
     # We will be computing the offsets in units of vectors, not elements,
     # to better support sub-byte types.
     swizzle_tile_transfers = 16 // transfer_bytes
@@ -4820,7 +4939,14 @@ class FragmentedArray:
       raise ValueError(f"Unsupported memory space: {ref_ty.memory_space}")
 
     plan = TrivialTransferPlan()
-    if optimized:
+    if optimized and llvm_memory_space is None:
+      plan = plan_gmem_transfer(
+          nested_ref_shape,
+          nested_ref_strides,
+          layout,
+          element_bits,
+      )
+    elif optimized:
       if llvm_memory_space != 3 and llvm_memory_space != 7:
         raise NotImplementedError("Only optimized transfers to SMEM supported")
       mem_layout = layout
@@ -5281,6 +5407,162 @@ class TransferPlanDerivationError(Exception):
   pass
 
 
+def plan_gmem_transfer(
+    nested_ref_shape: Sequence[Sequence[int]],
+    nested_ref_strides: Sequence[Sequence[int]],
+    layout: TiledLayout,
+    element_bits: int,
+) -> TransferPlan:
+  """Plans the tiled transfer for GMEM and verifies sector coalescing."""
+  tiled_nested_shape, tiled_nested_strides = (
+      layout.tiling.tile_nested_shape_strides(
+          tuple(tuple(x) for x in nested_ref_shape),
+          tuple(tuple(x) for x in nested_ref_strides),
+      )
+  )
+  tiles_shape = list(tiled_nested_shape)
+  tiles_strides = list(tiled_nested_strides)
+  for d in (
+      *layout.partitioned_warp_dims,
+      *layout.partitioned_lane_dims,
+      layout.vector_dim,
+  ):
+    tiles_shape[d] = (1,) * len(tiles_shape[d])
+    tiles_strides[d] = (0,) * len(tiles_strides[d])
+  tiles_shape = list(itertools.chain.from_iterable(tiles_shape))
+  tiles_strides = list(itertools.chain.from_iterable(tiles_strides))
+
+  warp_shape = list(
+      itertools.chain.from_iterable(
+          tiled_nested_shape[d] if isinstance(d, int) else (d.times,)
+          for d in layout.warp_dims
+      )
+  )
+  warp_strides = list(
+      itertools.chain.from_iterable(
+          tiled_nested_strides[d] if isinstance(d, int) else (0,)
+          for d in layout.warp_dims
+      )
+  )
+  lane_shape = list(
+      itertools.chain.from_iterable(
+          tiled_nested_shape[d] if isinstance(d, int) else (d.times,)
+          for d in layout.lane_dims
+      )
+  )
+  lane_strides = list(
+      itertools.chain.from_iterable(
+          tiled_nested_strides[d] if isinstance(d, int) else (0,)
+          for d in layout.lane_dims
+      )
+  )
+  vector_length = layout.vector_length
+  transfer_bytes = (vector_length * element_bits) // 8
+  # The logic below relies on transfer_bytes being <= 16, but larger transfers
+  # are inefficient anyway (they are uncoalesced).
+  if transfer_bytes > 16:
+    raise TransferPlanDerivationError(
+        "GMEM transfer with per-thread vector length > 16 bytes is inefficient"
+    )
+  if transfer_bytes.bit_count() != 1:
+    raise TransferPlanDerivationError(
+        "GMEM transfer with non-power-of-2 byte length is inefficient"
+    )
+
+  lane_elem_offsets = np.dot(list(np.ndindex(*lane_shape)), lane_strides)
+  lane_byte_offsets = lane_elem_offsets * element_bits // 8
+
+  # Find the fastest changing tile dimension. If its stride is equal to vector
+  # length, then it's likely that LLVM will auto-vectorize consecutive accesses.
+  # TODO(apaszke): We could also just change the layout to guarantee this.
+  minor_tile_dim = min(
+      (
+          d
+          for d, (sz, st) in enumerate(zip(tiles_shape, tiles_strides))
+          if sz > 1 and st > 0
+      ),
+      key=lambda d: (tiles_strides[d], -d),
+      default=None,
+  )
+  if minor_tile_dim is not None and tiles_strides[minor_tile_dim] == vector_length:
+    max_vector_factor = max(1, 16 // transfer_bytes)
+    # If the dimension is not divisible, we consider the epilogue since it will
+    # have the shortest transfer.
+    llvm_vector_factor = min(
+        max_vector_factor,
+        # Largest power of 2 that divides the tiled dimension.
+        tiles_shape[minor_tile_dim] & -tiles_shape[minor_tile_dim],
+    )
+    # Vectorization can only happen if all transfers are aligned.
+    while llvm_vector_factor > 1:
+      if np.all(lane_byte_offsets % (transfer_bytes * llvm_vector_factor) == 0):
+        tiles_shape[minor_tile_dim] //= llvm_vector_factor
+        tiles_strides[minor_tile_dim] *= llvm_vector_factor
+        transfer_bytes *= llvm_vector_factor
+        break
+      llvm_vector_factor //= 2
+
+  # Transfers narrower than 4 bytes frequently don't perform well.
+  if transfer_bytes < 4:
+    raise TransferPlanDerivationError(
+        f"GMEM transfer width ({transfer_bytes} bytes/thread) is"
+        " smaller than 4 bytes"
+    )
+
+  # We want the transfer to cover a whole number of entire sectors.
+  # We split each sector into slots that are exactly transfer_bytes wide.
+  SECTOR_BYTES = 32
+  slots_per_sector = SECTOR_BYTES // transfer_bytes
+  lane_slot_offsets = lane_byte_offsets // transfer_bytes
+  num_unique_slots = len(np.unique(lane_slot_offsets))
+  unique_lane_sectors = np.unique(lane_slot_offsets // slots_per_sector)
+  if num_unique_slots != len(unique_lane_sectors) * slots_per_sector:
+    raise TransferPlanDerivationError(
+        "GMEM transfer does not access a whole number of complete 32 byte sectors"
+    )
+
+  # Each warp-wide transfer must be aligned to 32-byte sectors.
+  if any(
+      ((s * element_bits) // 8) % SECTOR_BYTES != 0
+      for d, s in zip(
+          itertools.chain(tiles_shape, warp_shape),
+          itertools.chain(tiles_strides, warp_strides),
+      )
+      if d > 1 and s != 0
+  ):
+    raise TransferPlanDerivationError(
+        "GMEM transfer stride is not aligned to 32B sector size"
+    )
+
+  # Across the whole warpgroup (all tiles and warps), we want the transfer to
+  # cover a whole number of complete 128-byte L2 cache lines.
+  CACHE_LINE_BYTES = 128
+  SECTORS_PER_CACHE_LINE = CACHE_LINE_BYTES // SECTOR_BYTES
+  wg_sector_offsets = unique_lane_sectors
+  for d, s in zip(
+      itertools.chain(tiles_shape, warp_shape),
+      itertools.chain(tiles_strides, warp_strides),
+  ):
+    if d <= 1 or s == 0:
+      continue
+    assert (s * element_bits) % (8 * SECTOR_BYTES) == 0
+    s_sectors = (s * element_bits) // (8 * SECTOR_BYTES)
+    wg_sector_offsets = (
+        wg_sector_offsets[:, None] + np.arange(d) * s_sectors
+    ).ravel()
+  num_unique_wg_sectors = len(np.unique(wg_sector_offsets))
+  num_unique_cache_lines = len(
+      np.unique(wg_sector_offsets // SECTORS_PER_CACHE_LINE)
+  )
+  if num_unique_wg_sectors != num_unique_cache_lines * SECTORS_PER_CACHE_LINE:
+    raise TransferPlanDerivationError(
+        "GMEM transfer does not access a whole number of complete 128 byte"
+        " cache lines"
+    )
+
+  return TrivialTransferPlan()
+
+
 def plan_tiled_transfer(
     nested_ref_shape: Sequence[Sequence[int]],
     nested_ref_strides: Sequence[Sequence[int]],
@@ -5454,15 +5736,62 @@ def plan_tiled_transfer(
       "Failed to synthesize a transfer pattern that avoids bank conflicts"
   )
 
+# Unlike f16/bf16, LLVM IR has no native FP8 type (MLIR lowers f8
+# to i8), making it impossible to lower to F8-specific NVPTX
+# instructions.
+def _fp8_alu(
+    op: Literal["add", "sub", "mul"], a: ir.Value, b: ir.Value
+) -> ir.Value:
+  if (arch := utils.get_arch()) not in (utils.Arch(10, 0), utils.Arch(10, 3)):
+    raise NotImplementedError(
+        "Packed FP8 ALU instructions are only supported on sm_100a and"
+        f" sm_103a, got sm_{arch.major}{arch.minor}"
+    )
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, ir.Float8E4M3FNType):
+    ptx_ty = "e4m3x4"
+  elif isinstance(el_ty, ir.Float8E5M2Type):
+    ptx_ty = "e5m2x4"
+  else:
+    raise TypeError(f"Expected f8E4M3FN or f8E5M2 element type, got {el_ty}")
+  instr = f"{op}.{ptx_ty}.{ptx_ty}" + (f".{ptx_ty}" if op == "mul" else "")
+  return FragmentedArray._lift_fast_packed_instr(instr)(a, b)
+
+
 # We allow contractions, to potentially take advantage of FMA instructions.
 # They can change the results, but the precision should only increase.
 def addf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("add", a, b)
   return arith.addf(a, b, fastmath=arith.FastMathFlags.contract)
 
 def subf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("sub", a, b)
   return arith.subf(a, b, fastmath=arith.FastMathFlags.contract)
 
 def mulf(a: ir.Value, b: ir.Value):
+  el_ty = (
+      ir.VectorType(a.type).element_type
+      if isinstance(a.type, ir.VectorType)
+      else a.type
+  )
+  if isinstance(el_ty, (ir.Float8E4M3FNType, ir.Float8E5M2Type)):
+    return _fp8_alu("mul", a, b)
   return arith.mulf(a, b, fastmath=arith.FastMathFlags.contract)
 
 
@@ -5541,8 +5870,8 @@ def optimization_barrier(*arrays):
               dynamic_position=[],
               static_position=ir.DenseI64ArrayAttr.get([i]),
           )
-          for i in range(num_i32_regs)
           for reg in array.registers.flat
+          for i in range(num_i32_regs)
       ]
       reg_constraint = "r"
     else:
@@ -5708,7 +6037,7 @@ def copy_tiled(src: ir.Value, dst: ir.Value, swizzle: int = 16):
           f" {gmem_ty.shape} by (8, {swizzle_elems})), but got {smem_ty.shape}"
       )
     layout = tiled_copy_smem_gmem_layout(
-        *smem_ty.shape[-4:-2], swizzle, bitwidth  # pyrefly: ignore[bad-argument-count]
+        smem_ty.shape[-4], smem_ty.shape[-3], swizzle, bitwidth
     )
     if utils.is_smem_ref(src_ty):
       regs = FragmentedArray.load_tiled(src, swizzle, is_signed=is_signed, layout=layout)
@@ -5833,3 +6162,50 @@ def concatenate(
 
     case layout:
       assert_never(layout)
+
+
+def mul(
+    a: FragmentedArray,
+    b: FragmentedArray,
+    *,
+    out_dtype: ir.Type | None = None,
+) -> FragmentedArray:
+  """Multiplies `a` and `b` elementwise, optionally into `out_dtype`."""
+  if a.mlir_dtype == b.mlir_dtype and out_dtype in (None, a.mlir_dtype):
+    return a * b
+  if out_dtype is None:
+    raise ValueError(
+        f"Operand dtypes must match when out_dtype is None, got {a.mlir_dtype}"
+        f" and {b.mlir_dtype}"
+    )
+
+  ptx_types = {
+      ir.Float8E4M3FNType.get(): "e4m3x4",
+      ir.Float8E5M2Type.get(): "e5m2x4",
+      ir.Float8E8M0FNUType.get(): "ue8m0x4",
+      ir.Float4E2M1FNType.get(): "e2m1x4",
+  }
+  if (
+      not isinstance(out_dtype, (ir.Float8E4M3FNType, ir.Float8E5M2Type))
+      or a.mlir_dtype not in ptx_types
+      or b.mlir_dtype not in ptx_types
+  ):
+    raise NotImplementedError(
+        f"Mixed-dtype mul is not supported for ({a.mlir_dtype},"
+        f" {b.mlir_dtype}) -> {out_dtype}"
+    )
+  if (arch := utils.get_arch()) not in (utils.Arch(10, 0), utils.Arch(10, 3)):
+    raise NotImplementedError(
+        "Packed FP8 ALU instructions are only supported on sm_100a and"
+        f" sm_103a, got sm_{arch.major}{arch.minor}"
+    )
+  instr = (
+      f"mul.{ptx_types[out_dtype]}."
+      f"{ptx_types[a.mlir_dtype]}.{ptx_types[b.mlir_dtype]}"
+  )
+  return a._pointwise(
+      FragmentedArray._lift_fast_packed_instr(instr, out_el_ty=out_dtype),
+      b,
+      restrict_bitwidth=False,
+      distributes_over=("prod",),
+  )

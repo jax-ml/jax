@@ -683,7 +683,8 @@ def inv(a: ArrayLike, overwrite_a: bool = False, check_finite: bool = True) -> A
     to poor performance and loss of precision as the size of the problem grows.
     Instead, you should use a direct solver like :func:`jax.scipy.linalg.solve`:
 
-    >>> jax.scipy.linalg.solve(a, b)
+    >>> with jnp.printoptions(precision=2):
+    ...   jax.scipy.linalg.solve(a, b)
      Array([ 0.  ,  1.25, -0.5 ], dtype=float32)
   """
   del overwrite_a, check_finite  # unused
@@ -800,7 +801,8 @@ def lu_solve(lu_and_piv: tuple[Array, ArrayLike], b: ArrayLike, trans: int = 0,
   lu, pivots = lu_and_piv
   lu, b = promote_dtypes_inexact(jnp.asarray(lu), jnp.asarray(b))
   m, _ = lu.shape[-2:]
-  perm = lax_linalg.lu_pivots_to_permutation(pivots, m)
+  perm = lax_linalg.lu_pivots_to_permutation(
+      jnp.asarray(pivots, dtype=np.int32), m)
   if b.ndim == 1:
     signature = "(n,n),(n),(n)->(n)"
   elif lu.ndim == b.ndim + 1 and lu.shape[-1] == b.shape[-1]:
@@ -1311,7 +1313,8 @@ def solve(a: ArrayLike, b: ArrayLike, lower: bool = False,
     ...                [3., 2., 1.]])
     >>> b = jnp.array([14., 16., 10.])
     >>> x = jax.scipy.linalg.solve(A, b)
-    >>> x
+    >>> with jnp.printoptions(precision=2):
+    ...   x
     Array([1., 2., 3.], dtype=float32)
 
     Confirming that the result solves the system:
@@ -1669,7 +1672,7 @@ def expm_frechet(A: ArrayLike, E: ArrayLike, *, method: str | None = None,
   del method  # unused
   A_arr = jnp.asarray(A)
   E_arr = jnp.asarray(E)
-  if A_arr.ndim < 2 or A_arr.shape[-2] != A_arr.shape[1]:
+  if A_arr.ndim < 2 or A_arr.shape[-2] != A_arr.shape[-1]:
     raise ValueError(f'expected A to be a (batched) square matrix, got A.shape={A_arr.shape}')
   if E_arr.ndim < 2 or E_arr.shape[-2] != E_arr.shape[-1]:
     raise ValueError(f'expected E to be a (batched) square matrix, got E.shape={E_arr.shape}')
@@ -2071,24 +2074,31 @@ def eigh_tridiagonal(d: ArrayLike, e: ArrayLike, *, eigvals_only: bool = False,
   eigenvectors = _compute_eigenvectors(alpha, beta, mid, key)
   return mid, eigenvectors.T
 
-@jit(static_argnames=('side', 'method'))
+@jit(static_argnames=('side', 'method', 'eps', 'max_iterations'))
 @config.default_matmul_precision("float32")
 def _polar_2d(a: Array, side: str, method: str, eps: float | None,
               max_iterations: int | None) -> tuple[Array, Array]:
   m, n = a.shape
   if method == "qdwh":
     # TODO(phawkins): return info also if the user opts in?
-    if m >= n and side == "right":
-      unitary, posdef, _, _ = qdwh.qdwh(a, is_hermitian=False, eps=eps)
-    elif m < n and side == "left":
-      a = a.T.conj()
-      unitary, posdef, _, _ = qdwh.qdwh(a, is_hermitian=False, eps=eps)
+    # QDWH needs m >= n and returns a = u @ p. For m < n it is applied to a^H,
+    # which gives a = p @ u.
+    if m >= n:
+      unitary, posdef, _, _ = qdwh.qdwh(a, is_hermitian=False, eps=eps,
+                                         max_iterations=max_iterations)
+    else:
+      unitary, posdef, _, _ = qdwh.qdwh(a.T.conj(), is_hermitian=False,
+                                         eps=eps, max_iterations=max_iterations)
       posdef = posdef.T.conj()
       unitary = unitary.T.conj()
-    else:
-      raise NotImplementedError("method='qdwh' only supports mxn matrices "
-                                "where m < n where side='right' and m >= n "
-                                f"side='left', got {a.shape} with {side=}")
+    # The other side's p follows from u: a = p @ u gives p = a @ u^H, and
+    # a = u @ p gives p = u^H @ a.
+    if side == "left" and m >= n:
+      posdef = a @ unitary.T.conj()
+      posdef = (posdef + posdef.T.conj()) / 2
+    elif side == "right" and m < n:
+      posdef = unitary.T.conj() @ a
+      posdef = (posdef + posdef.T.conj()) / 2
   elif method == "svd":
     u_svd, s_svd, vh_svd = lax_linalg.svd(a, full_matrices=False)
     s_svd = s_svd.astype(u_svd.dtype)
@@ -2102,7 +2112,7 @@ def _polar_2d(a: Array, side: str, method: str, eps: float | None,
   return unitary, posdef
 
 
-@jit(static_argnames=('side', 'method'))
+@jit(static_argnames=('side', 'method', 'eps', 'max_iterations'))
 def polar(a: ArrayLike, side: str = 'right', *, method: str = 'qdwh', eps: float | None = None,
           max_iterations: int | None = None) -> tuple[Array, Array]:
   r"""Computes the polar decomposition.
@@ -2554,13 +2564,10 @@ def _toeplitz(c: Array, r: Array) -> Array:
   nrows, = r.shape
   if ncols == 0 or nrows == 0:
     return jnp.empty((ncols, nrows), dtype=jnp.promote_types(c.dtype, r.dtype))
-  nelems = ncols + nrows - 1
   elems = jnp.concatenate((c[::-1], r[1:]))
-  patches = lax.conv_general_dilated_patches(
-      elems.reshape((1, nelems, 1)),
-      (nrows,), (1,), 'VALID', dimension_numbers=('NTC', 'IOT', 'NTC'),
-      precision=lax.Precision.HIGHEST)[0]
-  return jnp.flip(patches, axis=0)
+  i = lax.broadcasted_iota(int, (ncols, 1), 0)
+  j = lax.broadcasted_iota(int, (1, nrows), 1)
+  return elems[ncols - 1 - i + j]
 
 def hankel(c: ArrayLike, r: ArrayLike | None = None) -> Array:
   r"""Construct a Hankel matrix.
@@ -2622,11 +2629,9 @@ def _hankel(c: Array, r: Array) -> Array:
   if ncols == 0 or nrows == 0:
     return jnp.empty((ncols, nrows), dtype=jnp.result_type(c, r))
   v = jnp.concatenate((c, r[1:]))
-  return lax.conv_general_dilated_patches(
-      v.reshape((1, ncols + nrows - 1, 1)),
-      (nrows,), (1,), 'VALID',
-      dimension_numbers=('NTC', 'IOT', 'NTC'),
-      precision=lax.Precision.HIGHEST)[0]
+  i = lax.broadcasted_iota(int, (ncols, 1), 0)
+  j = lax.broadcasted_iota(int, (1, nrows), 1)
+  return v[i + j]
 
 
 def circulant(c: ArrayLike) -> Array:

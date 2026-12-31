@@ -22,13 +22,12 @@ from . import wgmma as _wgmma  # noqa: F401
 from .core import (
     Barrier as Barrier,
     ClusterBarrier as ClusterBarrier,
-    TMABarrier as TMABarrier,
+    CtaBarrier as CtaBarrier,
     LoweringSemantics as LoweringSemantics,
     TMEM as TMEM,
     Union as Union,
     as_gpu_kernel as as_gpu_kernel,
     as_torch_gpu_kernel as as_torch_gpu_kernel,
-    is_nvshmem_available as is_nvshmem_available,
 )
 
 from .launch_context import (
@@ -83,6 +82,8 @@ from .fragmented_array import (
 )
 from .utils import (
     BarrierRef as BarrierRef,
+    BoundedDynamicSlice as BoundedDynamicSlice,
+    CtaBarrierRef as CtaBarrierRef,
     DialectBarrierRef as DialectBarrierRef,
     CollectiveBarrierRef as CollectiveBarrierRef,
     DynamicSlice as DynamicSlice,
@@ -91,6 +92,7 @@ from .utils import (
     SemaphoreRef as SemaphoreRef,
     ThreadSubset as ThreadSubset,
     MultimemReductionOp as MultimemReductionOp,
+    bds as bds,
     bitwidth as bitwidth,
     bytewidth as bytewidth,
     c as c,

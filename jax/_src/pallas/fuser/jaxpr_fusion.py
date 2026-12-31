@@ -15,42 +15,25 @@
 """Fuses a function."""
 
 from collections.abc import Iterable, Sequence
-import contextlib
 import functools
-from typing import Any
 
 import jax
 from jax._src import api_util
-from jax._src import config
 from jax._src import core as jax_core
 from jax._src import flattree as ft
 from jax._src import hijax
+from jax._src import shard_map
+from jax._src import source_info_util
 from jax._src import tree_util
+from jax._src import util
 from jax._src.interpreters import partial_eval as pe
-from jax._src.pallas.fuser import fuser_utils
+from jax._src.lax import lax as lax_internal
 from jax._src.pallas.fuser import fusible_dtype
 from jax._src.pallas.fuser import fusion as fusion_lib
+from jax._src.pallas.fuser.fusible import disable_nested_fuse
 from jax._src.pallas.fuser.fusible import Fusible
 from jax._src.state import types as state_types
 from jax._src.traceback_util import api_boundary
-
-
-_disable_nested_fuse = config.config_ext.Config[bool](
-    "pallas_fuser_disable_nested_fuse",
-    False,
-    include_in_jit_key=True,
-    include_in_trace_context=True,
-)
-
-
-@contextlib.contextmanager
-def disable_nested_fuse(value: bool = True):
-  # A way to prevent nested fuse calls from fusing.
-  old_value = _disable_nested_fuse.swap_local(value)
-  try:
-    yield
-  finally:
-    _disable_nested_fuse.set_local(old_value)
 
 
 @functools.partial(api_boundary, repro_api_name="fuser.fuse")
@@ -65,21 +48,25 @@ def fuse(
 ):
   """Fuses a function into a single fusible.
 
+  There should be a single call to a :func:`fusible` inside the body of ``f``.
+  ``fuse`` returns a transformed function that will fuse the surrounding
+  computation into the fusible and invoke it. The fused function cannot take
+  :class:`jax.ref.Ref` objects as arguments (it must close over refs instead).
+
   Args:
     f: The function to fuse.
     resolve_fusion_dtypes: (experimental) whether or not to resolve fusion
       dtypes (which don't correspond to physical dtypes)
     debug: Whether to print debug information.
     strict_mode: Whether to verify block index map equality in collisions during
-      block spec propagations in output fusions.
+      block spec propagations in output fusions (see :func:`pull_block_spec`).
     static_argnums: An optional int or collection of ints that specify which
       positional arguments to treat as static (compile-time constant).
     static_argnames: An optional string or collection of strings specifying
       which named arguments to treat as static (compile-time constant).
 
-  There should be a single call to a `fusible` inside the body of `f`. `fuse`
-  returns a transformed function that will fuse the surrounding computation into
-  the fusible and invoke it.
+  Returns:
+    A fused version of ``f``.
   """
 
   def decorator(f):
@@ -125,20 +112,23 @@ def fuse(
         print("Jaxpr before fusion:")
         print(jaxpr)
       out_tree = out_avals_ft.tree
-      out_flat = fuse_jaxpr(jaxpr, out_tree, consts, *flat_args,
-                            strict_mode=strict_mode)
-      return tree_util.tree_unflatten(out_tree, out_flat)
-
-    if resolve_fusion_dtypes:
-      wrapper = fusible_dtype.physicalize(
-          wrapper,
-          static_argnums=static_argnums_,
-          static_argnames=static_argnames_,
+      fuse_fn = functools.partial(
+          fuse_jaxpr, jaxpr, consts, strict_mode=strict_mode
       )
+      if resolve_fusion_dtypes and (
+          fusible_dtype.has_fusion_dtypes(jaxpr)
+          or any(
+              "jaxpr" not in e.params["_prim"].params
+              for e in _fusible_eqns(jaxpr)
+          )
+      ):
+        fuse_fn = fusible_dtype.physicalize(fuse_fn)
+      out_flat = fuse_fn(*flat_args)
+      return tree_util.tree_unflatten(out_tree, out_flat)
 
     @functools.wraps(f)
     def outer_wrapper(*args, **kwargs):
-      if _disable_nested_fuse.value:
+      if disable_nested_fuse.value:
         return f(*args, **kwargs)
       return wrapper(*args, **kwargs)
 
@@ -147,9 +137,6 @@ def fuse(
   if f is not None:
     return decorator(f)
   return decorator
-
-
-_fusible: dict[jax_core.Primitive, Any] = {}
 
 
 def _construct_fusion_jaxpr(
@@ -197,26 +184,20 @@ def construct_input_fusion(
   return fusion_lib.Fusion(_fn, in_type, out_type)
 
 
-def _find_downstream(
-    jaxpr: jax_core.Jaxpr, in_used: Sequence[bool]
-) -> tuple[bool, ...]:
-  # TODO(sharadmv): We use partial_eval to query downstream dependencies which
-  # is not an officially sanctioned way to do so, since PE is really used for
-  # AD. In the future, we should have a special Jaxpr API that queries this.
-  discharged_jaxpr, *_ = fuser_utils.discharge_state(jaxpr)
-  _, _, out_used, *_ = pe.partial_eval_jaxpr_custom(
-      discharged_jaxpr,
-      in_unknowns=in_used,
-      in_inst=in_used,
-      ensure_out_unknowns=False,
-      ensure_out_inst=False,
-      saveable=lambda *_, **__: False,
-  )
-  # NOTE: out_used[:len(jaxpr.outvars)] reports whether or not the the original
-  # outputs depend on the inputs for which `in_used` is True.
-  # out_used[len(jaxpr.outvars):] reports whether or not the new outputs
-  # (updates for discharged Refs) depend on thse inputs.
-  return tuple(out_used)
+_RO_EFFECTS = (state_types.ReadEffect, jax_core.NamedAxisEffect)
+_WRITE_EFFECTS = (state_types.WriteEffect, state_types.AccumEffect)
+
+
+def _ref_rw(
+    eqn: jax_core.JaxprEqn, ref_ids: dict[jax_core.Var, int]
+) -> tuple[set[int], set[int]]:
+  reads, writes = set(), set()
+  for e in eqn.effects:
+    if isinstance(e, state_types.ReadEffect):
+      reads.add(ref_ids[e.input])
+    elif isinstance(e, _WRITE_EFFECTS):
+      writes.add(ref_ids[e.input])
+  return reads, writes
 
 
 def _construct_output_permutation(
@@ -229,87 +210,93 @@ def _construct_output_permutation(
   return [order.index(i) for i in range(len(order))]
 
 
+def _check_output_fusion_inputs(in_type, args, kwargs):
+  actual = (
+      args[0]
+      if len(args) == 1 and not kwargs
+      else (args if not kwargs else (args, kwargs))
+  )
+  expected_flat, expected_tree = tree_util.tree_flatten(in_type)
+  actual_flat, actual_tree = tree_util.tree_flatten(actual)
+  if actual_tree != expected_tree or not all(
+      jax_core.typematch(expected, jax_core.typeof(arg))
+      for expected, arg in zip(expected_flat, actual_flat, strict=True)
+  ):
+    raise TypeError(
+        f"Fusible `out_type` mismatch: declared {in_type}, got "
+        f"{tree_util.tree_map(jax_core.typeof, actual)}."
+    )
+
+
 def _construct_output_fusions(
     candidate_values,
-    jaxpr,
-    out_tree,
-    fusion_eqn_index,
+    jaxpr_out_src,
+    dep_outvars,
     fusion_eqn_outvars,  # Flat list of vars output by the fusible eqn
     fusion_eqn_out_tree,  # Tree structure of the fusible eqn outputs
     output_fusion_prefix,  # Pytree defining output groups
     *,
     strict_mode: bool = True,
+    check_in_type: bool = False,
 ):
   # 1. Create jaxpr_out: represents computation *after* the fusible
   #    Inputs: fusion_eqn_outvars
-  #    Outputs: jaxpr.outvars
-  jaxpr_out, all_values, _, _, _ = _construct_fusion_jaxpr(
-      candidate_values,
-      jaxpr.replace(
-          eqns=jaxpr.eqns[:fusion_eqn_index]
-          + jaxpr.eqns[fusion_eqn_index + 1 :]
-      ),
-      tree_util.tree_unflatten(out_tree, jaxpr.outvars),  # Original outputs
-      tree_util.tree_unflatten(
-          fusion_eqn_out_tree, fusion_eqn_outvars
-      ),  # Fusible outputs as inputs
-  )
-
-  # 2. Group fusible outputs based on the mask
+  #    Outputs: dep_outvars
   unflat_fusible_outvars = jax.tree.unflatten(
       fusion_eqn_out_tree, fusion_eqn_outvars
   )
+  jaxpr_out, all_values, _, _, _ = _construct_fusion_jaxpr(
+      candidate_values,
+      jaxpr_out_src,
+      dep_outvars,
+      unflat_fusible_outvars,
+  )
+
+  # 2. Group fusible outputs and verify disjointness across groups
   partial_flat = jax.tree.structure(output_fusion_prefix).flatten_up_to(
       unflat_fusible_outvars
   )
-  if len([x for x in partial_flat if jax.tree.leaves(x)]) > 1:
-    if any(isinstance(e, (state_types.WriteEffect, state_types.AccumEffect))
-           for e in jaxpr_out.effects):
-      raise ValueError("Multiple output fusions are not currently supported "
-                       "for fusions that write to Refs.")
-
-  # 3. Calculate dependencies and check disjointedness
-  downstream_outputs_used_masks = []  # List of bool tuples, one per group
-  already_used_final_outputs = set()  # Indices of final outputs already claimed
-  for outvars_group in partial_flat:
-    # Identify vars in this group
-    used_fusible_outvars = set(jax.tree.leaves(outvars_group))
-    # Create mask for jaxpr_out inputs corresponding to this group
-    in_used_mask = [
-        True if v in used_fusible_outvars else False for v in jaxpr_out.invars
+  if sum(bool(jax.tree.leaves(g)) for g in partial_flat) > 1:
+    if any(
+        e is lax_internal.no_dce_effect or isinstance(e, _WRITE_EFFECTS)
+        for e in jaxpr_out.effects
+    ):
+      raise ValueError(
+          "Multiple output fusions are not currently supported for fusions"
+          " with Ref writes or non-DCEable epilogue effects."
+      )
+    n_out = len(dep_outvars)
+    used_in = [
+        pe.dce_jaxpr(jaxpr_out, [j == i for j in range(n_out)])[1]
+        for i in range(n_out)
     ]
-    # Trace dependencies through jaxpr_out to find which final outputs are affected
-    downstream_used_mask = _find_downstream(
-        jaxpr_out, in_used_mask
-    )  # Mask for jaxpr_out.outvars (== jaxpr.outvars)
+    downstream_outputs_used_masks = [
+        tuple(any(u and v in gv for u, v in zip(ui, jaxpr_out.invars))
+              for ui in used_in)
+        for gv in (set(jax.tree.leaves(g)) for g in partial_flat)
+    ]
+    if any(sum(col) > 1 for col in zip(*downstream_outputs_used_masks)):
+      raise ValueError(
+          "Outputs must be disjoint in order to use separate output fusions")
+  else:
+    downstream_outputs_used_masks = [
+        (bool(jax.tree.leaves(g)),) * len(dep_outvars) for g in partial_flat
+    ]
 
-    # Check for overlap in final output usage across groups
-    for i, used in enumerate(downstream_used_mask):
-      if used:
-        if i in already_used_final_outputs:
-          raise ValueError(
-              "Outputs must be disjoint in order to use separate output fusions"
-          )
-        already_used_final_outputs.add(i)
-    downstream_outputs_used_masks.append(downstream_used_mask)
-
-  for u in list(zip(*downstream_outputs_used_masks))[len(jaxpr_out.outvars):]:
-    if sum(u) == 0:
-      raise ValueError("A write to a Ref in a fusion must depend on "
-                       "an output of the fusible")
-  downstream_outputs_used_masks = [
-      used[:len(jaxpr_out.outvars)] for used in downstream_outputs_used_masks]
-
-  # 4. Construct output permutation needed to restore original output order
+  # 3. Construct output permutation needed to restore original output order
   output_permutation = _construct_output_permutation(
       downstream_outputs_used_masks
   )
 
   # Construct fusions for each group by DCEing the jaxpr_out
   output_fusions: list[fusion_lib.Fusion | None] = []
-  for i, outvars_group in enumerate(partial_flat):
-    flat_group_vars, _ = tree_util.tree_flatten(outvars_group)
-    downstream_used_mask = downstream_outputs_used_masks[i]
+  for outvars_group, downstream_used_mask in zip(
+      partial_flat, downstream_outputs_used_masks, strict=True
+  ):
+    flat_group_vars = tree_util.tree_leaves(outvars_group)
+    if not flat_group_vars:
+      output_fusions.append(None)
+      continue
 
     used_jaxpr_invars = [False] * len(all_values) + [
         v in flat_group_vars for v in jaxpr_out.invars
@@ -328,14 +315,19 @@ def _construct_output_fusions(
       output_fusions.append(None)
       continue
 
-    def _fn(jaxpr, vals, *args, **kwargs):
+    in_type = jax.tree.map(lambda x: x.aval, outvars_group)
+    out_type = tuple(v.aval for v in jaxpr_out_for_group.outvars)
+
+    def _fn(jaxpr, vals, expected_in_type, *args, **kwargs):
+      if check_in_type:
+        _check_output_fusion_inputs(expected_in_type, args, kwargs)
       flat_args, _ = tree_util.tree_flatten((args, kwargs))
       out_flat = jax_core.eval_jaxpr(jaxpr, vals, *flat_args)
       return tuple(out_flat)
 
-    fn = functools.partial(_fn, jaxpr_out_for_group, values_for_jaxpr)
-    in_type = jax.tree.map(lambda x: x.aval, outvars_group)
-    out_type = tuple(v.aval for v in jaxpr_out_for_group.outvars)
+    fn = functools.partial(
+        _fn, jaxpr_out_for_group, values_for_jaxpr, in_type
+    )
     fusion = fusion_lib.Fusion(
         fn,
         (in_type, {}),
@@ -352,81 +344,204 @@ def _construct_output_fusions(
   )
 
 
+def _is_fusible_eqn(eqn: jax_core.JaxprEqn) -> bool:
+  return eqn.primitive is hijax.call_hi_primitive_p and isinstance(
+      eqn.params.get("_prim"), Fusible
+  )
+
+
+def _fusible_eqns(jaxpr: jax_core.Jaxpr) -> list[jax_core.JaxprEqn]:
+  return [
+      found
+      for eqn in jaxpr.eqns
+      for found in (
+          _fusible_eqns(eqn.params["jaxpr"])
+          if eqn.primitive is shard_map.shard_map_p
+          else ([eqn] if _is_fusible_eqn(eqn) else ())
+      )
+  ]
+
+
 def fuse_jaxpr(
-    jaxpr: jax_core.Jaxpr, out_tree: tree_util.PyTreeDef, consts, *args,
-    strict_mode: bool = True,
+    jaxpr: jax_core.Jaxpr, consts, *args, strict_mode: bool = True,
 ):
-  # Collect input fusions
-  for i, eqn in enumerate(jaxpr.eqns):
-    if eqn.primitive is hijax.call_hi_primitive_p and isinstance(
-        eqn.params.get("_prim"), Fusible
-    ):
-      fusion_eqn_index = i
-      break
-  else:
-    raise ValueError("No fusible eqn found")
+  match _fusible_eqns(jaxpr):
+    case []:
+      raise ValueError("No fusible found")
+    case [_]:
+      pass
+    case eqns:
+      call_sites = "\n  ".join(
+          source_info_util.summarize(eqn.source_info) for eqn in eqns
+      )
+      raise ValueError(
+          "Only a single fusible is allowed in a fused function, but found"
+          f" {len(eqns)} at:\n  {call_sites}"
+      )
+
+  fusion_eqn_index = next(
+      (i for i, eqn in enumerate(jaxpr.eqns) if _is_fusible_eqn(eqn)), None
+  )
+  if fusion_eqn_index is None:
+    # The fusible is inside a `shard_map`. Imported here because
+    # `shard_map_fusion` depends on this module.
+    from jax._src.pallas.fuser import shard_map_fusion
+
+    return shard_map_fusion.fuse_shard_map_jaxpr(
+        jaxpr, consts, args, strict_mode=strict_mode
+    )
   fusion_eqn = jaxpr.eqns[fusion_eqn_index]
   fusible: Fusible = fusion_eqn.params["_prim"]
+  pre_eqns = jaxpr.eqns[:fusion_eqn_index]
+  post_eqns = jaxpr.eqns[fusion_eqn_index + 1 :]
+  if any(isinstance(v.aval, state_types.AbstractRef)
+         for e in jaxpr.eqns for v in e.outvars):
+    raise NotImplementedError(
+        "Equations producing Refs inside fuser.fuse are not supported.")
+  ref_ids = {
+      v: id(val) for v, val in zip(jaxpr.constvars, consts, strict=True)
+      if isinstance(v.aval, state_types.AbstractRef)
+  }
+  f_reads, f_writes = _ref_rw(fusion_eqn, ref_ids)
+  epi_effs = (*_RO_EFFECTS, *_WRITE_EFFECTS)
 
-  # Now let's check if we need to do any fusion at all, e.g. do the outputs of
-  # the jaxpr have any dependence on the fusion at all?
+  def _check_non_epilogue(eqn: jax_core.JaxprEqn, where: str) -> set[int]:
+    reads, writes = _ref_rw(eqn, ref_ids)
+    if writes:
+      raise ValueError(
+          "A write to a Ref in a fusion must depend on an output of the fusible"
+      )
+    if not all(isinstance(e, _RO_EFFECTS) for e in eqn.effects):
+      raise ValueError(f"Side effects {where} are not supported.")
+    return reads
+
+  for eqn in pre_eqns:
+    if _check_non_epilogue(eqn, "before the fusible") & f_writes:
+      raise ValueError("Cannot read a Ref before a fusible that mutates it.")
+
+  if post_eqns:
+    # DCE post_eqns so higher-order ops like jit_p drop unused fusible deps.
+    post_invars = [
+        *jaxpr.invars, *(v for e in pre_eqns for v in e.outvars),
+        *fusion_eqn.outvars,
+    ]
+    post_eqns = pe.dce_jaxpr(
+        jaxpr.replace(
+            eqns=post_eqns, invars=post_invars,
+            effects=jax_core.join_effects(*(e.effects for e in post_eqns)),
+            debug_info=jaxpr.debug_info.with_unknown_names(),
+        ),
+        [True] * len(jaxpr.outvars), instantiate=True,
+    )[0].eqns
+
+  dep_vars = set(fusion_eqn.outvars)
+  # Derived from reading a fusible-written Ref; valid after fusible, illegal
+  # inside the per-block epilogue.
+  post_write_vars: set[jax_core.Var] = set()
+  post_indep: list[jax_core.JaxprEqn] = []
+  epilogue_writes: set[int] = set()
+  epilogue_no_dce = False
+  for eqn in post_eqns:
+    in_vars = {v for v in eqn.invars if isinstance(v, jax_core.Var)}
+    uses_post_write = bool(in_vars & post_write_vars)
+    if in_vars & dep_vars:
+      reads, writes = _ref_rw(eqn, ref_ids)
+      if not all(e is lax_internal.no_dce_effect or isinstance(e, epi_effs)
+                 for e in eqn.effects):
+        raise ValueError("Side effects in the epilogue are not supported.")
+      if (writes & (f_reads | f_writes)
+          or reads & f_writes or uses_post_write):
+        raise ValueError(
+            "Cannot fuse an epilogue that accesses a Ref touched by the"
+            " fusible.")
+      dep_vars.update(eqn.outvars)
+      epilogue_writes |= writes
+      epilogue_no_dce |= lax_internal.no_dce_effect in eqn.effects
+    else:
+      reads = _check_non_epilogue(eqn, "outside the epilogue")
+      post_indep.append(eqn)
+      if (reads & f_writes) or uses_post_write:
+        post_write_vars.update(eqn.outvars)
+
+  uses_fusible = [
+      isinstance(v, jax_core.Var) and v in dep_vars for v in jaxpr.outvars
+  ]
+  indep_outvars, dep_outvars = util.partition_list(uses_fusible, jaxpr.outvars)
   candidate_values = [*consts, *args]
-  jaxpr_without_fusible = jaxpr.replace(
-      eqns=(jaxpr.eqns[:fusion_eqn_index]
-                + jaxpr.eqns[fusion_eqn_index + 1 :]),
-      constvars=jaxpr.constvars + jaxpr.invars,
-      invars=fusion_eqn.outvars,
-      debug_info=jaxpr.debug_info.with_unknown_names(),
-      consts=tuple(candidate_values))
-  discharged_jaxpr_without_fusible, *_ = (
-      fuser_utils.discharge_state(jaxpr_without_fusible))
-  independent_jaxpr, _, out_used, *_ = pe.partial_eval_jaxpr_custom(
-      discharged_jaxpr_without_fusible,
-      in_unknowns=[True] * len(fusion_eqn.outvars),
-      in_inst=[True] * len(fusion_eqn.outvars),
-      ensure_out_unknowns=False,
-      ensure_out_inst=False,
-      saveable=lambda *_, **__: False)
-  if not any(out_used):
-    # Short circuit if there is no need to run the fusible at all.
-    if discharged_jaxpr_without_fusible is not jaxpr_without_fusible:
-      independent_jaxpr, _, out_used, *_ = pe.partial_eval_jaxpr_custom(
-          jaxpr_without_fusible,
-          in_unknowns=[True] * len(fusion_eqn.outvars),
-          in_inst=[True] * len(fusion_eqn.outvars),
-          ensure_out_unknowns=False,
-          ensure_out_inst=False,
-          saveable=lambda *_, **__: False)
-      assert not any(out_used)
-    return jax_core.eval_jaxpr(independent_jaxpr, candidate_values)
+
+  indep_jaxpr = None
+  if indep_outvars:
+    indep_jaxpr, _ = pe.dce_jaxpr(
+        jaxpr.replace(
+            eqns=pre_eqns + post_indep, outvars=indep_outvars,
+            debug_info=jaxpr.debug_info.with_unknown_names(),
+        ),
+        [True] * len(indep_outvars), instantiate=True,
+    )
+    if any(_ref_rw(e, ref_ids)[0] & epilogue_writes for e in indep_jaxpr.eqns):
+      raise ValueError(
+          "Cannot return a Ref read across an epilogue write to that Ref."
+      )
+
+  def _eval_indep():
+    return ([] if indep_jaxpr is None
+            else jax_core.eval_jaxpr(indep_jaxpr, consts, *args))
+
+  if not (dep_outvars or fusion_eqn.effects
+          or epilogue_writes or epilogue_no_dce):
+    return _eval_indep()
 
   # Construct fusions for non-constant inputs to the fusible.
-  in_fusions_flat = [
-      construct_input_fusion(
-          candidate_values,
-          jaxpr.replace(
-              eqns=jaxpr.eqns[:fusion_eqn_index],
-          ),
-          var,
-      )
+  pre_jaxpr = jaxpr.replace(eqns=pre_eqns)
+  in_fusions = tree_util.tree_unflatten(fusible.args_tree, [
+      construct_input_fusion(candidate_values, pre_jaxpr, var)
       for var in fusion_eqn.invars[fusible.num_consts :]
-  ]
-  in_fusions = tree_util.tree_unflatten(fusible.args_tree, in_fusions_flat)
+  ])
+  is_lazy = "jaxpr" not in fusible.params
   output_fusions, output_permutation = _construct_output_fusions(
-      candidate_values,
-      jaxpr,
-      out_tree,
-      fusion_eqn_index,
-      fusion_eqn.outvars,
-      fusible.out_tree,
-      fusible.output_fusion_prefix,
+      candidate_values, jaxpr.replace(eqns=pre_eqns + post_eqns), dep_outvars,
+      fusion_eqn.outvars, fusible.out_tree, fusible.output_fusion_prefix,
       strict_mode=strict_mode,
+      check_in_type=is_lazy,
   )
-  out = fusible.func(*in_fusions, output_fusions)
-  flat_out = jax.tree.leaves(out)
-  permuted_out = [flat_out[i] for i in output_permutation]
-  assert len(permuted_out) == len(jaxpr.outvars), (
-      len(permuted_out),
-      len(jaxpr.outvars),
-  )
-  return permuted_out
+  raw_out = fusible.func(*in_fusions, output_fusions)
+  flat_out = jax.tree.leaves(raw_out)
+  if is_lazy:
+    prefix_tree = tree_util.tree_structure(fusible.output_fusion_prefix)
+    try:
+      raw_groups = prefix_tree.flatten_up_to(raw_out)
+    except ValueError as e:
+      raise TypeError(
+          f"Fusible `out_type` mismatch: output structure {raw_out} does not "
+          f"match `output_fusion_prefix` {fusible.output_fusion_prefix}."
+      ) from e
+    for of, raw_group, expected_group in zip(
+        prefix_tree.flatten_up_to(output_fusions),
+        raw_groups,
+        prefix_tree.flatten_up_to(fusible.out_aval),
+        strict=True,
+    ):
+      if of is None and tree_util.tree_structure(
+          raw_group
+      ) != tree_util.tree_structure(expected_group):
+        raise TypeError(
+            f"Fusible `out_type` mismatch: declared {fusible.out_aval}, got "
+            f"{tree_util.tree_map(jax_core.typeof, raw_out)}."
+        )
+    if len(flat_out) != len(output_permutation):
+      raise TypeError(
+          "Fusible `out_type` mismatch: expected "
+          f"{len(output_permutation)} output leaves, got {len(flat_out)}."
+      )
+    dep_outs = [flat_out[i] for i in output_permutation]
+    for expected_var, out in zip(dep_outvars, dep_outs, strict=True):
+      actual_aval = jax_core.typeof(out)
+      if not jax_core.typematch(expected_var.aval, actual_aval):
+        raise TypeError(
+            f"Fusible `out_type` mismatch: expected {expected_var.aval}, got "
+            f"{actual_aval}."
+        )
+  else:
+    dep_outs = [flat_out[i] for i in output_permutation]
+    assert len(dep_outs) == len(dep_outvars), (len(dep_outs), len(dep_outvars))
+  return util.merge_lists(uses_fusible, _eval_indep(), dep_outs)

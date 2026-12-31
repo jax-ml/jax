@@ -15,6 +15,7 @@
 
 import gc
 import threading
+from typing import Any
 
 from absl.testing import absltest
 
@@ -50,7 +51,7 @@ class ConfigTest(absltest.TestCase):
     self.assertEqual(c.get_global(), 4)
     self.assertEqual(c.get_local(), 3)
 
-    c.set_local(config.unset)
+    c.set_local(config.unset)  # pyrefly: ignore[bad-argument-type]
     self.assertEqual(c.value, 4)
     self.assertEqual(c.get_global(), 4)
     self.assertEqual(c.get_local(), config.unset)
@@ -95,6 +96,14 @@ class ConfigTest(absltest.TestCase):
       t.start()
     for t in threads:
       t.join()
+
+  def testUninitializedClear(self):
+    obj = config.Config.__new__(config.Config)
+    cycle: list[Any] = [obj]
+    cycle.append(cycle)
+    del obj, cycle
+    gc.collect()
+    self.assertEqual(test_race_config.value, 1)
 
 
 if __name__ == "__main__":

@@ -34,24 +34,27 @@ from absl.testing import parameterized
 import jax
 from jax import export
 from jax import lax
+from jax import pallas as pl
 from jax import sharding
 from jax._src import config
 from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import test_util as jtu
+from jax._src.interpreters import partial_eval as pe
 from jax._src.lib.mlir import ir
 from jax._src.lib.mlir.dialects import arith as arith_dialect
 from jax._src.lib.mlir.dialects import gpu as gpu_dialect
 from jax._src.lib.mlir.dialects import memref as memref_dialect
+from jax._src.pallas import core as pl_core
 from jax._src.pallas.mosaic.error_handling import VerificationError
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import lowering as mgpu_lowering
 from jax._src.pallas.mosaic_gpu import pipeline as mgpu_pipeline
 from jax._src.state import types as state_types
-from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
-from jax.experimental.pallas import mosaic_gpu as _plgpu
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as _plgpu
 import numpy as np
 
 try:
@@ -419,7 +422,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     if approx_math:
       with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as out:
         y = jax.block_until_ready(kernel(x))
-      self.assertIn("sqrt.approx.f32", out())
+      self.assertIn("sqrt.approx.ftz.f32", out())
     else:
       y = kernel(x)
     np.testing.assert_allclose(y, lax.sqrt(x), rtol=1e-5)
@@ -578,26 +581,28 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jnp.arange(math.prod(shape1)).astype(jnp.float32)
     np.testing.assert_array_equal(kernel(x), x.reshape(shape2))
 
-  def test_store_to_gmem_requires_unoptimized_transfer(self):
+  @parameterized.parameters(jnp.float32, jnp.bfloat16)
+  def test_optimized_store_to_gmem(self, dtype):
     shape = (128, 128)
-    x = jnp.arange(math.prod(shape), dtype=jnp.float32).reshape(shape)
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
 
     def run_kernel(optimized):
-      @self.kernel(out_type=jax.ShapeDtypeStruct(shape, jnp.float32))
+
+      @self.kernel(out_type=jax.ShapeDtypeStruct(shape, dtype))
       def kernel(x_ref, out_ref):
         x = plgpu.load(x_ref, layout=plgpu.Layout.WGMMA, optimized=False)
         plgpu.store(out_ref, x + 1, optimized=optimized)
 
       return kernel(x)
 
-    # At the time of writing, optimized transfers are only supported for SMEM,
-    # so they can never be emitted for GMEM references.
-    with self.assertRaisesRegex(
-        Exception, "Only optimized transfers to SMEM supported"
-    ):
-      run_kernel(optimized=True)
-
-    np.testing.assert_array_equal(run_kernel(optimized=False), x + 1)
+    if dtype == jnp.float32:
+      np.testing.assert_array_equal(run_kernel(optimized=True), x + 1)
+    else:
+      # Storing WGMMA bf16 (16B/row) to GMEM touches partial 32B sectors and
+      # cannot use an optimized store transfer.
+      with self.assertRaisesRegex(Exception, "GMEM transfer does not access"):
+        run_kernel(optimized=True)
+      np.testing.assert_array_equal(run_kernel(optimized=False), x + 1)
 
   def test_reshape_tiled(self):
     shape1, shape2 = (6 * 64, 8), (2, 3, 64, 8)
@@ -655,6 +660,20 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     x = jnp.arange(math.prod(shape1), dtype=dtype).reshape(shape1)
     np.testing.assert_array_equal(kernel(x), x[1].reshape(shape2))
+
+  @parameterized.parameters((128,), (256,), (384,))
+  def test_store_splat_smem(self, dim):
+    shape = (dim,)
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct((shape), jnp.int32),
+        scratch_shapes=[plgpu.SMEM(shape, jnp.int32)],
+    )
+    def kernel(out_ref, smem_ref):
+      smem_ref[...] = jnp.zeros(shape, jnp.int32)
+      out_ref[...] = smem_ref[...]
+
+    np.testing.assert_array_equal(kernel(), jnp.zeros(shape, jnp.int32))
 
   def test_reshape_splat(self):
     shape = (1, 1, 1)
@@ -971,6 +990,85 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       write(o_ref, jnp.array(42.0, dtype=jnp.float32))
     np.testing.assert_array_equal(kernel(), 42.0)
 
+  def test_inline_mgpu_reads_array_input(self):
+    x = jnp.arange(8, dtype=jnp.int32) + 10
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct((), jnp.int32))
+    def kernel(x_ref, o_ref):
+      @plgpu.inline_mgpu(
+          arg_types=(plgpu.RefType(write=False),),
+          return_type=plgpu.ShapeDtypeStruct(
+              (), jnp.int32, layout=plgpu.Layout.WG_SPLAT
+          ),
+      )
+      def load_first(ctx, ref):
+        del ctx
+        val = memref_dialect.load(ref, [mgpu.c(0, ir.IndexType.get())])
+        return mgpu.FragmentedArray.splat(
+            val, shape=(), layout=mgpu.WGSplatFragLayout(), is_signed=True
+        )
+
+      @plgpu.inline_mgpu(
+          arg_types=(plgpu.RefType(read=False), plgpu.Layout.WG_SPLAT),
+      )
+      def store_scalar(ctx, ref, value):
+        del ctx
+        memref_dialect.store(value.registers.item(), ref, [])
+
+      store_scalar(o_ref, load_first(x_ref) + 1)
+
+    np.testing.assert_array_equal(kernel(x), 11)
+
+  @parameterized.parameters(
+      (plgpu.RefType(), {state_types.ReadEffect, state_types.WriteEffect}),
+      (
+          plgpu.RefType(read=True),
+          {state_types.ReadEffect, state_types.WriteEffect},
+      ),
+      (
+          plgpu.RefType(write=True),
+          {state_types.ReadEffect, state_types.WriteEffect},
+      ),
+      (
+          plgpu.RefType(read=True, write=True),
+          {state_types.ReadEffect, state_types.WriteEffect},
+      ),
+      (plgpu.RefType(write=False), {state_types.ReadEffect}),
+      (plgpu.RefType(read=True, write=False), {state_types.ReadEffect}),
+      (plgpu.RefType(read=False), {state_types.WriteEffect}),
+      (plgpu.RefType(read=False, write=True), {state_types.WriteEffect}),
+  )
+  def test_inline_mgpu_ref_type_effects(self, ref_ty, expected_effect_types):
+    x = jnp.arange(8, dtype=jnp.int32)
+
+    @self.kernel
+    def noop_kernel(x_ref):
+      @plgpu.inline_mgpu(arg_types=(ref_ty,))
+      def noop(ctx, ref):
+        del ctx, ref
+
+      noop(x_ref)
+
+    jaxpr = jax.make_jaxpr(noop_kernel)(jax.new_ref(x))
+    (invar,) = jaxpr.jaxpr.invars
+    self.assertEqual(
+        jaxpr.effects, {eff_cls(invar) for eff_cls in expected_effect_types}
+    )
+    if ref_ty.write:
+      with self.assertRaisesRegex(
+          ValueError,
+          r"writes to input refs\[0\] .* which was passed as an array",
+      ):
+        noop_kernel(x)
+    else:
+      noop_kernel(x)
+
+  def test_inline_mgpu_ref_type_rejects_no_effects(self):
+    with self.assertRaisesRegex(
+        ValueError, "At least one of `read` or `write` must be True"
+    ):
+      plgpu.RefType(read=False, write=False)
+
   def test_sync_copy(self):
     shape = (128, 128)
     transforms = self.default_transforms(dtype=jnp.float32)
@@ -1047,6 +1145,76 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     x = jnp.arange(256).astype(jnp.float32)
     np.testing.assert_array_equal(kernel(x), x + 1.0)
+
+  @parameterized.product(
+      slice_and_shape=[
+          ((slice(None), slice(256 * 1, 256 * 2)), (64, 1024)),
+          ((slice(128 * 1, 128 * 2), slice(None)), (256, 128)),
+      ],
+      dtype=[jnp.float4_e2m1fn, jnp.uint2],
+  )
+  def test_copy_smem_to_gmem_untiled_slice_subbyte(
+      self, slice_and_shape, dtype
+  ):
+    gmem_slice, gmem_shape = slice_and_shape
+    smem_shape = np.empty(gmem_shape)[gmem_slice].shape
+
+    @plgpu.inline_mgpu(arg_types=(plgpu.RefType(()),))
+    def assert_untransformed(ctx, ref):
+      del ctx, ref
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(gmem_shape, dtype),
+        scratch_types=[plgpu.SMEM(smem_shape, dtype)],
+    )
+    def kernel(x_ref, o_ref_gmem, smem_ref):
+      assert_untransformed(smem_ref)
+      smem_ref[...] = x_ref[...]
+      plgpu.commit_smem()
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref_gmem.at[gmem_slice])
+      plgpu.wait_smem_to_gmem(0)
+
+    key = jax.random.key(0)
+    if jnp.issubdtype(dtype, jnp.integer):
+      x = jax.random.randint(key, smem_shape, 0, 4, dtype=dtype)
+    else:
+      finfo = dtypes.finfo(dtype)
+      x = jax.random.uniform(
+          key, smem_shape, minval=finfo.min, maxval=finfo.max
+      ).astype(dtype)
+    out = kernel(x)
+    np.testing.assert_array_equal(out[gmem_slice], x)
+
+  def test_copy_smem_to_gmem_untiled_subbyte_raises_on_unaligned_slice(self):
+    smem_cols = 256
+    gmem_cols = 1024
+
+    shape, dtype = (64, smem_cols), jnp.float4_e2m1fn
+    col_slice = slice(129, 129 + smem_cols)
+
+    @plgpu.inline_mgpu(arg_types=(plgpu.RefType(()),))
+    def assert_untransformed(ctx, ref):
+      del ctx, ref
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((64, gmem_cols), dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype)],
+    )
+    def kernel(x_ref, o_ref_gmem, smem_ref):
+      assert_untransformed(smem_ref)
+      smem_ref[...] = x_ref[...]
+      plgpu.commit_smem()
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref_gmem.at[:, col_slice])
+      plgpu.wait_smem_to_gmem(0)
+
+    key = jax.random.key(0)
+    x = jax.random.uniform(key, shape, minval=-6, maxval=6).astype(dtype)
+    with self.assertRaisesRegex(
+        ValueError,
+        "Sub-byte async copies for 4-bit types require the minor-most slice base"
+        r" index to be statically known to be divisible by 2\.",
+    ):
+      kernel(x)
 
   @parameterized.parameters(jnp.bfloat16, jnp.float16, jnp.float32)
   def test_copy_smem_to_gmem_reduction(self, dtype):
@@ -1349,6 +1517,225 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     ):
       jax.jit(kernel).lower()
 
+  @parameterized.product(
+      num_spatial=[1, 2, 3],
+      tiled=[False, True],
+      swizzle=[None, 32, 64, 128],
+      dynamic=[False, True],
+  )
+  def test_copy_gmem_to_smem_im2col(
+      self, num_spatial, tiled, swizzle, dynamic
+  ):
+    dtype = jnp.int16
+    num_rows = 32 if tiled else 28
+    num_channels = 48 if swizzle is None else (8 * swizzle) // 16
+    batch_size = 6
+    spatial_sizes = (3, 4, 8)[-num_spatial:]
+    window_shape = tuple(d + 2 for d in range(num_spatial))
+    padding = tuple((d + 1, d) for d in range(num_spatial))
+    src_shape = (batch_size, *spatial_sizes, 2 * num_channels)
+    first_channel = num_channels
+    filter_offsets = tuple(k - 1 for k in window_shape)
+    spatial_out = tuple(
+        s + pad_lo + pad_hi - k + 1
+        for s, k, (pad_lo, pad_hi) in zip(spatial_sizes, window_shape, padding)
+    )
+    row_base = math.prod(spatial_out) // 2
+    dst_shape = (num_rows, num_channels)
+
+    smem_transforms = ()
+    if tiled:
+      smem_transforms += (plgpu.TilingTransform((8, num_channels)),)
+    if swizzle is not None:
+      smem_transforms += (plgpu.SwizzleTransform(swizzle),)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(dst_shape, dtype),
+        scratch_types=[
+            plgpu.SMEM(dst_shape, dtype, transforms=smem_transforms),
+            plgpu.Barrier(),
+        ],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      x_im2col = plgpu.im2col_ref(
+          x_ref_gmem, window_shape=window_shape, padding=padding
+      )
+      zero = jax.lax.axis_index("g") if dynamic else 0
+      r = row_base + zero
+      c = first_channel + zero
+      offsets = tuple(o + zero for o in filter_offsets)
+      plgpu.copy_gmem_to_smem(
+          x_im2col.at[pl.ds(r, num_rows), *offsets, pl.ds(c, num_channels)],
+          scratch_ref,
+          barrier_ref,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(scratch_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jnp.arange(math.prod(src_shape), dtype=dtype).reshape(src_shape)
+    y = kernel(x)
+    x_padded = np.pad(x, ((0, 0), *padding, (0, 0)))
+    spatial_slices = tuple(
+        slice(o, o + s_out) for o, s_out in zip(filter_offsets, spatial_out)
+    )
+    channels = slice(first_channel, first_channel + num_channels)
+    expected = x_padded[(slice(None), *spatial_slices, channels)].reshape(
+        -1, num_channels
+    )[row_base : row_base + num_rows]
+    np.testing.assert_array_equal(y, expected)
+
+  def test_copy_gmem_to_smem_im2col_out_of_bounds(self):
+    dtype = jnp.int16
+    src_shape = (2, 6, 6, 16)
+    window_shape = (3, 3)
+    filter_offsets = (1, 2)
+    row_base, first_channel = 16, 8
+    num_rows, num_channels = 32, 16
+    dst_shape = (num_rows, num_channels)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct(dst_shape, dtype),
+        scratch_types=[plgpu.SMEM(dst_shape, dtype), plgpu.Barrier()],
+        grid=(1,),
+        grid_names=("g",),
+    )
+    def kernel(x_ref_gmem, o_ref, scratch_ref, barrier_ref):
+      x_im2col = plgpu.im2col_ref(x_ref_gmem, window_shape=window_shape)
+      # Slices running past the end of the view need a dynamic start.
+      zero = jax.lax.axis_index("g")
+      plgpu.copy_gmem_to_smem(
+          x_im2col.at[
+              pl.ds(row_base + zero, num_rows),
+              *filter_offsets,
+              pl.ds(first_channel + zero, num_channels),
+          ],
+          scratch_ref,
+          barrier_ref,
+      )
+      plgpu.barrier_wait(barrier_ref)
+      plgpu.copy_smem_to_gmem(scratch_ref, o_ref)
+      plgpu.wait_smem_to_gmem(0)
+
+    x = jnp.arange(math.prod(src_shape), dtype=dtype).reshape(src_shape)
+    y = kernel(x)
+    spatial_slices = tuple(
+        slice(o, o + s - k + 1)
+        for o, s, k in zip(filter_offsets, src_shape[1:-1], window_shape)
+    )
+    windows = x[(slice(None), *spatial_slices)].reshape(-1, src_shape[-1])
+    expected = np.pad(windows, ((0, num_rows), (0, num_channels)))[
+        row_base : row_base + num_rows,
+        first_channel : first_channel + num_channels,
+    ]
+    np.testing.assert_array_equal(y, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="multiple_column_tiles",
+          index=lambda x: x.at[:, 0, 0],
+          dst_shape=(32, 16),
+          smem_transforms=(plgpu.TilingTransform((8, 8)),),
+          error_type=NotImplementedError,
+          error="single column tile",
+      ),
+      dict(
+          testcase_name="no_indexing",
+          index=lambda x: x,
+          dst_shape=(32, 16),
+          error_type=ValueError,
+          error="must be indexed",
+      ),
+      dict(
+          testcase_name="window_slice",
+          index=lambda x: x.at[:, :1, 0],
+          dst_shape=(32, 16),
+          error_type=ValueError,
+          error="scalar filter offsets",
+      ),
+      dict(
+          testcase_name="strided_rows",
+          index=lambda x: x.at[:16:2, 0, 0],
+          dst_shape=(8, 16),
+          error_type=ValueError,
+          error="unit-stride row slice",
+      ),
+      dict(
+          testcase_name="reshape",
+          index=lambda x: x.at[:, 0, 0].reshape(16, 32),
+          dst_shape=(16, 32),
+          error_type=NotImplementedError,
+          error="Only indexing is supported",
+      ),
+  )
+  def test_copy_gmem_to_smem_im2col_unsupported(
+      self, index, dst_shape, error_type, error, smem_transforms=()
+  ):
+    if self.is_wg_semantics() and smem_transforms:
+      error_type = ValueError
+      error = "Failed to infer a possible set of layouts"
+    dtype = jnp.int16
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((2, 6, 6, 16), dtype),
+        scratch_types=[
+            plgpu.SMEM(dst_shape, dtype, transforms=smem_transforms),
+            plgpu.Barrier(),
+        ],
+    )
+    def kernel(o_ref, scratch_ref, barrier_ref):
+      o_im2col = plgpu.im2col_ref(o_ref, window_shape=(3, 3))
+      plgpu.copy_gmem_to_smem(index(o_im2col), scratch_ref, barrier_ref)
+
+    with self.assertRaisesRegex(error_type, error):
+      jax.jit(kernel).lower()
+
+  @parameterized.named_parameters(
+      ("wrong_rank", (3,), None, "requires a rank-3 .* reference"),
+      ("too_many_dims", (3, 3, 3, 3), None, "1, 2, or 3 spatial dimensions"),
+      ("padding_length", (3, 3), ((1, 1),), "Expected 2 .* pairs in padding"),
+      (
+          "negative_padding",
+          (3, 3),
+          ((0, 0), (-1, 0)),
+          r"padding\[1\] must be non-negative",
+      ),
+      (
+          "window_too_large",
+          (257, 3),
+          None,
+          r"window_shape\[0\] must be in \[1, 256\]",
+      ),
+      (
+          "pad_lo_too_large",
+          (3, 3),
+          ((129, 0), (0, 0)),
+          r"padding\[0\]\[0\] must be at most 128",
+      ),
+      (
+          "pad_hi_too_large",
+          (3, 3),
+          ((0, 0), (0, 130)),
+          r"padding\[1\]\[1\] must be in \[0, 129\]",
+      ),
+      (
+          "pad_hi_too_small",
+          (20, 3, 3),
+          None,
+          r"padding\[0\]\[1\] must be in \[3, 34\]",
+      ),
+      ("empty_output", (8, 3), None, "non-positive output size"),
+  )
+  def test_im2col_ref_invalid_args(self, window_shape, padding, error):
+    @self.kernel(out_type=jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16))
+    def kernel(o_ref):
+      plgpu.im2col_ref(o_ref, window_shape=window_shape, padding=padding)
+
+    with self.assertRaisesRegex(ValueError, error):
+      jax.jit(kernel).lower()
+
   def test_copy_gmem_to_smem_raises_on_mismatched_shapes_partitioned(self):
     dtype = jnp.bfloat16
 
@@ -1489,42 +1876,63 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     ):
       jax.eval_shape(kernel)
 
-  def test_copy_gmem_to_smem_predicate(self):
+  @parameterized.parameters(False, True)
+  def test_copy_gmem_to_smem_predicate(self, warp_level):
     @self.kernel(
-      out_type=jax.ShapeDtypeStruct([256], jnp.float32),
-      scratch_types=[
-          plgpu.SMEM([256], jnp.float32),
-          plgpu.Barrier(),
-      ],
-      grid=(2,),
-      grid_names=("block",),
+        out_type=(
+            jax.ShapeDtypeStruct([256], jnp.float32),
+            jax.ShapeDtypeStruct([2], jnp.int32),
+        ),
+        scratch_types=[
+            plgpu.SMEM([256], jnp.float32),
+            plgpu.Barrier(),
+        ],
+        grid=(2,),
+        grid_names=("block",),
     )
-    def kernel(x_ref, o_ref, scratch_ref, barrier_ref):
+    def kernel(x_ref, o_ref, completed_ref, scratch_ref, barrier_ref):
       scratch_ref[...] = jnp.zeros([256], dtype=jnp.float32)
-      block_id = jax.lax.axis_index('block')
+      block_id = jax.lax.axis_index("block")
       idx = pl.ds(block_id * 128, 128)
-      plgpu.copy_gmem_to_smem(
-          x_ref.at[idx],
-          scratch_ref.at[idx],
-          barrier_ref,
-          predicate=block_id == 0,
+      if warp_level:
+        @plgpu.warp_map
+        def _(warp_id):
+          plgpu.copy_gmem_to_smem(
+              x_ref.at[idx],
+              scratch_ref.at[idx],
+              barrier_ref,
+              predicate=jnp.logical_and(block_id == 0, warp_id == 0),
+          )
+      else:
+        plgpu.copy_gmem_to_smem(
+            x_ref.at[idx],
+            scratch_ref.at[idx],
+            barrier_ref,
+            predicate=block_id == 0,
+        )
+      @pl.when(block_id == 0)
+      def _():
+        plgpu.barrier_wait(barrier_ref)
+      completed_ref[block_id] = plgpu.barrier_test(barrier_ref).astype(
+          jnp.int32
       )
-      plgpu.barrier_wait(barrier_ref)
       plgpu.commit_smem()
       plgpu.copy_smem_to_gmem(scratch_ref.at[idx], o_ref.at[idx])
       plgpu.wait_smem_to_gmem(0)
 
     x = jnp.arange(256).astype(jnp.float32)
-    output = kernel(x)
+    output, completed = kernel(x)
     np.testing.assert_array_equal(output[:128], x[:128])
     np.testing.assert_array_equal(output[128:], jnp.zeros((128,)))
+    np.testing.assert_array_equal(completed, jnp.zeros((2,), dtype=jnp.int32))
 
-  def test_collective_copy_gmem_to_smem(self):
+  @parameterized.parameters(jnp.float32, jnp.float4_e2m1fn)
+  def test_collective_copy_gmem_to_smem(self, dtype):
 
     @self.kernel(
-        out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32),
+        out_type=jax.ShapeDtypeStruct((2, 512), dtype),
         scratch_types=dict(
-            smem_ref=plgpu.SMEM((128,), jnp.float32),
+            smem_ref=plgpu.SMEM((512,), dtype),
             barrier_ref=plgpu.Barrier(),
         ),
         cluster=(2,),
@@ -1539,7 +1947,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       plgpu.copy_smem_to_gmem(smem_ref, y_ref.at[jax.lax.axis_index("cluster")])
       plgpu.wait_smem_to_gmem(0)
 
-    x = jnp.arange(128, dtype=jnp.float32)
+    x = jnp.arange(512, dtype=jnp.float32).astype(dtype)
     y = kernel(x)
     # Each block gets the same data and writes it out.
     np.testing.assert_array_equal(y, jnp.stack([x, x], axis=0))
@@ -1629,6 +2037,33 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         test_barrier()
 
     np.testing.assert_array_equal(kernel(), np.array([0, 0, 1, 0, 1]))
+
+  def test_barrier_arrive_and_wait(self):
+    @functools.partial(
+        self.kernel,
+        out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
+        scratch_types=[
+            plgpu.SMEM((128,), jnp.float32), plgpu.Barrier(num_arrivals=2)
+        ],
+        num_threads=2,
+        thread_name="threads",
+    )
+    def kernel(o_ref, smem_ref, barrier):
+      t_idx = lax.axis_index("threads")
+
+      @pl.when(t_idx == 0)
+      def _():
+        smem_ref[...] = jnp.full((128,), 42.0, dtype=jnp.float32)
+        plgpu.barrier_arrive(barrier)
+
+      @pl.when(t_idx == 1)
+      def _():
+        plgpu.barrier_arrive_and_wait(barrier)
+        o_ref[...] = smem_ref[...]
+
+    np.testing.assert_array_equal(
+        kernel(), np.full((128,), 42.0, dtype=jnp.float32)
+    )
 
   @parameterized.named_parameters(
       {
@@ -1887,14 +2322,16 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     np.testing.assert_array_equal(f(x), np.stack([x, x], axis=1))
 
   @parameterized.parameters(
-      ((), plgpu.Layout.TMA_INDICES),
-      ((), plgpu.Layout.TMA_INDICES_4),
-      ((plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)), plgpu.Layout.TMA_INDICES),
+      ((), plgpu.Layout.TMA_INDICES, jnp.int32),
+      ((), plgpu.Layout.TMA_INDICES_4, jnp.int32),
+      ((plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)), plgpu.Layout.TMA_INDICES, jnp.int32),
+      ((), plgpu.Layout.TMA_INDICES, jnp.float4_e2m1fn),
+      ((), plgpu.Layout.TMA_INDICES_4, jnp.float4_e2m1fn),
+      ((plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(32)), plgpu.Layout.TMA_INDICES, jnp.float4_e2m1fn),
   )
-  def test_copy_gmem_to_smem_gather(self, transforms, idxs_layout):
+  def test_copy_gmem_to_smem_gather(self, transforms, idxs_layout, dtype):
     if not jtu.is_cuda_compute_capability_at_least("10.0"):
       self.skipTest("Only works on a GPU with capability >= sm100")
-    dtype = jnp.int32
     out_shape = (64 if idxs_layout == plgpu.Layout.TMA_INDICES else 12, 128)
     shape = (128, 64 + out_shape[-1])
     @functools.partial(
@@ -1912,28 +2349,31 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       plgpu.copy_gmem_to_smem(x_ref_gmem.at[idxs, 64:], o_ref, barrier_ref)
       plgpu.barrier_wait(barrier_ref)
 
-    x = jnp.arange(math.prod(shape)).reshape(shape).astype(dtype)
+    x = (jnp.arange(math.prod(shape)) % 7).reshape(shape).astype(dtype)
     idx = jax.random.permutation(jax.random.key(1234), out_shape[0]).astype(jnp.uint32)
     np.testing.assert_array_equal(kernel(x, idx), x[idx, 64:])
 
   @parameterized.parameters(
-      ((), plgpu.Layout.TMA_INDICES),
-      ((), plgpu.Layout.TMA_INDICES_4),
-      ((plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)), plgpu.Layout.TMA_INDICES),
+      ((), plgpu.Layout.TMA_INDICES, jnp.int32),
+      ((), plgpu.Layout.TMA_INDICES_4, jnp.int32),
+      ((plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)), plgpu.Layout.TMA_INDICES, jnp.int32),
+      ((), plgpu.Layout.TMA_INDICES, jnp.float4_e2m1fn),
+      ((), plgpu.Layout.TMA_INDICES_4, jnp.float4_e2m1fn),
+      ((plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(32)), plgpu.Layout.TMA_INDICES, jnp.float4_e2m1fn),
   )
-  def test_copy_smem_to_gmem_scatter(self, transforms, idxs_layout):
+  def test_copy_smem_to_gmem_scatter(self, transforms, idxs_layout, dtype):
     self.skip_unless_tcgen05()
     # Make sure we can infer the layout in WG
     indices_layout = tokens_layout = None
     if self.LOWERING_SEMANTICS == plgpu.LoweringSemantics.Lane:
       indices_layout = idxs_layout
       tokens_layout = plgpu.Layout.WGMMA if idxs_layout == plgpu.Layout.TMA_INDICES else None
-    dtype = jnp.int32
     num_indices = 64 if idxs_layout == plgpu.Layout.TMA_INDICES else 12
-    shape = (num_indices, 128)
+    smem_shape = (num_indices, 128)
+    gmem_shape = (num_indices, 64 + 128)
     @self.kernel(
-        out_type=jax.ShapeDtypeStruct(shape, dtype),
-        scratch_types=[plgpu.SMEM(shape, dtype, transforms=transforms)],
+        out_type=jax.ShapeDtypeStruct(gmem_shape, dtype),
+        scratch_types=[plgpu.SMEM(smem_shape, dtype, transforms=transforms)],
     )
     def kernel(tokens_ref, perm_ref, o_ref, smem_ref):
       plgpu.store(
@@ -1943,14 +2383,14 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       )
       plgpu.commit_smem()
       idxs = plgpu.load(perm_ref, layout=indices_layout, optimized=False)
-      plgpu.copy_smem_to_gmem(smem_ref, o_ref.at[idxs, :])
+      plgpu.copy_smem_to_gmem(smem_ref, o_ref.at[idxs, 64:])
       plgpu.wait_smem_to_gmem(0)
 
     key = jax.random.key(0)
-    tokens = jax.random.randint(key, shape, 0, 100, dtype=dtype)
-    perm = jax.random.permutation(key, shape[0]).astype(jnp.uint32)
+    tokens = jax.random.randint(key, smem_shape, 0, 7, dtype=jnp.int32).astype(dtype)
+    perm = jax.random.permutation(key, smem_shape[0]).astype(jnp.uint32)
     expected = jnp.zeros_like(tokens).at[perm].set(tokens)
-    np.testing.assert_array_equal(kernel(tokens, perm), expected)
+    np.testing.assert_array_equal(kernel(tokens, perm)[:, 64:], expected)
 
   @parameterized.product(
       src_transposed=(False, True), shape=((128, 128), (1, 128, 128))
@@ -2341,6 +2781,123 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jax.random.normal(jax.random.key(10), shape).astype(dtype)
     np.testing.assert_array_equal(kernel(x), x)
 
+  @parameterized.product(
+      op_name=["add", "radd", "sub", "rsub", "mul", "rmul"],
+      dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+      vec_size=[2, 4, 8],
+  )
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_low_precision_alu_fp8(self, op_name, dtype, vec_size):
+    op = {
+        "add": operator.add,
+        "radd": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) + x,
+        "sub": operator.sub,
+        "rsub": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) - x,
+        "mul": operator.mul,
+        "rmul": lambda x, y: jnp.asarray(2.0, dtype=x.dtype) * x,
+    }[op_name]
+    shape = (128 * vec_size,)
+    ty = jax.ShapeDtypeStruct(shape, dtype)
+
+    @self.kernel(out_type=ty)
+    def kernel(x_ref, y_ref, o_ref):
+      o_ref[...] = op(x_ref[...], y_ref[...])
+
+    if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "Packed FP8 ALU instructions are only supported on sm_100a and"
+          " sm_103a",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    if vec_size < 4:
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          f"Instruction .* is not supported for vector<{vec_size}x",
+      ):
+        jax.jit(kernel).lower(ty, ty)
+      return
+    assert mosaic_gpu_lib is not None
+    if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+      self.skipTest("Packed low-precision ALU instructions require PTX ISA 9.4+")
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    x = jax.lax.bitcast_convert_type(
+        jax.random.randint(k0, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+    y = jax.lax.bitcast_convert_type(
+        jax.random.randint(k1, shape, 0, 256, dtype=jnp.uint8), dtype
+    )
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      out = jax.block_until_ready(kernel(x, y))
+    ptx_op = op_name.removeprefix("r")
+    ptx_ty = "e4m3x4" if dtype == jnp.float8_e4m3fn else "e5m2x4"
+    expected_instr = f"{ptx_op}.{ptx_ty}.{ptx_ty}" + (
+        f".{ptx_ty}" if ptx_op == "mul" else ""
+    )
+    self.assertEqual(ptx().count(expected_instr), vec_size // 4)
+    np.testing.assert_array_equal(
+        out.astype(jnp.float32), op(x, y).astype(jnp.float32)
+    )
+
+  @parameterized.parameters(
+      (jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.float8_e4m3fn),
+      (jnp.float4_e2m1fn, jnp.float8_e8m0fnu, jnp.float8_e5m2),
+      (jnp.float4_e2m1fn, 8.0, jnp.float8_e4m3fn),
+      (jnp.float8_e8m0fnu, -2.0, jnp.float8_e4m3fn),
+      (jnp.float32, 2.0, jnp.float32),
+  )
+  def test_mul_out_dtype(self, lhs_dtype, rhs_or_dtype, out_dtype):
+    shape = (128 * 8,)
+    is_scalar = isinstance(rhs_or_dtype, (int, float))
+    lhs_ty = jax.ShapeDtypeStruct(shape, lhs_dtype)
+    out_ty = jax.ShapeDtypeStruct(shape, out_dtype)
+
+    if is_scalar:
+      @self.kernel(out_type=out_ty)
+      def kernel(a_ref, o_ref):
+        o_ref[...] = jax.lax.mul(a_ref[...], rhs_or_dtype, out_dtype=out_dtype)
+      in_tys = (lhs_ty,)
+    else:
+      @self.kernel(out_type=out_ty)
+      def kernel(a_ref, b_ref, o_ref):
+        o_ref[...] = jax.lax.mul(a_ref[...], b_ref[...], out_dtype=out_dtype)
+      in_tys = (lhs_ty, jax.ShapeDtypeStruct(shape, rhs_or_dtype))
+
+    if lhs_dtype != out_dtype:
+      if not any(map(jtu.is_cuda_compute_capability_equal, ("10.0", "10.3"))):
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "Packed FP8 ALU instructions are only supported on sm_100a and"
+            " sm_103a",
+        ):
+          jax.jit(kernel).lower(*in_tys)
+        return
+      assert mosaic_gpu_lib is not None
+      if mosaic_gpu_lib._mosaic_gpu_ext._get_ptxas_isa_version() < 94:
+        self.skipTest(
+            "Packed low-precision ALU instructions require PTX ISA 9.4+"
+        )
+
+    k0, k1 = jax.random.split(jax.random.key(0))
+    lo_a = 0.5 if lhs_dtype == jnp.float8_e8m0fnu else -6.0
+    a = jax.random.uniform(k0, shape, minval=lo_a, maxval=6.0).astype(lhs_dtype)
+    if is_scalar:
+      out = jax.block_until_ready(kernel(a))
+      rhs = rhs_or_dtype
+    else:
+      lo_b = 0.5 if rhs_or_dtype == jnp.float8_e8m0fnu else -6.0
+      b = jax.random.uniform(
+          k1, shape, minval=lo_b, maxval=6.0
+      ).astype(rhs_or_dtype)
+      out = jax.block_until_ready(kernel(a, b))
+      rhs = b.astype(jnp.float32)
+
+    expected = (a.astype(jnp.float32) * rhs).astype(out_dtype)
+    np.testing.assert_array_equal(out, expected)
+
   @parameterized.parameters(
           (plgpu.TilingTransform((1, 32)), plgpu.SwizzleTransform(128)),
           (plgpu.TilingTransform((8, 32)), plgpu.SwizzleTransform(128)),
@@ -2383,6 +2940,8 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         ],
     )
     def kernel(x_ref, o_ref, scratch_ref, barrier_ref):
+      self.assertNotIsInstance(scratch_ref, state_types.TransformedRef)
+      self.assertEqual(scratch_ref.shape, shape)
       plgpu.copy_gmem_to_smem(x_ref, scratch_ref, barrier_ref)
       plgpu.barrier_wait(barrier_ref)
       if transposed:
@@ -2397,6 +2956,30 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
     np.testing.assert_array_equal(kernel(x), x * 2)
+
+  @parameterized.parameters(False, True)
+  def test_get_swap_with_swizzle_transform_invalid_slice(self, is_store):
+    dtype = jnp.bfloat16
+    swizzle = 128
+    swizzle_elems = swizzle // jnp.dtype(dtype).itemsize
+    shape = (swizzle_elems, swizzle_elems)
+    transforms = (plgpu.SwizzleTransform(swizzle),)
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((), dtype),
+        scratch_types=[plgpu.SMEM(shape, dtype, transforms=transforms)],
+    )
+    def kernel(o_ref, scratch_ref):
+      del o_ref
+      if is_store:
+        scratch_ref[:, : swizzle_elems // 2] = jnp.zeros(
+            (swizzle_elems, swizzle_elems // 2), dtype
+        )
+      else:
+        _ = scratch_ref[:, : swizzle_elems // 2]
+
+    with self.assertRaisesRegex(ValueError, "Swizzled dims cannot be sliced"):
+      jax.jit(kernel).lower()
 
   def test_swap_scalar_constant(self):
 
@@ -2732,19 +3315,89 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jnp.arange(256, dtype=jnp.int32)
     np.testing.assert_array_equal(kernel(x), x + 2 + 3)
 
-  @parameterized.product(unroll=[1, 2, 4])
-  def test_fori_loop_array_unrolled(self, unroll):
+  @parameterized.parameters(
+      (0, 1),
+      (0, 0),
+      (1, 1),
+      (4, 1),
+      (4, 2),
+      (4, 4),
+      (5, 2),
+      (5, 3),
+      (5, 8),
+      (5, 0),
+      (8, 3),
+      (7, True),
+      (7, False),
+  )
+  def test_fori_loop_array_unrolled(self, length, unroll):
+    lower = 2
+
     @functools.partial(
         self.pallas_call, out_shape=jax.ShapeDtypeStruct([256], jnp.int32)
     )
     def kernel(x_ref, o_ref):
-      # Equivalent to x_ref[...] + 2 + 3 + 4 + 5.
       o_ref[...] = lax.fori_loop(
-          2, 6, lambda i, x: x + i, x_ref[...], unroll=unroll
+          lower,
+          lower + length,
+          lambda i, x: x * 2 + i,
+          x_ref[...],
+          unroll=unroll,
       )
 
     x = jnp.arange(256, dtype=jnp.int32)
-    np.testing.assert_array_equal(kernel(x), x + 2 + 3 + 4 + 5)
+    expected = x
+    for i in range(lower, lower + length):
+      expected = expected * 2 + i
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @parameterized.parameters(
+      (0, 2),
+      (1, 1),
+      (3, 5),
+      (8, 3),
+      (5, 0),
+      (5, True),
+      (5, False),
+  )
+  def test_scan_unrolled(self, length, unroll):
+    @functools.partial(
+        self.pallas_call, out_shape=jax.ShapeDtypeStruct([256], jnp.int32)
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...], _ = lax.scan(
+          lambda x, _: (x * 2 + 1, None),
+          x_ref[...],
+          length=length,
+          unroll=unroll,
+      )
+
+    x = jnp.arange(256, dtype=jnp.int32)
+    expected = x
+    for _ in range(length):
+      expected = expected * 2 + 1
+    np.testing.assert_array_equal(kernel(x), expected)
+
+  @parameterized.parameters(2, 3, 8)
+  def test_fori_loop_indexed_store_unrolled(self, unroll):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct([8, 128], jnp.int32),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = jnp.zeros(o_ref.shape, dtype=jnp.int32)
+
+      def body(idx, _):
+        o_ref[idx] = x_ref[idx] + idx
+        return ()
+
+      lax.fori_loop(2, 7, body, (), unroll=unroll)
+
+    x = jnp.arange(8 * 128, dtype=jnp.int32).reshape(8, 128)
+    expected = jnp.zeros_like(x)
+    for idx in range(2, 7):
+      expected = expected.at[idx].set(x[idx] + idx)
+    np.testing.assert_array_equal(kernel(x), expected)
 
   @parameterized.product(force_while=[False, True])
   def test_fori_loop_scalar(self, force_while):
@@ -2760,20 +3413,75 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     np.testing.assert_array_equal(kernel(), jnp.full([256], 5, jnp.int32))
 
-  def test_fori_loop_dynamic_bounds(self):
+  @parameterized.parameters(
+      (2, 4),
+      (4, 4),
+      (5, 2),
+      (-5, -2),
+      (-2, 3),
+      (2**31 - 4, 2**31 - 1),
+  )
+  def test_fori_loop_dynamic_bounds(self, lb, ub):
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct([256], jnp.int32),
-        grid=(1,)
+        grid=(1,),
     )
     def kernel(o_ref):
       zero = pl.program_id(0)
-      # Equivalent to 2 + 3.
-      o_ref[...] = jax.lax.broadcast(
-          jax.lax.fori_loop(2 + zero, 4 + zero, lambda i, x: x + i, 0), o_ref.shape
+      res = jax.lax.fori_loop(
+          jnp.int32(lb) + zero,
+          jnp.int32(ub) + zero,
+          lambda i, x: x ^ i,
+          jnp.int32(42),
       )
+      o_ref[...] = jax.lax.broadcast(res, o_ref.shape)
 
-    np.testing.assert_array_equal(kernel(), jnp.full([256], 5, dtype=jnp.int32))
+    expected = np.int32(42)
+    for i in range(lb, ub):
+      expected = np.bitwise_xor(expected, np.int32(i))
+    np.testing.assert_array_equal(
+        kernel(), jnp.full([256], expected, dtype=jnp.int32)
+    )
+
+  @parameterized.parameters(
+      (jnp.iinfo(jnp.int32).max - 4, False, 4, 1),
+      (jnp.iinfo(jnp.int32).max - 4, False, 5, 2),
+      (jnp.iinfo(jnp.int32).max - 3, False, 4, 1),
+      (jnp.iinfo(jnp.int32).max - 1, False, 5, 2),
+      (jnp.iinfo(jnp.int32).max - 1, True, 5, 2),
+  )
+  def test_scan_wrapping_counter(
+      self, start_offset, dynamic_start, length, unroll
+  ):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct([256], jnp.int32),
+        grid=(1,),
+    )
+    def kernel(o_ref):
+      start = jnp.int32(start_offset)
+      if dynamic_start:
+        start = start + pl.program_id(0)
+
+      def body(carry, _):
+        i, acc = carry
+        return (i + jnp.int32(1), acc ^ i), None
+
+      (_, res), _ = lax.scan(
+          body, (start, jnp.int32(42)), length=length, unroll=unroll
+      )
+      o_ref[...] = jax.lax.broadcast(res, o_ref.shape)
+
+    expected = np.int32(42)
+    with np.errstate(over="ignore"):
+      i_val = np.int32(start_offset)
+      for _ in range(length):
+        expected = np.bitwise_xor(expected, i_val)
+        i_val = np.int32(i_val + np.int32(1))
+    np.testing.assert_array_equal(
+        kernel(), jnp.full([256], expected, dtype=jnp.int32)
+    )
 
   @parameterized.product(force_while=[False, True])
   def test_fori_loop_tuple(self, force_while):
@@ -3196,6 +3904,22 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     x = jax.lax.iota(jnp.float32, 128)
     np.testing.assert_array_equal(kernel(x), x)
 
+  @parameterized.parameters(jnp.bfloat16, jnp.int16, jnp.float8_e4m3fn)
+  def test_optimization_barrier_sub_32_bit(self, dtype):
+    # Large enough for several vector registers per thread, each holding
+    # several 32-bit words.
+    shape = (8, 256)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct(shape, dtype),
+    )
+    def kernel(x_ref, o_ref):
+      o_ref[...] = lax.optimization_barrier(x_ref[...])
+
+    x = (jnp.arange(math.prod(shape)) % 100).astype(dtype).reshape(shape)
+    np.testing.assert_array_equal(kernel(x), x)
+
   def test_optimization_barrier_constant(self):
     @functools.partial(
         self.kernel,
@@ -3231,7 +3955,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec(in_shape)],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 # Note: this test exposes internals that we don't particularly
                 # want to phold for the sake of testing the functionality of the
                 # API. It's expected that this test might end up breaking in the
@@ -3263,9 +3987,8 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       # Ensure that the transforms provided in the scratch shapes have been
       # passed correctly.
-      extract_alias_transform, tile_transform = smem_ref128.transforms
-      self.assertIsInstance(extract_alias_transform, gpu_core.ExtractAliasedRef)
-      self.assertIsInstance(tile_transform, gpu_core.UntilingTransform)
+      [extract_alias_transform] = smem_ref128.transforms
+      self.assertIsInstance(extract_alias_transform, pl_core.ExtractAliasedRef)
 
       smem_ref256[...] = x_ref[...] + 1
       plgpu.commit_smem()
@@ -3289,14 +4012,14 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec(in_shape)],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.SMEM(in_shape, jnp.float32),
                 [
                     plgpu.SMEM((256,), jnp.bfloat16),
                     [plgpu.SMEM((128,), jnp.float32)]
                 ],
             ),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.SMEM(in_shape, jnp.float32),
                 [
                     plgpu.SMEM((256,), jnp.bfloat16),
@@ -3335,7 +4058,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         in_specs=[pl.BlockSpec((128,))],
         out_specs=pl.BlockSpec((256,), memory_space=plgpu.GMEM),
         scratch_shapes=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 # Note: this test exposes internals that we don't particularly
                 # want to phold for the sake of testing the functionality of the
                 # API. It's expected that this test might end up breaking in the
@@ -3386,7 +4109,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     def kernel(x_gmem, o_gmem):
       return pl.run_scoped(
           functools.partial(scoped_kernel, x_gmem, o_gmem),
-          plgpu.RefUnion(
+          pl.RefUnion(
               plgpu.SMEM(shape, large_ty, transforms=self.default_transforms(dtype=large_ty)),
               plgpu.SMEM(shape, small_ty, transforms=self.default_transforms(dtype=small_ty, swizzle=32))
           ),
@@ -3431,11 +4154,11 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       pl.run_scoped(
           _scope,
-          plgpu.RefUnion(plgpu.SMEM((64, 32), jnp.float32)),
+          pl.RefUnion(plgpu.SMEM((64, 32), jnp.float32)),
       )
       pl.run_scoped(
           _scope,
-          plgpu.RefUnion(plgpu.SMEM((64, 64), jnp.float16)),
+          pl.RefUnion(plgpu.SMEM((64, 64), jnp.float16)),
       )
     of32, of16 = kernel()
     np.testing.assert_array_equal(of32, 1.0)
@@ -3470,12 +4193,12 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       transforms = self.default_transforms(dtype=dtype, swizzle=32)
       alloc = plgpu.SMEM(shape, dtype, transforms=transforms)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, o_ref0), alloc)
       transforms = self.default_transforms(dtype=dtype, swizzle=128)
       alloc = plgpu.SMEM(shape, dtype, transforms=transforms)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, o_ref1), alloc)
 
     src = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
@@ -3502,11 +4225,11 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
       alloc = plgpu.TMEM(shape, dtype, packed=False)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, "ref0: {}"), alloc)
       alloc = plgpu.TMEM(shape, dtype, packed=True)
       if use_ref_union:
-        alloc = plgpu.RefUnion(alloc)
+        alloc = pl.RefUnion(alloc)
       pl.run_scoped(functools.partial(_scope, "ref1: {}"), alloc)
 
     with self.capture_stdout() as output:
@@ -3532,21 +4255,51 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     expected = x.astype(large_ty)
     np.testing.assert_array_equal(kernel(x), expected)
 
-  def test_assigning_to_ref_union_raises(self):
+  def test_ref_union_invalid_leaves_raises(self):
+    ref = plgpu.SMEM((128,), jnp.float32)
+    for bad_args in (
+        (pl.RefUnion(ref), ref),
+        (plgpu.Barrier(),),
+    ):
+      with self.assertRaisesRegex(TypeError, "MemoryRefs"):
+        pl.RefUnion(*bad_args)
+
+  def test_ref_union_deprecated_alias(self):
+    if self.is_wg_semantics():
+      self.skipTest("Does not depend on lowering semantics.")
+    import jax.experimental.pallas.mosaic_gpu  # pylint: disable=g-import-not-at-top
+    msg = "jax.pallas.mosaic_gpu.RefUnion is deprecated"
+    for mod in (jax.pallas.mosaic_gpu, jax.experimental.pallas.mosaic_gpu):
+      if deprecations.is_accelerated_attribute(mod, "RefUnion"):
+        with self.assertRaisesRegex(AttributeError, msg):
+          _ = mod.RefUnion
+      else:
+        with self.assertWarnsRegex(DeprecationWarning, msg):
+          self.assertIs(mod.RefUnion, pl.RefUnion)
+
+  @parameterized.parameters(
+      ("assign", "can't be assigned to"),
+      ("getitem_ellipsis", "unpack the union"),
+      ("store", "RefUnion must be unpacked"),
+  )
+  def test_unpacked_ref_union_raises(self, op, error_regex):
     @functools.partial(
         self.pallas_call,
         out_shape=jax.ShapeDtypeStruct([128], jnp.float32),
-        in_specs=[pl.BlockSpec((128,))],
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
-        scratch_shapes=[plgpu.RefUnion(plgpu.SMEM((128,), jnp.float32))],
+        scratch_shapes=[pl.RefUnion(plgpu.SMEM((128,), jnp.float32))],
     )
-    def kernel(x_ref, o_ref128, aliased_ref):
-      aliased_ref[...] = x_ref[...] + 1
-      plgpu.commit_smem()
-      plgpu.copy_smem_to_gmem(aliased_ref, o_ref128)
+    def kernel(o_ref, aliased_ref):
+      del o_ref
+      if op == "assign":
+        aliased_ref[...] = jnp.zeros((128,), jnp.float32)
+      elif op == "getitem_ellipsis":
+        _ = aliased_ref[...]
+      elif op == "store":
+        plgpu.store(aliased_ref, jnp.zeros((128,), jnp.float32))
 
-    with self.assertRaisesRegex(ValueError, "can't be assigned to"):
-      kernel(jnp.arange(128).astype(jnp.float32))
+    with self.assertRaisesRegex(ValueError, error_regex):
+      kernel()
 
   def test_loading_from_ref_union_works(self):
     @functools.partial(
@@ -3554,7 +4307,7 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
         out_shape=jax.ShapeDtypeStruct([128], jnp.float32),
         in_specs=[pl.BlockSpec((128,))] * 2,
         out_specs=pl.BlockSpec((128,), memory_space=plgpu.GMEM),
-        scratch_shapes=[plgpu.RefUnion(plgpu.SMEM((128,), jnp.float32)),
+        scratch_shapes=[pl.RefUnion(plgpu.SMEM((128,), jnp.float32)),
                         plgpu.SMEM((128,), jnp.float32)],
     )
     def kernel(x_ref, y_ref, o_ref128, ref_union, o_smem):
@@ -3928,6 +4681,26 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     for op in (plgpu.sum, plgpu.max, plgpu.min, plgpu.prod):
       with self.assertRaises(expected_error):
         make_kernel(op)(x)
+
+  @parameterized.product(
+      dtype=(jnp.float16, jnp.bfloat16),
+      op=("plgpu.sum", "lax.reduce_sum"),
+  )
+  def test_f16_reductions_disallowed(self, dtype, op):
+    reduce_fn = {
+        "plgpu.sum": lambda x: plgpu.sum(x, axis=-1),
+        "lax.reduce_sum": lambda x: lax.reduce_sum(x, axes=(1,)),
+    }[op]
+
+    x_shape = jax.ShapeDtypeStruct((128, 128,), dtype)
+    @self.kernel(out_type=jax.ShapeDtypeStruct((128,), dtype))
+    def kernel(x_ref, y_ref):
+      x_val = plgpu.load(x_ref, layout=plgpu.Layout.WGMMA, optimized=False)
+      plgpu.store(y_ref, reduce_fn(x_val), optimized=False)
+
+    with config.allow_f16_reductions(False):
+      with self.assertRaisesRegex(ValueError, "is not allowed"):
+        jax.eval_shape(kernel, x_shape)
 
   @parameterized.product(
       op_info=(
@@ -4399,7 +5172,11 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       plgpu.barrier_arrive(cluster_barrier)
       plgpu.barrier_wait(cluster_barrier)
       peer_scratch = plgpu.cluster_ref(scratch_ref, {axis_name: 1 - my_idx})
-      plgpu.store(dst_ref.at[my_idx], peer_scratch[...], optimized=False)
+      for i in range(2):
+        s = pl.ds(i * 64, 64)
+        plgpu.store(
+            dst_ref.at[my_idx, s], peer_scratch.at[s][...], optimized=False
+        )
 
     cluster_names = ("x", "y")
     if axis_name == "x":
@@ -4407,14 +5184,14 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     else:
       cluster = (1, 2)
 
-    x = jnp.arange(2 * 64 * 32, dtype=jnp.float32).reshape(2, 64, 32)
+    x = jnp.arange(2 * 128 * 32, dtype=jnp.float32).reshape(2, 128, 32)
     transforms = self.default_transforms(dtype=jnp.float32)
 
     y = self.kernel(
         kernel,
-        out_type=jax.ShapeDtypeStruct((2, 64, 32), jnp.float32),
+        out_type=jax.ShapeDtypeStruct((2, 128, 32), jnp.float32),
         scratch_types=[
-            plgpu.SMEM((64, 32), jnp.float32, transforms=transforms),
+            plgpu.SMEM((128, 32), jnp.float32, transforms=transforms),
             plgpu.Barrier(),
             plgpu.ClusterBarrier(collective_axes=(axis_name,)),
         ],
@@ -4425,27 +5202,35 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     expected = jnp.flip(x, axis=0)
     np.testing.assert_array_equal(y, expected)
 
-  def test_cluster_ref_write(self):
+  @parameterized.parameters(False, True)
+  def test_cluster_ref_write(self, orders_tensor_core):
+    if orders_tensor_core:
+      self.skip_unless_tcgen05()
     dtype = jnp.float32
     logical_shape = (64, 32)
     x_shape = (2, 64, 32)
     transforms = self.default_transforms(dtype=dtype)
 
     @self.kernel(
-        out_type=jax.ShapeDtypeStruct(x_shape, dtype),
+        out_type=(
+            jax.ShapeDtypeStruct(x_shape, dtype),
+            jax.ShapeDtypeStruct((2,), jnp.int32),
+        ),
         scratch_types=[
             plgpu.SMEM(logical_shape, dtype, transforms=transforms),
-            plgpu.Barrier(num_arrivals=1),
+            plgpu.Barrier(num_arrivals=2, orders_tensor_core=orders_tensor_core),
         ],
         cluster=(2,),
         cluster_names=("c",),
     )
-    def kernel(x_ref, o_ref, smem_ref, barrier):
+    def kernel(x_ref, o_ref, completed_early_ref, smem_ref, barrier):
       my_idx = jax.lax.axis_index("c")
       x = plgpu.load(x_ref.at[my_idx], layout=plgpu.Layout.WGMMA, optimized=False)
       plgpu.async_store_smem(
         x, smem_ref, barrier, cluster_idx=1 - my_idx, cluster_dim="c"
       )
+      completed_early_ref[my_idx] = plgpu.barrier_test(barrier).astype(jnp.int32)
+      plgpu.barrier_arrive(barrier)
       plgpu.barrier_wait(barrier)
       plgpu.store(
           o_ref.at[my_idx],
@@ -4454,7 +5239,13 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       )
 
     x = jnp.arange(2 * 64 * 32, dtype=dtype).reshape(x_shape)
-    np.testing.assert_array_equal(kernel(x), np.flip(x, axis=0))
+    out, completed_early = kernel(x)
+    np.testing.assert_array_equal(out, np.flip(x, axis=0))
+    # Regression test to ensure we don't arrive more than expected when
+    # orders_tensor_core=True.
+    np.testing.assert_array_equal(
+        completed_early, jnp.zeros((2,), dtype=jnp.int32)
+    )
 
   def test_cluster_ref_write_atomic(self):
     dtype = jnp.int32
@@ -4566,26 +5357,18 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
     m, n = 128, 64
     x = jnp.arange(1, m * n + 1, dtype=jnp.float32).reshape(m, n)
 
-    def run_kernel(optimized):
-      def body(inp_ref, out_ref):
-        val = plgpu.load(
-            inp_ref, layout=plgpu.Layout.WGMMA, optimized=False
-        )
-        out_ref[...] = jnp.zeros_like(out_ref)
-        plgpu.atomic_add(out_ref, val, optimized=optimized)
+    def body(inp_ref, out_ref):
+      val = plgpu.load(
+          inp_ref, layout=plgpu.Layout.WGMMA, optimized=False
+      )
+      out_ref[...] = jnp.zeros_like(out_ref)
+      plgpu.atomic_add(out_ref, val, optimized=True)
 
-      return self.kernel(
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      result = self.kernel(
           body,
           out_type=jax.ShapeDtypeStruct([m, n], jnp.float32),
       )(x)
-
-    with self.assertRaisesRegex(
-        Exception, "Only optimized transfers to SMEM supported"
-    ):
-      run_kernel(optimized=True)
-
-    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
-      result = run_kernel(optimized=False)
       jax.block_until_ready(result)
     self.assertArraysEqual(result, x)
     self.assertIn("red.global", ptx())
@@ -4674,39 +5457,35 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
   @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
   def test_griddepcontrol_warp_mesh(self):
+    def kernel_a(x_ref, out_ref):
+      @plgpu.warp_map
+      def _(warp_id):
+        out_ref[warp_id] = x_ref[warp_id] + 1.0
+        @pl.when(warp_id == 0)
+        def _():
+          plgpu.griddepcontrol_launch_dependents()
+
+    def kernel_b(in_ref, out_ref):
+      @plgpu.warp_map
+      def _(warp_id):
+        @pl.when(warp_id == 0)
+        def _():
+          plgpu.griddepcontrol_wait()
+          for i in range(4):
+            out_ref[i] = in_ref[i] * 2.0
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    out_type = jax.ShapeDtypeStruct(x.shape, x.dtype)
+    run_a = jax.jit(self.kernel(kernel_a, out_type=out_type))
+    run_b = jax.jit(self.kernel(kernel_b, out_type=out_type))
+    self.assertNotIn("mosaic_gpu.uses_pdl", run_a.lower(x).as_text())
+    self.assertIn("mosaic_gpu.uses_pdl", run_b.lower(x).as_text())
+
     @jax.jit
     def f(x):
-      def kernel_a(x_ref, out_ref):
-        @plgpu.warp_map
-        def _(warp_id):
-          out_ref[warp_id] = x_ref[warp_id] + 1.0
-          @pl.when(warp_id == 0)
-          def _():
-            plgpu.griddepcontrol_launch_dependents()
+      return run_b(run_a(x))
 
-      def kernel_b(in_ref, out_ref):
-        @plgpu.warp_map
-        def _(warp_id):
-          @pl.when(warp_id == 0)
-          def _():
-            plgpu.griddepcontrol_wait()
-          out_ref[warp_id] = in_ref[warp_id] * 2.0
-
-      intermediate = self.kernel(
-          kernel_a,
-          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
-      )(x)
-      return self.kernel(
-          kernel_b,
-          out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
-      )(intermediate)
-
-    x = jnp.arange(4).astype(jnp.float32)
-
-    with (
-        jtu.set_env(MOSAIC_GPU_DUMP_PTX="1", MOSAIC_GPU_DUMP_HOST_LLVM="1"),
-        self.capture_stdout() as output,
-    ):
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as output:
       out = jax.block_until_ready(f(x))
 
     np.testing.assert_allclose(out, (x + 1.0) * 2.0)
@@ -5214,6 +5993,21 @@ class PallasCallWarpPrimitiveSemanticsTest(PallasTest):
     )
     x = jax.random.uniform(jax.random.key(0), shape=shape, dtype=dtype)
     np.testing.assert_array_equal(f(x), x)
+
+  def test_warp_map_preserves_kernel_local_effects(self):
+    def body(pred):
+      @pl.when(pred)
+      def _():
+        @plgpu.warp_map
+        def _(warp_id):
+          del warp_id
+          plgpu.wait_smem_to_gmem(0)
+
+    self.assertEqual(
+        jax.make_jaxpr(body)(False).effects, {gpu_core._memory_effect}
+    )
+    kernel = self.kernel(lambda pred_ref: body(pred_ref[...]))
+    self.assertEmpty(jax.make_jaxpr(kernel)(jnp.bool_(False)).effects)
 
 
 class PallasCallWarpPrimitiveSemanticsWGTest(
@@ -6114,6 +6908,43 @@ class PallasCallSm90AWGTest(
 
 class PallasCallTCGen05Test(PallasTCGen05Test):
 
+  @parameterized.product(
+      orders_tensor_core=(False, True),
+      single_warp=(False, True),
+  )
+  def test_copy_gmem_to_smem_orders_tc(self, orders_tensor_core, single_warp):
+    @self.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct([256], jnp.float32),
+            jax.ShapeDtypeStruct([1], jnp.int32),
+        ),
+        scratch_types=[
+            plgpu.SMEM((256,), jnp.float32),
+            plgpu.Barrier(num_arrivals=2, orders_tensor_core=orders_tensor_core),
+        ],
+    )
+    def kernel(x_ref, o_ref, completed_early_ref, scratch_ref, barrier_ref):
+      def copy_to_smem():
+        plgpu.copy_gmem_to_smem(x_ref, scratch_ref, barrier_ref)
+
+      if single_warp:
+        plgpu.warp_map(lambda warp_id: pl.when(warp_id == 0)(copy_to_smem))
+      else:
+        copy_to_smem()
+      completed_early_ref[0] = plgpu.barrier_test(barrier_ref).astype(jnp.int32)
+      plgpu.barrier_arrive(barrier_ref)
+      plgpu.barrier_wait(barrier_ref)
+      o_ref[...] = scratch_ref[...] + 1
+
+    x = jnp.arange(256).astype(jnp.float32)
+    out, completed_early = kernel(x)
+    np.testing.assert_array_equal(out, x + 1.0)
+    # Regression test to ensure we don't arrive more than expected when
+    # orders_tensor_core=True.
+    np.testing.assert_array_equal(
+        completed_early, jnp.zeros((1,), dtype=jnp.int32)
+    )
+
   def test_warp_specialized_tmem_slice(self):
     dtype = jnp.float32
 
@@ -6183,7 +7014,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((128, 64), jnp.float16, packed=False),
                 plgpu.TMEM((128, 128), jnp.float16, packed=True),
             ),
@@ -6234,7 +7065,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
       smem_ref[...] = plgpu.async_load_tmem(tmem_ref.transpose((1, 0)))
 
     with self.assertRaisesRegex(
-        NotImplementedError, "Unimplemented transforms for TMEM refs"
+        ValueError, "TMEM transpose not allowed"
     ):
       kernel()
 
@@ -6316,7 +7147,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 [
                     plgpu.TMEM((128, 32), jnp.float32),
                     plgpu.TMEM((128, 32), jnp.float32),
@@ -6362,7 +7193,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((128, 32), jnp.float32),
         scratch_types=[
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((2, 128, 16), jnp.float32),
                 plgpu.TMEM((128, 32), jnp.float32),
             ),
@@ -6377,12 +7208,44 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
 
     np.testing.assert_array_equal(kernel(), jnp.ones((128, 32), dtype=jnp.float32))
 
+  def test_tmem_ref_union_64_rows(self):
+    @self.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((128, 32), jnp.float32),
+            jax.ShapeDtypeStruct((64, 128), jnp.float32),
+        ),
+        scratch_types=[
+            pl.RefUnion([
+                plgpu.TMEM((128, 32), jnp.float32),
+                plgpu.TMEM((64, 128), jnp.float32),
+            ]),
+        ],
+    )
+    def kernel(x_ref, y_ref, o_ref0, o_ref1, tmem_union):
+      [[tmem128, tmem64]] = tmem_union
+      plgpu.async_store_tmem(
+          tmem128,
+          plgpu.load(x_ref, layout=plgpu.Layout.TCGEN05, optimized=False),
+      )
+      plgpu.async_store_tmem(
+          tmem64, plgpu.load(y_ref, layout=plgpu.Layout.WGMMA, optimized=False)
+      )
+      plgpu.commit_tmem()
+      plgpu.store(o_ref0, plgpu.async_load_tmem(tmem128), optimized=False)
+      plgpu.store(o_ref1, plgpu.async_load_tmem(tmem64), optimized=False)
+
+    x = jnp.arange(128 * 32, dtype=jnp.float32).reshape(128, 32)
+    y = jnp.arange(64 * 128, dtype=jnp.float32).reshape(64, 128)
+    out_x, out_y = kernel(x, y)
+    np.testing.assert_array_equal(out_x, x)
+    np.testing.assert_array_equal(out_y, y)
+
   def test_tmem_ref_union_multi_allocation(self):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((128, 512), jnp.float16),
         scratch_types=[
             plgpu.TMEM((128, 256), jnp.float16, packed=False),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM((128, 256), jnp.float16, packed=False),
             ),
         ],
@@ -6408,6 +7271,29 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         jax.random.key(0), shape=(128, 512), dtype=jnp.float16)
     expected = jnp.concatenate([x[:, 0:256] + 1, x[:, 256:512] + 2], axis=1)
     np.testing.assert_array_equal(kernel(x), expected)
+
+  def test_tmem_ref_union_collective_validation(self):
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32),
+        cluster=(2,),
+        cluster_names=("x",),
+        scratch_types=dict(
+            acc_union=pl.RefUnion(
+                plgpu.TMEM((128, 128), jnp.float32, collective=False)
+            ),
+            a_smem=plgpu.SMEM((128, 64), jnp.float16),
+            b_smem=plgpu.SMEM((64, 64), jnp.float16),
+        ),
+    )
+    def kernel(o_ref, acc_union, a_smem, b_smem):
+      del o_ref
+      [acc_ref] = acc_union
+      plgpu.tcgen05_mma(acc_ref, a_smem, b_smem, collective_axis="x")
+
+    with self.assertRaisesRegex(
+        ValueError, "Accumulator Ref must be collective"
+    ):
+      kernel()
 
   @parameterized.parameters(
       plgpu.Layout.TCGEN05, plgpu.Layout.TCGEN05_TMEM_NATIVE
@@ -6444,8 +7330,9 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
   @parameterized.product(
       dtype=[jnp.float32, jnp.int32],
       reduction=["min", "max", "absmin", "absmax"],
+      use_ref_union=[False, True],
   )
-  def test_load_reduce_tmem_native(self, dtype, reduction):
+  def test_load_reduce_tmem_native(self, dtype, reduction, use_ref_union):
     if not (
         jtu.is_cuda_compute_capability_at_least("10.1")
         and not jtu.is_cuda_compute_capability_at_least("12.0")
@@ -6457,15 +7344,17 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     if "abs" in reduction and dtype == jnp.int32:
       reduction = reduction[-3:]
       dtype = jnp.uint32
+    tmem = plgpu.TMEM(shape, dtype)
 
     @self.kernel(
         out_type=(
             jax.ShapeDtypeStruct(shape, dtype),
             jax.ShapeDtypeStruct((shape[0],), dtype),
         ),
-        scratch_types=[plgpu.TMEM(shape, dtype)],
+        scratch_types=[pl.RefUnion(tmem) if use_ref_union else tmem],
     )
-    def kernel(x_ref, y_ref, red_y_ref, tmem_ref):
+    def kernel(x_ref, y_ref, red_y_ref, scratch):
+      [tmem_ref] = scratch if use_ref_union else [scratch]
       x_val = plgpu.load(x_ref, layout=plgpu.Layout.TCGEN05, optimized=False)
       plgpu.async_store_tmem(tmem_ref, x_val)
       plgpu.commit_tmem()
@@ -6474,14 +7363,14 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
           layout=plgpu.Layout.TCGEN05_TMEM_NATIVE,
           reduce=reduction,
       )
-      y_ref[...] = loaded
-      red_y_ref[...] = reduced
+      plgpu.store(y_ref, loaded, optimized=False)
+      plgpu.store(red_y_ref, reduced, optimized=False)
 
     prng = np.random.default_rng(0)
     if dtype == jnp.int32:
       x = prng.integers(-100000, 100000, shape).astype(dtype)
     elif dtype == jnp.uint32:
-      x = prng.integers(0, 1000000, shape).astype(dtype)
+      x = prng.integers(0, 2**32, shape, dtype=np.uint32)
     else:
       x = prng.uniform(-1, 1, shape).astype(dtype)
     y, red_y = jax.block_until_ready(kernel(x))
@@ -6553,6 +7442,42 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     x = jax.random.uniform(
         jax.random.key(0), shape=(128, 128), dtype=jnp.float32)
     np.testing.assert_array_equal(kernel(x), (x + 1)[:, 0:128])
+
+  @parameterized.parameters(False, True)
+  def test_tmem_max_col_alloc(self, collective):
+    # The two refs need 576 columns in total, which only fits on sm_107f, where
+    # all the TMEM refs are allocated with a single exclusive allocation.
+    @self.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((128, 64), jnp.float32),
+            jax.ShapeDtypeStruct((128, 64), jnp.float32),
+        ),
+        scratch_types=[
+            plgpu.TMEM((128, 512), jnp.float32, collective=collective),
+            plgpu.TMEM((128, 64), jnp.float32, collective=collective),
+        ],
+        cluster=(2,) if collective else (),
+        cluster_names=("x",) if collective else (),
+    )
+    def kernel(x_ref, y1_ref, y2_ref, tmem_ref1, tmem_ref2):
+      x_val = plgpu.load(x_ref, layout=plgpu.Layout.TCGEN05, optimized=False)
+      # `tmem_ref2` lives in the columns past 512. Write to the last columns of
+      # `tmem_ref1` as well, to check that the two refs don't overlap.
+      plgpu.async_store_tmem(tmem_ref1.at[:, 448:512], x_val + 1)
+      plgpu.async_store_tmem(tmem_ref2, x_val + 2)
+      plgpu.commit_tmem()
+      plgpu.store(y1_ref, plgpu.async_load_tmem(tmem_ref1.at[:, 448:512]), optimized=False)
+      plgpu.store(y2_ref, plgpu.async_load_tmem(tmem_ref2), optimized=False)
+
+    x = jax.random.uniform(
+        jax.random.key(0), shape=(128, 64), dtype=jnp.float32)
+    if not jtu.is_sm107f():
+      with self.assertRaisesRegex(ValueError, "exceeding the limit of 512"):
+        kernel(x)
+      return
+    y1, y2 = jax.block_until_ready(kernel(x))
+    np.testing.assert_array_equal(y1, x + 1)
+    np.testing.assert_array_equal(y2, x + 2)
 
   def test_tmem_batch_dimension_indexing(self):
     b1, b2, m, n = 2, 3, 128, 4
@@ -6659,6 +7584,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
       ab_type=[
           jnp.float16,
           jnp.bfloat16,
+          jnp.float32,
           (jnp.float8_e5m2, jnp.float8_e5m2),
           (jnp.float8_e4m3fn, jnp.float8_e4m3fn),
           (jnp.float8_e5m2, jnp.float8_e4m3fn),
@@ -6683,6 +7609,8 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         self.skipTest("Skipping FP8 transpose tests in simple sweep")
     if transpose_lhs and lhs_tmem:
       self.skipTest("TMEM transpose not supported")
+    if a_type == jnp.float32 and (transpose_lhs or not transpose_rhs):
+      self.skipTest("MMA only supports K-fastest f32 operands")
     if n * jnp.dtype(b_type).itemsize <= swizzle:
       self.skipTest("swizzle too big")
     if lhs_tmem and m == 64:
@@ -6735,6 +7663,9 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     rhs_shape = (n, k) if transpose_rhs else (k, n)
     x = jax.random.uniform(jax.random.key(0), shape=lhs_shape, dtype=a_type)
     y = jax.random.uniform(jax.random.key(1), shape=rhs_shape, dtype=b_type)
+    if a_type == jnp.float32:
+      # The MMA computes with TF32, so the inputs are exact in TF32.
+      x, y = (jax.lax.reduce_precision(a, 8, 10) for a in (x, y))
     result = f(x, y)
     if transpose_lhs:
       x = jnp.transpose(x, (1, 0))
@@ -6743,6 +7674,9 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
     if is_fp8:
       expected = x.astype(jnp.float32) @ y.astype(jnp.float32)
       atol, rtol = 1e-2, 1e-2
+    elif a_type == jnp.float32:
+      expected = jnp.matmul(x, y, precision="highest")
+      atol, rtol = 0, 1e-3
     else:
       expected = x @ y
       atol, rtol = 0, 1e-3
@@ -7407,6 +8341,112 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         result, jnp.matmul(x, y, precision="high"), rtol=1e-3
     )
 
+  @parameterized.parameters((False,), (True,))
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_tcgen05_commit_arrive_commit_a_read_only(self, collective):
+    in_dtype = jnp.float16
+    out_dtype = jnp.float32
+    num_ctas = 2 if collective else 1
+    block_tile = 128
+    mn = block_tile * num_ctas
+    k = 64
+    num_steps = 4
+    collective_axis = "x" if collective else None
+    transforms = self.default_transforms(swizzle=128, dtype=in_dtype)
+
+    def kernel(
+        lhs_gmem,
+        rhs_gmem,
+        out_gmem,
+        lhs_smem,
+        rhs_smem,
+        tma_barrier,
+        a_read_barrier,
+        mma_barrier,
+        cluster_barrier,
+        acc_tmem,
+    ):
+      block_id = lax.axis_index("x") if collective else 0
+      block_slice = pl.ds(block_id * block_tile, block_tile)
+      plgpu.copy_gmem_to_smem(
+          rhs_gmem.at[:, block_slice], rhs_smem, tma_barrier
+      )
+      plgpu.barrier_wait(tma_barrier)
+
+      for step in range(num_steps):
+        plgpu.copy_gmem_to_smem(
+            lhs_gmem.at[step, block_slice], lhs_smem, tma_barrier
+        )
+        plgpu.barrier_wait(tma_barrier)
+        if collective:
+          plgpu.barrier_arrive(cluster_barrier)
+          plgpu.barrier_wait(cluster_barrier)
+        plgpu.tcgen05_mma(
+            acc_tmem,
+            lhs_smem,
+            rhs_smem,
+            accumulate=(step > 0),
+            collective_axis=collective_axis,
+        )
+        plgpu.tcgen05_commit_arrive(
+            a_read_barrier,
+            collective_axis=collective_axis,
+            commit_a_read_only=True,
+        )
+        plgpu.barrier_wait(a_read_barrier)
+
+      plgpu.tcgen05_commit_arrive(mma_barrier, collective_axis=collective_axis)
+      plgpu.barrier_wait(mma_barrier)
+      plgpu.store(
+          out_gmem.at[block_slice, :],
+          plgpu.async_load_tmem(acc_tmem),
+          optimized=False,
+      )
+
+    f = self.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct((mn, mn), out_dtype),
+        scratch_types=[
+            plgpu.SMEM((block_tile, k), in_dtype, transforms=transforms),
+            plgpu.SMEM((k, block_tile), in_dtype, transforms=transforms),
+            plgpu.Barrier(),
+            plgpu.Barrier(orders_tensor_core=True),
+            plgpu.Barrier(orders_tensor_core=True),
+            plgpu.ClusterBarrier(collective_axes=("x",)) if collective else (),
+            plgpu.TMEM((block_tile, mn), out_dtype, collective=collective),
+        ],
+        cluster=(num_ctas,),
+        cluster_names=("x",),
+    )
+    x = jax.random.uniform(
+        jax.random.key(0), shape=(num_steps, mn, k), dtype=in_dtype, minval=-1
+    )
+    y = jax.random.uniform(
+        jax.random.key(1), shape=(k, mn), dtype=in_dtype, minval=-1
+    )
+    if not jtu.is_sm107f():
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "SMEM-read-only commit for operand A requires sm_107f",
+      ):
+        jax.jit(f).lower(x, y)
+      return
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      z = jax.block_until_ready(f(x, y))
+    mc = ".multicast::cluster" if collective else ""
+    expected_ptx = (
+        f"tcgen05.commit.cta_group::{num_ctas}.mbarrier::arrive::one"
+        f".shared::cluster.sync_restrict::shared::read::mma::a{mc}.b64"
+    )
+    self.assertEqual(ptx().count(expected_ptx), num_steps)
+    ref = jnp.einsum(
+        "smk,kn->mn",
+        x.astype(np.float32),
+        y.astype(np.float32),
+        precision="highest",
+    )
+    np.testing.assert_allclose(z, ref, atol=1e-4, rtol=1e-5)
+
   def test_async_copy_smem_to_tmem_warp_semantics(self):
     shape, dtype = (128, 64), jnp.int32
     transforms = self.default_transforms(dtype=dtype)
@@ -7546,7 +8586,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
                 jnp.uint8,
                 transforms=self.default_transforms(dtype=jnp.uint8, swizzle=64),
             ),
-            plgpu.RefUnion(
+            pl.RefUnion(
                 plgpu.TMEM(in_shape, jnp.uint8, packed=True),
                 plgpu.TMEM(out_shape, jnp.uint16, packed=True),
             ),
@@ -7954,11 +8994,11 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         out_type=[jax.ShapeDtypeStruct(shape, dtype),
                    jax.ShapeDtypeStruct(shape, dtype)],
         scratch_types=[
-          plgpu.RefUnion(   # aliased a_smem
+          pl.RefUnion(   # aliased a_smem
             plgpu.SMEM(shape, dtype, transforms=transforms),
             plgpu.SMEM((64, 128), dtype, transforms=transforms),
           ),
-          plgpu.RefUnion(   # aliased b_smem
+          pl.RefUnion(   # aliased b_smem
             plgpu.SMEM(shape, dtype, transforms=transforms),
             plgpu.SMEM((64, 128), dtype, transforms=transforms),
           ),
@@ -8040,7 +9080,7 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
             plgpu.SMEM(shape, dtype, transforms=transforms),  # b_smem
             plgpu.Barrier(),  # tma_barrier
             plgpu.Barrier(orders_tensor_core=True),  # mma_barrier
-            plgpu.RefUnion(  # aliased_refs
+            pl.RefUnion(  # aliased_refs
                 [
                     plgpu.TMEM((128, 128), jnp.float32),  # acc
                     plgpu.TMEM((128, 128), dtype, packed=True),  # lhs
@@ -8118,21 +9158,26 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
   @parameterized.product(
       warp_level=(True, False),
       squeezed_index=(True, False),
+      cluster=((2,), (2, 2)),
   )
-  def test_copy_gmem_to_smem_partitioned(self, warp_level, squeezed_index):
+  def test_copy_gmem_to_smem_partitioned(self, warp_level, squeezed_index, cluster):
     block_size = (128, 128)
     partitioned_block_size = (block_size[0] // 2, block_size[1])
+    cluster_y = cluster[0] if len(cluster) > 1 else 1
     a = jax.random.uniform(
-        jax.random.key(0), shape=block_size, dtype=jnp.float32)
+        jax.random.key(0), shape=(cluster_y, *block_size), dtype=jnp.float32)
     if squeezed_index:
-      a = a.reshape(1, *block_size)
+      a = a.reshape(1, cluster_y, *block_size)
     b = jax.random.uniform(
-        jax.random.key(1), shape=block_size, dtype=jnp.float32)
+        jax.random.key(1), shape=(cluster_y, *block_size), dtype=jnp.float32)
     def kernel(a_gmem, b_gmem, out_gmem,
               a_smem, b_smem,
               a_tma_barrier, b_tma_barrier, cluster_barrier):
       if squeezed_index:
         a_gmem = a_gmem.at[0]
+      cluster_y_idx = lax.axis_index("y") if len(cluster) > 1 else 0
+      a_gmem = a_gmem.at[cluster_y_idx]
+      b_gmem = b_gmem.at[cluster_y_idx]
       cluster_idx = lax.axis_index("x")
       out_slice = pl.ds(cluster_idx * partitioned_block_size[0],
                         partitioned_block_size[0])
@@ -8177,12 +9222,12 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         plgpu.barrier_wait(b_tma_barrier)
       plgpu.barrier_arrive(cluster_barrier)
       plgpu.barrier_wait(cluster_barrier)
-      out_gmem[out_slice] = a_smem[...] + b_smem[...]
+      out_gmem[cluster_y_idx, out_slice] = a_smem[...] + b_smem[...]
     f = self.kernel(
         kernel,
-        out_type=jax.ShapeDtypeStruct(block_size, jnp.float32),
-        cluster_names=("x",),
-        cluster=(2,),
+        out_type=jax.ShapeDtypeStruct((cluster_y, *block_size), jnp.float32),
+        cluster_names=("y", "x") if len(cluster) > 1 else ("x",),
+        cluster=cluster,
         scratch_types=(
             plgpu.SMEM(partitioned_block_size, jnp.float32),
             plgpu.SMEM(partitioned_block_size, jnp.float32),
@@ -8196,12 +9241,15 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
       a = a[0]
     np.testing.assert_array_equal(result, a + b)
 
-  def test_copy_gmem_to_smem_replicated(self):
+  @parameterized.parameters(((2,),), ((2, 2),))
+  def test_copy_gmem_to_smem_replicated(self, cluster):
     block_size = (64, 64)
+    cluster_y = cluster[0] if len(cluster) > 1 else 1
     def kernel(a_gmem, out_gmem, a_smem, tma_barrier, cluster_barrier):
+      cluster_y_idx = lax.axis_index("y") if len(cluster) > 1 else 0
       cluster_idx = lax.axis_index("x")
       plgpu.copy_gmem_to_smem(
-          a_gmem, a_smem, tma_barrier,
+          a_gmem.at[cluster_y_idx], a_smem, tma_barrier,
           collective_axes="x", leader_tracked=plgpu.CopyPartition.REPLICATED,
       )
       @pl.when(cluster_idx == 0)
@@ -8209,19 +9257,19 @@ class PallasCallTCGen05Test(PallasTCGen05Test):
         plgpu.barrier_wait(tma_barrier)
       plgpu.barrier_arrive(cluster_barrier)
       plgpu.barrier_wait(cluster_barrier)
-      out_gmem[...] = a_smem[...]
+      out_gmem[cluster_y_idx] = a_smem[...]
     f = self.kernel(
         kernel,
-        out_type=jax.ShapeDtypeStruct(block_size, jnp.float32),
-        cluster_names=("x",),
-        cluster=(2,),
+        out_type=jax.ShapeDtypeStruct((cluster_y, *block_size), jnp.float32),
+        cluster_names=("y", "x") if len(cluster) > 1 else ("x",),
+        cluster=cluster,
         scratch_types=(
             plgpu.SMEM(block_size, jnp.float32),
             plgpu.Barrier(num_arrivals=1),
             plgpu.ClusterBarrier(collective_axes=("x",)),
         ),
     )
-    a = jax.random.uniform(jax.random.key(0), shape=block_size,
+    a = jax.random.uniform(jax.random.key(0), shape=(cluster_y, *block_size),
                            dtype=jnp.float32)
     result = f(a)
     np.testing.assert_array_equal(result, a)
@@ -8481,8 +9529,8 @@ class PipelineTest(PallasTest):
         )(x_gmem, o_gmem)
 
     def kernel_body(_, x_smem, o_smem):
-      # +1 for the indexing done by ``emit_pipeline`.
-      self.assertLen(x_smem.transforms, len(transforms) + 1)
+      # 1 for the indexing done by ``emit_pipeline`.
+      self.assertLen(x_smem.transforms, 1)
       o_smem[...] = x_smem[...] + 1.0
 
     x = jnp.arange(64 * num_steps * 64)
@@ -8890,6 +9938,60 @@ class PipelineTest(PallasTest):
 
     active_rows = ((jnp.arange(shape[0]) - 1) % 10 < 8).astype(x.dtype)
     np.testing.assert_array_equal(run(x), x + active_rows[..., None])
+
+  def test_emit_with_im2col_ref(self):
+    dtype = jnp.float16
+    batch_size, h, w, channels = 2, 4, 8, 32
+    kh, kw = 3, 3
+    padding = ((1, 1), (1, 1))
+    num_windows = batch_size * h * w
+    tile_m = 32
+
+    @self.kernel(
+        out_type=jax.ShapeDtypeStruct((num_windows, channels), dtype),
+        scratch_types=[plgpu.SMEM((tile_m, channels), dtype)],
+    )
+    def kernel(x_ref_gmem, o_ref_gmem, acc_smem):
+      x_im2col = plgpu.im2col_ref(
+          x_ref_gmem, window_shape=(kh, kw), padding=padding
+      )
+
+      @pl.loop(0, num_windows // tile_m)
+      def _(m_idx):
+        acc_smem[...] = jnp.zeros_like(acc_smem)
+
+        def body(indices, patch_smem):
+          del indices
+          acc_smem[...] += patch_smem[...]
+
+        plgpu.emit_pipeline(
+            body,
+            grid=(kh, kw),
+            in_specs=[
+                plgpu.BlockSpec(
+                    (tile_m, None, None, channels),
+                    lambda fh, fw: (m_idx, fh, fw, 0),
+                )
+            ],
+            max_concurrent_steps=2,
+        )(x_im2col)
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(
+            acc_smem, o_ref_gmem.at[pl.ds(m_idx * tile_m, tile_m)]
+        )
+        plgpu.wait_smem_to_gmem(0)
+
+    x = jax.random.normal(
+        jax.random.key(0), (batch_size, h, w, channels), dtype=dtype
+    )
+    y = kernel(x)
+    x_padded = jnp.pad(x, ((0, 0), *padding, (0, 0)))
+    expected = sum(
+        x_padded[:, fh : fh + h, fw : fw + w]
+        for fh in range(kh)
+        for fw in range(kw)
+    ).reshape(num_windows, channels)
+    np.testing.assert_allclose(y, expected, rtol=1e-3, atol=1e-3)
 
 
 class PipelineWGTest(
@@ -9596,7 +10698,7 @@ class WarpSpecializedPipelineWGTest(
   ...
 
 
-class CoreMapTest(PallasTest, jtu.CudaArchSpecificTest):
+class KernelTest(PallasTest, jtu.CudaArchSpecificTest):
 
   def test_multiple_wg(self):
 
@@ -9839,8 +10941,8 @@ class CoreMapTest(PallasTest, jtu.CudaArchSpecificTest):
     )
 
 
-class CoreMapWGTest(
-    CoreMapTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
+class KernelWGTest(
+    KernelTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
 ):
   ...
 
@@ -10367,6 +11469,55 @@ class SemaphoreTest(PallasTest):
 
     np.testing.assert_array_equal(run(), jnp.array([3, 7], jnp.int32))
 
+  def test_persistent_semaphore_across_kernels(self):
+    @self.kernel()
+    def signal_kernel(sem_ref):
+      pl.semaphore_signal(sem_ref, inc=3)
+
+    @self.kernel()
+    def wait_kernel(sem_ref):
+      pl.semaphore_wait(sem_ref, value=2)
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct((), jnp.int32))
+    def read_kernel(sem_ref, out_ref):
+      out_ref[...] = pl.semaphore_read(sem_ref)
+
+    @jax.jit
+    def run():
+      sem = plgpu.alloc_semaphore(())
+      signal_kernel(sem)
+      wait_kernel(sem)
+      return read_kernel(sem)
+
+    np.testing.assert_array_equal(run(), jnp.int32(1))
+
+  @jtu.thread_unsafe_test()  # Modifies ``os.environ``.
+  def test_semaphore_signal_parallel_fence_ordering(self):
+    @self.kernel(out_type=jax.ShapeDtypeStruct((2,), jnp.int32))
+    def kernel(sem_ref, out_ref):
+      plgpu.semaphore_signal_parallel(
+          plgpu.SemaphoreSignal(sem_ref.at[0], device_id=None),
+          plgpu.SemaphoreSignal(sem_ref.at[1], device_id=None),
+      )
+      out_ref[0] = pl.semaphore_read(sem_ref.at[0])
+      out_ref[1] = pl.semaphore_read(sem_ref.at[1])
+
+    @jax.jit
+    def run():
+      return kernel(plgpu.alloc_semaphore((2,)))
+
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      jax.block_until_ready(run())
+
+    ptx_str = ptx()
+    self.assertEqual(ptx_str.count("fence.release.sys;"), 1)
+    self.assertRegex(ptx_str, r"@%p\d+\s+fence\.release\.sys;")
+    self.assertEqual(ptx_str.count("red.relaxed.sys.global.add.u32"), 2)
+    self.assertLess(
+        ptx_str.index("fence.release.sys;"),
+        ptx_str.index("red.relaxed.sys.global.add.u32"),
+    )
+
   def test_kernel_rejects_semaphore_array_operand(self):
     @self.kernel(
         out_type=jax.ShapeDtypeStruct((2,), jnp.int32),
@@ -10467,6 +11618,17 @@ class ExamplesSm90AWGTest(
 
 class HelpersTest(PallasTest):
 
+  def _eval_planar_snake(self, m, n, shape, minor_dim, tile_width):
+    rows, cols = jax.jit(
+        lambda: lax.map(
+            lambda lin: plgpu.planar_snake(lin, shape, minor_dim, tile_width),
+            jnp.arange(m * n, dtype=jnp.int32),
+        )
+    )()
+    results = np.full((m, n), -1)
+    results[rows, cols] = np.arange(m * n)
+    return results
+
   @parameterized.product(
       m=[16],
       n=[7, 16],
@@ -10475,6 +11637,8 @@ class HelpersTest(PallasTest):
       dynamic_shape=(False, True),
   )
   def test_planar_snake(self, m, n, minor_dim, tile_width, dynamic_shape):
+    if self.is_wg_semantics():
+      self.skipTest("planar_snake does not depend on lowering semantics.")
     reference = np.full((m, n), -1)
     counter = itertools.count()
     minor_size, major_size = (m, n) if minor_dim == 0 else (n, m)
@@ -10486,20 +11650,16 @@ class HelpersTest(PallasTest):
           minor = minor_offset + minor_in_tile
           idx = (minor, major) if minor_dim == 0 else (major, minor)
           reference[idx] = next(counter)
-    results = np.full((m, n), -1)
-    for lin in range(m * n):
-      shape = (jnp.int32(m), jnp.int32(n)) if dynamic_shape else (m, n)
-      results[
-          plgpu.planar_snake(np.int32(lin), shape, minor_dim, tile_width)
-      ] = lin
+    shape = (jnp.int32(m), jnp.int32(n)) if dynamic_shape else (m, n)
+    results = self._eval_planar_snake(m, n, shape, minor_dim, tile_width)
     np.testing.assert_array_equal(results, reference)
 
   def test_planar_snake_golden_with_partial_tile(self):
+    if self.is_wg_semantics():
+      self.skipTest("planar_snake does not depend on lowering semantics.")
     m, n = 5, 5
     with self.subTest("minor_dim=0 tile_width=3"):
-      results = np.full((m, n), -1)
-      for lin in range(m * n):
-        results[plgpu.planar_snake(np.int32(lin), (m, n), 0, 3)] = lin
+      results = self._eval_planar_snake(m, n, (m, n), 0, 3)
       expected = np.array([
           [0, 3, 6, 9, 12],
           [1, 4, 7, 10, 13],
@@ -10508,9 +11668,7 @@ class HelpersTest(PallasTest):
           [24, 22, 20, 18, 16]])
       np.testing.assert_array_equal(results, expected)
     with self.subTest("minor_dim=1 tile_width=3"):
-      results = np.full((m, n), -1)
-      for lin in range(m * n):
-        results[plgpu.planar_snake(np.int32(lin), (m, n), 1, 3)] = lin
+      results = self._eval_planar_snake(m, n, (m, n), 1, 3)
       expected = np.array([
           [0, 1, 2, 23, 24],
           [3, 4, 5, 21, 22],
@@ -10520,11 +11678,11 @@ class HelpersTest(PallasTest):
       np.testing.assert_array_equal(results, expected)
 
   def test_planar_snake_golden(self):
+    if self.is_wg_semantics():
+      self.skipTest("planar_snake does not depend on lowering semantics.")
     m, n = 8, 8
     with self.subTest("minor_dim=0 tile_width=2"):
-      results = np.full((m, n), -1)
-      for lin in range(m * n):
-        results[plgpu.planar_snake(np.int32(lin), (m, n), 0, 2)] = lin
+      results = self._eval_planar_snake(m, n, (m, n), 0, 2)
       expected = np.array([
           [0, 2, 4, 6, 8, 10, 12, 14],
           [1, 3, 5, 7, 9, 11, 13, 15],
@@ -10537,9 +11695,7 @@ class HelpersTest(PallasTest):
       ])
       np.testing.assert_array_equal(results, expected)
     with self.subTest("minor_dim=1 tile_width=2"):
-      results = np.full((m, n), -1)
-      for lin in range(m * n):
-        results[plgpu.planar_snake(np.int32(lin), (m, n), 1, 2)] = lin
+      results = self._eval_planar_snake(m, n, (m, n), 1, 2)
       expected = np.array([
           [0, 1, 30, 31, 32, 33, 62, 63],
           [2, 3, 28, 29, 34, 35, 60, 61],
@@ -10552,9 +11708,7 @@ class HelpersTest(PallasTest):
       ])
       np.testing.assert_array_equal(results, expected)
     with self.subTest("minor_dim=0 tile_width=1"):
-      results = np.full((m, n), -1)
-      for lin in range(m * n):
-        results[plgpu.planar_snake(np.int32(lin), (m, n), 0, 1)] = lin
+      results = self._eval_planar_snake(m, n, (m, n), 0, 1)
       expected = np.array([
           [0, 1, 2, 3, 4, 5, 6, 7],
           [15, 14, 13, 12, 11, 10, 9, 8],
@@ -10616,6 +11770,48 @@ class HelpersTest(PallasTest):
     # Make sure all blocks > num_sms were stolen.
     self.assertEqual(np.max(result), jnp.int32(num_sms) - 1)
 
+  def test_dynamic_work_scheduling_cluster_with_slow_cta(self):
+    if not jtu.is_cuda_compute_capability_at_least("10.0"):
+      self.skipTest("Only works on a GPU with capability >= sm100a")
+
+    # Only the first CTA of a cluster requests new work, and the response is
+    # broadcast to every CTA of the cluster. The first CTA must not overwrite a
+    # response before the second, slower CTA has read it.
+    grid = (2 * jax.devices()[0].core_count,)
+
+    def body(token_gmem, out_gmem, _):
+      cluster_idx = lax.axis_index("c")
+
+      @plgpu.dynamic_scheduling_loop(("x",), cluster_axes=("c",))
+      def loop_body(loop_info: plgpu.NDLoopInfo):
+        @pl.when(cluster_idx == 1)
+        def _slow_cta():
+          pl.delay(10_000)
+
+        out_gmem[*loop_info.index, cluster_idx] = token_gmem[0]
+
+    # The output is not initialized, so we write a value that differs between
+    # runs to not mistake stale memory for a processed work item.
+    token = np.random.randint(1, np.iinfo(np.int32).max, dtype=np.int32)
+    max_shared_memory = jax.local_devices()[0].shared_memory_per_block_optin
+    with mgpu.core.artificial_shared_memory_limit(None):
+      result = self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((*grid, 2), jnp.int32),
+          grid=grid,
+          grid_names=("x",),
+          cluster=(2,),
+          cluster_names=("c",),
+          # Allocate a large amount of SMEM to prevent multiple blocks
+          # being scheduled on the same SM.
+          scratch_types=[
+              plgpu.SMEM((int(0.9 * max_shared_memory),), jnp.int8)
+          ],
+      )(jnp.full((1,), token, jnp.int32))
+
+    # Every CTA must have processed every work item.
+    np.testing.assert_array_equal(result, token)
+
   def test_dynamic_work_scheduling_with_carry(self):
     if not jtu.is_cuda_compute_capability_at_least("10.0"):
       self.skipTest("Only works on a GPU with capability >= sm100a")
@@ -10660,6 +11856,59 @@ class HelpersTest(PallasTest):
                   )()
     self.assertEqual(result[0], blocks_to_steal + 1)
 
+  @parameterized.parameters(2, 3, 4)
+  def test_dynamic_work_scheduling_per_warpgroup(self, num_wgs):
+    if not jtu.is_cuda_compute_capability_at_least("10.0"):
+      self.skipTest("Only works on a GPU with capability >= sm100a")
+
+    num_sms = jax.devices()[0].core_count
+    grid = (num_sms * 2,)  # grid > SM count, so blocks get stolen.
+
+    def body(out_gmem, _):
+      sm_idx = lax.axis_index("x")
+      wg_idx = lax.axis_index("wg")
+      loop = functools.partial(
+          plgpu.dynamic_scheduling_loop, ("x",), thread_axis="wg"
+      )
+
+      @functools.partial(
+          pl.run_scoped,
+          allocs=loop().get_allocations(),
+          collective_axes="wg",
+      )
+      def _(allocs):
+        for i in range(num_wgs):
+
+          @pl.when(wg_idx == i)
+          def _per_wg_loop():
+            @loop(allocations=allocs)
+            def loop_body(loop_info: plgpu.NDLoopInfo):
+              out_gmem[*loop_info.index, i] = sm_idx
+
+    max_shared_memory = jax.local_devices()[0].shared_memory_per_block_optin
+    # Mosaic GPU uses some shared memory implicitly, so we can't
+    # explicitly request the full amount.
+    large_amount_of_shared_memory = int(0.9 * max_shared_memory)
+    with mgpu.core.artificial_shared_memory_limit(None):
+      result = self.kernel(
+          body,
+          out_type=jax.ShapeDtypeStruct((*grid, num_wgs), jnp.int32),
+          grid=grid,
+          grid_names=("x",),
+          num_threads=num_wgs,
+          thread_name="wg",
+          # Allocate a large amount of SMEM to prevent multiple blocks
+          # being scheduled on the same SM.
+          scratch_types=[
+              plgpu.SMEM((large_amount_of_shared_memory,), jnp.int8)
+          ],
+      )()
+
+    # Every warpgroup must have processed each work item on the same SM.
+    for i in range(1, num_wgs):
+      np.testing.assert_array_equal(result[:, i], result[:, 0])
+    self.assertEqual(np.max(result), num_sms - 1)
+
 
 class HelpersWGTest(
     HelpersTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
@@ -10703,6 +11952,37 @@ class DistributedTest(PallasTest):
       result = sharded_relu(x)
     np.testing.assert_array_equal(result, jnp.maximum(x, 0))
 
+  def test_reshard_scalar_literal(self):
+    mesh = jax.make_mesh(
+        (1, 1),
+        ("x", "y"),
+        axis_types=(sharding.AxisType.Explicit, sharding.AxisType.Explicit),
+    )
+
+    with jax.set_mesh(mesh):
+      s = jax.device_put(np.float32(0), sharding.PartitionSpec())
+
+      @jax.jit
+      @jax.shard_map(
+          in_specs=sharding.PartitionSpec(),
+          out_specs=sharding.PartitionSpec("x", "y"),
+      )
+      def f(s_shard):
+        def kernel(o_ref, o_smem):
+          o_smem[...] = jnp.broadcast_to(lax.full_like(s_shard, 1.0), (64, 64))
+          plgpu.commit_smem()
+          plgpu.copy_smem_to_gmem(o_smem, o_ref)
+          plgpu.wait_smem_to_gmem(0)
+
+        return self.kernel(
+            kernel,
+            out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32),
+            scratch_types=dict(o_smem=plgpu.SMEM((64, 64), jnp.float32)),
+        )()
+
+      result = f(s)
+    np.testing.assert_array_equal(result, np.ones((64, 64), dtype=np.float32))
+
 
 class DistributedWGTest(
     DistributedTest, lowering_semantics=plgpu.LoweringSemantics.Warpgroup
@@ -10727,6 +12007,89 @@ class MosaicGPUPoisonTest(PallasTest, jtu.CudaArchSpecificTest):
           kernel,
           out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
       )()
+
+
+class MosaicGPUDCETest(jtu.JaxTestCase):
+
+  def test_copy_and_prefetch_prevent_dce(self):
+    gmem = plgpu.GMEM((8, 16), jnp.float32).get_ref_aval()
+    smem = plgpu.SMEM((8, 16), jnp.float32).get_ref_aval()
+    barrier = plgpu.Barrier(num_arrivals=1).get_ref_aval()
+
+    cases = [
+        (
+            "async_prefetch",
+            lambda g, s, b: plgpu.async_prefetch(g),
+            "async_prefetch",
+        ),
+        (
+            "copy_gmem_to_smem_barrier",
+            lambda g, s, b: plgpu.copy_gmem_to_smem(g, s, b),
+            "copy_gmem_to_smem",
+        ),
+        (
+            "copy_gmem_to_smem_no_barrier",
+            lambda g, s, b: plgpu.copy_gmem_to_smem(g, s, barrier=None),
+            "copy_gmem_to_smem",
+        ),
+        (
+            "copy_smem_to_gmem",
+            lambda g, s, b: plgpu.copy_smem_to_gmem(s, g),
+            "copy_smem_to_gmem",
+        ),
+    ]
+    for name, body, prim_name in cases:
+      with self.subTest(name):
+        jaxpr = jax.make_jaxpr(body)(gmem, smem, barrier).jaxpr
+        dced, _ = pe.dce_jaxpr(jaxpr, [], live_inputs=False)
+        self.assertEqual([e.primitive.name for e in dced.eqns], [prim_name])
+
+  def test_warp_map_kernel_local_effects_prevent_dce(self):
+    barrier = plgpu.Barrier(num_arrivals=1).get_ref_aval()
+
+    def body(barrier_ref):
+      @plgpu.warp_map
+      def _(_):
+        plgpu.barrier_arrive(barrier_ref)
+
+    jaxpr = jax.make_jaxpr(body)(barrier).jaxpr
+    dced, _ = pe.dce_jaxpr(jaxpr, [], live_inputs=False)
+    self.assertEqual(
+        sum(e.primitive.name == "mpmd_map" for e in dced.eqns), 1
+    )
+
+  def test_profile_space_prevents_dce(self):
+    x = jnp.zeros((8, 16), jnp.float32)
+    params = plgpu.CompilerParams(
+        profile_space=1, profile_dir=self.create_tempdir().full_path
+    )
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...]
+
+    for use_pl_kernel, prim_name in [(True, "mpmd_map"), (False, "pallas_call")]:
+      with self.subTest(use_pl_kernel=use_pl_kernel):
+        def f(v):
+          if use_pl_kernel:
+            pl.kernel(
+                kernel,
+                out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+                mesh=plgpu.Mesh(),
+                compiler_params=params,
+            )(v)
+          else:
+            pl.pallas_call(
+                kernel,
+                out_shape=jax.ShapeDtypeStruct(v.shape, v.dtype),
+                compiler_params=params,
+            )(v)
+          return v
+
+        jaxpr = jax.make_jaxpr(f)(x).jaxpr
+        dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+        self.assertEqual(
+            sum(e.primitive.name == prim_name for e in dced.eqns), 1
+        )
 
 
 if __name__ == "__main__":

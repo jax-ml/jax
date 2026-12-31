@@ -2,12 +2,12 @@
 
 # Grids and BlockSpecs
 
-<!--* freshness: { reviewed: '2024-06-01' } *-->
+<!--* freshness: { reviewed: '2026-10-22' } *-->
 
 (pallas_grid)=
 ## `grid`, a.k.a. kernels in a loop
 
-When using {func}`jax.experimental.pallas.pallas_call` the kernel function
+When using {func}`jax.pallas.pallas_call` the kernel function
 is executed multiple times on different inputs, as specified via the `grid`
 argument to `pallas_call`. Conceptually:
 ```python
@@ -38,13 +38,18 @@ The default grid value `()` results in one
 kernel invocation.
 Each of these invocations is referred to as a "program".
 To access which program (i.e. which element of the grid) the kernel is currently
-executing, we use {func}`jax.experimental.pallas.program_id`.
+executing, we use {func}`jax.pallas.program_id`.
 For example, for invocation `(1, 2)`, `program_id(axis=0)` returns `1` and
 `program_id(axis=1)` returns `2`.
-You can also use {func}`jax.experimental.pallas.num_programs` to get the
+You can also use {func}`jax.pallas.num_programs` to get the
 grid size for a given axis.
 
-See {ref}`grids_by_example` for a simple kernel that uses this API.
+<center>
+
+![A visualization of a 2D grid](../_static/pallas/grid.png)
+
+A 2D grid
+</center>
 
 (pallas_blockspec)=
 
@@ -54,10 +59,14 @@ In conjunction with the `grid` argument, we need to provide Pallas
 the information on how to slice up the input for each invocation.
 Specifically, we need to provide a mapping between *the iteration of the loop*
 to *which block of our inputs and outputs to be operated on*.
-This is provided via {class}`jax.experimental.pallas.BlockSpec` objects.
+This is provided via {class}`jax.pallas.BlockSpec` objects.
 
-Before we get into the details of `BlockSpec`s, you may want
-to revisit {ref}`pallas_block_specs_by_example` in Pallas Quickstart.
+<center>
+
+![A visualization of a BlockSpec](../_static/pallas/BlockSpec.png)
+
+A visualization of a `BlockSpec`
+</center>
 
 `BlockSpec`s are provided to `pallas_call` via the
 `in_specs` and `out_specs`, one for each input and output respectively.
@@ -85,10 +94,6 @@ Not all block shapes are supported.
     unrestricted. However, due to hardware limitations, the size of the minormost
     array dimension must by such that it is a multiple of 16 bytes. For example,
     it must be a multiple of 8 if the input is `jnp.float16`.
-
-  * On GPU, when using the Triton backend, the size of the blocks themselves is
-    unrestricted, but each operation (including a load or store) must operate
-    on arrays whose size is a power of 2.
 ```
 
 If the block shape does not divide evenly the overall shape then the
@@ -107,7 +112,7 @@ below:
 
 ```python
 >>> import jax
->>> from jax.experimental import pallas as pl
+>>> from jax import pallas as pl
 >>> def slices_for_invocation(x_shape: tuple[int, ...],
 ...                           x_spec: pl.BlockSpec,
 ...                           grid: tuple[int, ...],

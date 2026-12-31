@@ -32,16 +32,16 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/cord.h"
 #include "absl/types/span.h"
 #include "nanobind/nanobind.h"
 #include "jaxlib/free_threading.h"
 #include "jaxlib/nb_class_ptr.h"
 #include "jaxlib/py_client.h"
+#include "jaxlib/py_device_list.h"
 #include "jaxlib/py_user_context.h"
-#include "jaxlib/python_ref_manager.h"
 #include "jaxlib/traceback.h"
 #include "xla/future.h"
+#include "xla/layout.h"
 #include "xla/pjrt/exceptions.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_layout.h"
@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/python/ifrt/user_context.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/pjrt_ifrt/pjrt_array.h"
+#include "xla/python/version.h"
 #include "xla/shape.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/statusor.h"
@@ -60,7 +61,6 @@ limitations under the License.
 namespace jax {
 
 class PyArray;
-struct CopyToHostState;
 struct PyHostValue;
 
 // Private to PyArray, but you cannot forward declare member classes.
@@ -165,8 +165,13 @@ class PyArray : public nanobind::object {
 
   absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> layout() {
     ABSL_ASSIGN_OR_RETURN(xla::ifrt::ArrayRef ifrt_array_ptr, GetIfrtArray());
+#if JAX_XLA_VERSION_NUMBER >= 95
+    std::shared_ptr<const xla::PjRtLayout> layout =
+        ifrt_array_ptr->pjrt_layout();
+#else
     ABSL_ASSIGN_OR_RETURN(std::shared_ptr<const xla::PjRtLayout> layout,
                           ifrt_array_ptr->pjrt_layout());
+#endif
     if (layout == nullptr) {
       ABSL_ASSIGN_OR_RETURN(
           xla::ifrt::Shape shard_shape,
@@ -304,7 +309,7 @@ class PyArray : public nanobind::object {
 
   static absl::StatusOr<std::vector<PyArray>> BatchedCopyToDeviceWithSharding(
       absl::Span<const PyArray> py_arrays,
-      absl::Span<const xla::ifrt::DeviceListRef> dst_device_lists,
+      absl::Span<const nb_class_ptr<PyDeviceList>> dst_device_lists,
       absl::Span<const nanobind::object> dst_shardings,
       absl::Span<const xla::ifrt::ArrayCopySemantics> array_copy_semantics);
 
@@ -314,7 +319,7 @@ class PyArray : public nanobind::object {
       absl::Span<const PyDevice* const> dst_devices, bool committed,
       bool force_copy,
       xla::PjRtClient::HostBufferSemantics host_buffer_semantics,
-      bool jax_enable_x64);
+      bool jax_enable_x64, std::optional<xla::Layout> layout);
 
   static absl::StatusOr<PyArray> ReorderShards(
       PyArray x, nanobind::object dst_sharding,

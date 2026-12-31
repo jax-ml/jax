@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 import enum
 import functools
 import math
@@ -28,7 +28,6 @@ from jax._src import api_util
 from jax._src import config
 from jax._src import core as jax_core
 from jax._src import debugging
-from jax._src import deprecations
 from jax._src import dtypes
 from jax._src import effects
 from jax._src import flattree as ft
@@ -40,6 +39,7 @@ from jax._src import tree_util
 from jax._src import typing as jax_typing
 from jax._src import util
 from jax._src.interpreters import ad
+from jax._src.interpreters import mlir
 from jax._src.interpreters import partial_eval as pe
 import jax._src.lax as lax
 from jax._src.pallas import core as pallas_core
@@ -47,8 +47,6 @@ from jax._src.pallas import utils as pallas_utils
 from jax._src.state import discharge as state_discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as sp
-from jax._src.state import types as state_types
-from jax.interpreters import mlir
 
 
 Slice = indexing.Slice
@@ -120,6 +118,7 @@ multiple_of_p = jax_core.Primitive("multiple_of")
 
 multiple_of_p.def_impl(lambda x, **_: x)
 mlir.register_lowering(multiple_of_p, lambda _, x, **__: [x])
+jax_core.noop_partition_primitives.add(multiple_of_p)
 
 def multiple_of(x: jax_typing.Array, values: Sequence[int] | int) -> jax_typing.Array:
   """A compiler hint that asserts a value is a static multiple of another.
@@ -145,8 +144,8 @@ load_p = jax_core.Primitive('masked_load')
 
 
 @load_p.def_effectful_abstract_eval
-def _load_abstract_eval(*avals_flat, args_tree, **_):
-  ref_aval, transforms, mask_aval, _ = args_tree.unflatten(avals_flat)
+def _load_abstract_eval(*avals_flat, args_tree):
+  ref_aval, transforms, mask_aval = args_tree.unflatten(avals_flat)
   assert transforms is not None
   transformed_ref = pallas_core.TransformedRef(ref_aval, transforms)
   if mask_aval is not None:
@@ -167,10 +166,10 @@ def _load_abstract_eval(*avals_flat, args_tree, **_):
 def _load_pp_rule(eqn, context, settings):
   # Pretty prints `a = load x i` as `x[i] <- a`
   y, = eqn.outvars
-  x, transforms, mask, other = tree_util.tree_unflatten(
+  x, transforms, mask = tree_util.tree_unflatten(
       eqn.params["args_tree"], eqn.invars
   )
-  # TODO(sharadmv): pretty print mask and other
+  # TODO(sharadmv): pretty print mask
   annotation = (source_info_util.summarize(eqn.source_info)
                 if settings.source_info else None)
   lhs = jax_core.pp_vars([y], context, print_shapes=settings.print_shapes,
@@ -183,33 +182,21 @@ def _load_pp_rule(eqn, context, settings):
         pp.text("mask="),
         jax_core.pp_var(mask, context),
     ]
-  if other is not None:
-    result += [
-        pp.text(" "),
-        pp.text("other="),
-        jax_core.pp_var(other, context),
-    ]
   return pp.concat(result)
 jax_core.pp_eqn_rules[load_p] = _load_pp_rule
 
 
-def _load_jvp(primals, tangents, args_tree, **params):
-  ref_primal, transforms, mask, other_primal = args_tree.unflatten(primals)
-  ref_tangent, _, _, other_tangent = args_tree.unflatten(tangents)
-  if other_tangent is not None:
-    other_tangent = ad_util.instantiate(other_tangent)
+def _load_jvp(primals, tangents, *, args_tree):
+  ref_primal, transforms, mask = args_tree.unflatten(primals)
+  ref_tangent, _, _ = args_tree.unflatten(tangents)
   return (
       load_p.bind(
-          *tree_util.tree_leaves((ref_primal, transforms, mask, other_primal)),
+          *tree_util.tree_leaves((ref_primal, transforms, mask)),
           args_tree=args_tree,
-          **params,
       ),
       load_p.bind(
-          *tree_util.tree_leaves(
-              (ref_tangent, transforms, mask, other_tangent)
-          ),
+          *tree_util.tree_leaves((ref_tangent, transforms, mask)),
           args_tree=args_tree,
-          **params,
       ),
   )
 
@@ -262,8 +249,8 @@ _unpad_values_to_avoid_dynamic_slice_oob_shift = functools.partial(
 
 
 @state_discharge.register_discharge_rule(load_p)
-def _load_discharge_rule(ctx, *args_flat, args_tree, **_):
-  ref, transforms, mask, other = args_tree.unflatten(args_flat)
+def _load_discharge_rule(ctx, *args_flat, args_tree):
+  ref, transforms, _ = args_tree.unflatten(args_flat)
   transforms = list(transforms)
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
     ref_aval = state.transform_type(transforms, ctx.in_avals[0])
@@ -272,13 +259,16 @@ def _load_discharge_rule(ctx, *args_flat, args_tree, **_):
   *prev_transforms, idx = transforms
   assert isinstance(idx, NDIndexer)
   ref = state_discharge.transform_array(ref, prev_transforms)
-  if all((isinstance(s, Slice) or not s.shape) for s in idx.indices):  # pyrefly: ignore[missing-attribute]
+  if all(isinstance(s, (Slice, int)) or not s.shape for s in idx.indices):
     # TODO(ayx): support strided load/store in interpret mode.
     for s in idx.indices:
       if isinstance(s, Slice) and s.stride > 1:
         raise NotImplementedError("Unimplemented stride support.")
     indices = idx.indices
-    scalar_dims = [not isinstance(s, Slice) and not s.shape for s in indices]  # pyrefly: ignore[missing-attribute]
+    scalar_dims = [
+        not isinstance(s, Slice) and (isinstance(s, int) or not s.shape)
+        for s in indices
+    ]
     slice_starts = [s.start if isinstance(s, Slice) else s for s in indices]
     slice_sizes = tuple(s.size if isinstance(s, Slice) else 1 for s in indices)
     # fixes an inconsistency with lax.dynamic_slice where if the slice goes out
@@ -297,8 +287,6 @@ def _load_discharge_rule(ctx, *args_flat, args_tree, **_):
     out = ref[idx.indices]
   else:
     raise NotImplementedError
-  if mask is not None and other is not None:
-    out = jnp.where(mask, out, other)
   return (None,) * len(ctx.in_avals), out
 
 
@@ -306,7 +294,7 @@ swap_p = jax_core.Primitive('masked_swap')
 
 
 @swap_p.def_effectful_abstract_eval
-def _swap_abstract_eval(*avals_flat, args_tree, **_):
+def _swap_abstract_eval(*avals_flat, args_tree):
   ref, transforms, val, mask = args_tree.unflatten(avals_flat)
   assert transforms is not None
   transformed_ref = pallas_core.TransformedRef(ref, transforms)
@@ -314,7 +302,8 @@ def _swap_abstract_eval(*avals_flat, args_tree, **_):
   expected_output_dtype = transformed_ref.dtype
   if expected_output_shape != val.shape:
     raise ValueError(
-        f"Invalid shape for `swap`. Ref shape: {ref.shape}. "
+        f"Invalid shape for `swap`. Ref: {ref}. "
+        f"Expected shape: {expected_output_shape}. "
         f"Value shape: {val.shape}. Transforms: {transforms}. "
     )
   if expected_output_dtype != val.dtype:
@@ -363,7 +352,7 @@ def _swap_pp_rule(eqn, context, settings):
 jax_core.pp_eqn_rules[swap_p] = _swap_pp_rule
 
 
-def _swap_jvp(primals, tangents, *, args_tree, **params):
+def _swap_jvp(primals, tangents, *, args_tree):
   ref_primal, transforms, val_primal, mask = args_tree.unflatten(primals)
   ref_tangent, _, val_tangent, _ = args_tree.unflatten(tangents)
   val_tangent = ad_util.instantiate(val_tangent)
@@ -371,12 +360,10 @@ def _swap_jvp(primals, tangents, *, args_tree, **params):
       swap_p.bind(
           *tree_util.tree_leaves((ref_primal, transforms, val_primal, mask)),
           args_tree=args_tree,
-          **params,
       ),
       swap_p.bind(
           *tree_util.tree_leaves((ref_tangent, transforms, val_tangent, mask)),
           args_tree=args_tree,
-          **params,
       ),
   )
 
@@ -385,7 +372,7 @@ ad.primitive_jvps[swap_p] = _swap_jvp
 
 
 @state_discharge.register_discharge_rule(swap_p)
-def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
+def _swap_discharge_rule(ctx, *args_flat, args_tree):
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   transforms = list(transforms)
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
@@ -395,7 +382,7 @@ def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
   *prev_transforms, idx = transforms
   assert isinstance(idx, NDIndexer)
   ref = state_discharge.transform_array(ref, prev_transforms)
-  if all((isinstance(s, Slice) or not s.shape) for s in idx.indices):  # pyrefly: ignore[missing-attribute]
+  if all(isinstance(s, (Slice, int)) or not s.shape for s in idx.indices):
     # TODO(ayx): support strided load/store in interpret mode.
     for s in idx.indices:
       if isinstance(s, Slice) and s.stride > 1:
@@ -404,7 +391,7 @@ def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
     scalar_dims = [
         i
         for i, s in enumerate(indices)
-        if not isinstance(s, Slice) and not s.shape  # pyrefly: ignore[missing-attribute]
+        if not isinstance(s, Slice) and (isinstance(s, int) or not s.shape)
     ]
     slice_starts = [s.start if isinstance(s, Slice) else s for s in indices]
     slice_sizes = tuple(s.size if isinstance(s, Slice) else 1 for s in indices)
@@ -433,41 +420,28 @@ def _swap_discharge_rule(ctx, *args_flat, args_tree, **_):
   return (x_new,) + (None,) * (len(ctx.in_avals) - 1), out
 
 
-def load(x_ref_or_view, idx, *, mask=None, other=None, cache_modifier=None,
-         eviction_policy=None, volatile=False) -> jax_typing.Array:
+def load(x_ref_or_view, idx, *, mask=None) -> jax_typing.Array:
   """Returns an array loaded from the given index.
 
-  If neither ``mask`` nor ``other`` is specified, this function has the same
-  semantics as ``x_ref_or_view[idx]`` in JAX.
+  If ``mask`` is not specified, this function has the same semantics as
+  ``x_ref_or_view[idx]`` in JAX.
 
   Args:
     x_ref_or_view: The ref to load from.
     idx: The indexer to use.
     mask: An optional boolean mask specifying which indices to load.
-      If mask is ``False`` and ``other`` is not given, no assumptions can
-      be made about the value in the resulting array.
-    other: An optional value to use for indices where mask is ``False``.
-    cache_modifier: TO BE DOCUMENTED.
-    eviction_policy: TO BE DOCUMENTED.
-    volatile: TO BE DOCUMENTED.
+      If mask is ``False``, no assumptions can be made about the value in
+      the resulting array.
   """
   x_ref, transforms = sp.get_ref_and_transforms(x_ref_or_view, idx, "load")
-  args_flat, args_tree = tree_util.tree_flatten(
-      (x_ref, transforms, mask, other)
-  )
-  return load_p.bind(
-      *args_flat,
-      args_tree=args_tree,
-      cache_modifier=cache_modifier,
-      eviction_policy=eviction_policy,
-      is_volatile=volatile,
-  )
+  args_flat, args_tree = tree_util.tree_flatten((x_ref, transforms, mask))
+  return load_p.bind(*args_flat, args_tree=args_tree)
 
-def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
+def swap(x_ref_or_view, idx, val, *, mask=None,
          _function_name="swap") -> jax_typing.Array:
   """Swaps the value at the given index and returns the old value.
 
-  See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
+  See :func:`~jax.pallas.load` for the meaning of the arguments.
 
   Returns:
     The value stored in the ref prior to the swap.
@@ -476,71 +450,15 @@ def swap(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None,
       x_ref_or_view, idx, _function_name
   )
   args_flat, args_tree = tree_util.tree_flatten((x_ref, transforms, val, mask))
-  return swap_p.bind(
-      *args_flat, args_tree=args_tree, eviction_policy=eviction_policy
-  )
+  return swap_p.bind(*args_flat, args_tree=args_tree)
 
-def store(x_ref_or_view, idx, val, *, mask=None, eviction_policy=None) -> None:
+def store(x_ref_or_view, idx, val, *, mask=None) -> None:
   """Stores a value at the given index.
 
-  See :func:`~jax.experimental.pallas.load` for the meaning of the arguments.
+  See :func:`~jax.pallas.load` for the meaning of the arguments.
   """
-  _ = swap(x_ref_or_view, idx, val, mask=mask, eviction_policy=eviction_policy,
-           _function_name="store")
+  _ = swap(x_ref_or_view, idx, val, mask=mask, _function_name="store")
 
-
-def _handle_small(dtype: jax_typing.DTypeLike):
-  """Ugly workaround to support types that don't allow automatic promotion."""
-  if dtype == jnp.int4:
-    return jnp.int8
-  if dtype == jnp.float8_e4m3b11fnuz:
-    return jnp.bfloat16
-  return dtype
-
-
-def dot(a, b, trans_a: bool = False, trans_b: bool = False,
-        allow_tf32: bool | None = None, precision=None):
-  """Computes the dot product of two arrays.
-
-  The inputs can optionally be transposed before computing the
-  product. Depending on the hardware, this can be cheaper than
-  computing the transpose beforehand.
-
-  Args:
-    a: The left-hand size of the dot product, of shape ``(..., N)``.
-    b: The right-hand size of the dot product, of shape ``(...N, M)``.
-    trans_a: Whether to transpose ``a`` before the product.
-    trans_b: Whether to transpose ``b`` before the product.
-    allow_tf32: Whether to use tf32 precision.
-      Mutually exclusive with ``precision``.
-    precision: Specifies the precision of the dot product.
-
-  See Also:
-    :func:`jax.numpy.dot`
-  """
-  if (a.ndim != 2) or (b.ndim != 2):
-    raise ValueError("`a` and `b` must be 2D arrays.")
-  lhs_contract_dim = 0 if trans_a else 1
-  rhs_contract_dim = 0 if not trans_b else 1
-  if allow_tf32 is not None:
-    if precision is not None:
-      raise ValueError("Only one of allow_tf32 and precision can be specified")
-    precision = lax.Precision.HIGH if allow_tf32 else lax.Precision.HIGHEST
-
-  dtype = jnp.promote_types(_handle_small(a.dtype), _handle_small(b.dtype))
-  if jnp.issubdtype(dtype, jnp.integer):
-    out_dtype = jnp.int32
-  elif dtype == jnp.float64:
-    out_dtype = jnp.float64
-  else:
-    out_dtype = jnp.float32
-  return lax.dot_general(
-      a,
-      b,
-      dimension_numbers=(((lhs_contract_dim,), (rhs_contract_dim,)), ((), ())),
-      precision=precision,
-      preferred_element_type=out_dtype,
-  )
 
 reciprocal_p = jax_core.Primitive("reciprocal")
 
@@ -597,12 +515,10 @@ def debug_print(fmt: str, *args: jax_typing.ArrayLike):
     fmt: A format string to be included in the output. The restrictions on the
       format string depend on the backend:
 
-      * On GPU, when using Triton, ``fmt`` must not contain any placeholders
-        (``{...}``), since it is always printed before any of the values.
-      * On GPU, when using the experimental Mosaic GPU backend, ``fmt`` must
-        contain a placeholder for each value to be printed. Format specs and
-        conversions are not supported. If a single value is provided, the value
-        may be an array. Otherwise, all values must be scalars.
+      * On GPU, ``fmt`` must contain a placeholder for each value to be printed.
+        Format specs and conversions are not supported. If a single value is
+        provided, the value may be an array. Otherwise, all values must be
+        scalars.
       * On TPU, if all inputs are scalars: If ``fmt`` contains placeholders,
         all values must be 32-bit integers or floats. If there are no
         placeholders, the values are printed after the format string.
@@ -637,29 +553,6 @@ def check_debug_print_format(
     )
 
 
-# All of those shenanigans are because we can't make TransformedRef a PyTree,
-# because they should appear as atomic JAX values to the users.
-# TODO(apaszke): This can be deleted once we make transforms in Mosaic GPU
-# inferred by the compiler.
-def wrap_with_transforms(
-    fun: Callable,
-    ref_transforms: tuple[tuple[state_types.Transform, ...], ...],
-) -> Callable:
-  if all(not t for t in ref_transforms):
-    return fun
-  def wrapped(*args, **kwargs):
-    args_ft = ft.flatten(
-        (args, kwargs), registry=tree_util.default_registry
-    )
-    transformed_ft = args_ft.map2(
-        ref_transforms,
-        lambda a, t: state_types.TransformedRef(a, t) if t else a
-    )
-    t_args, t_kwargs = transformed_ft.unflatten()
-    return fun(*t_args, **t_kwargs)
-  return wrapped
-
-
 run_scoped_p = jax_core.Primitive("run_scoped")
 run_scoped_p.multiple_results = True
 
@@ -685,7 +578,7 @@ def run_scoped(
 
   The positional and keyword arguments describe which reference types
   to allocate for each argument. Each backend has its own set of reference
-  types in addition to :class:`jax.experimental.pallas.MemoryRef`.
+  types in addition to :class:`jax.pallas.MemoryRef`.
 
   When ``collective_axes`` is specified, the same allocation will be returned for
   all programs that only differ in their program ids along the collective axes.
@@ -696,18 +589,7 @@ def run_scoped(
     collective_axes = (collective_axes,)
   flat_types = ft.flatten((types, kw_types),
                           registry=tree_util.default_registry)
-  # We allow ref avals to be transformed references.
   ref_avals = flat_types.map(lambda t: t.get_ref_aval())
-  avals = ref_avals.map(
-      lambda t: t.ref if isinstance(t, state_types.TransformedRef) else t
-  )
-  # Note that only a subset of all transforms can be found here, and they are
-  # never expected to contain any arrays.
-  ref_transforms = tuple(
-      t.transforms if isinstance(t, state_types.TransformedRef) else ()
-      for t in ref_avals.vals
-  )
-  f_with_transforms = wrap_with_transforms(f, ref_transforms)
   # Turn the function into a jaxpr. The body of run_scoped may have
   # effects (IO) on constvars (i.e. variables inherited from the
   # parent scope). Jax can't reason about effects to references that
@@ -715,9 +597,13 @@ def run_scoped(
   # there.
   with config.mutable_array_checks(False):
     jaxpr, out_avals = pe.trace_to_jaxpr_nocache(
-        f_with_transforms,
-        avals,
+        f,
+        ref_avals,
         api_util.debug_info("pallas run_scoped", f, types, kw_types))
+  ref_transforms = tuple(
+      s.get_ref_transforms() if hasattr(s, "get_ref_transforms") else ()
+      for s in flat_types.vals
+  )
   out = run_scoped_p.bind(*jaxpr.consts,
                           jaxpr=jaxpr,
                           collective_axes=collective_axes,
@@ -748,8 +634,7 @@ def _run_scoped_discharge_rule(
     *args_flat,
     jaxpr,
     collective_axes,
-    ref_transforms,
-    **_,
+    **params,
 ):
   if collective_axes:
     raise NotImplementedError(
@@ -776,7 +661,7 @@ def _run_scoped_discharge_rule(
   # are not discharged.
   out = run_scoped_p.bind(
       *args_flat, jaxpr=discharged_body, collective_axes=collective_axes,
-      ref_transforms=ref_transforms,
+      **params,
   )
   # Order of outputs:
   # (1) return values, (2) closed refs, (3) scoped refs.
@@ -837,7 +722,7 @@ def get_global(what: pallas_core.ScratchShape) -> jax_typing.Array:
 
   Args:
     what: The reference type to allocate. Each backend has its own set of
-      reference types (e.g., :class:`jax.experimental.pallas.mosaic_gpu.SemaphoreType` for GPU).
+      reference types (e.g., :class:`jax.pallas.mosaic_gpu.SemaphoreType` for GPU).
 
   Example::
 
@@ -943,13 +828,16 @@ def semaphore_read(sem_or_view) -> jax_typing.Array:
   flat_args, args_tree = tree_util.tree_flatten(args)
   return semaphore_read_p.bind(*flat_args, args_tree=args_tree)
 
-@semaphore_read_p.def_abstract_eval
+@semaphore_read_p.def_effectful_abstract_eval
 def _semaphore_read_abstract_eval(
     *avals,
     args_tree,
 ):
   del avals, args_tree
-  return jax_core.ShapedArray((), jnp.dtype("int32"))
+  return jax_core.ShapedArray((), jnp.dtype("int32")), {
+      sem_effect,
+      state.ReadEffect(0),
+  }
 
 def _semaphore_read_discharge_rule(ctx,
                                    *flat_args,
@@ -968,8 +856,27 @@ DeviceId = (
     | jax_typing.Array
     | None
     | tuple[int | jax_typing.Array, ...]
-    | dict[Any, int | jax_typing.Array]
+    | Mapping[Any, int | jax_typing.Array]
 )
+
+
+def canonicalize_device_id(device_id: DeviceId) -> DeviceId:
+  """Normalizes dict keys when single-axis and tuple keys are mixed."""
+  if (
+      isinstance(device_id, dict)
+      and any(isinstance(k, tuple) for k in device_id)
+      and not all(isinstance(k, tuple) for k in device_id)
+  ):
+    canonical = {
+        k if isinstance(k, tuple) else (k,): v for k, v in device_id.items()
+    }
+    if len(canonical) != len(device_id):
+      raise ValueError(
+          f"Duplicate axis key in device_id: {list(device_id.keys())}"
+      )
+    return canonical
+  return device_id
+
 
 class SemaphoreEffect(effects.Effect):
   pass
@@ -990,6 +897,7 @@ def semaphore_signal(
     device_id: DeviceId = None,
     device_id_type: DeviceIdType | None = None,
     core_index: int | jax_typing.Array | None = None,
+    _unsafe_no_write_effect: bool = False,
 ):
   """Increments the value of a semaphore.
 
@@ -1008,23 +916,25 @@ def semaphore_signal(
       ``device_id`` should be specified.
     core_index (optional): If on a multi-core device,
       specifies which core to signal.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on the semaphore Ref.
   """
+  # TODO(jakevdp): remove device_id_type argument for JAX v0.14.
   if device_id_type is not None:
-    deprecations.warn(
-        "jax-pallas-device-id-type",
-        "device_id_type is deprecated and will be removed in a future release.",
-        stacklevel=2,
+    raise ValueError(
+        "device_id_type was deprecated in JAX v0.12.0 and removed in JAX"
+        " v0.13.0."
     )
-  else:
-    device_id_type = DeviceIdType.MESH
   ref, transforms = _get_ref_and_transforms(sem_or_view)
   inc = jnp.asarray(inc, dtype=jnp.int32)
+  device_id = canonicalize_device_id(device_id)
   args = [ref, transforms, inc, device_id, core_index]
   flat_args, args_tree = tree_util.tree_flatten(args)
   semaphore_signal_p.bind(
       *flat_args,
       args_tree=args_tree,
-      device_id_type=device_id_type,
+      device_id_type=DeviceIdType.MESH,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
   )
 
 
@@ -1033,6 +943,7 @@ def _semaphore_signal_abstract_eval(
     *avals,
     args_tree,
     device_id_type: DeviceIdType,
+    _unsafe_no_write_effect: bool = False,
 ):
   (
       sem_aval,
@@ -1044,7 +955,10 @@ def _semaphore_signal_abstract_eval(
   check_sem_avals(sem_aval, sem_transforms_avals, "signal")
   if value_aval.dtype != jnp.dtype("int32"):
     raise ValueError(f"Must signal an int32 value, but got {value_aval.dtype}")
-  effs: set[effects.Effect] = {sem_effect}
+  rw_effect = (
+      state.ReadEffect(0) if _unsafe_no_write_effect else state.WriteEffect(0)
+  )
+  effs: set[effects.Effect] = {sem_effect, rw_effect}
   if device_id_aval is not None:
     device_id_flat_avals = tree_util.tree_leaves(device_id_aval)
     for aval in device_id_flat_avals:
@@ -1118,11 +1032,14 @@ def _semaphore_signal_pp_eqn(eqn: jax_core.JaxprEqn,
 jax_core.pp_eqn_rules[semaphore_signal_p] = _semaphore_signal_pp_eqn
 
 
-def _semaphore_signal_discharge_rule(ctx,
-                                     *flat_args,
-                                     args_tree,
-                                     device_id_type):
-  del device_id_type
+def _semaphore_signal_discharge_rule(
+    ctx,
+    *flat_args,
+    args_tree,
+    device_id_type,
+    _unsafe_no_write_effect: bool = False,
+):
+  del device_id_type, _unsafe_no_write_effect
   [ref, transforms, inc, device_id, core_index] = args_tree.unflatten(flat_args)
   if device_id is not None:
     raise NotImplementedError("Remote signal not implemented.")
@@ -1144,7 +1061,11 @@ semaphore_wait_p.multiple_results = True
 
 
 def semaphore_wait(
-    sem_or_view, value: int | jax_typing.Array = 1, *, decrement: bool = True
+    sem_or_view,
+    value: int | jax_typing.Array = 1,
+    *,
+    decrement: bool = True,
+    _unsafe_no_write_effect: bool = False,
 ):
   """Blocks execution of the current thread until a semaphore reaches a value.
 
@@ -1153,22 +1074,37 @@ def semaphore_wait(
     value: The target value that the semaphore should reach before unblocking.
     decrement: Whether to decrement the value of the semaphore after
       a successful wait.
+    _unsafe_no_write_effect: If True, emits `ReadEffect` instead of
+      `WriteEffect` on the semaphore Ref.
   """
   ref, transforms = _get_ref_and_transforms(sem_or_view)
   value = jnp.asarray(value, dtype=jnp.int32)
-  args = [ref, transforms, value, decrement]
+  args = [ref, transforms, value]
   flat_args, args_tree = tree_util.tree_flatten(args)
-  semaphore_wait_p.bind(*flat_args, args_tree=args_tree)
+  semaphore_wait_p.bind(
+      *flat_args,
+      args_tree=args_tree,
+      decrement=decrement,
+      _unsafe_no_write_effect=_unsafe_no_write_effect,
+  )
 
 @semaphore_wait_p.def_effectful_abstract_eval
-def _semaphore_wait_abstract_eval(*avals, args_tree):
-  sem_aval, sem_transforms_avals, value_aval, _ = tree_util.tree_unflatten(
+def _semaphore_wait_abstract_eval(
+    *avals,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
+):
+  sem_aval, sem_transforms_avals, value_aval = tree_util.tree_unflatten(
       args_tree, avals
   )
   check_sem_avals(sem_aval, sem_transforms_avals, "wait")
   if value_aval.dtype != jnp.dtype("int32"):
     raise ValueError("Must wait an int32 value.")
-  return [], {sem_effect}
+  effs: set[effects.Effect] = {sem_effect, state.ReadEffect(0)}
+  if decrement and not _unsafe_no_write_effect:
+    effs.add(state.WriteEffect(0))
+  return [], effs
 
 def _semaphore_wait_pp_eqn(eqn: jax_core.JaxprEqn,
                              context: jax_core.JaxprPpContext,
@@ -1176,11 +1112,11 @@ def _semaphore_wait_pp_eqn(eqn: jax_core.JaxprEqn,
   del settings
   invars = eqn.invars
   tree = eqn.params["args_tree"]
+  decrement = eqn.params["decrement"]
   (
       sem,
       sem_transforms,
       value,
-      decrement,
   ) = tree_util.tree_unflatten(tree, invars)
   parts = [
       pp.text("semaphore_wait"),
@@ -1196,10 +1132,15 @@ def _semaphore_wait_pp_eqn(eqn: jax_core.JaxprEqn,
   return pp.concat(parts)
 jax_core.pp_eqn_rules[semaphore_wait_p] = _semaphore_wait_pp_eqn
 
-def _semaphore_wait_discharge_rule(ctx,
-                                   *flat_args,
-                                   args_tree):
-  [ref, transforms, value, decrement] = args_tree.unflatten(flat_args)
+def _semaphore_wait_discharge_rule(
+    ctx,
+    *flat_args,
+    args_tree,
+    decrement: bool,
+    _unsafe_no_write_effect: bool = False,
+):
+  del _unsafe_no_write_effect
+  [ref, transforms, value] = args_tree.unflatten(flat_args)
   sem_value = _transform_semaphore(ref, transforms, ctx.in_avals[0])
   value = value.astype(pallas_core.SEMAPHORE_INTERPRET_DTYPE)
   if decrement:
@@ -1224,6 +1165,8 @@ def _device_id_dict_to_mesh(mesh_context: pallas_utils.MeshInfo | None, device_i
   physical_axis_dict = {}
   # Handle joint axes (i.e., one logical axis over >1 physical axes)
   for axis_name, idx in device_id_dict.items():
+    if isinstance(axis_name, tuple) and len(axis_name) == 1:
+      axis_name = axis_name[0]
     if isinstance(axis_name, tuple) and any(
         a in mesh_axis_sizes for a in axis_name
     ):

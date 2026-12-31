@@ -17,7 +17,6 @@ load(
     "if_building_jaxlib",
     "jax_visibility",
     "py_library_providing_imports_info",
-    "pytype_strict_library",
 )
 
 package(default_applicable_licenses = [])
@@ -29,9 +28,9 @@ py_library_providing_imports_info(
         "mlir/__init__.py",
         "mlir/dialects/__init__.py",
         "mosaic_gpu.py",
-        "triton.py",
     ],
-    lib_rule = pytype_strict_library,
+    strict_deps = True,
+    type_checking = True,
     visibility = ["//jax:internal"] + jax_visibility("lib"),
     deps = [
         "//jax:version",

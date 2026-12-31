@@ -32,8 +32,11 @@ from absl.testing import parameterized
 import jax
 from jax import api_util
 from jax import lax
+from jax import pallas as pl
 from jax._src import compilation_cache
 from jax._src import config
+from jax._src import core as jax_core
+from jax._src import deprecations
 from jax._src import flattree as ft
 from jax._src import shard_map
 from jax._src import state
@@ -44,18 +47,19 @@ from jax._src.lib.mlir import ir
 from jax._src.pallas import pallas_test_util as ptu
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import lowering as mosaic_lowering
+from jax._src.pallas.mosaic import primitives as mosaic_primitives
 from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import discharge as state_discharge
 from jax._src.state import utils as state_utils
 from jax.experimental import mesh_utils
 from jax.experimental import mosaic
-from jax.experimental import pallas as pl
 from jax.experimental.layout import Layout
 from jax.experimental.layout import with_layout_constraint
 from jax.experimental.mosaic.dialects import tpu
-from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas.ops.tpu import example_kernel
+import jax.ad_checkpoint
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 
@@ -65,24 +69,7 @@ P = jax.sharding.PartitionSpec
 
 partial = functools.partial
 
-
-def only_passes_in_interpret(
-    unless_generation: int | None = None, *args, **kwargs
-):
-  def decorator(f, *args, **kwargs):
-    def wrapper(self, *args, **kwargs):
-      if self.INTERPRET or (
-          unless_generation is not None
-          and jtu.is_device_tpu_at_least(unless_generation)
-      ):
-        f(self, *args, **kwargs)
-      else:
-        with self.assertRaises(Exception):
-          f(self, *args, **kwargs)
-
-    return wrapper
-
-  return decorator
+_count_pjit_lowerings = jtu.count_events('pallas_mosaic_pjit_lowering')
 
 
 def trace_to_jaxpr(f: Callable, *args: Any):
@@ -137,12 +124,17 @@ class TPUPipelineModeTest(ptu.PallasTPUTest):
         .compile()
         .as_text()
     )
-    pattern = (
-        r'"used_scoped_memory_configs":\[\{"memory_space":"1",.*?"size":"(\d+)"'
-    )
+    vmem_usages = [
+        int(cfg['size'])
+        for raw in re.findall(
+            r'"used_scoped_memory_configs"\s*:\s*(\[[^\]]*\])', compiled
+        )
+        for cfg in json.loads(raw)
+        if str(cfg.get('memory_space')) == '1'
+    ]
+    self.assertNotEmpty(vmem_usages)
     expected_vmem_usage = block_size * 4 * (2 + x_pmode.buffer_count + y_pmode.buffer_count)
-    vmem_usage = int(re.search(pattern, compiled).group(1))
-    self.assertEqual(vmem_usage, expected_vmem_usage)
+    self.assertEqual(vmem_usages[0], expected_vmem_usage)
     z = vadd(x, y)
     np.testing.assert_allclose(z, x + y)
 
@@ -283,11 +275,6 @@ class PallasCallScalarPrefetchTest(ptu.PallasTPUTest):
       scratch: bool, vmap: bool, dyn_grid: bool):
     # Tests what we process correctly all the various inputs and outputs:
     # dynamic_grid_dims, index, inputs, outputs, scratch.
-    if jtu.test_device_matches(['cpu']) and jax.config.x64_enabled:
-      self.skipTest(
-          'TODO: dslice(start, 1) raises error about slice inputs being int32'
-          ' and int64'
-      )
     to_store = np.arange(128, dtype=np.float32).reshape((1, 128))
     if vmap:
       x_shape = (4, 16, 128)
@@ -1460,19 +1447,23 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     )(x)
     np.testing.assert_array_equal(y, x)
 
-  def test_output_dma_semaphore_ref(self):
-    if self.INTERPRET:
-      self.skipTest('TODO(sharadmv, justinfu): Add interpret support for DMA.')
+  @parameterized.parameters(((),), ((2,),), ((2, 2),))
+  def test_output_dma_semaphore_ref(self, sem_shape):
+    idx = (0,) * len(sem_shape)
 
     def kernel(x_hbm_ref, y_hbm_ref, sem_out):
       pltpu.make_async_copy(
-          x_hbm_ref.at[pl.ds(8), :], y_hbm_ref.at[:, pl.ds(128)], sem_out
+          x_hbm_ref.at[pl.ds(8), :],
+          y_hbm_ref.at[:, pl.ds(128)],
+          sem_out.at[idx] if sem_shape else sem_out,
       ).start()
 
     def kernel2(x_hbm_ref, y_hbm_ref, sem_in, y_hbm_out):
       del y_hbm_out
       pltpu.make_async_copy(
-          x_hbm_ref.at[pl.ds(8), :], y_hbm_ref.at[:, pl.ds(128)], sem_in
+          x_hbm_ref.at[pl.ds(8), :],
+          y_hbm_ref.at[:, pl.ds(128)],
+          sem_in.at[idx] if sem_shape else sem_in,
       ).wait()
 
     x = jnp.arange(8 * 128.0).reshape((8, 128))
@@ -1490,7 +1481,7 @@ class PallasCallDMATest(ptu.PallasTPUTest):
           ],
           out_shape=[
               jax.ShapeDtypeStruct((8, 128), jnp.float32),
-              pltpu.SemaphoreType.DMA,
+              pltpu.SemaphoreType.DMA(sem_shape),
           ],
       )(x)
 
@@ -1588,8 +1579,11 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     np.testing.assert_allclose(y, x)
 
   def test_dma_with_regular_semaphore(self):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('Regular semaphores in DMAs require TPU v6+')
+    if not (
+        jtu.is_device_tpu(version=5, variant='p')
+        or jtu.is_device_tpu_at_least(6)
+    ):
+      self.skipTest('Regular semaphores in DMAs require TPU v5p or TPU v6+')
 
     def kernel(x_hbm_ref, y_hbm_ref):
       def body(x_ref, y_ref, sem):
@@ -1636,8 +1630,11 @@ class PallasCallDMATest(ptu.PallasTPUTest):
       )(x)
 
   def test_unrolled_dma_with_regular_semaphore_raises(self):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('Regular semaphores in DMAs require TPU v6+')
+    if not (
+        jtu.is_device_tpu(version=5, variant='p')
+        or jtu.is_device_tpu_at_least(6)
+    ):
+      self.skipTest('Regular semaphores in DMAs require TPU v5p or TPU v6+')
 
     def kernel(x_hbm_ref, y_hbm_ref):
       def body(x_ref, sem):
@@ -1708,21 +1705,33 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     expected = jnp.zeros_like(x[0:1, 0:2]).at[0, 1].set(x[4, 4])
     np.testing.assert_allclose(y, expected)
 
-  def test_vmem_vmem_dma(self):
-    def kernel(x_ref, y_ref):
-      def body(sem):
-        pltpu.async_copy(x_ref, y_ref, sem).wait()
-      pl.run_scoped(body, pltpu.SemaphoreType.DMA)
-    x = jnp.arange(8 * 128.).reshape((8, 128))
-    y = self.pallas_call(
+  @parameterized.product(
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int8),
+      slice_rows=(None, 8, 24),
+  )
+  def test_vmem_vmem_dma(
+      self, dtype: jnp.dtype, slice_rows: int | None
+  ) -> None:
+    shape = (64, 256)
+    window = slice(None) if slice_rows is None else slice(0, slice_rows)
+
+    def kernel(x_ref, y_ref, o_ref):
+      pltpu.sync_copy(y_ref, o_ref)
+      pltpu.sync_copy(x_ref.at[window], o_ref.at[window])
+
+    x = jnp.arange(math.prod(shape)).astype(dtype).reshape(shape)
+    y = jnp.zeros_like(x)
+    out = self.pallas_call(
         kernel,
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
         ],
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
-    )(x)
-    np.testing.assert_allclose(y, x)
+        out_shape=jax.ShapeDtypeStruct(shape, dtype),
+        input_output_aliases={1: 0},
+    )(x, y)
+    np.testing.assert_array_equal(out, y.at[window].set(x[window]))
 
   def test_hbm_vmem_dma_slicing(self):
     def kernel(x_hbm_ref, y_ref):
@@ -1999,7 +2008,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     expected = jnp.arange(nrows)[:, None] + jnp.arange(ncols)[None, :]
     np.testing.assert_array_equal(y, expected)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2022,7 +2036,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(*xs)
     np.testing.assert_array_equal(y, x)
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_smem_index(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     @partial(
         pl.pallas_call,
         in_specs=[
@@ -2045,7 +2064,12 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(idx, x0, x1)
     np.testing.assert_allclose(y, [x0, x1][idx][0:8])
 
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_nested(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
     @partial(
         pl.pallas_call,
@@ -2072,7 +2096,68 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     y = kernel(*xs)
     np.testing.assert_array_equal(y[:, :128], x[:, :128])
 
+  @parameterized.named_parameters(
+      ("at", lambda r: r.at[8:]),
+      ("reshape", lambda r: r.reshape(2, 8, 128).at[1]),
+      ("bitcast", lambda r: r.bitcast(jnp.int16).at[16:].bitcast(jnp.int32)),
+      ("pad_ref", lambda r: pl.pad_ref(r.at[8:], (8, 128)), pltpu.VMEM, 100),
+      ("annotate", lambda r: pltpu.annotate(r.at[8:], no_hazard=True),
+       pltpu.VMEM),
+      ("memory_space_cast", lambda r: r.at[8:].memory_space_cast(pltpu.HBM)))
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
+  def test_select_ref_transformed(
+      self, transform, mem_space=pltpu.HBM, cols=128):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
+    @partial(
+        pl.pallas_call,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
+        + [pl.BlockSpec(memory_space=mem_space)] * 2,
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        scratch_shapes=[pltpu.SemaphoreType.DMA])
+    def kernel(idx_ref, x0_ref, x1_ref, y_ref, sem):
+      ref = pl.select_ref(idx_ref[...], x0_ref, x1_ref)
+      pltpu.async_copy(transform(ref), y_ref, sem).wait()
+
+    x0, x1 = jnp.split(jnp.arange(2 * 16 * cols).reshape((32, cols)), 2)
+    jaxpr_str = str(jax.make_jaxpr(kernel)(jnp.int32(0), x0, x1))
+    self.assertRegex(jaxpr_str, r"\{select\([a-z]+\)\}")
+    for idx, x in enumerate((x0, x1)):
+      out = kernel(jnp.int32(idx), x0, x1)
+      np.testing.assert_array_equal(out[:, :cols], x[8:])
+
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
+  def test_select_ref_nested_imbalanced(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
+    @partial(
+        pl.pallas_call,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * 2
+        + [pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        scratch_shapes=[pltpu.SemaphoreType.DMA])
+    def kernel(i_ref, j_ref, a_ref, b_ref, c_ref, out_ref, sem):
+      inner = pl.select_ref(j_ref[...], a_ref, b_ref)
+      src = pl.select_ref(i_ref[...], inner, c_ref).at[8:]
+      pltpu.async_copy(src, out_ref, sem).wait()
+
+    a, b, c = jnp.split(jnp.arange(3 * 16 * 128).reshape((48, 128)), 3)
+    for (i, j), expected in [((0, 0), a), ((0, 1), b), ((1, 0), c)]:
+      out = kernel(jnp.int32(i), jnp.int32(j), a, b, c)
+      np.testing.assert_array_equal(out, expected[8:])
+
+  @jtu.ignore_warning(
+      category=DeprecationWarning, message="jax.pallas.select_ref is deprecated"
+  )
   def test_select_ref_dst(self):
+    if deprecations.is_accelerated_attribute(pl, "select_ref"):
+      self.skipTest("jax.pallas.select_ref deprecation is accelerated.")
     num_refs = 4
 
     @jax.jit
@@ -2125,6 +2210,93 @@ class PallasCallDMATest(ptu.PallasTPUTest):
     for i in range(10):
       x = jnp.full(shape, i, dtype=jnp.int32)
       np.testing.assert_array_equal(fn(x), x)
+
+  def test_dma_stride_2gib(self):
+    def kernel(x_ref, o_ref):
+      pltpu.sync_copy(x_ref.at[:, pl.ds(0, 1)], o_ref)
+
+    f = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((2, 1, 8, 128), jnp.bfloat16),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+    )
+    expected = jnp.arange(2 * 8 * 128, dtype=jnp.bfloat16).reshape(2, 1, 8, 128)
+    x = jax.jit(
+        lambda e: jnp.zeros((2, 2**20, 8, 128), dtype=jnp.bfloat16)
+        .at[:, :1]
+        .set(e)
+    )(expected)
+    np.testing.assert_array_equal(f(x), expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='contiguous_32b',
+          shape=(8, 128),
+          src_slc=(slice(0, 1), slice(0, 8)),
+          dst_slc=(slice(1, 2), slice(0, 8)),
+      ),
+      dict(
+          testcase_name='strided_1d_32b',
+          shape=(8, 128),
+          src_slc=(slice(0, 4), slice(0, 8)),
+          dst_slc=(slice(4, 8), slice(0, 8)),
+      ),
+      dict(
+          testcase_name='strided_1d_96b',
+          shape=(8, 128),
+          src_slc=(slice(0, 4), slice(0, 24)),
+          dst_slc=(slice(4, 8), slice(0, 24)),
+      ),
+      dict(
+          testcase_name='strided_2d_64b',
+          shape=(4, 8, 128),
+          src_slc=(slice(0, 2), slice(0, 4), slice(0, 16)),
+          dst_slc=(slice(2, 4), slice(4, 8), slice(0, 16)),
+      ),
+      dict(
+          testcase_name='strided_4d_32b',
+          shape=(3, 3, 3, 8, 128),
+          src_slc=(
+              slice(0, 2),
+              slice(0, 2),
+              slice(0, 2),
+              slice(0, 4),
+              slice(0, 8),
+          ),
+          dst_slc=(
+              slice(1, 3),
+              slice(1, 3),
+              slice(1, 3),
+              slice(4, 8),
+              slice(0, 8),
+          ),
+      ),
+  )
+  def test_sub_512b_dma(self, shape, src_slc, dst_slc):
+    if not (
+        jtu.is_device_tpu(version=5, variant='p')
+        or jtu.is_device_tpu_at_least(6)
+    ):
+      self.skipTest('Sub-512B DMA requires TPU v5p or TPU v6+')
+
+    def kernel(x_hbm, o_hbm, vmem):
+      pltpu.sync_copy(x_hbm.at[src_slc], vmem.at[src_slc])
+      pltpu.sync_copy(vmem.at[src_slc], vmem.at[dst_slc])
+      pltpu.sync_copy(vmem.at[dst_slc], o_hbm.at[dst_slc])
+
+    fn = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(shape, jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[pltpu.VMEM(shape, jnp.float32)],
+        input_output_aliases={0: 0},
+    )
+    x = np.arange(math.prod(shape), dtype=np.float32).reshape(shape)
+    expected = x.copy()
+    expected[dst_slc] = x[src_slc]
+    np.testing.assert_array_equal(fn(x), expected)
 
 
 class PallasCallDMAInterpretTest(PallasCallDMATest):
@@ -2225,6 +2397,39 @@ class PallasCallDMAInterpretTest(PallasCallDMATest):
 
 
 class PallasCallTest(ptu.PallasTPUTest):
+
+  @jtu.thread_unsafe_test()
+  def test_cond_extui(self):
+    # NOTE: If the ``cond`` lowering changes, we might need to also update
+    # the logic in the canonicalize-memory-space pass.
+    if self.INTERPRET:
+      self.skipTest('Not supported in interpret mode.')
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        grid=(1,),
+    )
+    def kernel(x_ref, y_ref):
+      @pl.when(pl.program_id(0) == 0)
+      def on_true():
+        y_ref[...] = x_ref[...]
+
+    with mock.patch.object(
+        mosaic,
+        'lower_module_to_custom_call',
+        wraps=mosaic.lower_module_to_custom_call,
+    ) as mock_lower:
+      jax.jit(kernel).lower(jax.ShapeDtypeStruct((8, 128), jnp.float32))
+
+    mock_lower.assert_called_once()
+    module = mock_lower.call_args.kwargs['module']
+    self.assertRegex(
+        str(module),
+        r'(?s)%(?P<ext>\d+) = arith\.extui %\d+ : i1 to i32.*'
+        r'%(?P<cmp>\d+) = arith\.cmpi ne, %(?P=ext), %c0_i32[^\s]* : i32.*'
+        r'scf\.if %(?P=cmp)',
+    )
 
   def test_memory_space_like(self):
     x = jax.ShapeDtypeStruct((2, 3), jnp.float32)
@@ -2334,11 +2539,6 @@ class PallasCallTest(ptu.PallasTPUTest):
   def test_replicated_broadcast_reduction(
       self, m, replicated, reduced_dims, dty, reduce_func
   ):
-    if not jtu.is_device_tpu_at_least(4) and len(replicated) == 2:
-      self.skipTest(
-          'Brodcast in both sublanes and lanes not supported on this hardware'
-      )
-
     in_shape = (1 if replicated[0] else m, 1 if replicated[1] else m)
     red_shape = [m, m]
     for d in reduced_dims:
@@ -2387,8 +2587,6 @@ class PallasCallTest(ptu.PallasTPUTest):
       ('case_c_i32', jnp.int32, (1, 4, 1), (64, 4, 4), (256, 4, 1)),
   )
   def test_broadcast_then_reshape(self, dtype, src, mid, dst):
-    if not jtu.is_libtpu_at_least('0.0.50'):
-      self.skipTest('Requires libtpu >= 0.0.50')
     if src == (1, 8, 1) and not jtu.is_device_tpu_at_least(5):
       self.skipTest('Requires TPU v5+ for sublane gather')
 
@@ -2529,8 +2727,6 @@ class PallasCallTest(ptu.PallasTPUTest):
   ):
     if not jtu.is_device_tpu_at_least(4):
       self.skipTest('Large second minor layout requires TPU v4+')
-    if not jtu.is_libtpu_at_least('0.0.49'):
-      self.skipTest('Test requires libtpu >= 0.0.49')
 
     sublane_count = pltpu.get_tpu_info().num_sublanes
     lane_count = pltpu.get_tpu_info().num_lanes
@@ -2570,6 +2766,64 @@ class PallasCallTest(ptu.PallasTPUTest):
     b = jax.random.normal(k2, (k, n), dtype=jnp.bfloat16)
     out, expected = matmul_then_pallas(a, b)
     np.testing.assert_array_equal(out, expected)
+
+  @parameterized.product(
+      block_rows=[1, 2, 4],
+      dtype=[jnp.float32, jnp.bfloat16],
+      small_blocks=['input', 'output'],
+  )
+  def test_blocks_smaller_than_sublane_tiling(
+      self, block_rows, dtype, small_blocks
+  ):
+    if not jtu.is_libtpu_at_least('0.0.54'):
+      self.skipTest('Requires libtpu >= 0.0.54')
+
+    # The smallest 2nd minor tiling covers one sublane, or two before TPU v4.
+    min_rows = 4 // jnp.dtype(dtype).itemsize
+    if not jtu.is_device_tpu_at_least(4):
+      min_rows *= 2
+    if block_rows < min_rows:
+      self.skipTest(f'Blocks need at least {min_rows} rows')
+
+    sublane_count = pltpu.get_tpu_info().num_sublanes
+    lane_count = pltpu.get_tpu_info().num_lanes
+    # The array is tiled with (sublane_count, lane_count). Its last tile of rows
+    # is only partially used, and the last block is padded along the lanes.
+    shape = (2, 2 * sublane_count + 4, 3 * lane_count)
+    bn = 2 * lane_count
+    grid = (shape[0], shape[1] // block_rows, 2)
+    # The same array with one row block per index of an extra dimension. Its
+    # blocks span the whole 2nd minor dimension, so they are not retiled.
+    split_shape = (shape[0], grid[1], block_rows, shape[2])
+    small_spec = pl.BlockSpec((1, block_rows, bn), lambda l, i, j: (l, i, j))
+    split_spec = pl.BlockSpec(
+        (1, 1, block_rows, bn), lambda l, i, j: (l, i, 0, j)
+    )
+
+    def kernel(x_ref, o_ref):
+      if small_blocks == 'input':
+        o_ref[0] = x_ref[...]
+      else:
+        o_ref[...] = x_ref[0]
+
+    x = (jnp.arange(math.prod(shape)) % 251).astype(dtype).reshape(shape)
+    if small_blocks == 'input':
+      out = self.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct(split_shape, dtype),
+          in_specs=[small_spec],
+          out_specs=split_spec,
+          grid=grid,
+      )(x)
+    else:
+      out = self.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct(shape, dtype),
+          in_specs=[split_spec],
+          out_specs=small_spec,
+          grid=grid,
+      )(x.reshape(split_shape))
+    np.testing.assert_array_equal(out.reshape(shape), x)
 
   def test_jitted_kernel_with_program_id(self):
     @jax.jit
@@ -2679,6 +2933,46 @@ class PallasCallTest(ptu.PallasTPUTest):
 
     self.assertEqual(y[0], 10)
     self.assertIn('scf.for', get_output())
+
+  @parameterized.parameters([1, 2, True])
+  def test_scan_and_while_fori_loop_index_carry(self, unroll):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct((6,), jnp.int32),
+        in_specs=(pl.BlockSpec(memory_space=pltpu.SMEM),),
+        out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+    )
+    def f(x_ref, y_ref):
+      def scan_body(carry, _):
+        i, acc = carry
+        return (i + 1, acc + i), None
+
+      (static_i, static_acc), _ = lax.scan(
+          scan_body, (jnp.int32(5), jnp.int32(0)), None, length=4, unroll=unroll
+      )
+      (dyn_i, dyn_acc), _ = lax.scan(
+          scan_body, (x_ref[0], jnp.int32(0)), None, length=4, unroll=unroll
+      )
+      while_i, _, while_acc = lax.while_loop(
+          lambda s: s[0] < s[1],
+          lambda s: (s[0] + 1, s[1], s[2] + s[0]),
+          (x_ref[0], x_ref[1], jnp.int32(0)),
+      )
+      y_ref[0] = static_i
+      y_ref[1] = static_acc
+      y_ref[2] = dyn_i
+      y_ref[3] = dyn_acc
+      y_ref[4] = while_i
+      y_ref[5] = while_acc
+
+    y = f(jnp.array([7, 3], dtype=jnp.int32))
+    np.testing.assert_array_equal(
+        y, np.array([9, 26, 11, 34, 7, 0], dtype=np.int32)
+    )
+    y_active = f(jnp.array([2, 6], dtype=jnp.int32))
+    np.testing.assert_array_equal(
+        y_active, np.array([9, 26, 6, 14, 6, 14], dtype=np.int32)
+    )
 
   @jtu.thread_unsafe_test()  # Patches ``sys.stdout``.
   def test_arg_name_locs(self):
@@ -2794,9 +3088,6 @@ class PallasCallTest(ptu.PallasTPUTest):
 
   @parameterized.parameters(jnp.float32, jnp.bfloat16, jnp.int32)
   def test_load_vmem_before_aliasing_store(self, dtype):
-    if not jtu.is_libtpu_at_least('0.0.50'):
-      self.skipTest('Requires libtpu >= 0.0.50')
-
     rows, lanes = 32, 256
 
     def kernel(i_ref, a_ref, b_ref, v_ref, o_ref, t):
@@ -2832,6 +3123,214 @@ class PallasCallTest(ptu.PallasTPUTest):
     for k in (2, 1):
       out = jax.jit(fn)(np.array([k, 0], np.int32), a, b, v)
       np.testing.assert_array_equal(out, a)
+
+  @parameterized.parameters(pltpu.VMEM, pltpu.HBM)
+  def test_has_memory_space_and_cast(self, input_memory_space):
+    if input_memory_space is pltpu.VMEM and not jtu.is_device_tpu_at_least(5):
+      self.skipTest('Requires TPU V5+ for VMEM')
+
+    expected_offset = {pltpu.VMEM: 1.0, pltpu.HBM: 2.0}
+
+    def kernel(x_ref, y_ref):
+      def on_vmem():
+        x_vmem = x_ref.memory_space_cast(pltpu.VMEM)
+        self.assertEqual(x_vmem.memory_space, pltpu.VMEM)
+        y_ref[...] = x_vmem[...] + 1.0
+
+      def on_other():
+        x_hbm = x_ref.memory_space_cast(pltpu.HBM)
+        self.assertEqual(x_hbm.memory_space, pltpu.HBM)
+        pltpu.sync_copy(x_hbm, y_ref)
+        y_ref[...] += 2.0
+
+      lax.cond(pltpu.has_memory_space(x_ref, pltpu.VMEM), on_vmem, on_other)
+
+    @jax.jit
+    def f(x):
+      x = pltpu.with_memory_space_constraint(x, memory_space=input_memory_space)
+      return self.pallas_call(
+          kernel, out_shape=x, in_specs=[pl.BlockSpec(memory_space=pl.ANY)]
+      )(x)
+
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    np.testing.assert_array_equal(f(x), x + expected_offset[input_memory_space])
+
+  def test_memory_space_cast_errors(self):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=(),
+        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+    )
+    def kernel(x_ref):
+      x_ref.memory_space_cast(pltpu.VMEM).memory_space_cast(pltpu.VMEM)
+
+    with self.assertRaisesRegex(
+        ValueError, 'Multiple memory_space_casts are not allowed'
+    ):
+      kernel(jnp.ones((8, 128), dtype=jnp.float32))
+
+  @parameterized.parameters(
+      (
+          pltpu.VMEM,
+          lambda r: r,
+          pltpu.VMEM,
+          'Ref must have pl.ANY memory space',
+      ),
+      (
+          pl.ANY,
+          lambda r: r.memory_space_cast(pltpu.VMEM),
+          pltpu.VMEM,
+          'Ref must have pl.ANY memory space',
+      ),
+      (
+          pl.ANY,
+          lambda r: r,
+          pl.ANY,
+          r'has_memory_space.*pl\.ANY.* is not supported',
+      ),
+  )
+  def test_has_memory_space_errors(
+      self, in_memory_space, transform, target_memory_space, error_regex
+  ):
+    @functools.partial(
+        self.pallas_call,
+        out_shape=(),
+        in_specs=[pl.BlockSpec(memory_space=in_memory_space)],
+    )
+    def kernel(x_ref):
+      pltpu.has_memory_space(transform(x_ref), target_memory_space)
+
+    with self.assertRaisesRegex(ValueError, error_regex):
+      kernel(jnp.ones((8, 128), dtype=jnp.float32))
+
+  def test_axis_index_grid_names_cache_isolation(self):
+    def named_kernel(x_ref, y_ref):
+      y_ref[...] = x_ref[...] + lax.axis_index('x').astype(x_ref.dtype)
+
+    spec_2d = pl.BlockSpec((8, 128), lambda i, j: (i, j))
+    f_xy = self.pallas_call(
+        named_kernel,
+        out_shape=jax.ShapeDtypeStruct((16, 256), jnp.int32),
+        in_specs=[spec_2d],
+        out_specs=spec_2d,
+        grid=(('x', 2), ('y', 2)),
+    )
+    f_yx = self.pallas_call(
+        named_kernel,
+        out_shape=jax.ShapeDtypeStruct((16, 256), jnp.int32),
+        in_specs=[spec_2d],
+        out_specs=spec_2d,
+        grid=(('y', 2), ('x', 2)),
+    )
+
+    x = jnp.zeros((16, 256), dtype=jnp.int32)
+    out_xy, out_yx = jax.jit(lambda x: (f_xy(x), f_yx(x)))(x)
+    expected_xy = np.broadcast_to(
+        np.repeat(np.array([[0], [1]], dtype=np.int32), 8, axis=0),
+        (16, 256),
+    )
+    expected_yx = np.broadcast_to(
+        np.repeat(np.array([[0, 1]], dtype=np.int32), 128, axis=1),
+        (16, 256),
+    )
+    np.testing.assert_array_equal(out_xy, expected_xy)
+    np.testing.assert_array_equal(out_yx, expected_yx)
+
+  def test_cached_jit_helper_with_grid_indices(self):
+    @jax.jit
+    def add_grid_indices(x):
+      return x + pl.program_id(1), 10 * lax.axis_index('x')
+
+    def kernel(x_ref, y_ref):
+      a, b = add_grid_indices(x_ref[...])
+      c, d = add_grid_indices(a + b)
+      y_ref[...] = c + d
+
+    spec = pl.BlockSpec((8, 128), lambda i, j: (i, j))
+    x = jnp.arange(16 * 256, dtype=jnp.int32).reshape(16, 256)
+    with _count_pjit_lowerings() as count:
+      out = self.pallas_call(
+          kernel,
+          out_shape=jax.ShapeDtypeStruct((16, 256), jnp.int32),
+          in_specs=[spec],
+          out_specs=spec,
+          grid=(('x', 2), ('y', 2)),
+      )(x)
+    self.assertEqual(count(), 1)
+    i_idx = np.arange(16, dtype=np.int32)[:, None] // 8
+    j_idx = np.arange(256, dtype=np.int32)[None, :] // 128
+    np.testing.assert_array_equal(out, x + 2 * (j_idx + 10 * i_idx))
+
+
+class PallasPadRefTest(ptu.PallasTPUTest):
+
+  def test_pad_ref_block_arg(self):
+    def kernel(x_ref, out_ref):
+      padded_x = pl.pad_ref(x_ref, (8, 128))
+      padded_out = pl.pad_ref(out_ref, (8, 128))
+      padded_out[...] = padded_x[...] + 1
+
+    x = jnp.arange(5 * 100, dtype=jnp.float32).reshape((5, 100))
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+    )(x)
+    np.testing.assert_array_equal(out, x + 1)
+
+  def test_pad_ref_slice(self):
+    def kernel(x_ref, out_ref):
+      padded_x = pl.pad_ref(x_ref.at[pl.ds(1, 1)], (1, 16, 128))
+      padded_out = pl.pad_ref(out_ref.at[pl.ds(1, 1)], (1, 16, 128))
+      padded_out[...] = padded_x[...] + 1
+
+    x = jnp.arange(2 * 10 * 128, dtype=jnp.float32).reshape((2, 10, 128))
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+    )(x)
+    np.testing.assert_array_equal(out[1], x[1] + 1)
+
+  def test_pad_ref_reshape(self):
+    def kernel(x_ref, out_ref):
+      padded_x = pl.pad_ref(x_ref.reshape((4, 10, 128)), (4, 16, 128))
+      padded_out = pl.pad_ref(out_ref.reshape((4, 10, 128)), (4, 16, 128))
+      padded_out[...] = padded_x[...] + 1
+
+    x = jnp.arange(2 * 2 * 10 * 128, dtype=jnp.float32).reshape((2, 2, 10, 128))
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+    )(x)
+    np.testing.assert_array_equal(out, x + 1)
+
+  def test_pad_ref_bitcast(self):
+    def kernel(x_ref, out_ref):
+      padded_x = pl.pad_ref(x_ref.bitcast(jnp.bfloat16), (16, 128))
+      padded_out = pl.pad_ref(out_ref.bitcast(jnp.bfloat16), (16, 128))
+      padded_out[...] = padded_x[...] + jnp.bfloat16(1)
+
+    x = jnp.zeros((5, 128), dtype=jnp.int32)
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+    )(x)
+    expected = jax.lax.bitcast_convert_type(
+        jnp.ones((5, 128, 2), dtype=jnp.bfloat16), jnp.int32
+    )
+    np.testing.assert_array_equal(out, expected)
+
+  def test_pad_ref_squeeze(self):
+    def kernel(x_ref, out_ref):
+      padded_x = pl.pad_ref(x_ref.at[1], (16, 128))
+      padded_out = pl.pad_ref(out_ref.at[1], (16, 128))
+      padded_out[...] = padded_x[...] + 1
+
+    x = jnp.arange(2 * 10 * 128, dtype=jnp.float32).reshape((2, 10, 128))
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+    )(x)
+    np.testing.assert_array_equal(out[1], x[1] + 1)
 
 
 @jtu.with_config(jax_pallas_poison_buffers=True)
@@ -2875,6 +3374,33 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     self.assertTrue(np.all(y_i32 == -(1 << 31)))
     self.assertTrue(np.all(y_i8 == -128))
     self.assertTrue(np.all(y_bool == True))
+
+  def test_poison_buffers_smem(self):
+    out_shape = (
+        jax.ShapeDtypeStruct((), jnp.float32),
+        jax.ShapeDtypeStruct((2, 3), jnp.float32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+        jax.ShapeDtypeStruct((2,), jnp.int8),
+        jax.ShapeDtypeStruct((2,), jnp.bool_),
+    )
+
+    def kernel(*out_refs):
+      for s, out_ref in zip(out_shape, out_refs):
+        ref = jax.empty_ref(s, memory_space=pltpu.SMEM)
+        for idx in np.ndindex(s.shape):
+          out_ref[idx] = ref[idx]
+
+    y_scalar, y_f32, y_i32, y_i8, y_bool = self.pallas_call(
+        kernel,
+        out_shape=out_shape,
+        out_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * len(out_shape),
+    )()
+
+    self.assertTrue(np.isnan(y_scalar))
+    self.assertTrue(np.all(np.isnan(y_f32)))
+    self.assertTrue(np.all(y_i32 == -(1 << 31)))
+    self.assertTrue(np.all(y_i8 == -128))
+    self.assertTrue(np.all(y_bool))
 
   @parameterized.parameters([
       pl.Buffered(1),
@@ -3271,6 +3797,42 @@ class PallasCallPoisonTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(y_p, f(x) * 2)
     np.testing.assert_array_equal(dx, dy * 2)
 
+  def test_custom_jvp_symbolic_zeros(self):
+    @jax.custom_jvp
+    def f(x):
+      return jnp.tanh(x)
+
+    def f_jvp(primals, tangents):
+      (x,), (dx,) = primals, tangents
+      return jnp.tanh(x), dx * 2
+
+    f.defjvp(f_jvp, symbolic_zeros=True)
+
+    def kernel(x_ref, dx_ref, y_ref, dy_ref, c_ref):
+      @jax.custom_vjp
+      def g(v):
+        return v + x_ref[...]
+
+      g.defvjp(lambda v: (g(v), None), lambda _, ct: (ct,))
+
+      y_ref[...] = f(x_ref[...])
+      _, dy_ref[...] = jax.jvp(f, (x_ref[...],), (dx_ref[...],))
+      c_ref[...] = g(dx_ref[...])
+
+    x = jax.random.normal(jax.random.key(0), (8, 128), dtype=jnp.float32)
+    dx = jax.random.normal(jax.random.key(1), (8, 128), dtype=jnp.float32)
+    y, dy, c = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        ),
+    )(x, dx)
+    np.testing.assert_array_equal(y, f(x))
+    np.testing.assert_array_equal(dy, dx * 2)
+    np.testing.assert_array_equal(c, dx + x)
+
   @parameterized.parameters([
       jnp.int4,
       jnp.int8,
@@ -3482,6 +4044,7 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     ]
 
     @parameterized.parameters(_DEFAULT_INT_TYPES)
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
       return func(*args, **kwargs)
 
@@ -3502,8 +4065,9 @@ class PallasScalarIOpsTest(ptu.PallasTPUTest):
     else:
       with self.assertRaisesRegex(
           error_handling.MosaicError,
-          r'Not implemented: (Only i1 and i32 scalars are supported|Only i32'
-          r' arith\..* is supported)',
+          r'Not implemented: (Only i1 and i32 scalars are supported'
+          r'|Only i32 arith\..* is supported'
+          r'|Unsupported type( .*)? for arith\..*)',
       ):
         _ = pl.pallas_call(
             kernel,
@@ -3929,9 +4493,6 @@ class PallasCallRefTransformTest(ptu.PallasTPUTest):
     np.testing.assert_array_equal(y, x[8:16, :128])
 
   def test_column_sliced_ref_unaligned_sublane_slice(self):
-    if not jtu.is_libtpu_at_least('0.0.50'):
-      self.skipTest('Requires libtpu >= 0.0.50')
-
     x = jnp.arange(16 * 256, dtype=jnp.float32).reshape((16, 256))
 
     def load_kernel(x_ref, o_ref):
@@ -4007,6 +4568,42 @@ class PallasCallTraceTest(ptu.PallasTPUTest):
     self.assertEqual(num_start, 2)
     self.assertEqual(num_stop, 2)
 
+  @jtu.thread_unsafe_test()  # Patches `mosaic.lower_module_to_custom_call`.
+  def test_region_bodies_keep_enclosing_scopes(self):
+    def kernel(x_ref, o_ref):
+      with jax.named_scope('outer'):
+
+        @pl.when(pl.program_id(0) == 0)
+        def _():
+          @pl.loop(0, 2)
+          def _(_):
+            with jax.named_scope('inner'):
+              o_ref[...] = jnp.exp(x_ref[...])
+
+    asms = []
+    lower_module_to_custom_call = mosaic.lower_module_to_custom_call
+
+    def capture_lower_module_to_custom_call(*args, module, **kwargs):
+      asms.append(module.operation.get_asm(enable_debug_info=True))
+      return lower_module_to_custom_call(*args, module=module, **kwargs)
+
+    with mock.patch.object(
+        mosaic, 'lower_module_to_custom_call',
+        capture_lower_module_to_custom_call,
+    ):
+      jax.jit(
+          self.pallas_call(
+              kernel,
+              out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+              grid=(2,),
+          )
+      ).lower(jax.ShapeDtypeStruct((8, 128), jnp.float32))
+
+    (asm,) = asms
+    self.assertIn('"outer/inner/exp"', asm)
+    # Enclosing scopes are not opened again inside the region bodies.
+    self.assertEqual(asm.count('tpu.trace_start'), 2)
+
 
 class TPUBooleanTest(ptu.PallasTPUTest):
   """Tests for loading/storing from bool memrefs on TPUs.
@@ -4034,8 +4631,6 @@ class TPUBooleanTest(ptu.PallasTPUTest):
 
   @parameterized.parameters((False,), (True,))
   def test_scalar_bool_run_scoped(self, value):
-    if self.INTERPRET:
-      self.skipTest('run_scoped not supported in non-interpret mode.')
     def kernel(x_ref, o_ref):
       def inner_scope(scoped_ref):
         scoped_ref[0, 0] = jnp.logical_not(x_ref[0, 0])
@@ -4197,9 +4792,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
   """Tests for reported bugs. Only pass in interpret mode unless fixed."""
 
   def test_casting_bool_to_i8(self):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('Operation not supported on this TPU version.')
-
     def greater_than(x: jax.Array, y: jax.Array):
       def kernel(x_ref, y_ref, out_ref):
         cmp = (x_ref[...] > y_ref[...]).astype(jnp.int8)
@@ -4328,7 +4920,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
         out, np.broadcast_to(np.expand_dims(x, 2), (1, 256, 8, 128))
     )
 
-  @only_passes_in_interpret()
   def test_lane_dynamic_slice(self):
     """b/346849973"""
     x = np.arange(128, dtype=jnp.float32)
@@ -4545,6 +5136,45 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     ]
     expected = np.concatenate(rolled_splits, axis=0)
     np.testing.assert_array_equal(out, expected)
+
+  @parameterized.parameters(
+      dict(shape=(200,), slice_sizes=(64,), starts=(3,)),
+      dict(shape=(200,), slice_sizes=(64,), starts=(np.uint32(0xFFFFFFFF),)),
+      dict(shape=(15, 128), slice_sizes=(3, 128), starts=(3, 0)),
+      dict(shape=(8, 200), slice_sizes=(8, 64), starts=(0, 3)),
+      dict(shape=(8, 200), slice_sizes=(8, 1), starts=(0, 199)),
+      *(
+          dict(
+              shape=(4, 12, 200),
+              slice_sizes=(2, 4, 64),
+              starts=(1, -100, 1000),
+              dtype=dtype,
+          )
+          for dtype in (jnp.float32, jnp.bfloat16, jnp.int8, jnp.int4)
+      ),
+  )
+  def test_dynamic_slice(self, shape, slice_sizes, starts, dtype=jnp.float32):
+    if (
+        dtype == jnp.int4
+        and not self.INTERPRET
+        and not jtu.is_device_tpu_at_least(4)
+    ):
+      self.skipTest('Requires TPU v4+.')
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    starts = jnp.array(starts)
+
+    def kernel(starts_ref, x_ref, out_ref):
+      idx = tuple(pl.ds(starts_ref[i], s) for i, s in enumerate(slice_sizes))
+      out_ref[...] = x_ref[...][idx]
+
+    out = self.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(slice_sizes, dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1),
+    )(starts, x)
+    np.testing.assert_array_equal(
+        out, lax.dynamic_slice(x, starts, slice_sizes)
+    )
 
   def _test_strided_load(self, shape, slice_sizes, strides, dtype, starts=None):
     if starts is None:
@@ -4766,9 +5396,6 @@ class MiscellaneousTest(ptu.PallasTPUTest):
   def test_reshape_small_last_two_dims(
       self, input_output_major_dims, input_minor_dims, dtype
   ):
-    if not jtu.is_device_tpu_at_least(5):
-      self.skipTest('TPU v5+ required.')
-
     input_major_dims, output_major_dims = input_output_major_dims
     output_minor_dims = (input_minor_dims[1], input_minor_dims[0])
     input_shape = input_major_dims + input_minor_dims
@@ -4777,10 +5404,11 @@ class MiscellaneousTest(ptu.PallasTPUTest):
     def kernel(x_ref, y_ref):
       y_ref[...] = x_ref[...].reshape(output_shape)
 
-    key = jax.random.key(42)
-    x = jax.random.uniform(
-        key, shape=input_shape, minval=-10.0, maxval=10.0
-    ).astype(dtype)
+    x = (
+        np.random.default_rng(42)
+        .uniform(-10.0, 10.0, size=input_shape)
+        .astype(dtype)
+    )
     out = self.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(output_shape, dtype),
@@ -5090,6 +5718,9 @@ class MiscellaneousTest(ptu.PallasTPUTest):
           ((2, 3, 8, 15), (6, 2, 60)),
           ((2, 3, 4, 10), (24, 10)),
           ((2, 2, 6, 8), (4, 6, 8)),
+          # 1D <-> 2D / 1D <-> 3D
+          ((16,), (1, 4, 4)),
+          ((32,), (4, 8)),
       ],
       dtype=[
           jnp.float32,
@@ -5106,14 +5737,20 @@ class MiscellaneousTest(ptu.PallasTPUTest):
         (input_shape, output_shape),
         (output_shape, input_shape),
     ]:
+      if len(input_shape) == 1 or len(output_shape) == 1:
+        if dtype == jnp.int8 and not jtu.is_device_tpu_at_least(5):
+          self.skipTest('8-bit subelement masking requires TPU v5+')
+        if dtype == jnp.bfloat16 and not jtu.is_device_tpu_at_least(4):
+          self.skipTest('16-bit subelement masking requires TPU v4+')
 
       def kernel(x_ref, y_ref):
         y_ref[...] = x_ref[...].reshape(out_shape)
 
-      key = jax.random.key(42)
-      x = jax.random.uniform(
-          key, shape=in_shape, minval=-10.0, maxval=10.0
-      ).astype(dtype)
+      x = (
+          np.random.default_rng(42)
+          .uniform(-10.0, 10.0, size=in_shape)
+          .astype(dtype)
+      )
       out = self.pallas_call(
           kernel,
           out_shape=jax.ShapeDtypeStruct(out_shape, dtype),
@@ -5612,11 +6249,9 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       return self.pallas_call(
           body,
           out_shape=pltpu.SMEM((1,), dtype=jnp.int32),
-          grid_spec=pl.GridSpec(
               grid=(n,),
               in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)],
               out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
-          ),
       )(n)
 
     n = jax.random.randint(jax.random.key(0), (1,), 1, 10, dtype=jnp.int32)
@@ -5684,9 +6319,7 @@ class MiscellaneousTest(ptu.PallasTPUTest):
       if r % m == 0
   )
   def test_manual_dma_reshape_tc(self, n, m):
-    if self.INTERPRET:
-      self.skipTest('Interpret not supported for manual DMA test')
-    if not jtu.is_device_tpu_at_least(4):
+    if not self.INTERPRET and not jtu.is_device_tpu_at_least(4):
       self.skipTest('DMAs not supported on TPU generations <= 3')
 
     def kernel(x_hbm, y_hbm):
@@ -5741,6 +6374,31 @@ class MiscellaneousTest(ptu.PallasTPUTest):
         input_output_aliases={0: 0},
     )(x)
     np.testing.assert_array_equal(y, x + 1)
+
+  @parameterized.parameters(1, 2, 3, 5, 8)
+  def test_switch(self, num_branches):
+    def kernel(idx_ref, x_ref, o_ref):
+      branches = [lambda x, i=i: x + jnp.float32(i) for i in range(num_branches)]
+      o_ref[...] = lax.switch(idx_ref[0], branches, x_ref[...])
+
+    f = jax.jit(
+        self.pallas_call(
+            kernel,
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        )
+    )
+    x = jnp.zeros((8, 128), jnp.float32)
+    for index in range(-2, num_branches + 2):
+      out = f(jnp.array([index], jnp.int32), x)
+      expected = np.clip(index, 0, num_branches - 1)
+      np.testing.assert_array_equal(
+          out, np.full((8, 128), expected), err_msg=f'{index=}'
+      )
 
 
 class MiscellaneousInterpretTest(MiscellaneousTest):
@@ -5810,11 +6468,7 @@ class EmitPipelineTest(ptu.PallasTPUTest):
   )
   def test_emit_pipeline_small_window(self, tile_major, dtype):
     if not jtu.is_device_tpu_at_least(4) and tile_major == 1:
-      expected_error = (
-          jax.errors.JaxRuntimeError
-          if jtu.is_libtpu_at_least('0.0.48')
-          else error_handling.MosaicError
-      )
+      expected_error = jax.errors.JaxRuntimeError
       expect_ctx = self.assertRaisesRegex(
           expected_error,
           'The contiguous inner slice in the DMA transfer',
@@ -5825,7 +6479,8 @@ class EmitPipelineTest(ptu.PallasTPUTest):
     tile_major *= 32 // jnp.iinfo(dtype).bits
 
     def kernel(x_ref, y_ref, o_ref):
-      def body(x_vmem, y_vmem, o_vmem):
+      def body(step, x_vmem, y_vmem, o_vmem):
+        del step  # Unused.
         o_vmem[...] = (x_vmem[...].astype(jnp.int32) + y_vmem[...].astype(jnp.int32)).astype(dtype)
 
       pltpu.emit_pipeline(
@@ -5836,6 +6491,7 @@ class EmitPipelineTest(ptu.PallasTPUTest):
               pl.BlockSpec((tile_major, 128), lambda i, j: (i, j)),
           ),
           out_specs=pl.BlockSpec((tile_major, 128), lambda i, j: (i, j)),
+          _explicit_indices=True,
       )(x_ref, y_ref, o_ref)
 
     x = jax.random.randint(jax.random.key(1234), (128, 256,), -40, 40, dtype=dtype)
@@ -5848,6 +6504,41 @@ class EmitPipelineTest(ptu.PallasTPUTest):
           out_specs=pl.BlockSpec(memory_space=pl.ANY),
       )(x, y)
       np.testing.assert_array_equal(out, x + y)
+
+  @parameterized.product(
+      use_primitive=[False, True],
+      no_pipelining=[False, True],
+  )
+  def test_emit_pipeline_multicore_no_pipelining(
+      self, use_primitive, no_pipelining
+  ):
+    if not self.INTERPRET and not jtu.is_device_tpu_at_least(4):
+      self.skipTest('Only works on TPU v4+')
+    with config.use_emit_pipeline_primitive(use_primitive):
+      def pipeline_body(step, x_ref, o_ref):
+        del step  # Unused.
+        o_ref[...] = x_ref[...] + 1.0
+
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((4 * 8, 128), jnp.float32),
+          mesh=pltpu.TensorCoreMesh(axis_name='core'),
+          interpret=self.INTERPRET,
+      )
+      def kernel(x_hbm_ref, o_hbm_ref):
+        pltpu.emit_pipeline(
+            pipeline_body,
+            grid=(4,),
+            in_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            core_axis_name='core',
+            dimension_semantics=(pltpu.PARALLEL,),
+            no_pipelining=no_pipelining,
+            _explicit_indices=True,
+        )(x_hbm_ref, o_hbm_ref)
+
+      x = jnp.arange(4 * 8 * 128, dtype=jnp.float32).reshape(4 * 8, 128)
+      out = kernel(x)
+      np.testing.assert_array_equal(out, x + 1)
 
 
 class PallasHloNamesTest(ptu.PallasTPUTest):
@@ -5998,6 +6689,65 @@ class PallasHloNamesTest(ptu.PallasTPUTest):
     )
 
 
+class MosaicLoweringForLoopTest(jtu.JaxTestCase):
+
+  @jtu.thread_unsafe_test()
+  def test_fori_loop_dynamic_unroll_1_skips_remainder_loop(self):
+    def kernel(n_ref, x_ref, y_ref):
+      y_ref[...] = x_ref[...]
+
+      def body(i, _):
+        y_ref[...] += i
+
+      lax.fori_loop(1, n_ref[0] + 2, body, None, unroll=1)
+
+    f = pl.pallas_call(
+        kernel,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        debug=True,
+    )
+    with jtu.capture_stdout() as get_output:
+      pl.lower_as_mlir(
+          f,
+          jax.ShapeDtypeStruct((1,), jnp.int32),
+          jax.ShapeDtypeStruct((8, 128), jnp.int32),
+          platforms=['tpu'],
+      )
+
+    self.assertEqual(get_output().count('scf.for'), 1)
+
+  def test_kernel_captures_pinned_ref(self):
+    # https://github.com/jax-ml/jax/issues/41847
+    def f(x):
+      ref = jax.new_ref(x, memory_space=pltpu.VMEM, pin=True)
+
+      @pl.kernel(mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1))
+      def kernel():
+        ref[...] += 1
+
+      kernel()
+      return jax.freeze(ref)
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+
+  def test_fori_loop_literal_bool_carry(self):
+    # Returning a literal bool exercises `ir_constant` without an explicit type.
+    def kernel(out_ref):
+      carry = lax.fori_loop(0, 2, lambda _, __: False, False)
+      out_ref[...] = jnp.full(out_ref.shape, carry, out_ref.dtype)
+
+    f = pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    )
+    pl.lower_as_mlir(f, platforms=['tpu'])
+
+
 class PallasKernelMetadataTest(ptu.PallasTPUTest):
 
   @parameterized.parameters(
@@ -6028,6 +6778,116 @@ class PallasKernelMetadataTest(ptu.PallasTPUTest):
     )
 
 
+class MosaicLoweringCacheTest(jtu.JaxTestCase):
+
+  def test_pjit_lowering_cache_hit(self):
+    @jax.jit
+    def helper(x):
+      return x + pl.program_id(0), -x
+
+    def kernel(x_ref, y_ref):
+      a, b = helper(x_ref[...])
+      c, d = helper(a + b)
+      y_ref[...] = c + d
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    f1 = pl.pallas_call(kernel, out_shape=x, grid=(2,))
+    f2 = pl.pallas_call(kernel, out_shape=x, grid=(2,))
+    with _count_pjit_lowerings() as count:
+      jax.jit(lambda x: f1(x) + f2(x)).trace(x).lower(
+          lowering_platforms=('tpu',)
+      )
+    self.assertEqual(count(), 1)
+
+  def test_pjit_vmem_empty_ref_cached(self):
+    @jax.jit
+    def helper(x):
+      buf = jax.empty_ref(jax.typeof(x), memory_space=pltpu.VMEM)
+      buf[...] = x + 1
+      return buf[...]
+
+    def kernel(x_ref, y_ref):
+      y_ref[...] = helper(helper(x_ref[...]))
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    f = pl.pallas_call(kernel, out_shape=x, grid=(2,), debug=True)
+    with jtu.capture_stdout() as get_output, _count_pjit_lowerings() as count:
+      jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+    self.assertEqual(count(), 1)
+    self.assertEqual(get_output().count('memref.alloca'), 2)
+
+  @parameterized.named_parameters(
+      ('nested_cacheable_jit', lambda x: jax.jit(lax.neg)(x), 2),
+      (
+          'nested_uncacheable_jit',
+          lambda x: jax.jit(
+              lambda y: lax.fori_loop(0, 2, lambda _, s: s + 1, y)
+          )(x),
+          4,
+      ),
+      (
+          'nested_cacheable_eval_jaxpr',
+          lambda x: jax.jit(lambda y: y + pl.program_id(0)).trace(x)(x),
+          1,
+      ),
+      (
+          'nested_uncacheable_eval_jaxpr',
+          lambda x: jax.jit(
+              lambda y: lax.fori_loop(0, 2, lambda _, s: s + 1, y)
+          ).trace(x)(x),
+          2,
+      ),
+  )
+  def test_pjit_helper_cacheability(self, body_fn, expected_lowerings):
+    helper = jax.jit(body_fn)
+
+    def kernel(x_ref, y_ref):
+      y_ref[...] = helper(helper(x_ref[...]))
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+    f = pl.pallas_call(kernel, out_shape=x, grid=(2,))
+    with _count_pjit_lowerings() as count:
+      jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+    self.assertEqual(count(), expected_lowerings)
+
+  def test_pjit_acc_empty_ref_allocates_per_call(self):
+    @jax.jit
+    def alloc_acc(x):
+      acc = jax.empty_ref(jax.typeof(x), memory_space=pltpu.ACC(0))
+      pltpu.matmul_acc_lhs(acc, x)
+      return pltpu.matmul_pop(acc)
+
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind='TPU7x', num_cores=1, platform='tpu'
+    )
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
+    ):
+      info = tpu_info.get_tpu_info()
+      x = jax.ShapeDtypeStruct(
+          (info.num_accumulators * info.num_sublanes, info.mxu_column_size),
+          jnp.float32,
+      )
+
+      for fn in (alloc_acc, alloc_acc.trace(x)):
+
+        def single_call_kernel(x_ref, y_ref, fn=fn):
+          y_ref[...] = fn(x_ref[...])
+
+        def double_call_kernel(x_ref, y_ref, fn=fn):
+          @pl.run_scoped
+          def _():
+            y_ref[...] = fn(fn(x_ref[...]))
+
+        jax.jit(pl.pallas_call(single_call_kernel, out_shape=x)).trace(x).lower(
+            lowering_platforms=('tpu',)
+        )
+        with self.assertRaisesRegex(ValueError, 'Accumulator space overflow'):
+          jax.jit(pl.pallas_call(double_call_kernel, out_shape=x)).trace(
+              x
+          ).lower(lowering_platforms=('tpu',))
+
+
 class ExplicitMXUTest(jtu.JaxTestCase):
 
   def setUp(self):
@@ -6044,9 +6904,6 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       ('f32_transpose', jnp.float32, True),
   )
   def test_basic(self, dtype, transpose):
-    if not jtu.is_device_tpu_at_least(6):
-      self.skipTest('TPU generation too old')
-
     if not jtu.is_device_tpu_at_least(7):
       expect_ctx = self.assertRaisesRegex(
           ValueError, 'Accumulators are not available on TPU'
@@ -6092,6 +6949,46 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       out = matmul(x, y).block_until_ready()
       out_ref = matmul_ref(x, y).block_until_ready()
       np.testing.assert_array_equal(out, out_ref)
+
+  def test_traced_acc_helper_no_offset_aliasing(self):
+    if not jtu.is_device_tpu_at_least(7):
+      self.skipTest('TPU generation too old')
+
+    lhs_spec = jax.ShapeDtypeStruct((32, 256), jnp.bfloat16)
+    rhs_spec = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    out_spec = jax.ShapeDtypeStruct((32, 256), jnp.float32)
+
+    def dot(lhs, rhs):
+      def body(acc):
+        pltpu.matmul_push_rhs(rhs, mxu_index=0, staging_register=0)
+        pltpu.matmul_acc_lhs(acc, lhs=lhs, load_staged_rhs=0)
+        return pltpu.matmul_pop(acc)
+
+      return pl.run_scoped(body, pltpu.ACC(0)(out_spec.shape, out_spec.dtype))
+
+    traced_dot = jax.jit(dot).trace(lhs_spec, rhs_spec)
+
+    def kernel(lhs_ref, rhs_ref, first_ref, diff_ref):
+      lhs, rhs = lhs_ref[...], rhs_ref[...]
+      first_ref[...] = traced_dot(lhs, rhs)
+
+      def with_outer(outer_acc):
+        pltpu.matmul_push_rhs(rhs, mxu_index=0, staging_register=0)
+        pltpu.matmul_acc_lhs(outer_acc, lhs=lhs, load_staged_rhs=0)
+        inner = traced_dot(lhs, rhs)
+        return pltpu.matmul_pop(outer_acc) - inner
+
+      diff_ref[...] = pl.run_scoped(
+          with_outer, pltpu.ACC(0)(out_spec.shape, out_spec.dtype)
+      )
+
+    lhs = jnp.ones(lhs_spec.shape, lhs_spec.dtype)
+    rhs = jnp.ones(rhs_spec.shape, rhs_spec.dtype)
+    first, diff = pl.pallas_call(kernel, out_shape=(out_spec, out_spec))(
+        lhs, rhs
+    )
+    np.testing.assert_array_equal(first, jnp.full(out_spec.shape, 256.0))
+    np.testing.assert_array_equal(diff, jnp.zeros(out_spec.shape))
 
   @parameterized.named_parameters(
       ('f32', jnp.float32, False),
@@ -6404,7 +7301,7 @@ class ExplicitMXUTest(jtu.JaxTestCase):
           ] * 2
           for mxu_id in range(mxu_count)
       ]
-      def memory_body(x_vmem, y_vmem, o_vmem):
+      def memory_body(step, x_vmem, y_vmem, o_vmem):
         compute_mn_grid = (
             mem_block_m // (mxu_count * compute_block_m),
             mem_block_n // compute_block_n,
@@ -6436,7 +7333,7 @@ class ExplicitMXUTest(jtu.JaxTestCase):
               mxu_index=mxu,
           )
         # Zero the accumulator on the first step.
-        accumulate = pl.program_id(2) > 0
+        accumulate = step.index[2] > 0
 
         def compute_body(i, mn_indices, push=True):
           pop_mi, pop_ni = mn_indices
@@ -6511,6 +7408,7 @@ class ExplicitMXUTest(jtu.JaxTestCase):
               pl.BlockSpec((mem_block_k, mem_block_n), lambda i, j, l: (l, j)),
           ),
           out_specs=pl.BlockSpec((mem_block_m, mem_block_n), lambda i, j, l: (i, j)),
+          _explicit_indices=True,
       )(x_ref, y_ref, o_ref)
 
     matmul = pl.pallas_call(
@@ -6671,6 +7569,71 @@ class ExplicitMXUTest(jtu.JaxTestCase):
       pl.pallas_call(
           kernel, out_shape=jax.ShapeDtypeStruct((8, 256), jnp.float32)
       )()
+
+  def test_acc_in_unrolled_fori_loop(self):
+    def kernel(x_ref, o_ref):
+      def scoped(acc):
+        def body(i, _):
+          del i
+          pltpu.matmul_acc_lhs(acc, x_ref[...])
+
+        jax.lax.fori_loop(0, 2, body, None, unroll=True)
+        o_ref[...] = pltpu.matmul_pop(acc)
+
+      pl.run_scoped(scoped, pltpu.ACC(0)((8, 256), jnp.float32))
+
+    x = jax.ShapeDtypeStruct((8, 256), jnp.float32)
+    f = pl.pallas_call(kernel, out_shape=x)
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind='TPU7x', num_cores=1, platform='tpu'
+    )
+    with jax.sharding.use_abstract_mesh(
+        jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
+    ):
+      jax.jit(f).trace(x).lower(lowering_platforms=('tpu',))
+
+
+class BarrierSemaphoreTagTest(jtu.JaxTestCase):
+
+  @jtu.thread_unsafe_test()  # monkey-patching jax_core.subjaxprs isn't thread-safe
+  def test_extract_tag_scans_each_jaxpr_once(self):
+    def f(x):
+      pltpu.get_barrier_semaphore('tag')
+      return x
+
+    for _ in range(12):  # 2**12 calls of f through 12 distinct jaxprs.
+      f = jax.jit(lambda x, f=f: f(f(x)))
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    # Two kernels sharing the 12 inner jit jaxprs.
+    jaxpr1 = jax.make_jaxpr(lambda x: f(x) + 1)(x).jaxpr
+    jaxpr2 = jax.make_jaxpr(lambda x: f(x) * 2)(x).jaxpr
+    extract = mosaic_primitives._extract_single_barrier_semaphore_tag
+    jax.clear_caches()
+    with mock.patch.object(
+        jax_core, 'subjaxprs', wraps=jax_core.subjaxprs
+    ) as subjaxprs:
+      self.assertEqual(extract(jaxpr1), 'tag')
+      self.assertEqual(subjaxprs.call_count, 13)
+      self.assertEqual(extract(jaxpr2), 'tag')
+      self.assertEqual(subjaxprs.call_count, 14)
+      jax.clear_caches()
+      self.assertEqual(extract(jaxpr2), 'tag')
+      self.assertEqual(subjaxprs.call_count, 27)
+
+  def test_extract_tag_ignores_untagged_barrier_semaphore(self):
+    def f(x):
+      pltpu.get_barrier_semaphore()
+      pltpu.get_barrier_semaphore('tag')
+      return x
+
+    x = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    self.assertEqual(
+        mosaic_primitives._barrier_semaphore_tags(jaxpr), frozenset({'tag'})
+    )
+    self.assertEqual(
+        mosaic_primitives._extract_single_barrier_semaphore_tag(jaxpr), 'tag'
+    )
 
 
 @jtu.with_config(jax_pallas_auto_assign_collective_ids='yes')
@@ -7184,7 +8147,6 @@ def _get_cache_key(lowered: jax.stages.Lowered) -> str:
       out_shardings=out_shardings,
       num_ordered_effects=len(lowering.compile_args['ordered_effects']),
   )
-  dev = np.array(device_list)
   backend = lowering.compile_args['backend']
   compile_options = pxla.create_compile_options(
       computation=lowering._hlo,
@@ -7192,11 +8154,11 @@ def _get_cache_key(lowered: jax.stages.Lowered) -> str:
       allow_prop_to_inputs=allow_prop_to_inputs,
       allow_prop_to_outputs=allow_prop_to_outputs,
       backend=backend,
-      np_dev=dev,
+      device_assignment=device_list,
       compiler_options=dict(lowering._compiler_options_kvs),
   )
   return compilation_cache.get_cache_key(
-      lowering._hlo, dev, compile_options, backend
+      lowering._hlo, device_list, compile_options, backend
   )
 
 
@@ -7213,9 +8175,6 @@ class TPUPallasCacheKeyTest(ptu.PallasTPUTest):
     super().setUp()
     if self.INTERPRET:
       self.skipTest('Compilation-only test')
-    if not jtu.is_libtpu_at_least('0.0.50'):
-      self.skipTest('Separating debug locations requires libtpu >= 0.0.50')
-    self.enter_context(config.jax_mosaic_unzip_debug_locations(True))
 
   def test_cache_key_collision_with_fingerprint_matching(self):
     x = jnp.array([1.0], jnp.float32)
@@ -7343,6 +8302,282 @@ class TPUPallasCacheKeyTest(ptu.PallasTPUTest):
       # Verify that the serialized MLIR bytecode for debug_locations is much
       # smaller than the printed location strings due to DAG sharing.
       self.assertLess(len(debug_bytes), len(locs_str))
+
+
+class PallasCallRefUnionTest(ptu.PallasTPUTest):
+
+  def setUp(self):
+    super().setUp()
+    if not hasattr(tpu, 'AllocaUnionOp'):
+      self.skipTest('RefUnion requires a newer jaxlib')
+    if not jtu.is_libtpu_at_least('0.0.55'):
+      self.skipTest('RefUnion requires libtpu >= 0.0.55')
+
+  @parameterized.parameters(
+      pltpu.VMEM,
+      pltpu.VMEM @ pltpu.TensorCoreMesh(axis_name='tc', num_cores=1),
+  )
+  def test_vmem(self, vmem):
+    def kernel(x_ref, o_ref):
+      def scoped(union_ref):
+        (a0_ref, a1_ref), (), b_ref = union_ref
+        a0_ref[...] = x_ref[:8] + 1.0
+        a1_ref[...] = x_ref[8:] + 2.0
+        a_sum = a0_ref[...] + a1_ref[...]
+
+        def loop_body(i, _):
+          s = pl.ds(i * 8, 8)
+          b_ref[s] = (x_ref[s] * 2.0).astype(jnp.bfloat16)
+
+        jax.lax.fori_loop(0, 2, loop_body, None, unroll=True)
+        b_val = b_ref[...].astype(jnp.float32)
+        o_ref[...] = a_sum + b_val[:8] + b_val[8:]
+
+      f32_ref = vmem((8, 128), jnp.float32)
+      bf16_ref = vmem((16, 128), jnp.bfloat16)
+      pl.run_scoped(scoped, pl.RefUnion((f32_ref, f32_ref), (), bf16_ref))
+
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+    out = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    )(x)
+    b = (x * 2.0).astype(jnp.bfloat16).astype(jnp.float32)
+    expected = (x[:8] + 1.0) + (x[8:] + 2.0) + b[:8] + b[8:]
+    np.testing.assert_array_equal(out, expected)
+
+  def test_smem(self):
+    def kernel(x_ref, o_ref):
+      def scoped(union_ref):
+        (i0_ref, i1_ref), f_ref = union_ref
+        i0_ref[0] = x_ref[0] + 10
+        i0_ref[1] = x_ref[1] + 20
+        i1_ref[0] = x_ref[0] - x_ref[1]
+        total = i0_ref[0] + i0_ref[1] + i1_ref[0]
+        f_ref[0] = total.astype(jnp.float32) * 0.5
+        o_ref[0] = f_ref[0]
+
+      pl.run_scoped(
+          scoped,
+          pl.RefUnion(
+              (pltpu.SMEM((2,), jnp.int32), pltpu.SMEM((1,), jnp.int32)),
+              pltpu.SMEM((1,), jnp.float32),
+          ),
+      )
+
+    x = jnp.array([3, 5], dtype=jnp.int32)
+    out = self.pallas_call(
+        kernel,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+        out_shape=jax.ShapeDtypeStruct((1,), jnp.float32),
+    )(x)
+    np.testing.assert_array_equal(out, jnp.array([18.0], dtype=jnp.float32))
+
+  def test_dma(self):
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest('DMAs not supported on TPU generations <= 3')
+
+    def kernel(x_hbm, o_hbm):
+      def scoped(union_ref):
+        a_ref, b_ref = union_ref
+        pltpu.sync_copy(x_hbm.at[:8], a_ref)
+        b_ref[8:] = a_ref[...] + 1.0
+        pltpu.sync_copy(b_ref.at[8:], o_hbm)
+
+      pl.run_scoped(
+          scoped,
+          pl.RefUnion(
+              pltpu.VMEM((8, 128), jnp.float32),
+              pltpu.VMEM((16, 128), jnp.float32),
+          ),
+      )
+
+    x = jnp.arange(16 * 128, dtype=jnp.float32).reshape(16, 128)
+    out = self.pallas_call(
+        kernel,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+    )(x)
+    np.testing.assert_array_equal(out, x[:8] + 1.0)
+
+  def test_errors(self):
+    out_shape = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+    with self.subTest('scratch_shapes'):
+      with self.assertRaisesRegex(NotImplementedError, 'scratch_shapes'):
+        self.pallas_call(
+            lambda o_ref, u_ref: None,
+            out_shape=out_shape,
+            scratch_shapes=[pl.RefUnion(pltpu.VMEM((8, 128), jnp.float32))],
+        )()
+
+    with self.subTest('invalid_memory_space'):
+      with self.assertRaisesRegex(ValueError, 'only supports VMEM and SMEM'):
+        self.pallas_call(
+            lambda o_ref: pl.run_scoped(
+                lambda _: o_ref.set(jnp.zeros_like(o_ref)),
+                pl.RefUnion(pltpu.HBM((8, 128), jnp.float32)),
+            ),
+            out_shape=out_shape,
+        )()
+
+
+class MpmdMapDCETest(jtu.JaxTestCase):
+
+  def _add_one(self, v, *, compiler_params=None, interpret=False):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...] + 1.0
+
+    return pl.kernel(
+        kernel,
+        out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+        mesh=mesh,
+        interpret=interpret,
+        compiler_params=compiler_params,
+    )(v)
+
+  def _assert_dced_mpmd_count(self, f, arg, expected_count):
+    jaxpr = jax.make_jaxpr(f)(arg).jaxpr
+    dced, _ = pe.dce_jaxpr(jaxpr, [True] * len(jaxpr.outvars))
+    self.assertEqual(
+        sum(e.primitive.name == 'mpmd_map' for e in dced.eqns),
+        expected_count,
+    )
+
+  def test_dce_outputs_and_side_effects(self):
+    x = jnp.ones((8, 128), jnp.float32)
+    self._assert_dced_mpmd_count(lambda v: (self._add_one(v), v)[1], x, 0)
+    self._assert_dced_mpmd_count(self._add_one, x, 1)
+    self._assert_dced_mpmd_count(
+        lambda v: (self._add_one(v, interpret=pltpu.InterpretParams()), v)[1],
+        x,
+        1,
+    )
+    for side_effect, expected in [
+        (False, 0),
+        (True, 1),
+        (pltpu.SideEffectType.PURE, 0),
+        (pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING, 0),
+        (pltpu.SideEffectType.SIDE_EFFECTING, 1),
+    ]:
+      with self.subTest(has_side_effects=side_effect):
+        params = pltpu.CompilerParams(has_side_effects=side_effect)
+        f = lambda v, p=params: (self._add_one(v, compiler_params=p), v)[1]
+        self._assert_dced_mpmd_count(f, x, expected)
+
+  def test_dce_debug_print_kept(self):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      def kernel(x_ref):
+        pl.debug_print('val={}', x_ref[0, 0])
+
+      pl.kernel(kernel, out_type=(), mesh=mesh)(v)
+      return v
+
+    self._assert_dced_mpmd_count(f, x, 1)
+
+  @parameterized.parameters(False, True)
+  def test_dce_closed_over_ref(self, read_ref):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(jnp.zeros_like(v))
+
+      def kernel(x_ref, o_ref):
+        r[...] = x_ref[...] * 2.0
+        o_ref[...] = x_ref[...]
+
+      pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+          mesh=mesh,
+      )(v)
+      return r[...] if read_ref else v
+
+    jaxpr = jax.make_jaxpr(f)(x).jaxpr
+    (eqn,) = [e for e in jaxpr.eqns if e.primitive.name == 'mpmd_map']
+    self.assertTrue(
+        any(isinstance(v.aval, jax.ref.AbstractRef) for v in eqn.invars)
+    )
+    self._assert_dced_mpmd_count(f, x, int(read_ref))
+
+  @parameterized.parameters(False, True)
+  def test_dce_explicit_ref(self, read_ref):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(v)
+
+      def kernel(r_ref):
+        r_ref[...] = r_ref[...] * 2.0
+
+      pl.kernel(kernel, out_type=(), mesh=mesh)(r)
+      return r[...] if read_ref else v
+
+    self._assert_dced_mpmd_count(f, x, int(read_ref))
+
+  def test_dce_read_only_live_ref(self):
+    mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=1)
+    x = jnp.ones((8, 128), jnp.float32)
+
+    def f(v):
+      r = jax.new_ref(v)
+
+      def kernel(r_ref, o_ref):
+        o_ref[...] = r_ref[...] + 1.0
+
+      pl.kernel(
+          kernel,
+          out_type=jax.ShapeDtypeStruct(v.shape, v.dtype),
+          mesh=mesh,
+      )(r)
+      return r[...]
+
+    self._assert_dced_mpmd_count(f, x, 0)
+
+  @parameterized.named_parameters(
+      ('saved_residual', True, 1),
+      ('unsaved_residual', False, 2),
+  )
+  def test_dce_remat_residual(self, save_residual, expected_count):
+    if jax.config.jax_remat3 and not jax.config.jax_custom_vjp3:
+      self.skipTest(
+          'remat3 only rematerializes custom_vjp under jax_custom_vjp3'
+      )
+    x = jnp.ones((8, 128), jnp.float32)
+
+    @jax.custom_vjp
+    def op(v):
+      return self._add_one(v)
+
+    def op_fwd(v):
+      y = self._add_one(v)
+      res = jax.ad_checkpoint.checkpoint_name(y[:1], 'saved_res')
+      return y, (v, res)
+
+    def op_bwd(res, g):
+      v, saved = res
+      return (g * (v + saved),)
+
+    op.defvjp(op_fwd, op_bwd)
+    policy = (
+        jax.checkpoint_policies.save_only_these_names('saved_res')
+        if save_residual
+        else jax.checkpoint_policies.nothing_saveable
+    )
+    loss = lambda v: jnp.sum(jax.remat(op, policy=policy)(v))
+    jaxpr = jax.jit(jax.grad(loss)).trace(x).lojax.jaxpr
+    mpmd_count = sum(
+        e.primitive.name == 'mpmd_map' for e in jtu.iter_eqns(jaxpr)
+    )
+    self.assertEqual(mpmd_count, expected_count)
 
 
 if __name__ == '__main__':

@@ -29,6 +29,7 @@ import jaxlib._hlo
 
 from . import (
     config as config,
+    donation_recovery as donation_recovery,
     ffi as ffi,
     guard_lib as guard_lib,
     hlo_sharding_util as hlo_sharding_util,
@@ -62,10 +63,17 @@ def hlo_module_cost_analysis(
 ) -> dict: ...
 
 class DeviceAssignment:
+  @overload
   @staticmethod
   def create(
       arg: Annotated[NDArray[numpy.int32], dict(shape=(None, None))], /
   ) -> DeviceAssignment: ...
+  @overload
+  @staticmethod
+  def create(
+      device_list: DeviceList, num_replicas: int, num_partitions: int
+  ) -> DeviceAssignment: ...
+
   def replica_count(self) -> int: ...
   def computation_count(self) -> int: ...
   def __repr__(self) -> str: ...
@@ -165,6 +173,11 @@ class DebugOptions:
   def xla_cpu_enable_fast_math(self) -> bool: ...
   @xla_cpu_enable_fast_math.setter
   def xla_cpu_enable_fast_math(self, arg: bool, /) -> None: ...
+
+  @property
+  def xla_cpu_ftz(self) -> bool: ...
+  @xla_cpu_ftz.setter
+  def xla_cpu_ftz(self, arg: bool, /) -> None: ...
 
   @property
   def xla_cpu_enable_xprof_traceme(self) -> bool: ...
@@ -327,11 +340,6 @@ class DebugOptions:
   def xla_dump_hlo_pipeline_re(self, arg: str, /) -> None: ...
 
   @property
-  def xla_gpu_dump_autotune_logs_to(self) -> str: ...
-  @xla_gpu_dump_autotune_logs_to.setter
-  def xla_gpu_dump_autotune_logs_to(self, arg: str, /) -> None: ...
-
-  @property
   def xla_gpu_kernel_cache_file(self) -> str: ...
   @xla_gpu_kernel_cache_file.setter
   def xla_gpu_kernel_cache_file(self, arg: str, /) -> None: ...
@@ -347,6 +355,26 @@ class DebugOptions:
   def xla_gpu_experimental_autotune_cache_mode(
       self, arg: AutotuneCacheMode, /
   ) -> None: ...
+
+  @property
+  def xla_dump_autotune_cache_to(self) -> str: ...
+  @xla_dump_autotune_cache_to.setter
+  def xla_dump_autotune_cache_to(self, arg: str, /) -> None: ...
+
+  @property
+  def xla_load_autotune_cache_from(self) -> str: ...
+  @xla_load_autotune_cache_from.setter
+  def xla_load_autotune_cache_from(self, arg: str, /) -> None: ...
+
+  @property
+  def xla_autotune_cache_dir(self) -> str: ...
+  @xla_autotune_cache_dir.setter
+  def xla_autotune_cache_dir(self, arg: str, /) -> None: ...
+
+  @property
+  def xla_autotune_cache_mode(self) -> AutotuneCacheMode: ...
+  @xla_autotune_cache_mode.setter
+  def xla_autotune_cache_mode(self, arg: AutotuneCacheMode, /) -> None: ...
 
 class ExecutableBuildOptions:
   def __init__(self) -> None: ...
@@ -573,6 +601,56 @@ class Client:
       topology: DeviceTopology,
       compile_options: CompileOptions = ...,
   ) -> Executable: ...
+
+  @overload
+  def compile_to_relocatable(
+      self,
+      computation: object,
+      executable_devices: DeviceList,
+      name: str,
+      is_entrypoint: bool,
+      compile_options: CompileOptions = ...,
+  ) -> Relocatable: ...
+  @overload
+  def compile_to_relocatable(
+      self,
+      computation: object,
+      topology: DeviceTopology,
+      name: str,
+      is_entrypoint: bool,
+      compile_options: CompileOptions = ...,
+  ) -> Relocatable:
+    """Compiles a module to a relocatable.
+
+    Relocatables may be called by other relocatables with a
+    relocatable_call custom call HLO. Relocatables that reference one
+    another may be linked together with link_relocatables.
+    Set is_entrypoint to true if this relocatable will be the
+    entrypoint in the executable.
+    """
+
+  @overload
+  def link_relocatables(
+      self,
+      entrypoint: Relocatable,
+      dependencies: Sequence[Relocatable],
+      executable_devices: DeviceList,
+      compile_options: CompileOptions = ...,
+  ) -> Executable: ...
+  @overload
+  def link_relocatables(
+      self,
+      entrypoint: Relocatable,
+      dependencies: Sequence[Relocatable],
+      topology: DeviceTopology,
+      compile_options: CompileOptions = ...,
+  ) -> Executable:
+    """Links together relocatables into an executable.
+
+    The entrypoint relocatable must have been compiled with
+    is_entrypoint set to True, while dependencies must have
+    had is_entrypoint set to False at compile time.
+    """
 
   @overload
   def compile_and_load(
@@ -1022,14 +1100,10 @@ class ExecuteResults:
   def consume_with_handlers(
       self, out_handlers: Sequence[ResultHandler | object], strict: bool = ...
   ) -> list[object]: ...
-  def consume_token(self) -> ShardedToken: ...
+  def consume_token(self) -> Token: ...
 
 class Token:
   def block_until_ready(self) -> None: ...
-
-class ShardedToken:
-  def block_until_ready(self) -> None: ...
-  def get_token(self, arg: int, /) -> Token: ...
 
 class Executable:
   def hlo_modules(
@@ -1058,6 +1132,33 @@ class Executable:
       self,
   ) -> dict[str, str | bool | int | list[int] | float]: ...
 
+class Relocatable:
+  @property
+  def name(self) -> str: ...
+  @property
+  def build_id(self) -> str: ...
+  @property
+  def call_backend_config(self) -> bytes: ...
+  @property
+  def has_side_effects(self) -> bool: ...
+  def serialize(self) -> bytes: ...
+  def get_parameter_element_types(
+      self,
+  ) -> list[
+      jaxlib._hlo.PrimitiveType
+  ]: ...
+  def get_output_element_types(
+      self,
+  ) -> list[
+      jaxlib._hlo.PrimitiveType
+  ]: ...
+  def get_parameter_dimensions(self) -> list[list[int]]: ...
+  def get_output_dimensions(self) -> list[list[int]]: ...
+  def get_parameter_layouts(self) -> list[PjRtLayout]: ...
+  def get_output_layouts(self) -> list[PjRtLayout]: ...
+  def get_parameter_output_aliases(self) -> list[tuple[int, int]]: ...
+  def __repr__(self) -> str: ...
+
 dlpack_version: tuple[int, int] = ...
 
 def buffer_to_dlpack_managed_tensor(
@@ -1072,6 +1173,7 @@ def dlpack_managed_tensor_to_buffer(
     stream: int | None,
     copy: bool | None = ...,
     dl_device_type: int | None = ...,
+    layout: object = ...,
 ) -> ArrayImpl: ...
 def cuda_array_interface_to_buffer(
     cai: dict, gpu_backend: Client | None = ..., device_id: int | None = ...
@@ -1093,6 +1195,8 @@ def set_send_traceback_to_runtime_global(
 def set_send_traceback_to_runtime_thread_local(
     mode: RuntimeTracebackMode | None,
 ) -> None: ...
+def set_execution_options_state(state: config.Config) -> None:
+  """Registers the config read on every execution dispatch."""
 
 class PjitFunctionCache:
   def __init__(self, capacity: int = ...) -> None: ...
@@ -1113,6 +1217,7 @@ class PjitFunction:
 
   def __get__(self, instance, owner=..., /):
     """Return an attribute of instance, which is of type owner."""
+
   __vectorcalloffset__: types.MemberDescriptorType = ...
 
   def __getstate__(self) -> dict: ...
@@ -1432,6 +1537,9 @@ def batched_device_put(
     force_copy: bool = ...,
     host_buffer_semantics: HostBufferSemantics = HostBufferSemantics.ZERO_COPY,
     enable_x64: bool | None = ...,
+    layout: (
+        jaxlib._hlo.Layout | None
+    ) = ...,
 ) -> object: ...
 def reorder_shards(
     x: Array, dst_sharding: object, array_copy_semantics: ArrayCopySemantics
@@ -1442,7 +1550,7 @@ def check_and_canonicalize_memory_kind(
     memory_kind: object | None, device_list: DeviceList
 ) -> object: ...
 
-ifrt_version_number: int = ...
+xla_version_number: int = ...
 
 def approx_top_k_reduction_output_size(
     input_size: int,
@@ -1459,6 +1567,10 @@ def set_typed_complex_type(arg: object, /) -> None: ...
 def set_typed_ndarray_type(arg: object, /) -> None: ...
 def set_invalid_input_exception(arg: object, /) -> None: ...
 def set_valid_dtypes(arg: object, /) -> None: ...
+
+bytes_dtype: numpy.dtype = ...
+
+def _unpickle_bytes_dtype() -> numpy.dtype: ...
 def register_canonicalize_value_handler(
     type: object, handler: object | None
 ) -> None:

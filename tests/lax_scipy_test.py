@@ -30,6 +30,7 @@ from jax import numpy as jnp
 from jax import lax
 from jax import scipy as jsp
 from jax._src.scipy import special as lsp_special_internal
+from jax._src import deprecations
 from jax._src import test_util as jtu
 from jax._src.lib import gpu_solver
 from jax.scipy import special as lsp_special
@@ -268,6 +269,24 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
 
     jtu.check_grads(lsp_special.xlogy, (x0, y0), order=2)
 
+  def testGradOfXlogyDoesNotOverflowCotangent(self):
+    # https://github.com/jax-ml/jax/issues/43242
+    # The pullback divided the cotangent by y before scaling it by x, so it
+    # overflowed float16 for primals whose derivative is nowhere near the
+    # maximum. Forward mode never had the problem, so the two disagreed.
+    x = jnp.float16(0.08416)
+    y = jnp.float16(0.06146)
+    cotangent = jnp.float16(8192.0)
+    expected = np.float16(np.float64(x) * np.float64(cotangent) / np.float64(y))
+
+    _, vjp = jax.vjp(lsp_special.xlogy, x, y)
+    _, d_xlogy_dy = vjp(cotangent)
+    self.assertAllClose(d_xlogy_dy, expected)
+
+    _, tangent = jax.jvp(lsp_special.xlogy, (x, y),
+                         (jnp.zeros_like(x), cotangent))
+    self.assertAllClose(d_xlogy_dy, tangent)
+
   def testXlog1pyShouldReturnZero(self):
     self.assertAllClose(lsp_special.xlog1py(0., -1.), 0., check_dtypes=False)
 
@@ -291,6 +310,36 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     self.assertAllClose(d_xlog1py_dy, 0.0)
 
     jtu.check_grads(lsp_special.xlog1py, (x0, y0), order=2)
+
+  def testGradOfXlog1pyDoesNotOverflowCotangent(self):
+    # https://github.com/jax-ml/jax/issues/43242
+    x = jnp.float16(0.0842)
+    y = jnp.float16(-0.9385)
+    cotangent = jnp.float16(8192.0)
+    expected = np.float16(
+        np.float64(x) * np.float64(cotangent) / (1.0 + np.float64(y)))
+
+    _, vjp = jax.vjp(lsp_special.xlog1py, x, y)
+    _, d_xlog1py_dy = vjp(cotangent)
+    self.assertAllClose(d_xlog1py_dy, expected)
+
+    _, tangent = jax.jvp(lsp_special.xlog1py, (x, y),
+                         (jnp.zeros_like(x), cotangent))
+    self.assertAllClose(d_xlog1py_dy, tangent)
+
+  @jtu.sample_product(
+      [dict(name="xlogy", y0=0.0), dict(name="xlog1py", y0=-1.0)],
+      scalar_type=[float, np.float32],
+  )
+  def testGradOfXlogyAtBoundaryScalar(self, name, y0, scalar_type):
+    # Regression test for https://github.com/jax-ml/jax/pull/43260.
+    fn = getattr(lsp_special, name)
+    x, y = scalar_type(0.0), scalar_type(y0)
+    x_arr, y_arr = jnp.array(x), jnp.array(y)
+    for argnum in (0, 1):
+      with self.assertNoWarnings():
+        actual = jax.grad(fn, argnums=argnum)(x, y)
+      self.assertAllClose(actual, jax.grad(fn, argnums=argnum)(x_arr, y_arr))
 
   def testXLogX(self):
     scipy_op = lambda x: osp_special.xlogy(x, x)
@@ -318,7 +367,7 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
   )
   def testBesselJn(self, order, z, n_iter):
     def lax_fun(z):
-      return lsp_special.bessel_jn(z, v=order, n_iter=n_iter)
+      return lsp_special_internal.bessel_jn(z, v=order, n_iter=n_iter)
 
     def scipy_fun(z):
       vals = [osp_special.jv(v, z) for v in range(order+1)]
@@ -340,7 +389,7 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
     args_maker = lambda: [points]
 
     def lax_fun(z):
-      return lsp_special.bessel_jn(z, v=order, n_iter=15)
+      return lsp_special_internal.bessel_jn(z, v=order, n_iter=15)
 
     def scipy_fun(z):
       vals = [osp_special.jv(v, z) for v in range(order+1)]
@@ -348,6 +397,15 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
 
     self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker, rtol=1E-6)
     self._CompileAndCheck(lax_fun, args_maker, rtol=1E-8)
+
+  def testBesselJnDeprecation(self):
+    msg = "jax.scipy.special.bessel_jn is deprecated"
+    if deprecations.is_accelerated_attribute(lsp_special, "bessel_jn"):
+      with self.assertRaisesRegex(AttributeError, msg):
+        _ = lsp_special.bessel_jn
+    else:
+      with self.assertWarnsRegex(DeprecationWarning, msg):
+        self.assertIs(lsp_special.bessel_jn, lsp_special_internal.bessel_jn)
 
   @jtu.sample_product(
     l_max=[1, 2, 3, 6],
@@ -468,11 +526,6 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
             "(gesvd / gesvdj / gesdd); none registered in this plugin build."
         )
 
-    m, n = shape
-    if (method == "qdwh" and ((side == "left" and m >= n) or
-                              (side == "right" and m < n))):
-      raise unittest.SkipTest("method=qdwh does not support these sizes")
-
     matrix, left_vecs, right_vecs = _initialize_polar_test(
       self.rng(), shape, n_zero_sv, degeneracy, geometric_spectrum, max_sv,
       nonzero_condition_number, dtype)
@@ -552,6 +605,22 @@ class LaxBackedScipyTests(jtu.JaxTestCase):
       nan_array = jnp.nan * jnp.ones_like(x)
       actual = lsp_special.spence(x)
       self.assertArraysEqual(actual, nan_array, check_dtypes=False)
+
+  @jtu.sample_product(dtype=float_dtypes)
+  def test_spence_grad(self, dtype):
+    # d/dx spence(x) = log(x) / (1 - x), with limit -1 at x = 1.
+    # Regression test: the gradient used to be 0 at x = 1 and NaN for
+    # 1 < x <= 2.
+    x = jnp.array([0.25, 0.5, 1.0, 1.25, 1.5, 2.0, 4.0], dtype=dtype)
+    grad = jax.grad(lambda x: jnp.sum(lsp_special.spence(x)))(x)
+    expected = jnp.where(x == 1.0, -1.0, jnp.log(x) / (1.0 - x))
+    self.assertAllClose(
+        grad, expected,
+        rtol={
+            np.float32: 1e-3 if jtu.test_device_matches(["tpu"]) else 1e-6,
+            np.float64: 1e-12,
+        },
+        check_dtypes=False)
 
   @jtu.sample_product(
     [dict(yshape=yshape, xshape=xshape, dx=dx, axis=axis)

@@ -35,6 +35,7 @@ from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic import lowering as tc_lowering
 from jax._src.pallas.mosaic import primitives as tpu_primitives
 from jax._src.pallas.mosaic import sc_core
+from jax._src.pallas.mosaic import tpu_info
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax.experimental.mosaic.dialects import tpu
@@ -75,71 +76,74 @@ def _get_lowering_rule(ctx: LoweringRuleContext, ref, *flat_transforms, tree):
   )
 
 
+def _check_mask(
+    ctx: LoweringRuleContext, mask_aval: ShapedAbstractValue | None
+) -> None:
+  if mask_aval is None:
+    return
+  [out_aval] = ctx.avals_out
+  if mask_aval.dtype != jnp.bool:
+    raise TypeError(f"Mask must be a boolean array, got {mask_aval.dtype}")
+  if mask_aval.shape != out_aval.shape:
+    raise ValueError(
+        f"Mask must have shape {out_aval.shape}, got {mask_aval.shape}"
+    )
+  if out_aval.dtype.itemsize != 4:
+    raise NotImplementedError("Masked loads and stores require 32-bit elements")
+  # TODO(b/553486062): Remove after 2027-01-19 once IR version is >= 24 and
+  # minimum libtpu is >= 0.0.56.
+  ir_version = ctx.lowering_context.ir_version
+  if ir_version is not None and ir_version < 24:
+    raise NotImplementedError(
+        "Masked loads and stores require Mosaic IR version 24 or newer"
+    )
+
+
+@register_lowering_rule(pallas_primitives.load_p)
+def _masked_load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, mask = args_tree.unflatten(args_flat)
+  _, _, mask_aval = args_tree.unflatten(ctx.avals_in)
+  _check_mask(ctx, mask_aval)
+  flat_transforms, tree = tree_util.tree_flatten(transforms)
+  return _load_lowering_rule(
+      ctx, ref, mask, *flat_transforms, tree=tree, expand=False
+  )
+
+
 def _load_vreg(
-    ctx: LoweringRuleContext,
     out_vec_type: ir.VectorType,
     ref: ir.Value,
     starts: Sequence[ir.Value],
     mask: ir.Value | None,
     expand: bool = False,
 ) -> ir.Value:
-  if mask is not None:
-    # TODO(naumsmogers): once we support non-expand masked loads, differentiate
-    # ops here.
-    assert expand
-    if not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.49"):
-      return tpu.expand_load_vreg(out_vec_type, ref, indices=starts, mask=mask)  # pyrefly: ignore[missing-attribute]
-    # TODO: b/481866110 - Remove tpu.vector_load in favor of
-    # tpu.expand_load_vreg above after 10/20/2026.
-    return tpu.vector_load(
-        out_vec_type, ref, indices=starts, strides=[], mask=mask
-    )
-  assert not expand
-  return tpu.load(
-      out_vec_type,
-      ref,
-      indices=starts,
-      sublane_mask=[True] * sc_core.get_sparse_core_info().num_lanes,
-  )
+  if expand:
+    assert mask is not None
+    return tpu.expand_load_vreg(out_vec_type, ref, indices=starts, mask=mask)
+
+  sublane_mask = mask
+  if sublane_mask is None:
+    sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
+  return tpu.load(out_vec_type, ref, indices=starts, sublane_mask=sublane_mask)
 
 
 def _vector_load(
-    ctx: LoweringRuleContext,
     memref_vec_type: ir.VectorType,
     ref: ir.Value,
     starts: Sequence[ir.Value],
     mask: ir.Value | None,
     expand: bool = False,
 ) -> ir.Value:
-  if mask is not None:
-    # TODO(naumsmogers): once we support non-expand masked loads, differentiate
-    # ops here.
-    assert expand
-    mask_memref_type = ir.VectorType.get(
-        memref_vec_type.shape, ir.IntegerType.get_signless(1)
+  if expand:
+    assert mask is not None
+    return tpu.vector_expand_load(
+        result=memref_vec_type,
+        base=ref,
+        indices=starts,
+        mask=mask,
+        expand_dim=len(memref_vec_type.shape) - 1,
     )
-    mask_memref_rank = vector.shape_cast(mask_memref_type, mask)
-    if not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.49"):
-      return tpu.vector_expand_load(  # pyrefly: ignore[missing-attribute]
-          result=memref_vec_type,
-          base=ref,
-          indices=starts,
-          mask=mask_memref_rank,
-          expand_dim=len(memref_vec_type.shape) - 1,
-      )
-    else:
-      return tpu.vector_load(
-          memref_vec_type,
-          ref,
-          indices=starts,
-          strides=[],
-          mask=mask_memref_rank,
-      )
-  else:
-    assert not expand
-    return tpu.vector_load(
-        memref_vec_type, ref, indices=starts, strides=[], mask=None
-    )
+  return tpu.vector_load(memref_vec_type, ref, starts, mask=mask)
 
 
 def _load_lowering_rule(
@@ -147,37 +151,42 @@ def _load_lowering_rule(
 ):
   if expand and mask is None:
     raise ValueError("Expand load requires a mask")
-  if not expand and mask is not None:
-    # TODO(naumsmogers): Support non-expand masked loads.
-    raise NotImplementedError("Non-expand load does not support masks")
 
   ref_aval, *_flat_index_avals = ctx.avals_in
   assert isinstance(ref_aval, state.AbstractRef)
   [out_aval] = ctx.avals_out
   assert isinstance(out_aval, jax_core.ShapedArray)
 
+  transforms = list(tree_util.tree_unflatten(tree, flat_transforms))
+  tref_aval = state.transform_type(transforms, ref_aval)
+  assert isinstance(tref_aval, state.AbstractRef)
+
+  kernel_type = ctx.lowering_context.kernel_type
   ref_memory_space = tpu_core.memory_space_to_tpu_memory_space(
-      ref_aval.memory_space, ctx.lowering_context.kernel_type
+      tref_aval.memory_space, kernel_type
   )
-  if (
-      ref_memory_space is MemorySpace.HBM
-      or ref_memory_space is MemorySpace.VMEM_SHARED
-  ):
+  allowed_spaces = (
+      (MemorySpace.SMEM, MemorySpace.VMEM)
+      if kernel_type == tpu_core.CoreType.SC_VECTOR_SUBCORE
+      else (MemorySpace.SMEM,)
+  )
+  if ref_memory_space not in allowed_spaces:
     raise NotImplementedError(
-        f"Get does not support loading from {ref_memory_space!r}."
-        " Copy the data to a core-local memory space, e.g. VMEM,"
-        " via `pltpu.async_copy`."
+        f"Get does not support loading from {ref_memory_space!r} on"
+        f" {kernel_type!r}. Copy the data to a core-local memory space, e.g."
+        " VMEM, via `pltpu.async_copy`."
     )
 
-  transforms = list(tree_util.tree_unflatten(tree, flat_transforms))
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
-    tref_aval = state.transform_type(transforms, ref_aval)
-    assert isinstance(tref_aval, state.AbstractRef)
     transforms.append(indexing.NDIndexer.make_trivial_indexer(tref_aval.shape))
   *prev_transforms, indexer = transforms
   ref_block_shape, *_ = ctx.block_shapes
   ref, ref_block_shape = _transform_ref(
-      ref, ref_aval, ref_block_shape, prev_transforms
+      ref,
+      ref_aval,
+      ref_block_shape,
+      prev_transforms,
+      kernel_type=ctx.lowering_context.kernel_type,
   )
   starts, sizes, strides, squeeze_dims, _ = tc_lowering._indexer_to_start_size_stride(
       indexer, ref_block_shape, cast_to_index=True
@@ -194,13 +203,13 @@ def _load_lowering_rule(
     )
   if not all(s == 1 for s in strides):
     raise NotImplementedError(
-        "Get only supports slices with stride 1, got {strides}"
+        f"Get only supports slices with stride 1, got {strides}"
     )
 
   if (out_aval.ndim == 0) != (ref_memory_space is MemorySpace.SMEM):
     message = "Get only supports loading scalars from SMEM."
     if ref_memory_space is MemorySpace.SMEM:
-      message += " Trying to load an array of shape {out_aval.shape}."
+      message += f" Trying to load an array of shape {out_aval.shape}."
     elif ref_memory_space is MemorySpace.VMEM:
       message += (
           " To load a scalar from VMEM, load an array first and then extract a"
@@ -220,7 +229,7 @@ def _load_lowering_rule(
       out_aval.shape, _dtype_to_ir_type(out_aval.dtype)
   )
   if not ctx.lowering_context.needs_layout_passes:
-    return _load_vreg(ctx, out_vec_type, ref, starts, mask, expand)
+    return _load_vreg(out_vec_type, ref, starts, mask, expand)
   # Load at the full memref rank, keeping integer-indexed dims as size 1,
   # because apply-vector-layout requires the vector rank to match the memref.
   memref_vec_shape = cast(
@@ -230,7 +239,12 @@ def _load_lowering_rule(
   memref_vec_type = ir.VectorType.get(
       memref_vec_shape, _dtype_to_ir_type(out_aval.dtype)
   )
-  load_val = _vector_load(ctx, memref_vec_type, ref, starts, mask, expand)
+  if mask is not None:
+    mask_type = ir.VectorType.get(
+        memref_vec_shape, ir.IntegerType.get_signless(1)
+    )
+    mask = vector.shape_cast(mask_type, mask)
+  load_val = _vector_load(memref_vec_type, ref, starts, mask, expand)
   return vector.shape_cast(out_vec_type, load_val)
 
 
@@ -250,6 +264,25 @@ def _swap_lowering_rule(
   )
 
 
+@register_lowering_rule(pallas_primitives.swap_p)
+def _masked_swap_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree):
+  ref, transforms, val, mask = args_tree.unflatten(args_flat)
+  _, _, _, mask_aval = args_tree.unflatten(ctx.avals_in)
+  _check_mask(ctx, mask_aval)
+  flat_transforms, tree = tree_util.tree_flatten(transforms)
+  old_val = _store_lowering_rule(
+      ctx,
+      ref,
+      val,
+      mask,
+      *flat_transforms,
+      tree=tree,
+      add=False,
+      compress=False,
+  )
+  return old_val if mask is None else arith.select(mask, old_val, val)
+
+
 def _store_lowering_rule(
     ctx: LoweringRuleContext,
     ref,
@@ -262,37 +295,42 @@ def _store_lowering_rule(
 ):
   if compress and mask is None:
     raise ValueError("Compress swap requires a mask")
-  if not compress and mask is not None:
-    # TODO(naumsmogers): Support non-compress masked stores.
-    raise NotImplementedError("Non-compress swap does not support masks")
 
   ref_aval, _, *_flat_index_avals = ctx.avals_in
   assert isinstance(ref_aval, state.AbstractRef)
   [out_aval] = ctx.avals_out
   assert isinstance(out_aval, jax_core.ShapedArray)
 
+  transforms = list(tree_util.tree_unflatten(tree, flat_transforms))
+  tref_aval = state.transform_type(transforms, ref_aval)
+  assert isinstance(tref_aval, state.AbstractRef)
+
+  kernel_type = ctx.lowering_context.kernel_type
   ref_memory_space = tpu_core.memory_space_to_tpu_memory_space(
-      ref_aval.memory_space, ctx.lowering_context.kernel_type
+      tref_aval.memory_space, kernel_type
   )
-  if (
-      ref_memory_space is MemorySpace.HBM
-      or ref_memory_space is MemorySpace.VMEM_SHARED
-  ):
+  allowed_spaces = (
+      (MemorySpace.SMEM, MemorySpace.VMEM)
+      if kernel_type == tpu_core.CoreType.SC_VECTOR_SUBCORE
+      else (MemorySpace.SMEM,)
+  )
+  if ref_memory_space not in allowed_spaces:
     raise NotImplementedError(
-        f"Swap does not support storing to {ref_memory_space!r}."
-        " Copy the data to a core-local memory space, e.g. VMEM,"
-        " via `pltpu.async_copy`."
+        f"Swap does not support storing to {ref_memory_space!r} on"
+        f" {kernel_type!r}. Copy the data to a core-local memory space, e.g."
+        " VMEM, via `pltpu.async_copy`."
     )
 
-  transforms = list(tree_util.tree_unflatten(tree, flat_transforms))
   if not transforms or not isinstance(transforms[-1], indexing.NDIndexer):
-    tref_aval = state.transform_type(transforms, ref_aval)
-    assert isinstance(tref_aval, state.AbstractRef)
     transforms.append(indexing.NDIndexer.make_trivial_indexer(tref_aval.shape))
   *prev_transforms, indexer = transforms
   ref_block_shape, *_ = ctx.block_shapes
   ref, ref_block_shape = _transform_ref(
-      ref, ref_aval, ref_block_shape, prev_transforms
+      ref,
+      ref_aval,
+      ref_block_shape,
+      prev_transforms,
+      kernel_type=ctx.lowering_context.kernel_type,
   )
   starts, sizes, strides, squeeze_dims, _ = tc_lowering._indexer_to_start_size_stride(
       indexer, ref_block_shape, cast_to_index=True
@@ -309,13 +347,13 @@ def _store_lowering_rule(
     )
   if not all(s == 1 for s in strides):
     raise NotImplementedError(
-        "Swap only supports slices with stride 1, got {strides}"
+        f"Swap only supports slices with stride 1, got {strides}"
     )
 
   if (out_aval.ndim == 0) != (ref_memory_space is MemorySpace.SMEM):
     message = "Swap only supports scalars in SMEM."
     if ref_memory_space is MemorySpace.SMEM:
-      message += " Trying to swap an array of shape {out_aval.shape}."
+      message += f" Trying to swap an array of shape {out_aval.shape}."
     else:
       message += f" Trying to swap a scalar in {ref_memory_space!r}."
     raise NotImplementedError(message)
@@ -337,26 +375,18 @@ def _store_lowering_rule(
       out_aval.shape, _dtype_to_ir_type(out_aval.dtype)
   )
   if not ctx.lowering_context.needs_layout_passes:
-    old_val = _load_vreg(ctx, out_vec_type, ref, starts, mask, expand=compress)
-    if mask is not None:
-      # TODO(naumsmogers): once we support non-compress masked stores,
-      # differentiate ops here.
-      assert compress
-      if not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.49"):
-        tpu.compress_store_vreg(val, ref, indices=starts, mask=mask, add=add)  # pyrefly: ignore[missing-attribute]
-      else:
-        # TODO: b/481866110 - Remove tpu.vector_store in favor of
-        # tpu.compress_store_vreg above after 10/13/2026.
-        tpu.vector_store(
-            val, ref, indices=starts, strides=[], mask=mask, add=add
-        )
+    old_val = _load_vreg(out_vec_type, ref, starts, mask, expand=compress)
+    if compress:
+      tpu.compress_store_vreg(val, ref, indices=starts, mask=mask, add=add)
     else:
-      assert not compress
+      sublane_mask = mask
+      if sublane_mask is None:
+        sublane_mask = [True] * sc_core.get_sparse_core_info().num_lanes
       tpu.store(
           val,
           ref,
           indices=starts,
-          sublane_mask=[True] * sc_core.get_sparse_core_info().num_lanes,
+          sublane_mask=sublane_mask,
           add=add,
       )
     return old_val
@@ -370,60 +400,27 @@ def _store_lowering_rule(
   memref_vec_type = ir.VectorType.get(
       memref_vec_shape, _dtype_to_ir_type(out_aval.dtype)
   )
-  old_val = _vector_load(
-      ctx, memref_vec_type, ref, starts, mask, expand=compress
-  )
-  old_val = vector.shape_cast(out_vec_type, old_val)
-  val_memref_rank = vector.shape_cast(memref_vec_type, val)
   if mask is not None:
-    assert compress
-    mask_memref_type = ir.VectorType.get(
+    mask_type = ir.VectorType.get(
         memref_vec_shape, ir.IntegerType.get_signless(1)
     )
-    mask_memref_rank = vector.shape_cast(mask_memref_type, mask)
-    if not ctx.forward_compatible and ctx.is_libtpu_at_least("0.0.49"):
-      # TODO(naumsmogers): once we support non-compress masked stores,
-      # differentiate ops here.
-      tpu.vector_compress_store(  # pyrefly: ignore[missing-attribute]
-          val_memref_rank,
-          ref,
-          indices=starts,
-          mask=mask_memref_rank,
-          compress_dim=len(memref_vec_shape) - 1,
-          add=add,
-      )
-    else:
-      tpu.vector_store(
-          val_memref_rank,
-          ref,
-          starts,
-          strides=[],
-          mask=mask_memref_rank,
-          add=add,
-      )
+    mask = vector.shape_cast(mask_type, mask)
+  old_val = _vector_load(memref_vec_type, ref, starts, mask, expand=compress)
+  old_val = vector.shape_cast(out_vec_type, old_val)
+  val_memref_rank = vector.shape_cast(memref_vec_type, val)
+  if compress:
+    assert mask is not None
+    tpu.vector_compress_store(
+        val_memref_rank,
+        ref,
+        indices=starts,
+        mask=mask,
+        compress_dim=len(memref_vec_shape) - 1,
+        add=add,
+    )
   else:
-    assert not compress
-    tpu.vector_store(
-        val_memref_rank, ref, starts, strides=[], mask=None, add=add
-    )
+    tpu.vector_store(val_memref_rank, ref, starts, mask=mask, add=add)
   return old_val
-
-
-@register_lowering_rule(lax.iota_p,
-                        kernel_types=[tpu_core.CoreType.SC_VECTOR_SUBCORE])
-def _iota_lowering_rule_sc(ctx: LoweringRuleContext, dtype, shape, dimension,
-                           sharding):
-  sc_info = sc_core.get_sparse_core_info()
-  if shape != (sc_info.num_lanes,):
-    raise ValueError(
-        f"Unsupported iota shape for SC vector subcore. Got {shape}, supported "
-        f"shape is {(sc_info.num_lanes,)}."
-    )
-  [out_aval] = ctx.avals_out
-  out_type = ir.VectorType.get(
-      [sc_info.num_lanes], _dtype_to_ir_type(out_aval.dtype)
-  )
-  return tpu.iota(out_type, dimensions=[dimension])
 
 
 def _check_aval_is_supported(caller: str, aval: jax_core.ShapedArray) -> None:
@@ -477,7 +474,13 @@ def _debug_print_lowering_rule(
       ref, transforms = _get_ref_and_transforms(tref)
       ref_aval, _ = _get_ref_and_transforms(avals[0])
       assert isinstance(ref_aval, state.AbstractRef)
-      ref, _ = _transform_ref(ref, ref_aval, ref_aval.shape, transforms)
+      ref, _ = _transform_ref(
+          ref,
+          ref_aval,
+          ref_aval.shape,
+          transforms,
+          kernel_type=ctx.lowering_context.kernel_type,
+      )
       tpu.log_buffer(ref, avals[0].shape, fmt)
     case [arg] if isinstance(arg.type, ir.MemRefType):
       tpu.log_buffer(arg, avals[0].shape, fmt)
@@ -516,14 +519,22 @@ def _prepare_dma_refs(
             " `pltpu.async_copy`"
         )
       dst_ref, _ = _transform_ref(
-          dst_ref, dst_aval, dst_aval.shape, dst_transforms
+          dst_ref,
+          dst_aval,
+          dst_aval.shape,
+          dst_transforms,
+          kernel_type=core_type,
       )
       dst_ref_shape = tuple(ir.MemRefType(dst_ref.type).shape)
       indirect_offsets, src_transforms = _extract_indirect_offsets(
           src_transforms, dst_ref_shape, src_transforms_aval, core_type
       )
       src_ref, _ = _transform_ref(
-          src_ref, src_aval, src_aval.shape, src_transforms
+          src_ref,
+          src_aval,
+          src_aval.shape,
+          src_transforms,
+          kernel_type=core_type,
       )
       indirect_offsets_ref_str = "src_ref"
     case MemorySpace.VMEM, MemorySpace.HBM | MemorySpace.VMEM_SHARED:
@@ -539,14 +550,22 @@ def _prepare_dma_refs(
             " `pltpu.async_copy`"
         )
       src_ref, _ = _transform_ref(
-          src_ref, src_aval, src_aval.shape, src_transforms
+          src_ref,
+          src_aval,
+          src_aval.shape,
+          src_transforms,
+          kernel_type=core_type,
       )
       src_ref_shape = tuple(ir.MemRefType(src_ref.type).shape)
       indirect_offsets, dst_transforms = _extract_indirect_offsets(
           dst_transforms, src_ref_shape, dst_transforms_aval, core_type
       )
       dst_ref, _ = _transform_ref(
-          dst_ref, dst_aval, dst_aval.shape, dst_transforms
+          dst_ref,
+          dst_aval,
+          dst_aval.shape,
+          dst_transforms,
+          kernel_type=core_type,
       )
       indirect_offsets_ref_str = "dst_ref"
     case _:  # Indirect DMA is not supported.
@@ -588,17 +607,34 @@ def _is_push_stream(
 ) -> bool:
   """Returns whether a transfer is a SparseCore push stream (DMA)."""
   core_type = ctx.lowering_context.kernel_type
+  if not is_local or core_type != tpu_core.CoreType.SC_VECTOR_SUBCORE:
+    return False
   src = tpu_core.memory_space_to_tpu_memory_space(
       src_aval.memory_space, core_type)
   dst = tpu_core.memory_space_to_tpu_memory_space(
       dst_aval.memory_space, core_type)
-  if not is_local:
+  if src != MemorySpace.VMEM:
     return False
-  if core_type == tpu_core.CoreType.SC_VECTOR_SUBCORE:
-    return (src == MemorySpace.VMEM and dst != MemorySpace.VMEM) or (
-        src == MemorySpace.VMEM_SHARED and dst == MemorySpace.SMEM)
-  if core_type == tpu_core.CoreType.SC_SCALAR_SUBCORE:
-    return src == MemorySpace.VMEM_SHARED and dst == MemorySpace.SMEM
+  if dst in (
+      pallas_core.MemorySpace.ANY,
+      MemorySpace.HBM,
+      MemorySpace.VMEM_SHARED,
+      MemorySpace.SMEM,
+  ):
+    return True
+  if isinstance(dst, CoreMemorySpace):
+    if (
+        dst.memory_space == MemorySpace.SMEM
+        and dst.mesh.core_type == tpu_core.CoreType.SC_SCALAR_SUBCORE
+    ):
+      return True
+    # Direct SparseCore-to-TensorCore VMEM streams require TPU gen 8+.
+    if (
+        dst.memory_space == MemorySpace.VMEM
+        and dst.mesh.core_type == tpu_core.CoreType.TC
+        and tpu_info.get_tpu_info().generation >= 8
+    ):
+      return True
   return False
 
 
@@ -612,7 +648,9 @@ def _dma_start_lowering_rule(
     device_id_type: pallas_primitives.DeviceIdType,
     priority: int,
     add: bool,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   src_ref, dst_ref, sem, src_sem, device_id = _dma_unflatten(
       tree, args
   )
@@ -636,28 +674,25 @@ def _dma_start_lowering_rule(
         "`pltpu.async_copy(..., dst_ref=ref.at[jnp.arange(vec_dim)], ...)` or "
         "`pltpu.async_copy(..., dst_ref=ref.at[iota_ref], ...)`."
     )
-  is_local = device_id is None
-  core_index = None
-  subcore_index = None
-  if device_id is not None:
-    if sem_aval is not None and isinstance(
-        sem_aval.memory_space, pallas_core.CoreMemorySpace
-    ):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
-    device_id, core_index, subcore_index = tc_lowering._device_id_to_logical(
-        ctx, device_id, device_id_type, device_id_aval, dest_mesh
-    )
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = tc_lowering._resolve_dest_mesh(
+      sem_aval, kernel_type
+  )
+  is_local = device_id is None and dest_kernel_type == kernel_type
 
   # If not ``None``, we lower to an indirect DMA instead.
   if indirect_offsets is None:
+    core_index = subcore_index = None
+    if not is_local:
+      device_id, core_index, subcore_index = tc_lowering._device_id_to_logical(
+          ctx, device_id, device_id_type, device_id_aval, dest_mesh
+      )
     is_push = _is_push_stream(ctx, src_aval, dst_aval, is_local)
     if is_push and sem is not None:
       warnings.warn(
           "Destination semaphore is ignored for push streams (VMEM to HBM, "
-          "VMEM_SHARED or SMEM, or VMEM_SHARED to SMEM) on SparseCore; pass "
-          "`sem=None` to `async_copy` to suppress this warning.",
+          "VMEM_SHARED, SMEM, or TensorCore VMEM on TPU gen 8+) on SparseCore; "
+          "pass `sem=None` to `async_copy` to suppress this warning.",
           sc_core.SparseCorePushStreamWarning,
       )
     if is_local and not is_push and src_sem is not None:
@@ -665,9 +700,9 @@ def _dma_start_lowering_rule(
       # would have no effect, we reject it instead of silently ignoring it.
       raise ValueError(
           "Source semaphore (`src_sem`) on a local copy is only supported for "
-          "push streams (VMEM to HBM, VMEM_SHARED or SMEM, or VMEM_SHARED to "
-          "SMEM) on SparseCore; pass `src_sem=None` and use `wait()`, which "
-          "already guarantees completion of this transfer."
+          "push streams (VMEM to HBM, VMEM_SHARED, SMEM, or TensorCore VMEM "
+          "on TPU gen 8+) on SparseCore; pass `src_sem=None` and use `wait()`, "
+          "which already guarantees completion of this transfer."
       )
 
     def _dma_start(src_ref, dst_ref, sem, src_sem):
@@ -687,12 +722,13 @@ def _dma_start_lowering_rule(
         _dma_start,
         [src_ref, dst_ref, sem, src_sem],
         [src_aval, dst_aval, sem_aval, src_sem_aval],
+        kernel_type=kernel_type,
     )
 
-  if device_id is not None:
+  if not is_local:
     raise NotImplementedError(
-        "Scatter/gather to or from a remote device via `pltpu.async_copy` is"
-        " not supported"
+        "Scatter/gather to or from a remote device or different core via"
+        " `pltpu.async_copy` is not supported."
     )
   if sem is None or src_sem is not None:
     raise NotImplementedError(
@@ -707,7 +743,9 @@ def _dma_start_lowering_rule(
     )
 
   sem_aval, _ = _get_ref_and_transforms(sem_aval)
-  sem, _ = _transform_ref(sem, sem_aval, sem_aval.shape)
+  sem, _ = _transform_ref(
+      sem, sem_aval, sem_aval.shape, kernel_type=ctx.lowering_context.kernel_type
+  )
   tpu.enqueue_indirect_dma(
       src_ref,
       dst_ref,
@@ -728,7 +766,9 @@ def _dma_wait_lowering_rule(
     tree,
     device_id_type: pallas_primitives.DeviceIdType,
     is_wait_send: bool = False,
+    _unsafe_no_write_effect: bool = False,
 ):
+  del _unsafe_no_write_effect
   src_ref, dst_ref, sem, src_sem, device_id = _dma_unflatten(tree, args)
   src_aval, dst_aval, sem_aval, src_sem_aval, device_id_aval = _dma_unflatten(
       tree, ctx.avals_in
@@ -747,40 +787,39 @@ def _dma_wait_lowering_rule(
       dst_aval,
       ctx.lowering_context.kernel_type,
   )
-  is_local = device_id is None
-  core_id = None
-  subcore_id = None
-  if device_id is not None:
-    if sem_aval is not None and isinstance(
-        sem_aval.memory_space, pallas_core.CoreMemorySpace
-    ):
-      dest_mesh = sem_aval.memory_space.mesh
-    else:
-      dest_mesh = None
-    device_id, core_id, subcore_id = tc_lowering._device_id_to_logical(
-        ctx, device_id, device_id_type, device_id_aval, dest_mesh
-    )
+  kernel_type = ctx.lowering_context.kernel_type
+  dest_mesh, dest_kernel_type = tc_lowering._resolve_dest_mesh(
+      sem_aval, kernel_type
+  )
+  is_local = device_id is None and dest_kernel_type == kernel_type
 
   # If not ``None``, we lower to an indirect DMA instead of a regular DMA.
   if indirect_offsets is None:
+    core_id = subcore_id = None
+    if not is_local:
+      device_id, core_id, subcore_id = tc_lowering._device_id_to_logical(
+          ctx, device_id, device_id_type, device_id_aval, dest_mesh
+      )
     if is_local and is_wait_send and not _is_push_stream(
         ctx, src_aval, dst_aval, is_local
     ):
       raise ValueError(
           "`wait_read()` on a local copy is only supported for push streams "
-          "(VMEM to HBM, VMEM_SHARED or SMEM, or VMEM_SHARED to SMEM) on "
-          "SparseCore; use `wait()` to await this transfer and guarantee "
+          "(VMEM to HBM, VMEM_SHARED, SMEM, or TensorCore VMEM on TPU gen 8+) "
+          "on SparseCore; use `wait()` to await this transfer and guarantee "
           "both read and write completion."
+      )
+    if not is_local and is_wait_send and src_sem is None:
+      raise NotImplementedError(
+          "Source semaphore (`src_sem`) cannot be None on SparseCore for"
+          " `wait_read`/`wait_send`."
       )
 
     def _dma_wait(src_ref, dst_ref, sem, src_sem):
-      # Mosaic's verifier temporarily requires any source semaphore passed to a
-      # wait to live on the issuing core, which only holds for the enqueue.
-      # TODO(rdyro): Always pass it once that is relaxed.
       tpu.wait_dma(
           source=src_ref,
           target=dst_ref,
-          source_semaphore=src_sem if is_wait_send else None,
+          source_semaphore=src_sem,
           target_semaphore=sem,
           device_id=device_id,
           core_id=core_id,
@@ -788,16 +827,19 @@ def _dma_wait_lowering_rule(
           wait_target=not is_wait_send,
       )
       return []
+
+    # source_semaphore is on the sending core and unused when wait_target=True.
     return tc_lowering.lower_with_transformed_refs(
         _dma_wait,
-        [src_ref, dst_ref, sem, src_sem],
-        [src_aval, dst_aval, sem_aval, src_sem_aval],
+        [src_ref, dst_ref, sem, src_sem if is_wait_send else None],
+        [src_aval, dst_aval, sem_aval, src_sem_aval if is_wait_send else None],
+        kernel_type=kernel_type,
     )
 
-  if device_id is not None:
+  if not is_local:
     raise NotImplementedError(
-        "Scatter/gather to or from a remote device via `pltpu.async_copy` is"
-        " not supported"
+        "Scatter/gather to or from a remote device or different core via"
+        " `pltpu.async_copy` is not supported."
     )
   if sem is None:
     raise NotImplementedError(
@@ -814,7 +856,9 @@ def _dma_wait_lowering_rule(
         " to await the write into the local destination."
     )
   sem_aval, _ = _get_ref_and_transforms(sem_aval)
-  sem, _ = _transform_ref(sem, sem_aval, sem_aval.shape)
+  sem, _ = _transform_ref(
+      sem, sem_aval, sem_aval.shape, kernel_type=ctx.lowering_context.kernel_type
+  )
   tpu.wait_indirect_dma(sem, src_ref, dst_ref)
   return []
 
@@ -881,6 +925,7 @@ def _extract_indirect_offsets_from_indices(
           offsets_aval.ref,
           offsets_aval.ref.shape,  # The shape before the indexing.
           offsets_ref.transforms,
+          kernel_type=core_type,
       )
       assert isinstance(offsets, ir.Value)
     case _:
@@ -890,8 +935,6 @@ def _extract_indirect_offsets_from_indices(
     offsets_memory_space = tpu_core.memory_space_to_tpu_memory_space(
         offsets_aval.memory_space, core_type=core_type
     )
-    if isinstance(offsets_memory_space, CoreMemorySpace):
-      offsets_memory_space = offsets_memory_space.memory_space
     if offsets_memory_space is not MemorySpace.VMEM:
       raise NotImplementedError(
           "Indices for scatter/gather via `pltpu.async_copy` must be in VMEM,"
@@ -983,10 +1026,22 @@ def _sort_lowering_rule(
       [sc_info.num_lanes], ir.IntegerType.get_signless(1))
   mask = arith.constant(mask_type, ir.DenseElementsAttr.get_splat(
       mask_type, ir.BoolAttr.get(True)))
+  key_dtype = ctx.avals_in[0].dtype
+  if key_dtype not in (jnp.float32, jnp.int32, jnp.uint32):
+    raise NotImplementedError(f"Unsupported key dtype for sort: {key_dtype}")
+  sign_bit_vec = None
+  if key_dtype == jnp.int32:
+    i32 = ir.IntegerType.get_signless(32)
+    sign_bit_vec = vector.broadcast(
+        keys.type, arith.constant(i32, ir.IntegerAttr.get(i32, 0x80000000))
+    )
+    keys = arith.xori(keys, sign_bit_vec)
   if not values:
     _, sorted_keys, _ = tpu.sort(
         mask_type, keys.type, keys.type, keys, keys, mask=mask
     )
+    if sign_bit_vec is not None:
+      sorted_keys = arith.xori(sorted_keys, sign_bit_vec)
     return (sorted_keys,)
   results: list[ir.Value] = []
   for value in values:
@@ -994,6 +1049,8 @@ def _sort_lowering_rule(
         mask_type, keys.type, value.type, keys, value, mask=mask
     )
     if not results:
+      if sign_bit_vec is not None:
+        sorted_keys = arith.xori(sorted_keys, sign_bit_vec)
       results.append(sorted_keys)
     results.append(sorted_value)
   return tuple(results)
@@ -1015,3 +1072,41 @@ def _rev_lowering_rule(ctx: LoweringRuleContext, x, dimensions):
       arith.subi(cdim_vec, tpu.iota(cdim_vec.type, dimensions=[0])),
       dimensions=[0],
   )
+
+
+@register_lowering_rule(
+    lax.dynamic_slice_p, kernel_types=[tpu_core.CoreType.SC_VECTOR_SUBCORE]
+)
+def _dynamic_slice_lowering_rule(
+    ctx: LoweringRuleContext, x, *start_indices, slice_sizes
+):
+  x_aval, *start_avals = ctx.avals_in
+  if x_aval.dtype.itemsize != 4:
+    raise NotImplementedError(
+        "dynamic_slice on SparseCore requires a 32-bit operand, got"
+        f" {x_aval.dtype}"
+    )
+  if start_avals and start_avals[0].dtype not in (jnp.int32, jnp.uint32):
+    raise NotImplementedError(
+        "dynamic_slice only supports int32 and uint32 start_indices, got"
+        f" {start_avals[0].dtype}"
+    )
+  shape = list(x_aval.shape)
+  for axis, (s, d, size) in enumerate(
+      zip(start_indices, x_aval.shape, slice_sizes)
+  ):
+    if size != d:
+      max_start = tc_lowering.ir_constant(d - size, s.type)
+      if start_avals[axis].dtype == jnp.uint32:
+        s = arith.minui(s, max_start)
+      else:
+        zero = tc_lowering.ir_constant(0, s.type)
+        s = arith.minsi(arith.maxsi(s, zero), max_start)
+      shape[axis] = size
+      idx_type = ir.VectorType.get(shape, s.type)
+      idx = arith.addi(
+          tpu.iota(idx_type, dimensions=[axis]),
+          vector.broadcast(idx_type, s),
+      )
+      x = tpu.dynamic_gather(x, idx, [axis])
+  return x

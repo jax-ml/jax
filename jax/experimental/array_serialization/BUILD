@@ -17,7 +17,7 @@ load(
     "jax_generate_backend_suites",
     "jax_multiplatform_test",
     "py_deps",
-    "pytype_library",
+    "py_library",
 )
 
 licenses(["notice"])
@@ -28,7 +28,7 @@ package(
 
 jax_generate_backend_suites()
 
-pytype_library(
+py_library(
     name = "serialization",
     srcs = [
         "__init__.py",
@@ -36,33 +36,45 @@ pytype_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":tensorstore_impl",
         "//jax",
-        "//jax/experimental/array_serialization:tensorstore_impl",
+        "//jax/_src:api",
+        "//jax/_src:layout",
+        "//jax/_src:sharding",
+        "//jax/_src:typing",
+        "//jax/_src:util",
+        "//jax/_src:xla_bridge",
+        "//jax/_src/lib",
     ] + py_deps([
         "absl/logging",
         "numpy",
     ]),
 )
 
-pytype_library(
+py_library(
     name = "pytree_serialization",
     srcs = ["pytree_serialization.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":pytree_serialization_utils",
+        ":tensorstore_impl",
         "//jax",
-        "//jax/experimental/array_serialization:pytree_serialization_utils",
-        "//jax/experimental/array_serialization:tensorstore_impl",
+        "//jax/_src:api_util",
+        "//jax/_src:layout",
+        "//jax/_src:path",
+        "//jax/_src:xla_bridge",
     ] + py_deps([
         "absl/logging",
         "numpy",
     ]),
 )
 
-pytype_library(
+py_library(
     name = "pytree_serialization_utils",
     srcs = ["pytree_serialization_utils.py"],
     deps = [
         "//jax",
+        "//jax/_src:export",
     ] + py_deps([
         "absl/logging",
         "numpy",
@@ -81,11 +93,17 @@ jax_multiplatform_test(
     ],
 )
 
-pytype_library(
+py_library(
     name = "tensorstore_impl",
     srcs = ["tensorstore_impl.py"],
     visibility = ["//visibility:public"],
-    deps = ["//jax"] + py_deps([
+    deps = [
+        "//jax",
+        "//jax/_src:api",
+        "//jax/_src:layout",
+        "//jax/_src:sharding_impls",
+        "//jax/_src:typing",
+    ] + py_deps([
         "numpy",
     ]),
 )

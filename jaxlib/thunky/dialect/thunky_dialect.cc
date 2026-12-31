@@ -68,10 +68,6 @@ void CopyOp::getCanonicalizationPatterns(RewritePatternSet& results,
 }
 
 void ThunkyDialect::initialize() {
-  addOperations<
-#define GET_OP_LIST
-#include "jaxlib/thunky/dialect/thunky_ops.cc.inc"
-      >();
   addTypes<
 #define GET_TYPEDEF_LIST
 #include "jaxlib/thunky/dialect/thunky_types.cc.inc"

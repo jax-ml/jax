@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "jaxlib/mosaic/dialect/gpu/mosaic_gpu.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -49,6 +50,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -59,7 +61,6 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
-#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/TypeRange.h"
 #include "mlir/IR/Types.h"
@@ -358,6 +359,134 @@ llvm::LogicalResult AsyncLoadOp::verify() {
       return emitOpError(
           "Only the `promise_in_bounds` out-of-bounds fill mode is supported "
           "without a `barrier`.");
+    }
+  }
+
+  return llvm::success();
+}
+
+llvm::LogicalResult AsyncLoadIm2colOp::verify() {
+  auto error = [this](auto... params) {
+    return emitOpError(llvm::formatv(params...));
+  };
+
+  mlir::MemRefType source_type = getSource().getType();
+  mlir::MemRefType dest_type = getDestination().getType();
+
+  if (source_type.getElementType() != dest_type.getElementType()) {
+    return error(
+        "The `source` and `destination` memrefs must have the same element "
+        "type.");
+  }
+
+  mlir::Type element_type = source_type.getElementType();
+  if (!element_type.isIntOrFloat()) {
+    return error("Expected an integer or float element type, but got {0}.",
+                 element_type);
+  }
+  if (element_type.getIntOrFloatBitWidth() < 8) {
+    return error("Sub-byte types are not supported, got {0}.", element_type);
+  }
+
+  int64_t source_rank = source_type.getRank();
+  if (source_rank < 3 || source_rank > 5) {
+    return error("The rank of `source` must be in [3, 5], but got {0}.",
+                 source_rank);
+  }
+
+  if (dest_type.getRank() < 2) {
+    return error("The rank of `destination` must be at least 2, but got {0}.",
+                 dest_type.getRank());
+  }
+
+  int64_t num_rows = 1;
+  for (int64_t d : dest_type.getShape().drop_back()) {
+    num_rows *= d;
+  }
+  int64_t num_channels = dest_type.getShape().back();
+  if (num_rows < 1 || num_rows > 1024) {
+    return error(
+        "The number of rows in `destination` must be in [1, 1024], but got "
+        "{0}.",
+        num_rows);
+  }
+  if (num_channels < 1 || num_channels > 256) {
+    return error(
+        "The number of columns in `destination` must be in [1, 256], but got "
+        "{0}.",
+        num_channels);
+  }
+  int64_t elem_bytewidth = element_type.getIntOrFloatBitWidth() / 8;
+  if ((num_channels * elem_bytewidth) % 16 != 0) {
+    return error(
+        "The last dimension of `destination` must have a bytewidth divisible "
+        "by 16, but got {0} * {1}.",
+        num_channels, elem_bytewidth);
+  }
+
+  if (getIndices().size() != source_rank) {
+    return error(
+        "The size of `indices` must be equal to the rank of `source`.");
+  }
+
+  int64_t num_spatial = source_rank - 2;
+  if (getFilterOffsets().size() != num_spatial) {
+    return error(
+        "The size of `filter_offsets` must be equal to the number of spatial "
+        "dimensions ({0}), but got {1}.",
+        num_spatial, getFilterOffsets().size());
+  }
+
+  llvm::ArrayRef<int64_t> lower_bounds = getWindowLowerBounds();
+  if (lower_bounds.size() != num_spatial) {
+    return error(
+        "The size of `window_lower_bounds` must be equal to the number of "
+        "spatial dimensions ({0}), but got {1}.",
+        num_spatial, lower_bounds.size());
+  }
+
+  llvm::ArrayRef<int64_t> upper_bounds = getWindowUpperBounds();
+  if (upper_bounds.size() != num_spatial) {
+    return error(
+        "The size of `window_upper_bounds` must be equal to the number of "
+        "spatial dimensions ({0}), but got {1}.",
+        num_spatial, upper_bounds.size());
+  }
+
+  llvm::ArrayRef<int64_t> strides = getWindowStrides();
+  if (strides.size() != num_spatial) {
+    return error(
+        "The size of `window_strides` must be equal to the number of spatial "
+        "dimensions ({0}), but got {1}.",
+        num_spatial, strides.size());
+  }
+
+  int64_t bits = 16 / num_spatial;
+  int64_t min_bound = -(1LL << (bits - 1));
+  int64_t max_bound = (1LL << (bits - 1)) - 1;
+  for (int64_t i = 0; i < num_spatial; ++i) {
+    int64_t lower = lower_bounds[i];
+    int64_t upper = upper_bounds[i];
+    if (std::min(lower, upper) < min_bound ||
+        std::max(lower, upper) > max_bound) {
+      return error(
+          "Window bounds at spatial dimension {0} must be in [{1}, {2}] for "
+          "rank {3}, but got [{4}, {5}].",
+          i, min_bound, max_bound, source_rank, lower, upper);
+    }
+    int64_t spatial_size = source_type.getDimSize(i + 1);
+    if (!mlir::ShapedType::isDynamic(spatial_size) &&
+        spatial_size + upper - lower < 1) {
+      return error(
+          "Window bounds must have non-zero extent along spatial dimension "
+          "{0}, but got {1} + {2} - {3}.",
+          i, spatial_size, upper, lower);
+    }
+    if (strides[i] < 1 || strides[i] > 8) {
+      return error(
+          "Window stride at spatial dimension {0} must be in [1, 8], but got "
+          "{1}.",
+          i, strides[i]);
     }
   }
 
@@ -818,6 +947,17 @@ llvm::LogicalResult BroadcastInDimOp::verify() {
   return llvm::success();
 }
 
+llvm::LogicalResult MulFOp::verify() {
+  mlir::VectorType lhs_type = getLhs().getType();
+  mlir::VectorType rhs_type = getRhs().getType();
+  mlir::VectorType result_type = getResult().getType();
+  if (lhs_type.getShape() != rhs_type.getShape() ||
+      lhs_type.getShape() != result_type.getShape()) {
+    return emitOpError("lhs, rhs, and result must have the same shape.");
+  }
+  return llvm::success();
+}
+
 llvm::LogicalResult VectorConcatOp::inferReturnTypes(
     mlir::MLIRContext*, std::optional<mlir::Location> location,
     mlir::ValueRange operands, mlir::DictionaryAttr attributes,
@@ -870,28 +1010,54 @@ llvm::LogicalResult VectorConcatOp::inferReturnTypes(
 }
 
 llvm::LogicalResult ReturnOp::verify() {
-  // The operand number and types must match the custom primitive signature.
-  const auto& results = getParentOp()->getResultTypes();
-  if (getNumOperands() != results.size())
+  // The operand number and types must match the parent op signature.
+  mlir::Operation* parent = (*this)->getParentOp();
+  mlir::TypeRange results = parent->getResultTypes();
+  if (getNumOperands() != results.size()) {
     return emitOpError("has ")
-           << getNumOperands() << " operands, but enclosing custom_primitive (@"
-           << getParentOp()->getName() << ") returns " << results.size();
+           << getNumOperands() << " operands, but enclosing "
+           << parent->getName().stripDialect() << " (@" << parent->getName()
+           << ") returns " << results.size();
+  }
 
-  for (unsigned i = 0, e = results.size(); i != e; ++i)
-    if (getOperand(i).getType() != results[i])
+  for (unsigned i = 0, e = results.size(); i != e; ++i) {
+    if (getOperand(i).getType() != results[i]) {
       return emitOpError() << "type of return operand " << i << " ("
                            << getOperand(i).getType()
                            << ") doesn't match the result type (" << results[i]
-                           << ")"
-                           << " in custom_primitive @"
-                           << getParentOp()->getName();
+                           << ") in " << parent->getName().stripDialect()
+                           << " @" << parent->getName();
+    }
+  }
 
   return llvm::success();
 }
 
 namespace {
-int kTmemMaxColumns = 512;
-int kTmemCellBitwidth = 32;
+constexpr int kTmemMaxColumns = 512;
+// On sm_107f, TMEM has 576 columns, but the columns past `kTmemMaxColumns` can
+// only be used through an exclusive allocation.
+constexpr int kTmemExclusiveMaxColumns = 576;
+constexpr int kTmemCellBitwidth = 32;
+
+// Returns the maximum number of TMEM columns that `op` can allocate, based on
+// the architecture of its enclosing module. Exclusive allocations are supported
+// on sm_107f, i.e. for major version 10 and minor version at least 7.
+int TmemMaxColumns(mlir::Operation* op) {
+  auto module = op->getParentOfType<mlir::ModuleOp>();
+  if (!module) {
+    return kTmemMaxColumns;
+  }
+  auto arch_major =
+      module->getAttrOfType<mlir::IntegerAttr>("mosaic_gpu.arch_major");
+  auto arch_minor =
+      module->getAttrOfType<mlir::IntegerAttr>("mosaic_gpu.arch_minor");
+  if (arch_major && arch_minor && arch_major.getInt() == 10 &&
+      arch_minor.getInt() >= 7) {
+    return kTmemExclusiveMaxColumns;
+  }
+  return kTmemMaxColumns;
+}
 
 llvm::LogicalResult VerifyTmemRefType(mlir::Operation* op,
                                       mlir::MemRefType tmem_ref_type) {
@@ -1077,10 +1243,11 @@ llvm::LogicalResult TmemAllocOp::verify() {
   }
 
   int num_allocated_columns = num_unpacked_columns / packing;
-  if (num_allocated_columns > kTmemMaxColumns) {
+  int max_columns = TmemMaxColumns(getOperation());
+  if (num_allocated_columns > max_columns) {
     return emitOpError()
            << "The number of allocated columns must be less than or equal to "
-           << kTmemMaxColumns << " but got: " << num_allocated_columns;
+           << max_columns << " but got: " << num_allocated_columns;
   }
 
   return llvm::success();
@@ -1241,6 +1408,16 @@ llvm::LogicalResult MultimemLoadReduceOp::verify() {
   return mlir::success();
 }
 
+llvm::LogicalResult CumulativeReductionOp::verify() {
+  mlir::VectorType src_type = getSource().getType();
+  int64_t dimension = getDimension();
+  if (dimension < 0 || dimension >= src_type.getRank()) {
+    return emitOpError() << "The reduction dimension must be in [0, "
+                         << src_type.getRank() << ") but got " << dimension;
+  }
+  return llvm::success();
+}
+
 llvm::LogicalResult VectorStoreOp::verify() {
   mlir::VectorType src_type = getValueToStore().getType();
   mlir::MemRefType dst_type = getDestination().getType();
@@ -1311,70 +1488,50 @@ llvm::LogicalResult WarpMapOp::verify() {
   return llvm::success();
 }
 
-llvm::LogicalResult ReinterpretCastOp::verify() {
-  auto source_type = getSource().getType();
-  auto result_type = getResult().getType();
-
-  if (source_type.getElementType() != result_type.getElementType()) {
-    return emitOpError(
-        "source and result memrefs must have the same element type");
+llvm::LogicalResult RunScopedOp::verify() {
+  mlir::Block& body = getRegion().front();
+  if (getBufferAttrs().size() != body.getNumArguments()) {
+    return emitOpError() << "Expected the number of buffer attributes ("
+                         << getBufferAttrs().size()
+                         << ") to match the number of block arguments ("
+                         << body.getNumArguments() << ").";
   }
 
-  int64_t source_num_elements = source_type.getNumElements();
-  int64_t result_num_elements = result_type.getNumElements();
+  mlir::Attribute smem = mlir::gpu::AddressSpaceAttr::get(
+      getContext(), mlir::gpu::AddressSpace::Workgroup);
 
-  if (source_num_elements != result_num_elements) {
-    return emitOpError(llvm::formatv(
-        "source and result memrefs must have the same number of elements, "
-        "but got {0} and {1}",
-        source_num_elements, result_num_elements));
+  for (auto [arg, attr] :
+       llvm::zip_equal(body.getArguments(), getBufferAttrs())) {
+    auto memref_type = mlir::dyn_cast<mlir::MemRefType>(arg.getType());
+    if (!memref_type) {
+      return emitOpError() << "Expected block argument " << arg.getArgNumber()
+                           << " to be a memref, but got: " << arg.getType();
+    }
+    if (!memref_type.hasStaticShape()) {
+      return emitOpError()
+             << "Expected block argument " << arg.getArgNumber()
+             << " to have a static shape, but got: " << memref_type;
+    }
+    if (memref_type.getMemorySpace() != smem) {
+      return emitOpError()
+             << "Expected block argument " << arg.getArgNumber()
+             << " to be in SMEM memory space, but got: " << memref_type;
+    }
+    if (!mlir::isa<SmemAllocAttr>(attr)) {
+      return emitOpError() << "Expected buffer attribute " << arg.getArgNumber()
+                           << " for SMEM allocation to be a "
+                              "#mosaic_gpu.smem_alloc attribute, but got: "
+                           << attr;
+    }
+  }
+
+  for (mlir::Value result : getResults()) {
+    if (mlir::isa<mlir::MemRefType>(result.getType())) {
+      return emitOpError("run_scoped cannot return memref");
+    }
   }
 
   return llvm::success();
-}
-
-mlir::OpFoldResult ReinterpretCastOp::fold(FoldAdaptor) {
-  // Eliminate no-op casts: if source and result types are identical, return the
-  // source directly.
-  if (getSource().getType() == getResult().getType()) {
-    return getSource();
-  }
-
-  // Fold chains: reinterpret_cast(reinterpret_cast(x)) -> reinterpret_cast(x).
-  if (auto parent_cast = getSource().getDefiningOp<ReinterpretCastOp>()) {
-    getSourceMutable().assign(parent_cast.getSource());
-    return getResult();
-  }
-
-  return {};
-}
-
-namespace {
-
-// Rewrites `mgpu.reinterpret_cast(ty, mgpu.slice_smem(...))` to
-// `mgpu.slice_smem(ty, ...)`.
-struct FoldMGPUReinterpretCastOfSliceSMEM
-    : public mlir::OpRewritePattern<ReinterpretCastOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  mlir::LogicalResult matchAndRewrite(
-      ReinterpretCastOp op, mlir::PatternRewriter& rewriter) const override {
-    auto slice_op = op.getSource().getDefiningOp<SliceSMEMOp>();
-    if (!slice_op) {
-      return mlir::failure();
-    }
-
-    MemRefType result_type = op.getResult().getType();
-    rewriter.replaceOpWithNewOp<SliceSMEMOp>(
-        op, result_type, slice_op.getOffsetAttr(), slice_op.getAliasIdAttr());
-    return mlir::success();
-  }
-};
-}  // namespace
-
-void ReinterpretCastOp::getCanonicalizationPatterns(
-    mlir::RewritePatternSet& patterns, mlir::MLIRContext* context) {
-  patterns.add<FoldMGPUReinterpretCastOfSliceSMEM>(context);
 }
 
 mlir::OpFoldResult BroadcastInDimOp::fold(FoldAdaptor) {
@@ -1397,56 +1554,6 @@ mlir::OpFoldResult BroadcastInDimOp::fold(FoldAdaptor) {
   return getResult();
 }
 
-namespace {
-
-struct HoistReinterpretCastOutOfWarpMap
-    : public mlir::OpRewritePattern<WarpMapOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  mlir::LogicalResult matchAndRewrite(
-      WarpMapOp op, mlir::PatternRewriter& rewriter) const override {
-    bool modified = false;
-    mlir::Block& body = op.getRegion().front();
-    for (auto [i, operand, body_operand] :
-        llvm::enumerate(op->getOperands(), body.getArguments())) {
-      Type user_type = nullptr;
-      // It is only safe to rewrite the type of the argument if all of its uses
-      // are reinterpret_cast operations producing the same return type.
-      if (body_operand.hasNUsesOrMore(1) &&
-          absl::c_all_of(
-              body_operand.getUsers(), [&user_type](mlir::Operation* user) {
-                if (auto rc_op = llvm::dyn_cast<ReinterpretCastOp>(user)) {
-                  if (!user_type) {
-                    user_type = rc_op.getType();
-                  }
-                  return rc_op.getType() == user_type;
-                }
-                return false;
-              })) {
-        auto new_cast = ReinterpretCastOp::create(rewriter, op.getLoc(),
-                                                  user_type, operand);
-        rewriter.modifyOpInPlace(op, [&]() {
-          op->setOperand(i, new_cast);
-          body_operand.setType(user_type);
-        });
-        // Copy the users of the body operand to a vector to avoid invalidating
-        // the iterator while erasing them.
-        for (auto user : llvm::to_vector(body_operand.getUsers())) {
-          rewriter.replaceOp(user, body_operand);
-        }
-        modified = true;
-      }
-    }
-    return modified ? mlir::success() : mlir::failure();
-  }
-};
-}  // namespace
-
-void WarpMapOp::getCanonicalizationPatterns(mlir::RewritePatternSet& patterns,
-                                            mlir::MLIRContext* context) {
-  patterns.add<HoistReinterpretCastOutOfWarpMap>(context);
-}
-
 llvm::LogicalResult GetClusterRefOp::inferReturnTypes(
     mlir::MLIRContext* context, std::optional<mlir::Location> location,
     mlir::ValueRange operands, mlir::DictionaryAttr attributes,
@@ -1463,19 +1570,41 @@ llvm::LogicalResult GetClusterRefOp::inferReturnTypes(
   return mlir::success();
 }
 
-void MosaicGPUDialect::initialize() {
-  addTypes<
-#define GET_TYPEDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_types.cc.inc"
-      >();
-  addAttributes<
-#define GET_ATTRDEF_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_attrdefs.cc.inc"
-      >();
-  addOperations<
-#define GET_OP_LIST
-#include "jaxlib/mosaic/dialect/gpu/mosaic_gpu_ops.cc.inc"
-      >();
+llvm::LogicalResult AllocSmemOp::verify() {
+  mlir::Attribute smem = mlir::gpu::AddressSpaceAttr::get(
+      getContext(), mlir::gpu::AddressSpace::Workgroup);
+  if (getResult().getType().getMemorySpace() != smem) {
+    return emitOpError("The result memref must be in SMEM.");
+  }
+  return llvm::success();
+}
+
+llvm::LogicalResult AllocaScopeOp::verify() {
+  for (mlir::Value result : getResults()) {
+    if (mlir::isa<mlir::MemRefType>(result.getType())) {
+      return emitOpError("alloca_scope cannot return memrefs.");
+    }
+  }
+  return llvm::success();
+}
+
+llvm::LogicalResult AllocaScopeReturnOp::verify() {
+  mlir::TypeRange results = getParentOp()->getResultTypes();
+  if (getNumOperands() != results.size()) {
+    return emitOpError("has ")
+           << getNumOperands() << " operands, but enclosing alloca_scope (@"
+           << getParentOp()->getName() << ") returns " << results.size();
+  }
+  for (unsigned i = 0, e = results.size(); i != e; ++i) {
+    if (getOperand(i).getType() != results[i]) {
+      return emitOpError() << "type of return operand " << i << " ("
+                           << getOperand(i).getType()
+                           << ") doesn't match the result type (" << results[i]
+                           << ") in alloca_scope @" << getParentOp()->getName();
+    }
+  }
+  return llvm::success();
 }
 
 }  // namespace mosaic_gpu
+

@@ -181,7 +181,11 @@ def _aval_shape(aval: core.AbstractValue) -> Shape:
     # An AbstractFuture is a future of an array. While the array has a shape,
     # the future itself acts more like a token, which has no shape.
     return ()
-  return () if aval is core.abstract_token else core.physical_aval(aval).shape  # pyrefly: ignore[missing-attribute]
+  if aval is core.abstract_token:
+    return ()
+  phys_aval = core.physical_aval(aval)
+  assert isinstance(phys_aval, core.ShapedArray)
+  return phys_aval.shape
 
 
 def _convert_layout_for_lowering(
@@ -332,6 +336,8 @@ def ffi_lowering(
         **lowering_args,
     )(ctx, *operands, **params)
 
+    if not result.results:
+      mlir.wrap_xla_metadata_in_place(ctx, result.operation)
     return result.results
 
   return _lowering
@@ -529,7 +535,6 @@ def ffi_call(
     static_input_output_aliases: list[tuple[int, int]] = []
     if input_output_aliases is not None:
       for i_idx, o_idx in sorted(input_output_aliases.items()):
-        i_idx, o_idx = int(i_idx), int(o_idx)
         if i_idx >= len(args):
           raise ValueError(
               f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' "

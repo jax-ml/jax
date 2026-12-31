@@ -22,6 +22,12 @@ from jax.version import __version__ as __version__
 from jax.version import __version_info__ as __version_info__
 
 # Set Cloud TPU env vars if necessary before transitively loading C++ backend
+try:
+  from jax import _site_hooks  # pyrefly: ignore[missing-module-attribute]  # pytype: disable=import-error
+except ImportError:
+  _site_hooks = None
+if _site_hooks is not None:
+  _site_hooks.pre_init()
 from jax._src.cloud_tpu_init import cloud_tpu_init as _cloud_tpu_init
 try:
   _cloud_tpu_init()
@@ -77,6 +83,7 @@ from jax._src.config import (
     remove_size_one_mesh_axis_from_type as remove_size_one_mesh_axis_from_type,
     thread_guard as thread_guard,
     auto_pcast as auto_pcast,
+    jax_to_pallas as jax_to_pallas,
 )
 
 from jax._src.environment_info import print_environment_info as print_environment_info
@@ -91,6 +98,9 @@ from jax._src.core import (
     ShapeDtypeStruct as ShapeDtypeStruct,
 )
 from jax._src.compiler import CompilerEffortLevel as CompilerEffortLevel
+from jax._src.execution_options import (
+    execution_options as execution_options,
+)
 from jax._src.api import (
     effects_barrier as effects_barrier,
     block_until_ready as block_until_ready,
@@ -190,6 +200,7 @@ from jax._src.array import (
 from jax import custom_derivatives as custom_derivatives
 from jax import custom_batching as custom_batching
 from jax import api_util as api_util
+from jax import avals as avals
 from jax import distributed as distributed
 from jax import debug as debug
 from jax import dlpack as dlpack
@@ -256,6 +267,8 @@ else:
   del _deprecation_getattr
 del _typing
 
-# trailer
+if _site_hooks is not None:
+  _site_hooks.post_init()
+del _site_hooks
 del _deprecated_device_put_sharded
 del _deprecated_device_put_replicated

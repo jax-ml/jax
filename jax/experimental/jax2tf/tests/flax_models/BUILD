@@ -28,6 +28,9 @@ package(
 py_library(
     name = "flax_models",
     srcs = glob(["*.py"]),
+    # Legacy flax test models (especially gnn.py with jraph GraphsTuple) have
+    # widespread type errors.
+    type_checking = False,
     deps = [
         "//jax",
         "//third_party/py/flax:core",

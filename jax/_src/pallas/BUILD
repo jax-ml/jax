@@ -16,7 +16,7 @@ load(
     "//jaxlib:jax.bzl",
     "jax_visibility",
     "py_deps",
-    "pytype_library",
+    "py_library",
 )
 
 package(
@@ -26,7 +26,7 @@ package(
     ],
 )
 
-pytype_library(
+py_library(
     name = "pallas",
     srcs = [
         "__init__.py",
@@ -40,16 +40,18 @@ pytype_library(
         "primitives.py",
         "utils.py",
     ],
+    # Circular imports with //third_party/py/jax/_src/pallas/mosaic:* and
+    # //third_party/py/jax/_src/pallas/fuser:block_spec (e.g. in einshape.py,
+    # pallas_call.py, mpmd.py) prevent declaring them as direct deps.
+    strict_deps = False,
     visibility = [
         "//jax:internal",
     ] + jax_visibility("pallas"),
     deps = [
-        "//jax",
         "//jax/_src:ad",
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:api_util",
-        "//jax/_src:basearray",
         "//jax/_src:batching",
         "//jax/_src:checkify",
         "//jax/_src:config",
@@ -71,14 +73,16 @@ pytype_library(
         "//jax/_src:shard_map",
         "//jax/_src:source_info_util",
         "//jax/_src:traceback_util",
+        "//jax/_src:tree",
         "//jax/_src:tree_util",
         "//jax/_src:typing",
         "//jax/_src:util",
+        "//jax/_src:xla_metadata",
         "//jax/_src/lib",
     ] + py_deps("numpy"),
 )
 
-pytype_library(
+py_library(
     name = "pallas_test_util",
     srcs = [
         "pallas_test_util.py",

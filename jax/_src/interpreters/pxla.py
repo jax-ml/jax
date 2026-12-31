@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Iterable, Sequence
+import contextlib
 import dataclasses
 import functools
 from functools import partial
 import itertools as it
 import logging
 import math
+import threading
 from typing import Any, NamedTuple
 
 from jax._src import api
+from jax._src import api_util
 from jax._src import array
 from jax._src import compiler
 from jax._src import config
@@ -33,12 +36,14 @@ from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
 from jax._src import effects
+from jax._src import flattree as ft
 from jax._src import jaxpr_util
 from jax._src import literals
 from jax._src import op_shardings
 from jax._src import pjit
 from jax._src import profiler
 from jax._src import sharding_impls
+from jax._src import source_info_util
 from jax._src import stages
 from jax._src import tree_util
 from jax._src import typing
@@ -55,7 +60,7 @@ from jax._src.lib.mlir import ir
 from jax._src.mesh import (AbstractMesh, Mesh, get_abstract_mesh,
                            get_concrete_mesh)
 from jax._src.partition_spec import PartitionSpec
-from jax._src.sharding import ( IndivisibleError,Sharding as JSharding,
+from jax._src.sharding import ( IndivisibleError, Sharding as JSharding,
                                common_is_equivalent_to)
 from jax._src.sharding_impls import (
     ArrayMapping, GSPMDSharding,
@@ -153,6 +158,10 @@ def is_default_layout(curr_layout, sharding, aval):
     return True
   if isinstance(curr_layout, AutoLayoutSingleton):
     return False
+  if not sharding._is_concrete:
+    # AbstractMesh has no concrete devices to query default layouts from, so
+    # conservatively return False which causes callers to preservethe layout.
+    return False
   d = sharding._device_assignment[0]
   shard_shape = sharding.shard_shape(aval.shape)
   try:
@@ -245,7 +254,8 @@ shard_arg_handlers[core.Ref] = _shard_mutable_array
 
 def batched_device_put(aval: core.ShapedArray,
                        sharding: JSharding, xs: Sequence[Any],
-                       devices: Sequence[xc.Device], committed: bool = True,
+                       devices: Sequence[xc.Device] | xc.DeviceList,
+                       committed: bool = True,
                        enable_x64: bool | None = None):
   util.test_event("batched_device_put_start")
   try:
@@ -335,20 +345,41 @@ def global_avals_to_results_handler(
   return ResultsHandler(handlers, shardings, global_out_avals)
 
 
+def _pgle_barrier_sum(x):
+  return x.sum()
+
+def _pgle_device_barrier(devices: tuple[xc.Device, ...]):
+  mesh = Mesh(np.array(devices, dtype=object), ('devices',))
+  in_sharding = NamedSharding(mesh, P('devices'))
+
+  # The barrier has its own mesh, even if the caller set a different one, and
+  # allocates its input buffer under any active transfer guard (e.g.
+  # `jax.transfer_guard('disallow')`).
+  with (sharding_impls.set_mesh(mesh),
+        config.transfer_guard_host_to_device('allow')):
+    x = array.make_array_from_callback(
+        (len(devices),), in_sharding, lambda _: np.zeros((1,), np.int32))
+    # Compiled ahead of time, so that it never goes through PGLE itself.
+    compiled = api.jit(_pgle_barrier_sum).lower(x).compile()
+  return partial(compiled, x)
+
+
 class ExecuteReplicated:
   """The logic to shard inputs, execute a replicated model, returning outputs."""
   __slots__ = ['xla_executable', 'name', 'backend', 'in_handler', 'out_handler',
                'has_unordered_effects', 'ordered_effects', 'keepalive',
-               'has_host_callbacks', '_local_devices', 'kept_var_idx',
-               'mut', 'pgle_profiler', '__weakref__']
+               'has_host_callbacks', 'addressable_device_list', 'kept_var_idx',
+               'mut', 'pgle_profiler', 'pgle_barrier', '__weakref__']
 
   def __init__(self, xla_executable, name, backend, in_handler: InputsHandler,
                out_handler: ResultsHandler,
                unordered_effects: list[core.Effect],
                ordered_effects: list[core.Effect], keepalive: Any,
-               has_host_callbacks: bool, kept_var_idx: set[int],
+               has_host_callbacks: bool, kept_var_idx: frozenset[int],
                mut: MutationData | None,
-               pgle_profiler: profiler.PGLEProfiler | None = None):
+               addressable_device_list: xc.DeviceList,
+               pgle_profiler: profiler.PGLEProfiler | None = None,
+               pgle_barrier: Callable[[], Any] | None = None):
     self.xla_executable = xla_executable
     self.name = name
     self.backend = backend
@@ -356,29 +387,31 @@ class ExecuteReplicated:
     self.out_handler = out_handler
     self.has_unordered_effects = bool(unordered_effects)
     self.ordered_effects = ordered_effects
-    self._local_devices = self.xla_executable.local_devices()
+    self.addressable_device_list = addressable_device_list
     self.keepalive = keepalive
     self.has_host_callbacks = has_host_callbacks
     self.kept_var_idx = kept_var_idx
     self.mut = mut
     self.pgle_profiler = pgle_profiler
+    self.pgle_barrier = pgle_barrier
 
   def _add_tokens_to_inputs(self, input_bufs):
     if self.ordered_effects:
       tokens = [
-          dispatch.runtime_tokens.get_token_input(eff, self._local_devices)._buf
+          dispatch.runtime_tokens.get_token_input(
+              eff, self.addressable_device_list)._buf
           for eff in self.ordered_effects
       ]
       input_bufs = [*tokens, *input_bufs]
     return input_bufs
 
-  def _handle_token_bufs(self, token_bufs, sharded_token):
+  def _handle_token_bufs(self, token_bufs, runtime_token):
     # token_bufs: Sequence[Sequence[tokenArray]], for each effect the returned
     # token buffers.
-    # sharded_token: ShardedToken, containing the RuntimeTokens for each device
-    for i, device in enumerate(self._local_devices):
+    # runtime_token: Token, representing the computation's runtime token.
+    if self.addressable_device_list:
       dispatch.runtime_tokens.set_output_runtime_token(
-          device, sharded_token.get_token(i))
+          self.addressable_device_list, runtime_token)
     for eff, token_buf in zip(self.ordered_effects, token_bufs):
       assert len(token_buf) > 0
       if len(token_buf) == 1:
@@ -406,7 +439,7 @@ class ExecuteReplicated:
     if self.mut:
       args = [*args, *self.mut.in_mut]
     input_bufs = self.in_handler(args)
-    with profiler.PGLEProfiler.trace(self.pgle_profiler):
+    with profiler.PGLEProfiler.trace(self.pgle_profiler, self.pgle_barrier):
       if (self.ordered_effects or self.has_unordered_effects
           or self.has_host_callbacks):
         input_bufs = self._add_tokens_to_inputs(input_bufs)
@@ -414,8 +447,8 @@ class ExecuteReplicated:
 
         result_token_bufs = results.consume_with_handlers(
             [lambda xs: xs] * len(self.ordered_effects), strict=False)
-        sharded_runtime_token = results.consume_token()
-        self._handle_token_bufs(result_token_bufs, sharded_runtime_token)
+        runtime_token = results.consume_token()
+        self._handle_token_bufs(result_token_bufs, runtime_token)
       else:
         results = self.xla_executable.execute_sharded(input_bufs)
 
@@ -504,35 +537,6 @@ def mesh_global_to_local(mesh, axes: ArrayMapping, aval):
                         tile_aval_nd(mesh.shape, axes, aval))
 
 
-def manual_proto(
-    aval: core.ShapedArray,
-    manual_axes_set: frozenset[sharding_impls.MeshAxisName], mesh: Mesh):
-  """Create an OpSharding proto that declares all mesh axes from `axes` as manual
-  and all others as replicated.
-  """
-  named_mesh_shape = mesh.shape
-  mesh_shape = list(named_mesh_shape.values())
-  axis_order = {axis: i for i, axis in enumerate(mesh.axis_names)}
-
-  manual_axes = sorted(manual_axes_set, key=str)
-  replicated_axes = [axis for axis in mesh.axis_names
-                     if axis not in manual_axes_set]
-
-  tad_perm = ([axis_order[a] for a in replicated_axes] +
-              [axis_order[a] for a in manual_axes])
-  tad_shape = [1] * aval.ndim
-  tad_shape.append(math.prod([named_mesh_shape[a] for a in replicated_axes]))
-  tad_shape.append(math.prod([named_mesh_shape[a] for a in manual_axes]))
-
-  proto = xc.OpSharding()
-  proto.type = xc.OpSharding.Type.OTHER
-  proto.tile_assignment_dimensions = tad_shape
-  proto.iota_reshape_dims = mesh_shape
-  proto.iota_transpose_perm = tad_perm
-  proto.last_tile_dims = [xc.OpSharding.Type.REPLICATED, xc.OpSharding.Type.MANUAL]
-  return proto
-
-
 ShardingInfo = tuple[
     JSharding | UnspecifiedValue,
     stages.MismatchType,
@@ -550,7 +554,7 @@ def get_default_device() -> xc.Device:
 def _get_and_check_device_assignment(
     shardings: Iterable[ShardingInfo],
     ctx_mesh: Mesh | AbstractMesh,
-) -> tuple[xc.Client, tuple[xc.Device, ...] | None, int]:
+) -> tuple[xc.Client, xc.DeviceList | None, int]:
   first_sharding_info = None
   abstract_mesh = (
       ctx_mesh if not ctx_mesh.empty and isinstance(ctx_mesh, AbstractMesh)
@@ -586,20 +590,20 @@ def _get_and_check_device_assignment(
               stages.DeviceAssignmentMismatch(
                   arr_device_assignment, s_type, source_info)])
       else:
-        if ctx_mesh._flat_devices_tuple != arr_device_assignment:
+        if ctx_mesh._internal_device_list != arr_device_assignment:
           raise stages.DeviceAssignmentMismatchError([
               stages.DeviceAssignmentMismatch(
-                  ctx_mesh._flat_devices_tuple,
+                  ctx_mesh._internal_device_list,
                   stages.MismatchType.CONTEXT_DEVICES, None),
               stages.DeviceAssignmentMismatch(
                   arr_device_assignment, s_type, source_info)])
 
-  device_assignment: tuple[xc.Device, ...]
+  device_assignment: xc.DeviceList
   if (first_sharding_info is None and not ctx_mesh.empty and
       isinstance(ctx_mesh, Mesh)):
-    device_assignment = ctx_mesh._flat_devices_tuple
+    device_assignment = ctx_mesh._internal_device_list
   elif first_sharding_info is None:
-    device_assignment = (get_default_device(),)
+    device_assignment = _create_device_list_cached((get_default_device(),))
   else:
     device_assignment = first_sharding_info[0]  # pyrefly: ignore[bad-assignment]
 
@@ -637,19 +641,20 @@ def _dce_jaxpr(closed_jaxpr, keep_unused, donated_invars):
 
   if (keep_unused or any(hasattr(a, "shape") and not core.is_constant_shape(a.shape)
                          for a in in_avals)):
-    kept_var_idx = set(range(len(in_avals)))
+    kept_var_idx = frozenset(range(len(in_avals)))
   else:
     jaxpr, _, kept_var_idx = prune_unused_inputs(jaxpr)
+    kept_var_idx = frozenset(kept_var_idx)
     donated_invars = tuple(x for i, x in enumerate(donated_invars) if i in kept_var_idx)
 
   return jaxpr, donated_invars, kept_var_idx
 
 
 class MutationData(NamedTuple):
-  in_mut: list[core.Ref]
+  in_mut: tuple[core.Ref, ...]
   # out_mut[o_idx] = i_idx, when the output[o_idx] corresponds to the
   # mutable array args[i_idx]. None when it does not correspond to a mutable array.
-  out_mut: list[int | None]
+  out_mut: tuple[int | None, ...]
 
 
 @weakref_lru_cache
@@ -664,8 +669,8 @@ def _discharge_refs(
                if isinstance(a, AbstractRef)}
   outin_map = {j: i for i, j in inout_map.items()}
   inout_aliases = tuple(map(inout_map.get, range(len(new_jaxpr.in_avals))))
-  out_mut = list(map(outin_map.get, range(len(new_jaxpr.out_avals))))
-  return new_jaxpr, inout_aliases, MutationData(in_mut, out_mut)
+  out_mut = tuple(map(outin_map.get, range(len(new_jaxpr.out_avals))))
+  return new_jaxpr, inout_aliases, MutationData(tuple(in_mut), out_mut)
 
 @weakref_lru_cache
 def _move_mutable_consts(
@@ -862,7 +867,7 @@ MaybeLayout = Sequence[Layout | AutoLayoutSingleton | None]
 
 class AllArgsInfo(NamedTuple):
   """Avals and debug_info for all arguments prior to DCE."""
-  in_avals: Sequence[core.ShapedArray]
+  in_avals: tuple[core.AbstractValue, ...]
   debug_info: core.DebugInfo
 
 
@@ -892,36 +897,43 @@ def _discharge_refs_jaxpr(closed_jaxpr, in_shardings, in_layouts,
 
 def hoist_constants_as_args(
     closed_jaxpr: core.Jaxpr, global_in_avals, in_shardings, in_layouts,
-    donated_invars, kept_var_idx: set[int], inout_aliases, mut,
-    all_args_info: AllArgsInfo):
+    donated_invars, kept_var_idx: frozenset[int], inout_aliases, mut,
+    all_args_info: AllArgsInfo,
+    *,
+    out_shardings: Sequence[MaybeSharding] = ()):
   const_args, const_arg_avals = unzip2(
       core.jaxpr_const_args(closed_jaxpr)
   )
   num_const_args = len(const_args)
   if num_const_args:
     global_in_avals = list(const_arg_avals) + global_in_avals
-    ca_shardings = pjit.const_args_shardings(const_args)
+    device_or_backend_set = (
+        check_device_backend_on_shardings(in_shardings) or
+        check_device_backend_on_shardings(out_shardings))
+    ca_shardings = pjit.const_args_shardings(
+        const_args,
+        device_or_backend_set=device_or_backend_set)
     in_shardings = (*ca_shardings, *in_shardings)
     ca_layouts = pjit.const_args_layouts(const_args, const_arg_avals,
-                                          ca_shardings)
+                                         ca_shardings)
     in_layouts = (*ca_layouts, *in_layouts)
 
     donated_invars = (False,) * num_const_args + donated_invars
-    kept_var_idx = set(range(num_const_args)).union(
+    kept_var_idx = frozenset(range(num_const_args)).union(
         {kv + num_const_args for kv in kept_var_idx})
     if inout_aliases is not None:
       inout_aliases = (None,) * num_const_args + inout_aliases
     if mut is not None:
       mut = MutationData(
           in_mut=mut.in_mut,
-          out_mut=[None if i_idx is None else i_idx + num_const_args
-                   for i_idx in mut.out_mut])
+          out_mut=tuple(None if i_idx is None else i_idx + num_const_args
+                        for i_idx in mut.out_mut))
     if all_args_info.debug_info.arg_names is None:
       arg_names = None
     else:
       arg_names = (("",) * num_const_args + all_args_info.debug_info.arg_names)
     all_args_info = AllArgsInfo(
-        [*const_arg_avals, *all_args_info.in_avals],
+        (*const_arg_avals, *all_args_info.in_avals),
         all_args_info.debug_info._replace(arg_names=arg_names))
 
   return (const_args, global_in_avals, in_shardings, in_layouts, donated_invars,
@@ -930,8 +942,8 @@ def hoist_constants_as_args(
 
 @util.cache(max_size=1024, trace_context_in_key=False)
 def _abstract_to_concrete_mesh(abstract_mesh, device_assignment):
-  np_dev = np.vectorize(lambda i: device_assignment[i],
-                        otypes=[object])(np.arange(len(device_assignment)))
+  np_dev = np.fromiter(
+      device_assignment, dtype=object, count=len(device_assignment))
   return Mesh(np_dev.reshape(abstract_mesh.axis_sizes),
               abstract_mesh.axis_names, axis_types=abstract_mesh.axis_types)
 
@@ -974,6 +986,170 @@ def _get_context_mesh(context_mesh: Mesh | AbstractMesh) -> Mesh | AbstractMesh:
               cur_mesh.axis_names, cur_mesh.axis_types)
 
 
+def _clear_mat(a: core.AbstractValue) -> core.AbstractValue:
+  return (a.update(manual_axis_type=core.empty_mat)
+          if isinstance(a, core.ShapedArray) else a)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PartitioningCacheKey:
+  primitive: core.Primitive
+  eqn_ctx: core.JaxprEqnContext
+  avals_in: tuple[core.AbstractValue, ...]
+  avals_out: tuple[core.AbstractValue, ...]
+  params: tuple[tuple[str, Any], ...]
+
+
+class _PartitioningCache(threading.local):
+  cache: dict[PartitioningCacheKey, Callable[..., Any]] | None = None
+
+  @contextlib.contextmanager
+  def ctx(self):
+    prev = self.cache
+    if prev is None:
+      self.cache = {}
+    try:
+      yield
+    finally:
+      self.cache = prev
+
+_partitioning_cache = _PartitioningCache()
+_empty_traceback = xc.Traceback()
+
+
+def _partition_with_shard_map(cache, prim, mesh, eqn, invals):
+  from jax._src import shard_map  # type: ignore
+
+  if (prim in core.noop_partition_primitives or
+      (prim is pjit.reshard_p and mesh.are_all_axes_manual)):
+    x, = invals
+    return x
+
+  in_avals = tuple(v.aval for v in eqn.invars)
+  out_avals = tuple(v.aval for v in eqn.outvars)
+
+  if (decompose_rule := core.decompose_partition_rules.get(prim)) is not None:
+    return decompose_rule(in_avals, out_avals, *invals, **eqn.params)
+
+  if not mesh.explicit_axes:
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  rule = core.collective_rules.get(prim)
+  if rule is None:
+    raise NotImplementedError(
+        f'Partitioning rule for {prim} is not implemented.')
+
+  key = PartitioningCacheKey(
+      prim, eqn.ctx, in_avals, out_avals, tuple(sorted(eqn.params.items())))
+
+  can_cache = prim not in mlir._uncacheable_primitives
+  if cache is not None and can_cache and (body := cache.get(key)) is not None:
+    return body(*invals)
+
+  prule = rule(in_avals, out_avals, **eqn.params)
+  assert prule is None or isinstance(prule, core.PartitioningRule)
+  if prule is None:
+    return prim.bind(*invals, **prim.get_bind_params(eqn.params))
+
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in in_avals)
+  assert all(isinstance(a, (core.ShapedArray, core.AbstractToken))
+             for a in out_avals)
+
+  bind_params = prim.get_bind_params(eqn.params) | (prule.per_shard_params or {})
+  in_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                   for a in in_avals)
+  out_specs = tuple(P() if isinstance(a, core.AbstractToken) else a.sharding.spec  # type: ignore
+                    for a in out_avals)
+
+  def f(*xs):
+    assert get_abstract_mesh().are_all_axes_manual
+    with source_info_util.user_context(
+        _empty_traceback, name_stack=source_info_util.current_name_stack()):
+      if prule.in_collective is not None:
+        xs = prule.in_collective(*xs)
+      if prule.bind_prim:
+        xs = prim.bind(*xs, **bind_params)
+      elif not prim.multiple_results:
+        xs, = xs
+      if prule.out_collective is not None:
+        xs = prule.out_collective(xs)
+    ys = list(xs) if prim.multiple_results else [xs]
+    return ft.flatten(ys).with_aux(out_specs)
+
+  dbg = api_util.debug_info('shard_map', f, in_avals, {})
+  newly_manual = frozenset(mesh.explicit_axes)
+  def body(*args):
+    out = list(shard_map.shard_map_p.bind(
+        *args, subfuns=(f,), mesh=mesh, in_specs=in_specs, check_vma=False,
+        newly_manual_axes=newly_manual, debug_info=dbg))
+    return out if prim.multiple_results else out[0]
+  if cache is not None and can_cache:
+    cache[key] = body
+  return body(*invals)
+
+
+@weakref_lru_cache
+def partition_jaxpr(jaxpr: core.Jaxpr) -> core.Jaxpr:
+  f = partial(partition_eval_jaxpr, jaxpr, jaxpr.consts)
+  in_avals = ft.flatten_args(*map(_clear_mat, jaxpr.in_avals))
+  # TODO(yashkatariya): Preserve VMA/manual_axis_type during partitioning
+  # instead of dropping it.
+  with (_partitioning_cache.ctx(), config._check_vma(False),
+        config.debug_key_reuse(False),
+        config.UserContext(config.xla_metadata_context_manager, None)):
+    out, _ = pe.trace_to_jaxpr_nocache(f, in_avals, jaxpr.debug_info)
+  return out.replace(debug_info=jaxpr.debug_info)
+
+
+partition_fun = mlir.partition_fun
+
+
+def partition_eval_jaxpr(jaxpr: core.Jaxpr, consts, *args) -> list[Any]:
+  if not config.jax_partitioning.value:
+    raise ValueError(
+        '`partition_eval_jaxpr` requires `jax_partitioning` to be enabled.')
+
+  def read(v: core.Atom) -> Any:
+    return v.val if isinstance(v, core.Literal) else env[v]
+
+  def write(v: core.Var, val: Any) -> None:
+    env[v] = val
+
+  env: dict[core.Var, Any] = {}
+  util.foreach(write, jaxpr.all_invars, [*consts, *args])
+  cache = _partitioning_cache.cache
+  for eqn in jaxpr.eqns:
+    prim = eqn.primitive
+    invals = map(read, eqn.invars)
+    name_stack = (source_info_util.current_name_stack() +
+                  eqn.source_info.name_stack)
+    with (source_info_util.user_context(
+              eqn.source_info.traceback, name_stack=name_stack),
+          eqn.ctx.manager):
+      if not config.jax_partitioning.value:
+        if config.jax_to_pallas.value:
+          raise ValueError(
+              f'Cannot lower `{prim}` in `partition_eval_jaxpr` with'
+              ' `jax_to_pallas=True` when `jax_partitioning` is not enabled.')
+        ans = prim.bind(*invals, **prim.get_bind_params(eqn.params))
+      else:
+        mesh = get_abstract_mesh()
+        if not mesh.empty and not mesh.are_all_axes_explicit_or_manual:
+          raise ValueError(
+              f'Cannot lower `{prim}` with `jax_partitioning` when mesh has'
+              f' Auto axes: {mesh}')
+        ans = _partition_with_shard_map(cache, prim, mesh, eqn, invals)
+    if prim.multiple_results:
+      util.foreach(write, eqn.outvars, ans)
+    else:
+      write(eqn.outvars[0], ans)
+  return map(read, jaxpr.outvars)
+
+
+_modify_jaxpr_passes = []
+
+
 @profiler.annotate_function
 def lower_sharding_computation(
     closed_jaxpr: core.Jaxpr,
@@ -985,38 +1161,38 @@ def lower_sharding_computation(
     out_layouts: MaybeLayout,
     donated_invars: Sequence[bool],
     *,
-    keep_unused: bool,
+    all_args_info: AllArgsInfo,
+    kept_var_idx: frozenset[int],
+    inout_aliases: tuple[int | None, ...] | None,
+    mut: MutationData | None,
     context_mesh: Mesh | AbstractMesh,
     compiler_options_kvs: tuple[tuple[str, Any], ...],
     lowering_platforms: tuple[str, ...] | None,
     lowering_parameters: mlir.LoweringParameters,
     pgle_profiler: profiler.PGLEProfiler | None,
 ) -> MeshComputation:
-  all_args_info = AllArgsInfo(closed_jaxpr.in_avals, closed_jaxpr._debug_info)
+  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
+  if config.jax_partitioning.value:
+    closed_jaxpr = partition_jaxpr(closed_jaxpr)
+    # TODO(yashkatariya): Figure out a better way to allow users to run their
+    # own jaxpr passes.
+    if config.jax_to_pallas.value:
+      for modify_jaxpr_fn in _modify_jaxpr_passes:
+        closed_jaxpr = modify_jaxpr_fn(closed_jaxpr)
 
-  closed_jaxpr, donated_invars, kept_var_idx = _dce_jaxpr(
-      closed_jaxpr, keep_unused, donated_invars)
-  in_shardings = tuple(s for i, s in enumerate(in_shardings) if i in kept_var_idx)
-  in_layouts = tuple(l for i, l in enumerate(in_layouts) if i in kept_var_idx)
-
-  (closed_jaxpr, inout_aliases, mut, in_shardings, in_layouts,
-   donated_invars, out_shardings, out_layouts) = _discharge_refs_jaxpr(
-       closed_jaxpr, in_shardings, in_layouts, donated_invars, out_shardings,
-       out_layouts)
-
-  jaxpr = closed_jaxpr
   global_in_avals = closed_jaxpr.in_avals
   global_out_avals = closed_jaxpr.out_avals
+  jaxpr = closed_jaxpr
 
   if lowering_parameters.hoist_constants_as_args:
     (const_args, global_in_avals, in_shardings, in_layouts, donated_invars,
      kept_var_idx, inout_aliases, mut, all_args_info) = hoist_constants_as_args(
          closed_jaxpr, global_in_avals, in_shardings, in_layouts,
-         donated_invars, kept_var_idx, inout_aliases, mut, all_args_info)
+         donated_invars, kept_var_idx, inout_aliases, mut, all_args_info,
+         out_shardings=out_shardings)
   else:
     const_args = []
 
-  out_layouts_via_prop = get_out_layouts_via_propagation(closed_jaxpr)
   out_layouts = tuple(p if p is not None and o is None else o
                       for o, p in safe_zip(out_layouts, out_layouts_via_prop))
 
@@ -1024,7 +1200,6 @@ def lower_sharding_computation(
       len(out_shardings), len(out_layouts), len(global_out_avals))
 
   context_mesh = _get_context_mesh(context_mesh)
-
   # Device assignment across all inputs, outputs and shardings inside jaxpr
   # should be the same.
   unique_intermediate_shardings = util.stable_unique(
@@ -1081,6 +1256,10 @@ def lower_sharding_computation(
   # change this back to just read platform.
   platforms = lowering_platforms or (
       getattr(backend, "_raw_platform", backend.platform),)
+  if config.jax_to_pallas.value and platforms != ('tpu',):
+    raise ValueError(
+        'Cannot lower with `jax_to_pallas=True` on non-TPU platform(s):'
+        f' {platforms}.')
 
   device_list = _create_device_list(device_assignment)
   transfer_mem_kind_in_jaxpr = jaxpr_transfer_mem_kinds(jaxpr)
@@ -1259,7 +1438,8 @@ class MeshComputation(stages.Lowering):
     executable = UnloadedMeshExecutable.from_hlo(
         self._name, self._hlo, **self.compile_args,
         compiler_options_kvs=compiler_options_kvs,
-        device_list=compilation_device_list)
+        device_list=compilation_device_list,
+        num_const_args=len(self.const_args))
     if use_cache:
       self._executable = executable
     return executable
@@ -1366,7 +1546,8 @@ def _get_in_shardings_from_xla(
 _orig_out_sharding_handlers: dict[Any, Any] = {}
 
 def _gspmd_to_named_sharding(
-    out_s: GSPMDSharding, out_aval, orig_in_s: NamedSharding) -> NamedSharding:
+    out_s: GSPMDSharding, out_aval, orig_in_s: NamedSharding,
+    ctx_mesh: Mesh | AbstractMesh | None = None) -> NamedSharding:
   assert isinstance(out_s, GSPMDSharding)
   assert isinstance(orig_in_s, NamedSharding)
   assert isinstance(orig_in_s.mesh, Mesh)
@@ -1374,14 +1555,20 @@ def _gspmd_to_named_sharding(
       not out_aval.sharding.mesh._any_axis_manual):
     mesh = _abstract_to_concrete_mesh(
         out_aval.sharding.mesh, out_s._device_assignment)
+  elif (ctx_mesh is not None and not ctx_mesh.empty and
+        not ctx_mesh._any_axis_manual and
+        ctx_mesh.size == len(out_s._device_assignment) and
+        not (ctx_mesh.are_all_axes_auto and orig_in_s.mesh.are_all_axes_auto)):
+    mesh = (ctx_mesh if isinstance(ctx_mesh, Mesh) else
+            _abstract_to_concrete_mesh(ctx_mesh, out_s._device_assignment))
   else:
     mesh = orig_in_s.mesh
   return sharding_impls._gspmd_to_named_sharding_via_mesh(out_s, mesh)
 _orig_out_sharding_handlers[NamedSharding] = _gspmd_to_named_sharding
 
 def _gspmd_to_single_device_sharding(
-    out_s: GSPMDSharding, out_aval, orig_in_s: SingleDeviceSharding
-    ) -> SingleDeviceSharding:
+    out_s: GSPMDSharding, out_aval, orig_in_s: SingleDeviceSharding,
+    ctx_mesh: Mesh | AbstractMesh | None = None) -> SingleDeviceSharding:
   assert isinstance(out_s, GSPMDSharding)
   assert isinstance(orig_in_s, SingleDeviceSharding)
   return SingleDeviceSharding(
@@ -1389,8 +1576,8 @@ def _gspmd_to_single_device_sharding(
 _orig_out_sharding_handlers[SingleDeviceSharding] = _gspmd_to_single_device_sharding
 
 
-def _get_out_sharding_from_orig_sharding(
-    out_shardings, out_avals, orig_in_s, orig_aval):
+def _get_out_sharding_from_orig_sharding(out_shardings, out_avals, orig_in_s,
+                                         orig_aval, ctx_mesh):
   out: list[JSharding] = []
   orig_handler = _orig_out_sharding_handlers[type(orig_in_s)]
   for o, out_aval in safe_zip(out_shardings, out_avals):
@@ -1406,7 +1593,7 @@ def _get_out_sharding_from_orig_sharding(
         out.append(orig_in_s)
       else:
         try:
-          out.append(orig_handler(o, out_aval, orig_in_s))
+          out.append(orig_handler(o, out_aval, orig_in_s, ctx_mesh))
         except IndivisibleError:
           raise
         except:
@@ -1418,26 +1605,30 @@ def _get_out_sharding_from_orig_sharding(
 
 def maybe_recover_user_shardings(
     old_shardings, new_shardings, old_avals, new_avals,
-    intermediate_shardings=None, context_mesh: Mesh | None = None):
+    intermediate_shardings=None,
+    context_mesh: Mesh | AbstractMesh | None = None):
   if all(not isinstance(o, sharding_impls.GSPMDSharding) for o in new_shardings):
     return new_shardings
+
+  ctx_mesh = (context_mesh if context_mesh is not None and not context_mesh.empty
+              else get_abstract_mesh())
 
   for oi, o_aval in safe_zip(old_shardings, old_avals):
     if oi is not None and type(oi) in _orig_out_sharding_handlers:
       return _get_out_sharding_from_orig_sharding(
-          new_shardings, new_avals, oi, o_aval)
+          new_shardings, new_avals, oi, o_aval, ctx_mesh)
 
   if intermediate_shardings is not None:
     for i in intermediate_shardings:
       if i is not None and type(i) in _orig_out_sharding_handlers:
         return _get_out_sharding_from_orig_sharding(
-            new_shardings, [None] * len(new_shardings), i, None)
+            new_shardings, [None] * len(new_shardings), i, None, ctx_mesh)
 
   # For nullary cases like: `jit(lambda: ..., out_shardings=(None, sharding))`
   for ns in new_shardings:
     if ns is not None and type(ns) in _orig_out_sharding_handlers:
       return _get_out_sharding_from_orig_sharding(
-          new_shardings, new_avals, ns, None)
+          new_shardings, new_avals, ns, None, ctx_mesh)
 
   if context_mesh is not None and not context_mesh.empty:
     return [sharding_impls._gspmd_to_named_sharding_via_mesh(n, context_mesh)
@@ -1496,9 +1687,14 @@ def _get_layouts_from_executable(
 
 def create_compile_options(
     computation, tuple_args, allow_prop_to_inputs, allow_prop_to_outputs,
-    backend, np_dev, compiler_options):
-  num_replicas, num_partitions = 1, np_dev.size
-  xla_device_assignment = np_dev.reshape((num_replicas, num_partitions))
+    backend, device_assignment, compiler_options):
+  if isinstance(device_assignment, xc.DeviceList):
+    num_replicas, num_partitions = 1, len(device_assignment)
+    xla_device_assignment = device_assignment
+  else:
+    np_dev = np.asarray(device_assignment)
+    num_replicas, num_partitions = 1, np_dev.size
+    xla_device_assignment = np_dev.reshape((num_replicas, num_partitions))
   fdo_profile = compiler_options.pop("fdo_profile", None)
   compile_options = compiler.get_compile_options(
       num_replicas=num_replicas,
@@ -1521,20 +1717,17 @@ def _cached_compilation(computation, name,
                         tuple_args, allow_prop_to_inputs,
                         allow_prop_to_outputs, host_callbacks, backend,
                         da, compiler_options_kvs, pgle_profiler):
-  # One would normally just write: dev = np.array(device_assignment)
-  # The formulation below is substantially faster if there are many devices.
-  dev = np.vectorize(lambda i: da[i], otypes=[object])(np.arange(len(da)))
   compiler_options = dict(compiler_options_kvs)
 
   compile_options = create_compile_options(
       computation, tuple_args, allow_prop_to_inputs, allow_prop_to_outputs,
-      backend, dev, compiler_options)
+      backend, da, compiler_options)
 
   with dispatch.log_elapsed_time(
       "Finished XLA compilation of {fun_name} in {elapsed_time:.9f} sec",
       fun_name=name, event=dispatch.BACKEND_COMPILE_EVENT):
     xla_executable = compiler.compile_or_get_cached(
-        backend, computation, dev, compile_options, host_callbacks,
+        backend, computation, compile_options, host_callbacks,
         da, pgle_profiler)
   return xla_executable
 
@@ -1675,7 +1868,7 @@ class UnloadedMeshExecutable:
   ordered_effects: list[core.Effect]
   keepalive: Sequence[Any]
   host_callbacks: Sequence[Any]
-  kept_var_idx: set[int]
+  kept_var_idx: frozenset[int]
   mut: MutationData | None
   xla_in_layouts: Sequence[Layout | None]
   dispatch_in_layouts: Sequence[Layout | None]
@@ -1688,11 +1881,19 @@ class UnloadedMeshExecutable:
     handle_outs = global_avals_to_results_handler(
         self.output_avals, self.output_shardings, self.committed)
 
+    pgle_barrier = None
+    if (self.pgle_profiler is not None and self.pgle_profiler.is_enabled()
+        and len(self.device_list) > 1):
+      # Compile the barrier and allocate its tiny input buffer now, rather than
+      # in the first profiled run.
+      pgle_barrier = _pgle_device_barrier(tuple(self.device_list))
+
     unsafe_call = ExecuteReplicated(
         self.xla_executable, self.name, self.backend, handle_args,
         handle_outs, self.unordered_effects, self.ordered_effects, self.keepalive,
         bool(self.host_callbacks), self.kept_var_idx, self.mut,
-        self.pgle_profiler)
+        self.device_list.addressable_device_list, self.pgle_profiler,
+        pgle_barrier)
     return unsafe_call
 
   def load(self) -> MeshExecutable:
@@ -1715,7 +1916,7 @@ class UnloadedMeshExecutable:
                ordered_effects: list[core.Effect],
                host_callbacks: list[Any],
                keepalive: Any,
-               kept_var_idx: set[int],
+               kept_var_idx: frozenset[int],
                backend: xc.Client,
                device_list: xc.DeviceList | None,
                committed: bool,
@@ -1728,7 +1929,8 @@ class UnloadedMeshExecutable:
                all_args_info: AllArgsInfo | None = None,
                pgle_profiler: profiler.PGLEProfiler | None = None,
                intermediate_shardings: Sequence[JSharding] | None = None,
-               context_mesh: Mesh | None = None,
+               context_mesh: Mesh | AbstractMesh | None = None,
+               num_const_args: int = 0,
   ) -> MeshExecutable:
     if device_list is None:
       raise RuntimeError(
@@ -1765,7 +1967,8 @@ class UnloadedMeshExecutable:
         xla_executable, out_shardings, device_list, global_out_avals,
         len(ordered_effects))
     out_shardings = maybe_recover_user_shardings(
-        in_shardings, out_shardings, global_in_avals, global_out_avals,
+        in_shardings[num_const_args:], out_shardings,
+        global_in_avals[num_const_args:], global_out_avals,
         intermediate_shardings, context_mesh)
 
     # xla_in_layouts are all either None or Layout. Even default
@@ -1830,6 +2033,8 @@ def clear_in_memory_compilation_cache() -> None:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class JitGlobalCppCacheKeys:
+  static_argnums: tuple[int, ...] | None = None
+  static_argnames: tuple[str, ...] | None = None
   donate_argnums: tuple[int, ...] | None = None
   donate_argnames: tuple[str, ...] | None = None
   device: xc.Device | None = None
@@ -1843,18 +2048,22 @@ class JitGlobalCppCacheKeys:
   out_layouts_treedef: PyTreeDef | None = None
   out_layouts_leaves: tuple[Any, ...] | None = None
   compiler_options_kvs: tuple[tuple[str, Any], ...] | None = None
+  keep_unused: bool = False
 
   @functools.cached_property
   def contains_explicit_attributes(self):
-    return (self.donate_argnums is not None or
-            self.donate_argnames is not None or
+    return (bool(self.static_argnums) or
+            bool(self.static_argnames) or
+            bool(self.donate_argnums) or
+            bool(self.donate_argnames) or
             self.device is not None or
             self.backend is not None or
             any(not isinstance(i, UnspecifiedValue) for i in (self.in_shardings_leaves or [])) or
             any(not isinstance(o, UnspecifiedValue) for o in (self.out_shardings_leaves or [])) or
             any(i is not None for i in (self.in_layouts_leaves or [])) or
             any(o is not None for o in (self.out_layouts_leaves or [])) or
-            self.compiler_options_kvs)
+            self.compiler_options_kvs or
+            self.keep_unused)
 
 
 def reflatten_outputs_for_dispatch(out_tree, out_flat):
@@ -1991,15 +2200,26 @@ class MeshExecutable(stages.Executable):
         JitGlobalCppCacheKeys(), tree_util.dispatch_registry, cc_shard_arg)
 
   def shard_const_args(self, const_args: Sequence[ArrayLike]):
+    if not const_args:
+      return []
     num_const_args = len(const_args)
     xla_const_layouts = self._xla_in_layouts[:num_const_args]
     in_const_shardings = self._in_shardings[:num_const_args]
     const_avals = [core.typeof(c) for c in const_args]
     dispatch_layouts = get_dispatch_layouts(
         xla_const_layouts, in_const_shardings, const_avals)
-    return shard_args(in_const_shardings, dispatch_layouts,
-                      [xc.ArrayCopySemantics.REUSE_INPUT] * num_const_args,
-                      const_args)
+    with config.transfer_guard_host_to_device("allow"):
+      sharded = shard_args(in_const_shardings, dispatch_layouts,
+                           [xc.ArrayCopySemantics.REUSE_INPUT] * num_const_args,
+                           const_args)
+    results = []
+    for c, a, s in safe_zip(const_args, const_avals, sharded):
+      if dtypes.issubdtype(a.dtype, dtypes.extended):
+        _, tree = tree_util.dispatch_registry.flatten(c)
+        results.append(tree.unflatten([s]))
+      else:
+        results.append(s)
+    return results
 
 def cc_shard_arg(x, sharding, layout):
   return shard_args([sharding], [layout], [xc.ArrayCopySemantics.REUSE_INPUT],

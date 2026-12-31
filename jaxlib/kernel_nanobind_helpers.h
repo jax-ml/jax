@@ -16,12 +16,10 @@ limitations under the License.
 #ifndef JAXLIB_KERNEL_NANOBIND_HELPERS_H_
 #define JAXLIB_KERNEL_NANOBIND_HELPERS_H_
 
-#include <string>
+#include <bit>
 #include <type_traits>
 
-#include "absl/base/casts.h"
 #include "nanobind/nanobind.h"
-#include "jaxlib/kernel_helpers.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/tsl/python/lib/core/numpy.h"  // NOLINT
 
@@ -40,23 +38,9 @@ class dtype : public nanobind::object {
   char kind() const { return nanobind::cast<char>(attr("kind")); }
 };
 
-// Descriptor objects are opaque host-side objects used to pass data from JAX
-// to the custom kernel launched by XLA. Currently simply treat host-side
-// structures as byte-strings; this is not portable across architectures. If
-// portability is needed, we could switch to using a representation such as
-// protocol buffers or flatbuffers.
-
-// Packs a descriptor object into a nanobind::bytes structure.
-// UnpackDescriptor() is available in kernel_helpers.h.
-template <typename T>
-nanobind::bytes PackDescriptor(const T& descriptor) {
-  std::string s = PackDescriptorAsString(descriptor);
-  return nanobind::bytes(s.data(), s.size());
-}
-
 template <typename T>
 nanobind::capsule EncapsulateFunction(T* fn) {
-  return nanobind::capsule(absl::bit_cast<void*>(fn),
+  return nanobind::capsule(std::bit_cast<void*>(fn),
                            "xla._CUSTOM_CALL_TARGET");
 }
 
@@ -64,7 +48,7 @@ template <typename T>
 nanobind::capsule EncapsulateFfiHandler(T* fn) {
   static_assert(std::is_invocable_r_v<XLA_FFI_Error*, T, XLA_FFI_CallFrame*>,
                 "Encapsulated function must be an XLA FFI handler");
-  return nanobind::capsule(absl::bit_cast<void*>(fn));
+  return nanobind::capsule(std::bit_cast<void*>(fn));
 }
 
 }  // namespace jax

@@ -45,7 +45,9 @@ from jax._src.lax import convolution as lax_conv
 from jax._src.lax import lax
 from jax._src.lax import slicing as lax_slicing
 from jax._src.lax import special as lax_special
+from jax._src.lax import trig as lax_trig
 from jax._src.lax import utils as lax_utils
+from jax._src.layout import Format
 from jax._src.lib import xla_client as xc
 from jax._src.numpy.array_constructors import array, asarray
 from jax._src.numpy import array_creation
@@ -68,8 +70,7 @@ from jax._src.util import (
     ceil_of_ratio, safe_zip, set_module, unzip2)
 from jax._src.sharding import Sharding
 from jax._src.sharding_impls import NamedSharding, PartitionSpec as P
-from jax._src.mesh import get_abstract_mesh
-from jax._src.pjit import auto_axes
+from jax._src.pjit import reshard
 from jax._src.tree_util import tree_flatten, tree_map
 
 export = set_module('jax.numpy')
@@ -142,7 +143,7 @@ def iscomplexobj(x: Any) -> bool:
     True
   """
   # Fast path for common types.
-  if isinstance(x, (complex, np.complexfloating)):
+  if isinstance(x, (complex, np.complexfloating, *dtypes._custom_complex_scalar_types)):
     return True
   if x is None or isinstance(x, (bool, int, float, str, np.generic)):
     return False
@@ -752,7 +753,7 @@ def correlate(a: ArrayLike, v: ArrayLike, mode: str = 'valid', *,
 
 
 @export
-def histogram_bin_edges(a: ArrayLike, bins: ArrayLike = 10,
+def histogram_bin_edges(a: ArrayLike, bins: str | ArrayLike = 10,
                         range: None | Array | Sequence[ArrayLike] = None,
                         weights: ArrayLike | None = None) -> Array:
   """Compute the bin edges for a histogram.
@@ -782,10 +783,16 @@ def histogram_bin_edges(a: ArrayLike, bins: ArrayLike = 10,
     Array([-10.,  -6.,  -2.,   2.,   6.,  10.], dtype=float32)
   """
   del weights  # unused, because string bins is not supported.
-  if isinstance(bins, str):
-    raise NotImplementedError("string values for `bins` not implemented.")
   util.check_arraylike("histogram_bin_edges", a, bins)
   arr = asarray(a)
+
+  if isinstance(bins, str):
+    if bins == 'sqrt':
+      bins = int(np.ceil(np.sqrt(max(arr.size, 1))))
+    elif bins == 'sturges':
+      bins = int(np.ceil(np.log2(max(arr.size, 1)))) + 1
+    else:
+      raise NotImplementedError(f"string value '{bins}' for `bins` not implemented.")
   dtype = dtypes.to_inexact_dtype(arr.dtype)
   if np.ndim(bins) == 1:
     return asarray(bins, dtype=dtype)
@@ -804,7 +811,7 @@ def histogram_bin_edges(a: ArrayLike, bins: ArrayLike = 10,
 
 
 @export
-def histogram(a: ArrayLike, bins: ArrayLike = 10,
+def histogram(a: ArrayLike, bins: str | ArrayLike = 10,
               range: Sequence[ArrayLike] | None = None,
               weights: ArrayLike | None = None, density: bool | None = None,
               out_sharding: NamedSharding | P | None = None
@@ -867,6 +874,15 @@ def histogram(a: ArrayLike, bins: ArrayLike = 10,
     Array(True, dtype=bool)
   """
   sharding = canonicalize_sharding(out_sharding, 'jnp.histogram')
+  if sharding is not None and not sharding.is_fully_replicated:
+    raise core.ShardingTypeError(
+        "out_sharding passed to `jnp.histogram` can only be fully replicated."
+        f" Got {sharding.spec}")
+  if isinstance(bins, str):
+    if weights is not None:
+      raise TypeError("Automated estimation of the number of "
+                      "bins is not supported for weighted data")
+    bins = histogram_bin_edges(a, bins=bins, range=range)
   if weights is None:
     a, _ = util.ensure_arraylike("histogram", a, bins)
     a, = util.promote_dtypes_inexact(a)
@@ -875,23 +891,36 @@ def histogram(a: ArrayLike, bins: ArrayLike = 10,
     a, _, weights = util.ensure_arraylike("histogram", a, bins, weights)
     if np.shape(a) != np.shape(weights):
       raise ValueError("weights should have the same shape as a.")
-    a, weights = util.promote_dtypes_inexact(a, weights)
+    ats = core.typeof(a).sharding
+    wts = core.typeof(weights).sharding
+    if (not ats.mesh.empty and not wts.mesh.empty
+        and (ats.mesh._any_axis_explicit or wts.mesh._any_axis_explicit)
+        and ats != wts):
+      raise ValueError(
+          "type of weights must match type of a. Got"
+          f" typeof(a)={core.typeof(a).str_short(True, True)} and"
+          f" typeof(weights)={core.typeof(weights).str_short(True, True)}")
+    a, weights = util.promote_dtypes_inexact(
+        a, weights, allow_mixed_real_complex=True)
 
-  if sharding is not None:
-    return auto_axes(partial(_histogram, bins=bins, density=density),
-                     out_sharding=sharding,
-                     axes=sharding.mesh.explicit_axes
-                     )(a, range, weights)
-  else:
-    return _histogram(a, range, weights, bins, density)
+  return _histogram(a, range, weights, bins, density, out_sharding=sharding)
 
 
-def _histogram(a, range, weights, bins, density):
+def _histogram(a, range, weights, bins, density, out_sharding=None):
+  if (out_sharding is not None and range is None and np.ndim(bins) != 1
+      and np.size(a) != 0 and np.ndim(a) > 0):
+    axes = tuple(builtins.range(np.ndim(a)))
+    s = out_sharding.update(spec=out_sharding.spec.update(partitions=()))
+    range = (lax.reduce_min(a, axes, out_sharding=s),
+             lax.reduce_max(a, axes, out_sharding=s))
   bin_edges = histogram_bin_edges(a, bins, range, weights)
+  if (out_sharding is not None
+      and core.typeof(bin_edges).sharding != out_sharding):
+    bin_edges = reshard(bin_edges, out_sharding)
   bin_idx = searchsorted(bin_edges, a, side='right')
   bin_idx = where(a == bin_edges[-1], len(bin_edges) - 1, bin_idx)
-  counts = array_creation.zeros(len(bin_edges), weights.dtype
-                                ).at[bin_idx].add(weights)[1:]
+  counts = array_creation.zeros(len(bin_edges), weights.dtype).at[bin_idx].add(
+      weights, out_sharding=out_sharding)[1:]
   if density:
     bin_widths = diff(bin_edges)
     counts = counts / bin_widths / counts.sum()
@@ -980,8 +1009,8 @@ def histogram2d(x: ArrayLike, y: ArrayLike, bins: ArrayLike | list[ArrayLike] = 
     N = 1
 
   if N != 1 and N != 2:
-    x_edges = y_edges = asarray(bins)
-    bins = [x_edges, y_edges]  # pyrefly: ignore[bad-assignment]
+    x_edges: ArrayLike = asarray(bins)
+    bins = [x_edges, x_edges]
 
   sample = transpose(asarray([x, y]))
   hist, edges = histogramdd(sample, bins, range, weights, density)
@@ -1060,10 +1089,11 @@ def histogramdd(sample: ArrayLike, bins: ArrayLike | list[ArrayLike] = 10,
                      f"of {D} pairs or Nones; got {range=}")
 
   try:
-    bins_per_dimension = list(bins)  # pyrefly: ignore[bad-argument-type]
+    bins_per_dimension: Sequence[ArrayLike] = list(bins)  # pyrefly: ignore[bad-argument-type]
   except TypeError:
     # when bin_size is integer, the same bin is used for each dimension
-    bins_per_dimension: list[ArrayLike] = D * [bins]  # pyrefly: ignore[bad-assignment]
+    assert not isinstance(bins, list)
+    bins_per_dimension = D * [bins]
   else:
     if len(bins_per_dimension) != D:
       raise ValueError("should be a bin for each dimension.")
@@ -1403,7 +1433,7 @@ def flip(m: ArrayLike, axis: int | Sequence[int] | None = None) -> Array:
             [6, 5]]], dtype=int32)
   """
   arr = util.ensure_arraylike("flip", m)
-  return _flip(arr, reductions._ensure_optional_axes(axis))
+  return _flip(arr, reductions._ensure_optional_axes("jnp.flip", axis))
 
 @api.jit(static_argnames=('axis',))
 def _flip(m: Array, axis: Axis = None) -> Array:
@@ -1566,8 +1596,9 @@ def angle(z: ArrayLike, deg: bool = False) -> Array:
     dtype = dtypes.default_float_dtype()
     re = lax.convert_element_type(re, dtype)
     im = lax.convert_element_type(im, dtype)
-  result = lax.atan2(im, re)
-  return ufuncs.degrees(result) if deg else result
+  if deg:
+    return lax.mul(lax._const(re, 180), lax_trig.atan2pi(im, re))
+  return lax.atan2(im, re)
 
 
 @export
@@ -1751,7 +1782,7 @@ def gradient(
     f: ArrayLike,
     *varargs: ArrayLike,
     axis: int | Sequence[int] | None = None,
-    edge_order: int | None = None,
+    edge_order: int = 1,
 ) -> Array | list[Array]:
   """Compute the numerical gradient of a sampled function.
 
@@ -1775,7 +1806,8 @@ def gradient(
         - array values must match the length of the corresponding dimension,
           and specify the coordinates at which ``f`` is evaluated.
 
-    edge_order: not implemented in JAX
+    edge_order: 1 or 2 (default 1). Order of the one-sided differences used
+      at the boundaries; 2 gives second-order accurate edges.
     axis: integer or tuple of integers specifying the axis along which
       to compute the gradient. If None (default) calculates the gradient
       along all axes.
@@ -1812,21 +1844,22 @@ def gradient(
     compared to the automatic gradient computed via :func:`jax.grad`.
   """
 
-  if edge_order is not None:
-    raise NotImplementedError(
-        "The 'edge_order' argument to jnp.gradient is not supported."
-    )
-  a, *spacing = util.promote_dtypes_inexact(f, *varargs)
+  if edge_order not in (1, 2):
+    raise ValueError(f"edge_order must be 1 or 2, got {edge_order}.")
+  a, *spacing = util.promote_dtypes_inexact(
+      f, *varargs, allow_mixed_real_complex=True)
 
   def gradient_along_axis(a, h, axis):
     sliced = partial(lax_slicing.slice_in_dim, a, axis=axis)
-    upper_edge = sliced(1, 2) - sliced(0, 1)
-    lower_edge = sliced(-1, None) - sliced(-2, -1)
 
     if np.ndim(h) == 0:
       inner = (sliced(2, None) - sliced(None, -2)) * 0.5 / h
-      lower_edge /= h
-      upper_edge /= h
+      if edge_order == 2:
+        upper_edge = (-1.5 / h) * sliced(0, 1) + (2.0 / h) * sliced(1, 2) + (-0.5 / h) * sliced(2, 3)
+        lower_edge = (0.5 / h) * sliced(-3, -2) + (-2.0 / h) * sliced(-2, -1) + (1.5 / h) * sliced(-1, None)
+      else:
+        upper_edge = (sliced(1, 2) - sliced(0, 1)) / h
+        lower_edge = (sliced(-1, None) - sliced(-2, -1)) / h
 
     elif np.ndim(h) == 1:
       if len(h) != a.shape[axis]:
@@ -1839,8 +1872,25 @@ def gradient(
       h = h.reshape(h_shape)
       sliced_x = partial(lax_slicing.slice_in_dim, h, axis=axis)
 
-      upper_edge /= sliced_x(1, 2) - sliced_x(0, 1)
-      lower_edge /= sliced_x(-1, None) - sliced_x(-2, -1)
+      if edge_order == 2:
+        # Second-order one-sided differences on non-uniform grids, as in numpy.
+        dx1 = sliced_x(1, 2) - sliced_x(0, 1)
+        dx2 = sliced_x(2, 3) - sliced_x(1, 2)
+        upper_edge = (
+            -(2 * dx1 + dx2) / (dx1 * (dx1 + dx2)) * sliced(0, 1)
+            + (dx1 + dx2) / (dx1 * dx2) * sliced(1, 2)
+            - dx1 / (dx2 * (dx1 + dx2)) * sliced(2, 3))
+        dx1 = sliced_x(-2, -1) - sliced_x(-3, -2)
+        dx2 = sliced_x(-1, None) - sliced_x(-2, -1)
+        lower_edge = (
+            dx2 / (dx1 * (dx1 + dx2)) * sliced(-3, -2)
+            - (dx1 + dx2) / (dx1 * dx2) * sliced(-2, -1)
+            + (2 * dx2 + dx1) / (dx2 * (dx1 + dx2)) * sliced(-1, None))
+      else:
+        upper_edge = ((sliced(1, 2) - sliced(0, 1))
+                      / (sliced_x(1, 2) - sliced_x(0, 1)))
+        lower_edge = ((sliced(-1, None) - sliced(-2, -1))
+                      / (sliced_x(-1, None) - sliced_x(-2, -1)))
       dx1 = sliced_x(1, -1) - sliced_x(0, -2)
       dx2 = sliced_x(2, None) - sliced_x(1, -1)
       a = -(dx2) / (dx1 * (dx1 + dx2))
@@ -1859,10 +1909,10 @@ def gradient(
   if len(axis_tuple) == 0:
     return []
 
-  if min(s for i, s in enumerate(a.shape) if i in axis_tuple) < 2:
+  if min(s for i, s in enumerate(a.shape) if i in axis_tuple) < edge_order + 1:
     raise ValueError("Shape of array too small to calculate "
                      "a numerical gradient, "
-                     "at least 2 elements are required.")
+                     f"at least (edge_order + 1) elements are required with {edge_order=}.")
   if len(spacing) == 0:
     dx: Sequence[ArrayLike] = [1.0] * len(axis_tuple)
   elif len(spacing) == 1:
@@ -2487,7 +2537,8 @@ def moveaxis(a: ArrayLike, source: int | Sequence[int],
     destination: index or indices of the axes destinations
 
   Returns:
-    Copy of ``a`` with axes moved from ``source`` to ``destination``.
+    Copy of ``a`` with axes moved from ``source`` to ``destination``, or ``a``
+    itself if no axis moves.
 
   Notes:
     Unlike :func:`numpy.moveaxis`, :func:`jax.numpy.moveaxis` will return a copy rather
@@ -2523,8 +2574,13 @@ def moveaxis(a: ArrayLike, source: int | Sequence[int],
     (4, 5, 3, 2)
   """
   arr = util.ensure_arraylike("moveaxis", a)
-  return _moveaxis(arr, _ensure_index_tuple(source),
-                   _ensure_index_tuple(destination))
+  source = tuple(_canonicalize_axis(i, np.ndim(arr))
+                 for i in _ensure_index_tuple(source))
+  destination = tuple(_canonicalize_axis(i, np.ndim(arr))
+                      for i in _ensure_index_tuple(destination))
+  if source == destination and len(set(source)) == len(source):
+    return arr  # nothing moves, so don't apply even an identity transpose
+  return _moveaxis(arr, source, destination)
 
 @api.jit(static_argnames=('source', 'destination'), inline=api.Inline.JAX_EARLY)
 def _moveaxis(a: Array, source: tuple[int, ...], destination: tuple[int, ...]) -> Array:
@@ -2633,6 +2689,18 @@ def _interp(x: ArrayLike, xp: ArrayLike, fp: ArrayLike,
   if dtypes.issubdtype(x_arr.dtype, np.complexfloating):
     raise ValueError("jnp.interp: complex x values not supported.")
 
+  if dtypes.issubdtype(fp_arr.dtype, np.complexfloating):
+    # numpy.interp applies its NaN handling to the real and imaginary parts
+    # separately, and sets the imaginary part to zero where x is NaN. Linear
+    # interpolation is exact per component, so interpolate them separately.
+    def split(v):
+      return (v, v) if v is None or isinstance(v, str) else (
+          ufuncs.real(v), ufuncs.imag(v))
+    (left_re, left_im), (right_re, right_im) = split(left), split(right)
+    f_re = _interp(x_arr, xp_arr, ufuncs.real(fp_arr), left_re, right_re, period)
+    f_im = _interp(x_arr, xp_arr, ufuncs.imag(fp_arr), left_im, right_im, period)
+    return lax.complex(f_re, where(ufuncs.isnan(x_arr), 0, f_im))
+
   if period is not None:
     if np.ndim(period) != 0:
       raise ValueError(f"period must be a scalar; got {period}")
@@ -2644,13 +2712,43 @@ def _interp(x: ArrayLike, xp: ArrayLike, fp: ArrayLike,
     fp_arr = concatenate([fp_arr[-1:], fp_arr, fp_arr[:1]])
 
   i = clip(searchsorted(xp_arr, x_arr, side='right'), 1, len(xp_arr) - 1)
-  df = fp_arr[i] - fp_arr[i - 1]
-  dx = xp_arr[i] - xp_arr[i - 1]
-  delta = x_arr - xp_arr[i - 1]
+  fp_left, fp_right = fp_arr[i - 1], fp_arr[i]
+  xp_left, xp_right = xp_arr[i - 1], xp_arr[i]
+  df = fp_right - fp_left
+  dx = xp_right - xp_left
+  x_clamped = x_arr
+  if period is None:
+    if not extrapolate_left:
+      x_clamped = where(x_clamped < xp_arr[0], xp_arr[0], x_clamped)
+    if not extrapolate_right:
+      x_clamped = where(x_clamped > xp_arr[-1], xp_arr[-1], x_clamped)
 
-  epsilon = np.spacing(np.finfo(xp_arr.dtype).eps)
-  dx0 = lax.abs(dx) <= epsilon  # Prevent NaN gradients when `dx` is small.
-  f = where(dx0, fp_arr[i - 1], fp_arr[i - 1] + (delta / where(dx0, 1, dx)) * df)
+  dx0 = dx == 0  # Prevent NaN gradients when `dx` is zero.
+  dx_safe = where(dx0, 1, dx)
+  df_safe = where(dx0, 0, df)
+  subnormal_dx = lax.abs(dx_safe) < dtypes.finfo(xp_arr.dtype).tiny
+
+  def _interp_from(x_ref: Array, fp_ref: Array) -> Array:
+    delta_ref = x_clamped - x_ref
+    dx_denom = where(subnormal_dx & (delta_ref == 0),
+                     lax.stop_gradient(dx_safe), dx_safe)
+    t = delta_ref / dx_denom
+    t = where(subnormal_dx & (df_safe == 0), lax.stop_gradient(t), t)
+    return fp_ref + t * df_safe
+
+  f = where(dx0,
+            where(ufuncs.isnan(x_arr), np.nan,
+                  where(x_arr >= xp_right, fp_right, fp_left)),
+            _interp_from(xp_left, fp_left))
+  # `f` is NaN at and around an infinite knot (inf - inf, 0 * inf). Like
+  # numpy.interp, return the knot value at an exact knot; elsewhere re-evaluate
+  # from the other end of the interval, and fall back to the shared value when
+  # both ends are equal. Only entries that are already NaN are replaced.
+  other = _interp_from(xp_right, fp_right)
+  other = where(ufuncs.isnan(other) & (fp_left == fp_right), fp_left, other)
+  f_alt = where(x_arr == xp_right, fp_right,
+                where(x_arr == xp_left, fp_left, other))
+  f = where(ufuncs.isnan(f) & ~ufuncs.isnan(x_arr) & ~dx0, f_alt, f)
 
   if not extrapolate_left:
     assert not isinstance(left, str)
@@ -2889,16 +2987,6 @@ def select(
   idx = argmax(conditions.astype(bool), axis=0)
   return lax.select_n(*broadcast_arrays(idx, *choicelist))
 
-def is_replicated_or_unreduced(sharding: NamedSharding) -> bool:
-  if sharding.spec.partitions:
-    return False
-  if sharding.spec.reduced:
-    return False
-  if (sharding.spec.unreduced and
-      sharding.spec.unreduced != set(sharding.mesh.axis_names)):
-    return False
-  return True
-
 @export
 def bincount(x: ArrayLike, weights: ArrayLike | None = None,
              minlength: int = 0, *, length: int | None = None,
@@ -2981,7 +3069,7 @@ def bincount(x: ArrayLike, weights: ArrayLike | None = None,
         asarray, x,
         "The error occurred because of argument 'x' of jnp.bincount. "
         "To avoid this error, pass a static `length` argument.")
-    length = max(minlength, x_arr.size and int(max(0, x_arr.max())) + 1)
+    length = max(minlength, x_arr.size and max(0, int(x_arr.max())) + 1)
   else:
     length = core.concrete_dim_or_error(
         length,
@@ -2999,10 +3087,10 @@ def bincount(x: ArrayLike, weights: ArrayLike | None = None,
           f" typeof(x)={core.typeof(x).str_short(True, True)} and"
           f" typeof(weights)={core.typeof(weights).str_short(True, True)}")
   sharding = canonicalize_sharding(out_sharding, 'jnp.bincount')
-  if sharding is not None and not is_replicated_or_unreduced(sharding):
+  if sharding is not None and sharding.spec != P():
     raise core.ShardingTypeError(
-        "out_sharding passed to `jnp.bincount` can only be fully replicated"
-        " or fully unreduced along all mesh axes")
+        "out_sharding passed to `jnp.bincount` can only be fully replicated."
+        f" Got {sharding.spec}")
   return array_creation.zeros(length, _dtype(weights)).at[clip(x, 0)].add(
       weights, mode='drop', out_sharding=sharding)
 
@@ -3585,8 +3673,8 @@ def nan_to_num(x: ArrayLike, copy: bool = True, nan: ArrayLike = 0.0,
   posinf = info.max if posinf is None else posinf
   neginf = info.min if neginf is None else neginf
   out = where(ufuncs.isnan(x), asarray(nan, dtype=dtype), x)
-  out = where(ufuncs.isposinf(out), asarray(posinf, dtype=dtype), out)
-  out = where(ufuncs.isneginf(out), asarray(neginf, dtype=dtype), out)
+  out = where(ufuncs.isposinf(x), asarray(posinf, dtype=dtype), out)
+  out = where(ufuncs.isneginf(x), asarray(neginf, dtype=dtype), out)
   return out
 
 
@@ -4217,7 +4305,7 @@ def _pad(array: ArrayLike, pad_width: PadValueLike[int], mode: str,
   elif mode in stat_funcs:
     if stat_length is not None:
       stat_length = _broadcast_to_pairs(stat_length, nd, "stat_length")
-    return _pad_stats(array, pad_width, stat_length, stat_funcs[str(mode)])
+    return _pad_stats(array, pad_width, stat_length, stat_funcs[mode])
 
   elif mode == "empty":
     return _pad_empty(array, pad_width)
@@ -4979,6 +5067,10 @@ def choose(a: ArrayLike, choices: Array | np.ndarray | Sequence[ArrayLike],
     raise ValueError("`a` array must be integer typed")
   N = len(choices)
 
+  # Ensure N is representable in a.dtype (jax-ml/jax#42464)
+  if N > iinfo(a.dtype).max:
+    a = a.astype(dtypes.default_int_dtype())
+
   if mode == 'raise':
     arr: Array = core.concrete_or_error(asarray, a,
       "The error occurred because jnp.choose was jit-compiled"
@@ -5570,7 +5662,7 @@ def fromiter(*args, **kwargs):
 
 
 @export
-def from_dlpack(x: Any, /, *, device: xc.Device | Sharding | None = None,
+def from_dlpack(x: Any, /, *, device: xc.Device | Sharding | Format | None = None,
                 copy: bool | None = None) -> Array:
   """Construct a JAX array via DLPack.
 
@@ -5580,17 +5672,19 @@ def from_dlpack(x: Any, /, *, device: xc.Device | Sharding | None = None,
     x: An object that implements the DLPack_ protocol via the ``__dlpack__``
       and ``__dlpack_device__`` methods, or a legacy DLPack tensor on either
       CPU or GPU.
-    device: An optional :class:`~jax.Device` or :class:`~jax.sharding.Sharding`,
-      representing the single device onto which the returned array should be placed.
-      If given, then the result is committed to the device. If unspecified,
-      the resulting array will be unpacked onto the same device it originated from.
-      Setting ``device`` to a device different from the source of ``external_array``
-      will require a copy, meaning ``copy`` must be set to either ``True`` or ``None``.
+    device: An optional :class:`~jax.Device`, :class:`~jax.sharding.Sharding`
+      (spanning a single device), or ``Format``, representing the single device
+      (and optional device-local layout) onto which the returned array should
+      be placed. If given, then the result is committed to the device. If
+      unspecified, the resulting array will be unpacked onto the same device it
+      originated from. Setting ``device`` to a device or format requiring a
+      transfer from the source of ``x`` will require a copy, meaning ``copy``
+      must be set to either ``True`` or ``None``.
     copy: An optional boolean, controlling whether or not a copy is performed.
       If ``copy=True`` then a copy is always performed, even if unpacked onto the
       same device. If ``copy=False`` then the copy is never performed and will raise
       an error if necessary. When ``copy=None`` (default) then a copy may be performed
-      if needed for a device transfer.
+      if needed for a device or format transfer.
 
   Returns:
     A JAX array of the input buffer.
@@ -6150,7 +6244,7 @@ def i0(x: ArrayLike) -> Array:
   Examples:
     >>> x = jnp.array([-2, -1, 0, 1, 2])
     >>> jnp.i0(x)
-    Array([2.2795851, 1.266066 , 1.0000001, 1.266066 , 2.2795851], dtype=float32)
+    Array([2.2795854, 1.2660658, 1.       , 1.2660658, 2.2795854], dtype=float32)
   """
   x, = util.promote_args_inexact("i0", x)
   if not issubdtype(x.dtype, np.floating):
@@ -6161,15 +6255,12 @@ def i0(x: ArrayLike) -> Array:
 @partial(custom_jvp, nondiff_argnums=(0,))
 def _i1_maclaurin(k: int, x: Array) -> Array:
   # compute the kth derivative of i1 evaluated near zero using a two-term
-  # Maclaurin series.
-  if k % 2 == 0:
-    m = (k + 1) // 2
-    c = math.comb(k + 1, m) / (2 ** (k + 1))
-    return lax.mul(lax._const(x, c), x)
-  else:
-    m = k // 2
-    c = math.comb(k, m) / (2 ** k)
-    return lax.full_like(x, c)
+  # Maclaurin series, i.e. the terms a(k+j) x^j / j! for the two smallest j
+  # with a(k+j) = i1^(k+j)(0) nonzero.
+  a = lambda n: math.comb(n, n // 2) / 2 ** n / math.factorial(n - k)
+  j = 1 - k % 2
+  p = lax.add(lax._const(x, a(k + j)), lax.mul(lax._const(x, a(k + j + 2)), lax.mul(x, x)))
+  return lax.mul(p, x) if j else p
 
 @_i1_maclaurin.defjvp
 def _i1_maclaurin_jvp(k: int, primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Array]:
@@ -6177,32 +6268,48 @@ def _i1_maclaurin_jvp(k: int, primals: tuple[Array], tangents: tuple[Array]) -> 
   return _i1_maclaurin(k, x), lax.mul(_i1_maclaurin(k + 1, x), t)
 
 
+def _exp_mul_bessel_ie(abs_x: Array, ie: Array) -> Array:
+  # For |x| <= max_log, evaluate ie * exp(|x|) directly so low-precision dtypes
+  # (e.g. bfloat16) do not accumulate extra rounding error from squaring
+  # exp(|x|/2). For |x| > max_log, exp(|x|) overflows, so split the exponent
+  # as (exp(|x|/2) * ie) * exp(|x|/2) while still issuing a single lax.exp op.
+  max_log = lax._const(abs_x, math.floor(math.log(dtypes.finfo(abs_x.dtype).max)))
+  use_half = lax.gt(abs_x, max_log)
+  e = lax.exp(where(use_half, lax.mul(abs_x, lax._const(abs_x, 0.5)), abs_x))
+  return lax.mul(where(use_half, lax.mul(e, ie), ie), e)
+
+
 def _i1(x: Array) -> Array:
-  return lax.mul(lax.exp(lax.abs(x)), lax_special.bessel_i1e(x))
+  return _exp_mul_bessel_ie(lax.abs(x), lax_special.bessel_i1e(x))
 i1_impl = custom_jvp(_i1)
 
 @i1_impl.defjvp
 def i1_impl_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Array]:
-  # A closed-form JVP using Bessel recurrence (e.g. i1'(x) = i0(x) - i1(x)/x)
-  # is not viable due to the 0/0 singularity at x = 0. Meanwhile, autodiff
-  # through exp(abs(x)) * bessel_i1e(x) fails for higher-order derivatives
-  # near 0 due to (1) the cusp in abs(x) and (2) catastrophic cancellation when
-  # evaluating (i0e(x) - i1e(x)/x) / x^2 in floating-point arithmetic.
-  # We therefore use a recursive two-term Maclaurin series approximation for
-  # |x| <= sqrt(eps), where the series truncation error is strictly below
-  # machine precision.
-  primal_out, tangent_out = api.jvp(_i1, primals, tangents)
+  # A closed-form JVP using Bessel recurrence (i1'(x) = i0(x) - i1(x)/x) has a
+  # 0/0 singularity at x = 0 and suffers from catastrophic cancellation near 0
+  # for higher-order derivatives when evaluating (i0(x) - i1(x)/x) / x^2 in
+  # floating-point arithmetic. We therefore use a recursive two-term Maclaurin
+  # series approximation for |x| <= sqrt(eps), where the series truncation
+  # error is strictly below machine precision, and the closed-form Bessel
+  # recurrence for |x| > sqrt(eps).
   x, = primals
   t, = tangents
+  primal_out = i1_impl(x)
   cutoff = math.sqrt(dtypes.finfo(x.dtype).eps)
   use_series = lax.le(lax.abs(x), lax._const(x, cutoff))
-  return primal_out, where(use_series, lax.mul(_i1_maclaurin(1, x), t), tangent_out)
+  safe_x = where(use_series, lax._const(x, 1.0), x)
+  deriv = where(
+      use_series,
+      _i1_maclaurin(1, x),
+      lax.sub(i0_impl(safe_x), lax.div(primal_out, safe_x)),
+  )
+  return primal_out, lax.mul(deriv, t)
 
 
 @custom_jvp
 def i0_impl(x: Array) -> Array:
   abs_x = lax.abs(x)
-  return lax.mul(lax.exp(abs_x), lax_special.bessel_i0e(abs_x))
+  return _exp_mul_bessel_ie(abs_x, lax_special.bessel_i0e(abs_x))
 
 @i0_impl.defjvp
 def i0_impl_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Array]:
@@ -6405,48 +6512,19 @@ def repeat(a: ArrayLike, repeats: ArrayLike, axis: int | None = None, *,
     util.check_arraylike("repeat", a, repeats)
   a = asarray(a)
 
+  out_sharding = canonicalize_sharding(out_sharding, 'repeat')
   if axis is None:
     a = a.ravel()
     axis = 0
 
-  if out_sharding is not None:
-    return _auto_repeat(_repeat, a, repeats, axis, total_repeat_length,
-                        out_sharding)
-  ctx_mesh = get_abstract_mesh()
-  if ctx_mesh._any_axis_explicit:
-    aval = core.typeof(a)
-    if axis is None or aval.sharding.spec[axis] is not None:
-      raise ValueError(
-          "Please pass sharding to `jnp.repeat` via `out_sharding` parameter.")
-    assert axis is not None and aval.sharding.spec[axis] is None
-    out_sharding = (NamedSharding(ctx_mesh, P())
-                    if aval.sharding.mesh.empty else aval.sharding)
-    return _auto_repeat(_repeat, a, repeats, axis, total_repeat_length,
-                        out_sharding)
-  try:
-    return _repeat(repeats, a, axis=axis,
-                   total_repeat_length=total_repeat_length)
-  except core.ShardingTypeError:
-    raise ValueError(
-        "Please pass sharding to `jnp.repeat` via `out_sharding` parameter.")
+  return _repeat(repeats, a, axis=axis,
+                 total_repeat_length=total_repeat_length,
+                 out_sharding=out_sharding)
 
-def _auto_repeat(fun, a, repeats, axis, total_repeat_length, out_sharding):
-  out_sharding = canonicalize_sharding(out_sharding, 'repeat')
-  if total_repeat_length is None:
-    return auto_axes(partial(fun, repeats, axis=axis,
-                             total_repeat_length=total_repeat_length),
-                     out_sharding=out_sharding,
-                     axes=out_sharding.mesh.explicit_axes
-                     )(a)
-  else:
-    return auto_axes(
-        partial(fun, axis=axis, total_repeat_length=total_repeat_length),
-        out_sharding=out_sharding,
-        axes=out_sharding.mesh.explicit_axes
-        )(repeats, a)
 
 def _repeat(repeats, arr, *, axis: int,
-            total_repeat_length: int | None = None) -> Array:
+            total_repeat_length: int | None = None,
+            out_sharding=None) -> Array:
   axis = core.concrete_or_error(operator.index, axis, "'axis' argument of jnp.repeat()")
 
   if core.is_symbolic_dim(repeats):
@@ -6472,21 +6550,25 @@ def _repeat(repeats, arr, *, axis: int,
         arr, aux_shape, [i for i in range(len(aux_shape)) if i != aux_axis])
       result_shape: list[DimSize] = list(input_shape)
       result_shape[axis] *= repeats
-      return arr.reshape(result_shape)
+      return arr.reshape(result_shape, out_sharding=out_sharding)
 
     repeats = np.ravel(repeats)
     if arr.ndim != 0:
       repeats = np.broadcast_to(repeats, [arr.shape[axis]])
     total_repeat_length = int(np.sum(repeats))
   else:
-    repeats = ravel(repeats)
+    # `roll`/`cumsum` below require 1D replicated `repeats`.
+    rep_s = None if out_sharding is None else out_sharding.update(spec=P())
+    repeats = ravel(repeats, out_sharding=rep_s)
     if arr.ndim != 0:
       repeats = broadcast_to(repeats, [arr.shape[axis]])
 
   # Special case when a is a scalar.
   if arr.ndim == 0:
     if np.shape(repeats) == (1,):
-      return array_creation.full([total_repeat_length], arr)
+      return array_creation.full(
+          [total_repeat_length], arr, out_sharding=out_sharding
+      )
     else:
       raise ValueError('`repeat` with a scalar parameter `a` is only '
       'implemented for scalar values of the parameter `repeats`.')
@@ -6495,11 +6577,12 @@ def _repeat(repeats, arr, *, axis: int,
   if total_repeat_length == 0:
     result_shape = list(arr.shape)
     result_shape[axis] = 0
-    return reshape(array([], dtype=arr.dtype), result_shape)
+    return lax.full_like(arr, 0, shape=result_shape, sharding=out_sharding)
 
   # If repeats is on a zero sized axis, then return the array.
   if arr.shape[axis] == 0:
-    return arr
+    return (lax.full_like(arr, 0, shape=arr.shape, sharding=out_sharding)
+            if out_sharding is not None else arr)
 
   # This implementation of repeat avoid having to instantiate a large.
   # intermediate tensor.
@@ -6513,7 +6596,8 @@ def _repeat(repeats, arr, *, axis: int,
   block_split_indicators = block_split_indicators.at[scatter_indices].add(1)
   # Cumsum again to get scatter indices for repeat, e.g. [0,1,1,3,3,3,3,3]
   gather_indices = reductions.cumsum(block_split_indicators) - 1
-  return indexing.take(arr, gather_indices, axis=axis)
+  return indexing.take(
+      arr, gather_indices, axis=axis, out_sharding=out_sharding)
 
 
 @export
@@ -6570,7 +6654,8 @@ def trapezoid(y: ArrayLike, x: ArrayLike | None = None, dx: ArrayLike = 1.0,
       dx_array = moveaxis(dx_array, axis, -1)
   else:
     y, x = util.ensure_arraylike('trapezoid', y, x)
-    y_arr, x_arr = util.promote_dtypes_inexact(y, x)
+    y_arr, x_arr = util.promote_dtypes_inexact(
+        y, x, allow_mixed_real_complex=True)
     if x_arr.ndim == 1:
       dx_array = diff(x_arr)
     else:
@@ -7378,7 +7463,7 @@ def diagonal(a: ArrayLike, offset: int = 0, axis1: int = 0,
       def _sum(x, axis):
         return lax.reduce(
             x,
-            np.array(0, x.dtype),
+            lax._const(x, 0),
             lax.add if x.dtype != bool else lax.bitwise_or,
             (axis,),
         )
@@ -8130,8 +8215,7 @@ def kron(a: ArrayLike, b: ArrayLike) -> Array:
            [15, 18, 20, 24],
            [21, 24, 28, 32]], dtype=int32)
   """
-  util.check_arraylike("kron", a, b)
-  a, b = util.promote_dtypes(a, b)
+  a, b = util.ensure_arraylike("kron", a, b)
   if np.ndim(a) < np.ndim(b):
     a = expand_dims(a, range(np.ndim(b) - np.ndim(a)))
   elif np.ndim(b) < np.ndim(a):
@@ -8139,7 +8223,7 @@ def kron(a: ArrayLike, b: ArrayLike) -> Array:
   a_reshaped = expand_dims(a, range(1, 2 * np.ndim(a), 2))
   b_reshaped = expand_dims(b, range(0, 2 * np.ndim(b), 2))
   out_shape = tuple(np.multiply(np.shape(a), np.shape(b)))
-  return reshape(lax.mul(a_reshaped, b_reshaped), out_shape)
+  return reshape(ufuncs.multiply(a_reshaped, b_reshaped), out_shape)
 
 
 @export
@@ -8189,6 +8273,7 @@ def vander(
            [ 1,  4, 16, 64]], dtype=int32)
   """
   x = util.ensure_arraylike("vander", x)
+  x, = util.promote_dtypes_numeric(x)
   if x.ndim != 1:
     raise ValueError("x must be a one-dimensional array")
   N = x.shape[0] if N is None else core.concrete_or_error(
@@ -8748,10 +8833,10 @@ def packbits(a: ArrayLike, axis: int | None = None, bitorder: str = "big") -> Ar
     axis = 0
   arr = swapaxes(arr, axis, -1)
 
-  remainder = arr.shape[-1] % 8
-  if remainder:
+  padding = (-arr.shape[-1]) % 8
+  if not core.definitely_equal(padding, 0):
     arr = lax.pad(arr, np.uint8(0),
-                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, 8 - remainder, 0)])
+                  (arr.ndim - 1) * [(0, 0, 0)] + [(0, padding, 0)])
 
   arr = arr.reshape(arr.shape[:-1] + (arr.shape[-1] // 8, 8))
   bits = expand_dims(bits, tuple(range(arr.ndim - 1)))
@@ -8856,9 +8941,8 @@ def _gcd_cond_fn(xs: tuple[Array, Array]) -> Array:
 
 def _gcd_body_fn(xs: tuple[Array, Array]) -> tuple[Array, Array]:
   x1, x2 = xs
-  x1, x2 = (where(x2 != 0, x2, x1),
-            where(x2 != 0, lax.rem(x1, x2), lax._const(x2, 0)))
-  return (where(x1 < x2, x2, x1), where(x1 < x2, x1, x2))
+  return (where(x2 != 0, x2, x1),
+          where(x2 != 0, lax.rem(x1, x2), lax._const(x2, 0)))
 
 
 @export
@@ -8904,8 +8988,13 @@ def gcd(x1: ArrayLike, x2: ArrayLike) -> Array:
   if not issubdtype(x1.dtype, np.integer):
     raise ValueError("Arguments to jax.numpy.gcd must be integers.")
   x1, x2 = broadcast_arrays(x1, x2)
-  gcd, _ = control_flow.while_loop(_gcd_cond_fn, _gcd_body_fn, (ufuncs.abs(x1), ufuncs.abs(x2)))
-  return gcd
+  utype = np.dtype(f"uint{dtypes.itemsize_bits(x1.dtype)}")
+  u1 = lax._convert_element_type(ufuncs.abs(x1), utype)
+  u2 = lax._convert_element_type(ufuncs.abs(x2), utype)
+  out, _ = control_flow.while_loop(_gcd_cond_fn, _gcd_body_fn, (u1, u2))
+  return lax._convert_element_type(
+      out, x1.dtype, weak_type=dtypes.is_weakly_typed(x1)
+  )
 
 
 @export
@@ -8948,12 +9037,17 @@ def lcm(x1: ArrayLike, x2: ArrayLike) -> Array:
   """
   x1, x2 = util.ensure_arraylike("lcm", x1, x2)
   x1, x2 = util.promote_dtypes(x1, x2)
-  x1, x2 = ufuncs.abs(x1), ufuncs.abs(x2)
   if not issubdtype(x1.dtype, np.integer):
     raise ValueError("Arguments to jax.numpy.lcm must be integers.")
-  d = gcd(x1, x2)
-  return where(d == 0, lax._const(d, 0),
-               ufuncs.multiply(x1, ufuncs.floor_divide(x2, d)))
+  utype = np.dtype(f"uint{dtypes.itemsize_bits(x1.dtype)}")
+  u1 = lax._convert_element_type(ufuncs.abs(x1), utype)
+  u2 = lax._convert_element_type(ufuncs.abs(x2), utype)
+  d = gcd(u1, u2)
+  out = where(d == 0, lax._const(d, 0),
+              ufuncs.multiply(u1, ufuncs.floor_divide(u2, d)))
+  return lax._convert_element_type(
+      out, x1.dtype, weak_type=dtypes.is_weakly_typed(x1)
+  )
 
 
 @export

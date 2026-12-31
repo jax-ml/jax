@@ -62,7 +62,7 @@ CUSPARSE_INDEX_DTYPES = [np.int32]
 def _bcoo_batch_dims_to_front(batched_args, batch_dims, spinfo, batch_size=None):
   data, indices = batched_args
   data_bdim, indices_bdim = batch_dims
-  n_batch = indices.ndim - 2 + bool(indices_bdim is None)
+  n_batch = indices.ndim - 2 + (indices_bdim is None)
   if not all(b is None or 0 <= b < n_batch for b in batch_dims):
     raise NotImplementedError("batch_dims must be None or satisfy 0 < dim < n_batch. "
                               f"Got {batch_dims=} for {n_batch=}.")
@@ -672,7 +672,10 @@ def _bcoo_rdot_general(lhs: Array, rhs_data: Array, rhs_indices: Array, *,
                        dimension_numbers: DotDimensionNumbers,
                        preferred_element_type: Any, rhs_spinfo: SparseInfo) -> Array:
   # TODO(jakevdp): perhaps this should be part of the bcoo_dot_general primitive?
-  dimension_numbers_reversed: DotDimensionNumbers = tuple(d[::-1] for d in dimension_numbers)  # pyrefly: ignore[bad-assignment]
+  dimension_numbers_reversed: DotDimensionNumbers = (
+      (dimension_numbers[0][1], dimension_numbers[0][0]),
+      (dimension_numbers[1][1], dimension_numbers[1][0]),
+  )
   result = _bcoo_dot_general(rhs_data, rhs_indices, lhs, lhs_spinfo=rhs_spinfo,
                              dimension_numbers=dimension_numbers_reversed,
                              preferred_element_type=preferred_element_type)
@@ -1610,7 +1613,7 @@ def bcoo_update_layout(mat: BCOO, *, n_batch: int | None = None, n_dense: int | 
 
   n_sparse = mat.ndim - n_batch - n_dense
   if on_inefficient not in ['error', 'warn', None]:
-    raise ValueError("on_inefficent={on_inefficient!r}; expected one of ['error', 'warn', None].")
+    raise ValueError(f"on_inefficient={on_inefficient!r}; expected one of ['error', 'warn', None].")
 
   if n_batch < 0:
     raise ValueError(f"n_batch must be non-negative; got {n_batch}")
@@ -1818,15 +1821,17 @@ def bcoo_concatenate(operands: Sequence[BCOO], *, dimension: int) -> BCOO:
     if len(nses) != 1:
       nse = max(nses)
       operands = [_bcoo_set_nse(op, nse) for op in operands]
-    new_indices = lax.concatenate([op.indices for op in operands], dimension=dimension)
+    new_indices = jnp.concatenate([op.indices for op in operands], axis=dimension)
     new_data = lax.concatenate([op.data for op in operands], dimension=dimension)
   elif dimension < n_batch + n_sparse:  # Concatenation along sparse axes
+    index_dtype = jnp.result_type(*(op.indices for op in operands))
     offsets = np.cumsum([0] + [op.shape[dimension] for op in operands[:-1]],
-                        dtype=operands[0].indices.dtype)
+                        dtype=index_dtype)
     new_data = lax.concatenate([op.data for op in operands], dimension=n_batch)
-    new_indices = lax.concatenate([op.indices.at[..., dimension - n_batch].add(offset)
-                                   for op, offset in safe_zip(operands, offsets)],
-                                  dimension=n_batch)
+    new_indices = lax.concatenate(
+        [op.indices.astype(index_dtype).at[..., dimension - n_batch].add(offset)
+         for op, offset in safe_zip(operands, offsets)],
+        dimension=n_batch)
   else:  # Concatenation along dense axes
     # TODO(jakevdp) should we implement this? In general it results in a wasteful
     # representation because we cannot assume that the indices match.
@@ -1873,7 +1878,8 @@ def bcoo_reshape(mat: BCOO, *, new_sizes: Sequence[int],
 
   i1 = cuml_shape.searchsorted(batch_size, side='right')
   i2 = cuml_shape.searchsorted(batch_size * sparse_size, side='right')
-  new_batch_shape, new_sparse_shape, new_dense_shape = split_list(new_sizes, [int(i1), int(i2)])
+  new_batch_shape, new_sparse_shape, new_dense_shape = split_list(
+      new_sizes, [int(i1), int(i2 - i1)])
 
   # Reshape batch & dense dimensions: this is accomplished via a standard reshape.
   data = lax.reshape(
@@ -2373,7 +2379,7 @@ def bcoo_conv_general_dilated(lhs, rhs, *, window_strides, padding,
       out_sharding=out_sharding)
   jaxpr = jax.make_jaxpr(func)(jax.ShapeDtypeStruct(lhs.shape, lhs.dtype),
                                jax.ShapeDtypeStruct(rhs.shape, rhs.dtype))
-  assert isinstance(jaxpr, core.ClosedJaxpr) and len(jaxpr.eqns) == 1
+  assert isinstance(jaxpr, core.Jaxpr) and len(jaxpr.eqns) == 1
   params = jaxpr.eqns[0].params
 
   if params['lhs_dilation'] !=  (1,) * (lhs.ndim - 2):

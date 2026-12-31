@@ -47,7 +47,7 @@ from jax._src.api_util import InternalFloatingPointError
 from jax._src.layout import Layout, Format
 from jax._src.lib import _jax
 from jax._src.lib import xla_client as xc
-from jax._src.mesh import AbstractMesh, Mesh
+from jax._src.mesh import AbstractMesh, Mesh, get_abstract_mesh
 from jax._src.monitoring import record_scalar, record_event_duration_secs, record_event_time_span
 from jax._src.partition_spec import PartitionSpec, UnreducedKind
 from jax._src.sharding import Sharding
@@ -120,16 +120,16 @@ class RuntimeTokenSet(threading.local):
   # computation, sharded over the devices in that computation.
   current_tokens: dict[core.Effect, core.Token]
 
-  # For each device, the runtime token returned by the last dispatched
-  # computation on that device.
-  output_runtime_tokens: dict[Device, RuntimeToken]
+  # For each addressable DeviceList, the runtime token returned by the last
+  # dispatched computation on those devices.
+  output_runtime_tokens: dict[xc.DeviceList, RuntimeToken]
 
   def __init__(self):
     self.current_tokens = {}
     self.output_runtime_tokens = {}
 
   def get_token_input(
-      self, eff: core.Effect, devices: list[Device]
+      self, eff: core.Effect, devices: xc.DeviceList
   ) -> core.Token:
     tok = self.current_tokens.get(eff, np.zeros(0, np.bool_))
 
@@ -152,7 +152,9 @@ class RuntimeTokenSet(threading.local):
       # the XLA program may be needed.
       try:
         return api.device_put(
-            tok, NamedSharding(Mesh(devices, 'x'), PartitionSpec('x')))
+            tok,
+            NamedSharding(Mesh(np.array(devices), 'x'), PartitionSpec('x')),
+        )
       except _jax.JaxRuntimeError:
         # This exception here indicates that, in attempting to reshard the
         # token from the previous computation, we ran `tok.block_until_ready()`
@@ -170,11 +172,13 @@ class RuntimeTokenSet(threading.local):
   def set_token_result(self, eff: core.Effect, token: core.Token):
     self.current_tokens[eff] = token
 
-  def set_output_runtime_token(self, device: Device, token: RuntimeToken):
-    # We're free to clobber the previous output token because on each
-    # device we have a total ordering of computations. Only the token
-    # from the latest computation matters.
-    self.output_runtime_tokens[device] = token
+  def set_output_runtime_token(
+      self, device_list: xc.DeviceList, token: RuntimeToken
+  ):
+    # Computations on each device are totally ordered, so a newer token for the
+    # same device_list supersedes the previous one. Distinct overlapping lists
+    # retain separate entries until block_until_ready().
+    self.output_runtime_tokens[device_list] = token
 
   def clear(self):
     self.current_tokens = {}
@@ -363,8 +367,8 @@ def _different_device_order_reshard(
   inp_sharding = x.sharding
   assert isinstance(inp_sharding, NamedSharding)
 
-  inp_device_list = inp_sharding._internal_device_list
-  target_device_list = target_sharding._internal_device_list
+  inp_device_list = inp_sharding._device_assignment
+  target_device_list = target_sharding._device_assignment
 
   donate_argnums = 0 if copy == ArrayCopySemantics.DONATE_INPUT else None
   if inp_device_list == target_device_list:
@@ -392,8 +396,8 @@ def _different_device_order_reshard(
 @util.cache(max_size=2048, trace_context_in_key=False)
 def _is_supported_cross_host_transfer(ndim, src_sharding, dst_sharding):
   """Returns True if src->dst is a supported cross-host transfer."""
-  if (src_sharding._internal_device_list.device_kind !=
-      dst_sharding._internal_device_list.device_kind):
+  if (src_sharding._device_assignment.device_kind !=
+      dst_sharding._device_assignment.device_kind):
     return False
   if (src_sharding._to_xla_hlo_sharding(ndim) !=
       dst_sharding._to_xla_hlo_sharding(ndim)):
@@ -402,8 +406,8 @@ def _is_supported_cross_host_transfer(ndim, src_sharding, dst_sharding):
   # have the same process index sets but there are shards that require
   # cross-host transfers. This case is supportable but expensive to check for.
   different_process_inds = (
-      src_sharding._internal_device_list.process_indices !=
-      dst_sharding._internal_device_list.process_indices)
+      src_sharding._device_assignment.process_indices !=
+      dst_sharding._device_assignment.process_indices)
   backend = xb.get_backend()
   # If a cross-host device transfer is requested but the backend does not
   # support it, then the user must set the flags to enable DCN-based transfers.
@@ -439,8 +443,14 @@ class _DeferredShardArg:
   copy_semantics: ArrayCopySemantics
 
   def result_handler(self, shard_arg_result):
+    if self.aval.is_high:
+      lo_aval, = self.aval.lo_ty()
+      out = pxla.global_aval_to_result_handler(
+          lo_aval, self.s, self.committed)(shard_arg_result)
+      return self.aval.raise_val(out)
     return pxla.global_aval_to_result_handler(
         self.aval, self.s, self.committed)(shard_arg_result)
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _DeferredCrossHostTransferArg:
@@ -460,6 +470,34 @@ class _DeferredCrossHostTransferArg:
   x: array.ArrayImpl
   dst_sharding: Sharding
   copy_semantics: ArrayCopySemantics
+
+
+def _device_put_host_with_layout(
+    x: Any,
+    aval: core.ShapedArray,
+    s: Sharding,
+    dll: Layout,
+    copy: ArrayCopySemantics,
+) -> Any:
+  if (not isinstance(x, (np.ndarray, np.generic, int, float, complex)) or
+      aval.dtype == dtypes.float0 or
+      (isinstance(s, NamedSharding) and s.spec.unreduced)):
+    return None
+  devices = s._addressable_device_assignment
+  shards = ([x] * len(devices)
+            if s.is_fully_replicated or not isinstance(x, np.ndarray) else
+            [x[idx] for idx in
+             s.addressable_devices_indices_map(aval.shape).values()])
+  try:
+    return xc.batched_device_put(
+        update_dp_aval(aval, s), s, shards, list(devices), True,
+        copy == ArrayCopySemantics.ALWAYS_COPY,
+        layout=dll._to_xla_layout(aval.dtype))
+  except _jax.JaxRuntimeError as e:
+    if (e.args and isinstance(e.args[0], str) and
+        e.args[0].startswith("UNIMPLEMENTED")):
+      return None
+    raise
 
 
 def _device_put_sharding_impl(
@@ -487,17 +525,21 @@ def _device_put_sharding_impl(
         and copy == ArrayCopySemantics.REUSE_INPUT):
       return x
 
-    if isinstance(s, NamedSharding) and s.spec.unreduced:
-      if s.spec.unreduced_kind != UnreducedKind.sum:
+    if (isinstance(x, array.UnreducedArray) or
+        (isinstance(s, NamedSharding) and s.spec.unreduced)):
+      if (isinstance(s, NamedSharding) and s.spec.unreduced and
+          s.spec.unreduced_kind != UnreducedKind.sum):
         raise NotImplementedError
       norm = lambda p: p._normalized_spec_for_aval(x.ndim)
-      if (xb.process_count() == 1 and x_is_jax_array and
-          isinstance(x_sharding, NamedSharding) and
-          norm(x_sharding.spec) == norm(s.spec) and
-          x_sharding.mesh.size == s.mesh.size):
-        return _DeferredShardArg(x, s, aval, True, copy)
+      if (xb.process_count() == 1 and isinstance(x, array.UnreducedArray) and
+          isinstance(s, NamedSharding) and
+          norm(x.sharding.spec) == norm(s.spec) and
+          x.sharding.mesh.shape_tuple == s.mesh.shape_tuple):
+        lo_aval, = aval.lo_ty()
+        lo_s = s.update(spec=lo_aval.sharding.spec)  # type:ignore
+        return _DeferredShardArg(x._lo_val, lo_s, aval, True, copy)
       # TODO(mattjj,yashkatariya): handle donation
-      return api.jit(_device_put_reshard, out_shardings=s)(x)
+      return pjit.reshard(x, s)
 
     if (not s_is_fully_addressable and
         x_is_jax_array and not x_is_fully_addressable and
@@ -507,7 +549,7 @@ def _device_put_sharding_impl(
 
     if (s_is_fully_addressable and x_is_jax_array and
         x_is_fully_addressable and s.num_devices > 1 and
-        s._internal_device_list != x_sharding._internal_device_list and
+        s._device_assignment != x_sharding._device_assignment and
         s.device_set == x_sharding.device_set):
       assert isinstance(s, NamedSharding), s
       return _different_device_order_reshard(x, s, copy)
@@ -545,7 +587,12 @@ def _device_put_sharding_impl(
         # sharding do not transfer data) or (2) the sharding contains a
         # different subset of devices on each host. For (1), the input should be
         # the same on all hosts, but for (2) it need not be.
-        if xb.process_count() == len(s._internal_device_list.process_indices):
+        # Skip cross-host equality check for string/bytes dtypes because
+        # `multihost_utils.assert_equal` compiles a `jax.jit` function, which
+        # rejects non-XLA dtypes.
+        if xb.process_count() == len(
+            s._device_assignment.process_indices
+        ) and not dtypes.is_string_or_bytes_dtype(aval.dtype):
           multihost_utils.assert_equal(
               x, fail_message=(
                   f"{type(x)} passed to device_put is not the same on each"
@@ -626,6 +673,10 @@ def _device_put_impl(
       return x
     if x_dll is None and dll is None:
       return _device_put_sharding_impl(x, aval, l.sharding, copy)
+    if isinstance(dll, Layout):
+      out = _device_put_host_with_layout(x, aval, l.sharding, dll, copy)
+      if out is not None:
+        return out
     return api.jit(
         _device_put_reshard,
         out_shardings=l,
@@ -658,7 +709,7 @@ def _batched_device_put_impl(
       dca_indices.append(i)
       dca_xs.append(y.x)
       dca_shardings.append(y.dst_sharding)
-      dca_device_lists.append(y.dst_sharding._internal_device_list)
+      dca_device_lists.append(y.dst_sharding._device_assignment)
       dca_copy_semantics.append(y.copy_semantics)
     ys.append(y)
 
@@ -722,6 +773,25 @@ def _device_put_abstract_eval(*xs, devices, srcs, copy_semantics):
   return [update_dp_aval(x, d) for x, d in zip(xs, devices)]
 device_put_p.def_abstract_eval(_device_put_abstract_eval)
 
+def _device_put_is_high(*avals, devices, **__):
+  return (any(a.is_high for a in avals) or
+          any(isinstance(d, NamedSharding) and bool(d.spec.unreduced)
+              for d in devices))
+device_put_p.is_high = _device_put_is_high  # type: ignore[method-assign]
+
+def _device_put_to_lojax(*hi_xs, devices, srcs, copy_semantics):
+  outs = []
+  for hi_x, d, src, cp in zip(hi_xs, devices, srcs, copy_semantics):
+    if (core.typeof(hi_x).is_high and
+        isinstance(d, NamedSharding) and d.spec.unreduced):
+      outs.append(pjit.reshard(hi_x, d))
+    else:
+      lo_y, = device_put_p.bind(hi_x, devices=(d,), srcs=(src,),
+                                copy_semantics=(cp,))
+      outs.append(lo_y)
+  return outs
+device_put_p.to_lojax = _device_put_to_lojax  # type: ignore[method-assign]
+
 def _device_put_transpose(cts, *args, devices, srcs, copy_semantics):
   results: list[Any | None] = [None] * len(cts)
   dp_cts = []
@@ -775,14 +845,9 @@ def _tpu_gpu_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
     if ((isinstance(device, Sharding) and device.memory_kind is not None) or
         isinstance(device, core.MemorySpace)):
       if isinstance(device, Sharding):
-        if config.use_shardy_partitioner.value:
-          x = mlir.wrap_with_sharding_op(
-              ctx, x, out_aval,
-              device._to_sdy_sharding(aval.ndim))
-        else:
-          x = mlir.wrap_with_sharding_op(
-              ctx, x, out_aval,
-              device._to_xla_hlo_sharding(aval.ndim).to_proto())
+        x = mlir.wrap_with_sharding_op(
+            ctx, x, out_aval,
+            device._to_sdy_sharding(aval.ndim))
       mem_kind = (core.mem_space_to_kind(device)
                   if isinstance(device, core.MemorySpace) else device.memory_kind)
       assert mem_kind is not None
@@ -791,12 +856,30 @@ def _tpu_gpu_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
     return x
   return list(map(lower, xs, devices, ctx.avals_in, ctx.avals_out))
 
+def _device_put_collective_rule(
+    in_avals, out_avals, *, devices, srcs, copy_semantics):
+  mesh = get_abstract_mesh()
+  for in_aval, out_aval, d in zip(in_avals, out_avals, devices):
+    if d is None or isinstance(d, core.MemorySpace):
+      continue
+    if (not isinstance(d, NamedSharding) or
+        not isinstance(in_aval, core.ShapedArray)):
+      raise NotImplementedError()
+    in_s, out_s = in_aval.sharding, out_aval.sharding
+    if ((not in_s.mesh.empty and in_s.mesh != mesh) or
+        out_s.mesh != mesh or in_s.spec != out_s.spec):
+      raise NotImplementedError(
+          f'Resharding via `jax.device_put` from {in_s} to {out_s} is not'
+          ' supported under `jax_partitioning`; use `jax.reshard` instead.')
+  return None
+
 mlir.register_lowering(
-  device_put_p, _tpu_gpu_device_put_lowering, platform='tpu')
+    device_put_p, _tpu_gpu_device_put_lowering, platform='tpu')
 mlir.register_lowering(
-  device_put_p, _tpu_gpu_device_put_lowering, platform='gpu')
+    device_put_p, _tpu_gpu_device_put_lowering, platform='gpu')
 
 
 def _common_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
   return xs
 mlir.register_lowering(device_put_p, _common_device_put_lowering)
+core.collective_rules[device_put_p] = _device_put_collective_rule

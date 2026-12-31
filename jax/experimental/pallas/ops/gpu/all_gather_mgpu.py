@@ -21,12 +21,12 @@ import math
 
 import jax
 from jax import lax
+from jax import pallas as pl
 from jax.experimental import multihost_utils
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import profiler
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import backend
 import jax.numpy as jnp
+from jax.pallas import mosaic_gpu as plgpu
 
 
 def all_gather(
@@ -144,12 +144,6 @@ def all_gather(
     # Wait for everyone to finish storing into our memory before returning.
     plgpu.semaphore_signal_multicast(done_barrier, collective_axes=axis_name)
     pl.semaphore_wait(done_barrier, num_devices, decrement=False)
-
-    # TODO(b/448323639): We fake modify the input to ensure that XLA:GPU copies
-    # the operand into symmetric memory.
-    @pl.when(dev_idx == -1)
-    def _never():
-      x_ref[(0,) * len(x_ref.shape)] = jnp.asarray(0, x_ref.dtype)
 
   compiler_params = plgpu.CompilerParams(
       lowering_semantics=plgpu.LoweringSemantics.Warpgroup

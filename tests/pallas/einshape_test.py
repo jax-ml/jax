@@ -21,12 +21,12 @@ from absl.testing import parameterized
 import hypothesis as hp
 from hypothesis import strategies as st
 import jax
+from jax import pallas as pl
 from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+from jax.pallas import tpu as pltpu
 import numpy as np
 
 
@@ -265,8 +265,6 @@ class EinshapeTest(jtu.JaxTestCase):
       ]
   )
   def test_einshape_vjp(self, einshape):
-    if jtu.is_device_tpu() and not jtu.is_device_tpu_at_least(5):
-      self.skipTest("Skipping test on TPUs older than v5e.")
     equation, shape, sizes = einshape
     x = jnp.arange(math.prod(shape), dtype=jnp.float32).reshape(shape)
     f = functools.partial(self.impl, equation, **sizes)
@@ -310,9 +308,6 @@ class EinshapeTPUKernelTest(EinshapeTest):
     super().setUp()
     if not jtu.is_device_tpu_at_least(4):
       self.skipTest("Skipping test because TPU is not supported.")
-    if (self._testMethodName == "test_hypothesis_einshape"
-        and jtu.is_device_tpu(7)):
-      self.skipTest("test_hypothesis_einshape is failing on TPU 7x")
 
 
 if __name__ == "__main__":

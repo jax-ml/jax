@@ -29,10 +29,10 @@ jobs:
   upstream-dev:
     if: github.repository_owner == 'jax-ml'
     runs-on: linux-x86-n4-64
+    timeout-minutes: 120
     container: index.docker.io/library/ubuntu@sha256:b359f1067efa76f37863778f7b6d0e8d911e3ee8efa807ad01fbf5dc1ef9006b # ratchet:ubuntu:24.04
     permissions:
       contents: read
-      issues: write  # for failed-build-issue
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +42,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install JAX test requirements
@@ -84,8 +84,49 @@ jobs:
         with:
           test-artifacts-dir: 'test-artifacts'
           artifact-name: 'upstream-nightly-test-artifacts'
+
+  notify-failure:
+    needs: [upstream-dev]
+    if: always() && !cancelled() && github.repository == 'jax-ml/jax' && contains(needs.*.result, 'failure') && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: Notify failed build
-        uses: jayqi/failed-build-issue-action@1a893bbf43ef1c2a8705e2b115cd4f0fe3c5649b  # v1.2.0
-        if: failure() && github.event.pull_request == null
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TITLE="Failed build: ${WORKFLOW_NAME}"
+          LABEL="build failed"
+          BODY=$(cat <<EOF
+          GitHub Actions workflow [${WORKFLOW_NAME} #${RUN_NUMBER}](${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}) failed.
+          Event: ${EVENT_NAME}
+          Branch: [${REF_NAME}](${SERVER_URL}/${REPO}/tree/${REF_NAME})
+          Commit: [${SHA}](${SERVER_URL}/${REPO}/commit/${SHA})
+          EOF
+          )
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "${REPO}" \
+            --state open \
+            --label "${LABEL}" \
+            --limit 100 \
+            --json number,title \
+            | jq -r --arg title "${TITLE}" '[.[] | select(.title == $title)] | first | .number // empty')
+
+          if [ -n "${ISSUE_NUMBER}" ]; then
+            gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body "${BODY}"
+          else
+            gh label create "${LABEL}" --repo "${REPO}" --color "CB2431" --description "Automated issue for failed builds" 2>/dev/null || true
+            gh issue create --repo "${REPO}" --title "${TITLE}" --label "${LABEL}" --body "${BODY}"
+          fi

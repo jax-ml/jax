@@ -302,7 +302,7 @@ def get_tensorstore_spec(
   # optionally, if array is provided, we can add metadata to the spec
   if arr is not None:
     spec["metadata"] = _get_tensorstore_metadata(
-        arr, driver=str(spec["driver"]))
+        arr, driver=spec["driver"])
   return spec
 
 async def _create_async_array_from_callback(
@@ -351,7 +351,7 @@ async def combine_kvstores(combined_kvstore: dict[str, Any],
   combined, opened_kvstores = await asyncio.gather(
       combined_fut, asyncio.gather(*kvstores_futs)
   )
-  tx = ts.Transaction()
+  tx = ts.Transaction(atomic=True)
   await asyncio.gather(*(
       kvstore.experimental_copy_range_to(combined.with_transaction(tx))
       for kvstore in opened_kvstores

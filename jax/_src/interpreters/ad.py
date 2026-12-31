@@ -30,6 +30,7 @@ from jax._src.tree_util import (
 from jax._src import mesh as mesh_lib
 from jax._src import core
 from jax._src import source_info_util
+from jax._src.named_sharding import NamedSharding
 from jax._src.ad_util import (
     add_jaxvals, replace_internal_symbolic_zeros,
     replace_rule_output_symbolic_zeros, Zero, zeros_like_aval, SymbolicZero,
@@ -101,6 +102,7 @@ def linearize_subtrace_2(f: Callable, is_vjp: bool,
   out_tangents = tuple(t for t, nz in zip(out_tangents, nzs_out) if nz)
   out_tangents = map(partial(tangent_trace.to_jaxpr_tracer, source_info=source_info), out_tangents)
   jaxpr, consts = tangent_trace.to_jaxpr(out_tangents, debug_info.with_unknown_names(), source_info)
+  tangent_trace.invalidate()
   which_env = [(isinstance(c, pe.DynamicJaxprTracer) and
                 getattr(c._trace, 'tag', None) is tag) for c in consts]
   jaxpr = pe.move_envvars(jaxpr, tuple(which_env))
@@ -175,10 +177,11 @@ def _linearize_jaxpr(
   with core.set_current_trace(lin_trace, check_leaks=True):
     ans = core.eval_jaxpr(jaxpr, jaxpr.consts, *tracers)
     out_primals, out_tangents = unzip2(map(lin_trace.to_primal_tangent_pair, ans))
-    out_tangents = [instantiate_zeros(t) if inst else t
-                    for t, inst in zip(out_tangents, instantiate)]
     structured_residuals = lin_trace.structured_residuals
     del lin_trace, ans, new_arg, tracers
+  with core.set_current_trace(tangent_trace):
+    out_tangents = [instantiate_zeros(t) if inst else t
+                    for t, inst in zip(out_tangents, instantiate)]
 
   # pe._check_no_returned_refs(debug_info, out_tangents)
   nzs_out = [type(t) is not Zero for t in out_tangents]
@@ -187,9 +190,20 @@ def _linearize_jaxpr(
   tangent_jaxpr, tangent_consts = tangent_trace.to_jaxpr(
       out_tangents, dbg.with_unknown_names(), source_info)
   tangent_trace.invalidate()
-  # TODO non-residual consts..., check tracers!
   tangent_jaxpr, tangent_consts = _dce_consts(tangent_jaxpr, tangent_consts)
   tangent_jaxpr = pe.convert_constvars_jaxpr(tangent_jaxpr)
+  # Keep concrete constants introduced during linearization (e.g. closed over
+  # by a JVP rule) attached to tangent_jaxpr rather than routing them through
+  # fwd_jaxpr as residuals.
+  jaxpr_const_ids = {id(x) for x in jaxpr.consts}
+  is_res = tuple(
+      isinstance(c, Tracer) or isinstance(typeof(c), AbstractRef)
+      or id(c) in jaxpr_const_ids
+      for c in tangent_consts)
+  if not all(is_res):
+    non_res_consts, tangent_consts = partition_list(is_res, tangent_consts)
+    tangent_jaxpr = pe.move_envvars(
+        tangent_jaxpr, is_res).with_consts(non_res_consts)
 
   fwd_inputs = (*jaxpr.consts, *in_primals)
   id_map = {id(x):i for i, (x,a) in enumerate(zip(fwd_inputs, allow_fwds)) if a}
@@ -327,7 +341,8 @@ def backward_pass3(
         env[v] = RefAccum(v.aval.to_ct_aval())
       else:
         assert False
-    elif any(isinstance(read(x), GradAccum) for x in eqn.invars):
+    elif (eqn.primitive in vjp_nodes or
+          any(isinstance(read(x), GradAccum) for x in eqn.invars)):
       for v in eqn.outvars:
         env[v] = ValAccum(v.aval.to_ct_aval())
       lin_eqns.append(eqn)
@@ -470,13 +485,18 @@ class NullAccum(GradAccum):
 fancy_transposes: dict[core.Primitive, Callable] = {}
 
 def project_accums(args):
-  result, specs = [], []
+  result, specs, ref_idx = [], [], {}
   for x in args:
     if isinstance(x, ValAccum):
       specs.append((ValAccum, x.aval))
     elif isinstance(x, RefAccum):
-      result.append(x.inst().ref)
-      specs.append((RefAccum, x.aval))
+      ref = x.inst().ref
+      if (i := ref_idx.get(id(core.get_referent(ref)))) is None:
+        ref_idx[id(core.get_referent(ref))] = len(result)
+        result.append(ref)
+        specs.append((RefAccum, x.aval))
+      else:
+        specs.append((i, x.aval))
     elif isinstance(x, NullAccum):
       specs.append((NullAccum, x.aval))
     else:
@@ -491,6 +511,8 @@ def unproject_accums(specs, result):
       args.append(ValAccum(aval))
     elif k is RefAccum:
       args.append(RefAccum(aval, next(result_)))
+    elif type(k) is int:
+      args.append(RefAccum(aval, result[k]))
     elif k is NullAccum:
       args.append(NullAccum(aval))
     elif k is None:
@@ -588,10 +610,10 @@ class JVPTrace(Trace):
              symbolic_zeros=symbolic_zeros))
     fwd_in = [(p, type(t) is not Zero) for p, t in zip(primals_in, tangents_in)]
     fwd_in = [x for pair in fwd_in for x in pair]
-    with core.set_current_trace(self.parent_trace):
-      res_and_primals_out = fwd.call_wrapped(*fwd_in)
-
-    _, res_tree, input_fwds = out_trees()
+    with lu.store_scope() as store_values:
+      with core.set_current_trace(self.parent_trace):
+        res_and_primals_out = fwd.call_wrapped(*fwd_in)
+      _, res_tree, input_fwds = out_trees()
     num_res_out = res_tree.num_leaves - sum(f is not None for f in input_fwds)
     res_out, primals_out = split_list(res_and_primals_out, [num_res_out])
     res_out_ = iter(res_out)
@@ -604,7 +626,8 @@ class JVPTrace(Trace):
     with core.set_current_trace(self.parent_trace):
       tangents_out = custom_lin_p.bind(
           *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
-          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
+          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros,
+          store_values=tuple(store_values.items()))
     return map(partial(maybe_jvp_tracer, self), primals_out, tangents_out)
 
 
@@ -746,7 +769,6 @@ class LinearizeTrace(Trace):
         self.parent_trace, tuple(primals_in), avals,
         dict(subfuns=(fun, jvp), symbolic_zeros=symbolic_zeros))
 
-    @partial(lu.wrap_init, debug_info=jvp.debug_info)
     def _f_jvp(primals, tangents):
       outs = jvp.call_wrapped(*primals, *tangents)
       primals_out, tangents_out = split_list(outs, [len(outs) // 2])
@@ -757,7 +779,8 @@ class LinearizeTrace(Trace):
       nonzeros_in = [type(t) is not Zero for t in tangents_in]
       primals_out, tangent_nzs_out, residuals, structured_residuals, linearized = \
           linearize_from_jvp(_f_jvp, True, nonzeros_in, symbolic_zeros,
-                             instantiate_zeros, primals_in, {})
+                             instantiate_zeros, primals_in, {},
+                             debug_info=jvp.debug_info)
 
     with core.set_current_trace(self.tangent_trace):
       tangents_out = linearized(residuals, structured_residuals, *tangents_in)
@@ -778,10 +801,10 @@ class LinearizeTrace(Trace):
              symbolic_zeros=symbolic_zeros))
     fwd_in = [(p, type(t) is not Zero) for p, t in zip(primals_in, tangents_in)]
     fwd_in_flat = [x for pair in fwd_in for x in pair]   # flatten
-    with core.set_current_trace(self.parent_trace):
-      res_and_primals_out = fwd.call_wrapped(*fwd_in_flat)
-
-    _, res_tree, input_fwds = out_trees()
+    with lu.store_scope() as store_values:
+      with core.set_current_trace(self.parent_trace):
+        res_and_primals_out = fwd.call_wrapped(*fwd_in_flat)
+      _, res_tree, input_fwds = out_trees()
     num_res_out = res_tree.num_leaves - sum(f is not None for f in input_fwds)
     res_out, primals_out = split_list(res_and_primals_out, [num_res_out])
     res_out_ = iter(res_out)
@@ -794,7 +817,8 @@ class LinearizeTrace(Trace):
     with core.set_current_trace(self.tangent_trace):
       tangents_out = custom_lin_p.bind(
           *res, *nz_tangents_in, num_res=res_tree.num_leaves, bwd=bwd,
-          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros)
+          out_avals=avals_out, symbolic_zeros=symbolic_zeros, in_zeros=in_zeros,
+          store_values=tuple(store_values.items()))
     tangent_nzs_out = [type(t) is not Zero for t in tangents_out]
     return map(partial(maybe_linearize_tracer, self), primals_out, tangent_nzs_out, tangents_out)
 
@@ -814,15 +838,14 @@ def fallback_linearize_rule(_prim: core.Primitive,
     msg = f"Differentiation rule for '{_prim}' not implemented"
     raise NotImplementedError(msg)
   debug_jvp = debug_info("linearize_prim_jvp", jvp, primals, params)
-  return linearize_from_jvp(lu.wrap_init(jvp, debug_info=debug_jvp),
-                            _prim.multiple_results, _nonzeros, False, False,
-                            primals, params)
+  return linearize_from_jvp(jvp, _prim.multiple_results, _nonzeros, False,
+                            False, primals, params, debug_info=debug_jvp)
 
-def linearize_from_jvp(jvp: lu.WrappedFun,
+def linearize_from_jvp(jvp: Callable,
                        multiple_results: bool,
                        nonzeros: Sequence[bool],
                        user_facing_symbolic_zeros: bool, instantiate_input_zeros: bool,
-                       primals, params):
+                       primals, params, debug_info: core.DebugInfo):
   current_name_stack = source_info_util.current_name_stack()
   with core.take_current_trace() as parent_trace:
     trace = pe.JaxprTrace(parent_trace, current_name_stack, core.TraceTag())
@@ -848,7 +871,7 @@ def linearize_from_jvp(jvp: lu.WrappedFun,
     with core.set_current_trace(trace):
       tangent_args = [trace.new_arg(pe.PartialVal.unknown(a)) if nz else make_zero(a)
                       for a, nz in zip(tangent_avals, nonzeros)]
-      out_primals, out_tangents = jvp.call_wrapped(
+      out_primals, out_tangents = jvp(
           tuple(primals), tuple(tangent_args), **params)
 
     if not multiple_results:
@@ -870,7 +893,7 @@ def linearize_from_jvp(jvp: lu.WrappedFun,
     in_tracers = [t for t, nz in zip(tangent_args, nonzeros) if nz]
     jaxpr, out_consts, _ = pe.tracers_to_jaxpr(
         in_tracers, out_nz_tracers, trace.effect_handles,
-        jvp.debug_info.with_unknown_names())
+        debug_info.with_unknown_names())
     jaxpr, out_consts = _dce_consts(jaxpr, out_consts)
 
     def linearized(residuals, _, *tangents):
@@ -1032,6 +1055,8 @@ def defjvp_zero(primitive):
 
 def zero_jvp(primitive, primals, tangents, **params):
   r = primitive.bind(*primals, **params)
+  if primitive.multiple_results:
+    return r, map(p2tz, r)
   return r, p2tz(r)
 
 deflinear2(add_jaxvals_p, lambda t, *args: (t, t))
@@ -1042,7 +1067,11 @@ def instantiate_zeros(tangent):
     if hasattr(tangent.aval, 'sharding'):
       # TODO(dougalm, yashkatariya): Delete this context manager once we figure
       # out how to ensure jaxpr arguments always have the context mesh.
-      with mesh_lib.use_abstract_mesh(tangent.aval.sharding.mesh):
+      s = tangent.aval.sharding  # type: ignore
+      ctx = (mesh_lib.use_abstract_mesh(s.mesh)  # type: ignore
+             if isinstance(s, NamedSharding) and not s.mesh.empty
+             else contextlib.nullcontext())
+      with ctx:
         return zeros_like_aval(tangent.aval)
     return zeros_like_aval(tangent.aval)
   return tangent
@@ -1115,6 +1144,40 @@ def _interleave(xs, ys):
   return [e for pair in zip(xs, ys) for l in pair for e in l]
 
 
+class VJPNode(core.Primitive):
+  def __init__(self, prim):
+    super().__init__(f'vjp_node[{prim}]')
+    self.prim, self.multiple_results = prim, prim.multiple_results
+
+  def bind_with_trace(self, trace, args, avals, params, /):
+    if isinstance(trace, pe.DynamicJaxprTrace):
+      return trace.process_primitive(self, args, params)
+    prim = self.prim
+    return prim.bind_with_trace(trace, args, avals, prim.get_bind_params(params))
+
+  def abstract_eval(self, *avals, **params):
+    return self.prim.abstract_eval(*avals, **params)
+
+  def is_high(self, *avals, **params):
+    return self.prim.is_high(*avals, **params)
+
+vjp_nodes: set[core.Primitive] = set()
+
+@functools.cache
+def vjp_node(prim):
+  node = VJPNode(prim)
+  vjp_nodes.add(node)
+  for rules in (fancy_transposes, primitive_transposes, core.custom_typechecks):
+    if prim in rules:
+      rules[node] = rules[prim]
+  pe.dce_rules[node] = partial(_vjp_node_dce, prim)
+  return node
+
+def _vjp_node_dce(prim, used_outs, live_ins, eqn):
+  rule = pe.dce_rules.get(prim, pe._default_dce_rule)
+  used_ins, new_eqn = rule(used_outs, live_ins, eqn.replace(primitive=prim))
+  return used_ins, new_eqn and new_eqn.replace(primitive=eqn.primitive)
+
 custom_lin_p: core.Primitive = core.Primitive('custom_lin')
 custom_lin_p.def_abstract_eval(lambda *_, out_avals, **__: out_avals)
 custom_lin_p.multiple_results = True
@@ -1124,15 +1187,52 @@ def raise_custom_vjp_error_on_jvp(*_, **__):
                   "function.")
 custom_lin_p.def_impl(raise_custom_vjp_error_on_jvp)
 
-def _custom_lin_transpose_fancy(cts_out, *invals, num_res,
-                                bwd: lu.WrappedFun, out_avals,
-                                symbolic_zeros, in_zeros):
+class CustomBwdWithAccums:
+  """A custom_vjp bwd rule that takes gradient accumulators.
+
+  Called as a function, it follows the usual protocol for bwd rules,
+  ``(*res, *cts_out) -> (cts_in, logs)``, so transformations that wrap bwd
+  rules (e.g. vmap) needn't know about accumulators. When a bwd rule reaches
+  the transpose of custom_lin unwrapped, it gets the accumulators instead.
+  """
+  def call_with_accums(self, res, cts_out, accums):
+    """Takes one accumulator per primal input (None for zero tangents), and
+    returns backward-pass logs (or None)."""
+    raise NotImplementedError
+
+class CustomBwdWithValAccums(CustomBwdWithAccums):
+  def __init__(self, bwd: Callable, ref_error: Callable[[], Exception]):
+    self.bwd, self.ref_error = bwd, ref_error
+
+  def __call__(self, *res_and_cts_out):
+    return self.bwd(*res_and_cts_out)
+
+  def call_with_accums(self, res, cts_out, accums):
+    if any(isinstance(acc, RefAccum) for acc in accums):
+      raise self.ref_error()
+    cts_in, logs = self.bwd(*res, *cts_out)
+    for acc, ct in zip(accums, cts_in):
+      if acc is not None:
+        acc.accum(replace_rule_output_symbolic_zeros(ct))
+    return logs
+
+def _custom_lin_transpose_fancy(
+    cts_out, *invals, num_res, bwd: lu.WrappedFun, out_avals,
+    symbolic_zeros, in_zeros, store_values=()):
   res, accums = split_list(invals, [num_res])
-  if symbolic_zeros:
-    cts_out = map(replace_internal_symbolic_zeros, cts_out)
-  else:
-    cts_out = map(instantiate_zeros, cts_out)
-  cts_in, logs = bwd.call_wrapped(*res, *cts_out)
+  res = [core.stage_p.bind(x)
+         if not isinstance(x, core.Array) and type(x) in core.literalable_types
+         and not core.is_literalable(x)
+         else x for x in res]
+  cts_out = map(replace_internal_symbolic_zeros, cts_out)
+  with (source_info_util.extend_traceback(),
+        source_info_util.TracebackScope(),
+        lu.store_scope(store_values)):
+    if not bwd.transforms and isinstance(bwd.f, CustomBwdWithAccums):
+      accums_ = iter(accums)
+      all_accums = [None if z else next(accums_) for z in in_zeros]
+      return bwd.f.call_with_accums(res, cts_out, all_accums)
+    cts_in, logs = bwd.call_wrapped(*res, *cts_out)
   cts_in = map(replace_rule_output_symbolic_zeros, cts_in)
   nz_cts_in, _ = partition_list(in_zeros, cts_in)
   for acc, ct in zip(accums, nz_cts_in):
@@ -1145,6 +1245,7 @@ def _custom_lin_pp_rule(eqn: core.JaxprEqn, context: core.JaxprPpContext,
                         settings: core.JaxprPpSettings) -> core.pp.Doc:
   params = dict(eqn.params)
   params.pop("out_avals")
+  params.pop("store_values", None)
   params["bwd"] = params.pop("bwd").debug_info.func_name
   return core._pp_eqn(eqn.replace(params=params), context, settings)
 core.pp_eqn_rules[custom_lin_p] = _custom_lin_pp_rule

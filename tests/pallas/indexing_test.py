@@ -20,18 +20,18 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import export
+from jax import pallas as pl
 from jax import random
 from jax._src import core
 from jax._src import hypothesis_test_util as htu
 from jax._src import test_util as jtu
 from jax._src import util
 from jax._src.state import indexing
-from jax.experimental import pallas as pl
 import jax.numpy as jnp
 import numpy as np
 
 if sys.platform != "win32":
-  from jax.experimental.pallas import tpu as pltpu
+  from jax.pallas import tpu as pltpu
 else:
   pltpu = None
 
@@ -485,8 +485,6 @@ class IndexerOpsTest(PallasBaseTest):
 
   @parameterized.product(case=_INDEXING_TEST_CASES)
   def test_can_load_with_ref_at(self, case):
-    if self.INTERPRET:
-      self.skipTest("TODO: fails in interpret mode.")
     in_shape, indexers, out_shape = case
     dtype = jnp.float32
     def body(x_ref, y_ref):
@@ -508,8 +506,6 @@ class IndexerOpsTest(PallasBaseTest):
 
   @parameterized.product(case=_INDEXING_TEST_CASES)
   def test_can_store_with_ref_at(self, case):
-    if self.INTERPRET:
-      self.skipTest("TODO: fails in interpret mode.")
     in_shape, indexers, val_shape = case
     dtype = jnp.float32
     def body(x_ref, y_ref):
@@ -547,8 +543,6 @@ class IndexerOpsTest(PallasBaseTest):
   def test_strided_load_and_store(
       self, slice_type, ref_shape, indices, strides
   ):
-    if self.INTERPRET:
-      self.skipTest("TODO: fails in interpret mode.")
     ref_shape = (*ref_shape, 128)
     indices = (*indices, 0)
     strides = (*strides, 1)

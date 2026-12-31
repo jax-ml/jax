@@ -24,7 +24,6 @@ from jax._src.lib.mlir import ir
 import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import constraints as cs
 from jax.experimental.mosaic.gpu import fragmented_array as fa
-from jax.experimental.mosaic.gpu import launch_context as lc
 from jax.experimental.mosaic.gpu import tcgen05
 
 config.parse_flags_with_absl()
@@ -143,6 +142,17 @@ class ConstraintSystemTest(parameterized.TestCase):
 
   def test_not_of_type_constraint_is_unknown_for_unreduced_expression(self):
     self.assertIsNone(cs.NotOfType(V(0), mgpu.WGSplatFragLayout).holds())
+
+  @parameterized.named_parameters(
+      ("smem", cs.SMEMTransforms((2, 2), None)),
+      ("tmem", cs.TMEMLayout(tcgen05.tmem_default_layout(packing=1))),
+  )
+  def test_not_of_type_constraint_raises_for_non_register_constants(
+      self, constant
+  ):
+    constraint = cs.NotOfType(constant, mgpu.WGSplatFragLayout)
+    with self.assertRaisesRegex(ValueError, "only be applied to registers"):
+      constraint.holds()
 
   def test_reduce_constraint_system_removes_tautological_constraints_and_constraints(
       self,
@@ -381,6 +391,14 @@ class ConstraintSystemTest(parameterized.TestCase):
     eq = cs.Reshape(layout, source_shape, target_shape)
     self.assertEqual(cs.reduce_expression(eq, {}), layout)
 
+  @parameterized.parameters(((128,), (2, 64)), ((2, 64), (128,)))
+  def test_reduce_reshape_of_rank_1_tiled_layout_with_compatible_shape_is_identity(
+      self, source_shape, target_shape
+  ):
+    layout = RL(mgpu.WGMMA_ROW_LAYOUT)
+    eq = cs.Reshape(layout, source_shape, target_shape)
+    self.assertEqual(cs.reduce_expression(eq, {}), layout)
+
   def test_reduce_strict_relayout_produces_equals_constraint(self):
     layout = RL(mgpu.WGStridedFragLayout((128, 128), vec_size=1))
     relayout = cs.Relayout(layout, V(0), 32, strict=True)
@@ -516,7 +534,7 @@ class ConstraintSystemTest(parameterized.TestCase):
   def test_tiled_contiguous_smem_is_transferable_holds_unoptimized(self, layout):
     holds = not isinstance(layout, (mgpu.WGStridedFragLayout, mgpu.WGSplatFragLayout))
     reg_layout = cs.RegisterLayout(layout)
-    smem_layout = cs.SMEMTransforms(lc.TileTransform((64, 64)), None)
+    smem_layout = cs.SMEMTransforms((64, 64), None)
     strides = (128, 1)
     reg_to_smem = cs.IsTransferableSmemRegisters(
         reg_layout, smem_layout, (128, 128), strides, bitwidth=32,
@@ -540,7 +558,7 @@ class ConstraintSystemTest(parameterized.TestCase):
   )
   def test_tiled_non_contiguous_smem_is_transferable_holds_unoptimized(self, layout, holds):
     reg_layout = cs.RegisterLayout(layout)
-    smem_layout = cs.SMEMTransforms(lc.TileTransform((64, 64)), None)
+    smem_layout = cs.SMEMTransforms((64, 64), None)
     strides = (1, 128)
     reg_to_smem = cs.IsTransferableSmemRegisters(
         reg_layout, smem_layout, (128, 128), strides, bitwidth=32,
@@ -568,7 +586,7 @@ class ConstraintSystemTest(parameterized.TestCase):
   )
   def test_untiled_contiguous_smem_is_transferable_holds_optimized(self, layout, holds):
     reg_layout = cs.RegisterLayout(layout)
-    smem_layout = cs.SMEMTransforms(None, None)
+    smem_layout = cs.SMEMTransforms((), None)
     strides = (128, 1)
     reg_to_smem = cs.IsTransferableSmemRegisters(
         reg_layout, smem_layout, (128, 128), strides, bitwidth=32,
@@ -583,7 +601,7 @@ class ConstraintSystemTest(parameterized.TestCase):
 
   def test_untiled_swizzled_smem_is_not_transferable_for_strided_layout(self):
     reg_layout = cs.RegisterLayout(mgpu.WGStridedFragLayout((128, 128), vec_size=4))
-    smem_layout = cs.SMEMTransforms(None, swizzle=128)
+    smem_layout = cs.SMEMTransforms((), swizzle=128)
     strides = (128, 1)
     # Testing unoptimized transfers, but constraints don't hold regardless.
     reg_to_smem = cs.IsTransferableSmemRegisters(
@@ -598,7 +616,7 @@ class ConstraintSystemTest(parameterized.TestCase):
     self.assertFalse(smem_to_reg.holds())
 
   @parameterized.parameters(
-      (None, (), None),
+      ((), (), ()),
       ((2, 3), (1, 0), (3, 2)),
       ((3,), (0,), (3,)),
       ((2, 4, 8), (1, 0, 2), (4, 2, 8)),
@@ -610,10 +628,8 @@ class ConstraintSystemTest(parameterized.TestCase):
   )
   def test_transpose_expression(self, tiling, permutation, expected):
     swizzle = 32
-    transform = None if tiling is None else lc.TileTransform(tiling)
-    expected_transform = None if expected is None else lc.TileTransform(expected)
-    expr = cs.Transpose(cs.SMEMTransforms(transform, swizzle), permutation)
-    self.assertEqual(cs.reduce_expression(expr, {}), cs.SMEMTransforms(expected_transform, swizzle))
+    expr = cs.Transpose(cs.SMEMTransforms(tiling, swizzle), permutation)
+    self.assertEqual(cs.reduce_expression(expr, {}), cs.SMEMTransforms(expected, swizzle))
 
   @parameterized.parameters(
       ((2, 32), (1, 0, 2)),
@@ -625,15 +641,15 @@ class ConstraintSystemTest(parameterized.TestCase):
   def test_reduce_transpose_of_untiled_and_tiled_dimensions_is_unsatisfiable(
       self, tiling, permutation
   ):
-    expr = cs.Transpose(cs.SMEMTransforms(lc.TileTransform(tiling), None), permutation)
+    expr = cs.Transpose(cs.SMEMTransforms(tiling, None), permutation)
     self.assertIsInstance(cs.reduce_expression(expr, {}), cs.Unsatisfiable)
 
   def test_divides_constraint_are_satisfied_by_empty_tiling(self):
-    self.assertTrue(cs.Divides(cs.SMEMTransforms(None, None), (1, 2)).holds())
+    self.assertTrue(cs.Divides(cs.SMEMTransforms((), None), (1, 2)).holds())
 
   def test_divides_constraints_are_satisfied_by_divisor_tiling(self):
     with self.subTest("SMEMTransforms"):
-      tiling = cs.SMEMTransforms(lc.TileTransform((2, 2)), None)
+      tiling = cs.SMEMTransforms((2, 2), None)
       self.assertTrue(cs.Divides(tiling, (4, 6)).holds())
     with self.subTest("RegisterLayout"):
       tiling = cs.RegisterLayout(fa.WGMMA_LAYOUT)
@@ -645,7 +661,7 @@ class ConstraintSystemTest(parameterized.TestCase):
 
   def test_divides_constraints_are_not_satisfied_by_non_divisor_tiling(self):
     with self.subTest("SMEMTransforms"):
-      tiling = cs.SMEMTransforms(lc.TileTransform((2, 2)), None)
+      tiling = cs.SMEMTransforms((2, 2), None)
       self.assertFalse(cs.Divides(tiling, (4, 3)).holds())
     with self.subTest("RegisterLayout"):
       tiling = cs.RegisterLayout(fa.WGMMA_LAYOUT)
@@ -903,17 +919,16 @@ class ConstraintSystemTest(parameterized.TestCase):
     )
 
   @parameterized.parameters(
-      (cs.SMEMTransforms(lc.TileTransform((2, 8)), None), 4, True),
-      (cs.SMEMTransforms(lc.TileTransform((2, 8)), None), 3, False),
-      (cs.SMEMTransforms(lc.TileTransform(()), None), 4, True),
-      (cs.SMEMTransforms(None, None), 4, True),
+      (cs.SMEMTransforms((2, 8), None), 4, True),
+      (cs.SMEMTransforms((2, 8), None), 3, False),
+      (cs.SMEMTransforms((), None), 4, True),
   )
   def test_minor_dim_divisible_by_constraint_holds(self, tiling, divisor, expected):
     self.assertEqual(cs.MinorDimDivisibleBy(tiling, divisor).holds(), expected)
 
   def test_reduce_minor_dim_divisible_by_divisor_holds(self):
     v0 = V(0)
-    tiling = cs.SMEMTransforms(lc.TileTransform((2, 8)), None)
+    tiling = cs.SMEMTransforms((2, 8), None)
     system = cs.ConstraintSystem(
         assignments={v0: tiling},
         constraints=[cs.MinorDimDivisibleBy(v0, 4)],
@@ -923,7 +938,7 @@ class ConstraintSystemTest(parameterized.TestCase):
 
   def test_reduce_minor_dim_divisible_by_nondivisible_divisor_returns_unsat(self):
     v0 = V(0)
-    tiling = cs.SMEMTransforms(lc.TileTransform((2, 8)), None)
+    tiling = cs.SMEMTransforms((2, 8), None)
     system = cs.ConstraintSystem(
         assignments={v0: tiling},
         constraints=[cs.MinorDimDivisibleBy(v0, 3)],
@@ -948,7 +963,7 @@ class ConstraintSystemTest(parameterized.TestCase):
   )
   def test_reduce_collapse_shape_is_unsatisfiable_(self, tiling, shape, reassociation):
     expr = cs.CollapseShape(
-        cs.SMEMTransforms(lc.TileTransform(tiling), None), shape, reassociation
+        cs.SMEMTransforms(tiling, None), shape, reassociation
     )
     self.assertIsInstance(cs.reduce_expression(expr, assignments={}), cs.Unsatisfiable)
 
@@ -962,10 +977,10 @@ class ConstraintSystemTest(parameterized.TestCase):
   ):
     swizzle = 32
     expr = cs.CollapseShape(
-        cs.SMEMTransforms(lc.TileTransform(tiling), swizzle), shape, reassociation
+        cs.SMEMTransforms(tiling, swizzle), shape, reassociation
     )
     self.assertEqual(cs.reduce_expression(expr, assignments={}),
-                     cs.SMEMTransforms(lc.TileTransform(reassociated_tiling), swizzle))
+                     cs.SMEMTransforms(reassociated_tiling, swizzle))
 
   @parameterized.parameters(
       ((128, 128), (1, 128), fa.WGMMA_TRANSPOSED_LAYOUT, True),
@@ -976,7 +991,7 @@ class ConstraintSystemTest(parameterized.TestCase):
   def test_is_transferable_untiled_smem_registers_holds_for_2d_transposed_layout(
       self, shape, strides, reg_layout, expected_holds
   ):
-    tiling = None
+    tiling = ()
     swizzle = 128
     smem_layout = cs.SMEMTransforms(tiling, swizzle)
     reg_layout_const = cs.RegisterLayout(reg_layout)

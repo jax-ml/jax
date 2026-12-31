@@ -91,7 +91,9 @@ class WeakValueInterner {
     // released during equality checks and the map is mutated.
     bool operator()(Key a, Key b) const;
     bool operator()(Key a, KeyView b) const;
-    bool operator()(Key a, PointerKey b) const;
+    // PointerKey compares raw PyObject* pointers and cannot release the lock;
+    // avoid copying Key so ~Key() cannot trigger Py_DECREF under the lock.
+    bool operator()(const Key& a, PointerKey b) const;
   };
 
   struct KeyHash {

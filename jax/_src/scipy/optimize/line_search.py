@@ -222,9 +222,10 @@ def _zoom(restricted_func_and_grad, wolfe_one: ConditionFn, wolfe_two: Condition
     state = state._replace(failed= state.failed | (state.j >= 30))
     return state
 
-  state = lax.while_loop(lambda state: (~state.done) & (~pass_through) & (~state.failed),
-                         body,
-                         state)
+  state = lax.while_loop(
+      lambda state: jnp.logical_not(state.done) & (~pass_through) & jnp.logical_not(state.failed),
+      body,
+      state)
 
   return state
 

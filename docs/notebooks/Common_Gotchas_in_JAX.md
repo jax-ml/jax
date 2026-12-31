@@ -733,6 +733,9 @@ x.dtype # --> dtype('float64')
 ### Caveats
 ⚠️ XLA doesn't support 64-bit convolutions on all backends!
 
+⚠️ On TPU, XLA emulates float64 via pairs of float32 values, which results in rounding and
+overflow semantics that differ from other platforms. See {ref}`tpu-float64` for details.
+
 +++ {"id": "WAHjmL0E2XwO"}
 
 ## 🔪 Miscellaneous divergences from NumPy

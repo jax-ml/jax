@@ -12,9 +12,9 @@ on:
       - main
 permissions: {}
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   # Don't cancel in-progress jobs for main/release branches.
-  cancel-in-progress: ${{ !contains(github.ref, 'release/') && github.ref != 'main' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') && github.ref != 'refs/heads/main' }}
 
 env:
   UV_DEFAULT_INDEX: "https://us-python.pkg.dev/ml-oss-artifacts-published/pypi-mirror/simple"
@@ -35,7 +35,7 @@ jobs:
       JAXCI_PYTHON: "python3.12"
       JAXCI_ENABLE_X64: 0
       JAX_NUM_GENERATED_CASES: 5
-      NUMPY_VERSION: "2.2.0"
+      NUMPY_VERSION: "2.3.0"
       SCIPY_VERSION: "1.15.0"
 
     steps:
@@ -47,7 +47,7 @@ jobs:
           $JAXCI_PYTHON -m uv pip install -r build/test-requirements.txt
 
           # Install NumPy and SciPy with the oldest supported versions
-          $JAXCI_PYTHON -m uv pip install numpy==${{ env.NUMPY_VERSION }} scipy==${{ env.SCIPY_VERSION }}
+          $JAXCI_PYTHON -m uv pip install "numpy==${NUMPY_VERSION}" "scipy==${SCIPY_VERSION}"
 
           # Install JAX using the changes in the PR
           $JAXCI_PYTHON -m uv pip install -e '.[minimum-jaxlib]'
@@ -59,6 +59,7 @@ jobs:
         run: ./ci/run_pytest_cpu.sh
       - name: Upload test artifacts
         if: always()
+        continue-on-error: true
         uses: ./.github/actions/upload-test-artifacts
         with:
           artifact-name: oldest-supported-numpy

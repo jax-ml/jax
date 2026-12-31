@@ -22,11 +22,11 @@ import math
 import jax
 from jax import lax
 from jax import numpy as jnp
+from jax import pallas as pl
 from jax import random
 from jax._src import test_util as jtu  # noqa: F401
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import profiler
-from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.pallas import mosaic_gpu as plgpu
 import numpy as np
 
 

@@ -54,7 +54,7 @@ from jax._src.tree_util import tree_map
 from jax._src.tree_util import tree_unflatten
 from jax._src.typing import Array
 from jax._src.util import (split_list, safe_map, safe_zip, unzip3,
-                           weakref_lru_cache, HashableWrapper, foreach)
+                           weakref_lru_cache, foreach)
 
 
 source_info_util.register_exclusion(__file__)
@@ -64,7 +64,7 @@ map, unsafe_map = safe_map, map
 zip, unsafe_zip = safe_zip, zip
 
 Bool = bool | Array
-Int = int | Array
+Int = int | np.int32 | Array
 ErrorCategory = type['JaxException']
 Payload = list[np.ndarray | Array]
 PyTreeDef = jtu.PyTreeDef
@@ -191,7 +191,7 @@ class BatchedError(JaxException):
 
 # Error Value
 
-_INACTIVE_CODE = -2
+_INACTIVE_CODE = np.int32(-2)
 
 @jtu.register_pytree_node_class
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -322,7 +322,7 @@ def assert_func(ctx: CheckifyContext, error: Error, pred: Bool,
   code = ctx.next_code()
   effect_type = new_error.get_effect_type()
   new_payload, new_metadata = tree_flatten(new_error)
-  return update_error(error, pred, code, {code: new_metadata}, new_payload, effect_type)
+  return update_error(error, pred, np.int32(code), {code: new_metadata}, new_payload, effect_type)
 
 def update_error(error, pred, code, metadata, payload, effect_type):
   err_of_type = error._pred.get(effect_type, False)
@@ -345,50 +345,16 @@ def _flatten_and_get_error_metadata_thunk(f, store, *invals):
   store.store((out_tree, set(error._pred.keys())))
   return out_vals
 
-@lu.transformation_with_aux2
-def _record_num_codes(f, store, *invals):
-  error, out, num_codes = f(*invals)
-  store.store(num_codes)
-  return error, out
-
 def default_checkify_rule(primitive: core.Primitive, ctx: CheckifyContext,
                           error: Error, enabled_errors, *invals: core.Value,
                           **params: Any) -> tuple[Error, Sequence[core.Value]]:
   """Default rule for primitives in `checkify` interpreter."""
-  if 'call_jaxpr' not in params:
-    # Default non-HOP case: just call primitive and don't update error.
-    return error, primitive.bind(*invals, **params)
-
-  # Code below handles call- and map-primitives, by recursively calling
-  # checkify_jaxpr.
-  err_vals, err_tree = jtu.tree_flatten(error)
-  num_error_vals = len(err_vals)
-  if 'donated_invars' in params:
-    params = dict(params, donated_invars=(*[False]*num_error_vals,
-                                          *params['donated_invars']))
-
-  # call_jaxpr handling
-  call_jaxpr = params.pop('call_jaxpr')
-  if isinstance(call_jaxpr, core.Jaxpr):  # jaxpr with attached consts
-    jaxpr, consts = call_jaxpr, call_jaxpr.consts
-  else:
-    jaxpr, consts = call_jaxpr, ()
-  consts_ = tuple(HashableWrapper(c) for c in consts)
-  start_code = ctx.current_code
-  partial_checkify = lu.hashable_partial(
-      lu.wrap_init(checkify_jaxpr_flat_hashable, debug_info=jaxpr.debug_info),
-      start_code, jaxpr, consts_, enabled_errors, err_tree)
-  partial_checkify, num_codes_thunk = _record_num_codes(partial_checkify)
-  partial_checkify, metadata = _flatten_and_get_error_metadata_thunk(
-      partial_checkify)
-
-  all_vals = primitive.bind(*err_vals, *invals, subfuns=(partial_checkify,),
-                            **params)
-
-  ctx.advance(num_codes_thunk())
-  out_tree, _ = metadata()
-  error, out_vals = tree_unflatten(out_tree, all_vals)
-  return error, out_vals
+  del ctx, enabled_errors
+  if 'call_jaxpr' in params:
+    raise NotImplementedError(
+        f"Checkify rule for '{primitive}' not implemented.")
+  # Default non-HOP case: just call primitive and don't update error.
+  return error, primitive.bind(*invals, **params)
 
 def checkify_jaxpr(ctx: CheckifyContext, jaxpr: core.Jaxpr, enabled_errors,
                    error: Error, *args) -> tuple[Error, list[core.Value]]:
@@ -404,8 +370,6 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
   err_vals, in_args = split_list(args, [err_tree.num_leaves])
   error = jtu.tree_unflatten(err_tree, err_vals)
 
-  last_used = core.last_used(jaxpr)
-
   def read_env(var: core.Atom):
     if isinstance(var, core.Literal):
       return var.val
@@ -418,7 +382,7 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
   foreach(write_env, jaxpr.invars, in_args)
 
   # interpreter loop
-  for eqn in jaxpr.eqns:
+  for eqn, dead in zip(jaxpr.eqns, core.dead_vars(jaxpr)):
     invals = map(read_env, eqn.invars)
     checkify_rule = error_checks.get(
         eqn.primitive, functools.partial(default_checkify_rule, eqn.primitive))
@@ -432,17 +396,9 @@ def checkify_jaxpr_flat(ctx: CheckifyContext, jaxpr: core.Jaxpr,
       foreach(write_env, eqn.outvars, outvals)
     else:
       write_env(eqn.outvars[0], outvals)
-    core.clean_up_dead_vars(eqn, env, last_used)
+    for v in dead: del env[v]
 
   return error, map(read_env, jaxpr.outvars)
-
-def checkify_jaxpr_flat_hashable(start_code: int, jaxpr: core.Jaxpr,
-                                 hashable_consts, enabled_errors,
-                                 err_tree: PyTreeDef, *args):
-  consts = tuple(c.x for c in hashable_consts)
-  sub_ctx = CheckifyContext(start_code)
-  error, out = checkify_jaxpr_flat(sub_ctx, jaxpr, consts, enabled_errors, err_tree, *args)
-  return error, out, sub_ctx.current_code - start_code
 
 @lu.transformation_with_aux2
 def flatten_fun_output(f, store, *args):
@@ -598,22 +554,25 @@ def check_nans(prim, ctx: CheckifyContext, error, enabled_errors, out):
 
 
 # All primitives which can generate a NaN.
-nan_primitives = [lax.acos_p, lax.acosh_p, lax.add_p, lax.asin_p, lax.asinh_p,
-                  lax.atan2_p, lax.atan_p, lax.atanh_p, lax.bessel_i0e_p,
-                  lax.bessel_i1e_p, lax.cbrt_p, lax.conv_general_dilated_p,
-                  lax.cos_p, lax.cosh_p, lax.cumlogsumexp_p, lax.cummax_p,
-                  lax.cummin_p, lax.cumprod_p, lax.cumsum_p, lax.digamma_p,
-                  lax.dot_general_p, lax.erf_inv_p, lax.erf_p, lax.erfc_p,
-                  lax.exp_p, lax.exp2_p, lax.expm1_p, lax.fft_p,
-                  lax.igamma_grad_a_p, lax.igamma_p, lax.igammac_p,
-                  lax.integer_pow_p, lax.lgamma_p, lax.linear_solve_p,
-                  lax.log1p_p, lax.log2_p, lax.log_p, lax.logistic_p,
-                  lax.mul_p, lax.pad_p, lax.pow_p, lax.psum_p,
-                  lax.reduce_p, lax.reduce_prod_p,
-                  lax.reduce_sum_p, lax.reduce_window_p,
-                  lax.reduce_window_sum_p, lax.regularized_incomplete_beta_p,
-                  lax.rem_p, lax.rng_uniform_p, lax.rsqrt_p, lax.sin_p,
-                  lax.sinh_p, lax.sqrt_p, lax.sub_p, lax.tan_p, lax.tanh_p]
+nan_primitives = [lax.acos_p, lax.acosh_p, lax.acospi_p, lax.add_p,
+                  lax.asin_p, lax.asinh_p, lax.asinpi_p, lax.atan2_p,
+                  lax.atan2pi_p, lax.atan_p, lax.atanh_p, lax.atanpi_p,
+                  lax.bessel_i0e_p, lax.bessel_i1e_p, lax.cbrt_p,
+                  lax.conv_general_dilated_p, lax.cos_p, lax.cosh_p,
+                  lax.cospi_p, lax.cumlogsumexp_p, lax.cummax_p, lax.cummin_p,
+                  lax.cumprod_p, lax.cumsum_p, lax.digamma_p, lax.dot_general_p,
+                  lax.erf_inv_p, lax.erf_p, lax.erfc_p, lax.exp_p, lax.exp2_p,
+                  lax.exp2m1_p, lax.expm1_p, lax.fft_p, lax.igamma_grad_a_p,
+                  lax.igamma_p, lax.igammac_p, lax.integer_pow_p, lax.lgamma_p,
+                  lax.linear_solve_p, lax.log1p_p, lax.log2_p, lax.log2p1_p,
+                  lax.log_p, lax.logistic_p, lax.mul_p, lax.pad_p, lax.pow_p,
+                  lax.psum_p,
+                  lax.reduce_p, lax.reduce_prod_p, lax.reduce_sum_p,
+                  lax.reduce_window_p, lax.reduce_window_sum_p,
+                  lax.regularized_incomplete_beta_p, lax.rem_p,
+                  lax.rng_uniform_p, lax.rsqrt_p, lax.sin_p, lax.sinh_p,
+                  lax.sinpi_p, lax.sqrt_p, lax.sub_p, lax.tan_p, lax.tanh_p,
+                  lax.tanpi_p]
 
 for _prim in nan_primitives:
   error_checks[_prim] = functools.partial(nan_error_check, _prim)
@@ -656,11 +615,13 @@ error_checks[lax.dynamic_update_slice_p] = dynamic_update_slice_error_check
 
 def gather_error_check(ctx: CheckifyContext, error, enabled_errors, operand,
                        start_indices, *, dimension_numbers, slice_sizes,
-                       unique_indices, indices_are_sorted, mode, fill_value):
+                       unique_indices, indices_are_sorted, mode, fill_value,
+                       out_sharding):
   out = lax.gather_p.bind(
       operand, start_indices, dimension_numbers=dimension_numbers,
       slice_sizes=slice_sizes, unique_indices=unique_indices,
-      indices_are_sorted=indices_are_sorted, mode=mode, fill_value=fill_value)
+      indices_are_sorted=indices_are_sorted, mode=mode, fill_value=fill_value,
+      out_sharding=out_sharding)
 
   if OOBError not in enabled_errors:
     return error, out
@@ -731,13 +692,14 @@ def scatter_oob(operand, indices, updates, dnums):
 def scatter_error_check(prim, ctx: CheckifyContext, error, enabled_errors,
                         operand, indices, updates, *, update_jaxpr,
                         update_consts, dimension_numbers,
-                        indices_are_sorted, unique_indices, mode):
+                        indices_are_sorted, unique_indices, mode,
+                        out_sharding=None):
   """Checks if indices are within bounds and update does not generate NaN."""
   out = prim.bind(
       operand, indices, updates, update_jaxpr=update_jaxpr,
       update_consts=update_consts, dimension_numbers=dimension_numbers,
       indices_are_sorted=indices_are_sorted, unique_indices=unique_indices,
-      mode=mode)
+      mode=mode, out_sharding=out_sharding)
 
   if OOBError not in enabled_errors:
     return error, out
@@ -1047,8 +1009,9 @@ def shard_map_error_check(
       raise ValueError(f'Unsupported aval type: {type(v)}')
     in_avals[i] = sharder(mesh, manual_axes, check_vma, new_in_specs[i], v)
 
+  manual_mesh = jshmap._as_manual_mesh(mesh, manual_axes)
   with (jshmap._extend_axis_env(mesh, manual_axes),
-        mesh_lib.use_abstract_mesh(jshmap._as_manual_mesh(mesh, manual_axes)),
+        mesh_lib.use_abstract_mesh(manual_mesh),
         config._check_vma(check_vma)):
     # jaxpr to checked_jaxpr
     checked_jaxpr, out_tree, _ = jaxpr_to_checkify_jaxpr(
@@ -1062,15 +1025,18 @@ def shard_map_error_check(
     errs = [lax.expand_dims(e, [0]) for e in errs]
     return *errs, *outs
 
-  with core.extend_axis_env_nd(mesh.shape.items()), config._check_vma(check_vma):
+  with (jshmap._extend_axis_env(mesh, manual_axes),
+        mesh_lib.use_abstract_mesh(manual_mesh),
+        config._check_vma(check_vma)):
     checked_jaxpr, _ = pe.trace_to_jaxpr(
         expand_errors_leading_dim,
         ft.flatten((tuple(checked_jaxpr.in_avals), {})),
         debug_info=checked_jaxpr.debug_info)
 
   # Update shard_map params to account for extra error values.
-  # Use fully sharded partitioning for out errors.
-  new_out_specs = (*([P(mesh.axis_names)] * num_out_error_vals), *out_specs)
+  # Partition out errors across the manual axes of this shard_map.
+  err_out_spec = P(core.order_wrt_mesh(mesh, manual_axes))
+  new_out_specs = (*([err_out_spec] * num_out_error_vals), *out_specs)
   new_params = dict(
       jaxpr=checked_jaxpr,
       in_specs=new_in_specs,
@@ -1160,21 +1126,16 @@ def custom_vjp_call_rule(ctx: CheckifyContext, in_err, enabled_errors, *in_vals,
   checkified_fun, fun_metadata = _flatten_and_get_error_metadata_thunk(
       checkified_fun)
 
+  fwd = custom_derivatives.lift_fwd(num_consts, fwd_jaxpr_thunk)
   def checkified_fwd(*args):
     # TODO(lenamartens, sharadmv): why not checkify here?
-    xs, zeros = args[::2], args[1::2]
-    xs, zeros = xs[num_errs:], zeros[num_errs:]
-    fwd_jaxpr, fwd_consts = fwd_jaxpr_thunk.call_wrapped(*zeros)
-    xs_without_consts = xs[num_consts:]
-    return core.eval_jaxpr(fwd_jaxpr, fwd_consts, *xs_without_consts)
+    return fwd.call_wrapped(*args[2 * num_errs:])  # drop the errs' (val, nz)s
 
   # TODO(necula): the fwd result_paths are not quite the same as fun_jaxpr
   checkified_fwd_wrapped = lu.wrap_init(checkified_fwd,
                                         debug_info=fwd_jaxpr_thunk.debug_info)
-  def bwd_with_errs(*args):
-    cts, logs = bwd.call_wrapped(*args)  # flat bwd returns a (cts, logs) pair
-    return (*(None,) * num_errs, *cts), logs
-  bwd_ = lu.wrap_init(bwd_with_errs, debug_info=bwd.debug_info)
+  bwd_ = custom_derivatives.prepend_input_cts(
+      bwd, (None,) * (num_errs + num_consts))
   checkified_fwd_wrapped, fwd_out_tree = flatten_fun_output(checkified_fwd_wrapped)
   all_outs = custom_derivatives.custom_vjp_call_p.bind(
       *err_vals, *in_vals, out_trees=out_trees, symbolic_zeros=symbolic_zeros,
@@ -1374,7 +1335,7 @@ def _check(pred, msg, debug, *fmt_args, **fmt_kwargs):
   new_payload, new_metadata = tree_flatten(new_error)
   effect_type = new_error.get_effect_type()
   error = Error({effect_type: jnp.logical_not(pred)},
-                {effect_type: 0},
+                {effect_type: np.int32(0)},
                 {0: new_metadata},
                 {effect_type: new_payload})
   _check_error(error, debug=debug)

@@ -29,6 +29,8 @@ import jax
 import jax.numpy as jnp
 from jax import dtypes
 from jax import lax
+from jax._src import config
+from jax._src import lax as lax_internal
 from jax._src import test_util as jtu
 from jax.test_util import check_grads
 
@@ -151,6 +153,10 @@ LAX_GRAD_OPS = [
                    dtypes=grad_inexact_dtypes),
     grad_test_spec(lax.mul, nargs=2, order=2, rng_factory=jtu.rand_default,
                    dtypes=grad_inexact_dtypes),
+    grad_test_spec(lax.fma, nargs=3, order=2, rng_factory=jtu.rand_default,
+                   dtypes=grad_float_dtypes),
+    grad_test_spec(lax.fmuladd, nargs=3, order=2, rng_factory=jtu.rand_default,
+                   dtypes=grad_float_dtypes),
     grad_test_spec(lax.div, nargs=2, order=1, rng_factory=jtu.rand_not_small,
                    dtypes=grad_inexact_dtypes),
 
@@ -172,6 +178,28 @@ LAX_GRAD_OPS = [
                    dtypes=grad_float_dtypes),
     grad_test_spec(lax.sign, nargs=1, order=2, rng_factory=jtu.rand_default,
                    dtypes=grad_complex_dtypes),
+    grad_test_spec(lax.sinpi, nargs=1, order=2, rng_factory=jtu.rand_default,
+                   dtypes=grad_float_dtypes, tol={np.float32: 5e-1}),
+    grad_test_spec(lax.cospi, nargs=1, order=2, rng_factory=jtu.rand_default,
+                   dtypes=grad_float_dtypes, tol={np.float32: 5e-1}),
+    grad_test_spec(lax.tanpi, nargs=1, order=2,
+                   rng_factory=partial(jtu.rand_uniform, low=-0.4, high=0.4),
+                   dtypes=grad_float_dtypes, tol=2e-3),
+    grad_test_spec(lax.asinpi, nargs=1, order=2,
+                   rng_factory=partial(jtu.rand_uniform, low=-1.3, high=1.3),
+                   dtypes=grad_float_dtypes, tol=1e-3),
+    grad_test_spec(lax.acospi, nargs=1, order=2,
+                   rng_factory=partial(jtu.rand_uniform, low=-1.3, high=1.3),
+                   dtypes=grad_float_dtypes, tol=2e-2),
+    grad_test_spec(lax.atanpi, nargs=1, order=2, rng_factory=jtu.rand_small,
+                   dtypes=grad_float_dtypes),
+    grad_test_spec(lax.atan2pi, nargs=2, order=2, rng_factory=jtu.rand_default,
+                   dtypes=grad_float_dtypes),
+    grad_test_spec(lax.exp2m1, nargs=1, order=2, rng_factory=jtu.rand_small,
+                   dtypes=grad_float_dtypes),
+    grad_test_spec(lax.log2p1, nargs=1, order=2,
+                   rng_factory=partial(jtu.rand_uniform, low=-0.8, high=4.0),
+                   dtypes=grad_float_dtypes),
 ]
 
 GradSpecialValuesTestSpec = collections.namedtuple(
@@ -191,6 +219,14 @@ LAX_GRAD_SPECIAL_VALUE_TESTS = [
     grad_special_values_test_spec(lax.atan, [0., 1000.]),
     grad_special_values_test_spec(lax.erf, [0., 10.]),
     grad_special_values_test_spec(lax.erfc, [0., 10.]),
+    grad_special_values_test_spec(lax.sinpi, [0., 1., 0.5, 0.25]),
+    grad_special_values_test_spec(lax.cospi, [0., 1., 0.5, 0.25]),
+    grad_special_values_test_spec(lax.tanpi, [0., 0.25]),
+    grad_special_values_test_spec(lax.asinpi, [0.]),
+    grad_special_values_test_spec(lax.acospi, [0.]),
+    grad_special_values_test_spec(lax.atanpi, [0., 1000.]),
+    grad_special_values_test_spec(lax.exp2m1, [0.]),
+    grad_special_values_test_spec(lax.log2p1, [0.]),
 ]
 
 
@@ -241,10 +277,12 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     for rec in LAX_GRAD_OPS
   ))
   def testOpGrad(self, op, rng_factory, shapes, dtype, order, tol):
+    if op is lax.fma and not jtu.stablehlo_version_at_least("1.24.0"):
+      raise SkipTest("fma requires StableHLO >= 1.24.0")
     rng = rng_factory(self.rng())
-    if jtu.test_device_matches(["cpu", "tpu"]):
+    if jtu.test_device_matches(["cpu", "gpu", "tpu"]):
       if op is lax.cosh and dtype == np.complex64:
-        tol = 4e-1  # 2nd-order gradients are noisy on CPU and TPU
+        tol = 4e-1  # 2nd-order gradients are noisy on CPU, GPU, and TPU
     if jtu.test_device_matches(["tpu"]):
       if op is lax.pow:
         raise SkipTest("pow grad imprecise on tpu")
@@ -489,6 +527,27 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     result, pullback = jax.vjp(dot_general, lhs, rhs)
     s = str(jax.make_jaxpr(pullback)(result))
     assert "Precision.HIGHEST" in s
+
+  @parameterized.parameters(
+      ((lax.Precision.DEFAULT, lax.Precision.HIGHEST),
+       (lax.Precision.HIGHEST, lax.Precision.DEFAULT)),
+      (lax.DotAlgorithm(jnp.bfloat16, np.float32, np.float32, 1, 3, 3),
+       lax.DotAlgorithm(np.float32, jnp.bfloat16, np.float32, 3, 1, 3)),
+  )
+  def testDotGeneralAsymmetricPrecisionTranspose(self, fwd, rev):
+    x = jax.ShapeDtypeStruct((2, 3), jnp.float32)
+    y = jax.ShapeDtypeStruct((3, 4), jnp.float32)
+    g = jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    dims = (((1,), (0,)), ((), ()))
+    def vjp_both(x, y, g):
+      _, pb = jax.vjp(
+          lambda a, b: lax.dot_general(a, b, dims, precision=fwd), x, y)
+      return pb(g)
+    jaxpr = jax.make_jaxpr(vjp_both)(x, y, g)
+    xv, yv, gv = jaxpr.jaxpr.invars
+    by_invars = {tuple(e.invars): e.params['precision']
+                 for e in jaxpr.eqns if e.primitive.name == 'dot_general'}
+    self.assertEqual(by_invars, {(xv, yv): fwd, (gv, yv): fwd, (gv, xv): rev})
 
   def testDotPreferredElementType(self):
     # https://github.com/jax-ml/jax/issues/10818
@@ -1066,6 +1125,22 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     x = rng(shape, dtype)
     check_grads(gather, (x,), 2, ["fwd", "rev"], 1e-2, 1e-2, 1.)
 
+  def testGatherGradTPURegression(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/39025
+    B, D, K = 256, 8, 128
+    xi = jax.numpy.arange(D)
+    gather = lambda x: x[:, xi, :]
+
+    rng = jtu.rand_default(self.rng())
+    x = rng((B, D, K), jax.numpy.float32)
+    g = rng((B, D, K), jax.numpy.float32)
+
+    _, back = jax.vjp(gather, x)
+    dx_eager = back(g)[0]
+
+    # This assertion will fail on TPU in eager mode if the bug is present
+    self.assertAllClose(dx_eager, g, atol=1e-3)
+
   def testGatherTransposeCotangentDtype(self):
     # cotangents can flow in a different (e.g. higher-precision) dtype than
     # the primal; the gather and dynamic_slice transposes must follow the
@@ -1225,6 +1300,22 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     x = rng(arg_shape, dtype)
     y = rng(update_shape, dtype)
     check_grads(scatter_min, (x, y), 2, ["fwd", "rev"], 1e-2, 1e-2)
+
+  @parameterized.parameters(
+      (lax.scatter_max, [2., 5.]), (lax.scatter_min, [0., 3.]))
+  def testScatterExtremalClipMode(self, scatter_op, updates):
+    # https://github.com/jax-ml/jax/issues/40626
+    dnums = lax.ScatterDimensionNumbers(
+        update_window_dims=(), inserted_window_dims=(0,),
+        scatter_dims_to_operand_dims=(0,))
+    idxs = np.array([[-3], [8]])  # clipped to [[0], [2]]
+    f = lambda x, y: scatter_op(x, idxs, y, dnums, mode="clip")
+    x = np.array([1., 3., 4.], np.float32)
+    y = np.array(updates, np.float32)
+    gx, gy = jax.grad(lambda x, y: f(x, y).sum(), argnums=(0, 1))(x, y)
+    self.assertAllClose(gx, np.array([0., 1., 0.], np.float32))
+    self.assertAllClose(gy, np.array([1., 1.], np.float32))
+    check_grads(f, (x, y), 2, ["fwd", "rev"], 1e-2, 1e-2)
 
   def testStopGradient(self):
     def f(x):
@@ -1444,6 +1535,25 @@ class LaxAutodiffTest(jtu.JaxTestCase):
         rtol=1e-3,
     )
 
+  def testPolynomialBroadcast(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42480
+    x = jnp.array([0.5], dtype=jnp.float32)
+    a0 = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+    jtu.check_grads(
+        lambda z: lax.polynomial(z, [a0, 2.0]),
+        (x,),
+        order=2,
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    jtu.check_grads(
+        lambda z, c0: lax.polynomial(z, [c0, 2.0]),
+        (x, a0),
+        order=2,
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
   @parameterized.named_parameters(
       dict(testcase_name="tanh", fn=lax.tanh, x=5.0,
            d1=lambda x: (1 - lax.tanh(x)) * (1 + lax.tanh(x)), d2=lambda t: -2 * t),
@@ -1453,6 +1563,12 @@ class LaxAutodiffTest(jtu.JaxTestCase):
            d1=lambda x: lax.rsqrt((1 - x) * (1 + x)), d2=lambda t: t),
       dict(testcase_name="acos", fn=lax.acos, x=0.9999,
            d1=lambda x: -lax.rsqrt((1 - x) * (1 + x)), d2=lambda t: -t),
+      dict(testcase_name="asinpi", fn=lax.asinpi, x=0.9999,
+           d1=lambda x: lax.rsqrt((1 - x) * (1 + x)) / np.pi,
+           d2=lambda t: t / np.pi),
+      dict(testcase_name="acospi", fn=lax.acospi, x=0.9999,
+           d1=lambda x: -lax.rsqrt((1 - x) * (1 + x)) / np.pi,
+           d2=lambda t: -t / np.pi),
       dict(testcase_name="acosh", fn=lax.acosh, x=1.0001,
            d1=lambda x: lax.rsqrt((x - 1) * (x + 1)), d2=None),
   )
@@ -1477,28 +1593,30 @@ class LaxAutodiffTest(jtu.JaxTestCase):
           rtol=1e-5,
       )
 
-  def testAcoshGradLargeValues(self):
+  @parameterized.parameters(lax.asinh, lax.acosh)
+  def testAsinhAcoshGradLargeValues(self, fn):
     # float16: x^2 overflows for x > ~256
     x16 = jnp.float16(300.0)
-    g16 = jax.grad(lax.acosh)(x16)
-    _, t16 = jax.jvp(lax.acosh, (x16,), (jnp.ones_like(x16),))
+    g16 = jax.grad(fn)(x16)
+    _, t16 = jax.jvp(fn, (x16,), (jnp.ones_like(x16),))
     self.assertAllClose(g16, np.float16(1.0 / 300.0), rtol=1e-2)
     self.assertAllClose(t16, np.float16(1.0 / 300.0), rtol=1e-2)
 
     # float32: x^2 overflows for x > ~1.84e19
     x32 = jnp.float32(1e25)
-    g32 = jax.grad(lax.acosh)(x32)
-    _, t32 = jax.jvp(lax.acosh, (x32,), (jnp.ones_like(x32),))
+    g32 = jax.grad(fn)(x32)
+    _, t32 = jax.jvp(fn, (x32,), (jnp.ones_like(x32),))
     self.assertAllClose(g32, jnp.float32(1e-25), rtol=1e-5)
     self.assertAllClose(t32, jnp.float32(1e-25), rtol=1e-5)
 
+  @parameterized.parameters(lax.asinh, lax.acosh)
   @jtu.skip_on_devices("tpu")
-  def testAcoshGradLargeValuesFloat64(self):
+  def testAsinhAcoshGradLargeValuesFloat64(self, fn):
     # float64: x^2 overflows for x > ~1.34e154
     with jax.enable_x64():
       x64 = jnp.float64(1e200)
-      g64 = jax.grad(lax.acosh)(x64)
-      _, t64 = jax.jvp(lax.acosh, (x64,), (jnp.ones_like(x64),))
+      g64 = jax.grad(fn)(x64)
+      _, t64 = jax.jvp(fn, (x64,), (jnp.ones_like(x64),))
       self.assertAllClose(g64, jnp.float64(1e-200), rtol=1e-5)
       self.assertAllClose(t64, jnp.float64(1e-200), rtol=1e-5)
 
@@ -1523,6 +1641,45 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     # 4. Second derivative
     d2 = jax.grad(jax.grad(lax.acosh))(jnp.float32(2.0))
     self.assertAllClose(d2, jnp.float32(-2.0 / 3.0 ** 1.5), rtol=1e-5)
+
+  def testAsinhDerivatives(self):
+    # 1. Near x = 0
+    self.assertAllClose(jax.grad(lax.asinh)(jnp.float32(0.0)), jnp.float32(1.0))
+    self.assertAllClose(jax.grad(lax.asinh)(jnp.float32(1e-10)), jnp.float32(1.0))
+
+    # 2. Large negative value
+    x32_neg = jnp.float32(-1e25)
+    self.assertAllClose(jax.grad(lax.asinh)(x32_neg), jnp.float32(1e-25), rtol=1e-5)
+
+    # 3. Large complex value (positive real part)
+    z_large = jnp.complex64(1e25 + 1e25j)
+    expected_large = 1.0 / complex(z_large)
+    _, t_large = jax.jvp(lax.asinh, (z_large,), (jnp.complex64(1.0),))
+    self.assertAllClose(t_large, expected_large, rtol=1e-5, check_dtypes=False)
+
+    # 4. Large complex value (negative real part)
+    z_neg = jnp.complex64(-1e25 + 1e25j)
+    expected_neg = -1.0 / complex(z_neg)
+    _, t_neg = jax.jvp(lax.asinh, (z_neg,), (jnp.complex64(1.0),))
+    self.assertAllClose(t_neg, expected_neg, rtol=1e-5, check_dtypes=False)
+
+    # 5. Second derivative
+    d2_zero = jax.grad(jax.grad(lax.asinh))(jnp.float32(0.0))
+    self.assertAllClose(d2_zero, jnp.float32(0.0), atol=1e-7)
+    d2_one = jax.grad(jax.grad(lax.asinh))(jnp.float32(1.0))
+    self.assertAllClose(d2_one, jnp.float32(-1.0 / 2.0 ** 1.5), rtol=1e-5)
+
+    # 6. Infinite values (real and complex)
+    for x_inf in [jnp.float32(jnp.inf), jnp.float32(-jnp.inf)]:
+      self.assertEqual(jax.grad(lax.asinh)(x_inf), jnp.float32(0.0))
+    for z_inf in [
+        jnp.complex64(complex(jnp.inf, 0.0)),
+        jnp.complex64(complex(-jnp.inf, 0.0)),
+        jnp.complex64(complex(0.0, jnp.inf)),
+        jnp.complex64(complex(jnp.inf, jnp.inf)),
+    ]:
+      _, t_inf = jax.jvp(lax.asinh, (z_inf,), (jnp.complex64(1.0),))
+      self.assertEqual(t_inf, jnp.complex64(0.0))
 
   @jtu.sample_product(dtype=grad_complex_dtypes)
   def testSignGradComplex(self, dtype):
@@ -1553,6 +1710,475 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     self.assertAllClose(jax.hessian(real_view)(zeros),
                         np.zeros((2, 2, 2), real_dtype))
 
+  def testDivDerivativesOpCountAndBroadcast(self):
+    x = jnp.array([[1.5], [-3.0], [4.5]], dtype=jnp.float32)
+    y = jnp.array([[2.0, -1.5, 3.0, -2.5]], dtype=jnp.float32)
+    dx = jnp.array([[0.5], [-0.25], [1.0]], dtype=jnp.float32)
+    dy = jnp.array([[-0.5, 0.75, -0.25, 1.0]], dtype=jnp.float32)
+
+    jaxpr_both = jax.make_jaxpr(
+        lambda a, b, da, db: jax.jvp(lax.div, (a, b), (da, db))
+    )(x, y, dx, dy)
+    self.assertEqual(
+        [e.primitive for e in jaxpr_both.eqns].count(lax.div_p), 2
+    )
+    self.assertNotIn(lax.integer_pow_p, [e.primitive for e in jaxpr_both.eqns])
+
+    jaxpr_rhs = jax.make_jaxpr(
+        lambda a, b, db: jax.jvp(lambda v: lax.div(a, v), (b,), (db,))
+    )(x, y, dy)
+    self.assertEqual(
+        [e.outvars[0].aval.shape for e in jaxpr_rhs.eqns if e.primitive is lax.div_p],
+        [(3, 4), y.shape],
+    )
+    self.assertNotIn(lax.integer_pow_p, [e.primitive for e in jaxpr_rhs.eqns])
+
+    grad_fn = jax.grad(lambda a, b: lax.div(a, b).sum(), argnums=(0, 1))
+    jaxpr_grad = jax.make_jaxpr(grad_fn)(x, y)
+    self.assertEqual([e.primitive for e in jaxpr_grad.eqns].count(lax.div_p), 2)
+
+    grad_rhs_fn = jax.grad(lambda a, b: lax.div(a, b).sum(), argnums=1)
+    jaxpr_grad_rhs = jax.make_jaxpr(grad_rhs_fn)(x, y)
+    self.assertEqual(
+        [e.outvars[0].aval.shape for e in jaxpr_grad_rhs.eqns if e.primitive is lax.div_p],
+        [(3, 4), y.shape],
+    )
+
+    check_grads(lax.div, (x, y), order=2, modes=["fwd", "rev"],
+                atol=1e-3, rtol=1e-3, eps=1e-2)
+    xc = x.astype(jnp.complex64) * (1.0 - 0.5j)
+    yc = y.astype(jnp.complex64) * (0.5 + 1.0j)
+    check_grads(lax.div, (xc, yc), order=2, modes=["fwd", "rev"],
+                atol=1e-3, rtol=1e-3, eps=1e-2)
+
+  def testDivDerivativesOverflowAndUnderflow(self):
+    # 1. Large |y| > sqrt(maxfloat): y^2 would overflow.
+    cases = [
+        (jnp.float16, 300.0),
+        (jnp.bfloat16, 1e20),
+        (jnp.float32, 1e20),
+    ]
+    for dtype, val in cases:
+      x = y = jnp.asarray(val, dtype=dtype)
+      inv_y = np.asarray(1.0 / float(val), dtype=dtype)
+      rtol = 2e-2 if dtype in (jnp.float16, jnp.bfloat16) else 1e-5
+
+      _, ty = jax.jvp(lax.div, (x, y), (jnp.zeros_like(x), jnp.ones_like(y)))
+      self.assertAllClose(ty, -inv_y, rtol=rtol, atol=0.0)
+
+      _, txy = jax.jvp(
+          lax.div, (x, y), (jnp.asarray(2.0, dtype=dtype), jnp.ones_like(y))
+      )
+      self.assertAllClose(txy, inv_y, rtol=rtol, atol=0.0)
+
+      gx, gy = jax.grad(lax.div, argnums=(0, 1))(x, y)
+      self.assertAllClose(gx, inv_y, rtol=rtol, atol=0.0)
+      self.assertAllClose(gy, -inv_y, rtol=rtol, atol=0.0)
+
+    # 2. Second derivative where y^3 would overflow in float16 (50^3 > 65504).
+    x16 = jnp.float16(1000.0)
+    y16 = jnp.float16(50.0)
+    d2_rev = jax.grad(jax.grad(lambda b: lax.div(x16, b)))(y16)
+    d2_fwd = jax.jvp(
+        lambda b: jax.jvp(lambda u: lax.div(x16, u), (b,), (jnp.float16(1.0),))[1],
+        (y16,),
+        (jnp.float16(1.0),),
+    )[1]
+    self.assertAllClose(d2_rev, np.float16(0.016), rtol=1e-2, atol=0.0)
+    self.assertAllClose(d2_fwd, np.float16(0.016), rtol=1e-2, atol=0.0)
+
+    # Regression test for https://github.com/jax-ml/jax/issues/37909:
+    # 2 * s0^-3 overflows float16 even though s0^-3 and the Hessian are finite.
+    def f_37909(x):
+      s0 = (x / jnp.atan2(x, x)) / 2.0
+      return jnp.float16(1.0) / s0
+
+    x_37909 = jnp.float16(-0.12)
+    expected_h = np.float16(-3.0 * math.pi / float(x_37909) ** 3)
+    self.assertAllClose(jax.hessian(f_37909)(x_37909), expected_h, rtol=1e-2)
+    self.assertAllClose(
+        jax.grad(jax.grad(f_37909))(x_37909), expected_h, rtol=1e-2
+    )
+    self.assertAllClose(
+        jax.jit(jax.hessian(f_37909))(x_37909), expected_h, rtol=1e-2
+    )
+
+    # 3. Complex large denominator where y^2 overflows.
+    zc = jnp.complex64(1e20 + 1e20j)
+    expected_tc = np.complex64(-1.0 / complex(1e20, 1e20))
+    _, tc = jax.jvp(lax.div, (zc, zc), (jnp.complex64(0.0), jnp.complex64(1.0)))
+    self.assertAllClose(tc, expected_tc, rtol=1e-5, atol=0.0)
+
+    # 4. Tiny |y| < sqrt(minnormal): y^2 underflows to 0, so y^-2 is inf.
+    tiny = jnp.float32(1e-25)
+    _, t_tiny = jax.jvp(lax.div, (tiny, tiny), (jnp.float32(0.0), tiny))
+    self.assertAllClose(t_tiny, jnp.float32(-1.0), rtol=1e-5, atol=0.0)
+    _, vjp_fn = jax.vjp(lax.div, tiny, tiny)
+    gx_tiny, gy_tiny = vjp_fn(tiny)
+    self.assertAllClose(gx_tiny, jnp.float32(1.0), rtol=1e-5, atol=0.0)
+    self.assertAllClose(gy_tiny, jnp.float32(-1.0), rtol=1e-5, atol=0.0)
+
+    # Zero numerator with tiny denominator must not produce 0 * inf = NaN.
+    z0 = jnp.float32(0.0)
+    _, t_zero = jax.jvp(lax.div, (z0, tiny), (z0, jnp.float32(1.0)))
+    self.assertEqual(t_zero, jnp.float32(0.0))
+    gx0, gy0 = jax.grad(lax.div, argnums=(0, 1))(z0, tiny)
+    self.assertAllClose(gx0, jnp.float32(1e25), rtol=1e-5, atol=0.0)
+    self.assertEqual(gy0, jnp.float32(0.0))
+
+    # 5. Infinite denominator.
+    y_inf = jnp.float32(jnp.inf)
+    _, t_inf = jax.jvp(
+        lax.div, (jnp.float32(1.0), y_inf), (jnp.float32(1.0), jnp.float32(1.0))
+    )
+    self.assertEqual(t_inf, jnp.float32(0.0))
+    gx_inf, gy_inf = jax.grad(lax.div, argnums=(0, 1))(jnp.float32(1.0), y_inf)
+    self.assertEqual(gx_inf, jnp.float32(0.0))
+    self.assertEqual(gy_inf, jnp.float32(0.0))
+
+  @jtu.skip_on_devices("tpu")
+  def testDivDerivativesOverflowAndUnderflowFloat64(self):
+    with jax.enable_x64():
+      x = y = jnp.float64(1e200)
+      _, ty = jax.jvp(lax.div, (x, y), (jnp.float64(0.0), jnp.float64(1.0)))
+      self.assertAllClose(ty, jnp.float64(-1e-200), rtol=1e-12, atol=0.0)
+      gx, gy = jax.grad(lax.div, argnums=(0, 1))(x, y)
+      self.assertAllClose(gx, jnp.float64(1e-200), rtol=1e-12, atol=0.0)
+      self.assertAllClose(gy, jnp.float64(-1e-200), rtol=1e-12, atol=0.0)
+
+      tiny = jnp.float64(1e-200)
+      _, gy0 = jax.grad(lax.div, argnums=(0, 1))(jnp.float64(0.0), tiny)
+      self.assertEqual(gy0, jnp.float64(0.0))
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], dtype=grad_float_dtypes)
+  def testReduceMinMaxGradientConventionTies1D(self, op, dtype):
+    x = jnp.array([1.0, 3.0, 3.0, 2.0], dtype=dtype)
+    if op is lax.reduce_min:
+      x = -x
+    t = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=dtype)
+
+    # Default ('distribute'): splits gradient equally among ties.
+    g_dist = jax.grad(lambda a: op(a, (0,)))(x)
+    self.assertAllClose(g_dist, jnp.array([0.0, 0.5, 0.5, 0.0], dtype=dtype))
+    val_dist, jvp_dist = jax.jvp(lambda a: op(a, (0,)), (x,), (t,))
+    self.assertAllClose(jvp_dist, jnp.array(25.0, dtype=dtype))
+    self.assertAllClose(
+        jax.grad(lambda a: op(a, (0,), gradient_convention='distribute'))(x), g_dist)
+
+    # 'first': gradient goes only to the first extremum.
+    f_first = lambda a: op(a, (0,), gradient_convention='first')
+    self.assertAllClose(jax.grad(f_first)(x), jnp.array([0.0, 1.0, 0.0, 0.0], dtype=dtype))
+    val_first, jvp_first = jax.jvp(f_first, (x,), (t,))
+    self.assertAllClose((val_first, jvp_first), (val_dist, jnp.array(20.0, dtype=dtype)))
+
+  @jtu.sample_product(
+      op=[lax.reduce_max, lax.reduce_min],
+      axes=[(), (0,), (1,), (2,), (0, 1), (1, 0), (0, 2), (1, 2), (0, 1, 2)],
+      dtype=grad_float_dtypes,
+  )
+  def testReduceMinMaxGradientConventionMultiAxis(self, op, axes, dtype):
+    shape = (2, 3, 4)
+    x = jnp.arange(math.prod(shape), dtype=dtype).reshape(shape)
+    f = lambda a: op(a, axes, gradient_convention='first')
+    tol = {np.float32: 1e-2, np.float64: 1e-4}
+    check_grads(f, (x,), order=2, modes=['fwd', 'rev'], atol=tol, rtol=tol,
+                eps=1e-2 if dtype == np.float32 else None)
+
+    # All-equal values: 'first' selects index 0 along every reduced axis.
+    x_eq = jnp.full(shape, 2.0, dtype=dtype)
+    idx = tuple(0 if i in axes else slice(None) for i in range(len(shape)))
+    expected_grad = np.zeros(shape, dtype=dtype)
+    expected_grad[idx] = 1.0
+    self.assertAllClose(jax.grad(lambda a: jnp.sum(f(a)))(x_eq), expected_grad)
+    self.assertAllClose(jax.jvp(f, (x_eq,), (x,))[1], x[idx])
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(1,), (0, 2)])
+  def testReduceMinMaxGradientConventionHigherOrder(self, op, axes):
+    x = jnp.array(
+        [[[1.0, 2.0, 2.0], [3.0, 3.0, 1.0]],
+         [[3.0, 1.0, 3.0], [2.0, 2.0, 2.0]]], dtype=np.float32)
+    f = lambda a: jnp.sum(op(a ** 2, axes, gradient_convention='first'))
+    expected = 2.0 * jax.grad(
+        lambda a: jnp.sum(op(a, axes, gradient_convention='first')))(x ** 2)
+    self.assertAllClose(jax.jvp(jax.grad(f), (x,), (jnp.ones_like(x),))[1], expected)
+    self.assertAllClose(jax.grad(lambda a: jnp.sum(jax.grad(f)(a)))(x), expected)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionEdgeCases(self, op):
+    f0 = lambda a: op(a, (0,), gradient_convention='first')
+
+    # vmap + jit + grad.
+    x = jnp.array([[1.0, 3.0, 3.0], [2.0, 2.0, 2.0]], dtype=np.float32)
+    if op is lax.reduce_min:
+      x = -x
+    expected = jnp.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    self.assertAllClose(jax.jit(jax.vmap(jax.grad(f0)))(x), expected)
+    self.assertAllClose(jax.jit(jax.grad(lambda a: jnp.sum(jax.vmap(f0)(a))))(x), expected)
+
+    # NaN: propagates NaN and routes gradient to the NaN element.
+    x_nan = jnp.array([1.0, jnp.nan, 3.0], dtype=np.float32)
+    val, g = jax.value_and_grad(f0)(x_nan)
+    self.assertTrue(np.isnan(val))
+    self.assertAllClose(g, jnp.array([0.0, 1.0, 0.0], dtype=np.float32))
+    self.assertAllClose(
+        jax.jvp(f0, (x_nan,), (jnp.array([10., 20., 30.], np.float32),))[1],
+        jnp.array(20.0, np.float32))
+
+    # Zero-sized reduced axis and zero-sized kept axis.
+    f1 = lambda a: op(a, (1,), gradient_convention='first')
+    for in_shape, out_shape in [((3, 0, 5), (3, 5)), ((0, 5), (0,))]:
+      xz = jnp.zeros(in_shape, dtype=np.float32)
+      val_z, jvp_z = jax.jvp(f1, (xz,), (jnp.ones_like(xz),))
+      self.assertEqual(val_z.shape, out_shape)
+      self.assertAllClose(jvp_z, jnp.zeros(out_shape, dtype=np.float32))
+      self.assertEqual(jax.grad(lambda a: jnp.sum(f1(a)))(xz).shape, in_shape)
+
+    # Weakly-typed inputs preserve weak_type on primal output.
+    xw = lax.broadcast(1.0, (4,))
+    self.assertTrue(xw.aval.weak_type)
+    val_w, jvp_w = jax.jvp(f0, (xw,), (jnp.ones_like(xw),))
+    self.assertTrue(val_w.aval.weak_type)
+    self.assertAllClose(jvp_w, 1.0)
+
+    # Complex inputs are not supported under autodiff with 'first'.
+    xc = jnp.array([1+2j, 3+1j], dtype=np.complex64)
+    with self.assertRaisesRegex(NotImplementedError, 'complex dtypes'):
+      jax.grad(lambda a: jnp.real(f0(a)))(xc)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(0, 1), (1, 0)])
+  def testReduceMinMaxGradientConventionMultiAxisRowMajorTies(self, op, axes):
+    # Ties at (0, 2) and (1, 0): row-major first is (0, 2) regardless of axes order.
+    x = jnp.array([[1.0, 2.0, 5.0], [5.0, 3.0, 5.0]], dtype=np.float32)
+    if op is lax.reduce_min:
+      x = -x
+    f = lambda a: op(a, axes, gradient_convention='first')
+    self.assertAllClose(jax.jit(f)(x), x[0, 2])
+    self.assertAllClose(
+        jax.grad(f)(x), jnp.array([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], np.float32))
+    t = jnp.arange(6, dtype=np.float32).reshape(2, 3)
+    self.assertAllClose(jax.jvp(f, (x,), (t,))[1], t[0, 2])
+
+  @jtu.sample_product(
+      op=[lax.reduce_max, lax.reduce_min],
+      dtype=float_dtypes,
+  )
+  def testReduceMinMaxGradientConventionInfAndLowPrecision(self, op, dtype):
+    val = -np.inf if op is lax.reduce_max else np.inf
+    x = jnp.array([val, val, val], dtype=dtype)
+    out, g = jax.value_and_grad(lambda a: op(a, (0,), gradient_convention='first'))(x)
+    self.assertEqual(out, np.asarray(val, dtype=dtype))
+    self.assertAllClose(g, jnp.array([1.0, 0.0, 0.0], dtype=dtype))
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min], axes=[(0, 1), (0, 2)])
+  def testReduceMinMaxGradientConventionSymbolicExport(self, op, axes):
+    b, c = jax.export.symbolic_shape('b, c')
+    f = jax.grad(lambda a: jnp.sum(op(a, axes, gradient_convention='first')))
+    exp = jax.export.export(jax.jit(f))(jax.ShapeDtypeStruct((b, c, 4), np.float32))
+    x = jnp.array(
+        [[[1.0, 3.0, 3.0, 2.0], [2.0, 2.0, 2.0, 2.0]],
+         [[3.0, 1.0, 2.0, 3.0], [2.0, 1.0, 2.0, 2.0]]], dtype=np.float32)
+    self.assertAllClose(exp.call(x), f(x))
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionExplicitSharding(self, op):
+    if jax.device_count() < 2:
+      self.skipTest('Requires at least 2 devices')
+    mesh = jtu.create_mesh(
+        (2,), ('x',), axis_types=(jax.sharding.AxisType.Explicit,))
+    P = jax.sharding.PartitionSpec
+    with jax.set_mesh(mesh):
+      x_base = jnp.array([[1.0, 3.0, 3.0, 2.0], [3.0, 2.0, 3.0, 2.0]], dtype=np.float32)
+      if op is lax.reduce_min:
+        x_base = -x_base
+      expected = jnp.array([[0.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+      # Sharded reduced axis (with default and explicit out_sharding) and sharded kept axis.
+      for in_s, out_s in [(P('x', None), None), (P('x', None), P('x')), (P(None, 'x'), None)]:
+        x = jax.device_put(x_base, in_s)
+        f = lambda a, out_s=out_s: jnp.sum(
+            op(a, (0,), out_sharding=out_s, gradient_convention='first'))
+        self.assertAllClose(jax.jit(jax.grad(f))(x), expected)
+      x = jax.device_put(x_base, P('x', None))
+      f_empty = lambda a: jnp.sum(
+          op(a, (), out_sharding=P(None, 'x'), gradient_convention='first'))
+      self.assertAllClose(jax.jit(jax.grad(f_empty))(x), jnp.ones_like(x))
+      # 2nd-order AD under explicit sharding.
+      sign = 1.0 if op is lax.reduce_max else -1.0
+      f2 = lambda a: jnp.sum(op(sign * a ** 2, (0,), gradient_convention='first'))
+      hvp = jax.jit(lambda a: jax.jvp(jax.grad(f2), (a,), (jnp.ones_like(a),))[1])(x)
+      self.assertAllClose(hvp, 2.0 * sign * expected)
+      # vmap(grad(...)) under explicit sharding preserves batch-dim sharding.
+      f_row = lambda a: op(a, (0,), gradient_convention='first')
+      expected_row = jnp.array([[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], np.float32)
+      self.assertAllClose(jax.jit(jax.vmap(jax.grad(f_row)))(x), expected_row)
+      # Unreduced and reduced sharding raise NotImplementedError under autodiff.
+      with self.assertRaisesRegex(NotImplementedError, 'unreduced or reduced'):
+        jax.jit(jax.grad(lambda a: jnp.sum(
+            op(a, (0,), out_sharding=P(unreduced={'x'}), gradient_convention='first'))))(x)
+      x_red = jax.device_put(x_base, P(reduced={'x'}))
+      with self.assertRaisesRegex(NotImplementedError, 'unreduced or reduced'):
+        jax.jit(jax.grad(lambda a: jnp.sum(
+            op(a, (0,), gradient_convention='first'))))(x_red)
+
+    # shard_map with check_vma=True (1D and multi-axis).
+    manual_mesh = jtu.create_mesh((2,), ('x',))
+    for axes in ((0,), (0, 1)):
+      x_sm = jax.device_put(
+          x_base, jax.sharding.NamedSharding(manual_mesh, P('x', None)))
+      sm_fn = jax.shard_map(
+          lambda a, axes=axes: jax.grad(
+              lambda b: jnp.sum(op(b, axes, gradient_convention='first')))(a),
+          mesh=manual_mesh, in_specs=P('x', None), out_specs=P('x', None),
+          check_vma=True)
+      self.assertEqual(jax.jit(sm_fn)(x_sm).shape, x_base.shape)
+
+  @jtu.sample_product(op=[lax.reduce_max, lax.reduce_min])
+  def testReduceMinMaxGradientConventionJaxprAndValidation(self, op):
+    x = jnp.array([1.0, 3.0, 3.0, 2.0], dtype=np.float32)
+    for kw in ({}, {'gradient_convention': 'distribute'}):
+      self.assertNotIn('gradient_convention',
+                       jax.make_jaxpr(lambda a: op(a, (0,), **kw))(x).eqns[0].params)
+    self.assertEqual(
+        jax.make_jaxpr(lambda a: op(a, (0,), gradient_convention='first'))(x)
+        .eqns[0].params['gradient_convention'], 'first')
+
+    prim_names = {
+        e.primitive.name
+        for e in jax.make_jaxpr(
+            jax.grad(lambda a: op(a, (0,), gradient_convention='first')))(x).eqns}
+    self.assertIn('scatter-add', prim_names)
+    self.assertNotIn('eq', prim_names)
+
+    error_cases = [
+        (lambda a: op(a, (0,), gradient_convention='invalid'), ValueError, 'Invalid gradient_convention'),
+        (jax.grad(lambda a: op(a, (0, 0), gradient_convention='first')), ValueError, 'duplicate value'),
+        (jax.grad(lambda a: op(a, (-1,), gradient_convention='first')), ValueError, 'out-of-bounds'),
+    ]
+    if op is lax.reduce_max:
+      error_cases.append((
+          jax.grad(lambda a: op(a, (0,), reduction_order='linear', gradient_convention='first')),
+          NotImplementedError, 'reduction_order'))
+    for fn, exc, msg in error_cases:
+      with self.assertRaisesRegex(exc, msg):
+        fn(x)
+
+  def test_fix_value_basic(self):
+    def f(x):
+      y = lax_internal.fix_value(jnp.sin(x))
+      return y * y + jnp.cos(y)
+
+    x = jnp.array([0.5, 1.0, -0.3], dtype=jnp.float32)
+    self.assertAllClose(f(x), jax.jit(f)(x))
+    self.assertAllClose(jax.vmap(f)(x), jax.jit(jax.vmap(f))(x))
+    tree = {'a': x, 'b': (x + 1.0,)}
+    self.assertAllClose(jax.jit(lax_internal.fix_value)(tree), tree)
+    check_grads(f, (x,), order=2, modes=['fwd', 'rev'])
+    check_grads(jax.jit(f), (x,), order=2, modes=['fwd', 'rev'])
+
+    # Flag off: reduce_max JVP should not emit fix_value.
+    with config.fix_reduce_chooser_jvp(False):
+      jaxpr = jax.make_jaxpr(jax.grad(jnp.max))(x)
+      self.assertNotIn(lax_internal.fix_value_p, [e.primitive for e in jaxpr.jaxpr.eqns])
+
+    # Zero-tangent fast path for reduce_max / reduce_min should not emit fix_value.
+    with config.fix_reduce_chooser_jvp(True):
+      jaxpr = jax.make_jaxpr(jax.grad(lambda x, y: jnp.max(x) + jnp.sum(y), argnums=1))(x, x)
+      self.assertNotIn(lax_internal.fix_value_p, [e.primitive for e in jaxpr.jaxpr.eqns])
+
+    # Partitioning (jax_partitioning=True) must preserve the optimization_barrier.
+    with config.jax_partitioning(True):
+      hlo_text = jax.jit(lax_internal.fix_value).lower(x).as_text()
+      self.assertIn('optimization_barrier', hlo_text)
+      self.assertIn('xla_fix_value', hlo_text)
+
+  @jtu.sample_product(use_remat3=[False, True])
+  def test_fix_value_prevents_remat(self, use_remat3):
+    with config.remat3(use_remat3):
+      @partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+      def f(x):
+        y = lax_internal.fix_value(jnp.sin(x) + 1.0)
+        return jnp.sum(y * y)
+
+      x = jnp.array([0.5, 1.0, -0.3], dtype=jnp.float32)
+      expected = jax.value_and_grad(lambda x: jnp.sum((jnp.sin(x) + 1.0) ** 2))(x)
+      self.assertAllClose(jax.jit(jax.value_and_grad(f))(x), expected)
+      if not use_remat3:
+        remat_eqns = [e for e in jax.make_jaxpr(jax.grad(f))(x).jaxpr.eqns
+                      if e.primitive.name == 'remat2']
+        self.assertLen(remat_eqns, 1)
+        self.assertGreaterEqual(len(remat_eqns[0].invars), 2)
+
+  @jtu.skip_on_devices("tpu")
+  def test_reduce_max_jvp_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43431
+    a = 0.9
+    rng = np.random.default_rng(1)
+    u = rng.standard_normal((300, 3))
+    qs = np.zeros((300, 4))
+    qs[:, 1:] = rng.uniform(1.5, 4.0, (300, 1)) * u / np.linalg.norm(u, axis=1)[:, None]
+    with jax.enable_x64(), config.fix_reduce_chooser_jvp(True):
+      qs = jnp.asarray(qs)
+      for op in (jnp.max, jnp.min):
+        def f(q, op=op):
+          d = q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - a * a
+          w = 2 * a * q[3]
+          return op(jnp.stack([d, w])) * jnp.sqrt(1 + jnp.square(w / d))
+        expected = jax.vmap(jax.jacfwd(f))(qs)
+        self.assertAllClose(jax.jit(jax.vmap(jax.grad(f)))(qs), expected, rtol=1e-10)
+        grad_f = jax.jit(jax.grad(f))
+        self.assertAllClose(jnp.stack([grad_f(q) for q in qs]), expected, rtol=1e-10)
+
+  @jtu.sample_product(use_remat3=[False, True])
+  def test_reduce_max_checkpoint_propagates_bool_mask(self, use_remat3):
+    with config.remat3(use_remat3), config.fix_reduce_chooser_jvp(True):
+      @partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+      def f(x):
+        return jnp.sum(jnp.max(jnp.sin(x) * jnp.cos(x) + x, axis=-1))
+
+      x = jnp.linspace(-1.0, 1.0, 24, dtype=jnp.float32).reshape(4, 6)
+      self.assertAllClose(jax.jit(jax.grad(f))(x), jax.jacfwd(f)(x), rtol=1e-5)
+      if not use_remat3:
+        remat_eqns = [e for e in jax.make_jaxpr(jax.grad(f))(x).jaxpr.eqns
+                      if e.primitive.name == 'remat2']
+        self.assertLen(remat_eqns, 1)
+        res_avals = [v.aval for v in remat_eqns[0].invars]
+        # Saved residuals: bool mask and input x (not float intermediate y).
+        self.assertLen([a for a in res_avals if a.shape == x.shape and a.dtype == np.bool_], 1)
+        self.assertLen([a for a in res_avals if a.shape == x.shape and a.dtype == np.float32], 1)
+
+  def test_reduce_max_bfloat16_grad_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43431
+    x = jax.random.normal(jax.random.key(0), (64, 128), jnp.bfloat16)
+    w = (jax.random.normal(jax.random.key(1), (128, 128)) / 11).astype(jnp.bfloat16)
+    f = lambda x: jax.nn.gelu(x @ w)
+    f_jit = jax.jit(f)
+    loss = lambda x: jnp.max(f(x), axis=-1).astype(jnp.float32).sum()
+    # Evaluate `f` under jit for the eager reference so intermediate bfloat16
+    # rounding in un-jitted `gelu` does not create 1-ULP differences that break
+    # row-max ties differently between eager and jitted execution.
+    loss_ref = lambda x: jnp.max(f_jit(x), axis=-1).astype(jnp.float32).sum()
+    with config.fix_reduce_chooser_jvp(True):
+      g_eager, g_jit = jax.grad(loss_ref)(x), jax.jit(jax.grad(loss))(x)
+    for g in (g_eager, g_jit):
+      self.assertEqual(int((g == 0).all(axis=1).sum()), 0)
+    self.assertAllClose(g_jit, g_eager, rtol=1e-2, atol=1e-2)
+
+  def test_reduce_max_masked_grad_under_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/41706
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(0), 4)
+    x = jax.random.normal(k1, (48, 6, 5), dtype=jnp.float32)
+    w = jax.random.normal(k2, (5, 8), dtype=jnp.float32)
+    b = jax.random.normal(k3, (8,), dtype=jnp.float32)
+    mask = jax.random.bernoulli(k4, 0.6, (48, 6, 1)).at[:, 0].set(True)
+
+    def f(b):
+      with jax.numpy_rank_promotion('allow'):
+        y = x @ w + 1.3862944 * b
+      return jnp.max(y, axis=1, where=mask, initial=-jnp.inf).sum()
+
+    expected = jnp.full((8,), 48 * 1.3862944, dtype=jnp.float32)
+    with config.fix_reduce_chooser_jvp(True):
+      for g in (jax.grad(f)(b), jax.jit(jax.grad(f))(b)):
+        self.assertAllClose(g, expected, rtol=1e-4)
 
 if __name__ == '__main__':
   absltest.main(testLoader=jtu.JaxTestLoader())

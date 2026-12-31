@@ -53,6 +53,7 @@ from jax._src import array
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
+from jax._src import flattree as ft
 from jax._src import state
 from jax._src import linear_util as lu
 from jax._src import test_util as jtu
@@ -873,6 +874,27 @@ class JitTest(jtu.BufferDonationTestCase):
 
     jit_fun(a)  # doesn't crash
 
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_vjp(self):
+    c, x, y = jnp.array(1.), jnp.array(2.), jnp.array(3.)
+    f = jit(lambda x, y: (x * x + y + c, y), donate_argnums=(0, 1))
+    (_, z), pullback = jax.vjp(f, x, y)
+    self.assertNotDeleted(x)
+    self.assertDeleted(y)
+    self.assertEqual(z, 3.)
+    self.assertAllClose(pullback((1., 1.)), (4., 2.))
+
+  @jtu.device_supports_buffer_donation()
+  def test_jit_donate_partial_eval(self):
+    f = jit(lambda t, x, y: (x + y, y, x * t), donate_argnums=(1, 2))
+    x, y = jnp.array(2.), jnp.array(3.)
+    def g(t):
+      _, z, xt = f(t, x, y)
+      return xt + z * t
+    transpose = jax.linear_transpose(g, 1.)
+    self.assertDeleted(y)
+    self.assertEqual(transpose(1.)[0], 5.)
+
   def test_jit_reference_dropping(self):
     x = jnp.ones(10)
     f = (lambda x: lambda: x)(x)  # reference to x in f's closure
@@ -1523,6 +1545,42 @@ class JitTest(jtu.BufferDonationTestCase):
       python_should_be_executing = False
       self.assertEqual(x, f(x))
 
+  def test_jit_static_argnums_not_shared_between_jit_instances(self):
+    # The C++ dispatch cache is shared between jit instances of the same
+    # function. Instances that differ in which arguments are static must not
+    # share entries, even when the dynamic avals and the static values match.
+    def f(a, b):
+      return a * 10 + b
+
+    x = jnp.float32(2.)
+    self.assertEqual(jit(f, static_argnums=0)(1, x), 12.)
+    self.assertEqual(jit(f, static_argnums=1)(x, 1), 21.)
+
+    def g(a, b):
+      return a * 10 + b
+
+    self.assertEqual(jit(g, static_argnames='a')(1, x), 12.)
+    self.assertEqual(jit(g, static_argnames='b')(x, 1), 21.)
+
+  @jtu.thread_unsafe_test()  # count_pjit_cpp_cache_miss is not thread-safe
+  def test_jit_options_not_shared_between_jit_instances(self):
+    def f(x, y):
+      return x + 1
+
+    x = jnp.arange(3.)
+    with jtu.count_pjit_cpp_cache_miss() as count:
+      jit(f)(x, x)
+      jit(f)(x, x)
+      self.assertEqual(count(), 1)
+      jit(f, keep_unused=True)(x, x)
+      self.assertEqual(count(), 2)
+      jit(f, donate_argnums=1)(x, jnp.arange(3.))
+      self.assertEqual(count(), 3)
+      jit(f, static_argnums=1)(x, 1)
+      self.assertEqual(count(), 4)
+      jit(f, static_argnames='y')(x, 1)
+      self.assertEqual(count(), 4)
+
   def test_caches_depend_on_axis_env(self):
     # https://github.com/jax-ml/jax/issues/9187
     f = lambda: lax.axis_size("i")
@@ -1555,6 +1613,23 @@ class JitTest(jtu.BufferDonationTestCase):
     for _ in range(3):
       _ = f(x)
     self.assertEqual(f._cache_size(), 1)
+
+  @jtu.sample_product(dtype=jtu.dtypes.numeric)
+  def test_jit_non_native_byte_order(self, dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/42712
+    native = np.array([1, 3], dtype=dtype)
+    swapped = native.astype(native.dtype.newbyteorder('S'))
+
+    f_cold = jit(lambda x: x)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_cold(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
+
+    f_warm = jit(lambda x: x)
+    _ = f_warm(native)
+    with self.assertRaisesRegex(TypeError, "Error interpreting argument") as cm:
+      f_warm(swapped)
+    self.assertIn("is not a valid JAX array type", str(cm.exception.__cause__))
 
   def test_jit_nan_times_zero(self):
     # https://github.com/jax-ml/jax/issues/4780
@@ -1600,6 +1675,71 @@ class JitTest(jtu.BufferDonationTestCase):
 
     with self.subTest("jit closure"):
       self.assertEqual(jax.jit(lambda: jnp.sum(mask))(), N)
+
+  def test_jit_large_fusion_intrinsic_lowering(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43054:
+    # XLA:CPU LowerXlaIntrinsicLibPass previously ran greedy region
+    # simplification on fusions with many control-flow blocks, causing
+    # compilation hangs on large modules with math intrinsics.
+    n = 64
+    perm = [(i * 7) % n for i in range(n)]
+
+    @jit
+    def f(x):
+      y = jnp.exp(x)
+      parts = [y[p : p + 1] for p in perm]
+      z = jnp.concatenate(parts, axis=0)
+      return lax.while_loop(
+          lambda state: state[0] < 3,
+          lambda state: (
+              state[0] + 1,
+              lax.cond(
+                  state[0] % 2 == 0,
+                  lambda v: jnp.log1p(jnp.exp(v)),
+                  lambda v: jnp.exp(jnp.log1p(v)),
+                  state[1],
+              ),
+          ),
+          (jnp.int32(0), z),
+      )[1]
+
+    x = jnp.linspace(-0.5, 0.5, n)
+    out = f(x)
+
+    expected = np.exp(np.asarray(x))[perm]
+    for step in range(3):
+      if step % 2 == 0:
+        expected = np.log1p(np.exp(expected))
+      else:
+        expected = np.exp(np.log1p(expected))
+    tol = {np.float32: 1e-3, np.float64: 1e-6}
+    self.assertAllClose(out, expected, rtol=tol, atol=tol)
+
+  def test_execution_options_custom_options(self):
+    traces = 0
+
+    @jax.jit
+    def f(x):
+      nonlocal traces
+      traces += 1
+      return x + 1
+
+    compiled = f.lower(1).compile()
+    self.assertEqual(f(1), 2)
+    with jax.execution_options(custom_options={"scale": 2.5, "count": 7,
+                                               "mode": "fast", "flag": True,
+                                               "ids": [1, 2, 3]}):
+      self.assertEqual(f(1), 2)
+      self.assertEqual(compiled(1), 2)
+      with jax.execution_options(custom_options={"count": 8}):
+        self.assertEqual(f(1), 2)
+        self.assertEqual(compiled(1), 2)
+    self.assertEqual(f(1), 2)
+    self.assertEqual(traces, 1)
+
+    with self.assertRaisesRegex(TypeError, "Unsupported custom option"):
+      with jax.execution_options(custom_options={"bad": object()}):
+        f(1)
 
 
 class APITest(jtu.JaxTestCase):
@@ -1663,6 +1803,49 @@ class APITest(jtu.JaxTestCase):
     assert api.value_and_grad(f)(1.0, 1.0, 1.0, flag=True) == (y, 1.0)
     assert api.value_and_grad(f, argnums=1)(1.0, 1.0, 1.0, flag=True) == (y, 2.0)
     assert api.value_and_grad(f, argnums=(2, 0))(1.0, 1.0, 1.0, flag=True) == (y, (3.0, 1.0))
+
+  @parameterized.named_parameters(
+      ("grad", lambda f, argnums: api.grad(f, argnums=argnums)),
+      ("value_and_grad",
+       lambda f, argnums: api.value_and_grad(f, argnums=argnums)),
+      ("fwd_and_bwd",
+       lambda f, argnums: api.fwd_and_bwd(f, argnums=argnums)[0]),
+      ("jacfwd", lambda f, argnums: api.jacfwd(f, argnums=argnums)),
+      ("jacrev", lambda f, argnums: api.jacrev(f, argnums=argnums)),
+      ("hessian", lambda f, argnums: api.hessian(f, argnums=argnums)),
+  )
+  def test_duplicate_argnums_error(self, transform):
+    # https://github.com/jax-ml/jax/issues/42952
+    def f(x, y):
+      if x is None or y is None:
+        raise AssertionError("f should not be called with a None argument.")
+      return 2.0 * x + y
+
+    x = jnp.array(4.0)
+    y = jnp.array(1.0)
+    msg = "must not contain duplicates"
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (0, 0))(x, y)
+    # Negative indices that alias a non-negative index are also duplicates.
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (1, -1))(x, y)
+    with self.assertRaisesRegex(ValueError, msg):
+      transform(f, (-2, 0))(x, y)
+    # Unique argnums (in any order) still work.
+    transform(f, (1, 0))(x, y)
+    transform(f, (-1, 0))(x, y)
+
+  def test_value_and_grad_duplicate_argnums_does_not_call_fun(self):
+    # https://github.com/jax-ml/jax/issues/42952
+    calls = []
+
+    def f(x):
+      calls.append(x)
+      return 2 * x
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      api.value_and_grad(f, argnums=(0, 0))(jnp.array(4.0))
+    self.assertEmpty(calls)
 
   @jtu.thread_unsafe_test()  # Concurrent cache eviction means we may retrace.
   def test_grad_of_jit(self):
@@ -2474,6 +2657,20 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(jac, jacfwd(lambda x: x**3)(3.))
     self.assertAllClose(aux, [9.], check_dtypes=False)
 
+  @parameterized.parameters(4, 0)
+  def test_jacfwd_and_hessian_with_new_ref(self, size):
+    # https://github.com/jax-ml/jax/issues/42821
+    def f(x):
+      r = jax.new_ref(x)
+      r[...] = r[...] ** 3
+      s = r[...].sum()
+      return jax.freeze(r), s
+    x = jnp.arange(float(size))
+    jac, aux = jit(jacfwd(f, has_aux=True))(x)
+    self.assertAllClose(jac, jnp.diag(3 * x ** 2))
+    self.assertAllClose(aux, (x ** 3).sum())
+    self.assertAllClose(hessian(lambda x: f(x)[1])(x), jnp.diag(6 * x))
+
   def test_jacrev_and_aux_basic(self):
     jac, aux = jacrev(lambda x: (x**3, [x**2]), has_aux=True)(3.)
     self.assertAllClose(jac, jacrev(lambda x: x**3)(3.))
@@ -2662,6 +2859,45 @@ class APITest(jtu.JaxTestCase):
     actual, = transpose(3.)
     expected = [3., 0.]
     self.assertEqual(actual, expected)
+
+  def test_linear_transpose_symbolic_zeros(self):
+    f32 = core.ShapedArray((), np.dtype('float32'))
+    zero = ad_internal.Zero(f32)
+    f = lambda x, y, z: (2. * x, 3. * x, zero)
+    one = np.float32(1.)
+
+    transpose = api._linear_transpose(f, f32, f32, zero, instantiate=False)
+    x_bar, y_bar, z_bar = transpose((one, zero, one))
+    self.assertAllClose(x_bar, 2 * one)
+    self.assertIsInstance(y_bar, ad_internal.Zero)
+    self.assertIsInstance(z_bar, ad_internal.Zero)
+    x_bar, y_bar, z_bar = transpose((zero, zero, zero))
+    self.assertIsInstance(x_bar, ad_internal.Zero)
+    self.assertIsInstance(y_bar, ad_internal.Zero)
+    self.assertIsInstance(z_bar, ad_internal.Zero)
+
+    x_bar, y_bar, z_bar = api.linear_transpose(f, f32, f32, zero)(
+        (one, zero, one))
+    self.assertAllClose(x_bar, 2 * one)
+    self.assertAllClose(y_bar, 0 * one)
+    self.assertIsInstance(z_bar, ad_internal.Zero)
+
+  def test_linear_transpose_custom_pytree_output(self):
+    @jax.tree_util.register_pytree_node_class
+    class CheckingNode:
+      def __init__(self, x):
+        self.x = jnp.asarray(x)
+
+      def tree_flatten(self):
+        return (self.x,), None
+
+      @classmethod
+      def tree_unflatten(cls, _, children):
+        return cls(*children)
+
+    transpose = api.linear_transpose(lambda x: CheckingNode(2. * x), 1.)
+    x_bar, = transpose(CheckingNode(3.))
+    self.assertAllClose(x_bar, 6., check_dtypes=False)
 
   @parameterized.product(jit=[False, True], dtype=[np.float32, np.complex64,
                                                 np.int32])
@@ -3282,6 +3518,19 @@ class APITest(jtu.JaxTestCase):
     self.assertArraysEqual(float0_array.transpose(),
                            np.zeros((4, 2), dtype=float0))
 
+  def test_float0_constant_lowering(self):
+    def return_float0():
+      return (
+          np.zeros((), dtype=float0),
+          np.zeros((2, 4), dtype=float0),
+          np.zeros((0, 4), dtype=float0),
+      )
+
+    hlo = jax.jit(return_float0).lower().as_text()
+    self.assertIn("stablehlo.constant dense<false> : tensor<i1>", hlo)
+    self.assertIn("stablehlo.constant dense<false> : tensor<2x4xi1>", hlo)
+    self.assertIn("stablehlo.constant dense<> : tensor<0x4xi1>", hlo)
+
   def test_float0_error(self):
     # float0 is incompatible with other dtypes
     float0_array = jax.grad(lambda x: x+0., allow_int=True)(1)
@@ -3348,9 +3597,7 @@ class APITest(jtu.JaxTestCase):
     self.assertIn("stablehlo.sine", stablehlo)
 
   def test_constants_not_in_lowering_jit(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
-    const_size = 100
+    const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
 
@@ -3374,9 +3621,7 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(g, jnp.cos(jnp.sin(1.)) * jnp.cos(1.), check_dtypes=False)
 
   def test_constants_not_in_lowering_scan(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
-    const_size = 100
+    const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
     def f():
@@ -3396,9 +3641,7 @@ class APITest(jtu.JaxTestCase):
           f"stablehlo.constant dense.*tensor<{const_size}x")
 
   def test_constants_not_in_lowering_cond(self):
-    if not config.use_simplified_jaxpr_constants.value:
-      self.skipTest("Works only with simplified Jaxpr consts")
-    const_size = 100
+    const_size = 500
     const = jax.random.uniform(jax.random.key(0), (const_size,),
                                dtype=np.float32)
 
@@ -4418,7 +4661,7 @@ class APITest(jtu.JaxTestCase):
     self.assertAllClose(fun([jnp.float32(10.)], jnp.float32(3.)),
                         jnp.float32(90.))
     consts2, traced2 = traced.with_consts_as_arg()
-    self.assertAllClose(traced2(consts2, jnp.float32(3.)), jnp.float32(18.))
+    self.assertAllClose(traced2(consts2, jnp.float32(3.)), [jnp.float32(18.)])
 
   def test_traced_with_consts_as_arg_cache_hit(self):
     f = lambda y: y ** 2 * jnp.float32(2.)
@@ -4800,12 +5043,69 @@ class APITest(jtu.JaxTestCase):
     # For xla_early and xla_late, we expect it not to be inlined by Jax.
     # For xla_early, we expect XLA to inline it early.
     self.assertNotIn("call(", get_hlo(jax.Inline.XLA_EARLY))
-    # For xla_late, we expect XLA to preserve the call on CPU/GPU, but it
-    # will be inlined/flattened on TPU during TPU compilation.
-    if jtu.device_under_test() == "tpu":
+    # For xla_late, we expect XLA to preserve the call on CPU, but it
+    # will be inlined/flattened on TPU and GPU.
+    if jtu.device_under_test() in ('tpu', 'gpu'):
       self.assertNotIn("call(", get_hlo(jax.Inline.XLA_LATE))
     else:
       self.assertIn("call(", get_hlo(jax.Inline.XLA_LATE))
+
+  def test_register_lowering_inline_mode(self):
+    prim = jax._src.core.Primitive("inline_mode_test")
+    prim.def_abstract_eval(lambda x: x)
+
+    def lowering(ctx, x):
+      return mlir.lower_fun(lambda v: v * 2, multiple_results=False)(ctx, x)
+
+    with self.assertRaisesRegex(ValueError, "JAX_EARLY is not supported"):
+      mlir.register_lowering(prim, lowering, inline=jax.Inline.JAX_EARLY)
+
+    def lower_and_compile(inline_mode):
+      mlir.register_lowering(prim, lowering, inline=inline_mode)
+      lowered = api.jit(lambda x: prim.bind(x) + 1.0).lower(1.0)
+      return lowered.as_text(), lowered.compile().as_text()
+
+    mlir_text, hlo_text = lower_and_compile(True)
+    self.assertNotIn("func.func private @inline_mode_test", mlir_text)
+    self.assertNotIn("call(", hlo_text)
+
+    mlir_text, _ = lower_and_compile(False)
+    self.assertIn("func.func private @inline_mode_test", mlir_text)
+    self.assertNotIn("inlineable", mlir_text)
+
+    mlir_text, hlo_text = lower_and_compile(jax.Inline.XLA_EARLY)
+    self.assertIn("func.func private @inline_mode_test", mlir_text)
+    self.assertIn('inlineable = "xla_early"', mlir_text)
+    self.assertNotIn("call(", hlo_text)
+
+    mlir_text, hlo_text = lower_and_compile(jax.Inline.XLA_LATE)
+    self.assertIn("func.func private @inline_mode_test", mlir_text)
+    self.assertIn('inlineable = "xla_late"', mlir_text)
+    if jtu.device_under_test() in ('tpu', 'gpu'):
+      self.assertNotIn("call(", hlo_text)
+    else:
+      self.assertIn("call(", hlo_text)
+
+    # A platform-specific rule's inline setting overrides the default rule's.
+    mlir.register_lowering(prim, lowering, inline=jax.Inline.XLA_EARLY)
+    mlir.register_lowering(
+        prim, lowering, platform=jtu.device_under_test(), inline=True
+    )
+    mlir_text = api.jit(lambda x: prim.bind(x) + 1.0).lower(1.0).as_text()
+    self.assertNotIn("func.func private @inline_mode_test", mlir_text)
+
+    # Conflicting inline modes across multi-platform export fall back to AUTO.
+    mlir.register_lowering(
+        prim, lowering, platform="cpu", inline=jax.Inline.XLA_EARLY
+    )
+    mlir.register_lowering(
+        prim, lowering, platform="cuda", inline=jax.Inline.XLA_LATE
+    )
+    exported_mlir = jax.export.export(
+        api.jit(lambda x: prim.bind(x) + 1.0), platforms=("cpu", "cuda")
+    )(1.0).mlir_module()
+    self.assertIn("func.func private @inline_mode_test", exported_mlir)
+    self.assertNotIn("inlineable", exported_mlir)
 
   # Repro for https://github.com/jax-ml/jax/issues/7229.
   def test_compute_with_large_transfer(self):
@@ -5433,6 +5733,56 @@ class APITest(jtu.JaxTestCase):
         run_state_reference(body)((jnp.ones(7), jnp.ones(7)))
     self.assertTrue(any("different input types" in msg for msg in cm.output))
 
+  @jtu.thread_unsafe_test()  # logging is not thread-safe
+  def test_cache_miss_explanations_explain_cache_misses_kwarg_debug_info(self):
+    # https://github.com/jax-ml/jax/issues/41455
+    from jax._src import flattree as ft
+
+    def f(x):
+      return jnp.sin(x)
+
+    x1 = jnp.ones(3, 'float32')
+    x2 = jnp.ones(7, 'float32')
+    dbg1 = api_util.debug_info("test", f, (x1,), {})
+    dbg2 = api_util.debug_info("test", f, (x2,), {})
+    pe.trace_to_jaxpr(f, ft.flatten_args(core.typeof(x1)), debug_info=dbg1,
+                      requires_low=True)
+    with config.explain_cache_misses(True):
+      with self.assertLogs(level="WARNING") as cm:
+        pe.trace_to_jaxpr(f, ft.flatten_args(core.typeof(x2)), debug_info=dbg2,
+                          requires_low=True)
+    self.assertTrue(any("at x, now f32[7] and before f32[3]" in msg
+                        for msg in cm.output))
+
+  @jtu.thread_unsafe_test()  # logging is not thread-safe
+  def test_cache_miss_explanations_unknown_arg_names(self):
+    from jax._src import flattree as ft
+
+    def f(x):
+      return jnp.sin(x)
+
+    x1 = jnp.ones(3, 'float32')
+    x2 = jnp.ones(7, 'float32')
+    dbg1 = api_util.debug_info("test", f, (x1,), {}).with_unknown_names()
+    dbg2 = api_util.debug_info("test", f, (x2,), {}).with_unknown_names()
+    pe.trace_to_jaxpr(f, ft.flatten_args(core.typeof(x1)), dbg1)
+    with config.explain_cache_misses(True):
+      with self.assertLogs(level="WARNING") as cm:
+        pe.trace_to_jaxpr(f, ft.flatten_args(core.typeof(x2)), dbg2)
+    self.assertTrue(any("at flat_arg[0], now f32[7] and before f32[3]" in msg
+                        for msg in cm.output))
+
+    dbg_empty = core.DebugInfo("test", "f", ("x", ""), None)
+    diff = pe.diff_types(
+        dbg_empty,
+        [core.typeof(x2), core.typeof(x2)],
+        [core.typeof(x1), core.typeof(x1)],
+    )
+    self.assertIsNotNone(diff)
+    _, _, explanation = diff
+    self.assertIn("at x, now f32[7] and before f32[3]", explanation)
+    self.assertIn("at flat_arg[1], now f32[7] and before f32[3]", explanation)
+
   @unittest.skip('TODO(mattjj): re-enable after updating cache miss explainer')
   @jtu.thread_unsafe_test()  # logging is not thread-safe
   def test_cache_miss_explanations_other_shape_explain_closest(self):
@@ -5858,7 +6208,8 @@ class APITest(jtu.JaxTestCase):
       fwd_eqn = next(e for e in jaxpr.eqns if e.primitive.name == 'shard_map')
       self.assertLen(fwd_eqn.outvars, 2)
 
-  def test_structured_residuals_input_forwarded_by_jit(self):
+  @parameterized.parameters(False, True)
+  def test_structured_residuals_input_forwarded_by_jit(self, donate):
     # An sres leaf that is a forwarded input shouldn't be returned from the
     # jit fwd call; it's restored from the caller's argument.
     def my_sin_lin(_is_vjp, nzs, x):
@@ -5873,9 +6224,11 @@ class APITest(jtu.JaxTestCase):
                            mlir.lower_fun(lax.sin, multiple_results=False))
     ad_internal.primitive_linearizations[my_sin_p] = my_sin_lin
 
-    f = jax.jit(my_sin_p.bind)
+    c = jnp.array(1.)
+    f = jax.jit(lambda x: my_sin_p.bind(x) + c,
+                donate_argnums=0 if donate else None)
     with config.use_direct_linearize(True):
-      _, f_vjp = jax.vjp(f, 1.0)
+      _, f_vjp = jax.vjp(f, jnp.array(1.))
       x_ct, = f_vjp(1.0)
       self.assertAllClose(x_ct, jnp.cos(1.0))
 
@@ -5954,7 +6307,7 @@ class APITest(jtu.JaxTestCase):
     # otherwise the jnp.array(...) calls will induce constant duplication.
     c = np.ones(3).astype(np.float32)
 
-    def find_constants(jaxpr: core.ClosedJaxpr):
+    def find_constants(jaxpr: core.Jaxpr):
       for j in it.chain([jaxpr], core.subjaxprs(jaxpr)):
         for eq in j.eqns:
           for inv in eq.invars:
@@ -5973,10 +6326,7 @@ class APITest(jtu.JaxTestCase):
     def f():
       return jnp.array(c), jnp.sum(c), c, jnp.array(c), jnp.sum(c), c
 
-    if config.use_simplified_jaxpr_constants.value:
-      consts = uniq(find_constants(f()))
-    else:
-      consts = f().consts
+    consts = f().consts
 
     self.assertLen(consts, 1)
 
@@ -5988,10 +6338,7 @@ class APITest(jtu.JaxTestCase):
     #   return jax.lax.cond(True,
     #                       lambda: (c, jnp.sum(c), c),
     #                       lambda: (c, jnp.sum(d), d))
-    # if config.use_simplified_jaxpr_constants.value:
-    #   consts = uniq(find_constants(g()))
-    # else:
-    #   consts = g().consts
+    # consts = uniq(find_constants(g()))
     # self.assertLen(consts, 2)
 
   # TODO(mattjj,dougalm): this test was flakey on CI; figure out how to enable?
@@ -6792,8 +7139,8 @@ class RematTest(jtu.JaxTestCase):
       def named_f(*args):
         my_f = lambda: (f(*args),)
         dbg = api_util.debug_info("test_remat", my_f, (), {})
-        jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-            lu.wrap_init(my_f, debug_info=dbg), [])
+        jaxpr, _ = pe.trace_to_jaxpr_nocache(my_f, ft.flatten_args(), dbg)
+        jaxpr, consts = pe.separate_consts(jaxpr)
         out, = core.eval_jaxpr_p.bind(*consts, call_jaxpr=jaxpr)
         return out
       return named_f
@@ -6848,8 +7195,9 @@ class RematTest(jtu.JaxTestCase):
     def call(f, *args):
       my_f = lambda *args: [f(*args)]
       dbg = api_util.debug_info("test_remat", my_f, args, {})
-      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
-          lu.wrap_init(my_f, debug_info=dbg), [core.typeof(x) for x in args])
+      jaxpr, _ = pe.trace_to_jaxpr_nocache(
+          my_f, ft.flatten_args(*(core.typeof(x) for x in args)), dbg)
+      jaxpr, consts = pe.separate_consts(jaxpr)
       return core.eval_jaxpr_p.bind(*consts, *args, call_jaxpr=jaxpr)[0]
 
     f = call(add_one)
@@ -7389,10 +7737,7 @@ class RematTest(jtu.JaxTestCase):
     res = saved_residuals(f, (2., 3.), y=4.)
     self.assertLen(res, 6)
     self.assertEqual(res[0][0].shape, (1,))
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEqual(res[0][1], "from a literal")
-    else:
-      self.assertEqual(res[0][1], "from a constant")
+    self.assertEqual(res[0][1], "from a constant")
     self.assertEqual(res[1][0].shape, ())
     self.assertEqual(res[1][1], "from the argument x[0]")
     self.assertEqual(res[2][0].shape, ())
@@ -7412,32 +7757,18 @@ class RematTest(jtu.JaxTestCase):
 
     res = saved_residuals(f, (2., 3.), y=4.)
     self.assertLen(res, 6)
-    if config.use_simplified_jaxpr_constants.value:
-      self.assertEqual(res[0][1], "from the argument x[0]")
-      self.assertEqual(res[0][0].shape, ())
-      self.assertEqual(res[1][1], "from the argument x[1]")
-      self.assertEqual(res[1][0].shape, ())
-      self.assertEqual(res[2][1], "from the argument y")
-      self.assertEqual(res[2][0].shape, ())
-      self.assertStartsWith(res[3][1], "output of jitted function 'f'")
-      self.assertEqual(res[3][0].shape, ())
-      self.assertStartsWith(res[4][1], "output of jitted function 'f'")
-      self.assertEqual(res[4][0].shape, ())
-      self.assertStartsWith(res[5][1], "output of jitted function 'f'")
-      self.assertEqual(res[5][0].shape, (1,))
-    else:
-      self.assertEqual(res[0][1], "from a constant")
-      self.assertEqual(res[0][0].shape, (1,))
-      self.assertEqual(res[1][1], "from the argument x[0]")
-      self.assertEqual(res[1][0].shape, ())
-      self.assertEqual(res[2][1], "from the argument x[1]")
-      self.assertEqual(res[2][0].shape, ())
-      self.assertEqual(res[3][1], "from the argument y")
-      self.assertEqual(res[4][0].shape, ())
-      self.assertStartsWith(res[4][1], "output of jitted function 'f'")
-      self.assertEqual(res[4][0].shape, ())
-      self.assertStartsWith(res[5][1], "output of jitted function 'f'")
-      self.assertEqual(res[5][0].shape, ())
+    self.assertEqual(res[0][1], "from a constant")
+    self.assertEqual(res[0][0].shape, (1,))
+    self.assertEqual(res[1][1], "from the argument x[0]")
+    self.assertEqual(res[1][0].shape, ())
+    self.assertEqual(res[2][1], "from the argument x[1]")
+    self.assertEqual(res[2][0].shape, ())
+    self.assertEqual(res[3][1], "from the argument y")
+    self.assertEqual(res[4][0].shape, ())
+    self.assertStartsWith(res[4][1], "output of jitted function 'f'")
+    self.assertEqual(res[4][0].shape, ())
+    self.assertStartsWith(res[5][1], "output of jitted function 'f'")
+    self.assertEqual(res[5][0].shape, ())
 
   @parameterized.named_parameters(
       {"testcase_name": f"{suffix}", "remat": remat}
@@ -7461,6 +7792,22 @@ class RematTest(jtu.JaxTestCase):
       return c * x
 
     _ = jax.grad(f)(3.)  # doesn't crash
+
+  @parameterized.named_parameters(("remat", False), ("remat3", True))
+  def test_dce_keeps_effectful_remat_with_no_used_outputs(self, remat3):
+    x_ref = jax.new_ref(jnp.zeros(3, jnp.float32))
+    def f():
+      def body():
+        x_ref[...] = jnp.ones(3, jnp.float32)
+      jax.checkpoint(body)()
+
+    with config.remat3(remat3):
+      jaxpr = jax.make_jaxpr(f)()
+      dced, _ = pe.dce_jaxpr(jaxpr, [])
+      self.assertLen(dced.eqns, 1)
+
+      jax.jit(f)()
+    self.assertAllClose(x_ref[...], jnp.ones(3, jnp.float32))
 
   def test_linearize_caching(self):
     # https://github.com/jax-ml/jax/issues/9661
@@ -7623,6 +7970,19 @@ class RematTest(jtu.JaxTestCase):
                                                  jnp.ones((2, 4, 4))))
     self.assertEqual(jaxpr_text.count('MemorySpace.Host'), 1)
     self.assertEqual(jaxpr_text.count('MemorySpace.Device'), 1)
+
+  def test_remat_dce_unused_output(self):
+    @jax.remat
+    def f(x):
+      return jnp.sin(x), jnp.exp(x)
+
+    jaxpr = jax.jit(lambda x: f(x)[0]).trace(0.5).jaxpr
+    jaxpr_dce, _ = pe.dce_jaxpr(jaxpr.jaxpr, [True])
+    self.assertIn(' sin ', str(jaxpr_dce))
+    self.assertNotIn(' exp ', str(jaxpr_dce))
+
+    ans = api.grad(lambda x: f(x)[0])(0.5)
+    self.assertAllClose(ans, np.cos(0.5), check_dtypes=False)
 
   @parameterized.named_parameters(
       {"testcase_name": f"{suffix}", "remat": remat}
@@ -8152,6 +8512,116 @@ class RematTest(jtu.JaxTestCase):
     y_, = vjp(jnp.ones_like(y))
     self.assertAllClose(y, y_, atol=0, rtol=0)
 
+  def test_excess_precision_hell_narrow_float(self):
+    # Like test_excess_precision_hell, with a saved float8_e4m3fn product read
+    # through a float16 convert: unless remat pins the saved residual, XLA:CPU
+    # computes the product in float16 and hands the reader its unrounded value.
+    @jax.custom_vjp
+    def square(x):
+      return x * x
+
+    square.defvjp(lambda x: (square(x), None), lambda _, g: (g,))
+
+    @jax.custom_vjp
+    def foo(x):
+      return jnp.float32(1.0) * x.astype('float16').astype('float32')
+
+    def foo_fwd(x):
+      return foo(x), x
+
+    def foo_bwd(x, _):
+      return (
+          (jnp.float32(1.0) * x.astype('float16').astype('float32')).astype(
+              x.dtype
+          ),
+      )
+
+    foo.defvjp(foo_fwd, foo_bwd)
+
+    @jax.jit
+    @partial(
+        jax.remat, policy=jax.checkpoint_policies.save_only_these_names('y')
+    )
+    def f(x):
+      return foo(checkpoint_name(square(x), 'y'))
+
+    x = jnp.array([1.125, 3.0], jnp.float8_e4m3fn)  # 1.125**2 rounds to 1.25
+    y, vjp = jax.vjp(f, x)
+    (y_,) = vjp(jnp.ones_like(y))
+    self.assertArraysEqual(y, y_.astype(y.dtype))
+
+  def test_saved_narrow_float_residual(self):
+    # Remat pins saved residuals with reduce_precision(x, finfo.nexp,
+    # finfo.nmant). If XLA lowers an identity reduce_precision as an IEEE-style
+    # bit-fiddle in a wider type (with infinities and without subnormals), for
+    # float8_e4m3fn it turns the saved values 256..448 into NaN, in the forward
+    # value and in the gradient.
+    def f(x):
+      c = checkpoint_name(x.astype(jnp.float8_e4m3fn), 'c')
+      return jnp.sum(c.astype(jnp.float32) * x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    g = jax.checkpoint(f, policy=policy)
+    x = jnp.array([448.0, 1.0], jnp.float32)
+    for g_ in [g, jax.jit(g)]:
+      y, dx = jax.value_and_grad(g_)(x)
+      self.assertArraysEqual(y, np.float32(200705.0))
+      self.assertArraysEqual(dx, np.array([896.0, 2.0], np.float32))
+
+  @parameterized.named_parameters(
+      {'testcase_name': f'_{np.dtype(dtype).name}', 'dtype': dtype}
+      for dtype in [
+          dtypes.float8_e3m4,
+          dtypes.float8_e4m3,
+          dtypes.float8_e4m3b11fnuz,
+          dtypes.float8_e4m3fn,
+          dtypes.float8_e4m3fnuz,
+          dtypes.float8_e5m2,
+          dtypes.float8_e5m2fnuz,
+          dtypes.float8_e8m0fnu,
+          dtypes.float4_e2m1fn,
+      ]
+  )
+  def test_saved_narrow_float_residual_all_values(self, dtype):
+    # XLA:CPU computes all of these types, other backends only some of them.
+    if (
+        not jtu.test_device_matches(['cpu'])
+        and dtype not in jtu.supported_dtypes()
+    ):
+      self.skipTest(f'{np.dtype(dtype).name} is not supported on this backend')
+    # Every finite value of dtype (sub-byte floats take a byte each), except
+    # float8_e8m0fnu's 2**-127, a float32 denormal that XLA may flush.
+    x = np.arange(2 ** dtypes.finfo(dtype).bits, dtype=np.uint8).view(dtype)
+    x = x[np.isfinite(x)].astype(np.float32)
+    x = x[(x == 0) | (np.abs(x) >= np.finfo(np.float32).tiny)]
+
+    def f(x, w):
+      c = checkpoint_name(x.astype(dtype), 'c')
+      return c.astype(jnp.float32) * w
+
+    @jax.jit(static_argnums=0)
+    def value_and_cotangent(f, x, w):
+      y, f_vjp = jax.vjp(partial(f, x), w)
+      return y, *f_vjp(jnp.ones_like(y))
+
+    # The casts are exact, so both the value and its cotangent are x.
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    for f_ in [f, jax.checkpoint(f, policy=policy)]:
+      y, dw = value_and_cotangent(f_, x, np.ones_like(x))
+      self.assertArraysEqual(y, x)
+      self.assertArraysEqual(dw, x)
+
+  def test_saved_residuals_narrow_float(self):
+    def f(x):
+      c = checkpoint_name(x.astype(jnp.float8_e4m3fn), 'c')
+      return jnp.sum(c.astype(jnp.float32) * x)
+
+    policy = jax.checkpoint_policies.save_only_these_names('c')
+    res = saved_residuals(
+        jax.checkpoint(f, policy=policy), np.ones(3, np.float32)
+    )
+    self.assertTrue(any(src.startswith("named 'c'") for _, src in res), res)
+
   def test_concreteness_error_includes_user_code(self):
     @jax.remat
     def f(x):
@@ -8275,10 +8745,36 @@ class RematTest(jtu.JaxTestCase):
     txt = jax.jit(jax.grad(loss, (0, 1))).lower(Ws, x).as_text()
     self.assertRegex(txt, r'optimization_barrier %[a-z0-9]+, %[a-z0-9]+ :')
 
+  def test_remat_partial_cse_prevention_rule_consts(self):
+    # rules closing over an array give the jvp, transposed and batched jaxprs
+    # consts, which need prevent_cse entries too
+    c = jnp.arange(3.)
+
+    @jax.custom_jvp
+    def f(x):
+      return x * c
+    f.defjvp(lambda primals, tangents: (f(*primals), tangents[0] * c))
+
+    @jax.custom_vjp
+    def g(x):
+      return x * c
+    g.defvjp(lambda x: (g(x), None), lambda _, ct: (ct * c,))
+
+    @jax.custom_batching.custom_vmap
+    def h(x):
+      return x * 2.
+    h.def_vmap(lambda axis_size, in_batched, x: (x * 2. + c, True))
+
+    remat = partial(jax.remat, prevent_cse=(False,))
+    x = jnp.ones(3)
+    self.assertAllClose(jax.jvp(remat(f), (x,), (x,))[1], c)
+    self.assertAllClose(jax.grad(lambda x: remat(g)(x).sum())(x), c)
+    self.assertAllClose(jax.vmap(remat(h))(x), 2. + c)
+
   def test_remat_grad_accum_refs(self):
     @jax.remat
     def f(param: jax.Array) -> jax.Array:
-        return jnp.sin(param)
+      return jnp.sin(param)
 
 
     param = jnp.array(2.0, dtype=jnp.float32)
@@ -8761,7 +9257,7 @@ class Remat3Test(RematTest):
   def test_remat_dce_input_to_output_forwarding(self):
     traced = jax.jit(lambda x, y: (x, x * y)).trace(
         jnp.float32(1.), jnp.float32(2.))
-    used, rem = ad_checkpoint.dce(traced, None)
+    used, _, rem = ad_checkpoint.dce(traced, None)
     self.assertEqual(used, [True, True])
     self.assertLen(rem.func.args[0].outvars, 1)
     self.assertAllClose(rem(jnp.float32(3.), jnp.float32(4.)), (3., 12.),
@@ -8770,7 +9266,7 @@ class Remat3Test(RematTest):
     # a forwarding source is kept even if the pruned jaxpr doesn't use it
     traced = jax.jit(lambda x, y: (x, y * y)).trace(
         jnp.float32(1.), jnp.float32(2.))
-    used, rem = ad_checkpoint.dce(traced, None)
+    used, _, rem = ad_checkpoint.dce(traced, None)
     self.assertEqual(used, [True, True])
     self.assertLen(rem.func.args[0].invars, 1)
     self.assertAllClose(rem(jnp.float32(3.), jnp.float32(4.)), (3., 16.),
@@ -8903,6 +9399,37 @@ class Remat3Test(RematTest):
     self.assertIs(eqn.primitive, pe.eval_jaxpr_p)
     self.assertLen(eqn.params['call_jaxpr'].eqns, 11)  # 10 sins + inner call
 
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_remat_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    def lowered_text(collect):
+      @partial(jax.remat, policy=jax.checkpoint_policies.checkpoint_dots)
+      def body(x, w):
+        m = jnp.dot(x, x)
+        n = jnp.dot(w, w)
+        cycle = [m * n]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return jnp.sin(n) + m * n
+      g = jax.jit(jax.grad(lambda x, w: body(x, w).sum(), argnums=(0, 1)))
+      s = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+      traced = g.trace(s, s)
+      return str(traced.jaxpr), traced.lower().as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_without_gc, mlir_without_gc = lowered_text(False)
+      jaxpr_with_gc, mlir_with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(jaxpr_without_gc, jaxpr_with_gc)
+    self.assertEqual(mlir_without_gc, mlir_with_gc)
+
 
 @jtu.with_config(jax_pprint_use_color=False)
 class JaxprTest(jtu.JaxTestCase):
@@ -8922,19 +9449,15 @@ class JaxprTest(jtu.JaxTestCase):
       return (x, 1., np.zeros(1, dtype=jnp.float32))
 
     dtype = "f64" if config.enable_x64.value else "f32"
-    if config.use_simplified_jaxpr_constants.value:
-      expected = f"{{ lambda ; a:f32[]. let  in (a, 1.0:{dtype}[], [...]:f32[1]) }}"
-    else:
-      expected = f"{{ lambda a:f32[1]; b:f32[]. let  in (b, 1.0:{dtype}[], a) }}"
+    expected = f"{{ lambda a:f32[1]; b:f32[]. let  in (b, 1.0:{dtype}[], a) }}"
     jaxpr = api.make_jaxpr(fun)(jnp.float32(0.))
     self.assertMultiLineStrippedEqual(expected, str(jaxpr))
 
-  @config.use_simplified_jaxpr_constants(True)
   def test_non_scalar_const(self):
     def fun(x):
       return (x, np.zeros(3, dtype=jnp.float32))
 
-    expected = "{ lambda ; a:f32[]. let  in (a, [...]:f32[3]) }"
+    expected = "{ lambda a:f32[3]; b:f32[]. let  in (b, a) }"
     jaxpr = api.make_jaxpr(fun)(jnp.float32(0.))
     self.assertMultiLineStrippedEqual(expected, str(jaxpr))
 
@@ -9969,6 +10492,69 @@ class GarbageCollectionTest(jtu.JaxTestCase):
 
     assert x_np_weakref() is None
 
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_auto_dce_jaxpr_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c1 = np.ones((4,), dtype=np.float32)
+    c2 = np.full((4,), 2.0, dtype=np.float32)
+    aval = core.ShapedArray((4,), jnp.float32)
+
+    def trace_once(collect):
+      def f(x):
+        cycle = [x + c1, x * 3.0]
+        cycle.append(cycle)
+        del cycle
+        if collect:
+          gc.collect()
+        return [jnp.sin(x + c2) + c1]
+      dbg = api_util.debug_info('test_auto_dce', f, (aval,), {})
+      wf = lu.wrap_init(f, debug_info=dbg)
+      jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(wf, [aval], auto_dce=True)
+      return jaxpr, consts
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      jaxpr_no_gc, consts_no_gc = trace_once(False)
+      jaxpr_gc, consts_gc = trace_once(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(str(jaxpr_no_gc), str(jaxpr_gc))
+    self.assertNotIn('mul', str(jaxpr_no_gc))
+    self.assertLen(consts_no_gc, 2)
+    self.assertAllClose(consts_no_gc, consts_gc)
+
+  @jtu.thread_unsafe_test()  # toggles process-global GC
+  def test_jit_lowering_independent_of_gc(self):
+    # https://github.com/jax-ml/jax/issues/43435
+    c = np.arange(4, dtype=np.float32) + 5.0
+    d = np.arange(4, dtype=np.float32) + 9.0
+
+    def lowered_text(collect):
+      def f(x):
+        t = jax.lax.convert_element_type(jnp.asarray(c), jnp.float32)
+        cycle = [t]
+        cycle.append(cycle)
+        del cycle, t
+        if collect:
+          gc.collect()
+        return x * d + c
+      s = jax.ShapeDtypeStruct((4,), jnp.float32)
+      return jax.jit(f).lower(s).as_text()
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      without_gc = lowered_text(False)
+      with_gc = lowered_text(True)
+    finally:
+      if was_enabled:
+        gc.enable()
+    self.assertEqual(without_gc, with_gc)
+
 
 class OverrideLoweringTest(jtu.JaxTestCase):
 
@@ -10296,7 +10882,7 @@ class TracebackTest(jtu.JaxTestCase):
 
   def test_vmap_traceback(self):
     # TODO(dougalm): improve this
-    expected_depth = 7
+    expected_depth = 6
     init_depth = self.cur_depth()
 
     def foo(x):

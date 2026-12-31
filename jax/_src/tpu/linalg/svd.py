@@ -114,7 +114,8 @@ def _svd_tall_and_square_input(
   eps = float(dtypes.finfo(a.dtype).eps)
   do_correction = s_out[-1] <= a.shape[1] * eps * s_out[0]
   cond_f = lambda args: args[1]
-  body_f = lambda args: (correct_rank_deficiency(args[0]), False)
+  body_f = lambda args: (
+      correct_rank_deficiency(args[0]), jnp.full_like(args[1], False))
   u_out, _ = lax.while_loop(cond_f, body_f, (u_out, do_correction))
   return (u_out, s_out, v_out)
 
@@ -240,7 +241,7 @@ def svd(
   is_finite = jnp.all(jnp.isfinite(a))
   cond_f = lambda args: jnp.logical_not(args[0])
   body_f = lambda args: (
-      jnp.array(True),
+      jnp.full_like(is_finite, True),
       jnp.full_like(u_out, np.nan),
       jnp.full_like(s_out, np.nan),
       jnp.full_like(v_out, np.nan),

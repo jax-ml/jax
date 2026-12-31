@@ -42,6 +42,13 @@ limitations under the License.
 #include "jaxlib/gpu/vendor.h"
 #include "xla/ffi/api/ffi.h"
 
+// Forwarded from MAGMA at global scope to match magma_types.h.
+struct magma_queue;
+typedef enum {
+  MagmaNoVec = 301,
+  MagmaVec = 302,
+} magma_vec_t;
+
 namespace jax {
 namespace JAX_GPU_NAMESPACE {
 
@@ -51,17 +58,19 @@ namespace ffi = ::xla::ffi;
 // from a device buffer.
 template <typename T>
 class HostBuffer {
- public:
-  HostBuffer(std::size_t size) : size_(size) {
-    data_ = std::unique_ptr<T[]>(new T[size]);
-  }
+  static_assert(std::is_trivially_destructible_v<T>,
+                "HostBuffer requires trivially destructible element types");
 
-  absl::Status CopyFromDevice(gpuStream_t stream, const T* buffer) {
+ public:
+  explicit HostBuffer(std::size_t size)
+      : data_(std::make_unique_for_overwrite<T[]>(size)), size_(size) {}
+
+  absl::Status CopyFromDevice(gpuStream_t stream, const void* buffer) {
     return JAX_AS_STATUS(gpuMemcpyAsync(data_.get(), buffer, size_ * sizeof(T),
                                         gpuMemcpyDeviceToHost, stream));
   }
 
-  absl::Status CopyToDevice(gpuStream_t stream, T* buffer) {
+  absl::Status CopyToDevice(gpuStream_t stream, void* buffer) {
     return JAX_AS_STATUS(gpuMemcpyAsync(buffer, data_.get(), size_ * sizeof(T),
                                         gpuMemcpyHostToDevice, stream));
   }
@@ -70,14 +79,8 @@ class HostBuffer {
 
  private:
   std::unique_ptr<T[]> data_;
-  size_t size_;
+  std::size_t size_;
 };
-
-// Forwarded from MAGMA for use as an input parameter.
-typedef enum {
-  MagmaNoVec = 301,
-  MagmaVec = 302,
-} magma_vec_t;
 
 // Compile time lookup of MAGMA function names depending on the data type.
 template <ffi::DataType DataType>
@@ -89,18 +92,22 @@ struct MagmaGeev {
 };
 template <>
 struct MagmaGeev<ffi::F32> {
+  using Type = float;
   static constexpr char name[] = "magma_sgeev";
 };
 template <>
 struct MagmaGeev<ffi::F64> {
+  using Type = double;
   static constexpr char name[] = "magma_dgeev";
 };
 template <>
 struct MagmaGeev<ffi::C64> {
+  using Type = gpuComplex;
   static constexpr char name[] = "magma_cgeev";
 };
 template <>
 struct MagmaGeev<ffi::C128> {
+  using Type = gpuDoubleComplex;
   static constexpr char name[] = "magma_zgeev";
 };
 template <ffi::DataType DataType>
@@ -136,7 +143,7 @@ MagmaLookup::~MagmaLookup() {
   if (initialized_) {
     void* magma_finalize = dlsym(handle_, "magma_finalize");
     if (magma_finalize != nullptr) {
-      reinterpret_cast<void (*)()>(magma_finalize)();
+      reinterpret_cast<int32_t (*)()>(magma_finalize)();
     }
   }
   if (handle_ != nullptr) {
@@ -186,7 +193,7 @@ absl::Status MagmaLookup::Initialize() {
       failed_ = true;
       return maybe_magma_init.status();
     }
-    reinterpret_cast<void (*)()>(maybe_magma_init.value())();
+    reinterpret_cast<int32_t (*)()>(maybe_magma_init.value())();
     initialized_ = true;
   }
   return absl::OkStatus();
@@ -260,7 +267,7 @@ class PivotingQrFactorizationHost {
     auto work = AllocateScratchMemory<DataType>(lwork);
 
     constexpr bool is_complex_dtype = ffi::IsComplexType<DataType>();
-    std::unique_ptr<RealType[]> rwork;
+    AlignedUniquePtr<RealType> rwork;
     if constexpr (is_complex_dtype) {
       rwork = AllocateScratchMemory<ffi::ToReal(DataType)>(2 * n);
     }
@@ -276,7 +283,7 @@ class PivotingQrFactorizationHost {
 
     std::unique_ptr<IntType[]> jpvt_tmp;
     if constexpr (!std::is_same_v<IntType, int32_t>) {
-      jpvt_tmp = std::make_unique<IntType[]>(n);
+      jpvt_tmp = std::make_unique_for_overwrite<IntType[]>(n);
     }
 
     FFI_RETURN_IF_ERROR_STATUS(JAX_AS_STATUS(gpuStreamSynchronize(stream)));
@@ -285,12 +292,12 @@ class PivotingQrFactorizationHost {
       IntType info_v;
       if constexpr (std::is_same_v<IntType, int32_t>) {
         if constexpr (is_complex_dtype) {
-          PivotingQrFactorization<DataType, IntType>::fn(
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
               &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
               tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
               &info_v);
         } else {
-          PivotingQrFactorization<DataType, IntType>::fn(
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
               &m, &n, x_host.get() + i * m * n, &m, jpvt_host.get() + i * n,
               tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
         }
@@ -299,12 +306,12 @@ class PivotingQrFactorizationHost {
           jpvt_tmp[j] = static_cast<IntType>(jpvt_host.get()[i * n + j]);
         }
         if constexpr (is_complex_dtype) {
-          PivotingQrFactorization<DataType, IntType>::fn(
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
               &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
               tau_host.get() + i * min_dim, work.get(), &lwork, rwork.get(),
               &info_v);
         } else {
-          PivotingQrFactorization<DataType, IntType>::fn(
+          LapackFn<PivotingQrFactorization<DataType, IntType>>::Call(
               &m, &n, x_host.get() + i * m * n, &m, jpvt_tmp.get(),
               tau_host.get() + i * min_dim, work.get(), &lwork, &info_v);
         }
@@ -414,10 +421,10 @@ class PivotingQrFactorizationMagma {
 
     auto maybe_expert_ptr = FindMagmaSymbol(MagmaGeqp3<DataType>::expert_name);
     if (!maybe_expert_ptr.ok()) return maybe_expert_ptr.status();
-    using ExpertFn = int32_t(int32_t m, int32_t n, ValueType* dA, int32_t ldda,
-                             int32_t* jpvt, ValueType* tau, void* host_work,
-                             int32_t* lwork_host, void* device_work,
-                             int32_t* lwork_device, int32_t* info, void* queue);
+    using ExpertFn = int32_t(
+        int32_t m, int32_t n, ValueType* dA, int32_t ldda, int32_t* jpvt,
+        ValueType* tau, void* host_work, int32_t* lwork_host, void* device_work,
+        int32_t* lwork_device, int32_t* info, magma_queue* queue);
     auto* expert_fn = reinterpret_cast<ExpertFn*>(*maybe_expert_ptr);
 
     int32_t lwork_host = -1;
@@ -464,12 +471,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::F32>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::F32, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::F32, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::F32, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::F32, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::F64:
@@ -477,12 +479,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::F64>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::F64, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::F64, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::F64, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::F64, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::C64:
@@ -490,12 +487,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::C64>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::C64, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::C64, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::C64, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::C64, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     case ffi::C128:
@@ -503,12 +495,7 @@ ffi::Error PivotingQrFactorizationDispatch(
         return PivotingQrFactorizationMagma<ffi::C128>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       } else {
-        if (PivotingQrFactorization<ffi::C128, int64_t>::fn != nullptr) {
-          return PivotingQrFactorizationHost<ffi::C128, int64_t>().compute(
-              batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out,
-              tau);
-        }
-        return PivotingQrFactorizationHost<ffi::C128, int32_t>().compute(
+        return PivotingQrFactorizationHost<ffi::C128, int64_t>().compute(
             batch, rows, cols, stream, scratch, x, jpvt, x_out, jpvt_out, tau);
       }
     default:
@@ -552,9 +539,9 @@ class EigRealHost {
 
   void compute(Real* x, Real* wr, Real* wi, Real* vl, Real* vr, Real* work,
                IntType lwork, IntType* info) {
-    EigenvalueDecomposition<DataType, IntType>::fn(&jobvl_, &jobvr_, &n_, x,
-                                                   &n_, wr, wi, vl, &n_, vr,
-                                                   &n_, work, &lwork, info);
+    LapackFn<EigenvalueDecomposition<DataType, IntType>>::Call(
+        &jobvl_, &jobvr_, &n_, x, &n_, wr, wi, vl, &n_, vr, &n_, work, &lwork,
+        info);
   }
 
  private:
@@ -722,12 +709,7 @@ ffi::Error EigRealDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, wr, wi, vl,
                                           vr, info);
       } else {
-        if (EigenvalueDecomposition<ffi::F32, int64_t>::fn != nullptr) {
-          return EigReal<ffi::F32, int64_t>(EigRealHost<ffi::F32, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            wr, wi, vl, vr, info);
-        }
-        return EigReal<ffi::F32, int32_t>(EigRealHost<ffi::F32, int32_t>(),
+        return EigReal<ffi::F32, int64_t>(EigRealHost<ffi::F32, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           wr, wi, vl, vr, info);
       }
@@ -737,12 +719,7 @@ ffi::Error EigRealDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, wr, wi, vl,
                                           vr, info);
       } else {
-        if (EigenvalueDecomposition<ffi::F64, int64_t>::fn != nullptr) {
-          return EigReal<ffi::F64, int64_t>(EigRealHost<ffi::F64, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            wr, wi, vl, vr, info);
-        }
-        return EigReal<ffi::F64, int32_t>(EigRealHost<ffi::F64, int32_t>(),
+        return EigReal<ffi::F64, int64_t>(EigRealHost<ffi::F64, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           wr, wi, vl, vr, info);
       }
@@ -771,9 +748,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(kEigReal, EigRealDispatch,
 template <ffi::DataType DataType, typename IntType>
 class EigCompHost {
   using Real = ffi::NativeType<ffi::ToReal(DataType)>;
-  using Complex = ffi::NativeType<DataType>;
 
  public:
+  using Complex = ffi::NativeType<DataType>;
+
   explicit EigCompHost() = default;
   EigCompHost(EigCompHost&&) = default;
 
@@ -790,7 +768,7 @@ class EigCompHost {
 
   void compute(Complex* x, Complex* w, Complex* vl, Complex* vr, Complex* work,
                IntType lwork, Real* rwork, IntType* info) {
-    EigenvalueDecompositionComplex<DataType, IntType>::fn(
+    LapackFn<EigenvalueDecompositionComplex<DataType, IntType>>::Call(
         &jobvl_, &jobvr_, &n_, x, &n_, w, vl, &n_, vr, &n_, work, &lwork, rwork,
         info);
   }
@@ -803,7 +781,11 @@ class EigCompHost {
 template <ffi::DataType DataType>
 class EigCompMagma {
   using Real = ffi::NativeType<ffi::ToReal(DataType)>;
-  using Complex = ffi::NativeType<DataType>;
+
+ public:
+  using Complex = typename MagmaGeev<DataType>::Type;
+
+ private:
   using Fn = int32_t(magma_vec_t, magma_vec_t, int32_t, Complex*, int32_t,
                      Complex*, Complex*, int32_t, Complex*, int32_t, Complex*,
                      int32_t, Real*, int32_t*);
@@ -825,10 +807,10 @@ class EigCompMagma {
     fn_ = reinterpret_cast<Fn*>(*maybe_ptr);
 
     int32_t query_info;
-    Complex query_host;
+    Complex query_host{};
     fn_(jobvl_, jobvr_, n_, nullptr, lda_, nullptr, nullptr, ldvl_, nullptr,
         ldvr_, &query_host, -1, nullptr, &query_info);
-    return static_cast<int32_t>(query_host.real());
+    return static_cast<int32_t>(reinterpret_cast<const Real*>(&query_host)[0]);
   }
 
   void compute(Complex* x, Complex* w, Complex* vl, Complex* vr, Complex* work,
@@ -850,11 +832,11 @@ ffi::Error EigComp(Impl impl, int64_t batch, int64_t cols, gpuStream_t stream,
                    ffi::Result<ffi::AnyBuffer> vl,
                    ffi::Result<ffi::AnyBuffer> vr,
                    ffi::Result<ffi::Buffer<ffi::S32>> info) {
-  using Complex = ffi::NativeType<DataType>;
+  using Real = ffi::NativeType<ffi::ToReal(DataType)>;
+  using Complex = typename Impl::Complex;
 
   auto x_host = HostBuffer<Complex>(x.element_count());
-  FFI_RETURN_IF_ERROR_STATUS(
-      x_host.CopyFromDevice(stream, x.typed_data<Complex>()));
+  FFI_RETURN_IF_ERROR_STATUS(x_host.CopyFromDevice(stream, x.untyped_data()));
 
   auto w_host = HostBuffer<Complex>(batch * cols);
   auto vl_host = HostBuffer<Complex>(batch * cols * cols);
@@ -863,16 +845,16 @@ ffi::Error EigComp(Impl impl, int64_t batch, int64_t cols, gpuStream_t stream,
 
   FFI_ASSIGN_OR_RETURN(IntType n, MaybeCastNoOverflow<IntType>(cols));
   FFI_ASSIGN_OR_RETURN(IntType lwork, impl.lwork(n, left, right));
-  auto work_host = AllocateScratchMemory<DataType>(lwork);
+  auto work_host = HostBuffer<Complex>(lwork);
   auto rwork_host =
       AllocateScratchMemory<ffi::ToReal(DataType)>(2 * cols * cols);
 
   FFI_RETURN_IF_ERROR_STATUS(JAX_AS_STATUS(gpuStreamSynchronize(stream)));
 
-  const auto is_finite = [](auto* data, int64_t size) {
-    return absl::c_all_of(absl::MakeSpan(data, size), [](const auto& z) {
-      return std::isfinite(z.real()) && std::isfinite(z.imag());
-    });
+  const auto is_finite = [](const Complex* data, int64_t size) {
+    return absl::c_all_of(
+        absl::MakeSpan(reinterpret_cast<const Real*>(data), 2 * size),
+        [](Real value) { return std::isfinite(value); });
   };
 
   for (int64_t i = 0; i < batch; ++i) {
@@ -886,15 +868,14 @@ ffi::Error EigComp(Impl impl, int64_t batch, int64_t cols, gpuStream_t stream,
     }
   }
 
-  FFI_RETURN_IF_ERROR_STATUS(
-      w_host.CopyToDevice(stream, w->typed_data<Complex>()));
+  FFI_RETURN_IF_ERROR_STATUS(w_host.CopyToDevice(stream, w->untyped_data()));
   if (left) {
     FFI_RETURN_IF_ERROR_STATUS(
-        vl_host.CopyToDevice(stream, vl->typed_data<Complex>()));
+        vl_host.CopyToDevice(stream, vl->untyped_data()));
   }
   if (right) {
     FFI_RETURN_IF_ERROR_STATUS(
-        vr_host.CopyToDevice(stream, vr->typed_data<Complex>()));
+        vr_host.CopyToDevice(stream, vr->untyped_data()));
   }
   auto info_host_out = HostBuffer<int32_t>(batch);
   for (int64_t i = 0; i < batch; ++i) {
@@ -949,12 +930,7 @@ ffi::Error EigCompDispatch(gpuStream_t stream, std::string_view magma,
                                           stream, left, right, x, w, vl, vr,
                                           info);
       } else {
-        if (EigenvalueDecompositionComplex<ffi::C64, int64_t>::fn != nullptr) {
-          return EigComp<ffi::C64, int64_t>(EigCompHost<ffi::C64, int64_t>(),
-                                            batch, cols, stream, left, right, x,
-                                            w, vl, vr, info);
-        }
-        return EigComp<ffi::C64, int32_t>(EigCompHost<ffi::C64, int32_t>(),
+        return EigComp<ffi::C64, int64_t>(EigCompHost<ffi::C64, int64_t>(),
                                           batch, cols, stream, left, right, x,
                                           w, vl, vr, info);
       }
@@ -964,12 +940,7 @@ ffi::Error EigCompDispatch(gpuStream_t stream, std::string_view magma,
                                            cols, stream, left, right, x, w, vl,
                                            vr, info);
       } else {
-        if (EigenvalueDecompositionComplex<ffi::C128, int64_t>::fn != nullptr) {
-          return EigComp<ffi::C128, int64_t>(EigCompHost<ffi::C128, int64_t>(),
-                                             batch, cols, stream, left, right,
-                                             x, w, vl, vr, info);
-        }
-        return EigComp<ffi::C128, int32_t>(EigCompHost<ffi::C128, int32_t>(),
+        return EigComp<ffi::C128, int64_t>(EigCompHost<ffi::C128, int64_t>(),
                                            batch, cols, stream, left, right, x,
                                            w, vl, vr, info);
       }
