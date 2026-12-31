@@ -1109,11 +1109,11 @@ class SymbolicScope:
 
     if constr.cmp == Comparator.EQ:
       if not isinstance(constr.e1, _DimExpr):
-        raise ValueError("Invalid equality constraint: {e1} == {e2}. "
+        raise ValueError(f"Invalid equality constraint: {constr.debug_str}. "
                          "The left-hand-side must be of the form `term * coefficient`.")
       (before, before_k), *rest = constr.e1._sorted_terms
       if rest:
-        raise ValueError("Invalid equality constraint: {e1} == {e2}. "
+        raise ValueError(f"Invalid equality constraint: {constr.debug_str}. "
                          "The left-hand-side must be of the form `term * coefficient`.")
 
       after = _ensure_poly(constr.e2, "parse_constraint", constr.e1.scope)
