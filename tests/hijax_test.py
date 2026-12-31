@@ -3545,6 +3545,33 @@ class HijaxTest(jtu.JaxTestCase):
       self.assertIsInstance(out_jit, jax.Array)
       self.assertArraysEqual(out_jit, x)
 
+  @parameterized.parameters([False, True])
+  @jtu.thread_unsafe_test()
+  def test_debug_print_and_callback(self, jit):
+    q = QArray(
+        arr=jnp.arange(6, dtype=jnp.int8).reshape(2, 3),
+        scale=jnp.array([1.5, 2.5], dtype=jnp.float32),
+    )
+    cpu = jax.local_devices(backend='cpu')[0]
+    q_cpu = QArray(jax.device_put(q.arr, cpu), jax.device_put(q.scale, cpu))
+    seen = []
+
+    def f(q_in):
+      jax.debug.print('{}', q_in)
+      jax.debug.callback(seen.append, q_in)
+      return q_in
+
+    fn = jax.jit(f) if jit else f
+    with jtu.capture_stdout() as output:
+      out = fn(q)
+      jax.effects_barrier()
+    self.assertIsInstance(out, QArray)
+    self.assertEqual(output(), f'{q_cpu}\n')
+    self.assertLen(seen, 1)
+    self.assertIsInstance(seen[0], QArray)
+    self.assertArraysEqual(seen[0].arr, q.arr)
+    self.assertArraysEqual(seen[0].scale, q.scale)
+
 
 class RefTest(jtu.JaxTestCase):
 

@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 import copy
 from functools import partial
 import importlib.util
+import itertools
 import logging
 import string
 import sys
@@ -116,6 +117,34 @@ def debug_callback_abstract_eval(*flat_avals, callback: Callable[..., Any],
                                  effect: DebugEffect, partitioned: bool):
   del flat_avals, callback, partitioned
   return [], {effect}
+
+
+def _has_high_aval(*avals, **_) -> bool:
+  return any(a.is_high for a in avals)
+
+
+debug_callback_p.is_high = _has_high_aval  # type: ignore[method-assign]
+
+
+def _debug_callback_to_lojax(*hi_args, callback: Callable[..., Any], **params):
+  hi_avals = tuple(core.typeof(x) for x in hi_args)
+  lo_args_lol = [a.lower_val(x) for a, x in zip(hi_avals, hi_args)]
+  lo_args = [lo_x for xs in lo_args_lol for lo_x in xs]
+  lo_counts = tuple(len(xs) for xs in lo_args_lol)
+
+  def _lo_callback(*flat_lo_args):
+    lo_iter = iter(flat_lo_args)
+    raised = [
+        a.raise_val(*itertools.islice(lo_iter, n))
+        for a, n in zip(hi_avals, lo_counts)
+    ]
+    assert next(lo_iter, None) is None
+    return callback(*raised)
+
+  return debug_callback_p.bind(*lo_args, callback=_lo_callback, **params)
+
+
+debug_callback_p.to_lojax = _debug_callback_to_lojax  # type: ignore[method-assign]
 
 
 def debug_batching_rule(args, dims, *, primitive, **params):
@@ -338,6 +367,37 @@ def debug_print_abstract_eval(*avals: Any, fmt: str, ordered, **kwargs):
   del avals, fmt, kwargs  # Unused.
   effect = ordered_debug_effect if ordered else debug_effect
   return [], {effect}
+
+
+debug_print_p.is_high = _has_high_aval  # type: ignore[method-assign]
+
+
+def _debug_print_to_lojax(
+    *hi_args,
+    fmt: str,
+    ordered,
+    partitioned,
+    in_tree,
+    static_args,
+    np_printoptions,
+    has_placeholders,
+    logging_record,
+):
+  callback = partial(
+      _format_print_callback,
+      fmt,
+      dict(np_printoptions),
+      has_placeholders,
+      logging_record,
+  )
+  callback = _make_flat_callback(in_tree, callback, static_args)
+  effect = ordered_debug_effect if ordered else debug_effect
+  return debug_callback_p.bind(
+      *hi_args, callback=callback, effect=effect, partitioned=partitioned
+  )
+
+
+debug_print_p.to_lojax = _debug_print_to_lojax  # type: ignore[method-assign]
 
 
 batching.primitive_batchers[debug_print_p] = partial(
