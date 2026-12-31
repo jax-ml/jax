@@ -10055,6 +10055,57 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         ' same'):
       f(arr1, arr2)
 
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_vmap_reduced_and_unreduced_inputs(self, mesh):
+    w_np = np.arange(3 * 8 * 4, dtype=np.float32).reshape(3, 8, 4)
+    w = jax.device_put(w_np, P(None, None, None, reduced={'x'}))
+
+    out = jax.jit(jax.vmap(lambda a: 2 * a))(w)
+    self.assertEqual(out.sharding,
+                     NamedSharding(mesh, P(None, None, None, reduced={'x'})))
+    self.assertAllClose(out, 2 * w_np)
+
+    g = jax.jit(jax.grad(lambda a: jax.vmap(lambda y: 2 * y)(a).sum()))(w)
+    self.assertEqual(g.sharding,
+                     NamedSharding(mesh, P(None, None, None, unreduced={'x'})))
+    self.assertAllClose(reshard(g, P()), np.full_like(w_np, 2.0))
+
+    x_np = np.arange(3 * 4 * 2, dtype=np.float32).reshape(3, 4, 2)
+    u_spec = P(None, None, unreduced={'x'}, unreduced_kind=UnreducedKind.max)
+    u_max = jax.jit(
+        lambda a: jax.lax.reduce_max(a, (2,), out_sharding=u_spec)
+    )(jax.device_put(x_np, P(None, None, 'x')))
+    out_u = jax.jit(jax.vmap(lambda a: a))(u_max)
+    self.assertEqual(out_u.sharding, NamedSharding(mesh, u_spec))
+    self.assertAllClose(reshard(out_u, P()), np.max(x_np, axis=2))
+
+  @jtu.with_explicit_mesh((2, 2), ('s', 'x'))
+  def test_vmap_broadcast_reduced_and_unreduced(self, mesh):
+    xs = jax.device_put(np.ones((4, 8), dtype=np.float32), P('s', None))
+    r_np = np.arange(8 * 4, dtype=np.float32).reshape(8, 4)
+    r = jax.device_put(r_np, P(None, None, reduced={'x'}))
+    out_r = jax.jit(jax.vmap(lambda _: r, out_axes=1))(xs)
+    self.assertEqual(
+        out_r.sharding,
+        NamedSharding(mesh, P(None, 's', None, reduced={'x'})))
+    self.assertAllClose(out_r, np.broadcast_to(r_np[:, None, :], (8, 4, 4)))
+
+    x_np = np.arange(8 * 4, dtype=np.float32).reshape(8, 4)
+    u_max = jax.jit(
+        lambda a: jax.lax.reduce_max(
+            a, (1,),
+            out_sharding=P(None, unreduced={'x'},
+                           unreduced_kind=UnreducedKind.max))
+    )(jax.device_put(x_np, P(None, 'x')))
+    out_u = jax.jit(jax.vmap(lambda _: u_max))(xs)
+    self.assertEqual(
+        out_u.sharding,
+        NamedSharding(mesh, P('s', None, unreduced={'x'},
+                              unreduced_kind=UnreducedKind.max)))
+    self.assertAllClose(
+        reshard(out_u, P('s', None)),
+        np.broadcast_to(np.max(x_np, axis=1), (4, 8)))
+
   @parameterized.named_parameters(
       ('custom_vjp', True),
       ('grad', False),

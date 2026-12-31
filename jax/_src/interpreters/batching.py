@@ -27,7 +27,6 @@ from jax._src.core import typeof
 from jax._src import flattree as ft
 from jax._src import source_info_util
 from jax._src import linear_util as lu
-from jax._src.partition_spec import PartitionSpec as P
 from jax._src import mesh as mesh_lib
 from jax._src.ad_util import Zero, SymbolicZero, add_jaxvals, add_jaxvals_p
 from jax._src.core import Trace, Tracer, TraceTag
@@ -744,7 +743,11 @@ def broadcast(x, sz, axis, mesh_axis):
           else x_aval.sharding.mesh)
   if mesh.empty:
     mesh_axis = None
-  new_spec = P(*tuple_insert(x_aval.sharding.spec, axis, mesh_axis))
+  partitions = x_aval.sharding.spec.partitions
+  if len(partitions) < axis:
+    partitions = partitions + (None,) * (axis - len(partitions))
+  new_spec = x_aval.sharding.spec.update(
+      partitions=tuple_insert(partitions, axis, mesh_axis))
   sharding = x_aval.sharding.update(mesh=mesh, spec=new_spec)
   # TODO(dougalm, yashkatariya): Delete this context manager once we figure
   # out how to ensure jaxpr arguments always have the context mesh.
