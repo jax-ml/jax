@@ -1221,7 +1221,7 @@ def _custom_vjp_call_transpose(*_, **__):
       "custom_vjp function that appears inside a linearized computation, such "
       "as a custom_vjp function called from the tangent rule of a custom_jvp "
       "function. To define a primitive with a custom transpose rule, use "
-      "jax.experimental.hijax.VJPHiPrimitive instead.")
+      "jax.experimental.hijax.HiPrim instead.")
 ad.primitive_transposes[custom_vjp_call_p] = _custom_vjp_call_transpose
 
 

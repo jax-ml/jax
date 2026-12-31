@@ -40,6 +40,7 @@ from jax._src.interpreters import partial_eval as pe
 from jax._src.interpreters import remat
 from jax._src.partition_spec import PartitionSpec
 from jax._src.custom_derivatives import (
+    _custom_vjp_call_transpose,
     CustomVJPPrimal, _temporary_dtype_exception, _check_for_returned_refs,
     _check_for_aliased_refs)
 from jax._src.errors import UnexpectedTracerError
@@ -997,6 +998,9 @@ class CustomVJPTraced(HiPrim):
     if self.symbolic_zeros:
       in_cts = tree_map(ad_util.replace_rule_output_symbolic_zeros, in_cts)
     return in_cts, logs
+
+  def transpose(self, out_ct, *maybe_accums):
+    _custom_vjp_call_transpose()
 
   def jvp(self, primals, tangents):
     if self.symbolic_zeros: ad.raise_custom_vjp_error_on_jvp()

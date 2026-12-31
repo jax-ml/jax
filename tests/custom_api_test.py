@@ -1605,7 +1605,7 @@ class CustomVJPTest(jtu.JaxTestCase):
       return f(x, y), g(tx, ty)
 
     with self.assertRaisesRegex(
-        NotImplementedError, "hijax.VJPHiPrimitive"):
+        NotImplementedError, "hijax.HiPrim"):
       api.grad(f)(1., 1.)
 
   def test_invariance(self):

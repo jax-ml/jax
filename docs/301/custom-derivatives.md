@@ -960,6 +960,53 @@ rule's output tangents must be linear as a function of the input tangents.
 And deriving in a circle, with `jvp = jvp_from_lin` and `lin, linearized =
 linearize_from_jvp` on the same primitive, is an error.
 
+### Transpose rules for primitives used linearly
+
+Reverse-mode autodiff works by linearizing and then transposing. Most of the
+time the `vjp_fwd`/`vjp_bwd_retval` pair is all you need. But if a primitive is
+linear in some of its inputs and ends up *inside a computation that is itself
+transposed* — for example, when it is called from the tangent rule of a
+`jax.custom_jvp` function — then reverse-mode needs a rule for how to transpose
+it, and you'll see an error like `` for transpose support, subclass ... must
+implement `transpose` ``.
+
+Define the optional `transpose` method for these cases. It receives the output
+cotangent and one argument per input: a `GradAccum` for each linear input being
+transposed, and the known value for any other input. For each `GradAccum`, add
+that input's cotangent:
+
+```{code-cell}
+from jax.experimental.hijax import GradAccum
+
+class AddPrim(HiPrim):
+  def __init__(self, x_aval, y_aval):
+    self.in_avals = (x_aval, y_aval)
+    self.out_aval = x_aval
+    self.params = {}
+    super().__init__()
+
+  def expand(self, x, y):
+    return x + y
+
+  def vjp_fwd(self, nzs_in, x, y):
+    return self(x, y), ()
+
+  def vjp_bwd_retval(self, res, g):
+    return (g, g)
+
+  # `add` is linear in both inputs, so the output cotangent flows to each.
+  def transpose(self, out_ct, *maybe_accums):
+    for accum in maybe_accums:
+      if isinstance(accum, GradAccum):
+        accum.accum(out_ct)
+```
+
+With the `transpose` rule in place, the primitive can be transposed when it
+appears in a linearized computation, such as the tangent rule of a
+`jax.custom_jvp` function. This is the recommended way to get such support: a
+`jax.custom_vjp` function does not define a transpose rule and cannot be used
+this way.
+
 ### Hijax primitives in jaxprs
 
 Because a hijax primitive is a real primitive, it appears as a single
@@ -1583,9 +1630,8 @@ also:
 * introduce new types beyond arrays, by subclassing `HiType` and registering
   them with `register_hitype`, with the primitive's `in_avals`/`out_aval`
   mentioning the new types; see {ref}`jax-301-hijax-types`;
-* define a `transpose` rule, for primitives that are linear in some inputs;
 * customize rematerialization via a `remat` method, and dead code
   elimination via a `dce` method.
 
-The last two deserve documents of their own. In the meantime,
+The last one deserves a document of its own. In the meantime,
 `tests/hijax_test.py` is a good source of worked examples.
