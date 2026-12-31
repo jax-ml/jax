@@ -639,12 +639,20 @@ def _dce_jaxpr(closed_jaxpr, keep_unused, donated_invars):
   jaxpr = closed_jaxpr
   in_avals = closed_jaxpr.in_avals
 
-  if (keep_unused or any(hasattr(a, "shape") and not core.is_constant_shape(a.shape)
-                         for a in in_avals)):
+  if keep_unused:
     kept_var_idx = frozenset(range(len(in_avals)))
   else:
-    jaxpr, _, kept_var_idx = prune_unused_inputs(jaxpr)
-    kept_var_idx = frozenset(kept_var_idx)
+    # Keep unused inputs with non-constant shapes so all symbolic dimension
+    # variables and standalone shape assertions remain solvable from kept
+    # arguments, while still pruning unused constant-shaped inputs.
+    instantiate = [False] * len(jaxpr.constvars) + [
+        hasattr(a, "shape") and not core.is_constant_shape(a.shape)
+        for a in in_avals
+    ]
+    jaxpr, _, used_inputs = pe.dce_jaxpr_consts(
+        jaxpr, [True] * len(jaxpr.outvars), instantiate=instantiate
+    )
+    kept_var_idx = frozenset(i for i, b in enumerate(used_inputs) if b)
     donated_invars = tuple(x for i, x in enumerate(donated_invars) if i in kept_var_idx)
 
   return jaxpr, donated_invars, kept_var_idx

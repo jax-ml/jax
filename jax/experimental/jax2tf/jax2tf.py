@@ -388,7 +388,8 @@ class NativeSerializationImpl:
                                 in_named_shardings=self.exported._in_named_shardings,
                                 out_named_shardings=self.exported._out_named_shardings,
                                 out_avals=self.exported.out_avals,
-                                apply_jit=True)
+                                apply_jit=True,
+                                keep_unused=True)
 
 
 def dtype_of_val(val: TfVal) -> DType:
