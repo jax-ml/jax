@@ -740,6 +740,36 @@ class XlaMetadataTest(jtu.JaxTestCase):
     self.assertLen(dce_lines, 1)
     self.assertIn('mhlo.frontend_attributes = {tag = "first"}', dce_lines[0])
 
+  def test_implicit_broadcast(self):
+    @jax.jit
+    def f(x, y):
+      with set_xla_metadata(a="b"):
+        return x * y
+
+    x = jax.ShapeDtypeStruct((4, 8, 2), jnp.bfloat16)
+    y = jax.ShapeDtypeStruct((4, 1, 2), jnp.bfloat16)
+    lowered = f.lower(x, y)
+    mlir_text = lowered.as_text()
+    hlo_text = lowered.as_text("hlo")
+    bcast_lines = [
+        l for l in mlir_text.splitlines() if "stablehlo.broadcast_in_dim" in l
+    ]
+    self.assertLen(bcast_lines, 1, msg=mlir_text)
+    self.assertIn(
+        'mhlo.frontend_attributes = {a = "b"}',
+        bcast_lines[0],
+        msg=mlir_text,
+    )
+    hlo_op_lines = [
+        l for l in hlo_text.splitlines()
+        if any(op in l for op in ("broadcast(", "reshape(", "multiply("))
+    ]
+    self.assertTrue(
+        any("broadcast(" in l for l in hlo_op_lines), msg=hlo_text
+    )
+    for line in hlo_op_lines:
+      self.assertIn('frontend_attributes={a="b"}', line, msg=hlo_text)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

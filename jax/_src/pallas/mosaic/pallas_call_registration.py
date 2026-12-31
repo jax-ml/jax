@@ -376,7 +376,8 @@ def _lower_to_custom_call(
     return args
 
   cast_ctx = ctx.replace(avals_in=kernel_out_avals)
-  return mlir.lower_fun(_maybe_cast_outputs)(cast_ctx, *out_nodes)
+  with xla_metadata.clear_xla_metadata():
+    return mlir.lower_fun(_maybe_cast_outputs)(cast_ctx, *out_nodes)
 
 
 def pallas_call_tpu_lowering_rule(

@@ -2980,6 +2980,7 @@ def broadcast_in_dim(ctx: LoweringRuleContext, op, aval_out: core.AbstractValue,
           result_type, op,
           dense_int_array(broadcast_dimensions))
     wrap_compute_type_in_place(ctx, out)
+    wrap_xla_metadata_in_place(ctx, out)
     return out
 
 def multi_broadcast_in_dim(ctx: LoweringRuleContext,
