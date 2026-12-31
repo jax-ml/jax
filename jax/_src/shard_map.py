@@ -349,6 +349,10 @@ def _shard_map[F: Callable](
         ans_ft = ans_ft.map2(out_specs_flat, add_implicit_pvary)
       return ans_ft.with_aux(out_specs_flat)
 
+    from jax._src.hijax import HiPspec
+    f_wrapped._has_hi_out_specs = any(  # type: ignore[attr-defined]
+        isinstance(s, HiPspec) for s in tree_leaves(out_specs))
+
     try:
       out_ft = shard_map_p.bind(
           *dyn_args, subfuns=(f_wrapped,), mesh=mesh, in_specs=in_specs_flat,
@@ -1287,7 +1291,11 @@ def _make_scoped_manual_sharding(ctx, mesh, spec):
 # Eager evaluation
 
 def get_mesh_from_args(args_flat, mesh):
-  for a in args_flat:
+  lo_args = [lo_a for a in args_flat
+             for lo_a in (typeof(a).lower_val(a)
+                          if typeof(a).is_high and not isinstance(typeof(a), core.ShapedArray)
+                          else (a,))]
+  for a in lo_args:
     if (hasattr(a, 'sharding') and isinstance(a.sharding, NamedSharding)
         and not a.sharding.mesh.is_scalar):  # pyrefly: ignore[missing-attribute]
 
@@ -1318,6 +1326,48 @@ def _spec_to_mat(spec) -> core.ManualAxisType:
                              unreduced=spec.unreduced, reduced=spec.reduced,
                              unreduced_kind=spec.unreduced_kind)
 
+def _has_hi_types_or_specs(avals, specs) -> bool:
+  from jax._src.hijax import HiPspec
+  return (any(a.is_high and not isinstance(a, core.ShapedArray) for a in avals)
+          or any(isinstance(s, HiPspec) for s in specs))
+
+def _shard_map_impl_high(trace, fun, args, *, mesh, in_specs,
+                         check_vma, newly_manual_axes, debug_info):
+  inner_mesh = _as_manual_mesh(mesh, newly_manual_axes)
+  in_avals = [typeof(arg) for arg in args]
+  in_avals_ = map(partial(shard_aval, mesh, newly_manual_axes, check_vma),
+                  in_specs, in_avals)
+  with (_extend_axis_env(mesh, newly_manual_axes), use_abstract_mesh(inner_mesh),
+        config._check_vma(check_vma)):
+    in_avals_flat_tree = ft.flatten((in_avals_, {}))
+    jaxpr, out_data = pe.trace_to_jaxpr(
+        fun, in_avals_flat_tree, debug_info, fun_returns_flat_tree=True,
+        requires_low=True)
+  out_avals_ft, out_specs = out_data.unpack_aux()
+  _check_names(out_specs, out_avals_ft)
+  if check_vma:
+    _check_mats(mesh, out_specs, out_avals_ft)
+  out_avals = [unshard_aval(mesh, check_vma, spec, aval)
+               for spec, aval in zip(out_specs, out_avals_ft)]
+  with (_extend_axis_env(mesh, newly_manual_axes), use_abstract_mesh(inner_mesh),
+        config._check_vma(check_vma)):
+    jaxpr, consts = pe.separate_consts(jaxpr)
+  if config.mutable_array_checks.value:
+    api_util._check_no_aliased_closed_over_refs(debug_info, consts, args)
+  lo_in_specs, squeeze_ins = _lower_shmap_specs(
+      mesh, newly_manual_axes, in_avals, in_specs)
+  lo_out_specs, expand_outs = _lower_shmap_specs(
+      mesh, newly_manual_axes, out_avals, out_specs)
+  lo_args = [lo_x for a, x in zip(in_avals, args) for lo_x in a.lower_val(x)]
+  const_specs = tuple(_repspec(typeof(c)) for c in consts)
+  lo_outs = _bind_squeezed_lo_shmap(
+      trace, lambda *xs: core.eval_jaxpr(jaxpr, (), *xs),
+      (*consts, *lo_args), (*const_specs, *lo_in_specs),
+      (*(() for _ in consts), *squeeze_ins), lo_out_specs, expand_outs,
+      mesh, newly_manual_axes, check_vma,
+      jaxpr.debug_info.with_unknown_names())
+  return out_avals_ft.update(pe.raise_lo_outs(out_avals, lo_outs))
+
 def _shard_map_impl(trace, prim, fun, args, *, mesh, in_specs,
                     check_vma, newly_manual_axes, debug_info):
   del prim
@@ -1325,6 +1375,12 @@ def _shard_map_impl(trace, prim, fun, args, *, mesh, in_specs,
   if isinstance(mesh, AbstractMesh):
     mesh = _concretize_mesh(mesh)
     mesh = get_mesh_from_args(args, mesh)
+  in_avals = [typeof(arg) for arg in args]
+  if (_has_hi_types_or_specs(in_avals, in_specs) or
+      getattr(fun, '_has_hi_out_specs', False)):
+    return _shard_map_impl_high(
+        trace, fun, args, mesh=mesh, in_specs=in_specs, check_vma=check_vma,
+        newly_manual_axes=newly_manual_axes, debug_info=debug_info)
   cur_mesh = get_abstract_mesh()
   args_ = map(partial(_unmatch_spec, mesh, check_vma, cur_mesh, newly_manual_axes),
               in_specs, args)
@@ -2059,12 +2115,79 @@ def _unmentioned2(mesh: Mesh, spec, manual_axes: frozenset[AxisName]
           if n not in name_set]
 
 
+def _has_unmentioned2(mesh: Mesh, spec, manual_axes: frozenset[AxisName]
+                      ) -> bool:
+  from jax._src.hijax import HiPspec
+  if isinstance(spec, HiPspec):
+    return any(_unmentioned2(mesh, lo_sp, manual_axes) for lo_sp in spec.to_lo())
+  return bool(_unmentioned2(mesh, spec, manual_axes))
+
+
+_hi_div_p = core.Primitive('shard_map_hi_div')
+_hi_div_p.is_high = lambda *_, **__: True
+_hi_div_p.def_abstract_eval(lambda aval, *, factors: aval)
+def _hi_div_to_lojax(x, *, factors):
+  aval = typeof(x)
+  lo_vals = aval.lower_val(x)
+  lo_outs = [v if f == 1 or dtypes.dtype(v) == dtypes.float0 else v / f
+             for v, f in zip(lo_vals, factors)]
+  return aval.raise_val(*lo_outs)
+_hi_div_p.to_lojax = _hi_div_to_lojax
+ad.deflinear2(
+    _hi_div_p, lambda ct, _, *, factors: (_hi_div_p.bind(ct, factors=factors),))
+
+_hi_psum_p = core.Primitive('shard_map_hi_psum')
+_hi_psum_p.is_high = lambda *_, **__: True
+_hi_psum_p.def_abstract_eval(lambda aval, *, axes_per_lo: aval)
+def _hi_psum_to_lojax(x, *, axes_per_lo):
+  aval = typeof(x)
+  lo_vals = aval.lower_val(x)
+  lo_outs = [
+      lax_parallel.psum(v, ax) if ax and dtypes.dtype(v) != dtypes.float0 else v
+      for v, ax in zip(lo_vals, axes_per_lo)]
+  return aval.raise_val(*lo_outs)
+_hi_psum_p.to_lojax = _hi_psum_to_lojax
+ad.deflinear2(
+    _hi_psum_p,
+    lambda ct, _, *, axes_per_lo: (_hi_psum_p.bind(ct, axes_per_lo=axes_per_lo),))
+
+
+def _scale_out_ct(mesh: Mesh, newly_manual_axes: frozenset[AxisName], sp, x):
+  from jax._src.hijax import HiPspec
+  sp_ct = sp.to_ct_spec()
+  if isinstance(sp_ct, HiPspec):
+    factors = tuple(
+        prod(map(mesh.shape.get, _unmentioned2(mesh, lo_sp, newly_manual_axes)))
+        for lo_sp in sp_ct.to_lo())
+    if all(f == 1 for f in factors):
+      return x
+    return _hi_div_p.bind(x, factors=factors)
+  if dtypes.dtype(x) == dtypes.float0:
+    return x
+  factor = prod(map(mesh.shape.get, _unmentioned2(mesh, sp_ct, newly_manual_axes)))
+  return x / factor if factor != 1 else x
+
+
+def _psum_left_ct(mesh: Mesh, newly_manual_axes: frozenset[AxisName], sp, x):
+  from jax._src.hijax import HiPspec
+  sp_ct = sp.to_ct_spec()
+  if isinstance(sp_ct, HiPspec):
+    axes_per_lo = tuple(
+        tuple(_unmentioned2(mesh, lo_sp, newly_manual_axes))
+        for lo_sp in sp_ct.to_lo())
+    if not any(axes_per_lo):
+      return x
+    return _hi_psum_p.bind(x, axes_per_lo=axes_per_lo)
+  return lax_parallel.psum(
+      x, tuple(_unmentioned2(mesh, sp_ct, newly_manual_axes)))
+
+
 def _check_grad_refs(args, in_specs, mesh, check_vma, newly_manual_axes):
   ref_specs: dict[int, P] = {}
   for x, sp in zip(args, in_specs):
     if not isinstance(x, ad.RefAccum):
       continue
-    if not check_vma and _unmentioned2(mesh, sp.to_ct_spec(), newly_manual_axes):
+    if not check_vma and _has_unmentioned2(mesh, sp.to_ct_spec(), newly_manual_axes):
       raise NotImplementedError(
           "Differentiating a shard_map with check_vma=False into a gradient Ref "
           "for an argument whose in_specs don't mention all manual mesh axes.")
@@ -2077,13 +2200,10 @@ def _check_grad_refs(args, in_specs, mesh, check_vma, newly_manual_axes):
 def _shard_map_transpose_fancy(out_cts, *args, jaxpr: core.Jaxpr, mesh,
                                in_specs, out_specs, check_vma,
                                newly_manual_axes):
-  unmentioned = lambda sp: tuple(
-      _unmentioned2(mesh, sp.to_ct_spec(), newly_manual_axes))
-  mb_div = lambda x, y: x / y if y != 1 else x
   out_cts = [
       ad.Zero(shard_aval(mesh, newly_manual_axes, check_vma, sp.to_ct_spec(), x.aval))
-      if type(x) is ad.Zero else x if check_vma or dtypes.dtype(x) == dtypes.float0
-      else mb_div(x, prod(map(mesh.shape.get, unmentioned(sp))))
+      if type(x) is ad.Zero else x if check_vma
+      else _scale_out_ct(mesh, newly_manual_axes, sp, x)
       for sp, x in zip(out_specs, out_cts)
   ]
 
@@ -2105,7 +2225,7 @@ def _shard_map_transpose_fancy(out_cts, *args, jaxpr: core.Jaxpr, mesh,
     left_cts = [x.freeze() if isinstance(x, ad.ValAccum) else None
                 for x in accums]
     left_cts = [x if x is None or type(x) is ad.Zero or check_vma
-                else lax_parallel.psum(x, unmentioned(sp))
+                else _psum_left_ct(mesh, newly_manual_axes, sp, x)
                 for sp, x in zip(in_specs, left_cts)]
     left_specs_nz = tuple(
         sp.to_ct_spec() for ct, sp in zip(left_cts, in_specs)
