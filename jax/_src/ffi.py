@@ -571,7 +571,7 @@ def ffi_call(
         input_output_aliases=tuple(static_input_output_aliases),
         custom_call_api_version=custom_call_api_version,
         legacy_backend_config=legacy_backend_config,
-        attributes=_wrap_kwargs_hashable(kwargs),
+        attributes=_wrap_kwargs_hashable(kwargs, target_name=target_name),
     )
     if multiple_results:
       if isinstance(result_shape_dtypes, tuple):
@@ -588,34 +588,49 @@ def ffi_call(
 # structs. Since these arguments will eventually be embedded in the HLO as
 # dense attributes, we assume that they are small and hash by making an
 # immutable copy and hashing by value.
-def _wrap_kwargs_hashable(kwargs: dict[str, Any]) -> Sequence[tuple[str, Any]]:
-  hashable_kwargs: list[tuple[str, Any]] = []
-  for k, v in sorted(kwargs.items()):
-    if isinstance(v, np.ndarray):
-      hashable_kwargs.append((k, HashableArray(v)))
-    elif isinstance(v, dict):
-      hashable_kwargs.append((k, FrozenDict(v)))
-    else:
-      try:
-        hash(v)
-      except TypeError as e:
-        raise TypeError(
-            f"Non-hashable keyword argument to ffi_call {k}: {v}") from e
-      else:
-        hashable_kwargs.append((k, v))
-  return tuple(hashable_kwargs)
+def _wrap_hashable_value(
+    key: str, val: Any, *, target_name: str | None = None
+) -> Any:
+  if isinstance(val, np.ndarray):
+    return HashableArray(val)
+  if isinstance(val, dict):
+    return FrozenDict({
+        k: _wrap_hashable_value(
+            f"{key}[{k!r}]", v, target_name=target_name
+        )
+        for k, v in val.items()
+    })
+  try:
+    hash(val)
+  except TypeError as e:
+    target = f" for target '{target_name}'" if target_name is not None else ""
+    raise TypeError(
+        f"Non-hashable keyword argument {key}={val!r} to ffi_call{target}. "
+        "Expected a hashable value, a numpy.ndarray, or a dict of supported "
+        "values."
+    ) from e
+  return val
+
+
+def _unwrap_hashable_value(val: Any) -> Any:
+  if isinstance(val, HashableArray):
+    return val.val
+  if isinstance(val, FrozenDict):
+    return {k: _unwrap_hashable_value(v) for k, v in val._d.items()}
+  return val
+
+
+def _wrap_kwargs_hashable(
+    kwargs: dict[str, Any], *, target_name: str | None = None
+) -> Sequence[tuple[str, Any]]:
+  return tuple(
+      (k, _wrap_hashable_value(k, v, target_name=target_name))
+      for k, v in sorted(kwargs.items())
+  )
 
 
 def _unwrap_kwargs_hashable(kwargs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
-  unwrapped_kwargs: dict[str, Any] = {}
-  for k, v in kwargs:
-    if isinstance(v, HashableArray):
-      unwrapped_kwargs[k] = v.val
-    elif isinstance(v, FrozenDict):
-      unwrapped_kwargs[k] = v._d
-    else:
-      unwrapped_kwargs[k] = v
-  return unwrapped_kwargs
+  return {k: _unwrap_hashable_value(v) for k, v in kwargs}
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

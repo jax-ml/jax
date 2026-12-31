@@ -28,6 +28,7 @@ from jax.sharding import PartitionSpec as P
 from jax._src import core
 from jax._src import dispatch
 from jax._src import dtypes
+from jax._src import ffi
 from jax._src import test_util as jtu
 from jax._src.interpreters import mlir
 from jax._src.layout import Layout
@@ -208,6 +209,48 @@ class FfiTest(jtu.JaxTestCase):
     with self.assertRaises(Exception) as manager:
       fun(jnp.ones(5))
     self.assertNotIsInstance(manager.exception, TypeError)
+
+    def fun_nested(x):
+      return jax.ffi.ffi_call("test_ffi", x)(
+          x,
+          non_hashable_arg={
+              "a": 1,
+              "arr": np.arange(3, dtype=np.int64),
+              "nested": {"b": np.array([4, 5], dtype=np.int32)},
+          },
+      )
+
+    jaxpr_str = str(jax.make_jaxpr(fun_nested)(jnp.ones(5)))
+    self.assertIn("FrozenDict", jaxpr_str)
+    self.assertIn("HashableArray", jaxpr_str)
+    hlo = jax.jit(fun_nested).lower(jnp.ones(5)).as_text()
+    self.assertIn("arr = dense<[0, 1, 2]> : tensor<3xi64>", hlo)
+    self.assertIn("nested = {b = dense<[4, 5]> : tensor<2xi32>}", hlo)
+    with self.assertRaises(Exception) as manager:
+      fun_nested(jnp.ones(5))
+    self.assertNotIsInstance(manager.exception, TypeError)
+
+    # Equal-valued nested dicts should hash and compare equal (and ignore
+    # subsequent mutation of the caller's NumPy array).
+    arr1 = np.array([1, 2, 3], dtype=np.int64)
+    arr2 = np.array([1, 2, 3], dtype=np.int64)
+    w1 = ffi._wrap_kwargs_hashable({"cfg": {"arr": arr1, "n": 2}})
+    w2 = ffi._wrap_kwargs_hashable({"cfg": {"arr": arr2, "n": 2}})
+    self.assertEqual(w1, w2)
+    self.assertEqual(hash(w1), hash(w2))
+    arr1[0] = 999
+    self.assertEqual(w1, w2)
+
+    # Non-hashable values nested inside a dict should raise a clear TypeError.
+    with self.assertRaisesRegex(
+        TypeError,
+        r"Non-hashable keyword argument cfg\['bad'\]=\[1, 2\] to ffi_call for "
+        r"target 'test_ffi'\. Expected a hashable value, a numpy\.ndarray, or "
+        r"a dict of supported values\.",
+    ):
+      jax.ffi.ffi_call("test_ffi", jnp.ones(5))(
+          jnp.ones(5), cfg={"bad": [1, 2]}
+      )
 
   @jtu.sample_product(shape=[(6, 5), (4, 5, 6)])
   @jtu.run_on_devices("gpu", "cpu")
