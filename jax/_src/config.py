@@ -742,7 +742,7 @@ def int_state(
   Returns:
     A contextmanager to control the thread-local state value.
   """
-  if not isinstance(default, int):
+  if isinstance(default, bool) or not isinstance(default, int):
     raise TypeError(f"Default value must be of type int, got {default} "
                     f"of type {getattr(type(default), '__name__', type(default))}")
   name = name.lower()
@@ -755,7 +755,8 @@ def int_state(
   config._contextmanager_flags.add(name)
 
   def parser(new_val):
-    if new_val is not None and not isinstance(new_val, int):
+    if new_val is not None and (isinstance(new_val, bool) or
+                                not isinstance(new_val, int)):
       raise ValueError(f'new int config value must be None or of type int, '
                        f'got {new_val} of type {type(new_val)}')
     if new_val is not None and validator is not None:
@@ -808,7 +809,8 @@ def float_state(
   config._contextmanager_flags.add(name)
 
   def parser(new_val):
-    if new_val is not None and not isinstance(new_val, (float, int)):
+    if new_val is not None and (isinstance(new_val, bool) or
+                                not isinstance(new_val, (float, int))):
       raise ValueError(
         f'new float config value must be None or of type float, '
         f'got {new_val} of type {type(new_val)}')
