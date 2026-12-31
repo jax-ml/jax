@@ -946,6 +946,8 @@ def _allreduce_impl(prim, pos_reducer, arg, *, axes, axis_index_groups):
   return pos_reducer(arg, axes)
 
 def _allreduce_effectful_abstract_eval(aval, *, axes, axis_index_groups):
+  assert not config._check_vma.value
+  assert aval.mat.empty, aval.mat
   _check_axis_names(axes, 'psum')
   named_axes = tuple(axis for axis in axes if not isinstance(axis, int))
   pos_axes = tuple(axis for axis in axes if isinstance(axis, int))
@@ -955,10 +957,12 @@ def _allreduce_effectful_abstract_eval(aval, *, axes, axis_index_groups):
                        f"named axes, but got: {axes}")
   core.check_avals_context_mesh([aval], 'psum')
   check_unreduced_args([aval], axes, 'psum')
-  out_aval = ShapedArray(
-      lax._reduce_op_shape_rule(aval, axes=pos_axes), aval.dtype,
-      weak_type=aval.weak_type,
-      sharding=lax._reduce_op_sharding_rule(aval, axes=pos_axes))
+  if pos_axes:
+    out_aval = aval.update(
+        shape=lax._reduce_op_shape_rule(aval, axes=pos_axes),
+        sharding=lax._reduce_op_sharding_rule(aval, axes=pos_axes))
+  else:
+    out_aval = aval
   return out_aval, {core.NamedAxisEffect(axis) for axis in named_axes}
 
 # TODO(yashkatariya): Replace this with _psum_invariant_abstract_eval

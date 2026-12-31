@@ -3580,6 +3580,19 @@ class ShardMapPartitioningTest(jtu.JaxTestCase):
     self.assertArraysEqual(red, x)
     self.assertArraysEqual(s, np.array([[4., 6.], [8., 10.]], dtype=np.float32))
 
+  @jtu.with_explicit_mesh((2, 2), ('m', 'e'))
+  def test_psum_preserves_aval_metadata(self, mesh):
+    x = jax.device_put(np.arange(4, dtype=np.float32), P('m', reduced={'e'}))
+
+    @jax.jit
+    @jax.shard_map(out_specs=P('m'), axis_names=frozenset({'m'}))
+    def f(a):
+      return lax.psum(a, 'm') + a
+
+    out = f(x)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P('m', reduced={'e'})))
+    self.assertArraysEqual(out, np.array([2., 5., 4., 7.], dtype=np.float32))
+
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_result_info_and_xla_metadata_isolation(self, mesh):
     x = jax.device_put(np.arange(4, dtype=np.float32), P('x'))
