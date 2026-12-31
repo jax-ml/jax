@@ -415,7 +415,11 @@ def lift_jvp(num_consts: int, jvp_jaxpr_fun: lu.WrappedFun) -> lu.WrappedFun:
     zeros = [type(t) is SymbolicZero for t in tangents]
     jvp_jaxpr, jvp_consts, out_zeros = jvp_jaxpr_fun.call_wrapped(*zeros)
     nonzero_tangents = [t for t in tangents if type(t) is not SymbolicZero]
-    out = core.eval_jaxpr(jvp_jaxpr, jvp_consts, *primals, *nonzero_tangents)
+    # Closed-over consts hoisted into the jaxpr are passed first.
+    nconsts = (len(jvp_jaxpr.all_invars) - len(jvp_consts) -
+               len(primals) - len(nonzero_tangents))
+    out = core.eval_jaxpr(jvp_jaxpr, jvp_consts, *xs[:nconsts], *primals,
+                          *nonzero_tangents)
     out_primals, nz_out_tangents = split_list(out, [len(out_zeros)])
     nz_out_tangents_ = iter(nz_out_tangents)
     out_tangents = [SymbolicZero(core.typeof(p).to_tangent_aval())

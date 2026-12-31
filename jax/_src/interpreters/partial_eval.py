@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import namedtuple
 from collections.abc import Callable, Sequence
 import contextlib
+import contextvars
 from dataclasses import dataclass
 from functools import partial
 import itertools as it
@@ -1910,10 +1911,33 @@ class DynamicJaxprTrace(core.Trace):
     fun_jaxpr, out_avals, consts = trace_to_jaxpr_dynamic(fun, in_avals, lower=self.requires_low)
     self.frame.is_high |= fun_jaxpr.is_high
     closed_fun_jaxpr = convert_constvars_jaxpr(fun_jaxpr)
+    const_tracers = list(map(to_jaxpr_tracer, consts))
+
+    # A rule that closes over a tracer must be traced now, while the tracer is
+    # still live. Otherwise tracing it later, e.g. in grad(jit(f)), fails.
+    eager_jvp = None
+    active = _eager_jvp_rules.get()
+    if (not symbolic_zeros and id(jvp.f) not in active
+        and _closes_over_tracer(jvp.f)):
+      token = _eager_jvp_rules.set(active | {id(jvp.f)})
+      try:
+        jvp_, out_zeros_fn = _jvp_jaxpr_zeros(jvp, (False,) * len(in_avals), ())
+        fresh = [s for s in (*jvp.stores, *jvp_.stores) if s is not None]
+        with lu.store_scope(fresh=fresh):
+          jaxpr, _, jvp_consts = trace_to_jaxpr_dynamic(
+              jvp_.with_unknown_names(), (*in_avals, *in_tangent_avals),
+              lower=self.requires_low)
+          out_zeros = out_zeros_fn()
+        jaxpr, jvp_consts = _hoist_consts(jaxpr, jvp_consts, const_tracers)
+        eager_jvp = (jaxpr, jvp_consts, out_zeros)
+      finally:
+        _eager_jvp_rules.reset(token)
 
     @partial(lu.wrap_init, debug_info=jvp.debug_info)
     @_memoize
     def jvp_jaxpr_thunk(*in_zeros):
+      if eager_jvp is not None and not any(in_zeros):
+        return eager_jvp
       for store in jvp.stores: store and store.reset()
       nz_tangent_avals, zero_avals = partition_list(in_zeros, in_tangent_avals)
       jvp_, out_zeros = _jvp_jaxpr_zeros(jvp, in_zeros, tuple(zero_avals))
@@ -1922,7 +1946,6 @@ class DynamicJaxprTrace(core.Trace):
                                                     in_avals_, lower=self.requires_low)
       return jaxpr, out_consts, out_zeros()
 
-    const_tracers = map(to_jaxpr_tracer, consts)
     return self.emit_eqn(
         [*const_tracers, *tracers], out_avals, prim,
         dict(call_jaxpr=closed_fun_jaxpr,
@@ -2031,6 +2054,38 @@ def _custom_vjp_closure_error(name, tracer):
       "differentiated (as in grad(jit(f))), after that trace has ended. Pass "
       "the value to the function as an argument instead, or differentiate "
       "before staging, as in jit(grad(f))."))
+
+_eager_jvp_rules = contextvars.ContextVar('_eager_jvp_rules',
+                                          default=frozenset())
+
+def _closes_over_tracer(f):
+  for cell in getattr(f, '__closure__', None) or ():
+    try:
+      if isinstance(cell.cell_contents, Tracer):
+        return True
+    except ValueError:
+      pass
+  return False
+
+def _hoist_consts(jaxpr, consts, const_tracers):
+  # Turn consts that are also custom_jvp_call inputs into explicit invars, so
+  # lift_jvp can pass their current values.
+  pos = {id(t): i for i, t in enumerate(const_tracers)}
+  hoisted = [None] * len(const_tracers)
+  invars, new_consts = [], []
+  for v, c in zip(jaxpr.invars[:len(consts)], consts):
+    i = pos.get(id(c))
+    if i is None:
+      invars.append(v)
+      new_consts.append(c)
+    else:
+      hoisted[i] = v
+  gensym = core.gensym()
+  extra = [v if v is not None else gensym(t.aval)
+           for v, t in zip(hoisted, const_tracers)]
+  return (jaxpr.replace(invars=[*invars, *extra,
+                                *jaxpr.invars[len(consts):]]),
+          new_consts)
 
 @lu.transformation_with_aux2
 def _jvp_jaxpr_zeros(f, store, in_zeros, zero_avals, *primal_tangent_avals):

@@ -850,6 +850,28 @@ class CustomJVPTest(jtu.JaxTestCase):
     self.assertAllClose(primals ,     jnp.arange(3., dtype='float32'))
     self.assertAllClose(tangents, 2 * jnp.arange(3., dtype='float32'))
 
+  def test_closure_with_vmap_jit(self):
+    # https://github.com/jax-ml/jax/issues/43780
+    def h(z):
+      def f(x):
+        @jax.custom_jvp
+        def g(y):
+          return x * y
+
+        @g.defjvp
+        def g_jvp(primals, tangents):
+          return x * primals[0], x * tangents[0]
+
+        return g(z)
+
+      return jax.vmap(f)(jnp.arange(3., dtype='float32')).sum()
+
+    z = jnp.float32(1.)
+    primals, tangents = jax.jvp(jax.jit(h), (z,), (jnp.float32(2.),))
+    self.assertAllClose(primals, 3.)
+    self.assertAllClose(tangents, 6.)
+    self.assertAllClose(jax.grad(jax.jit(h))(z), 3.)
+
   def test_float0(self):
     scalar_float0 = jnp.zeros((), dtype=float0)
     @jax.custom_jvp
@@ -5674,6 +5696,7 @@ class CustomJVP3Test(CustomJVPTest):
   def test_dce(self): pass
 
   def test_closure_with_vmap2(self): pass
+  def test_closure_with_vmap_jit(self): pass
 
   def test_hard_stuff2(self):
     # Like the base test, except the differentiated cases: the batchedness of
