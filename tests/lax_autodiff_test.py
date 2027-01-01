@@ -1239,6 +1239,73 @@ class LaxAutodiffTest(jtu.JaxTestCase):
     y = rng(update_shape, dtype)
     check_grads(scatter, (x, y), 2, ["fwd", "rev"], 1e-2, 1e-2, 1.)
 
+  @jtu.sample_product(
+    [dict(arg_shape=arg_shape, idxs=idxs, dnums=dnums,
+          update_shape=update_shape)
+      for arg_shape, idxs, update_shape, dnums in [
+          ((5,), np.array([[0], [2]]), (2,), lax.ScatterDimensionNumbers(
+            update_window_dims=(), inserted_window_dims=(0,),
+            scatter_dims_to_operand_dims=(0,))),
+          ((10,), np.array([[0], [4], [8]]), (3, 2),
+           lax.ScatterDimensionNumbers(
+            update_window_dims=(1,), inserted_window_dims=(),
+            scatter_dims_to_operand_dims=(0,))),
+          ((10, 5,), np.array([[0], [2], [1]]), (3, 3),
+           lax.ScatterDimensionNumbers(
+            update_window_dims=(1,), inserted_window_dims=(0,),
+            scatter_dims_to_operand_dims=(0,))),
+      ]
+    ],
+    [dict(mode=mode, out_of_bounds=out_of_bounds)
+      for mode, out_of_bounds in [
+          ("clip", False), ("fill", False), ("fill", True),
+          ("promise_in_bounds", False)]
+    ],
+    dtype=grad_float_dtypes,
+  )
+  def testScatterMulGrad(self, arg_shape, dtype, idxs, update_shape, dnums,
+                         mode, out_of_bounds):
+    rng = jtu.rand_default(self.rng())
+    if out_of_bounds:
+      idxs = idxs.copy()
+      idxs[-1] = arg_shape[0]
+    scatter_mul = lambda x, y: lax.scatter_mul(
+      x, idxs, y, dimension_numbers=dnums, unique_indices=True, mode=mode)
+    x = rng(arg_shape, dtype)
+    y = rng(update_shape, dtype)
+    check_grads_bilinear(scatter_mul, (x, y), 2, ["fwd", "rev"], 1e-2, 1e-2)
+
+  def testScatterMulGradOnlyReadsUpdatedElements(self):
+    x = jnp.arange(1., 101.).at[50].set(jnp.inf)
+    f = lambda y: x.at[3].multiply(y)
+
+    # Only x[3] is needed to differentiate with respect to y, so x shouldn't be
+    # saved for the backward pass.
+    _, f_vjp = jax.vjp(f, 2.)
+    for residual in jax.tree.leaves(f_vjp):
+      if residual.shape == x.shape:
+        self.assertAllClose(residual, jnp.zeros_like(x))
+
+    # Elements that aren't updated don't contribute, even if they're infinite.
+    _, tangent = jax.jvp(f, (2.,), (1.,))
+    self.assertAllClose(tangent, jnp.zeros_like(x).at[3].set(x[3]))
+    grad = jax.grad(lambda y: f(y)[:10].sum())(2.)
+    self.assertAllClose(grad, x[3], check_dtypes=False)
+
+  def testScatterMulGradPythonScalarUpdate(self):
+    dnums = lax.ScatterDimensionNumbers(
+        update_window_dims=(), inserted_window_dims=(0,),
+        scatter_dims_to_operand_dims=(0,))
+    f = lambda y: lax.scatter_mul(
+        jnp.arange(5.), np.array([3]), y, dnums, unique_indices=True).sum()
+    self.assertAllClose(jax.grad(f)(2.), 3., check_dtypes=False)
+
+  def testScatterMulJvpEmptyOperand(self):
+    f = lambda y: jnp.ones(0).at[jnp.array([0, 1])].multiply(
+        y, unique_indices=True, mode="drop")
+    _, tangent = jax.jvp(f, (jnp.ones(2),), (jnp.ones(2),))
+    self.assertEqual(tangent.shape, (0,))
+
   def testScatterGradSymbolicZeroUpdate(self):
     # https://github.com/jax-ml/jax/issues/1901
     def f(x):

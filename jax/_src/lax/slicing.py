@@ -3208,6 +3208,30 @@ def _scatter_addsub_jvp(
   return val_out, tangent_out
 
 
+def _gather_params_from_scatter(operand_shape, updates_shape,
+                                dimension_numbers):
+  """Parameters for a gather that reads the elements a scatter writes."""
+  gather_dnums = GatherDimensionNumbers(
+      offset_dims=dimension_numbers.update_window_dims,
+      collapsed_slice_dims=dimension_numbers.inserted_window_dims,
+      start_index_map=dimension_numbers.scatter_dims_to_operand_dims,
+      operand_batching_dims=dimension_numbers.operand_batching_dims,
+      start_indices_batching_dims=dimension_numbers.scatter_indices_batching_dims,
+  )
+  slice_sizes = []
+  pos = 0
+  for i in range(len(operand_shape)):
+    if (
+        i in dimension_numbers.inserted_window_dims
+        or i in dimension_numbers.operand_batching_dims
+    ):
+      slice_sizes.append(1)
+    else:
+      slice_sizes.append(updates_shape[dimension_numbers.update_window_dims[pos]])
+      pos += 1
+  return gather_dnums, slice_sizes
+
+
 def _scatter_addsub_transpose_rule(
     prim, t, operand, indices, updates, *, update_jaxpr, update_consts,
     dimension_numbers, indices_are_sorted, unique_indices, mode, out_sharding):
@@ -3225,24 +3249,8 @@ def _scatter_addsub_transpose_rule(
       operand_t = t
 
     if ad.is_undefined_primal(updates):
-      gather_dnums = GatherDimensionNumbers(
-          offset_dims=dimension_numbers.update_window_dims,
-          collapsed_slice_dims=dimension_numbers.inserted_window_dims,
-          start_index_map=dimension_numbers.scatter_dims_to_operand_dims,
-          operand_batching_dims=dimension_numbers.operand_batching_dims,
-          start_indices_batching_dims=dimension_numbers.scatter_indices_batching_dims,
-      )
-      slice_sizes = []
-      pos = 0
-      for i in range(len(t.shape)):
-        if (
-            i in dimension_numbers.inserted_window_dims
-            or i in dimension_numbers.operand_batching_dims
-        ):
-          slice_sizes.append(1)
-        else:
-          slice_sizes.append(updates_shape[dimension_numbers.update_window_dims[pos]])
-          pos += 1
+      gather_dnums, slice_sizes = _gather_params_from_scatter(
+          t.shape, updates_shape, dimension_numbers)
       update_t = gather(t, indices, dimension_numbers=gather_dnums,
                         slice_sizes=slice_sizes, mode=mode, fill_value=0,
                         out_sharding=updates.aval.sharding)
@@ -3273,24 +3281,8 @@ def _scatter_mul_transpose_rule(t, operand, indices, updates, *,
       if not unique_indices:
         raise NotImplementedError(
           "scatter_mul gradients are only implemented if `unique_indices=True`")
-      gather_dnums = GatherDimensionNumbers(
-          offset_dims=dimension_numbers.update_window_dims,
-          collapsed_slice_dims=dimension_numbers.inserted_window_dims,
-          start_index_map=dimension_numbers.scatter_dims_to_operand_dims,
-          operand_batching_dims=dimension_numbers.operand_batching_dims,
-          start_indices_batching_dims=dimension_numbers.scatter_indices_batching_dims,
-      )
-      slice_sizes = []
-      pos = 0
-      for i in range(len(t.shape)):
-        if (
-            i in dimension_numbers.inserted_window_dims
-            or i in dimension_numbers.operand_batching_dims
-        ):
-          slice_sizes.append(1)
-        else:
-          slice_sizes.append(updates_shape[dimension_numbers.update_window_dims[pos]])
-          pos += 1
+      gather_dnums, slice_sizes = _gather_params_from_scatter(
+          t.shape, updates_shape, dimension_numbers)
       update_t = gather(lax.mul(t, operand), indices,
                         dimension_numbers=gather_dnums, slice_sizes=slice_sizes,
                         mode=mode, fill_value=0,
@@ -3399,21 +3391,43 @@ scatter_mul_p = standard_primitive(
     vma_rule=partial(core.standard_vma_rule, 'scatter_mul'),
     memory_space_rule=_scatter_memory_space_rule)
 
-def _scatter_mul_jvp_rhs(g, x, i, y, *, dimension_numbers,
-                         indices_are_sorted, unique_indices, mode,
-                         out_sharding, **kw):
-  if not unique_indices:
-    raise NotImplementedError(
-      "scatter_mul gradients are only implemented if `unique_indices=True`")
-  return lax.mul(x, scatter_add(
-      ad_util.zeros_like_jaxval(x), i, g, dimension_numbers=dimension_numbers,
-      indices_are_sorted=indices_are_sorted, unique_indices=unique_indices,
-      mode=mode, out_sharding=out_sharding))
+def _scatter_mul_jvp(primals, tangents, *, dimension_numbers,
+                     indices_are_sorted, unique_indices, mode, out_sharding,
+                     **kw):
+  x, i, y = primals
+  g_x, _, g_y = tangents
+  scatter_kw = dict(dimension_numbers=dimension_numbers,
+                    indices_are_sorted=indices_are_sorted,
+                    unique_indices=unique_indices, mode=mode,
+                    out_sharding=out_sharding)
+  val_out = scatter_mul_p.bind(x, i, y, **scatter_kw, **kw)
+  if type(g_x) is ad_util.Zero:
+    tangent_out = ad_util.p2tz(val_out)
+  else:
+    tangent_out = scatter_mul_p.bind(g_x, i, y, **scatter_kw, **kw)
+  if type(g_y) is not ad_util.Zero:
+    if not unique_indices:
+      raise NotImplementedError(
+        "scatter_mul gradients are only implemented if `unique_indices=True`")
+    if core.is_empty_shape(np.shape(x)) or any(
+        core.typeof(a).sharding.mesh._any_axis_explicit for a in (x, i, y)):
+      # Reading from an empty x is an error. If x is explicitly sharded, reading
+      # from it can need communication, which multiplying by all of it doesn't.
+      g_out = lax.mul(x, scatter_add(ad_util.zeros_like_jaxval(x), i, g_y,
+                                     **scatter_kw))
+      tangent_out = ad.add_tangents(tangent_out, g_out)
+    else:
+      # Only the elements of x that are scattered to contribute, so read just
+      # those. Multiplying by all of x would make it a residual of the gradient.
+      gather_dnums, slice_sizes = _gather_params_from_scatter(
+          np.shape(x), np.shape(y), dimension_numbers)
+      x_i = gather(x, i, dimension_numbers=gather_dnums,
+                   slice_sizes=slice_sizes, mode=mode, fill_value=0)
+      tangent_out = scatter_add(ad.instantiate_zeros(tangent_out), i,
+                                lax.mul(g_y, x_i), **scatter_kw)
+  return val_out, tangent_out
 
-ad.defjvp(scatter_mul_p,
-          lambda g, x, i, y, **kw: scatter_mul_p.bind(g, i, y, **kw),
-          None,
-          _scatter_mul_jvp_rhs)
+ad.primitive_jvps[scatter_mul_p] = _scatter_mul_jvp
 ad.primitive_transposes[scatter_mul_p] = _scatter_mul_transpose_rule
 batching.fancy_primitive_batchers[scatter_mul_p] = (
   partial(_scatter_batching_rule, scatter_mul_p))
