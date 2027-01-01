@@ -438,6 +438,39 @@ class JetTest(jtu.JaxTestCase):
       return jit(lambda x: x * x)(x)
     self.unary_check(f, rtol=2e-4)
 
+  def test_custom_jvp(self):
+    if jax.config.jax_custom_jvp3:
+      self.skipTest("jet doesn't support custom_jvp3")
+
+    @jax.custom_jvp
+    def f(x, n, y):
+      return jnp.round(x) * n * y, n
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      (x, n, y), (x_dot, n_dot, y_dot) = primals, tangents
+      return f(x, n, y), (x_dot * n * y + jnp.sin(x) * n * y_dot, n_dot)
+
+    for fun, x in [(jax.nn.silu, 0.5), (jax.nn.gelu, 0.5), (jax.nn.relu, 0.),
+                   (lambda x: f(x, 3, x ** 2)[0], 0.7),
+                   (lambda x: f(2., 3, x)[0], 0.7)]:
+      for fun in [fun, jit(fun)]:
+        with self.subTest(fun=fun):
+          self.check_jet(fun, (x,), ([1., 0.5, 0.2],), atol=1e-3, rtol=1e-3)
+    self.assertAllClose(jet(jax.nn.gelu, (0.5,), ([],))[0], jax.nn.gelu(0.5))
+    _, (_, y2) = jet(jax.nn.silu, (0.5,), ([1., 0.5],))
+    self.assertTrue(y2.weak_type)
+
+  def test_custom_jvp_shard_map(self):
+    if jax.config.jax_custom_jvp3:
+      self.skipTest("jet doesn't support custom_jvp3")
+
+    mesh = jtu.create_mesh((1,), ('a',))
+    spec = jax.sharding.PartitionSpec('a')
+    f = lambda x: jet(jax.nn.silu, (x,), ([x, x],))
+    x = jnp.arange(1., 5.)
+    result = jax.shard_map(f, mesh=mesh, in_specs=spec, out_specs=spec)(x)
+    self.assertAllClose(result, f(x))
+
   def test_post_process_call(self):
     def f(x):
       return jit(lambda y: x * y)(2.)

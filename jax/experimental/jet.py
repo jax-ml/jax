@@ -71,9 +71,11 @@ from jax._src import dispatch
 from jax._src import flattree as ft
 from jax._src import pjit
 from jax._src import sharding_impls
+from jax._src.dtypes import float0
+from jax._src.interpreters import ad
 from jax._src.interpreters import partial_eval as pe
 from jax._src.lax import lax as lax_internal
-from jax._src.util import unzip2, weakref_lru_cache, safe_zip
+from jax._src.util import split_list, unzip2, weakref_lru_cache, safe_zip
 
 
 def jet(fun, primals, series, factorial_scaled=True, **_):
@@ -251,8 +253,7 @@ class JetTrace(core.Trace):
                  for s in series_in]
     with core.set_current_trace(self.parent_trace):
       # TODO(mattjj): avoid always instantiating zeros
-      series_in = [[jnp.zeros(np.shape(x), dtype=jnp.result_type(x))
-                    if t is zero_term else t for t in series]
+      series_in = [[jnp.zeros_like(x) if t is zero_term else t for t in series]
                    for x, series in zip(primals_in, series_in)]
       rule = jet_rules[primitive]
       primal_out, terms_out = rule(primals_in, series_in, **params)
@@ -263,9 +264,52 @@ class JetTrace(core.Trace):
 
   def process_custom_jvp_call(self, primitive, fun, jvp, tracers, /, *,
                               symbolic_zeros):
-    # TODO(mattjj): don't just ignore custom jvp rules?
-    del primitive, jvp  # Unused.
-    return fun.call_wrapped(*tracers)
+    primals_in, series_in = unzip2(map(self.to_primal_terms_pair, tracers))
+    with core.set_current_trace(self.parent_trace):
+      primals_in = [jnp.asarray(x) for x in primals_in]  # may be Python scalars
+    zeros = [ad_util.p2tz(x) for x in primals_in]
+    nonzeros = [s is not zero_series and z.aval.dtype != float0
+                for s, z in zip(series_in, zeros)]
+    if self.order == 0 or not any(nonzeros):
+      avals = tuple(map(core.typeof, primals_in))
+      outs = primitive.bind_with_trace(
+          self.parent_trace, tuple(primals_in), avals,
+          dict(subfuns=(fun, jvp), symbolic_zeros=symbolic_zeros))
+      return [JetTracer(self, x, zero_series) for x in outs]
+
+    # The rule computes y'(t) from x(t) and x'(t), so propagate the series of
+    # x(t) and x'(t) through it, and integrate the result to get that of y(t).
+    def f_jvp(*args):
+      primals, tangents = split_list(args, [len(primals_in)])
+      tangents = iter(tangents)
+      tangents = [next(tangents) if nz else z for z, nz in zip(zeros, nonzeros)]
+      tangents = map(ad_util.replace_internal_symbolic_zeros if symbolic_zeros
+                     else ad.instantiate_zeros, tangents)
+      outs = jvp.call_wrapped(*primals, *tangents)
+      primals_out, tangents_out = split_list(outs, [len(outs) // 2])
+      return [*primals_out, *(
+          ad.instantiate_zeros(ad_util.replace_rule_output_symbolic_zeros(t))
+          for t in tangents_out)]
+
+    with core.set_current_trace(self.parent_trace):
+      terms_in = [[jnp.zeros_like(x) if t is zero_term else t for t in s]
+                  for x, s, nz in zip(primals_in, series_in, nonzeros) if nz]
+      terms_in_ = iter(terms_in)
+      series_in = [next(terms_in_)[:-1] if nz else [] for nz in nonzeros]
+      tangents_in = [ts[0] for ts in terms_in]
+      series_in += [[(i + 2) * t for i, t in enumerate(ts[1:])]
+                    for ts in terms_in]
+      outs, series_out = jet_subtrace(
+          f_jvp, core.TraceTag(), self.order - 1, [*primals_in, *tangents_in],
+          [s or zero_series for s in series_in])
+      primals_out, tangents_out = split_list(outs, [len(outs) // 2])
+      series_out = series_out[len(primals_out):]
+      return [
+          JetTracer(self, x, zero_series if core.typeof(t).dtype == float0 else
+                    [t] + ([jnp.zeros_like(t)] * (self.order - 1)
+                           if s is zero_series else
+                           [u / (i + 2) for i, u in enumerate(s)]))
+          for x, t, s in zip(primals_out, tangents_out, series_out)]
 
   def process_custom_vjp_call(self, primitive, fun, fwd, bwd, tracers, /, *, out_trees, symbolic_zeros):
     del primitive, fwd, bwd, out_trees, symbolic_zeros  # Unused.

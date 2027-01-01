@@ -827,6 +827,9 @@ class CheckifyTransformTests(jtu.JaxTestCase):
     # Grad-of-checkify doesn't crash either.
     x_bar = jax.grad(lambda x: f(x)[1])(3.)
     self.assertAllClose(x_bar, jnp.cos(3.))
+    f = checkify.checkify(jax.jit(sin), errors=checkify.float_checks)
+    x_bar = jax.grad(lambda x: f(x)[1])(3.)
+    self.assertAllClose(x_bar, jnp.cos(3.))
 
     # Checkify-of-jvp adds checks (unlike jvp-of-checkify above).
     g = checkify.checkify(lambda x, xdot: jax.jvp(sin, (x,), (xdot,)),

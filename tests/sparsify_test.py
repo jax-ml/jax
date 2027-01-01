@@ -729,6 +729,10 @@ class SparsifyTest(jtu.JaxTestCase):
     self.assertArraysEqual(result.indices, expected.indices)
     self.assertArraysAllClose(result.data, expected.data)
 
+    # Test calling the function on a dense array.
+    self.assertArraysAllClose(
+        self.sparsify(square)(x.todense()), x.todense() ** 2)
+
     # Test evaluating the custom gradient.
     grad_square_sum = jax.grad(lambda x: square(x).sum())
     result = self.sparsify(grad_square_sum)(x)

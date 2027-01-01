@@ -1063,6 +1063,12 @@ def custom_jvp_call_rule(ctx: CheckifyContext, in_err: Error,
   # Semantically, we don't add checks to the JVP rule. To check the result of a
   # JVP rule, one must instead use checkify-of-jvp. Thus this implementation
   # just forwards the input error and code (and trivial tangents) to the output.
+  # Both must return the same errors, so add those that fun may raise up front.
+  err_vals, err_tree = jtu.tree_flatten(in_err)
+  avals = map(core.typeof, [*err_vals, *in_vals])
+  *_, effects = jaxpr_to_checkify_jaxpr(
+      CheckifyContext(), call_jaxpr, enabled_errors, err_tree, *avals)
+  in_err = in_err._add_placeholder_effects(effects)
   err_vals, err_tree = jtu.tree_flatten(in_err)
   dbg = call_jaxpr.debug_info
   if dbg.arg_names is not None:

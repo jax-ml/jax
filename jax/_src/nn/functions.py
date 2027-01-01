@@ -67,6 +67,22 @@ def identity(x: ArrayLike) -> Array:
   """
   return numpy_util.ensure_arraylike("identity", x)
 
+def _save_one_residual(f):
+  """Differentiates an elementwise function as one product with its derivative.
+
+  Differentiating the definition of f instead would save an array of the size of
+  the input for each factor of the derivative.
+  """
+  f_jvp = custom_derivatives.custom_jvp(f)
+  @f_jvp.defjvp
+  # Outside jit, full_like needs a mesh context if x has an explicit sharding.
+  @api.jit(inline=api.Inline.JAX_EARLY)
+  def jvp(primals, tangents):
+    (x,), (g,) = primals, tangents
+    y, dy = api.jvp(f, (x,), (lax.full_like(x, 1),))
+    return y, g * dy
+  return f_jvp
+
 @custom_derivatives.custom_jvp
 @api.jit
 def relu(x: ArrayLike) -> Array:
@@ -288,7 +304,11 @@ def silu(x: ArrayLike) -> Array:
     :func:`sigmoid`
   """
   x_arr = numpy_util.ensure_arraylike("silu", x)
-  return x_arr * sigmoid(x_arr)
+  return _silu(x_arr)
+
+@_save_one_residual
+def _silu(x: Array) -> Array:
+  return x * sigmoid(x)
 
 swish = silu
 
@@ -495,14 +515,18 @@ def gelu(x: ArrayLike, approximate: bool = True) -> Array:
   [x_arr] = numpy_util.promote_args_inexact("gelu", x)
 
   if approximate:
-    sqrt_2_over_pi = np.sqrt(2 / np.pi).astype(x_arr.dtype)
-    cdf = 0.5 * (1.0 + jnp.tanh(sqrt_2_over_pi * (x_arr + 0.044715 * (x_arr ** 3))))
-    return x_arr * cdf
+    return _gelu_tanh(x_arr)
   else:
     sqrt_half = np.sqrt(0.5).astype(x_arr.dtype)
     return jnp.array(
         0.5 * x_arr * (lax.erfc(-x_arr * sqrt_half)), dtype=x_arr.dtype
     )
+
+@_save_one_residual
+def _gelu_tanh(x: Array) -> Array:
+  sqrt_2_over_pi = np.sqrt(2 / np.pi).astype(x.dtype)
+  cdf = 0.5 * (1.0 + jnp.tanh(sqrt_2_over_pi * (x + 0.044715 * (x ** 3))))
+  return x * cdf
 
 @api.jit(static_argnames=("axis",))
 def glu(x: ArrayLike, axis: int = -1) -> Array:
