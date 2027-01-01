@@ -16,18 +16,10 @@ limitations under the License.
 
 #include <memory>
 #include <string>
-#include <string_view>
 
 #include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/numbers.h"
-#include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
-#include "absl/strings/strip.h"
-#include "llvm/MC/MCSubtargetInfo.h"
-#include "llvm/MC/TargetRegistry.h"
-#include "llvm/TargetParser/Triple.h"
 #include "xla/stream_executor/cuda/assemble_compilation_provider.h"
 #include "xla/stream_executor/cuda/compilation_provider.h"
 #include "xla/stream_executor/cuda/compilation_provider_options.h"
@@ -36,80 +28,6 @@ limitations under the License.
 namespace mosaic::gpu {
 
 namespace se = stream_executor;
-
-absl::StatusOr<std::string> GetSmVersion(int major, int minor) {
-  // "base" compute capability as reported by the driver.
-  // For example for a Hopper H200 GPU this would return sm_90, and never
-  // sm_90a.
-  std::string sm_base = absl::StrCat("sm_", major, minor);
-
-  const std::string triple = "nvptx64-nvidia-cuda";
-  const llvm::Triple target_triple(triple);
-  std::string error;
-  const llvm::Target* target =
-      llvm::TargetRegistry::lookupTarget(target_triple, error);
-  if (target == nullptr) {
-    return absl::InternalError(absl::StrFormat(
-        "Failed to lookup LLVM target based on triple %s: %s", triple, error));
-  }
-
-  // Check if there's a variant of the current SM that ends in "a"
-  // (has architecture-specific capabilities)
-  const char* sm_arch_specific = nullptr;
-  {
-    // generic subtarget
-    std::unique_ptr<const llvm::MCSubtargetInfo> subtarget_info{
-        target->createMCSubtargetInfo(target_triple, "", "")};
-    if (subtarget_info == nullptr) {
-      return absl::InternalError(absl::StrFormat(
-          "Failed to get generic LLVM subtarget info for triple %s", triple));
-    }
-    for (const llvm::SubtargetSubTypeKV& subtype :
-         subtarget_info->getAllProcessorDescriptions()) {
-      std::string_view key = subtype.key();
-      if (key.starts_with(sm_base) && key.ends_with('a')) {
-        sm_arch_specific = subtype.key();
-        break;
-      }
-    }
-  }
-  return sm_arch_specific ? sm_arch_specific : sm_base;
-}
-
-absl::StatusOr<int> GetLatestLlvmPtxIsaVersion() {
-  const std::string triple = "nvptx64-nvidia-cuda";
-  const llvm::Triple target_triple(triple);
-  std::string error;
-  const llvm::Target* target =
-      llvm::TargetRegistry::lookupTarget(target_triple, error);
-  if (target == nullptr) {
-    return absl::InternalError(absl::StrFormat(
-        "Failed to lookup LLVM target based on triple %s: %s", triple, error));
-  }
-  // generic subtarget
-  std::unique_ptr<const llvm::MCSubtargetInfo> subtarget_info{
-      target->createMCSubtargetInfo(target_triple, "", "")};
-  if (subtarget_info == nullptr) {
-    return absl::InternalError(absl::StrFormat(
-        "Failed to get generic LLVM subtarget info for triple %s", triple));
-  }
-  int llvm_latest_version = 0;
-  for (const llvm::SubtargetFeatureKV& feature :
-       subtarget_info->getAllProcessorFeatures()) {
-    std::string_view version_string = feature.key();
-    if (absl::ConsumePrefix(&version_string, "ptx")) {
-      int version;
-      if (!absl::SimpleAtoi(version_string, &version)) {
-        return absl::InternalError(
-            absl::StrFormat("Failed to convert PTX ISA version to integer: %s",
-                            version_string));
-      }
-      llvm_latest_version =
-          version > llvm_latest_version ? version : llvm_latest_version;
-    }
-  }
-  return llvm_latest_version;
-}
 
 absl::StatusOr<se::cuda::CompilationProvider*>
 GetAssemblyToBinaryCompilationProvider() {
