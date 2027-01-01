@@ -36,9 +36,9 @@ archive_override(
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
-    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
+    integrity = "sha256-GTIt4sAHu2fTqg8UaggxjqSd1NpUT8c135lUeG/yY5k=",
+    strip_prefix = "rules_ml_toolchain-aeb0bdd16a9c580d76f7a393866ba5c1252faed4",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/aeb0bdd16a9c580d76f7a393866ba5c1252faed4.tar.gz"],
 )
 
 bazel_dep(name = "xla")
@@ -95,17 +95,14 @@ use_repo(
     "stablehlo",
 )
 
-rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
-use_repo(rocm, "config_rocm_hipcc", "local_config_rocm")
-
-# rules_ml_toolchain's own config_rocm_hipcc is a fixed ROCm tarball it documents as
-# test-only, and its ROCm cc toolchain reads it. Point that toolchain at our ROCm.
+# ROCm distribution is downloaded by rules_ml_toolchain (URL and SHA256 come from
+# ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL / ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_HASH, see
+# build/rocm/rocm.bazelrc). Its config_rocm_hipcc backs the ROCm cc toolchain.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
+use_repo(rocm_hermetic, "config_rocm_hipcc")
 
-override_repo(
-    rocm_hermetic,
-    config_rocm_hipcc = "config_rocm_hipcc",
-)
+rocm = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
+use_repo(rocm, "local_config_rocm")
 
 python_version_ext = use_extension("@rules_ml_toolchain//extensions:python_version.bzl", "python_version_ext")
 use_repo(python_version_ext, "python_version_repo")
