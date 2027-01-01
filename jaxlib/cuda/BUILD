@@ -234,6 +234,20 @@ nanobind_extension(
     ],
 )
 
+cuda_library(
+    name = "cusparse_kernels_impl",
+    srcs = ["//jaxlib/gpu:sparse_kernels.cu.cc"],
+    hdrs = ["//jaxlib/gpu:sparse_kernels.h"],
+    deps = [
+        ":cuda_vendor",
+        "//jaxlib/gpu:handle_pool",
+        "@com_google_absl//absl/status:statusor",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@xla//xla/ffi/api:ffi",
+        "@xla//xla/tsl/cuda:cudart",
+    ],
+)
+
 cc_library(
     name = "cusparse_kernels",
     srcs = ["//jaxlib/gpu:sparse_kernels.cc"],
@@ -241,6 +255,7 @@ cc_library(
     deps = [
         ":cuda_gpu_kernel_helpers",
         ":cuda_vendor",
+        ":cusparse_kernels_impl",
         "//jaxlib:ffi_helpers",
         "//jaxlib/gpu:handle_pool",
         "@com_google_absl//absl/status",

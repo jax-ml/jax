@@ -79,6 +79,7 @@ exports_files(srcs = [
     "solver_kernels_ffi.h",
     "sparse.cc",
     "sparse_kernels.cc",
+    "sparse_kernels.cu.cc",
     "sparse_kernels.h",
     "triton.cc",
     "triton_add_kernel.hlo",
