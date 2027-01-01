@@ -170,6 +170,11 @@ def _maybe_physicalize_block_shape(aval, block_shape):
 # that are used to compute the symbolic dimension expression.
 # The second attribute is the MLIR module that contains the SHLO functions that
 # compute the symbolic dimension expression for the placeholder.
+#
+# Additionally, scalar `arith.constant` ops lowered from
+# `shape_poly.dim_as_value_p` are tagged with the discardable unit attribute
+# `tpu.dynamic_dim_placeholder` so specialization can distinguish them from
+# user integer constants that happen to collide with placeholder values.
 
 
 class LoweringDynamicShapeEnv:
@@ -6954,7 +6959,14 @@ def _platform_index_lowering(
 @register_lowering_rule(shape_poly.dim_as_value_p)
 def _dim_as_value_lowering(ctx: LoweringRuleContext, *, dim):
   placeholder = ctx.lowering_context.dynamic_shape_replacement_fn((dim,))[0]
-  return ir_constant(placeholder, mlir_type=_dtype_to_ir_type(jnp.int32))
+  val = ir_constant(placeholder, mlir_type=_dtype_to_ir_type(jnp.int32))
+  if (
+      ctx.lowering_context.dynamic_shape_env is not None
+      and jax_core.is_symbolic_dim(dim)
+  ):
+    assert isinstance(val.owner, (ir.Operation, ir.OpView))
+    val.owner.attributes["tpu.dynamic_dim_placeholder"] = ir.UnitAttr.get()
+  return val
 
 
 @register_lowering_rule(
