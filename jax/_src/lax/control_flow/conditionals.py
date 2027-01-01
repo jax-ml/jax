@@ -948,15 +948,16 @@ def _matching_log_specs(branch_specs):
 def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
   assert not isinstance(index, ad.GradAccum)
   primals_ctrefs, specs = ad.project_accums(args)
-  in_flat, in_tree = tree_flatten((primals_ctrefs, cts_in))
+  in_flat, in_tree = tree_flatten((primals_ctrefs, cts_in, []))
   in_avals = tuple(typeof(x) for x in in_flat)
   trans_branches, out_trees = unzip2(
-      _transpose_jaxpr_fancy(j, in_tree, in_avals, specs, (False,) * len(args),
-                             None, 0)
+      _transpose_jaxpr_fancy(j, in_tree, in_avals, specs, (None,) * len(args),
+                             (False,) * len(args), None, 0)
       for j in branches)
   outs = [tree_unflatten(t, j.out_avals)
           for t, j in zip(out_trees, trans_branches)]
-  branch_cts, branch_logs = unzip2(outs)
+  branch_outs, branch_logs = unzip2(outs)
+  branch_cts = [cts for cts, _ in branch_outs]
   out_nzs = [[not isinstance(x, ad.Zero) for x in cts] for cts in branch_cts]
   out_nz = tuple(map(partial(functools.reduce, operator.or_), zip(*out_nzs)))
   # Each key logged by any branch gets one slot per branch (see CondSum) unless
@@ -975,29 +976,65 @@ def _cond_transpose_fancy(cts_in, index, *args, branches, **params):
         (k, None if _matching_log_specs(branch_specs) else tuple(branch_specs))
     )
   log_spec = tuple(log_spec)
+  # Pass running cotangent sums through the branches, so that e.g. the cotangent
+  # of an indexed read updates the sum in place. Otherwise each branch would
+  # return a dense cotangent for us to add to the sum here.
+  accums, accum_idxs = _accums_to_thread(args, branch_cts)
+  in_flat, in_tree = tree_flatten(
+      (primals_ctrefs, cts_in, [x.val for x in accums]))
+  in_avals = tuple(typeof(x) for x in in_flat)
   trans_branches, out_trees = unzip2(
-      _transpose_jaxpr_fancy(j, in_tree, in_avals, specs, out_nz, log_spec, b)
+      _transpose_jaxpr_fancy(j, in_tree, in_avals, specs, accum_idxs, out_nz,
+                             log_spec, b)
       for b, j in enumerate(branches))
   out_tree, = set(out_trees)
   outs = cond_p.bind(index, *in_flat, branches=(*trans_branches,), **params)
-  cts_out, logs = tree_unflatten(out_tree, outs)
+  (cts_out, accum_vals), logs = tree_unflatten(out_tree, outs)
+  for x, val in zip(accums, accum_vals):
+    x.val = val
   for x, ct in zip(args, cts_out):
     if isinstance(x, ad.ValAccum): x.accum(ct)
   return {k: logs[k] if branch_specs is None else CondSum(index, logs[k])
           for k, branch_specs in log_spec}
 
+def _accums_to_thread(args, branch_cts):
+  """Chooses the ValAccums whose values to pass through the branches.
+
+  Returns the distinct accumulators, and for each arg either its accumulator's
+  index in that list or None.
+  """
+  # The same ValAccum can appear more than once in args. All of its uses must
+  # share one value, or else one use's update would clobber another's.
+  ct_avals: dict[ad.ValAccum, list] = {}
+  for x, *cts in zip(args, *branch_cts):
+    if isinstance(x, ad.ValAccum) and type(x.val) is not ad.Zero:
+      ct_avals.setdefault(x, []).extend(
+          ct for ct in cts if type(ct) is not ad.Zero)
+  # Skip accumulators that no branch adds to. Also skip any with cotangents of a
+  # different type (e.g. dtype), since all branches must return the same type.
+  accums = [x for x, cts in ct_avals.items()
+            if cts and all(core.typematch(typeof(x.val), ct) for ct in cts)]
+  idxs = {x: i for i, x in enumerate(accums)}
+  return accums, tuple(idxs.get(x) if isinstance(x, ad.ValAccum) else None
+                       for x in args)
+
 @util.weakref_lru_cache
-def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs, inst_out, log_spec,
-                           which_branch):
+def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs, accum_idxs,
+                           inst_out, log_spec, which_branch):
   maybe_inst = lambda x, inst: ad.instantiate_zeros(x) if inst else x
   def transposed(*in_flat):
-    primals_ctrefs, cts_in = tree_unflatten(in_tree, in_flat)
+    primals_ctrefs, cts_in, accum_vals = tree_unflatten(in_tree, in_flat)
     args = ad.unproject_accums(specs, primals_ctrefs)
+    accums = [ad.ValAccum(args[accum_idxs.index(i)].aval, val)
+              for i, val in enumerate(accum_vals)]
+    args = [x if i is None else accums[i] for x, i in zip(args, accum_idxs)]
     raw_logs = ad.backward_pass3(jaxpr, False, jaxpr.consts, args, cts_in)
-    cts_out = [maybe_inst(x.freeze(), inst) if isinstance(x, ad.ValAccum)
-               else None for x, inst in zip(args, inst_out)]
+    cts_out = [maybe_inst(x.freeze(), inst)
+               if isinstance(x, ad.ValAccum) and i is None else None
+               for x, i, inst in zip(args, accum_idxs, inst_out)]
+    outs = cts_out, [x.freeze() for x in accums]
     if log_spec is None:
-      return cts_out, raw_logs
+      return outs, raw_logs
     # If this jaxpr runs, this branch was the one taken: when branches disagree
     # on a key's presence or type, its slot holds its live values and other
     # branches' slots hold zeros (or None for keys they don't log). When all
@@ -1008,7 +1045,7 @@ def _transpose_jaxpr_fancy(jaxpr, in_tree, in_avals, specs, inst_out, log_spec,
                 tree_unflatten(spec[0], map(ad_util.zeros_like_aval, spec[1]))
                 for b, spec in enumerate(branch_specs)]
             for k, branch_specs in log_spec}
-    return cts_out, logs
+    return outs, logs
   dbg = jaxpr.debug_info.with_unknown_names()
   closed_jaxpr, out_avals = pe.trace_to_jaxpr(
       transposed, ft.flatten_args(*in_avals), dbg

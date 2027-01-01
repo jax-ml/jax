@@ -3766,6 +3766,54 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     g, = h_vjp(1.0)
     self.assertAllClose(g, jnp.cos(1.), check_dtypes=False)
 
+  def test_cond_transpose_in_scan_updates_cotangent_in_place(self):
+    # https://github.com/jax-ml/jax/issues/43824
+    def f(x, ids):
+      def step(c, i):
+        return lax.cond(i % 2 == 0, lambda: c + x[i], lambda: c), None
+      return lax.scan(step, jnp.zeros(3), ids)[0].sum()
+
+    x = jnp.arange(12.).reshape(4, 3)
+    ids = jnp.array([0, 1, 2, 2, 3])
+    expected = np.array([1., 0., 2., 0.])[:, None] * np.ones((4, 3))
+    self.assertAllClose(jax.grad(f)(x, ids), expected, check_dtypes=False)
+
+    # The cotangent of x should be added to in the branches, not in scan's body.
+    jaxpr = jax.make_jaxpr(jax.grad(f))(x, ids)
+    scan_eqn = [e for e in jaxpr.eqns if e.primitive.name == 'scan'][-1]
+    body = scan_eqn.params['jaxpr']
+    self.assertIn('cond', [e.primitive.name for e in body.eqns])
+    self.assertEmpty([e for e in body.eqns if e.primitive.name == 'add_any'
+                      and e.outvars[0].aval.shape == x.shape])
+
+  @parameterized.parameters([True, False])
+  def test_cond_transpose_aliased_cotangents(self, pred):
+    # Both operands share one cotangent, which is nonzero before cond's
+    # transpose runs because of the x ** 2 term.
+    def f(pred, x):
+      y = lax.cond(pred, lambda a, b: a[0] * b[1], lambda a, b: 3. * b[2], x, x)
+      return y + (x ** 2).sum()
+
+    x = jnp.arange(1., 4.)
+    expected = 2 * x + (jnp.array([x[1], x[0], 0.]) if pred
+                        else jnp.array([0., 0., 3.]))
+    self.assertAllClose(jax.grad(f, argnums=1)(pred, x), expected)
+    self.assertAllClose(jax.jit(jax.grad(f, argnums=1))(pred, x), expected)
+
+  def test_cond_transpose_skips_unused_cotangents(self):
+    def f(xy):
+      x, y = xy
+      z = lax.cond(True, lambda x, y: 2. * x, lambda x, y: 3. * x, x, y)
+      return z + x + y
+
+    f_transpose = jax.linear_transpose(f, (jnp.ones(3), jnp.ones(3)))
+    (x_bar, y_bar), = f_transpose(jnp.ones(3))
+    self.assertAllClose(x_bar, 3. * jnp.ones(3))
+    self.assertAllClose(y_bar, jnp.ones(3))
+    jaxpr = jax.make_jaxpr(f_transpose)(jnp.ones(3))
+    cond_eqn, = [e for e in jaxpr.eqns if e.primitive.name == 'cond']
+    self.assertLen(cond_eqn.outvars, 1)
+
   def test_scan_counter_where(self):
     # https://github.com/jax-ml/jax/issues/41027
     @jax.jit
