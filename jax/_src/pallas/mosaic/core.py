@@ -125,8 +125,9 @@ class CompilerParams:
       flag is at the best-effort basis, and the fusion will only be performed
       when compilers determine it is feasible. Also, the fusion is not always
       profitable and therefore should be used sparingly.
-    opt_level: Optimization level. This flag is only used for ``SC_*_SUBCORE``
-      kernels and it implicitly defaults to O3.
+    opt_level: Optimization level for ``SC_*_SUBCORE`` kernels. If unset, JAX
+      leaves the choice to the TPU compiler. Its default can vary by kernel
+      type and compiler version.
     use_compiler_pipeline_emitter: Lower a top-level ``pltpu.emit_pipeline`` in
       a single-core kernel via the compiler pipeline emitter instead of
       emitting an explicit loop in Pallas. Requires
