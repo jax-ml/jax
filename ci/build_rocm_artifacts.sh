@@ -75,6 +75,23 @@ if command -v rocm-sdk >/dev/null 2>&1; then
   rocm_path_flags=("--bazel_options=--repo_env=ROCM_PATH=$(rocm-sdk path --root)")
 fi
 
+# Debug-symbol or ASAN variant of the wheels. ASAN instruments host code only;
+# -fno-gpu-sanitize would break HIP compiles on ROCm 10.0 Clang.
+# Debug wheels get line tables everywhere for file:line backtraces, except LLVM (and MLIR),
+# whose debug info is large and rarely needed. The build ID lets the debug info be split out
+# and matched to the library later.
+variant_flags=()
+case "${JAXCI_ROCM_WHEEL_VARIANT:-}" in
+  "") ;;
+  debug) variant_flags=(
+    "--bazel_options=--strip=never"
+    "--bazel_options=--copt=-gline-tables-only"
+    "--bazel_options=--per_file_copt=llvm-project@-g0"
+    "--bazel_options=--linkopt=-Wl,--build-id=sha1") ;;
+  asan) variant_flags=("--bazel_options=--config=asan_shared" "--bazel_options=--copt=-Xarch_device" "--bazel_options=--copt=-fno-sanitize=all") ;;
+  *) echo "Error: Invalid JAXCI_ROCM_WHEEL_VARIANT: ${JAXCI_ROCM_WHEEL_VARIANT}"; exit 1 ;;
+esac
+
 echo "Building $artifact..."
 
 python build/build.py build --wheels="$artifact" \
@@ -88,7 +105,8 @@ python build/build.py build --wheels="$artifact" \
   --output_path="$JAXCI_OUTPUT_DIR" \
   $artifact_tag_flags \
   $override_xla_repo \
-  "${rocm_path_flags[@]}"
+  "${rocm_path_flags[@]}" \
+  "${variant_flags[@]}"
 
 # Verify manylinux compliance. "jax" is pure Python, as in ci/build_artifacts.sh.
 if [[ "$artifact" != "jax" ]]; then
