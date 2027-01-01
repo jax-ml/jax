@@ -34,11 +34,33 @@ from jax._src.numpy.reductions import any, cumsum
 from jax._src.numpy.sorting import lexsort
 from jax._src.numpy.ufuncs import isnan
 from jax._src.numpy.util import ensure_arraylike, promote_dtypes
+from jax._src.sharding_impls import NamedSharding
 from jax._src.util import canonicalize_axis, set_module
 from jax._src.typing import Array, ArrayLike
 
 
 export = set_module('jax.numpy')
+
+
+def _use_binary_search_for_in1d(arr1: Array, arr2: Array) -> bool:
+  """Whether ``method='auto'`` should use ``'binary_search'``.
+
+  Comparing all pairs is fast for small inputs, but its run time and its
+  intermediate memory both grow with ``arr1.size * arr2.size``. Sorting pays off
+  once that product is large, unless one of the inputs is small.
+  """
+  if dtypes.issubdtype(arr1.dtype, dtypes.extended):
+    return False  # e.g. PRNG keys, which support equality but not ordering.
+  if dtypes.itemsize_bits(arr1.dtype) < 8:
+    return False  # XLA:CPU crashes when sorting some sub-byte types.
+  if not (core.is_constant_dim(arr1.size) and core.is_constant_dim(arr2.size)):
+    return False  # searchsorted does not support symbolic dimensions.
+  for arr in (arr1, arr2):
+    sharding = core.typeof(arr).sharding
+    if isinstance(sharding, NamedSharding) and sharding.mesh._any_axis_explicit:
+      return False  # sort and indexing do not support all explicit shardings.
+  return (arr1.size >= 1024 and arr2.size >= 64
+          and arr1.size * arr2.size >= 2 ** 24)
 
 
 @api.jit(static_argnames=('assume_unique', 'invert', 'method'))
@@ -49,7 +71,10 @@ def _in1d(ar1: ArrayLike, ar2: ArrayLike, invert: bool,
   arr1, arr2 = arr1.ravel(), arr2.ravel()
   if arr1.size == 0 or arr2.size == 0:
     return (ones if invert else zeros)(arr1.shape, dtype=bool)
-  if method in ['auto', 'compare_all']:
+  if method == 'auto':
+    method = ('binary_search' if _use_binary_search_for_in1d(arr1, arr2)
+              else 'compare_all')
+  if method == 'compare_all':
     if invert:
       return (arr1[:, None] != arr2[None, :]).all(-1)
     else:
@@ -57,8 +82,13 @@ def _in1d(ar1: ArrayLike, ar2: ArrayLike, invert: bool,
   elif method == 'binary_search':
     from jax._src.numpy.lax_numpy import searchsorted
 
+    # The result has no derivative, and jet has no rule for sort.
+    arr1, arr2 = lax.stop_gradient((arr1, arr2))
     arr2 = lax.sort(arr2)
     ind = searchsorted(arr2, arr1)
+    # Elements larger than all of arr2 get index arr2.size. Keep it in bounds so
+    # that checkify's index checks do not report it.
+    ind = lax.min(ind, lax._const(ind, arr2.size - 1))
     if invert:
       return arr1 != arr2[ind]
     else:
@@ -562,6 +592,9 @@ def isin(element: ArrayLike, test_elements: ArrayLike,
       and assume_unique is set to True, the results are undefined.
     method: string specifying the method used to compute the result. Supported
       options are 'compare_all', 'binary_search', 'sort', and 'auto' (default).
+      ``'compare_all'`` uses time and memory proportional to
+      ``element.size * test_elements.size``. ``'auto'`` uses it for small
+      inputs, and ``'binary_search'`` for large ones.
 
   Returns:
     A boolean array of shape ``element.shape`` that specifies whether each element
