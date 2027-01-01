@@ -3261,6 +3261,49 @@ class PallasCallTest(ptu.PallasTPUTest):
     j_idx = np.arange(256, dtype=np.int32)[None, :] // 128
     np.testing.assert_array_equal(out, x + 2 * (j_idx + 10 * i_idx))
 
+  def test_direct_bool_pallas_call_and_kernel(self):
+    if self.INTERPRET or not jtu.is_device_tpu_at_least(version=6):
+      self.skipTest('Direct 8-bit bool memrefs require TPU v6+')
+    x = (jnp.arange(64 * 128, dtype=jnp.int32).reshape(64, 128) % 3) == 0
+
+    def idx_map(i):
+      return (i, 0)
+
+    def kernel(x_ref, flag_ref, y_ref, s_ref):
+      y_ref[...] = x_ref[...] ^ flag_ref[0]
+      s_ref[0] = ~flag_ref[0]
+
+    spec = pl.BlockSpec((32, 128), idx_map)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    fn = pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((64, 128), jnp.bool_),
+                   jax.ShapeDtypeStruct((1,), jnp.bool_)),
+        in_specs=(spec, smem), out_specs=(spec, smem), grid=(2,))
+    flag = jnp.array([True])
+    hlo = jax.jit(fn).lower(x, flag).as_text('stablehlo')
+    self.assertNotIn('stablehlo.convert', hlo)
+    y, s = fn(x, flag)
+    self.assertArraysEqual(y, ~x)
+    self.assertArraysEqual(s, jnp.array([False]))
+
+    def kfn(v, b):
+      def mpmd_kernel(in_ref, out_ref, s_out_ref):
+        pltpu.sync_copy(in_ref, out_ref)
+        s_out_ref[()] = ~b
+
+      return pl.kernel(
+          mpmd_kernel,
+          out_type=(jax.ShapeDtypeStruct((64, 128), jnp.bool_),
+                    pltpu.SMEM((), jnp.bool_)),
+          mesh=pltpu.TensorCoreMesh(axis_name='c', num_cores=1))(v)
+
+    self.assertNotIn(
+        'stablehlo.convert', jax.jit(kfn).lower(x, True).as_text('stablehlo'))
+    ky, ks = jax.jit(kfn)(x, True)
+    self.assertArraysEqual(ky, x)
+    self.assertArraysEqual(ks, jnp.bool_(False))
+
 
 class PallasPadRefTest(ptu.PallasTPUTest):
 
