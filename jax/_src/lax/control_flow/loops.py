@@ -1104,8 +1104,12 @@ def _scan_transpose_fancy(cts, *args, reverse, length, ft_in, ft_out, jaxpr,
   ct_ys = [ad.Zero(core.mapped_leading_aval(length, x.aval))
            if isinstance(x, ad.Zero) else x for x in ct_ys]
 
-  # initialize values to be used to accumulate pure constant gradients
-  ct_immut_consts = [ad_util.zeros_like_aval(x.aval) for x in immut_consts_dot]
+  # Initialize values to be used to accumulate pure constant gradients. Where
+  # possible, continue from the gradient accumulated so far instead of adding a
+  # separate total to it afterwards: when this scan is itself in the body of a
+  # loop, that addition would touch the whole constant on every outer iteration,
+  # even if this scan only reads a few of its elements.
+  ct_immut_consts = _map(_take_accum_val, immut_consts_dot)
 
   # prepare transpose inputs, unboxing RefAccums while noting which are linear
   trans_in, trans_tree = tree_flatten([ires, mut_consts_bar, ct_immut_consts,
@@ -1138,6 +1142,15 @@ def _scan_transpose_fancy(cts, *args, reverse, length, ft_in, ft_out, jaxpr,
   for a, x in zip([*immut_consts_dot, *carry_dot, *immut_xs_dot], outs):
     if isinstance(a, ad.GradAccum): a.accum(x)
   return tree_unflatten(log_tree, log_leaves)
+
+def _take_accum_val(acc: ad.GradAccum) -> Array:
+  # Leave a zero behind, so that the value is counted once even if `acc` is
+  # repeated, and so that adding the scan's result to `acc` adds no arrays.
+  if (isinstance(acc, ad.ValAccum) and not isinstance(acc.val, ad.Zero) and
+      core.typematch(typeof(acc.val), acc.aval)):
+    val, acc.val = acc.val, ad.Zero(acc.aval)
+    return val
+  return ad_util.zeros_like_aval(acc.aval)
 
 # _transpose_scan_jaxpr_fancy converts the jaxpr signature:
 #  Before: [(ires,  T d_mut,  T d_pure), T c, ( T a_mut,  T a_pure, eres)] -> [T c, T b]

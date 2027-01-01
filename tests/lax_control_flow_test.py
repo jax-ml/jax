@@ -1880,6 +1880,79 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     jtu.check_grads(partial(scan, f), (c, as_), order=2, modes=["rev"],
                     atol=atol, rtol=rtol)
 
+  @parameterized.parameters(itertools.product([False, True], [False, True]))
+  def testScanGradNestedIndexesConstant(self, jit, use_outside):
+    # The gradient of `x` is accumulated across both loops.
+    n_outer, n_inner = 4, 3
+    x = self.rng().randn(n_outer * n_inner)
+
+    def nested(x):
+      x = jnp.asarray(x)
+      def outer(c, i):
+        def inner(c, j):
+          return jnp.sin(c * x[i * n_inner + j]), None
+        return lax.scan(inner, c, jnp.arange(n_inner))
+      c, _ = lax.scan(outer, 1., jnp.arange(n_outer))
+      return c + jnp.sum(x ** 2) if use_outside else c
+
+    def unrolled(x):
+      c = 1.
+      for i in range(n_outer * n_inner):
+        c = jnp.sin(c * x[i])
+      return c + jnp.sum(x ** 2) if use_outside else c
+
+    if jit:
+      nested = jax.jit(nested)
+    self.assertAllClose(jax.grad(nested)(x), jax.grad(unrolled)(x),
+                        check_dtypes=False)
+    jtu.check_grads(nested, (x,), order=2, modes=["rev"])
+
+  def testScanGradNestedDoesNotAddWholeConstant(self):
+    n_outer, n_inner = 8, 4
+    shape = (n_outer * n_inner,)
+
+    def f(x):
+      def outer(c, i):
+        def inner(c, j):
+          return jnp.sin(c * x[i * n_inner + j]), None
+        return lax.scan(inner, c, jnp.arange(n_inner))
+      return lax.scan(outer, 1., jnp.arange(n_outer))[0]
+
+    jaxpr = jax.make_jaxpr(jax.grad(f))(jnp.ones(shape)).jaxpr
+    bwd = [e for e in jaxpr.eqns if e.primitive.name == 'scan'][-1]
+    body = bwd.params['jaxpr']
+    self.assertIn('scan', [e.primitive.name for e in body.eqns])
+    whole = [e.primitive.name for e in body.eqns if e.primitive.name != 'scan'
+             and any(v.aval.shape == shape for v in e.outvars)]
+    self.assertEmpty(whole)
+
+  def testScanGradRepeatedConstant(self):
+    # Both constants of the scan share one gradient accumulator, which is
+    # already nonzero when the scan is transposed.
+    x = self.rng().randn(3)
+
+    def g(a, b):
+      def body(c, i):
+        return c * a[i] + jnp.sin(b[i]), None
+      return lax.scan(body, 1., jnp.arange(3))[0]
+    jaxpr = jax.make_jaxpr(g)(x, x)
+
+    def f(g, x):
+      return g(x, x) + jnp.sum(jnp.cos(x))
+
+    def g_repeated(a, b):
+      return core.eval_jaxpr(jaxpr.jaxpr, jaxpr.consts, a, b)[0]
+
+    def g_unrolled(a, b):
+      c = 1.
+      for i in range(3):
+        c = c * a[i] + jnp.sin(b[i])
+      return c
+
+    self.assertAllClose(jax.grad(partial(f, g_repeated))(x),
+                        jax.grad(partial(f, g_unrolled))(x),
+                        check_dtypes=False)
+
   @jtu.skip_on_devices("tpu")  # TPU lacks precision for this test.
   @jtu.skip_on_flag("jax_skip_slow_tests", True)
   def testScanRnn(self):
