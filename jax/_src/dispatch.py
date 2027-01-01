@@ -828,13 +828,27 @@ def _device_put_transpose(cts, *args, devices, srcs, copy_semantics):
 ad.primitive_jvps[device_put_p] = partial(ad.linear_jvp, device_put_p)
 ad.primitive_transposes[device_put_p] = _device_put_transpose
 
-def _device_put_batcher(batched_args, batch_dims, **params):
-  mapped_batch_dims = [bd for bd in batch_dims if bd is not None]
+def _device_put_batcher(axis_data, vals_in, dims_in, *, devices, srcs,
+                        copy_semantics):
+  mapped_batch_dims = [bd for bd in dims_in if bd is not None]
   assert not mapped_batch_dims or all(
       mapped_batch_dims[0] == bd for bd in mapped_batch_dims[1:]
-  ), batch_dims
-  return device_put_p.bind(*batched_args, **params), batch_dims
-batching.primitive_batchers[device_put_p] = _device_put_batcher
+  ), dims_in
+  devices = tuple(
+      batching.get_sharding_for_vmap(axis_data, d, bd)
+      if bd is not None and isinstance(d, NamedSharding) else d
+      for d, bd in zip(devices, dims_in))
+  # Offloadable remat equations in partial_eval.py pass srcs=(None,) even for
+  # multi-output primitives, so only zip srcs when a NamedSharding is present.
+  if any(isinstance(s, NamedSharding) for s in srcs):
+    srcs = tuple(
+        batching.get_sharding_for_vmap(axis_data, s, bd)
+        if bd is not None and isinstance(s, NamedSharding) else s
+        for s, bd in zip(srcs, dims_in))
+  outs = device_put_p.bind(*vals_in, devices=devices, srcs=srcs,
+                           copy_semantics=copy_semantics)
+  return outs, dims_in
+batching.fancy_primitive_batchers[device_put_p] = _device_put_batcher
 
 def _tpu_gpu_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
   # TODO(yashkatariya): Maybe we should add the custom calls anyways if it's
