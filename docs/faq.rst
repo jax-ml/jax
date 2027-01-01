@@ -102,6 +102,37 @@ documented, but if you're familiar with C++ and curious about what types of
 optimizations the XLA compiler makes, you can see them in the source code:
 `algebraic_simplifier.cc`_.
 
+Why can a broadcast gradient lose precision even with a float32 loss?
+---------------------------------------------------------------------
+
+When you broadcast a weight, reverse-mode differentiation sums contributions
+back to the weight's shape. Passing ``dtype=jnp.float32`` to :func:`jax.numpy.sum`
+controls the explicit sum in the loss. The separate sum in the backward
+pass can still use ``bfloat16`` if the broadcast operates on ``bfloat16``
+values. Some backends use higher precision internally.
+
+To request a ``float32`` reduction for the broadcast gradient, cast the weight
+before broadcasting and cast the result back before multiplying:
+
+.. code-block:: python
+
+   import jax
+   import jax.numpy as jnp
+
+   def loss(weight, features):
+       expanded = jnp.broadcast_to(weight.astype(jnp.float32), features.shape)
+       return jnp.sum(expanded.astype(weight.dtype) * features, dtype=jnp.float32)
+
+   weight = jnp.ones((3,), dtype=jnp.bfloat16)
+   features = jnp.ones((8, 3), dtype=jnp.bfloat16)
+   gradient = jax.grad(loss)(weight, features)
+
+In reverse, the cast after the broadcast widens the contributions before
+they are summed. The first cast then converts the sum back to the weight's
+dtype. The product and the returned gradient here are still ``bfloat16``.
+Wider intermediates can increase memory use.
+
+
 .. _faq-slow-compile:
 
 ``jit`` decorated function is very slow to compile
