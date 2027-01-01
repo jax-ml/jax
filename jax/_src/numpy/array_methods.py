@@ -531,7 +531,8 @@ def _compute_newshape(arr: Array, newshape: DimSize | Shape) -> Shape:
   if neg1s:
     i, = neg1s
     other_sizes = (*newshape[:i], *newshape[i+1:])
-    if (all(isinstance(d, int) for d in (*arr.shape, *other_sizes)) and
+    if core.definitely_equal(math.prod(other_sizes), 0) or (
+        all(isinstance(d, int) for d in (*arr.shape, *other_sizes)) and
         arr.size % math.prod(other_sizes) != 0):
       raise TypeError(f"cannot reshape array of shape {arr.shape} (size {arr.size}) "
                       f"into shape {orig_newshape} because the product of "

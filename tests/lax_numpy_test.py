@@ -3821,6 +3821,21 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
 
   @jtu.sample_product(
     [dict(arg_shape=arg_shape, out_shape=out_shape)
+      for arg_shape, out_shape in [
+          ((0, 4), (-1, 0, 4)),
+          ((0,), (-1, 0)),
+          ((3,), (-1, 0)),
+      ]
+    ],
+  )
+  def testReshapeUnknownDimWithZeroSize(self, arg_shape, out_shape):
+    with self.assertRaisesRegex(ValueError, "cannot reshape"):
+      np.zeros(arg_shape).reshape(out_shape)
+    with self.assertRaisesRegex(TypeError, "cannot reshape"):
+      jnp.zeros(arg_shape).reshape(out_shape)
+
+  @jtu.sample_product(
+    [dict(arg_shape=arg_shape, out_shape=out_shape)
       for arg_shape, out_shape in itertools.product(all_shapes, array_shapes)],
     dtype=default_dtypes,
   )
