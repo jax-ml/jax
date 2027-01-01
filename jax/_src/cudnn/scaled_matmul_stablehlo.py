@@ -874,7 +874,7 @@ def scaled_dot_general_wrapper(
   ):
   if preferred_element_type not in (np.dtype('float32'), np.dtype('bfloat16'), np.dtype('float16')):
     msg = ('Only support preferred_element_type in (f32, bf16, f16), but got '
-            '{preferred_element_type}')
+            f'{preferred_element_type}')
     raise TypeError(msg)
   if configs is None:
     mxfp8_config = BlockScaleConfig(
