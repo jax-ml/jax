@@ -194,7 +194,7 @@ class _AxisConcat:
       if trans1d != -1 and ndmin - item_ndim > 0:
         shape_obj = tuple(range(ndmin))
         # Calculate number of left shifts, with overflow protection by mod
-        num_lshifts = ndmin - abs(ndmin + trans1d + 1) % ndmin
+        num_lshifts = ndmin - (ndmin + trans1d + 1) % ndmin
         shape_obj = tuple(shape_obj[num_lshifts:] + shape_obj[:num_lshifts])
 
         newobj = transpose(newobj, shape_obj)
