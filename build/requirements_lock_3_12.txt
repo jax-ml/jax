@@ -7,7 +7,7 @@ absl-py==2.5.1 \
     #   -r build/test-requirements.txt
     #   keras
     #   tensorflow
-astunparse==1.6.3 ; python_full_version < '3.14' \
+astunparse==1.6.3 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:5ad93a8456f0d084c3456d059fd9a92cce667963232cbf763eac3bc5b7940872 \
     --hash=sha256:c2652417f2c8b5bb325c885ae329bdf3f86424075c4fd1a128674bc6fba4b8e8
     # via tensorflow
@@ -19,11 +19,11 @@ build==1.6.1 \
     --hash=sha256:51cc11666391ab6f092070437ac747002ff46f3e4113a3622177ee6b488bfc53 \
     --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7
     # via -r build/requirements.in
-certifi==2026.11.20 ; python_full_version < '3.14' \
+certifi==2026.11.20 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f \
     --hash=sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e
     # via requests
-charset-normalizer==3.5.3 ; python_full_version < '3.14' \
+charset-normalizer==3.5.3 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:00edb7682962c596f774bfa126e6b6f885b7af2319f448d327591c284a482de8 \
     --hash=sha256:01b35bec964b92b89bdf94adf931d2e80a15f1c7b93bf850b4430cca23f7a2a2 \
     --hash=sha256:020cabbb90926b2d8b022a5e057ab349f28844b61f34117323fc08c2971915e3 \
@@ -373,7 +373,7 @@ fsspec==2026.9.0 \
     --hash=sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe \
     --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
     # via etils
-gast==0.7.0 ; python_full_version < '3.14' \
+gast==0.7.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:0bb14cd1b806722e91ddbab6fb86bba148c22b40e7ff11e248974e04c8adfdae \
     --hash=sha256:99cbf1365633a74099f69c59bd650476b96baa5ef196fec88032b00b31ba36f7
     # via tensorflow
@@ -395,12 +395,12 @@ google-benchmark==1.9.5 ; python_full_version < '3.14' \
     --hash=sha256:daf706babbb8a16e503712b22c8b48acab7ee22da6dde7914cd1153ecadd9d9b \
     --hash=sha256:f62465213f4ac9428a19b0233891b6dc599e505fd8713c4e9785a6519e298e2f
     # via -r build/test-requirements.txt
-google-pasta==0.2.0 ; python_full_version < '3.14' \
+google-pasta==0.2.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:4612951da876b1a10fe3960d7226f0c7682cf901e16ac06e473b267a5afa8954 \
     --hash=sha256:b32482794a366b5366a32c92a9a9201b107821889935a02b3e51f6b432ea84ed \
     --hash=sha256:c9f2c8dfc8f96d0d5808299920721be30c9eec37f2389f28904f454565c8a16e
     # via tensorflow
-grpcio==1.86.1 ; python_full_version < '3.14' \
+grpcio==1.86.1 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:03f18d302bfaa3b589628e3b739c1a97f9f2f1f8e1c9849afdd957b9625e1e13 \
     --hash=sha256:0beb4cdc29da9593cb414a63426d0c56197e3b3565aecf814a4114aab1b94332 \
     --hash=sha256:131a07de6461adb7fdeaaaa2a22545f63533fcd628685b2e72dd3e023e1af98e \
@@ -463,7 +463,7 @@ grpcio==1.86.1 ; python_full_version < '3.14' \
     --hash=sha256:f14a95f9f0f3d70b3dfbe5f867f128023db8ce923531eb3720b96ae47e330b6d \
     --hash=sha256:f554a0d4bb58d0b297bf65806ee628338c319c4cb5a9c10001ed8ab6ef5d7be3
     # via tensorflow
-h5py==3.14.0 ; python_full_version < '3.14' \
+h5py==3.14.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:016e89d3be4c44f8d5e115fab60548e518ecd9efe9fa5c5324505a90773e6f03 \
     --hash=sha256:0cbd41f4e3761f150aa5b662df991868ca533872c95467216f2bec5fcad84882 \
     --hash=sha256:1223b902ef0b5d90bcc8a4778218d6d6cd0f5561861611eda59fa6c52b922f4d \
@@ -578,7 +578,7 @@ hypothesis==6.177.1 \
     --hash=sha256:f9c51c4207c42e8b84ec58ed856f73ce92d109daadee57586f07f818c4b561b6 \
     --hash=sha256:fe3e5eb14c10b55ee2a81deb277703df570352cabdc61aed8558a7493fc3874e
     # via -r build/test-requirements.txt
-idna==3.22 ; python_full_version < '3.14' \
+idna==3.22 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed \
     --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
     # via requests
@@ -586,7 +586,7 @@ iniconfig==2.3.1 \
     --hash=sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960 \
     --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
     # via pytest
-jax==0.12.2 \
+jax==0.12.2 ; platform_machine != 'ARM64' or sys_platform != 'win32' \
     --hash=sha256:5c9eb73a69fc0a5df30f81fa9f1b53e8299148a2fb47ccb22447554097951d1f \
     --hash=sha256:b5c403f8c7daecf5e8d5a7ded3b8bf855321c6014a86c1d258501690dc152608
     # via -r build/requirements.in
@@ -630,7 +630,7 @@ jax-cuda13-plugin==0.12.2 \
     --hash=sha256:b9d7928782841069ac5619519e2e39689f155dc921d828b2c8c3b6555b741674 \
     --hash=sha256:dfb3cfd6ea76d25c17a9e266b72d2dc019f06e2518ca07f06c8f0ad111173a46
     # via -r build/requirements.in
-jaxlib==0.12.2 \
+jaxlib==0.12.2 ; platform_machine != 'ARM64' or sys_platform != 'win32' \
     --hash=sha256:02954632e47ea21f273ce14dede115f6fdf98917612369aaa0c029c23c601468 \
     --hash=sha256:08e772a6c676f812f4b5bf93dd915a20fae405b05924d4730fba56a4f28d6236 \
     --hash=sha256:0c4930a6eb6e7d8fc36ac862793048fb9b0e14a2e298904d210214cd9bfc265e \
@@ -656,7 +656,7 @@ jaxlib==0.12.2 \
     # via
     #   -r build/requirements.in
     #   jax
-keras==3.16.0 ; python_full_version < '3.14' \
+keras==3.16.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:508d8d8ac8a98f5929b7dcca6612337605e04a81e51ded3418ae19e463ab02c0 \
     --hash=sha256:f79877ec97dd8c654dd1ac35f8ed4fa28f0bd35997789ee34d16543457089f88
     # via tensorflow
@@ -803,7 +803,7 @@ kiwisolver==1.5.1 ; python_full_version < '3.15' \
     --hash=sha256:fc271a6f0a2126958f4090e5507b9da5848927dae331f8f763bd4aa642b3d2cd \
     --hash=sha256:febcce10f2bcdbb80b4ea919238a6a4ac13dbc4c7cadbe8d5d75c3682f8b5404
     # via matplotlib
-libclang==18.1.1 ; python_full_version < '3.14' \
+libclang==18.1.1 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:0b2e143f0fac830156feb56f9231ff8338c20aecfe72b4ffe96f19e5a1dbb69a \
     --hash=sha256:3f0e1f49f04d3cd198985fea0511576b0aee16f9ff0e0f0cad7f9c57ec3c20e8 \
     --hash=sha256:4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb \
@@ -939,7 +939,7 @@ mpmath==1.4.1 \
     --hash=sha256:dc4f0ea2304480d4a9a48a94c1020571558ade522b44a6912efac63a586e140f \
     --hash=sha256:efd6d1b75f09d69524a67609949812668b28e81ecbfe0ab449ced8c13e92642e
     # via -r build/test-requirements.txt
-namex==0.1.0 ; python_full_version < '3.14' \
+namex==0.1.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:117f03ccd302cc48e3f5c58a296838f6b89c83455ab8683a1e85f2a430aa4306 \
     --hash=sha256:e2012a474502f1e2251267062aae3114611f07df4224b6e06334c57b0f2ce87c
     # via keras
@@ -1301,7 +1301,7 @@ opt-einsum==3.4.0 \
     #   -r build/requirements.in
     #   jax
     #   tensorflow
-optree==0.20.0 ; python_full_version < '3.14' \
+optree==0.20.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:009e77bc761100903b45ace3124e073b4936594f5ada106578a4dcc73176a0e0 \
     --hash=sha256:0115c3d520b217e42521cceaa4cbb2f6c4d029e82172aed7cfe6a1b9a5aa1d5f \
     --hash=sha256:05189c3a4dda6acaa6f3421eec729238b3b8467e00345f84aee359f8881fa4de \
@@ -1538,7 +1538,7 @@ portpicker==1.6.0 \
     --hash=sha256:b2787a41404cf7edbe29b07b9e0ed863b09f2665dcc01c1eb0c2261c1e7d0755 \
     --hash=sha256:bd507fd6f96f65ee02781f2e674e9dc6c99bbfa6e3c39992e3916204c9d431fa
     # via -r build/test-requirements.txt
-protobuf==7.37.1 ; python_full_version < '3.14' \
+protobuf==7.37.1 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:31850dc4fd9169be656bcf8f02821cf58f952e50470e5d528490e07d0cdf6019 \
     --hash=sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d \
     --hash=sha256:95e9203bdda228df098d4edee78602d00d31939189cddebd488e2c3990834cc8 \
@@ -1603,7 +1603,7 @@ python-dateutil==4.0.0 ; python_full_version < '3.15' \
     --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c \
     --hash=sha256:d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06
     # via matplotlib
-requests==2.34.2 ; python_full_version < '3.14' \
+requests==2.34.2 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
     # via tensorflow
@@ -1686,7 +1686,7 @@ setuptools==84.2.1 \
     --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
     --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
     # via -r build/requirements.in
-six==1.17.0 ; python_full_version < '3.14' \
+six==1.17.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \
     --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
     # via
@@ -1697,7 +1697,7 @@ sortedcontainers==2.4.0 \
     --hash=sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88 \
     --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
     # via hypothesis
-tensorflow==2.22.0 ; python_full_version < '3.14' \
+tensorflow==2.22.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:2b51969669f44c48d164509697586715156bb1dd83743d121ae6c42f7a6b97ab \
     --hash=sha256:36e66974837bec1d19ffc5759f17c1d205fc3cfae985c42fde486a1610399b94 \
     --hash=sha256:402c258afcaef360b3fbd658057a36b61726468c663db7263629b8df600b64d3 \
@@ -1756,7 +1756,7 @@ tensorstore==0.1.87 \
     --hash=sha256:e480b89245c82cd8521945249db42c3fc53cd90cef4ed74b1aa480fca9545c74 \
     --hash=sha256:f38b86ee67f3fd74cef254ebcba409c31c2846059a8120988782779cc67d01ee
     # via -r build/requirements.in
-termcolor==3.4.0 ; python_full_version < '3.14' \
+termcolor==3.4.0 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:06089fbd67abe6b4b3547771a2119880ddec0da03b2649c4462d2b9a94b05af5 \
     --hash=sha256:eacb73868bc126e423bce347b91a8bbe437851dd2ac6adaf917bfcb087b44d76
     # via tensorflow
@@ -1773,7 +1773,7 @@ tzdata==2026.6 ; python_full_version < '3.15' \
     --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec \
     --hash=sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d
     # via python-dateutil
-urllib3==2.8.1 ; python_full_version < '3.14' \
+urllib3==2.8.1 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435 \
     --hash=sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95
     # via requests
@@ -1783,7 +1783,7 @@ wheel==0.48.0 \
     # via
     #   -r build/requirements.in
     #   astunparse
-wrapt==2.5.2 ; python_full_version < '3.14' \
+wrapt==2.5.2 ; python_full_version < '3.14' and (platform_machine != 'ARM64' or sys_platform != 'win32') \
     --hash=sha256:01ace38a377198e0b981b027a46cbdb5502d0123bd39c1a0f60a83a5eab7698e \
     --hash=sha256:035cd71e2aadfc0ad366ab4785b49e62093370885ea4b527b61b308b7a92ff14 \
     --hash=sha256:04703a2a4eea122c3a6b3af89e72bbbaa20779e5c7199c3d06e3fcb6601bc7d4 \

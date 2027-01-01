@@ -132,7 +132,7 @@ iniconfig==2.3.1 \
     --hash=sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960 \
     --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
     # via pytest
-jax==0.12.2 \
+jax==0.12.2 ; platform_machine != 'ARM64' or sys_platform != 'win32' \
     --hash=sha256:5c9eb73a69fc0a5df30f81fa9f1b53e8299148a2fb47ccb22447554097951d1f \
     --hash=sha256:b5c403f8c7daecf5e8d5a7ded3b8bf855321c6014a86c1d258501690dc152608
     # via -r build/requirements.in
@@ -176,7 +176,7 @@ jax-cuda13-plugin==0.12.2 \
     --hash=sha256:b9d7928782841069ac5619519e2e39689f155dc921d828b2c8c3b6555b741674 \
     --hash=sha256:dfb3cfd6ea76d25c17a9e266b72d2dc019f06e2518ca07f06c8f0ad111173a46
     # via -r build/requirements.in
-jaxlib==0.12.2 \
+jaxlib==0.12.2 ; platform_machine != 'ARM64' or sys_platform != 'win32' \
     --hash=sha256:02954632e47ea21f273ce14dede115f6fdf98917612369aaa0c029c23c601468 \
     --hash=sha256:08e772a6c676f812f4b5bf93dd915a20fae405b05924d4730fba56a4f28d6236 \
     --hash=sha256:0c4930a6eb6e7d8fc36ac862793048fb9b0e14a2e298904d210214cd9bfc265e \
