@@ -3357,6 +3357,59 @@ def _safe_int_to_float(
   return lax.bitwise_or(exp, mantissa).view(dtype)
 
 
+def _gumbel_16bit(
+    key: Key, shape, dtype, out_sharding=None
+) -> Array:
+  """Sample 16-bit Gumbel values across the full exponent range without subnormals."""
+  info = dtypes.finfo(dtype)
+  nmant = info.nmant
+  u32 = np.dtype(np.uint32)
+  u16 = np.dtype(np.uint16)
+  bits = _random_bits(key, 32, shape=shape, out_sharding=out_sharding)
+  half = lax.shift_right_logical(bits, lax._const(u32, 31))
+  # Map the remaining 31 bits to odd 32-bit midpoints in [1, 2^32 - 1], so
+  # V = u * 2^-33 is uniform on (0, 0.5) and never zero.
+  u = lax.bitwise_or(
+      lax.shift_left(bits, lax._const(u32, 1)), lax._const(u32, 1)
+  )
+  lz = lax.clz(u)  # in [0, 31]
+  # Normalize u so its leading 1 is at bit 31 and round the top (nmant + 2)
+  # bits into m in [1.0, 2.0] so V = m * 2^-(lz + 2).
+  shift = lax._const(u32, 31 - nmant - 1)
+  m = (
+      lax.convert_element_type(
+          lax.shift_right_logical(lax.shift_left(u, lz), shift), dtype
+      )
+      * lax._const(dtype, 2.0 ** -(nmant + 1))
+  )
+  k = lax.convert_element_type(lz + lax._const(u32, 2), dtype)
+  # Split ln(2) into hi + lo to avoid ~0.25% systematic bias in k * ln(2)
+  # for bfloat16 when k is large.
+  ln2_hi = np.array(np.log(2.0), dtype=dtype)
+  ln2_lo = np.array(np.log(2.0) - float(ln2_hi), dtype=dtype)
+  neg_log_v = (
+      k * lax._const(dtype, ln2_hi)
+      + (k * lax._const(dtype, ln2_lo) - jnp.log(m))
+  )
+
+  # For V >= 2^-13 (lz < 12), V is always normal in both float16 and bfloat16,
+  # so compute -log(-log1p(-V)) directly. For V < 2^-13 (lz >= 12),
+  # -log1p(-V) == V to >13 bits (beyond both float16 and bfloat16 precision),
+  # so -log(-log1p(-V)) == -log(V) without forming subnormals.
+  small_lz = lz < lax._const(u32, 12)
+  safe_lz = jnp.where(small_lz, lz, lax._const(u32, 0))
+  scale_bits = lax.shift_left(
+      lax.convert_element_type(
+          lax._const(u32, -info.minexp - 1) - safe_lz, u16
+      ),
+      lax._const(u16, nmant),
+  )
+  v_normal = m * lax.bitcast_convert_type(scale_bits, dtype)
+  upper = jnp.where(small_lz, -jnp.log(-jnp.log1p(-v_normal)), neg_log_v)
+  lower = -jnp.log(neg_log_v)
+  return jnp.where(half == lax._const(u32, 0), upper, lower)
+
+
 @jit(static_argnums=(1, 2, 3, 4))
 def _gumbel(key: Key, shape, dtype, mode, out_sharding=None) -> Array:
   _check_shape("gumbel", shape)
@@ -3385,6 +3438,10 @@ def _gumbel(key: Key, shape, dtype, mode, out_sharding=None) -> Array:
     # use log1p for (0,0.5) and log for [0.5, 1).
     inner = jnp.where(flip_mask, -jnp.log1p(-x), -jnp.log(x))
     return -jnp.log(inner)
+  elif dtype in (dtypes.bfloat16, np.float16):
+    return _gumbel_16bit(
+        key, shape=shape, dtype=dtype, out_sharding=out_sharding
+    )
   elif mode == "high" or mode == "highest":
     high, low = lax.unstack(_uniform(
         key, minval=0., maxval=1., shape=(2,) + shape, dtype=dtype,
