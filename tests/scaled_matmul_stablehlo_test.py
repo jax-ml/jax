@@ -1298,5 +1298,12 @@ class ScaledDotGeneralTest(jtu.JaxTestCase):
     # Check that the custom backward for scaled_matmul is used.
     self.assertEqual(fwd_jaxpr.count('bwd=scaled_dot_bwd'), 1)
 
+  def test_unsupported_preferred_element_type(self):
+    x = jnp.ones((32, 32), jnp.float32)
+    with self.assertRaisesRegex(TypeError, "but got .*int32"):
+      scaled_dot_general_wrapper(
+          x, x, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32
+      )
+
 if __name__ == "__main__":
     absltest.main(testLoader=jtu.JaxTestLoader())
