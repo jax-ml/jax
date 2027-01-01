@@ -801,6 +801,64 @@ class NNFunctionsTest(jtu.JaxTestCase):
         atol=atol,
     )
 
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testGeluExactGradLargeCotangent(self, dtype):
+    gelu = partial(nn.gelu, approximate=False)
+    x = jnp.array([-382.0, -40.0, 40.0, 382.0], dtype=dtype)
+    # The product 0.5 * abs(x) * scale overflows for every dtype (#43235).
+    scale = 2.0 ** (jnp.finfo(dtype).maxexp - 4)  # 4096 for float16.
+    cotangent = jnp.full_like(x, scale)
+    expected = jnp.where(x > 0, cotangent, 0)
+
+    def vjp(x, cotangent):
+      _, pullback = jax.vjp(gelu, x)
+      return pullback(cotangent)[0]
+
+    self.assertArraysEqual(vjp(x, cotangent), expected)
+    self.assertArraysEqual(jax.jit(vjp)(x, cotangent), expected)
+    _, tangent = jax.jvp(gelu, (x,), (cotangent,))
+    self.assertArraysEqual(tangent, expected)
+
+  @jtu.sample_product(dtype=jtu.dtypes.all_floating)
+  def testGeluExactDerivatives(self, dtype):
+    gelu = partial(nn.gelu, approximate=False)
+    xs_f64 = np.array([-3.0, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0])
+    xs = jnp.array(xs_f64, dtype=dtype)
+    ones = jnp.ones_like(xs)
+    cdf = 0.5 * scipy.special.erfc(-xs_f64 / np.sqrt(2.0))
+    pdf = scipy.stats.norm.pdf(xs_f64)
+    expected_d1 = (cdf + xs_f64 * pdf).astype(dtype)
+    expected_d2 = ((2.0 - xs_f64**2) * pdf).astype(dtype)
+
+    grad = jax.grad(gelu)
+    d1, d2_fwd = jax.jvp(jax.vmap(grad), (xs,), (ones,))
+    d2_rev = jax.vmap(jax.grad(grad))(xs)
+    _, pullback = jax.vjp(gelu, xs)
+    is_tpu = jtu.test_device_matches(["tpu"])
+    tol = max(16 * float(jnp.finfo(dtype).eps), 2e-4 if is_tpu else 0)
+    self.assertAllClose(d1, expected_d1, atol=0, rtol=tol)
+    self.assertAllClose(pullback(ones)[0], expected_d1, atol=0, rtol=tol)
+    self.assertAllClose(d2_fwd, expected_d2, atol=0, rtol=tol)
+    self.assertAllClose(d2_rev, expected_d2, atol=0, rtol=tol)
+
+    if dtype in (np.float32, np.float64):
+      grad_tol = 1e-2 if (dtype == np.float32 or is_tpu) else None
+      check_grads(
+          gelu, (xs,), order=2, modes=["fwd", "rev"],
+          atol=grad_tol, rtol=grad_tol,
+      )
+
+  def testGeluExactWeakType(self):
+    gelu = partial(nn.gelu, approximate=False)
+    primal, tangent = jax.jvp(gelu, (1.0,), (1.0,))
+    self.assertArraysEqual(primal, gelu(1.0))
+    self.assertEqual(primal.dtype, tangent.dtype)
+    self.assertFalse(primal.weak_type)
+    self.assertFalse(tangent.weak_type)
+    check_grads(
+        gelu, (1.0,), order=2, modes=["fwd", "rev"], atol=1e-2, rtol=1e-2
+    )
+
   @parameterized.parameters(*itertools.product(
       (jnp.float32, jnp.bfloat16, jnp.float16),
       (partial(nn.gelu, approximate=False),
