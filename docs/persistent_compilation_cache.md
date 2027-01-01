@@ -185,7 +185,7 @@ following parameters:
 
 *  The computation performed by the function captured by the non-optimized HLO of the JAX function being hashed
 
-*  The jaxlib version
+*  The jaxlib version and, for single-process executables, a digest of the native jaxlib common library
 
 *  Relevant XLA compilation flags
 

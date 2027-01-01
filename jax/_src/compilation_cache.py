@@ -402,6 +402,13 @@ def get_cache_key(
     backend,
     ignore_custom_partitioning: bool = False,
 ) -> str:
+  # Multi-process executables also use this key to rendezvous. Keep that key
+  # uniform even if the builds cannot be identified the same way on each host.
+  include_jaxlib_build = (
+      _is_cache_enabled()
+      and (_cache is not None or bool(config.compilation_cache_dir.value))
+      and len(devices.process_indices) <= 1
+  )
   return cache_key.get(
       module,
       devices,
@@ -409,6 +416,7 @@ def get_cache_key(
       backend,
       "zstandard" if (zstd is not None or zstandard is not None) else "zlib",
       ignore_custom_partitioning,
+      include_jaxlib_build=include_jaxlib_build,
   )
 
 

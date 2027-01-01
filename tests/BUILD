@@ -2040,6 +2040,7 @@ jax_multiplatform_test(
     name = "compilation_cache_test",
     srcs = ["compilation_cache_test.py"],
     deps = [
+        "//jax/_src:cache_key",
         "//jax/_src:compilation_cache_internal",
         "//jax/_src:compiler",
         "//jax/experimental",
