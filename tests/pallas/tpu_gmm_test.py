@@ -20,7 +20,11 @@ import jax
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
 import jax.experimental.pallas.ops.tpu.megablox as mblx
-from jax.experimental.pallas.ops.tpu.megablox.gmm import make_group_metadata
+from jax.experimental.pallas.ops.tpu.megablox.gmm import (
+    gmm as raw_gmm,
+    make_group_metadata,
+    tgmm,
+)
 import jax.numpy as jnp
 import numpy as np
 
@@ -330,6 +334,156 @@ class GroupedMatmulTest(jtu.JaxTestCase):
     self.assert_allclose(out, expected_out, atol=atol, rtol=rtol)
 
     expected_grad_lhs, expected_grad_rhs, *_ = reference_vjpfun(cotangent)
+    self.assert_allclose(grad_lhs, expected_grad_lhs, atol=atol, rtol=rtol)
+    self.assert_allclose(grad_rhs, expected_grad_rhs, atol=atol, rtol=rtol)
+
+
+  @parameterized.parameters(
+      (jnp.bfloat16, (128, 128, 128)),
+      (jnp.float32, (128, 128, 128)),
+      (jnp.bfloat16, (128, 128, 256)),
+  )
+  def test_tgmm_full_partial_and_nan_safety(self, dtype, tiling):
+    m, k, n = 512, 256, 256
+    # Group 0: [0, 256) full tiles; Group 1: [256, 300) partial;
+    # Group 2: [300, 512) partial + full.
+    group_sizes = jnp.array([256, 44, 212], dtype=jnp.int32)
+    lhs = random_dense(self.rng(), (k, m), dtype, limit=1)
+    rhs = random_dense(self.rng(), (m, n), dtype, limit=1)
+
+    out = tgmm(lhs, rhs, group_sizes, dtype, tiling)
+    expected = jnp.stack([
+        dot(lhs[:, :256], rhs[:256, :], preferred_element_type=dtype),
+        dot(lhs[:, 256:300], rhs[256:300, :], preferred_element_type=dtype),
+        dot(lhs[:, 300:512], rhs[300:512, :], preferred_element_type=dtype),
+    ])
+    atol, rtol = tolerances(dtype, dtype, dtype)
+    self.assert_allclose(out, expected, atol=atol, rtol=rtol)
+
+    # Inject NaNs into Group 2 rows that share tile 2 ([256, 384)) with Group 1
+    # and verify NaNs do not leak into Group 1's partial-tile accumulation.
+    lhs_nan = lhs.at[:, 300:384].set(jnp.nan)
+    rhs_nan = rhs.at[300:384, :].set(jnp.nan)
+    out_nan = tgmm(lhs_nan, rhs_nan, group_sizes, dtype, tiling)
+    self.assertFalse(bool(jnp.isnan(out_nan[0]).any()))
+    self.assertFalse(bool(jnp.isnan(out_nan[1]).any()))
+    self.assert_allclose(out_nan[1], expected[1], atol=atol, rtol=rtol)
+
+  @parameterized.parameters(
+      ([0, 0, 0, 0], False),
+      ([0, 0, 0, 0], True),
+      ([128, 0, 64, 64], False),
+      ([0, 256, 0, 0], False),
+  )
+  def test_tgmm_existing_out_empty_groups(self, sizes, interpret):
+    m, k, n = 256, 128, 128
+    dtype = jnp.bfloat16
+    group_sizes = jnp.array(sizes, dtype=jnp.int32)
+    lhs = random_dense(self.rng(), (k, m), dtype, limit=1)
+    rhs = random_dense(self.rng(), (m, n), dtype, limit=1)
+    existing_out = random_dense(
+        self.rng(), (len(sizes), k, n), dtype, limit=1
+    )
+
+    out = tgmm(
+        lhs,
+        rhs,
+        group_sizes,
+        dtype,
+        (128, 128, 128),
+        existing_out=existing_out,
+        interpret=interpret,
+    )
+    expected = []
+    start = 0
+    for i, sz in enumerate(sizes):
+      if sz == 0:
+        expected.append(existing_out[i])
+      else:
+        acc = dot(
+            lhs[:, start : start + sz],
+            rhs[start : start + sz, :],
+            preferred_element_type=jnp.float32,
+        )
+        expected.append(
+            (acc + existing_out[i].astype(jnp.float32)).astype(dtype)
+        )
+      start += sz
+    expected_out = jnp.stack(expected)
+    atol, rtol = tolerances(dtype, dtype, dtype)
+    self.assert_allclose(out, expected_out, atol=atol, rtol=rtol)
+
+  @parameterized.parameters(
+      (512, 128, 128, (128, 128, 128), False),
+      (256, 300, 192, (128, 128, 128), False),
+      (512, 256, 128, (128, 128, 128), True),
+  )
+  def test_gmm_full_tiles_krem_and_existing_out(
+      self, m, k, n, tiling, use_existing_out
+  ):
+    dtype = jnp.bfloat16
+    group_sizes = jnp.array([m // 2, m // 4, m - 3 * (m // 4)], dtype=jnp.int32)
+    lhs = random_dense(self.rng(), (m, k), dtype, limit=1)
+    rhs = random_dense(self.rng(), (3, k, n), dtype, limit=1)
+    existing_out = (
+        random_dense(self.rng(), (m, n), dtype, limit=1)
+        if use_existing_out
+        else None
+    )
+
+    out = raw_gmm(
+        lhs,
+        rhs,
+        group_sizes,
+        dtype,
+        tiling,
+        existing_out=existing_out,
+    )
+    expected = reference_gmm(
+        lhs, rhs, tuple(int(x) for x in group_sizes), dtype
+    )
+    atol, rtol = tolerances(dtype, dtype, dtype)
+    self.assert_allclose(out, expected, atol=atol, rtol=rtol)
+
+  @parameterized.parameters(
+      (256, 128, 256, (128, 128, 256)),
+      (256, 256, 128, (128, 256, 128)),
+      (384, 192, 320, (128, 128, 256)),
+  )
+  def test_ops_gmm_vjp_transpose_rhs_nonsquare(self, m, k, n, tiling):
+    dtype = jnp.bfloat16
+    num_groups = 4
+    group_sizes = jnp.array([64, 128, 0, m - 192], dtype=jnp.int32)
+    lhs = random_dense(self.rng(), (m, k), dtype, limit=1)
+    rhs_t = random_dense(self.rng(), (num_groups, n, k), dtype, limit=1)
+    cotangent = random_dense(self.rng(), (m, n), dtype, limit=1)
+
+    out, vjpfun = jax.vjp(
+        jax.jit(
+            partial(
+                mblx.gmm,
+                preferred_element_type=dtype,
+                tiling=tiling,
+                transpose_rhs=True,
+            )
+        ),
+        lhs,
+        rhs_t,
+        group_sizes,
+    )
+    grad_lhs, grad_rhs, *_ = vjpfun(cotangent)
+
+    def ref_fn(a, b, gs):
+      return reference_gmm(a, b.swapaxes(1, 2), gs, dtype)
+
+    expected_out, ref_vjpfun = jax.vjp(
+        ref_fn, lhs, rhs_t, tuple(int(x) for x in group_sizes)
+    )
+    expected_grad_lhs, expected_grad_rhs, *_ = ref_vjpfun(cotangent)
+
+    atol, rtol = tolerances(dtype, dtype, dtype)
+    self.assertEqual(grad_rhs.shape, rhs_t.shape)
+    self.assert_allclose(out, expected_out, atol=atol, rtol=rtol)
     self.assert_allclose(grad_lhs, expected_grad_lhs, atol=atol, rtol=rtol)
     self.assert_allclose(grad_rhs, expected_grad_rhs, atol=atol, rtol=rtol)
 
