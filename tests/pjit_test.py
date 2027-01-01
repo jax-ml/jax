@@ -6072,6 +6072,16 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         ValueError, "0th dimension of all xs should be replicated"):
       f(carry, jax.device_put(arr, NamedSharding(mesh, P('x', None, None))))
 
+  def test_gelu_second_derivative_outside_mesh_context(self):
+    mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
+    s = NamedSharding(mesh, P('x'))
+    x = np.arange(8, dtype='float32')
+    d = lambda f: lambda x: jax.jvp(f, (x,), (x,))[1]
+    f = d(d(jax.nn.gelu))
+    out = f(jax.device_put(x, s))
+    self.assertEqual(out.sharding, s)
+    self.assertArraysAllClose(out, f(jnp.asarray(x)))
+
   @jtu.with_explicit_mesh((2,), 'x')
   def test_scan_carry_shardings_diff_error(self, mesh):
     @jax.jit

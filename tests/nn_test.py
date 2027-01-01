@@ -778,6 +778,13 @@ class NNFunctionsTest(jtu.JaxTestCase):
     val = nn.glu(jnp.array([1.0, 0.0]), axis=0)
     self.assertAllClose(val, jnp.array([0.5]))
 
+  @parameterized.parameters((nn.silu,), (nn.gelu,))
+  def testActivationSavesOneResidual(self, fn):
+    x = jnp.linspace(-5, 5, 11)
+    check_grads(fn, (x,), order=2, rtol=5e-2, atol=5e-2)
+    _, f_vjp = jax.vjp(fn, x)
+    self.assertEqual(sum(r.size for r in jax.tree.leaves(f_vjp)), x.size)
+
   @parameterized.parameters(False, True)
   def testGeluIntType(self, approximate):
     val_float = nn.gelu(jnp.array(-1.0), approximate=approximate)

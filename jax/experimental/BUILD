@@ -181,9 +181,11 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//jax",
+        "//jax/_src:ad",
         "//jax/_src:ad_util",
         "//jax/_src:api",
         "//jax/_src:core",
+        "//jax/_src:dtypes",
         "//jax/_src:flattree",
         "//jax/_src:lax",
         "//jax/_src:partial_eval",
