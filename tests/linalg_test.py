@@ -506,6 +506,19 @@ class NumpyLinalgTest(jtu.JaxTestCase):
       return (out[0],) + tuple(v * v for v in out[1:])
     jtu.check_grads(f, (a,), order=2, rtol=tol, atol=tol)
 
+  @jtu.run_on_devices("cpu", "gpu")
+  def testEigGradLargeEigenvalues(self):
+    # At 2**24, (1 + w) - w rounds to 0 in float32; see #40149.
+    a = jnp.diag(jnp.array([2**24, 2**24 + 2, 2**24 + 4], dtype=jnp.float32))
+    def f(x):
+      v = lax.linalg.eig(
+          x, compute_left_eigenvectors=False, enable_eigvec_derivs=True)[1]
+      return v.real, v.imag
+    for jacobian in (jax.jacfwd, jax.jacrev):
+      jr, ji = jacobian(f)(a)
+      self.assertTrue(np.isfinite(np.asarray(jr)).all())
+      self.assertTrue(np.isfinite(np.asarray(ji)).all())
+
   @jtu.sample_product(
     shape=[(4, 4), (5, 5), (50, 50)],
     dtype=float_types + complex_types,
