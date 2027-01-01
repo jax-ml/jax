@@ -6873,6 +6873,38 @@ class ShardMapTest(jtu.JaxTestCase):
         jax.vmap(inner_top_then_vmap)(x_2d), jnp.full((4, 4), 2.0)
     )
 
+  def test_nested_jit_lowering_cache_includes_axis_context(self):
+    mesh_xy = jtu.create_mesh((2, 2), ('x', 'y'), iota_order=True)
+    mesh_yx = jax.sharding.AbstractMesh(
+        (2, 2), ('y', 'x'),
+        axis_types=(jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto))
+    manual_xy = jax.sharding.AbstractMesh(
+        (2, 2), ('x', 'y'),
+        axis_types=(jax.sharding.AxisType.Manual, jax.sharding.AxisType.Manual),
+        abstract_device=mesh_xy.abstract_mesh.abstract_device)
+    empty_mesh = jax.sharding.AbstractMesh((), ())
+    g = jax.jit(lambda: lax.axis_index('x'))
+
+    @jax.jit
+    def f(x, y):
+      def first():
+        with jax.sharding.use_abstract_mesh(manual_xy):
+          return g()
+      with jax.sharding.use_abstract_mesh(empty_mesh):
+        i0 = shard_map(
+            first, mesh=mesh_yx, in_specs=(), out_specs=P(), check_vma=False)()
+      i1 = shard_map(
+          lambda b: b + g(), mesh=mesh_xy, in_specs=P('x', 'y'),
+          out_specs=P('x', 'y'), check_vma=False)(y)
+      return x + i0, i1
+
+    _, out1 = f(
+        jnp.zeros((2, 2), dtype=jnp.int32),
+        jax.device_put(
+            jnp.zeros((2, 2), dtype=jnp.int32),
+            NamedSharding(mesh_xy, P('x', 'y'))))
+    self.assertArraysEqual(out1, jnp.array([[0, 0], [1, 1]], dtype=jnp.int32))
+
 
 class FunSpec(NamedTuple):
   name: str

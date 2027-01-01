@@ -1463,14 +1463,8 @@ def _pjit_lowering(ctx: mlir.LoweringRuleContext, *args, name: str,
           dict(compiler_options_kvs), name, loc,
       )
   mod_ctx = ctx.module_context
-  axis_ctx = ctx.module_context.axis_context
-  num_devices = None
-  if isinstance(axis_ctx, sharding_impls.ShardingContext):
-    num_devices = axis_ctx.num_devices
-  elif isinstance(axis_ctx, sharding_impls.SPMDAxisContext):
-    num_devices = axis_ctx.mesh.size
   is_jax_late = inline is api.Inline.JAX_LATE
-  key = (jit_p, name, jaxpr, num_devices,
+  key = (jit_p, name, jaxpr, mod_ctx.axis_context,
          pxla.SemanticallyEqualShardings(in_shardings, jaxpr.in_avals),
          pxla.SemanticallyEqualShardings(out_shardings, jaxpr.out_avals),
          in_layouts, out_layouts, tuple(mod_ctx.platforms), is_jax_late)

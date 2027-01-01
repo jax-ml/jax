@@ -2780,7 +2780,8 @@ def _lower_jaxpr_to_fun_cached(
   assert num_const_args + len(call_jaxpr.in_avals) == len(in_avals)
   if arg_names is result_names is None:
     # Cacheable.
-    key = (fn_name, call_jaxpr, tuple(effects), tuple(ctx.platforms), detached)
+    key = (fn_name, call_jaxpr, tuple(effects), tuple(ctx.platforms),
+           ctx.axis_context, detached)
     try:
       func_op = ctx.cached_primitive_lowerings[key]
     except KeyError:
