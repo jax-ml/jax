@@ -25,6 +25,7 @@ from jax import lax
 import jax.numpy as jnp
 from jax._src import config
 from jax._src import test_util as jtu
+from jax.experimental import checkify
 
 config.parse_flags_with_absl()
 
@@ -92,6 +93,46 @@ class LaxNumpySetopsTest(jtu.JaxTestCase):
     np_fun = lambda e, t: np.isin(e, t, invert=invert)
     self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
     self._CompileAndCheck(jnp_fun, args_maker)
+
+  @jtu.sample_product(dtype=default_dtypes, invert=[False, True])
+  def testIsinLarge(self, dtype, invert):
+    # Large enough that method='auto' does not compare all pairs.
+    rng = jtu.rand_some_inf_and_nan(self.rng())
+    args_maker = lambda: [rng((5000,), dtype), rng((4000,), dtype)]
+    jnp_fun = lambda e, t: jnp.isin(e, t, invert=invert)
+    np_fun = lambda e, t: np.isin(e, t, invert=invert)
+    self._CheckAgainstNumpy(np_fun, jnp_fun, args_maker)
+    self._CompileAndCheck(jnp_fun, args_maker)
+
+  @jtu.sample_product(
+    shapes=[((5000,), (4000,), True), ((2**24,), (1,), False),
+            ((1,), (2**24,), False), ((100,), (100,), False)],
+    op=[jnp.isin, partial(jnp.setdiff1d, size=1)],
+  )
+  def testIsinAutoMethod(self, shapes, op):
+    *shapes, expect_sort = shapes
+    args = [jax.ShapeDtypeStruct(shape, 'int32') for shape in shapes]
+    jaxpr = str(jax.make_jaxpr(partial(op, assume_unique=True))(*args))
+    self.assertEqual('sort[' in jaxpr, expect_sort)
+
+  @jtu.sample_product(dtype=['int2', 'uint2', 'float6_e2m3fn', 'float6_e3m2fn'])
+  def testIsinLargeSubByte(self, dtype):
+    # XLA:CPU crashes when sorting these types.
+    x = jax.ShapeDtypeStruct((5000,), dtype)
+    self.assertNotIn('sort[', str(jax.make_jaxpr(jnp.isin)(x, x)))
+
+  def testIsinLargeIndexChecks(self):
+    # Elements larger than all test elements must not count as out of bounds.
+    isin = checkify.checkify(jnp.isin, errors=checkify.index_checks)
+    err, result = isin(jnp.arange(5000), jnp.arange(4000))
+    err.throw()
+    self.assertArraysEqual(result, np.arange(5000) < 4000)
+
+  def testIsinLargeKeys(self):
+    # PRNG keys can be compared but not sorted.
+    keys = jax.random.split(jax.random.key(0), 5000)
+    result = jnp.isin(keys, keys[:4000])
+    self.assertArraysEqual(result, np.arange(5000) < 4000)
 
   @jtu.sample_product(
     dtype1=[s for s in default_dtypes if s != jnp.bfloat16],
