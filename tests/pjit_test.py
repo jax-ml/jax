@@ -8489,6 +8489,26 @@ class ShardingInTypesTest(jtu.JaxTestCase):
           )
       )(mat)
 
+  def test_scatter_mul_jvp_no_collectives(self):
+    # If the operand is sharded, differentiating with respect to the updates
+    # shouldn't need more communication than evaluating does.
+    mesh = jtu.create_mesh((2,), ('x',), axis_types=(AxisType.Explicit,))
+    s = NamedSharding(mesh, P('x'))
+    x = jax.device_put(jnp.arange(8.), s)
+    y = jnp.full(2, 3.)
+
+    @jax.jit
+    def f(x, y):
+      return jax.jvp(
+          lambda y: x.at[jnp.array([1, 5])].multiply(
+              y, unique_indices=True, out_sharding=s),
+          (y,), (jnp.ones_like(y),))
+
+    with config.no_collectives({'x'}):
+      _, tangent = f(x, y)
+    self.assertEqual(tangent.sharding, s)
+    self.assertArraysEqual(tangent, np.array([0, 1, 0, 0, 0, 5, 0, 0], x.dtype))
+
   @jtu.with_explicit_mesh((2,), ('x',))
   def test_scatter_gather(self, mesh):
     x = np.random.uniform(size=(mesh.size * 2, 3))
