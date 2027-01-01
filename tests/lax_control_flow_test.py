@@ -1836,6 +1836,39 @@ class LaxControlFlowTest(jtu.JaxTestCase):
         ans, expected, check_dtypes=False, atol=atol, rtol=rtol
     )
 
+  @parameterized.parameters("cond", "switch", "scan", "while", "while_linearize")
+  def testEagerTransformationsDontRecompile(self, primitive):
+    # The functions given to the control flow primitives are the same each time,
+    # so differentiating them again should reuse what was already compiled.
+    double = lambda x: 2. * x
+    sin = lambda x: jnp.sin(x)
+    scan_body = lambda c, x: (jnp.sin(c) * x, None)
+    while_cond = lambda state: state[0] < 3
+    while_body = lambda state: (state[0] + 1, jnp.sin(state[1]))
+    x = jnp.arange(3.)
+
+    if primitive == "cond":
+      f = lambda x: lax.cond(True, double, sin, x).sum()
+      transformed = lambda: jax.grad(f)(x)
+    elif primitive == "switch":
+      f = lambda x: lax.switch(1, [double, sin, double], x).sum()
+      transformed = lambda: jax.grad(f)(x)
+    elif primitive == "scan":
+      f = lambda x: lax.scan(scan_body, x, jnp.arange(4.))[0]
+      transformed = lambda: jax.jvp(f, (x,), (x,))
+    else:
+      f = lambda x: lax.while_loop(while_cond, while_body, (0, x))[1]
+      if primitive == "while":
+        transformed = lambda: jax.jvp(f, (x,), (x,))
+      else:
+        transformed = lambda: jax.linearize(f, x)[1](x)
+
+    first = transformed()
+    with jtu.count_jit_and_pmap_lowerings() as count:
+      second = transformed()
+    self.assertEqual(count(), 0)
+    self.assertAllClose(first, second)
+
   @parameterized.named_parameters(
       {"testcase_name": f"_{jit_scan=}_{jit_f=}_impl={scan_name}",
        "jit_scan": jit_scan, "jit_f": jit_f, "scan": scan_impl}

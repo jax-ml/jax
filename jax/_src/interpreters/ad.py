@@ -1130,6 +1130,13 @@ def _jvp_jaxpr(jaxpr: core.Jaxpr,
   return jaxpr, out_nonzeros
 
 def rearrange_binders(jaxpr: core.Jaxpr, primals_in, tangents_in, primals_out, tangents_out):
+  return _rearrange_binders(jaxpr, tuple(primals_in), tuple(tangents_in),
+                            tuple(primals_out), tuple(tangents_out))
+
+# Cached so that rearranging the same jaxpr again gives the same result, which
+# would otherwise be recompiled every time when evaluated eagerly.
+@weakref_lru_cache
+def _rearrange_binders(jaxpr: core.Jaxpr, primals_in, tangents_in, primals_out, tangents_out):
   new_invars = _perm(primals_in, tangents_in, jaxpr.invars)
   new_outvars = _perm(primals_out, tangents_out, jaxpr.outvars)
   if jaxpr.debug_info.arg_names is None:
