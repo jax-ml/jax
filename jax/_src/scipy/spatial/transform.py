@@ -315,14 +315,20 @@ def _as_mrp(quat: Array) -> Array:
 @functools.partial(jnp_vectorize.vectorize, excluded=(1,), signature='(m)->(n)')
 def _as_rotvec(quat: Array, degrees: bool) -> Array:
   quat = jnp.where(quat[3] < 0, -quat, quat)  # w > 0 to ensure 0 <= angle <= pi
-  angle = 2. * jnp.arctan2(_vector_norm(quat[:3]), quat[3])
-  angle2 = angle * angle
-  small_scale = 2 + angle2 / 12 + 7 * angle2 * angle2 / 2880
+  w = quat[3]
+  r2 = jnp.dot(quat[:3], quat[:3])
+  small_angle = r2 <= 2.5e-7 * w * w
+  safe_r = jnp.sqrt(jnp.where(small_angle, 1., r2))
+  angle = 2. * jnp.arctan2(safe_r, w)
+  safe_w = jnp.where(small_angle & (w != 0), w, 1.)
+  t = quat[:3] / safe_w
+  u = jnp.dot(t, t)
+  small_scale = 2. * (1. + u / 6. - 11. * u * u / 120.)
   large_scale = angle / jnp.sin(angle / 2)
-  scale = jnp.where(angle <= 1e-3, small_scale, large_scale)
+  scale = jnp.where(small_angle, small_scale, large_scale)
   if degrees:
     scale = jnp.rad2deg(scale)
-  return scale * jnp.array(quat[:3])
+  return scale * quat[:3]
 
 
 @functools.partial(jnp_vectorize.vectorize, signature='(n),(n)->(n)')
@@ -387,12 +393,18 @@ def _elementary_quat_compose(angles: Array, axes: Array, intrinsic: bool, degree
 def _from_rotvec(rotvec: Array, degrees: bool) -> Array:
   if degrees:
     rotvec = jnp.deg2rad(rotvec)
-  angle = _vector_norm(rotvec)
-  angle2 = angle * angle
-  small_scale = scale = 0.5 - angle2 / 48 + angle2 * angle2 / 3840
-  large_scale = jnp.sin(angle / 2) / angle
-  scale = jnp.where(angle <= 1e-3, small_scale, large_scale)
-  return jnp.hstack([scale * rotvec, jnp.cos(angle / 2)])
+  angle2 = jnp.dot(rotvec, rotvec)
+  small_angle = angle2 <= 1e-6
+  safe_angle = jnp.sqrt(jnp.where(small_angle, 1., angle2))
+  small_scale = 0.5 - angle2 / 48 + angle2 * angle2 / 3840
+  large_scale = jnp.sin(safe_angle / 2) / safe_angle
+  scale = jnp.where(small_angle, small_scale, large_scale)
+  w = jnp.where(
+      small_angle,
+      1. - angle2 / 8 + angle2 * angle2 / 384,
+      jnp.cos(safe_angle / 2),
+  )
+  return jnp.hstack([scale * rotvec, w])
 
 
 @functools.partial(jnp_vectorize.vectorize, signature=('(m,m)->(n)'))
