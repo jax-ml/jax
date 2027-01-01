@@ -2383,6 +2383,147 @@ class PinnedBuffersTest(jtu.JaxTestCase):
 
       jax.make_jaxpr(f)(jnp.zeros((4,), dtype=jnp.int32))
 
+  def test_new_ref_pinned_cond(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42823
+    def make_fn(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        jax.lax.cond(
+            jnp.sum(x) > 0,
+            lambda _: ref.__setitem__(..., ref[...] * 2.0),
+            lambda _: ref.__setitem__(..., ref[...] * 3.0),
+            None,
+        )
+        y = jax.lax.cond(
+            jnp.sum(x) > 0,
+            lambda _: ref[...] + 1.0,
+            lambda _: ref[...] - 1.0,
+            None,
+        )
+        return jnp.sum(y) + jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    x = jnp.linspace(0.1, 1.0, 8, dtype=jnp.float32)
+    f_pin, f_unpinned = make_fn(True), make_fn(False)
+
+    for fn in (
+        f_pin,
+        jax.grad(f_pin),
+        lambda a: jax.jvp(f_pin, (a,), (jnp.ones_like(a),))[1],
+    ):
+      txt = jax.jit(fn).lower(x).as_text("hlo")
+      self.assertEqual(
+          txt.count('custom_call_target="Pin"'),
+          txt.count('custom_call_target="Unpin"'),
+      )
+
+    txt = jax.jit(f_pin).lower(x).as_text("hlo")
+    self.assertGreater(txt.count('custom_call_target="Pin"'), 0)
+
+    if jtu.test_device_matches(["gpu", "tpu"]):
+      self.assertAllClose(jax.jit(f_pin)(x), jax.jit(f_unpinned)(x))
+      self.assertAllClose(
+          jax.jit(jax.grad(f_pin))(x), jax.jit(jax.grad(f_unpinned))(x)
+      )
+      self.assertAllClose(
+          jax.jit(lambda a: jax.jvp(f_pin, (a,), (jnp.ones_like(a),))[1])(x),
+          jax.jit(lambda a: jax.jvp(f_unpinned, (a,), (jnp.ones_like(a),))[1])(x),
+      )
+
+  def test_new_ref_pinned_scan_and_fori_loop(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42823
+    def make_scan(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        def body(carry, xi):
+          ref[...] = ref[...] * (1.0 + xi)
+          return carry + 1, ref[...]
+        _, ys = jax.lax.scan(body, 0, x)
+        return jnp.sum(ys) + jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    def make_fori(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        jax.lax.fori_loop(
+            0, 3, lambda _, __: ref.__setitem__(..., ref[...] * 2.0 + x), None
+        )
+        return jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    x = jnp.linspace(0.1, 1.0, 8, dtype=jnp.float32)
+    for make_fn in (make_scan, make_fori):
+      f_pin, f_unpinned = make_fn(True), make_fn(False)
+      txt = jax.jit(f_pin).lower(x).as_text("hlo")
+      self.assertGreater(txt.count('custom_call_target="Pin"'), 0)
+      self.assertEqual(
+          txt.count('custom_call_target="Pin"'),
+          txt.count('custom_call_target="Unpin"'),
+      )
+      for fn in (
+          jax.grad(f_pin),
+          lambda a: jax.jvp(f_pin, (a,), (jnp.ones_like(a),))[1],
+      ):
+        grad_txt = jax.jit(fn).lower(x).as_text("hlo")
+        self.assertEqual(
+            grad_txt.count('custom_call_target="Pin"'),
+            grad_txt.count('custom_call_target="Unpin"'),
+        )
+      if jtu.test_device_matches(["gpu", "tpu"]):
+        self.assertAllClose(jax.jit(f_pin)(x), jax.jit(f_unpinned)(x))
+        self.assertAllClose(
+            jax.jit(jax.grad(f_pin))(x), jax.jit(jax.grad(f_unpinned))(x)
+        )
+        self.assertAllClose(
+            jax.jit(lambda a: jax.jvp(f_pin, (a,), (jnp.ones_like(a),))[1])(x),
+            jax.jit(lambda a: jax.jvp(f_unpinned, (a,), (jnp.ones_like(a),))[1])(x),
+        )
+
+  def test_new_ref_pinned_while_remat_jit(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/42823
+    def make_while(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        jax.lax.while_loop(
+            lambda i: jnp.sum(ref[...]) < 10.0,
+            lambda i: (ref.__setitem__(..., ref[...] + 1.0), i + 1)[1],
+            0,
+        )
+        return jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    def make_remat(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        @jax.checkpoint
+        def g():
+          ref[...] = ref[...] * 2.0
+        g()
+        return jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    def make_nested_jit(pin):
+      def f(x):
+        ref = jax.new_ref(x, pin=pin)
+        @jax.jit
+        def g():
+          ref[...] = ref[...] * 2.0
+        g()
+        return jnp.sum(jax.ref.freeze(ref))
+      return f
+
+    x = jnp.linspace(0.1, 1.0, 8, dtype=jnp.float32)
+    for make_fn in (make_while, make_remat, make_nested_jit):
+      f_pin, f_unpinned = make_fn(True), make_fn(False)
+      txt = jax.jit(f_pin).lower(x).as_text("hlo")
+      self.assertGreater(txt.count('custom_call_target="Pin"'), 0)
+      self.assertEqual(
+          txt.count('custom_call_target="Pin"'),
+          txt.count('custom_call_target="Unpin"'),
+      )
+      if jtu.test_device_matches(["gpu", "tpu"]):
+        self.assertAllClose(jax.jit(f_pin)(x), jax.jit(f_unpinned)(x))
+
 
 class WithMemorySpaceConstraintTest(jtu.JaxTestCase):
 

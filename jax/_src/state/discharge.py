@@ -191,9 +191,60 @@ class DischargeRule(Protocol):
 _discharge_rules: dict[core.Primitive, DischargeRule] = {}
 
 
-def register_discharge_rule(prim: core.Primitive):
+def _unpin_linvals_discharge_rule(rule: DischargeRule) -> DischargeRule:
+  # TODO(mattjj): Revise this unpin/re-pin spelling to use analogous ops on
+  # AbstractLinVal types (lowering to analogous HLO ops on pinned buffers).
+  def wrapped(ctx: DischargeContext, *args: Any, **params: Any):
+    unpinned: dict[int, tuple[Any, Any]] = {}
+    lin_keys: list[int | None] = []
+    new_args = []
+    for should, arg in zip(ctx.should_discharge, args):
+      if should and isinstance(aval := core.typeof(arg), AbstractLinVal):
+        key = id(arg)
+        if key not in unpinned:
+          unpinned[key] = (unpin(arg), aval.memory_space)
+        new_args.append(unpinned[key][0])
+        lin_keys.append(key)
+      else:
+        new_args.append(arg)
+        lin_keys.append(None)
+
+    if not unpinned:
+      return rule(ctx, *args, **params)
+
+    new_invals, ans = rule(ctx, *new_args, **params)
+    new_invals = list(new_invals)
+
+    # Re-pin each unique unpinned AbstractLinVal once (using its final updated
+    # value, or the unpinned value if unchanged) to preserve the linear chain.
+    last_idx: dict[int, int] = {}
+    final_val: dict[int, Any] = {}
+    for i, (key, new_inval) in enumerate(zip(lin_keys, new_invals)):
+      if key is not None:
+        last_idx[key] = i
+        if new_inval is not None:
+          final_val[key] = new_inval
+
+    for i, key in enumerate(lin_keys):
+      if key is not None:
+        if i == last_idx[key]:
+          uval, ms = unpinned[key]
+          new_invals[i] = pin(final_val.get(key, uval), to=ms)
+        else:
+          new_invals[i] = None
+
+    return new_invals, ans
+
+  return wrapped
+
+
+def register_discharge_rule(
+    prim: core.Primitive, *, unpin_linvals: bool = False
+):
   def register(f: DischargeRule):
-    _discharge_rules[prim] = f
+    _discharge_rules[prim] = (
+        _unpin_linvals_discharge_rule(f) if unpin_linvals else f
+    )
     return f
 
   return register
@@ -1003,7 +1054,7 @@ def run_state_reference(f: Callable[..., None]):
     return in_tree.unflatten(out_flat)
   return wrapped
 
-@register_discharge_rule(pjit.jit_p)
+@register_discharge_rule(pjit.jit_p, unpin_linvals=True)
 def _pjit_state_discharge_rule(
     ctx: DischargeContext, *args, jaxpr, in_shardings, out_shardings,
     in_layouts, out_layouts, **params):
@@ -1047,7 +1098,7 @@ def _pjit_state_discharge_rule(
   return new_invals, out_vals
 
 
-@register_discharge_rule(custom_derivatives.custom_vjp_call_p)
+@register_discharge_rule(custom_derivatives.custom_vjp_call_p, unpin_linvals=True)
 def custom_vjp_call_discharge(ctx: DischargeContext, *args, call_jaxpr,
                               fwd_jaxpr_thunk, bwd, out_trees, symbolic_zeros,
                               num_consts):
@@ -1071,7 +1122,7 @@ def _eval_jaxpr_ad_error_jvp(*_):
   raise Exception("should be unreachable, AD after discharge")
 
 
-@register_discharge_rule(custom_batching.custom_vmap_p)
+@register_discharge_rule(custom_batching.custom_vmap_p, unpin_linvals=True)
 def custom_vmap_call_discharge(
     ctx: DischargeContext, *args, call, rule, in_tree, out_tree
 ):
