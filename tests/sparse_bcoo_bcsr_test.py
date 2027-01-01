@@ -1428,6 +1428,57 @@ class BCOOTest(sptu.SparseTestCase):
     self._CheckAgainstDense(dense_func, sparse_func, args_maker)
     self._CheckGradsSparse(dense_func, sparse_func, args_maker)
 
+  @parameterized.named_parameters(
+      ("identity_int32", (4_000_000, 1_000), (4_000_000, 1_000), None, np.int32),
+      ("factor_int32", (4_000_000, 1_000), (2_000_000, 2_000), None, np.int32),
+      ("coprime_uint32", (65537, 65535), (65535, 65537), None, np.int32),
+      ("exceeds_uint32", (100_000, 100_000), (50_000, 200_000), None, np.int32),
+      ("coprime_3d_permuted", (1_000_003, 1_000_033, 1_000_037),
+       (1_000_037, 1_000_033, 1_000_003), (2, 0, 1), np.int32),
+      ("near_int32_max", (2**31 - 1, 3), (3, 2**31 - 1), None, np.int32),
+      ("exceeds_uint64", (1_000_003, 1_000_033, 1_000_037, 1_000_039),
+       (1_000_039, 1_000_037, 1_000_033, 1_000_003), None, np.int32),
+      ("int16_indices", (200, 300), (300, 200), None, np.int16),
+      ("unit_dims", (1, 4_000_000, 1, 1_000), (4_000_000, 1, 10, 100, 1),
+       None, np.int32),
+  )
+  def test_bcoo_reshape_large_shape(
+      self, shape, new_sizes, dimensions, index_dtype):
+    # Regression test for https://github.com/jax-ml/jax/issues/15896.
+    perm = tuple(range(len(shape))) if dimensions is None else dimensions
+    in_indices = [
+        [0 for _ in shape],
+        [d // 2 for d in shape],
+        [d - 1 for d in shape],
+        list(shape),  # out-of-bounds sentinel
+    ]
+    data = jnp.arange(1, len(in_indices) + 1, dtype=jnp.float32)
+    indices = jnp.array(in_indices, dtype=index_dtype)
+    mat = sparse.BCOO((data, indices), shape=shape)
+
+    p_shape = tuple(shape[p] for p in perm)
+    expected = []
+    for row in in_indices:
+      if any(row[k] >= shape[k] for k in range(len(shape))):
+        expected.append(list(new_sizes))
+        continue
+      flat = 0
+      for p, d in zip(perm, p_shape):
+        flat = flat * d + row[p]
+      out_row = []
+      for d in reversed(new_sizes):
+        flat, rem = divmod(flat, d)
+        out_row.append(rem)
+      expected.append(list(reversed(out_row)))
+    expected_arr = np.array(expected, dtype=index_dtype)
+
+    fn = partial(sparse.bcoo_reshape, new_sizes=new_sizes, dimensions=dimensions)
+    for out in (fn(mat), jit(fn)(mat)):
+      self.assertEqual(out.shape, new_sizes)
+      self.assertEqual(out.indices.dtype, np.dtype(index_dtype))
+      self.assertArraysEqual(out.indices, expected_arr)
+      self.assertArraysEqual(out.data, data)
+
   def test_bcoo_reshape_error(self):
     x = sparse.BCOO.fromdense(jnp.ones((2, 2, 3)), n_batch=1)
     with self.assertRaisesRegex(ValueError, ".*cannot mix batch and sparse dimensions.*"):
@@ -1438,6 +1489,16 @@ class BCOOTest(sptu.SparseTestCase):
     z = sparse.BCOO.fromdense(jnp.ones((2, 3, 4)), n_batch=1, n_dense=1)
     with self.assertRaisesRegex(ValueError, ".*cannot mix sparse and dense dimensions.*"):
       z.reshape(2, 2, 6)
+    big = sparse.BCOO(
+        (jnp.array([1.0]), jnp.array([[0, 0]], dtype=np.int32)),
+        shape=(4_000_000, 1_000))
+    with self.assertRaisesRegex(ValueError, ".*not large enough to hold indices.*"):
+      sparse.bcoo_reshape(big, new_sizes=(4_000_000_000,))
+    small_idx = sparse.BCOO(
+        (jnp.array([1.0]), jnp.array([[0, 0]], dtype=np.int16)),
+        shape=(200, 300))
+    with self.assertRaisesRegex(ValueError, ".*not large enough to hold indices.*"):
+      sparse.bcoo_reshape(small_idx, new_sizes=(60_000,))
 
   @jtu.sample_product(
       [
