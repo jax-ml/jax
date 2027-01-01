@@ -6235,6 +6235,11 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     # negative 1d axis start
     self.assertArraysEqual(np.r_['0,4,-1', [1,2,3], [4,5,6]], jnp.r_['0,4,-1', [1,2,3], [4,5,6]])
     self.assertArraysEqual(np.r_['0,4,-2', [1,2,3], [4,5,6]], jnp.r_['0,4,-2', [1,2,3], [4,5,6]])
+    for ndmin in (3, 4):
+      for trans1d in range(-2 * ndmin, 0):
+        directive = f'0,{ndmin},{trans1d}'
+        self.assertArraysEqual(np.r_[directive, [1,2,3], [4,5,6]],
+                               jnp.r_[directive, [1,2,3], [4,5,6]])
 
     # matrix directives
     with jtu.ignore_warning(category=PendingDeprecationWarning):
@@ -6284,6 +6289,11 @@ class LaxBackedNumpyTests(jtu.JaxTestCase):
     # negative 1d axis start
     self.assertArraysEqual(np.c_['0,4,-1', [1,2,3], [4,5,6]], jnp.c_['0,4,-1', [1,2,3], [4,5,6]])
     self.assertArraysEqual(np.c_['0,4,-2', [1,2,3], [4,5,6]], jnp.c_['0,4,-2', [1,2,3], [4,5,6]])
+    for ndmin in (3, 4):
+      for trans1d in range(-2 * ndmin, 0):
+        directive = f'0,{ndmin},{trans1d}'
+        self.assertArraysEqual(np.c_[directive, [1,2,3], [4,5,6]],
+                               jnp.c_[directive, [1,2,3], [4,5,6]])
     # matrix directives, avoid numpy deprecation warning
     with jtu.ignore_warning(category=PendingDeprecationWarning):
       self.assertArraysEqual(np.c_['r',[1,2,3], [4,5,6]], jnp.c_['r',[1,2,3], [4,5,6]])
