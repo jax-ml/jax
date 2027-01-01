@@ -6905,6 +6905,78 @@ class ShardMapTest(jtu.JaxTestCase):
             NamedSharding(mesh_xy, P('x', 'y'))))
     self.assertArraysEqual(out1, jnp.array([[0, 0], [1, 1]], dtype=jnp.int32))
 
+  @jtu.with_explicit_mesh((2, 2), ('s', 'x'))
+  def test_vmap_shard_map_reduced_and_unreduced(self, mesh):
+    w_np = np.arange(4 * 8 * 4, dtype=np.float32).reshape(4, 8, 4)
+    x_np = np.arange(4 * 6 * 8, dtype=np.float32).reshape(4, 6, 8)
+    ref = jax.vmap(lambda wi, xi: xi @ wi)(w_np, x_np)
+    ref_gw = jax.grad(lambda w, x: jax.vmap(lambda wi, xi: xi @ wi)(w, x).sum())(
+        w_np, x_np)
+
+    mm = jax.shard_map(
+        lambda wi, xi: xi @ wi,
+        in_specs=(P(None, None, reduced={'x'}), P('x', None)),
+        out_specs=P('x', None),
+        axis_names={'x'},
+        check_vma=False,
+    )
+
+    # Untagged outer inputs resharded inside vmap (exercises batch_spec directly).
+    out = jax.jit(jax.vmap(lambda w, x: mm(
+        jax.reshard(w, P(None, None, reduced={'x'})),
+        jax.reshard(x, P('x', None)),
+    )))(w_np, x_np)
+    self.assertEqual(out.sharding, NamedSharding(mesh, P(None, 'x', None)))
+    self.assertAllClose(out, ref)
+
+    # Pipeline pattern: vmap over explicit axis 's' + grad keeps weight unreduced.
+    w = jax.device_put(w_np, P('s', None, None, reduced={'x'}))
+    x = jax.device_put(x_np, P('s', 'x', None))
+    for spmd_axis_name in (None, 's'):
+      out = jax.jit(jax.vmap(mm, spmd_axis_name=spmd_axis_name))(w, x)
+      self.assertEqual(out.sharding, NamedSharding(mesh, P('s', 'x', None)))
+      self.assertAllClose(out, ref)
+      gw = jax.jit(
+          jax.grad(
+              lambda w, x: jax.vmap(mm, spmd_axis_name=spmd_axis_name)(w, x).sum()
+          )
+      )(w, x)
+      self.assertEqual(
+          gw.sharding,
+          NamedSharding(mesh, P('s', None, None, unreduced={'x'})))
+      self.assertAllClose(jax.reshard(gw, P('s', None, None)), ref_gw)
+
+    # Unreduced out_specs with non-default unreduced_kind.
+    mm_u = jax.shard_map(
+        lambda a: a,
+        in_specs=P(None, None),
+        out_specs=P(None, None, unreduced={'x'},
+                    unreduced_kind=UnreducedKind.max),
+        axis_names={'x'},
+        check_vma=False,
+    )
+    out_u = jax.jit(jax.vmap(mm_u))(w_np)
+    self.assertEqual(
+        out_u.sharding,
+        NamedSharding(mesh, P(None, None, None, unreduced={'x'},
+                              unreduced_kind=UnreducedKind.max)))
+    self.assertAllClose(jax.reshard(out_u, P()), w_np)
+
+    # Short spec P(reduced={'x'}) with dim > len(spec.partitions).
+    mm_short = jax.shard_map(
+        lambda a: a * 2,
+        in_specs=P(reduced={'x'}),
+        out_specs=P(reduced={'x'}),
+        axis_names={'x'},
+        check_vma=False,
+    )
+    w_s_np = np.arange(8 * 4 * 6, dtype=np.float32).reshape(8, 4, 6)
+    w_s = jax.device_put(w_s_np, P(None, 's', None, reduced={'x'}))
+    out_short = jax.jit(jax.vmap(mm_short, in_axes=1, out_axes=1))(w_s)
+    self.assertEqual(out_short.sharding,
+                     NamedSharding(mesh, P(None, 's', None, reduced={'x'})))
+    self.assertAllClose(out_short, 2 * w_s_np)
+
 
 class FunSpec(NamedTuple):
   name: str
