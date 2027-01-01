@@ -633,6 +633,8 @@ class Traced(Stage):
           lo._params['name'], fails, lo._meta_tys_flat, 'jit',
           lo.jaxpr.debug_info.safe_arg_names(len(lo.jaxpr.in_avals)))
       raise ValueError(msg) from None
+    # The caller may compile the result on another thread.
+    mlir.retire_ir_context(lowering.stablehlo().context)
     return Lowered(lowering, lo.args_info, lo.out_tree,
                    in_types=lo._in_types, out_types=lo._out_types)
 

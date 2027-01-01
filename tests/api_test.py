@@ -802,6 +802,21 @@ class JitTest(jtu.BufferDonationTestCase):
     for x, y in zip(xs, ys):
       self.assertAllClose(x * 2 - 3., y)
 
+  def test_lowered_context_is_not_reused(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43430.
+    lowered = jit(lambda x: x - 3.0).lower(1.0)
+    self.assertIsNot(lowered.compiler_ir().context, mlir.make_ir_context())
+
+  def test_lowered_context_is_not_reused_by_other_thread(self):
+    # The lowering cache can return a module owned by another thread's context.
+    f = jit(lambda x: x - 3.0)
+    with (concurrent.futures.ThreadPoolExecutor(1) as thread1,
+          concurrent.futures.ThreadPoolExecutor(1) as thread2):
+      thread1.submit(f, 1.0).result()
+      lowered = thread2.submit(f.lower, 1.0).result()
+      context1 = thread1.submit(mlir.make_ir_context).result()
+    self.assertIsNot(lowered.compiler_ir().context, context1)
+
   def test_trivial_computations(self):
     x = jnp.array([1, 2, 3])
     y = jit(lambda x: x)(x)

@@ -619,6 +619,9 @@ global_thread_pool = ir.ThreadPool()
 
 
 class JaxIrContext(ir.Context):
+  # Whether `make_ir_context` must stop handing out this context.
+  retired: bool = False
+
   def __init__(self, *args, **kwargs):
     # Note: we're very intentionally *not* calling the __init__() of our
     # immediate superclass ir.Context, whose __init__() has the unfortunate side
@@ -664,12 +667,21 @@ def make_ir_context() -> ir.Context:
     # growth of interned values (such as types, attributes, and locations)
     # in long-running threads. 10 is a compromise intended to get
     # most of the benefit without much memory overhead.
-    if count < 10:
+    if count < 10 and not ctx.retired:
       _thread_local_context.set_local((ctx, count + 1))
       return ctx
   ctx = _create_ir_context()
   _thread_local_context.set_local((ctx, 0))
   return ctx
+
+
+def retire_ir_context(context: ir.Context) -> None:
+  """Prevents `make_ir_context` from reusing `context` for new lowerings.
+
+  Lowering may load dialects into its context, which is not thread-safe. A
+  context must be retired before its IR is exposed to other threads.
+  """
+  context.retired = True  # pyrefly: ignore[missing-attribute]
 
 
 AxisContext = (sharding_impls.SPMDAxisContext |
