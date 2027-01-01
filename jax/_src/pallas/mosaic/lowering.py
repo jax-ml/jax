@@ -6008,8 +6008,8 @@ def _run_scoped_lowering_rule(
   in_avals = [v.aval for v in jaxpr.invars]
   with ctx.lowering_context.grid_name_context():
     jaxpr = pe.convert_constvars_jaxpr(jaxpr)
-  info = tpu_info.get_tpu_info()
   if ctx.lowering_context.accumulator_offsets is None:
+    info = tpu_info.get_tpu_info()
     ctx.lowering_context.accumulator_offsets = [0] * info.num_mxus
   old_accumulator_offsets = ctx.lowering_context.accumulator_offsets[:]
   with ir.InsertionPoint(region.body):
@@ -6026,7 +6026,7 @@ def _run_scoped_lowering_rule(
     )
     out = jaxpr_subcomp(lowering_ctx, jaxpr, *consts, *args)
     tpu.yield_(out)
-  ctx.lowering_context.accumulator_offsets = old_accumulator_offsets
+  ctx.lowering_context.accumulator_offsets[:] = old_accumulator_offsets
   return region.results
 
 
