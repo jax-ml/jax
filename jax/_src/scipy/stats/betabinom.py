@@ -37,7 +37,8 @@ def logpmf(k: ArrayLike, n: ArrayLike, a: ArrayLike, b: ArrayLike,
      f(k, n, a, b) = {n \choose k}\frac{B(k+a,n-k+b)}{B(a,b)}
 
   where :math:`B(a, b)` is the :func:`~jax.scipy.special.beta` function. It is
-  defined for :math:`n\ge 0`, :math:`a>0`, :math:`b>0`, and non-negative integers `k`.
+  defined for non-negative integers :math:`n` and :math:`k`, with :math:`a>0`
+  and :math:`b>0`.
 
   Args:
     k: arraylike, value at which to evaluate the PMF
@@ -64,8 +65,9 @@ def logpmf(k: ArrayLike, n: ArrayLike, a: ArrayLike, b: ArrayLike,
       jnp.logical_or(lax.lt(y, zero), lax.gt(y, n)), lax.ne(jnp.round(y), y)
   )
   log_probs = jnp.where(y_cond, -np.inf, log_probs)
-  n_a_b_cond = jnp.logical_or(jnp.logical_or(lax.lt(n, zero), lax.le(a, zero)), lax.le(b, zero))
-  return jnp.where(n_a_b_cond, np.nan, log_probs)
+  invalid_n = (n < zero) | (n != lax.floor(n))
+  invalid_params = invalid_n | (a <= zero) | (b <= zero)
+  return jnp.where(invalid_params, np.nan, log_probs)
 
 
 def pmf(k: ArrayLike, n: ArrayLike, a: ArrayLike, b: ArrayLike,
@@ -81,7 +83,8 @@ def pmf(k: ArrayLike, n: ArrayLike, a: ArrayLike, b: ArrayLike,
      f(k, n, a, b) = {n \choose k}\frac{B(k+a,n-k+b)}{B(a,b)}
 
   where :math:`B(a, b)` is the :func:`~jax.scipy.special.beta` function. It is
-  defined for :math:`n\ge 0`, :math:`a>0`, :math:`b>0`, and non-negative integers `k`.
+  defined for non-negative integers :math:`n` and :math:`k`, with :math:`a>0`
+  and :math:`b>0`.
 
   Args:
     k: arraylike, value at which to evaluate the PMF
