@@ -233,6 +233,15 @@ selects.config_setting_group(
     ],
 )
 
+selects.config_setting_group(
+    name = "is_linux_dynamic_libcxx",
+    match_all = [
+        "@platforms//os:linux",
+        "@rules_ml_toolchain//common:is_dynamic_libcxx",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # portpicker depends on psutil, which does not currently provide wheels for
 # free-threaded Python 3.15.
 alias(
