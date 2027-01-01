@@ -1825,6 +1825,22 @@ def bcoo_concatenate(operands: Sequence[BCOO], *, dimension: int) -> BCOO:
     new_data = lax.concatenate([op.data for op in operands], dimension=dimension)
   elif dimension < n_batch + n_sparse:  # Concatenation along sparse axes
     index_dtype = jnp.result_type(*(op.indices for op in operands))
+    # The largest index in the result is total_size - 1. If that does not fit
+    # in index_dtype, the offset addition below would silently wrap (e.g. to
+    # negative indices for int32), so promote to a wider signed type, or
+    # raise if no enabled type can represent it.
+    total_size = sum(op.shape[dimension] for op in operands)
+    if total_size - 1 > np.iinfo(index_dtype).max:
+      for candidate in (np.int32, np.int64):
+        if (total_size - 1 <= np.iinfo(candidate).max and
+            (candidate is np.int32 or config.enable_x64.value)):
+          index_dtype = np.dtype(candidate)
+          break
+      else:
+        raise ValueError(
+            "bcoo_concatenate: concatenated sparse dimension of size "
+            f"{total_size} does not fit in index dtype {index_dtype}; "
+            "enable jax_enable_x64 to use int64 indices.")
     offsets = np.cumsum([0] + [op.shape[dimension] for op in operands[:-1]],
                         dtype=index_dtype)
     new_data = lax.concatenate([op.data for op in operands], dimension=n_batch)
