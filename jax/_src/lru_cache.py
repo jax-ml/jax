@@ -67,6 +67,9 @@ class LRUCache(CacheInterface):
     self.path = self._path = pathlib.Path(path)
     self.path.mkdir(parents=True, exist_ok=True)
 
+    if max_size < -1:
+      raise ValueError(f"max_size must be >= -1, got {max_size}")
+
     self._is_local = _is_local_filesystem(path)
     self.eviction_enabled = max_size != -1  # no eviction if `max_size` is set to -1
 
@@ -94,6 +97,9 @@ class LRUCache(CacheInterface):
     """
     if not key:
       raise ValueError("key cannot be empty")
+
+    if self.eviction_enabled and self.max_size == 0:
+      return
 
     cache_path = self.path / f"{key}{_CACHE_SUFFIX}"
 
@@ -132,6 +138,9 @@ class LRUCache(CacheInterface):
     """
     if not key:
       raise ValueError("key cannot be empty")
+
+    if self.eviction_enabled and self.max_size == 0:
+      return
 
     # prevent adding entries that exceed the maximum size limit of the cache
     if self.eviction_enabled and len(value) > self.max_size:
@@ -201,7 +210,7 @@ class LRUCache(CacheInterface):
     target_size = self.max_size - additional_size
     # evict files until the directory size is less than or equal
     # to `target_size`
-    while dir_size > target_size:
+    while h and dir_size > target_size:
       file_atime, key, file_size = heapq.heappop(h)
 
       logger.debug("Evicting cache entry %r: file size %d bytes, "
