@@ -86,13 +86,7 @@ Optional:
 ```bash
 export JAX_PGLE_PROFILING_RUNS=3
 export JAX_PGLE_AGGREGATION_PERCENTILE=85
-
-# Right now the auto PGLE profile collection doesn't work with command buffer.
-# If the command buffer is enabled, Auto PGLE will disable it during profile
-# collection and enable it back after the recompilation. If you need to have a
-# consistent command buffer logic with and with PGLE profile you can disable it
-# manually:
-export XLA_FLAGS="${XLA_FLAGS} --xla_gpu_enable_command_buffer=''"
+export JAX_PGLE_ALLOW_COMMAND_BUFFERS=auto # or: yes, no
 ```
 
 Or in the JAX this can be set as the following:
@@ -112,6 +106,10 @@ with config.enable_pgle(True), config.pgle_profiling_runs(1):
 You can control amount of reruns used to collect profile data by changing `JAX_PGLE_PROFILING_RUNS`.
 Increasing this parameter would lead to better profile information, but it will also increase the
 amount of non-optimized training steps.
+
+When `JAX_PGLE_ALLOW_COMMAND_BUFFERS` is `auto` (the default), the profiled runs leave the command
+buffer settings of the module unchanged if JAX was built with, and runs on, CUDA 13.4 or newer, and
+runs without command buffers otherwise. Set it to `yes` or `no` to override this choice.
 
 In a multi-process job, each profiled run is preceded by a barrier across all the devices of the
 computation, enqueued after the profiler has started. Starting the profiler takes a different amount

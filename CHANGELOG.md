@@ -25,6 +25,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
   * Removed `jax.lax.psend` and `jax.lax.precv`, which were deprecated in
     JAX v0.12.0.
 
+* New features
+  * AutoPGLE (`jax_enable_pgle`) with CUDA 13.4 or newer no longer disables
+    command buffers (CUDA graphs) when collecting profile data
+    (`jax_pgle_allow_command_buffers`).
+
 * Deprecations
   * `jax.experimental.thunky` is deprecated; use {mod}`jax.executor` instead
     (`jax.executor.call_executor_p` replaces `call_thunky_p`).
