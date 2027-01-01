@@ -731,22 +731,35 @@ def _searchsorted_scan_impl(
                                       dtype=dtype, unrolled=unrolled),
                     in_axes=in_axes)(sorted_arr, query)
 
+  # A symbolic length can be zero (e.g. n - 1). The loop body must
+  # still be traceable, even when there are no elements to search.
+  if core.is_symbolic_dim(n):
+    padding = core.max_dim(n, 1) - n
+    if not core.definitely_equal(padding, 0):
+      sorted_arr = lax.pad(sorted_arr, lax.full_like(sorted_arr, 0, shape=()),
+                           ((0, padding, 0),))
+
   op = lax._sort_le_comparator if side == "left" else lax._sort_lt_comparator
   unsigned_dtype = np.uint64 if dtypes.iinfo(dtype).bits == 64 else np.uint32
-  def body_fun(state, _):
+  def body_fun(_, state):
     low, high = state
     mid = low + (high - low) // 2  # use this form to avoid overflow
     go_left = op(query, sorted_arr[mid])
-    return (lax.select(go_left, low, mid), lax.select(go_left, mid, high)), ()
-  n_levels = int(np.ceil(np.log2(n + 1)))
+    return lax.select(go_left, low, mid), lax.select(go_left, mid, high)
   sa_aval = core.typeof(sorted_arr)
   vma = tuple(sa_aval.mat.varying)
   sa_scalar_sh = sa_aval.sharding.update(spec=P())
   init = (jnp.array(0, dtype=unsigned_dtype, out_sharding=sa_scalar_sh),
           jnp.array(n, dtype=unsigned_dtype, out_sharding=sa_scalar_sh))
   init = tuple(core.pvary(i, vma) for i in init)
-  carry, _ = control_flow.scan(body_fun, init, (), length=n_levels,
-                               unroll=n_levels if unrolled else 1)
+  # Binary search takes bit_length(n) steps. For symbolic lengths, count
+  # leading zeros at runtime, or use the index width for a static unroll.
+  if core.is_symbolic_dim(n):
+    bits = dtypes.iinfo(unsigned_dtype).bits
+    n_levels = bits if unrolled else (bits - lax.clz(init[1])).astype(np.int32)
+  else:
+    n_levels = int(n).bit_length()
+  carry = control_flow.fori_loop(0, n_levels, body_fun, init, unroll=unrolled)
   return carry[1].astype(dtype)
 
 
