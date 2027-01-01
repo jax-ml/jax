@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -774,6 +775,22 @@ ffi::Error Gtsv2Impl(int64_t batch, int64_t rows, int64_t cols,
                      ffi::AnyBuffer b, ffi::Result<ffi::AnyBuffer> out) {
   FFI_ASSIGN_OR_RETURN(auto m, MaybeCastNoOverflow<int>(rows));
   FFI_ASSIGN_OR_RETURN(auto n, MaybeCastNoOverflow<int>(cols));
+
+#ifdef JAX_GPU_CUDA
+  // gtsv2 cost grows with the total number of RHS columns. Parallelize
+  // across columns when this outweighs a serial pass over the rows.
+  // The crossover is higher for complex types due to the cost of division.
+  constexpr int kRowsPerRhs = std::is_floating_point_v<T> ? 8 : 2;
+  // Three diagonals of U must fit in 48 KiB of shared memory even for C128.
+  if (n > 1 && m >= 3 && m <= 1024 &&
+      batch * n >= (m + kRowsPerRhs - 1) / kRowsPerRhs) {
+    JAX_FFI_RETURN_IF_GPU_ERROR(LaunchTridiagonalSolveMultiRhs(
+        stream, batch, m, n, d.element_type(), dl.untyped_data(),
+        d.untyped_data(), du.untyped_data(), b.untyped_data(),
+        out->untyped_data()));
+    return ffi::Error::Success();
+  }
+#endif
 
   FFI_ASSIGN_OR_RETURN(auto handle, SparseHandlePool::Borrow(stream));
   size_t buffer_size_in_bytes;

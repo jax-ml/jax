@@ -3061,8 +3061,34 @@ class LaxLinalgTest(jtu.JaxTestCase):
           np.float32: 1e-3, np.float64: 1e-10, np.complex64: 1e-3,
           np.complex128: 1e-10})
 
-  @jtu.sample_product(perturb_singular=[False, True])
-  def test_tridiagonal_solve_zero_matrix(self, perturb_singular):
+  @jtu.sample_product(shape=[(400, 499), (4, 17, 33)],
+                      dtype=float_types + complex_types)
+  @jtu.run_on_devices("cpu", "cuda")
+  def test_tridiagonal_solve_multiple_rhs_pivoting(self, shape, dtype):
+    rng = jtu.rand_default(self.rng(), scale=0.1)
+    dl, d, du = (rng(shape[:-1], dtype) for _ in range(3))
+    d += 4
+    dl[..., 0] = du[..., -1] = 0
+    # Force swaps at the first and last elimination steps. The first swap
+    # also moves du[1] onto the second superdiagonal.
+    d[..., 0] = 0.25
+    d[..., -2] = dl[..., -2] = 0
+    dl[..., 1] = du[..., 0] = dl[..., -1] = du[..., -2] = 2
+
+    x = rng(shape, dtype)
+    b = d[..., None] * x
+    b[..., 1:, :] += dl[..., 1:, None] * x[..., :-1, :]
+    b[..., :-1, :] += du[..., :-1, None] * x[..., 1:, :]
+    solve = lax.linalg.tridiagonal_solve
+    if len(shape) == 3:
+      solve = jax.vmap(solve)
+    # Both widths leave a partial warp. Also exercise a strided host input.
+    actual = jax.jit(solve)(dl, d, du, b[..., ::-1])
+    tol = 20 * np.finfo(dtype).eps
+    self.assertAllClose(actual, x[..., ::-1], atol=tol, rtol=tol)
+
+  @jtu.sample_product(perturb_singular=[False, True], k_rhs=[1, 33])
+  def test_tridiagonal_solve_zero_matrix(self, perturb_singular, k_rhs):
 
     if perturb_singular and not jtu.test_device_matches(["cpu", "gpu"]):
       self.skipTest("perturb_singular=True only supported on CPU and GPU")
@@ -3070,7 +3096,7 @@ class LaxLinalgTest(jtu.JaxTestCase):
     dl = np.zeros((3,), dtype=dtype)
     d = np.zeros((3,), dtype=dtype)
     du = np.zeros((3,), dtype=dtype)
-    b = np.ones((3, 1), dtype=dtype)
+    b = np.ones((3, k_rhs), dtype=dtype)
 
     x = lax.linalg.tridiagonal_solve(dl, d, du, b, perturb_singular=perturb_singular)
 
@@ -3078,7 +3104,7 @@ class LaxLinalgTest(jtu.JaxTestCase):
       self.assertFalse(np.any(np.isnan(x)))
       self.assertTrue(np.all(np.abs(x) > 1e6))
     else:
-      self.assertTrue(np.any(np.isnan(x)) or np.any(np.isinf(x)))
+      self.assertTrue(np.all(np.any(~np.isfinite(x), axis=0)))
 
   @jtu.sample_product(perturb_singular=[False, True])
   def test_tridiagonal_solve_requiring_pivoting(self, perturb_singular):

@@ -59,6 +59,12 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(kCooMatvec);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(kCooMatmat);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(kGtsv2);
 
+#ifdef JAX_GPU_CUDA
+cudaError_t LaunchTridiagonalSolveMultiRhs(
+    gpuStream_t stream, int64_t batch, int m, int n, xla::ffi::DataType dtype,
+    const void* dl, const void* d, const void* du, const void* b, void* out);
+#endif
+
 }  // namespace JAX_GPU_NAMESPACE
 }  // namespace jax
 
