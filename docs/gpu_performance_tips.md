@@ -102,12 +102,21 @@ import jax
 from jax._src import config
 
 with config.enable_pgle(True), config.pgle_profiling_runs(1):
+  # Two warm-up runs, not profiled.
+  train_step()
+  train_step()
   # Run with the profiler collecting performance information.
   train_step()
   # Automatically re-compile with PGLE profile results
   train_step()
   ...
 ```
+
+The first two runs of each module are warm-ups that are not profiled, so that one-time costs of the
+first executions do not distort the profile, and modules that only run once or twice are not
+profiled at all. For example, when command buffers are enabled, XLA runs some operations outside
+command buffers on their first execution and only records them into command buffers on the second.
+The module is re-compiled on run `JAX_PGLE_PROFILING_RUNS + 3`.
 
 You can control amount of reruns used to collect profile data by changing `JAX_PGLE_PROFILING_RUNS`.
 Increasing this parameter would lead to better profile information, but it will also increase the

@@ -621,13 +621,19 @@ def save_device_memory_profile(filename, backend: str | None = None) -> None:
     f.write(profile)
 
 
+# Number of runs of each module that AutoPGLE executes, without profiling them,
+# before its jax_pgle_profiling_runs profiled runs.
+PGLE_WARMUP_RUNS = 2
+
+
 # Allows to run model with profiler given amount of times. After required amount
 # of retries achieved client can collect FDO data.
 class PGLEProfiler:
 
-  def __init__(self, retries: int, percentile: int):
+  def __init__(self, retries: int, percentile: int, num_warmup_runs: int = 0):
     self.retries: int = retries
     self.percentile: int = percentile
+    self.num_warmup_runs: int = num_warmup_runs
     self.collected_fdo: bytes | None = None
     self.called_times: int = 0
     self.fdo_profiles: list[Any] = []
@@ -637,7 +643,8 @@ class PGLEProfiler:
     if self.collected_fdo is not None:
       return self.collected_fdo
 
-    if not self.is_enabled() or self.called_times != self.retries:
+    if (not self.is_enabled()
+        or self.called_times != self.num_warmup_runs + self.retries):
       return None
 
     self.collected_fdo = _profiler.aggregate_profiled_instructions(
@@ -665,11 +672,20 @@ class PGLEProfiler:
 
     If the run is profiled, `barrier` is called once the profiler has started
     and before the run is enqueued, e.g. to enqueue work that synchronizes the
-    devices.
+    devices. It is also called before each warm-up run, which is not profiled.
+
+    Yields whether the caller should wait for the run to finish before leaving
+    the context: true for profiled runs and for the last warm-up run.
     """
     if (runner is None or runner.is_running()
         or not runner.is_enabled() or runner.is_fdo_consumed()):
-      yield
+      yield False
+    elif runner.called_times < runner.num_warmup_runs:
+      runner.called_times += 1
+      if barrier is not None:
+        barrier()
+      # Stop the last warm-up from leaking into the first profiled run.
+      yield runner.called_times == runner.num_warmup_runs
     else:
       options = _profiler.ProfileOptions()
       options.enable_hlo_proto = True
@@ -679,7 +695,7 @@ class PGLEProfiler:
       try:
         if barrier is not None:
           barrier()
-        yield
+        yield True
       finally:
         xspace = runner.current_session.stop()
         # Insist that XLA prefixes the cost of each instruction with the

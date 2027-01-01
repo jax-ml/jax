@@ -21,6 +21,7 @@ import tempfile
 from absl.testing import parameterized
 import jax
 from jax._src import config
+from jax._src import profiler
 from jax._src import test_multiprocess as jt_multiprocess
 from jax._src import test_util as jtu
 import jax.numpy as jnp
@@ -77,7 +78,7 @@ class PgleTestMultiHost(jt_multiprocess.MultiProcessTest):
           config.persistent_cache_min_entry_size_bytes(0),
           config.persistent_cache_min_compile_time_secs(0),
       ):
-        for _ in range(num_runs):
+        for _ in range(profiler.PGLE_WARMUP_RUNS + num_runs):
           f(x)
 
         # TODO(b/529787598): Don't dump fdo profiles for non-optimized HLOs.
