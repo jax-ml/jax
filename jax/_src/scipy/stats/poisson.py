@@ -19,10 +19,12 @@ from jax._src import lax
 from jax._src import numpy as jnp
 from jax._src.lax.lax import _const as _lax_const
 from jax._src.numpy.util import promote_args_inexact, promote_dtypes_inexact, ensure_arraylike
-from jax._src.scipy.special import xlogy, gammaln, gammaincc
+from jax._src.random.core import _poisson_log_pmf
+from jax._src.scipy.special import gammaincc
 from jax._src.typing import Array, ArrayLike
 
 
+@api.jit
 def logpmf(k: ArrayLike, mu: ArrayLike, loc: ArrayLike = 0) -> Array:
   r"""Poisson log probability mass function.
 
@@ -52,7 +54,19 @@ def logpmf(k: ArrayLike, mu: ArrayLike, loc: ArrayLike = 0) -> Array:
   k, mu, loc = promote_args_inexact("poisson.logpmf", k, mu, loc)
   zero = _lax_const(k, 0)
   x = lax.sub(k, loc)
-  log_probs = xlogy(x, mu) - gammaln(x + 1) - mu
+  # Compute in float32 for low-precision inputs: a subnormal mu / x can
+  # lose most of its significant bits before taking the logarithm.
+  if x.dtype in (jnp.float16, jnp.bfloat16):
+    log_probs = _poisson_log_pmf(
+        x.astype(jnp.float32), mu.astype(jnp.float32)).astype(x.dtype)
+  else:
+    log_probs = _poisson_log_pmf(x, mu)
+  # At every finite nonnegative rate, an infinite count has zero mass.
+  # Handle this at the public API boundary; the shared rejection-sampler
+  # log-PMF need not pay for an additional hot-loop special case.
+  log_probs = jnp.where(
+      jnp.isposinf(x) & jnp.isfinite(mu) & (mu >= 0),
+      -np.inf, log_probs)
   return jnp.where(jnp.logical_or(lax.lt(x, zero),
                                   lax.ne(jnp.round(x), x)), -np.inf, log_probs)
 
