@@ -1312,6 +1312,31 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self._CompileAndCheck(jnp_fun, args_maker,
                           atol=tol, rtol=tol)
 
+  @jtu.run_on_devices("cpu")
+  def testMultiDotVmapContractionOrder(self):
+    # Without the batch dimension, A @ (B @ v) looks cheaper.
+    rng = jtu.rand_small(self.rng())
+    a, b, x = [rng(shape, np.float32) for shape in [(4, 64), (64, 16), (32, 16)]]
+    mapped = jit(vmap(lambda a, b, v: jnp.linalg.multi_dot([a, b, v]),
+                      in_axes=(None, None, 0)))
+    expected = jit(lambda a, b, x: ((a @ b) @ x.T).T)
+    self.assertAllClose(mapped(a, b, x), expected(a, b, x), atol=1e-4)
+    self.assertEqual(mapped.lower(a, b, x).cost_analysis()['flops'],
+                     expected.lower(a, b, x).cost_analysis()['flops'])
+
+  def testMultiDotVmapLongChain(self):
+    matrices = [jnp.eye(2, dtype=jnp.float32)] * 51
+    x = jnp.arange(6., dtype=jnp.float32).reshape(3, 2)
+    actual = vmap(lambda v: jnp.linalg.multi_dot([*matrices, v]))(x)
+    self.assertArraysEqual(actual, x)
+
+  def testMultiDotMixedDtypeGrad(self):
+    a = jnp.eye(2, dtype=jnp.float16)
+    b = jnp.eye(2, dtype=jnp.float32)
+    with jax.numpy_dtype_promotion('standard'):
+      da = grad(lambda x: jnp.linalg.multi_dot([x, b, b]).sum())(a)
+    self.assertArraysEqual(da, jnp.ones_like(a))
+
   @jtu.sample_product(
     [dict(lhs_shape=lhs_shape, rhs_shape=rhs_shape)
       for lhs_shape, rhs_shape in [

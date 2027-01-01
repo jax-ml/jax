@@ -16,12 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
-import itertools
 import math
 import operator
 from typing import Literal, NamedTuple, overload
 
 import numpy as np
+import opt_einsum
 
 from jax._src import api
 from jax._src import core
@@ -33,6 +33,7 @@ from jax._src.lax import linalg as lax_linalg
 from jax._src.lax import utils as lax_utils
 from jax._src.numpy import array_creation
 from jax._src.numpy import einsum
+from jax._src.numpy import hijax
 from jax._src.numpy import indexing
 from jax._src.numpy import lax_numpy as jnp
 from jax._src.sharding_impls import NamedSharding, PartitionSpec as P
@@ -2294,13 +2295,26 @@ def multi_dot(arrays: Sequence[ArrayLike], *, precision: lax.PrecisionLike = Non
   if any(a.shape[-1] != b.shape[0] for a, b in zip(arrs[:-1], arrs[1:])):
     raise ValueError("multi_dot: last dimension of each array must match first dimension"
                      f" of following array. Got array shapes {[a.shape for a in arrs]}")
-  einsum_axes: list[tuple[int, ...]] = [(i, i+1) for i in range(len(arrs))]
+  return _multi_dot(arrs, precision=precision)
+
+
+@api.jit(static_argnames=['precision'])
+def _multi_dot(arrs: list[Array], *, precision: lax.PrecisionLike) -> Array:
+  # Let vmap add batch dimensions before choosing the contraction order.
+  axes = [opt_einsum.get_symbol(i) for i in range(len(arrs) + 1)]
+  inputs = [a + b for a, b in zip(axes, axes[1:])]
   if arrs[0].ndim == 1:
-    einsum_axes[0] = einsum_axes[0][1:]
+    inputs[0] = inputs[0][1:]
   if arrs[-1].ndim == 1:
-    einsum_axes[-1] = einsum_axes[-1][:1]
-  return einsum.einsum(*itertools.chain(*zip(arrs, einsum_axes)),  # pyrefly: ignore[no-matching-overload]
-                       optimize='auto', precision=precision)
+    inputs[-1] = inputs[-1][:1]
+  output = inputs[0][:-1] + inputs[-1][1:]
+  subscripts = ','.join(inputs) + '->' + output
+  # HiJAX einsum does not yet handle mixed-dtype transposes or sharding.
+  if len(arrs) > 2 and all(a.dtype == arrs[0].dtype and
+                           core.typeof(a).sharding.mesh.empty and
+                           core.is_constant_shape(a.shape) for a in arrs):
+    return hijax.einsum(subscripts, *arrs, precision=precision)
+  return einsum.einsum(subscripts, *arrs, precision=precision)
 
 
 @export

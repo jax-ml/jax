@@ -17,7 +17,6 @@
 from collections.abc import Callable
 import functools
 import operator
-import string
 from typing import Any
 
 import numpy as np
@@ -40,7 +39,7 @@ from jax._src.lax import control_flow
 from jax._src.lax import lax
 from jax._src.lax import utils as lax_utils
 from jax._src.numpy import util
-from jax._src.numpy.einsum import _einsum as einsum_impl, Unoptimized
+from jax._src.numpy.einsum import einsum as einsum_impl
 from jax._src.typing import Array, ArrayLike, DTypeLike
 
 
@@ -480,18 +479,9 @@ class Einsum(HiPrim):
     super().__init__()
 
   def expand(self, *operands: ArrayLike) -> Array:
-    path_type = (
-        'optimal' if self.optimize is True else
-        Unoptimized() if self.optimize is False else
-        self.optimize
-    )
-    contract_path_args = (self.subscripts, *operands)
-    operands_out, contractions = opt_einsum.contract_path(  # pyrefly: ignore[no-matching-overload]
-        *contract_path_args, einsum_call=True, use_blas=True, optimize=path_type)
-    contractions = tuple((a, frozenset(b), c) for a, b, c, *_ in contractions)
     return einsum_impl(
-        list(operands_out), contractions, precision=self.precision,
-        preferred_element_type=self.preferred_element_type)
+        self.subscripts, *operands, optimize=self.optimize,
+        precision=self.precision, preferred_element_type=self.preferred_element_type)
 
   def batch(
       self,
@@ -505,11 +495,7 @@ class Einsum(HiPrim):
     input_subs, output_sub = self.subscripts.split('->')
     input_subs_list = input_subs.split(',')
 
-    used_chars = set(input_subs) | set(output_sub) | {',', '-', '>'}
-    available_chars = [c for c in string.ascii_letters if c not in used_chars]
-    if not available_chars:
-      raise ValueError("Run out of characters for batch dimension in einsum.")
-    batch_char = available_chars[0]
+    batch_char = next(opt_einsum.parser.gen_unused_symbols(self.subscripts, 1))
 
     new_input_subs_list = []
     for i, dim in enumerate(dims):
