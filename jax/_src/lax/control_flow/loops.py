@@ -781,19 +781,18 @@ def _scan_jvp(primals, tangents, reverse, length, jaxpr, ft_in, ft_out, unroll):
   args_ft = ft.pack((ft_in.update(primals),
                      ft_in.update(tangents).filter_with_mask(nonzeros)))
   args_ft_zipstar = ft.zipstar(args_ft)
-  invars_zipstar = ft.zipstar(args_ft.update(jaxpr_jvp.invars))
   result_ft = ft.pack((ft_out, ft_out.filter_with_mask(nonzeros_out)))
-  outvars_zipstar = ft.zipstar(result_ft.update(jaxpr_jvp.outvars))
-  jaxpr_jvp_rearranged = jaxpr_jvp.replace(
-    invars=invars_zipstar,
-    outvars=outvars_zipstar)
+  result_ft_zipstar = ft.zipstar(result_ft)
+  group_sizes = lambda t: [_map(len, groups) for groups in t.unpack2()]
+  jaxpr_jvp_rearranged = ad.rearrange_binders(
+      jaxpr_jvp, *group_sizes(args_ft), *group_sizes(result_ft))
   out_flat = scan_p.bind(
       *args_ft_zipstar, jaxpr=jaxpr_jvp_rearranged,
-      ft_in=invars_zipstar.void(),
-      ft_out=outvars_zipstar.void(),
+      ft_in=args_ft_zipstar.void(),
+      ft_out=result_ft_zipstar.void(),
       reverse=reverse, length=length, unroll=unroll)
 
-  primals_out, tangents_out = ft.zipstar(outvars_zipstar.update(out_flat)).unpack()
+  primals_out, tangents_out = ft.zipstar(result_ft_zipstar.update(out_flat)).unpack()
   tangents_out_unpruned = tangents_out.unfilter().map3(
       primals_out, nonzeros_out,
       lambda t, p, nz: t if nz else ad_util.p2tz(p))
@@ -1908,6 +1907,15 @@ def _while_loop_batching_rule(axis_data, args, dims, cond_nconsts, cond_jaxpr,
                       body_nconsts=body_nconsts, body_jaxpr=body_jaxpr_batched)
   return outs, carry_dims
 
+@weakref_lru_cache
+def _add_unused_invars(jaxpr: core.Jaxpr, avals) -> core.Jaxpr:
+  debug_info = jaxpr.debug_info
+  if debug_info is not None and debug_info.arg_names is not None:
+    debug_info = debug_info._replace(
+        arg_names=debug_info.arg_names + ('',) * len(avals))
+  return jaxpr.replace(invars=jaxpr.invars + [core.Var(a) for a in avals],
+                       debug_info=debug_info)
+
 def _while_loop_jvp(primals, tangents, cond_nconsts, cond_jaxpr, body_nconsts,
                     body_jaxpr):
   nonzeros = [type(t) is not ad_util.Zero for t in tangents]
@@ -1940,15 +1948,8 @@ def _while_loop_jvp(primals, tangents, cond_nconsts, cond_jaxpr, body_nconsts,
       [body_nconsts, num_carry], [len(bconst_dot), len(init_dot)],
       [num_carry], [len(init_dot)])
 
-  newvar = core.gensym()
-  invars_aug = cond_jaxpr.invars + [newvar(core.typeof(x)) for x in init_dot]
-  cond_debug = cond_jaxpr.debug_info
-  augmented_debug = cond_debug
-  if cond_debug is not None and cond_debug.arg_names is not None:
-    augmented_debug = cond_debug._replace(
-        arg_names=cond_debug.arg_names + ('',) * len(init_dot))
-  cond_jaxpr_augmented = cond_jaxpr.replace(
-      invars=invars_aug, debug_info=augmented_debug)
+  cond_jaxpr_augmented = _add_unused_invars(
+      cond_jaxpr, tuple(core.typeof(x) for x in init_dot))
 
   out = while_p.bind(
       *(cconst + bconst + bconst_dot + init + init_dot),
@@ -2013,9 +2014,9 @@ def _while_partial_eval(trace: pe.JaxprTrace, *tracers: pe.Tracer, cond_nconsts:
   body_nconsts_known = len(body_consts_uk) - sum(body_consts_uk)
   num_known_outs = len(carry_uk) - sum(carry_uk)
   # TODO(mattjj): use pe.dce_jaxpr to drop res computations and not just outputs
-  body_jaxpr_known = body_jaxpr_known.replace(
-    jaxpr=body_jaxpr_known.replace(
-      outvars=body_jaxpr_known.outvars[:num_known_outs]))
+  num_res = len(body_jaxpr_known.outvars) - num_known_outs
+  body_jaxpr_known = pe.prune_closed_jaxpr_outputs(
+      body_jaxpr_known, [True] * num_known_outs + [False] * num_res)
   out_known = while_p.bind(
       *in_consts, cond_nconsts=cond_nconsts_known, cond_jaxpr=cond_jaxpr_known,
       body_nconsts=body_nconsts_known, body_jaxpr=body_jaxpr_known)

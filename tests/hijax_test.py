@@ -2118,6 +2118,40 @@ class HijaxTest(jtu.JaxTestCase):
     fwd_eqn = next(e for e in jaxpr.eqns if e.primitive.name == 'jit')
     self.assertLen(fwd_eqn.outvars, 1)
 
+  def test_structured_residuals_cond_aux_data(self):
+    @jax.tree_util.register_pytree_node_class
+    class Box:
+      def __init__(self, x, aux):
+        self.x, self.aux = x, aux
+      def tree_flatten(self):
+        return (self.x,), self.aux
+      @classmethod
+      def tree_unflatten(cls, aux, children):
+        return cls(*children, aux)
+
+    class Square(HiPrim):
+      def __init__(self, in_aval, aux):
+        self.in_avals = (in_aval,)
+        self.out_aval = in_aval
+        self.params = {'aux': aux}
+        super().__init__()
+
+      def expand(self, x):
+        return x ** 2
+
+      def vjp_fwd(self, nzs_in, x):
+        return self(x), (), True, Box(x, np.full(2, self.aux))
+
+      def vjp_bwd(self, res, sres, t, x_accum):
+        x_accum.accum(t * 2.0 * sres.x)
+
+    # Box's aux data is an array, which can't be used as a cache key.
+    square = lambda aux: lambda x: Square(jax.typeof(x), aux)(x)
+    branch = square(0)
+    for aux in [1, 2]:
+      f = lambda x: jax.lax.cond(True, branch, square(aux), x)
+      self.assertAllClose(jax.grad(f)(3.0), 6.0)
+
   def test_structured_residuals_require_vjp_bwd_override(self):
     class Bad(HiPrim):
       def __init__(self, in_aval):
