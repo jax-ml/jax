@@ -14,6 +14,7 @@
 
 import pathlib
 import sys
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -227,6 +228,54 @@ class ProfilerSessionTest(jtu.JaxTestCase):
         (tmpdir2 / 'plugins' / 'profile' / _TEST_SESSION_ID).glob('*.xplane.pb')
     )
     self.assertNotEmpty(pb_files2)
+
+  def test_stop_resets_state_when_stop_raises(self):
+    """ProfileSession.stop() clears global state on error so a retry works."""
+    fake_raw = mock.MagicMock()
+    fake_raw.stop_and_get_profile_data.side_effect = RuntimeError('stop boom')
+    with mock.patch.object(
+        jax._src.profiler._profiler, 'ProfilerSession', return_value=fake_raw
+    ):
+      session = jax.profiler.ProfileSession()
+      session.start()
+      with self.assertRaisesRegex(RuntimeError, 'stop boom'):
+        session.stop()
+      self.assertFalse(session.is_running)
+      self.assertIsNone(jax._src.profiler._profile_state.session)
+
+      fake_raw.stop_and_get_profile_data.side_effect = None
+      fake_raw.stop_and_get_profile_data.return_value = mock.MagicMock()
+      next_session = jax.profiler.ProfileSession()
+      next_session.start()
+      next_session.stop()
+
+  def test_stop_and_get_fdo_profile_resets_state_on_error(self):
+    """stop_and_get_fdo_profile() clears global state when stop fails."""
+    fake_raw = mock.MagicMock()
+    fake_raw.stop.side_effect = RuntimeError('fdo boom')
+    with mock.patch.object(
+        jax._src.profiler._profiler, 'ProfilerSession', return_value=fake_raw
+    ):
+      session = jax.profiler.ProfileSession()
+      session.start()
+      with self.assertRaisesRegex(RuntimeError, 'fdo boom'):
+        jax._src.profiler.stop_and_get_fdo_profile()
+      self.assertFalse(session.is_running)
+      self.assertIsNone(jax._src.profiler._profile_state.session)
+
+  def test_pgle_profiler_trace_clears_session_on_error(self):
+    """PGLEProfiler.trace() clears current_session when stop fails."""
+    fake_raw = mock.MagicMock()
+    fake_raw.stop.side_effect = RuntimeError('pgle boom')
+    runner = jax._src.profiler.PGLEProfiler(retries=2, percentile=90)
+    with mock.patch.object(
+        jax._src.profiler._profiler, 'ProfilerSession', return_value=fake_raw
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'pgle boom'):
+        with jax._src.profiler.PGLEProfiler.trace(runner):
+          self.assertTrue(runner.is_running())
+    self.assertFalse(runner.is_running())
+    self.assertIsNone(runner.current_session)
 
   def test_trace_early_stop_and_get_fdo_profile(self):
     tmpdir = pathlib.Path(self.create_tempdir())
