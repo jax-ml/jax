@@ -823,6 +823,7 @@ def sort_key_val(
 parallel_loop_p = jax_core.Primitive("parallel_loop")
 parallel_loop_p.is_effectful = lambda params: bool(params["jaxpr"].effects)
 parallel_loop_p.multiple_results = True
+tc_lowering._uncacheable_primitives.add(parallel_loop_p)
 
 
 @parallel_loop_p.def_effectful_abstract_eval
