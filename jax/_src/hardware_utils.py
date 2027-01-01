@@ -85,6 +85,24 @@ def num_available_tpu_chips_and_device_id():
 
 def has_visible_nvidia_gpu() -> bool:
   """True if there's a visible nvidia gpu available on device, False otherwise."""
+  if os.name == 'nt':
+    import ctypes
+    try:
+      nvcuda = ctypes.WinDLL('nvcuda.dll')
+      cu_init = nvcuda.cuInit
+      cu_init.argtypes = [ctypes.c_uint]
+      cu_init.restype = ctypes.c_int
+      cu_device_get_count = nvcuda.cuDeviceGetCount
+      cu_device_get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+      cu_device_get_count.restype = ctypes.c_int
+      if cu_init(0) != 0:
+        return False
+      count = ctypes.c_int(0)
+      if cu_device_get_count(ctypes.byref(count)) != 0:
+        return False
+      return count.value > 0
+    except (OSError, AttributeError):
+      return False
 
   return any(os.path.exists(d) for d in _NVIDIA_GPU_DEVICES)
 

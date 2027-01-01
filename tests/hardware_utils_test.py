@@ -25,6 +25,7 @@ from jax._src import test_util as jtu
 
 from jax._src.hardware_utils import (
   TpuVersion,
+  has_visible_nvidia_gpu,
   num_available_amd_gpus as count_amd_gpus_impl,
   num_available_tpu_chips_and_device_id,
 )
@@ -111,6 +112,53 @@ class TestNumAvailableTpuChips(absltest.TestCase):
         num_chips, tpu_version = num_available_tpu_chips_and_device_id()
         self.assertEqual(num_chips, 2)
         self.assertEqual(tpu_version, TpuVersion.tpu7x)
+
+
+class TestHasVisibleNvidiaGpu(absltest.TestCase):
+  """Test NVIDIA GPU visibility checks across POSIX and Windows."""
+
+  def test_posix_checks_device_nodes(self):
+    with patch("os.name", "posix"):
+      with patch("os.path.exists", side_effect=lambda p: p == "/dev/nvidia0"):
+        self.assertTrue(has_visible_nvidia_gpu())
+      with patch("os.path.exists", return_value=False):
+        self.assertFalse(has_visible_nvidia_gpu())
+
+  def test_windows_detects_visible_gpu(self):
+    def fake_get_count(count_ptr):
+      count_ptr._obj.value = 1
+      return 0
+
+    mock_nvcuda = Mock()
+    mock_nvcuda.cuInit = Mock(return_value=0)
+    mock_nvcuda.cuDeviceGetCount = Mock(side_effect=fake_get_count)
+    with patch("os.name", "nt"):
+      with patch("ctypes.WinDLL", return_value=mock_nvcuda, create=True):
+        self.assertTrue(has_visible_nvidia_gpu())
+
+  def test_windows_returns_false_when_zero_gpus(self):
+    def fake_get_count(count_ptr):
+      count_ptr._obj.value = 0
+      return 0
+
+    mock_nvcuda = Mock()
+    mock_nvcuda.cuInit = Mock(return_value=0)
+    mock_nvcuda.cuDeviceGetCount = Mock(side_effect=fake_get_count)
+    with patch("os.name", "nt"):
+      with patch("ctypes.WinDLL", return_value=mock_nvcuda, create=True):
+        self.assertFalse(has_visible_nvidia_gpu())
+
+  def test_windows_returns_false_on_cuinit_error(self):
+    mock_nvcuda = Mock()
+    mock_nvcuda.cuInit = Mock(return_value=100)  # CUDA_ERROR_NO_DEVICE
+    with patch("os.name", "nt"):
+      with patch("ctypes.WinDLL", return_value=mock_nvcuda, create=True):
+        self.assertFalse(has_visible_nvidia_gpu())
+
+  def test_windows_returns_false_when_nvcuda_missing(self):
+    with patch("os.name", "nt"):
+      with patch("ctypes.WinDLL", side_effect=OSError("not found"), create=True):
+        self.assertFalse(has_visible_nvidia_gpu())
 
 
 if __name__ == "__main__":
