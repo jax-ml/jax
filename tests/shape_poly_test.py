@@ -2634,6 +2634,12 @@ _POLY_SHAPE_TEST_HARNESSES = [
       for left in ([True, False] if dtype == np.float32 else [True])
       for right in ([True, False] if dtype == np.float32 else [False])
     ],
+    PolyHarness("multi_dot", "vmap",
+                jax.vmap(lambda a, b, v: jnp.linalg.multi_dot([a, b, v]),
+                         in_axes=(None, None, 0)),
+                arg_descriptors=[RandArg((4, 8), _f32), RandArg((8, 5), _f32),
+                                 RandArg((7, 5), _f32)],
+                polymorphic_shapes=[None, None, "b, ..."]),
     PolyHarness("einsum", "0",
                 lambda x: jnp.einsum("...i->...", x),
                 arg_descriptors=[RandArg((3, 4), _f32)],
