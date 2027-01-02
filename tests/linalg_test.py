@@ -240,6 +240,38 @@ class NumpyLinalgTest(jtu.JaxTestCase):
                   [ 18, -21,   9]], dtype=jnp.float32)
     jtu.check_grads(jnp.linalg.det, (b,), 1, atol=1e-1, rtol=1e-1, eps=1e-1)
 
+  @jtu.sample_product(
+    a=[
+      [[0, 1], [0, 0]],
+      [[1, 2], [2, 4]],
+      [[0, 0], [0, 0]],
+      [[0, 1, 2], [0, 3, 4], [0, 5, 7]],  # rank 2, zero first column
+      [[1, 2, 3], [2, 4, 6], [3, 6, 9]],  # rank 1
+      [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+    ],
+    dtype=float_types + complex_types,
+  )
+  def testDetDerivativesOfSmallSingularMatrix(self, a, dtype):
+    def leibniz_det(x):
+      n = x.shape[-1]
+      return sum(
+          int(np.linalg.det(np.eye(n)[list(p)]).round())
+          * jnp.prod(jnp.array([x[i, p[i]] for i in range(n)]))
+          for p in itertools.permutations(range(n)))
+
+    a = jnp.array(a, dtype=dtype)
+    holomorphic = dtype in complex_types
+    grad = partial(jax.grad, holomorphic=holomorphic)
+    jacfwd = partial(jax.jacfwd, holomorphic=holomorphic)
+    jacrev = partial(jax.jacrev, holomorphic=holomorphic)
+    tol = {np.float32: 1e-5, np.float64: 1e-13,
+           np.complex64: 1e-5, np.complex128: 1e-13}
+    self.assertAllClose(grad(jnp.linalg.det)(a), grad(leibniz_det)(a), atol=tol)
+    expected_hessian = jacfwd(grad(leibniz_det))(a)
+    for jac in [jacfwd, jacrev]:
+      self.assertAllClose(jac(grad(jnp.linalg.det))(a), expected_hessian,
+                          atol=tol)
+
   def testDet3x3NumericalStabilityIssue39905(self):
     a = jnp.array([[41932.215, 41927.867, 41927.867],
                    [41927.867, 41932.215, 41927.867],

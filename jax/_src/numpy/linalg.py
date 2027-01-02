@@ -763,7 +763,16 @@ def _det_2x2(a: Array) -> Array:
   return jnp.where(swap, -1, 1) * r0[..., 0] * u11
 
 
-_det_2x2.defjvp(_det_jvp)
+@_det_2x2.defjvp
+def _det_2x2_jvp(primals, tangents):
+  # The derivative is a polynomial in the entries of `a`. Writing it out, rather
+  # than using `_cofactor_solve`, gives correct derivatives of every order even
+  # when `a` is singular.
+  a, = primals
+  g, = tangents
+  tangent_out = (g[..., 0, 0] * a[..., 1, 1] + a[..., 0, 0] * g[..., 1, 1]
+                 - g[..., 0, 1] * a[..., 1, 0] - a[..., 0, 1] * g[..., 1, 0])
+  return _det_2x2(a), tangent_out
 
 
 @custom_jvp
@@ -801,7 +810,18 @@ def _det_3x3(a: Array) -> Array:
   return sign * r0[..., 0] * r1[..., 1] * u22
 
 
-_det_3x3.defjvp(_det_jvp)
+@_det_3x3.defjvp
+def _det_3x3_jvp(primals, tangents):
+  # Jacobi's formula, with the cofactors computed as 2x2 determinants. See
+  # `_det_2x2_jvp` for why this does not use `_cofactor_solve`.
+  a, = primals
+  g, = tangents
+  # Cyclic indices include the sign of each cofactor.
+  i1, i2 = np.array([1, 2, 0]), np.array([2, 0, 1])
+  rows = np.stack([i1, i2], axis=-1)[:, None, :, None]
+  cols = np.stack([i1, i2], axis=-1)[None, :, None, :]
+  cofactors = _det_2x2(a[..., rows, cols])
+  return _det_3x3(a), reductions.sum(cofactors * g, axis=(-2, -1))
 
 
 @export
