@@ -1300,6 +1300,39 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "logm_test",
+    srcs = ["logm_test.py"],
+    backend_tags = {
+        "cpu": [
+            "cpu:4",
+            "nomsan",  # Times out under msan.
+        ],
+        "tpu": [
+            "cpu:8",
+            "nomsan",  # Times out.
+            "nodebug",  # Times out.
+        ],
+    },
+    minimal_shard_count = {
+        "tpu": 8,
+    },
+    shard_count = {
+        "cpu": 40,
+        "gpu": 40,
+        "tpu": 20,
+    },
+    tags = [
+        "noasan",  # Times out under asan.
+        "notsan",  # Times out under tsan.
+    ],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+        "scipy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "linalg_sharding_test",
     srcs = ["linalg_sharding_test.py"],
     backend_tags = {

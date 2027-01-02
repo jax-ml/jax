@@ -16,6 +16,13 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 
 ## Unreleased
 
+* New features
+  * Added {func}`jax.scipy.linalg.logm`, the principal matrix logarithm. It
+    avoids the Schur decomposition, so it runs on CPU, GPU, and TPU, and it
+    supports batched inputs, `vmap`, and automatic differentiation. Unlike
+    SciPy, it keeps the input dtype and returns `NaN` for matrices with an
+    eigenvalue on `(-inf, 0]`.
+
 * Breaking changes
   * Dropped support for NumPy 2.2; JAX now requires NumPy 2.3 or newer.
   * JAX CUDA 12 wheels (`jax[cuda12]`) now support pre-Ampere GPUs only

@@ -1062,6 +1062,8 @@ py_library(
         "third_party/**/*.py",
     ]),
     deps = [
+        ":ad",
+        ":ad_util",
         ":api",
         ":api_util",
         ":config",
@@ -1069,6 +1071,7 @@ py_library(
         ":custom_derivatives",
         ":deprecations",
         ":dtypes",
+        ":hijax",
         ":lax",
         ":nn",
         ":numpy",

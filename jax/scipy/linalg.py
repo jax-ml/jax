@@ -40,6 +40,7 @@ from jax._src.scipy.linalg import (
   invhilbert as invhilbert,
   invpascal as invpascal,
   leslie as leslie,
+  logm as logm,
   lu as lu,
   lu_factor as lu_factor,
   lu_solve as lu_solve,
