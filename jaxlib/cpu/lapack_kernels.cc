@@ -25,6 +25,17 @@ limitations under the License.
 #include <string_view>
 #include <type_traits>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <Availability.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130300
+#define JAX_USE_ACCELERATE_LAPACK
+#define ACCELERATE_NEW_LAPACK
+#define ACCELERATE_LAPACK_ILP64
+#include <Accelerate/Accelerate.h>
+#endif
+#endif
+
 #include "absl/algorithm/container.h"
 #include "absl/base/dynamic_annotations.h"
 #include "absl/functional/function_ref.h"
@@ -121,6 +132,24 @@ ffi::Error TriMatrixEquationSolver<dtype, IntType>::Kernel(
   const int64_t y_out_step{y_rows * y_cols};
   const int64_t x_step{x_leading_dim_v * x_leading_dim_v};
   ffi::NativeType<dtype> alpha = static_cast<ffi::NativeType<dtype>>(1);
+
+#ifdef JAX_USE_ACCELERATE_LAPACK
+  // Keep batched calls on XLA's thread pool to avoid nested parallelism.
+  if (batch_count == 1 && y_rows > 0 && y_cols > 0) {
+    if (__builtin_available(macOS 13.3, *)) {
+      const __LAPACK_int m = y_rows_v, n = y_cols_v, lda = x_leading_dim_v;
+      auto solve = [&](auto trsm) {
+        trsm(&side_v, &uplo_v, &trans_x_v, &diag_v, &m, &n, &alpha, x_data,
+             &lda, y_out_data, &m);
+      };
+      if constexpr (dtype == ffi::DataType::F32) solve(strsm_);
+      if constexpr (dtype == ffi::DataType::F64) solve(dtrsm_);
+      if constexpr (dtype == ffi::DataType::C64) solve(ctrsm_);
+      if constexpr (dtype == ffi::DataType::C128) solve(ztrsm_);
+      return ffi::Error::Success();
+    }
+  }
+#endif
 
   int64_t cost_per_matrix =
       y_rows * y_cols * (side == MatrixParams::Side::kLeft ? y_rows : y_cols);
@@ -681,6 +710,26 @@ ffi::Error CholeskyFactorization<dtype, IntType>::Kernel(
   auto lda_v = n_v;
 
   const int64_t x_out_step{x_rows * x_cols};
+#ifdef JAX_USE_ACCELERATE_LAPACK
+  if (batch_count == 1 && x_rows > 0) {
+    if (__builtin_available(macOS 13.3, *)) {
+      const __LAPACK_int n = n_v;
+      __LAPACK_int status;
+      auto factor = [&](auto potrf) {
+        potrf(&uplo_v, &n, x_out_data, &n, &status);
+      };
+      if constexpr (dtype == ffi::DataType::F32) factor(spotrf_);
+      if constexpr (dtype == ffi::DataType::F64) factor(dpotrf_);
+      if constexpr (dtype == ffi::DataType::C64) factor(cpotrf_);
+      if constexpr (dtype == ffi::DataType::C128) factor(zpotrf_);
+      ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(&status, sizeof(status));
+      *info_data = static_cast<int32_t>(status);
+      ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(
+          x_out_data, x_out_step * sizeof(ffi::NativeType<dtype>));
+      return ffi::Error::Success();
+    }
+  }
+#endif
   int64_t cost_per_matrix = x_rows * x_rows * x_rows / 3;
   if constexpr (ffi::IsComplexType<dtype>()) {
     cost_per_matrix *= 3;
