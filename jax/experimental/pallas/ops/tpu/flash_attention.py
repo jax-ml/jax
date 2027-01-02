@@ -195,9 +195,23 @@ def flash_attention(
     block_sizes = BlockSizes.get_default(
         batch_size, num_heads, q_seq_len, kv_seq_len, d_model
     )
-  return _flash_attention(
+  orig_d_model = d_model
+  pad_d_model = 0
+  if d_model > MIN_BLOCK_SIZE and d_model % MIN_BLOCK_SIZE != 0:
+    padded_d_model = (
+        (d_model + MIN_BLOCK_SIZE - 1) // MIN_BLOCK_SIZE
+    ) * MIN_BLOCK_SIZE
+    pad_d_model = padded_d_model - d_model
+    pad_spec = ((0, 0), (0, 0), (0, 0), (0, pad_d_model))
+    q = jnp.pad(q, pad_spec)
+    k = jnp.pad(k, pad_spec)
+    v = jnp.pad(v, pad_spec)
+  out = _flash_attention(
       q, k, v, ab, segment_ids, False, causal, sm_scale, block_sizes, debug
   )
+  if pad_d_model > 0:
+    return out[..., :orig_d_model]
+  return out
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=range(5, 10))
