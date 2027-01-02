@@ -408,6 +408,25 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "tpu_matmul_test",
+    srcs = [
+        "tpu_matmul_test.py",
+    ],
+    enable_backends = ["tpu"],
+    tags = [
+        "noasan",
+        "nomsan",
+        "notsan",
+    ],
+    deps = [
+        "//jax/experimental:pallas_tpu_ops",
+    ] + py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "tpu_gmm_test",
     srcs = [
         "tpu_gmm_test.py",
