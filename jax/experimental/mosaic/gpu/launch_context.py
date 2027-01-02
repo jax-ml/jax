@@ -815,6 +815,22 @@ class OOBFillMode(enum.IntEnum):
   ZEROS = 2
 
 
+class L2CacheHint(enum.IntEnum):
+  """L2 eviction priority for TMA loads from global to shared memory."""
+
+  EVICT_NORMAL = 0
+  EVICT_FIRST = 1
+  EVICT_LAST = 2
+
+
+def _create_l2_cache_policy(hint: L2CacheHint) -> ir.Value:
+  return utils.inline_ptx(
+      f"createpolicy.fractional.L2::{hint.name.lower()}.b64 $0;",
+      result_types=ir.IntegerType.get_signless(64),
+      has_side_effects=False,
+  )
+
+
 @dataclasses.dataclass()
 class LaunchContext:
   module: ir.Module
@@ -1499,6 +1515,7 @@ class LaunchContext:
       reduction_op: TMAReductionOp | None = None,
       implementation: AsyncCopyImplementation = AsyncCopyImplementation.TMA,
       oob_mode: OOBFillMode = OOBFillMode.ZEROS,
+      l2_cache_hint: L2CacheHint | None = None,
   ):
     """Initiates an async copy between GMEM and SMEM.
 
@@ -1528,6 +1545,11 @@ class LaunchContext:
     - If ``leader_tracked`` is ``CopyPartition.REPLICATED``, all blocks load the
       same data into their SMEM but only the first block in the collective
       tracks progress via barrier arrivals. This uses the ``cta_group::2`` mode.
+
+    ``l2_cache_hint`` sets the L2 eviction priority for GMEM -> SMEM TMA
+    copies to ``L2CacheHint.EVICT_NORMAL``, ``L2CacheHint.EVICT_FIRST`` or
+    ``L2CacheHint.EVICT_LAST``. It is unsupported for ``cp.async`` and
+    gather/scatter transfers.
     """
     index = ir.IndexType.get()
     i8 = ir.IntegerType.get_signless(8)
@@ -1580,6 +1602,13 @@ class LaunchContext:
 
     if collective and untransformed_gmem_ref is dst_ref:
       raise ValueError("Only GMEM -> SMEM copies can be collective")
+    if l2_cache_hint is not None:
+      if not isinstance(l2_cache_hint, L2CacheHint):
+        raise TypeError(f"Expected an L2CacheHint, got {l2_cache_hint!r}")
+      if untransformed_gmem_ref is dst_ref:
+        raise NotImplementedError(
+            "l2_cache_hint is only supported for GMEM -> SMEM copies"
+        )
 
     (
         slice_shape,
@@ -1642,6 +1671,10 @@ class LaunchContext:
       # assign lanes to rows/cols.
       if gather_indices is not None:
         raise NotImplementedError("Gather/scatter unsupported for the CP_ASYNC implementation")
+      if l2_cache_hint is not None:
+        raise NotImplementedError(
+            "CP_ASYNC implementation does not support l2_cache_hint"
+        )
       if smem_ref is src_ref:
         raise ValueError("CP_ASYNC implementation only supports GMEM -> SMEM copies")
       offset_scale = 1 if element_bitwidth >= 8 else 8 // element_bitwidth
@@ -1881,6 +1914,10 @@ class LaunchContext:
         raise ValueError("Gather/scatter TMA can't perform reductions")
       if not isinstance(predicate, _DefaultPredicate):
         raise ValueError("Gather/scatter TMA can't use a predicate")
+      if l2_cache_hint is not None:
+        raise NotImplementedError(
+            "Gather/scatter TMA does not support l2_cache_hint"
+        )
       if gather_indices.layout not in (fa.TMA_INDICES_LAYOUT, fa.TMA_INDICES_4_LAYOUT):
         raise ValueError(f"Unsupported gather indices layout: {gather_indices.layout}")
       ROWS_PER_INSTR = 4
@@ -2046,6 +2083,11 @@ class LaunchContext:
 
     assert gather_indices is None  # Only tiled TMA handled below.
 
+    # EVICT_NORMAL is the default policy, so skip createpolicy.
+    effective_l2_cache_hint = (
+        None if l2_cache_hint is L2CacheHint.EVICT_NORMAL else l2_cache_hint
+    )
+
     smem_ptr = utils.memref_ptr(smem_ref)
     if isinstance(predicate, _DefaultPredicate):
       predicate = utils.single_thread_predicate(utils.ThreadSubset.WARPGROUP)
@@ -2134,13 +2176,21 @@ class LaunchContext:
             left_to_complete = arith.subi(transfer_bytes, clamped_transfer_bytes)
             barrier.complete_tx(left_to_complete, predicate=predicate)
 
+        cache_policy_args = (
+            (_create_l2_cache_policy(effective_l2_cache_hint),)
+            if effective_l2_cache_hint is not None
+            else ()
+        )
+        cache_hint_mod = ".L2::cache_hint" if cache_policy_args else ""
+        cache_hint_operand = ", $4" if cache_policy_args else ""
         utils.inline_ptx(
             "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
-            " [$0], [$1], $2, [$3];",
+            f"{cache_hint_mod} [$0], [$1], $2, [$3]{cache_hint_operand};",
             smem_ptr,
             gmem_base_ptr,
             clamped_transfer_bytes,
             barrier_ptr,
+            *cache_policy_args,
             predicate=predicate,
         )
       else:
@@ -2173,6 +2223,13 @@ class LaunchContext:
       assert barrier is not None
       barrier_ptr = barrier.get_ptr()
       assert reduction_op is None
+      cache_policy = (
+          _create_l2_cache_policy(effective_l2_cache_hint)
+          if effective_l2_cache_hint is not None
+          else None
+      )
+      cache_hint_mod = ".L2::cache_hint" if cache_policy is not None else ""
+      cache_policy_args = (cache_policy,) if cache_policy is not None else ()
       rank = len(slice_shape)
       idx_operands = ",".join(f"${i}" for i in range(4, 4 + rank))
       if collective_size > 1 and leader_tracked is not None:
@@ -2198,6 +2255,11 @@ class LaunchContext:
           smem_space = "shared::cta"
           multicast_mod = ""
           multicast_operand = ""
+        cache_hint_operand = (
+            f", ${4 + rank + len(multicast_mask)}"
+            if cache_policy is not None
+            else ""
+        )
         # Map the leader barrier inside the asm block to avoid LICM/CSE
         # coalescing the rank operand with TMA coordinates (ptxas bug).
         if math.prod(self.cluster_size) == 2:
@@ -2213,8 +2275,8 @@ class LaunchContext:
             {{
             .reg .b32 mapped_addr;
             {map_leader_ptx}
-            @$0 cp.async.bulk.tensor.{rank}d.{smem_space}.global.tile.mbarrier::complete_tx::bytes{multicast_mod}.cta_group::2
-                                  [$1], [$2, {{{idx_operands}}}], [mapped_addr]{multicast_operand};
+            @$0 cp.async.bulk.tensor.{rank}d.{smem_space}.global.tile.mbarrier::complete_tx::bytes{multicast_mod}.cta_group::2{cache_hint_mod}
+                                  [$1], [$2, {{{idx_operands}}}], [mapped_addr]{multicast_operand}{cache_hint_operand};
             }}
             """,
             predicate,
@@ -2223,6 +2285,7 @@ class LaunchContext:
             barrier_ptr,
             *rev_dyn_base_indices,
             *multicast_mask,
+            *cache_policy_args,
         )
       else:
         if arrive:
@@ -2241,16 +2304,22 @@ class LaunchContext:
           smem_space = "shared::cta"
           multicast_mod = ""
           multicast_operand = ""
+        cache_hint_operand = (
+            f", ${3 + rank + len(multicast_mask)}"
+            if cache_policy is not None
+            else ""
+        )
         idx_operands = ",".join(f"${i}" for i in range(3, 3 + rank))
         utils.inline_ptx(
             f"cp.async.bulk.tensor.{rank}d"
-            f".{smem_space}.global.mbarrier::complete_tx::bytes{multicast_mod} "
-            f"[$0], [$1, {{{idx_operands}}}], [$2]{multicast_operand};",
+            f".{smem_space}.global.mbarrier::complete_tx::bytes{multicast_mod}{cache_hint_mod} "
+            f"[$0], [$1, {{{idx_operands}}}], [$2]{multicast_operand}{cache_hint_operand};",
             smem_ptr,
             tma_desc,
             barrier_ptr,
             *rev_dyn_base_indices,
             *multicast_mask,
+            *cache_policy_args,
             predicate=predicate,
         )
     else:

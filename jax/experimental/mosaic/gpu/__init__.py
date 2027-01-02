@@ -33,6 +33,7 @@ from .core import (
 from .launch_context import (
     AsyncCopyImplementation as AsyncCopyImplementation,
     GLOBAL_BROADCAST as GLOBAL_BROADCAST,
+    L2CacheHint as L2CacheHint,
     LaunchContext as LaunchContext,
     MemRefTransform as MemRefTransform,
     CopyPartition as CopyPartition,

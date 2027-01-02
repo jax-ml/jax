@@ -1179,6 +1179,13 @@ def _mgpu_async_load_op_lowering_rule(
 
   # TODO(dasenov): Add support for the remaining op properties.
   oob_mode = lc.OOBFillMode(ir.IntegerAttr(load_op.oob_fill_mode).value)
+  # TODO(jianmingt): Remove `getattr` once minimum jaxlib version is >= 0.12.2.
+  l2_cache_hint_attr = getattr(load_op, "l2_cache_hint", None)
+  l2_cache_hint = (
+      lc.L2CacheHint(ir.IntegerAttr(l2_cache_hint_attr).value)
+      if l2_cache_hint_attr is not None
+      else None
+  )
   ctx.launch_context.async_copy(
       src_ref=load_op.source,
       dst_ref=unwrapped_dst,
@@ -1196,6 +1203,7 @@ def _mgpu_async_load_op_lowering_rule(
           else lc.AsyncCopyImplementation.TMA
       ),
       gmem_peer_id=load_op.gmem_peer_id,
+      l2_cache_hint=l2_cache_hint,
       **{} if is_cp_async else predicate,  # pyrefly: ignore[bad-argument-type]
   )
   return []
