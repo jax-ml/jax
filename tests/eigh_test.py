@@ -328,8 +328,9 @@ class EighTest(jtu.JaxTestCase):
       shape=[(1, 1), (4, 4), (5, 5), (25, 25), (2, 10, 10)],
       dtype=float_types + complex_types,
       lower=[True, False],
+      symmetrize_input=[True, False],
   )
-  def testEighGrad(self, shape, dtype, lower):
+  def testEighGrad(self, shape, dtype, lower, symmetrize_input):
     if platform.system() == "Windows":
       self.skipTest("Skip on Windows due to tolerance issues.")
     rng = jtu.rand_default(self.rng())
@@ -337,15 +338,30 @@ class EighTest(jtu.JaxTestCase):
     a = (a + np.conj(T(a))) / 2
     ones = np.ones((a.shape[-1], a.shape[-1]), dtype=dtype)
     a *= np.tril(ones) if lower else np.triu(ones)
-    # Gradient checks will fail without symmetrization as the eigh jvp rule
-    # is only correct for tangents in the symmetric subspace, whereas the
-    # checker checks against unconstrained (co)tangents.
-    f = partial(_normalizing_eigh, lower=lower, symmetrize_input=True)
+    f = partial(_normalizing_eigh, lower=lower,
+                symmetrize_input=symmetrize_input)
     norm_a = jnp.linalg.norm(a)
     eps = 2e-5 * norm_a
     atol = 5e-3 * norm_a
     rtol = 0.025
     jtu.check_grads(f, (a,), 2, atol=atol, rtol=rtol, eps=eps)
+
+  @jtu.sample_product(lower=[True, False])
+  def testEighGradIgnoresUnusedTriangle(self, lower):
+    # The sum of squared eigenvalues is the squared Frobenius norm of the
+    # Hermitian matrix represented by the chosen triangle.
+    a = jnp.array([[2., 0.], [1., 3.]])
+    expected = jnp.array([[4., 0.], [4., 6.]])
+    if not lower:
+      a, expected = a.T, expected.T
+
+    def loss(x):
+      _, w = lax.linalg.eigh(x, lower=lower, symmetrize_input=False)
+      return jnp.sum(w ** 2)
+
+    value, grad = jax.value_and_grad(loss)(a)
+    self.assertAllClose(value, loss(a))
+    self.assertAllClose(grad, expected, atol=1e-5)
 
   def testEighGradPrecision(self):
     rng = jtu.rand_default(self.rng())

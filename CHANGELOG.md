@@ -32,6 +32,11 @@ When releasing, please add the new-release-boilerplate to docs/pallas/CHANGELOG.
 * Bug fixes
   * Fixed {func}`jax.random.generalized_normal` and {func}`jax.random.ball`
     returning exact zeros for large `p` ({jax-issue}`#43694`).
+  * Fixed incorrect gradients for {func}`jax.lax.linalg.eigh`,
+    {func}`jax.numpy.linalg.eigh`, and {func}`jax.numpy.linalg.eigvalsh` with
+    `symmetrize_input=False`. Gradients are now zero in the unused triangle
+    even for fully Hermitian inputs. The default `symmetrize_input=True`
+    is unaffected ({jax-issue}`#12795`).
 
 ## JAX 0.12.2 (December 21, 2026)
 
