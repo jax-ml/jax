@@ -543,7 +543,7 @@ class BlockSizes:
     return all(b is not None for b in backward_blocks)
 
   @classmethod
-  def get_default(cls):
+  def get_default(cls, *, use_fused_bwd_kernel: bool = False):
     # TODO(apaszke,sharadmv): Select better parameters based on a heuristic.
     return BlockSizes(
         block_q=128,
@@ -552,8 +552,9 @@ class BlockSizes:
         block_q_dkv=128,
         block_kv_dkv=128,
         block_kv_dkv_compute=128,
-        block_q_dq=128,
-        block_kv_dq=128,
+        block_q_dq=None if use_fused_bwd_kernel else 128,
+        block_kv_dq=None if use_fused_bwd_kernel else 128,
+        use_fused_bwd_kernel=use_fused_bwd_kernel,
     )
 
 
