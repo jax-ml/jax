@@ -51,7 +51,10 @@ def logpmf(x: ArrayLike, n: ArrayLike, p: ArrayLike) -> Array:
   x, n = promote_dtypes_numeric(x, n)
   if not dtypes.issubdtype(x.dtype, np.integer):
     raise ValueError(f"x and n must be of integer type; got x.dtype={x.dtype}, n.dtype={n.dtype}")
-  in_support = jnp.equal(jnp.sum(x, axis=-1, dtype=x.dtype), n)
+  in_support = jnp.logical_and(
+      jnp.equal(jnp.sum(x, axis=-1, dtype=x.dtype), n),
+      jnp.all(x >= 0, axis=-1),
+  )
   x = x.astype(p.dtype)
   n = n.astype(p.dtype)
   logprobs = gammaln(n + 1) + jnp.sum(xlogy(x, p) - gammaln(x + 1), axis=-1)

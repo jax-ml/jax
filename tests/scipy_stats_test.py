@@ -2296,6 +2296,33 @@ class LaxBackedScipyStatsTests(jtu.JaxTestCase):
     self._CheckAgainstNumpy(scipy_fun, lax_fun, args_maker, check_dtypes=False,
                             tol=5e-4)
 
+  def testMultinomialNegativeCounts(self):
+    x = np.array([[-1, 3], [1, 1], [-2, 4]], dtype=np.int32)
+    n = np.int32(2)
+    p = np.array([0.0, 1.0], dtype=np.float32)
+
+    with np.errstate(invalid="ignore"):
+      expected_logpmf = osp_stats.multinomial.logpmf(x, n, p)
+      expected_pmf = osp_stats.multinomial.pmf(x, n, p)
+      expected_1d_logpmf = osp_stats.multinomial.logpmf([-1, 3], 2, [0.0, 1.0])
+      expected_1d_pmf = osp_stats.multinomial.pmf([-1, 3], 2, [0.0, 1.0])
+
+    actual_logpmf = lsp_stats.multinomial.logpmf(x, n, p)
+    actual_pmf = lsp_stats.multinomial.pmf(x, n, p)
+    self.assertAllClose(expected_logpmf, actual_logpmf, check_dtypes=False)
+    self.assertAllClose(expected_pmf, actual_pmf, check_dtypes=False)
+
+    actual_1d_logpmf = lsp_stats.multinomial.logpmf(
+        jnp.array([-1, 3]), 2, jnp.array([0.0, 1.0])
+    )
+    actual_1d_pmf = lsp_stats.multinomial.pmf(
+        jnp.array([-1, 3]), 2, jnp.array([0.0, 1.0])
+    )
+    self.assertAllClose(expected_1d_logpmf, actual_1d_logpmf, check_dtypes=False)
+    self.assertAllClose(expected_1d_pmf, actual_1d_pmf, check_dtypes=False)
+    self.assertAllClose(np.asarray(-np.inf), actual_1d_logpmf, check_dtypes=False)
+    self.assertAllClose(np.asarray(0.0), actual_1d_pmf, check_dtypes=False)
+
   @jtu.sample_product(
     [dict(x_shape=x_shape, mean_shape=mean_shape, cov_shape=cov_shape)
       for x_shape, mean_shape, cov_shape in [
