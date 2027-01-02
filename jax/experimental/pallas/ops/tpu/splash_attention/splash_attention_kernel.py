@@ -38,6 +38,13 @@ partial = functools.partial
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 NUM_LANES = 128
 NUM_SUBLANES = 8
+# Largest forward query / K/V DMA block used when grouping compute blocks.
+_MAX_FWD_BLOCK = 1024
+# Maximum allowed active-area expansion ratio when widening static masks so
+# sparse masks (e.g. narrow local windows) keep their sparsity.
+_MAX_FWD_SPARSITY_RATIO = 1.5
+# Minimum per-core VMEM required to enable forward DMA superblock grouping.
+_MIN_SUPERBLOCK_VMEM_BYTES = 64 * 1024 * 1024
 # We predefine some useful dimension numbers for dot_general
 NN_DIM_NUMBERS = (((1,), (0,)), ((), ()))  # standard matmul
 NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))  # RHS transposed
@@ -2598,6 +2605,69 @@ def _make_splash_attention(
       head_shards=head_shards,
       q_seq_shards=q_seq_shards,
   )
+
+  # For static analytic masks (no materialized partial_mask_blocks), group
+  # multiple forward compute blocks into larger DMA superblocks while keeping
+  # `block_kv_compute` unchanged so compute tiles and accumulation order stay
+  # identical. Bound active-area expansion to preserve sparsity on local masks.
+  try:
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+  except ValueError:
+    vmem_capacity = 0
+  if (
+      not isinstance(mask, jax.Array)
+      and fwd_mask_info.partial_mask_blocks is None
+      and fwd_mask_info.block_mask is not None
+      and block_sizes.block_kv == block_sizes.block_kv_compute
+      and vmem_capacity >= _MIN_SUPERBLOCK_VMEM_BYTES
+  ):
+    block_q, block_kv = block_sizes.block_q, block_sizes.block_kv
+    q_shard_len = mask.shape[-2] // q_seq_shards
+    kv_len = mask.shape[-1]
+    base_active = int(np.count_nonzero(fwd_mask_info.block_mask)) * block_q * block_kv
+    min_q_tiles = (
+        2
+        if mask.shape[0] // head_shards < 2 and q_shard_len // block_q >= 2
+        else 1
+    )
+    tried = {(block_q, block_kv)}
+    for cap in (_MAX_FWD_BLOCK, 512, 256):
+      cand_bq = max(
+          (
+              c
+              for c in range(block_q, cap + 1, block_q)
+              if q_shard_len % c == 0 and q_shard_len // c >= min_q_tiles
+          ),
+          default=block_q,
+      )
+      cand_bkv = max(
+          (c for c in range(block_kv, cap + 1, block_kv) if kv_len % c == 0),
+          default=block_kv,
+      )
+      if (cand_bq, cand_bkv) in tried:
+        continue
+      tried.add((cand_bq, cand_bkv))
+      cand_info, cand_fn = process_mask_fn(
+          mask,  # pyrefly: ignore[bad-argument-type]
+          (cand_bq, cand_bkv),
+          downcast_smem_data=downcast_smem_data,
+          head_shards=head_shards,
+          q_seq_shards=q_seq_shards,
+      )
+      if (
+          cand_info.partial_mask_blocks is None
+          and cand_info.block_mask is not None
+          and int(np.count_nonzero(cand_info.block_mask)) * cand_bq * cand_bkv
+          <= _MAX_FWD_SPARSITY_RATIO * base_active
+      ):
+        fwd_mask_info, mask_function_fwd = cand_info, cand_fn
+        block_sizes = dataclasses.replace(
+            block_sizes,
+            block_q=cand_bq,
+            block_kv=cand_bkv,
+            block_kv_compute=block_kv,
+        )
+        break
   fwd_mask_info = _to_jax_mask_info(fwd_mask_info)
 
   dq_mask_info = None

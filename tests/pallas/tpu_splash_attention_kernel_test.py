@@ -903,5 +903,53 @@ class SplashAttentionTest(PallasBaseTest):
     np.testing.assert_array_equal(shrink_out, no_shrink_out)
 
 
+@jtu.with_config(jax_numpy_dtype_promotion="standard")
+class SplashAttentionFwdSuperblockTest(jtu.JaxTestCase):
+
+  def setUp(self):
+    if not jtu.is_device_tpu_at_least(4):
+      self.skipTest("Only supports TPU generation 4 or above")
+    super().setUp()
+
+  @parameterized.product(
+      mask_kind=("causal", "full", "local"),
+      seq_len=(1024, 2048),
+      head_dim=(128, 256),
+      dtype=(jnp.bfloat16, jnp.float32),
+  )
+  def test_fwd_dma_superblock_grouping(
+      self, mask_kind, seq_len, head_dim, dtype
+  ):
+    num_q_heads, num_kv_heads = 4, 2
+    k1, k2, k3 = random.split(random.key(123), 3)
+    scale = jnp.asarray(1.0 / np.sqrt(head_dim), dtype=dtype)
+    q = random.normal(k1, (num_q_heads, seq_len, head_dim), dtype) * scale
+    k = random.normal(k2, (num_kv_heads, seq_len, head_dim), dtype) * scale
+    v = random.normal(k3, (num_kv_heads, seq_len, head_dim), dtype) * scale
+    if mask_kind == "causal":
+      m = mask_lib.CausalMask((seq_len, seq_len))
+    elif mask_kind == "full":
+      m = mask_lib.FullMask((seq_len, seq_len))
+    else:
+      m = mask_lib.LocalMask((seq_len, seq_len), (128, 0), offset=0)
+    mask = mask_lib.MultiHeadMask([m for _ in range(num_q_heads)])
+    bs = splash.BlockSizes(block_q=256, block_kv=256, block_kv_compute=256)
+    attn = splash.make_splash_mha_single_device(mask, block_sizes=bs)
+    eff_bs = attn.kwargs["block_sizes"]
+    if mask_kind == "local":
+      # Narrow local window must NOT widen past 256 and destroy sparsity.
+      self.assertEqual(eff_bs.block_q, 256)
+      self.assertEqual(eff_bs.block_kv, 256)
+    elif jtu.is_device_tpu_at_least(5) and seq_len == 2048:
+      self.assertEqual(eff_bs.block_q, 1024)
+      self.assertEqual(eff_bs.block_kv, 1024)
+      self.assertEqual(eff_bs.block_kv_compute, 256)
+    out = attn(q, k, v)
+    ref = splash.make_attention_reference(mask, is_mqa=False)(q, k, v)
+    self.assertAllClose(
+        out.astype(jnp.float32), ref.astype(jnp.float32), atol=3e-2, rtol=3e-2
+    )
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
