@@ -382,6 +382,14 @@ def _hash_serialized_compile_options(hash_obj, compile_options_obj,
 def _hash_platform(hash_obj, backend):
   _hash_string(hash_obj, backend.platform)
   _hash_string(hash_obj, backend.platform_version)
+  if backend.platform == "cpu" and sys.platform == "linux":
+    # XLA's CPU compiler uses the number of schedulable CPUs to partition
+    # work, so different affinity sizes can produce different executables.
+    try:
+      cpu_count = len(os.sched_getaffinity(0))
+    except OSError:
+      cpu_count = os.cpu_count()
+    _hash_string(hash_obj, f"cpu_count={cpu_count}")
 
 
 def _hash_xla_flags(hash_obj, extra_flag_prefixes: list[str]):
