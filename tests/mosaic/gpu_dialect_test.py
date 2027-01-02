@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 from typing import overload
+from unittest import mock
 
 from absl.testing import parameterized
 import jax
@@ -38,6 +39,7 @@ from jax._src.lib.mlir.dialects import scf
 from jax._src.lib.mlir.dialects import vector
 from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import dialect_lowering as lowering
+from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import launch_context
 from jax.experimental.mosaic.gpu import layouts
 from jax.experimental.mosaic.gpu import tcgen05
@@ -3707,6 +3709,124 @@ class DialectLoweringTest(MosaicGpuTest):
       desc_const = desc_op.rhs.owner
       self.assertIsInstance(desc_const, arith.ConstantOp)
       self.assertEqual((desc_const.literal_value >> 46) & 0b111, 0b001)
+
+  @parameterized.parameters(
+      (mgpu_utils.Arch(9, 0), 91, False),
+      (mgpu_utils.Arch(10, 0), 90, False),
+      (mgpu_utils.Arch(10, 0), 91, True),
+      (mgpu_utils.Arch(10, 3), 90, False),
+      (mgpu_utils.Arch(10, 3), 91, True),
+      (mgpu_utils.Arch(10, 7), 93, False),
+      (mgpu_utils.Arch(10, 7), 94, True),
+      (mgpu_utils.Arch(11, 0), 91, True),
+      (mgpu_utils.Arch(12, 0), 91, True),
+      (mgpu_utils.Arch(12, 1), 91, True),
+      (mgpu_utils.Arch(13, 0), 99, False),
+  )
+  def test_supports_s2f6x2_cvt_gate(self, arch, ptx_isa_version, expected):
+    self.assertEqual(
+        fa._supports_s2f6x2_cvt(arch, ptx_isa_version), expected
+    )
+
+  @parameterized.product(
+      src_bits_and_vec_size=((8, 2), (8, 4), (4, 4)),
+      arch_and_ptx=(
+          (mgpu_utils.Arch(9, 0), 91, False),
+          (mgpu_utils.Arch(10, 0), 90, False),
+          (mgpu_utils.Arch(10, 0), 91, True),
+          (mgpu_utils.Arch(10, 7), 93, False),
+          (mgpu_utils.Arch(10, 7), 94, True),
+          (mgpu_utils.Arch(12, 0), 91, True),
+          (mgpu_utils.Arch(13, 0), 99, False),
+          (mgpu_utils.Arch(10, 0), None, False),
+      ),
+  )
+  def test_i8_and_i4_to_bf16_s2f6x2_gating(
+      self, src_bits_and_vec_size, arch_and_ptx
+  ):
+    src_bits, vec_size = src_bits_and_vec_size
+    arch, ptx_isa_version, expect_s2f6x2 = arch_and_ptx
+    i32 = ir.IntegerType.get_signless(32)
+    src_ty = ir.IntegerType.get_signless(src_bits)
+    bf16 = ir.BF16Type.get()
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, arch.major)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, arch.minor)
+    )
+
+    if ptx_isa_version is None:
+      mgpu_lib_patch = mock.patch.object(fa, "mgpu_lib", None)
+    else:
+      fake_lib = mock.MagicMock()
+      fake_lib._mosaic_gpu_ext._get_ptxas_isa_version.return_value = (
+          ptx_isa_version
+      )
+      mgpu_lib_patch = mock.patch.object(fa, "mgpu_lib", fake_lib)
+
+    with mgpu_lib_patch, self.kernel():
+      gmem = undefs(ir.MemRefType.get((128 * vec_size,), src_ty))
+      arr = mgpu.FragmentedArray.load_strided(
+          gmem, is_signed=True, vec_size=vec_size
+      )
+      arr.astype(bf16)
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    expected_pairs = vec_size // 2
+    s2f6x2_count = sum(
+        s.count("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2") for s in asm_strings
+    )
+    sub_bf16x2_count = sum(s.count("sub.bf16x2") for s in asm_strings)
+    self.assertEqual(
+        s2f6x2_count, expected_pairs if expect_s2f6x2 else 0, asm_strings
+    )
+    self.assertEqual(
+        sub_bf16x2_count, 0 if expect_s2f6x2 else expected_pairs, asm_strings
+    )
+    self.assertEmpty(self.find_ops(arith.SIToFPOp))
+    if expect_s2f6x2:
+      expected_scale = "0x8585" if src_bits == 8 else "0x8181"
+      self.assertTrue(
+          all(expected_scale in s for s in asm_strings), asm_strings
+      )
+      if src_bits == 8:
+        self.assertLen(asm_strings, 1)
+        if vec_size == 2:
+          self.assertNotIn("mov.b32", asm_strings[0])
+
+  @parameterized.parameters(
+      (False, 4, arith.UIToFPOp),
+      (True, 1, arith.SIToFPOp),
+  )
+  def test_i8_to_bf16_non_fast_paths_do_not_use_s2f6x2(
+      self, is_signed, vec_size, expected_op
+  ):
+    i32 = ir.IntegerType.get_signless(32)
+    i8 = ir.IntegerType.get_signless(8)
+    bf16 = ir.BF16Type.get()
+    self.module.operation.attributes["mosaic_gpu.arch_major"] = (
+        ir.IntegerAttr.get(i32, 10)
+    )
+    self.module.operation.attributes["mosaic_gpu.arch_minor"] = (
+        ir.IntegerAttr.get(i32, 0)
+    )
+    fake_lib = mock.MagicMock()
+    fake_lib._mosaic_gpu_ext._get_ptxas_isa_version.return_value = 91
+    with mock.patch.object(fa, "mgpu_lib", fake_lib), self.kernel():
+      gmem = undefs(ir.MemRefType.get((128 * vec_size,), i8))
+      arr = mgpu.FragmentedArray.load_strided(
+          gmem, is_signed=is_signed, vec_size=vec_size
+      )
+      arr.astype(bf16)
+
+    asm_strings = [op.asm_string.value for op in self.find_ops(llvm.InlineAsmOp)]
+    self.assertFalse(
+        any("cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2" in s for s in asm_strings),
+        asm_strings,
+    )
+    self.assertFalse(any("sub.bf16x2" in s for s in asm_strings), asm_strings)
+    self.assertNotEmpty(self.find_ops(expected_op))
 
 
 class SerializationTest(MosaicGpuTest):
