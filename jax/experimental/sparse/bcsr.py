@@ -428,24 +428,16 @@ def _bcsr_extract_transpose(ct, indices, indptr, arr):
 
 def _bcsr_extract_batching_rule(batched_args, batch_dims):
   indices, indptr, arr = batched_args
-  bdim_set = {b for b in batch_dims if b is not None}
-  if len(bdim_set) != 1:
-    # TODO(jakevdp): handle this by moving bdim to front?
-    raise NotImplementedError("bcoo_extract with unequal batch dimensions.")
-  bdim = next(iter(bdim_set))
-  if batch_dims[0] is None:
-    indices = lax.expand_dims(indices, (bdim,))
-  if batch_dims[1] is None:
-    indptr = lax.expand_dims(indptr, (bdim,))
+  assert any(b is not None for b in batch_dims)
+  indices, indptr = (
+      lax.expand_dims(x, (0,)) if bdim is None else jnp.moveaxis(x, bdim, 0)
+      for x, bdim in zip((indices, indptr), batch_dims))
   if batch_dims[2] is None:
     # TODO(jakevdp) can we handle this case without explicit broadcasting?
-    result_shape = list(arr.shape)
-    result_shape.insert(bdim, indices.shape[bdim])
-    arr = lax.broadcast_in_dim(arr, result_shape, (bdim,))
-  n_batch = indices.ndim - 1
-  if bdim >= n_batch:
-    raise ValueError(f"{batch_dims=} out of range for indices with {n_batch=}")
-  return bcsr_extract(indices, indptr, arr), bdim
+    arr = lax.broadcast(arr, (max(indices.shape[0], indptr.shape[0]),))
+  else:
+    arr = jnp.moveaxis(arr, batch_dims[2], 0)
+  return bcsr_extract(indices, indptr, arr), 0
 
 ad.defjvp(bcsr_extract_p, None, None, _bcsr_extract_jvp)
 ad.primitive_transposes[bcsr_extract_p] = _bcsr_extract_transpose

@@ -445,9 +445,7 @@ def _bcoo_extract_impl(indices, arr, *, assume_unique):
     unbatched_out_shape = (original_props.nse, *result.shape[props.n_batch + 1:])
     def f(r, i):
       return jnp.zeros_like(r, shape=unbatched_out_shape).at[i].add(r)
-    for _ in range(props.n_batch):
-      f = vmap(f)
-    result = f(result, sort_ind)
+    result = nfold_vmap(f, props.n_batch)(result, sort_ind)
   return result
 
 @bcoo_extract_p.def_abstract_eval
@@ -473,23 +471,17 @@ def _bcoo_extract_transpose(ct, indices, arr, *, assume_unique):
 def _bcoo_extract_batching_rule(batched_args, batch_dims, *, assume_unique):
   indices, arr = batched_args
   assert any(b is not None for b in batch_dims)
-  if batch_dims[0] is None:
-    bdim = batch_dims[1]
-    indices = lax.expand_dims(indices, (bdim,))
-  elif batch_dims[1] is None:
-    # TODO(jakevdp) can we handle this case without explicit broadcasting?
-    bdim = batch_dims[0]
-    result_shape = list(arr.shape)
-    result_shape.insert(bdim, indices.shape[bdim])
-    arr = lax.broadcast_in_dim(arr, result_shape, (bdim,))
+  indices_bdim, arr_bdim = batch_dims
+  if indices_bdim is None:
+    indices = lax.expand_dims(indices, (0,))
   else:
-    if batch_dims[0] != batch_dims[1]:
-      raise NotImplementedError("bcoo_extract with unequal batch dimensions.")
-    bdim = batch_dims[0]
-  n_batch = indices.ndim - 2
-  if bdim >= n_batch:
-    raise ValueError(f"{batch_dims=} out of range for indices with {n_batch=}")
-  return _bcoo_extract(indices, arr, assume_unique=assume_unique), bdim
+    indices = jnp.moveaxis(indices, indices_bdim, 0)
+  if arr_bdim is None:
+    # TODO(jakevdp) can we handle this case without explicit broadcasting?
+    arr = lax.broadcast(arr, (indices.shape[0],))
+  else:
+    arr = jnp.moveaxis(arr, arr_bdim, 0)
+  return _bcoo_extract(indices, arr, assume_unique=assume_unique), 0
 
 ad.defjvp(bcoo_extract_p, None, _bcoo_extract_jvp)
 ad.primitive_transposes[bcoo_extract_p] = _bcoo_extract_transpose
