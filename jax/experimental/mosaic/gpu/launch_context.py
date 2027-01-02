@@ -1628,10 +1628,6 @@ class LaunchContext:
     if implementation == AsyncCopyImplementation.CP_ASYNC:
       assert not collective
       assert leader_tracked is None
-      if oob_mode != OOBFillMode.PROMISE_IN_BOUNDS:
-        raise NotImplementedError(
-            f"CP_ASYNC implementation does not support {oob_mode=}"
-        )
       if not isinstance(predicate, _DefaultPredicate):
         raise NotImplementedError(
             "CP_ASYNC needs to be performed by the whole warpgroup and does not"
@@ -1658,6 +1654,10 @@ class LaunchContext:
       untransformed_gmem_strides, _ = (
           untransformed_gmem_ref_ty.get_strides_and_offset()
       )
+      # Taken before the squeeze below drops dimensions, because an index on a
+      # squeezed dimension still has to be bounds-checked: its offset rides
+      # along in ``gmem_offset``.
+      full_ref_extents = tuple(untransformed_gmem_ref_ty.shape)
       transformed_strides = untransformed_gmem_strides
       for t in gmem_transform:
         transformed_strides = t.transform_strides(transformed_strides)
@@ -1668,12 +1668,15 @@ class LaunchContext:
         gmem_offset = arith.divui(gmem_offset, c(offset_scale, index))
       gmem_offset = arith.index_castui(i64, gmem_offset)
 
+      # ``sliced_dims`` and ``squeezed_offset`` are used by the bounded
+      # transfers below, which run whether or not anything was squeezed.
+      sliced_dims = [
+          i
+          for i in range(untransformed_gmem_ref_ty.rank)
+          if i not in squeezed_dims
+      ]
+      squeezed_offset = None
       if squeezed_dims:
-        sliced_dims = [
-            i
-            for i in range(untransformed_gmem_ref_ty.rank)
-            if i not in squeezed_dims
-        ]
         if (
             not gmem_transform
             and sliced_dims
@@ -1692,10 +1695,22 @@ class LaunchContext:
             ),
         )
         untransformed_gmem_ref_ty = untransformed_gmem_ref.type
+        # The squeezed dims select one plane of the ref. An untiled transfer
+        # overhanging the plane has to zero-fill, not read on into the next
+        # plane, so the bound below is the end of this plane. Computed before
+        # ``untransformed_gmem_strides`` is narrowed to the sliced dims, and
+        # only for the untiled path: a transform would have already rewritten
+        # ``dyn_base_indices`` into tile coordinates.
+        if not gmem_transform:
+          squeezed_offset = utils.dyn_dot(
+              [dyn_base_indices[i] for i in squeezed_dims],
+              [c(untransformed_gmem_strides[i], index) for i in squeezed_dims],
+          )
         untransformed_gmem_strides = [
             untransformed_gmem_strides[i] for i in sliced_dims
         ]
 
+      bound_transfers = oob_mode != OOBFillMode.PROMISE_IN_BOUNDS
       if not gmem_transform:
         if (
             swizzle is not None
@@ -1714,13 +1729,64 @@ class LaunchContext:
           raise ValueError(
               "CP_ASYNC requires at least 4 bytes per transfer"
           )
-        gmem_base_ptr = utils.memref_ptr(untransformed_gmem_ref)
-        gmem_base_ptr = llvm.addrspacecast(
-            llvm.PointerType.get(address_space=1), gmem_base_ptr
+        # cp.async adds the SMEM linear index to the GMEM base pointer, so
+        # the slice has to sit in GMEM exactly as it does in SMEM: contiguous,
+        # in the same order. Strides of extent-1 dimensions are never stepped
+        # along, so they are free.
+        smem_shape = tuple(smem_ref_ty.shape)
+        contiguous_strides = utils.get_contiguous_strides(smem_shape)
+        if any(
+            gmem_stride != contiguous_stride
+            for extent, gmem_stride, contiguous_stride in zip(
+                smem_shape,
+                untransformed_gmem_strides,
+                contiguous_strides,
+                strict=True,
+            )
+            if extent != 1
+        ):
+          raise NotImplementedError(
+              "Untiled CP_ASYNC copies must be passed a contiguous array."
+              f" Specifically, slice {smem_shape} has GMEM strides"
+              f" {tuple(untransformed_gmem_strides)}, but a contiguous slice"
+              f" of that shape would have strides {tuple(contiguous_strides)}"
+          )
+        # The dimension the flat run advances along: the minormost one whose
+        # extent falls short of the ref's. The check above leaves every
+        # dimension major to it with extent 1, so the run stays inside a single
+        # contiguous region of the ref. With no partial dimension the slice is
+        # the whole ref and any choice will do.
+        ref_extents = tuple(untransformed_gmem_ref_ty.shape)
+        partial_dims = [
+            d
+            for d, (extent, ref_extent) in enumerate(
+                zip(smem_shape, ref_extents, strict=True)
+            )
+            if extent != ref_extent
+        ]
+        run_dim = partial_dims[-1] if partial_dims else 0
+        # A dimension minor to the run dimension spans the ref in full, so a
+        # non-zero start there puts holes at the end of each of its rows rather
+        # than at the end of the run. Predication can only shorten the run's
+        # tail, and the linear bound would read the next row instead of
+        # zero-filling.
+        if not all(
+            utils.is_known_zero(dyn_base_indices[sliced_dims[d]])
+            for d in range(run_dim + 1, len(sliced_dims))
+        ):
+          raise NotImplementedError(
+              "Untiled CP_ASYNC copies transfer the GMEM slice as one flat"
+              " run, so a dimension minor to a partial one must be copied from"
+              " its start"
+          )
+        gmem_ref_ptr = utils.memref_ptr(untransformed_gmem_ref)
+        gmem_ref_ptr = llvm.addrspacecast(
+            llvm.PointerType.get(address_space=1), gmem_ref_ptr
         )
-        gmem_base_ptr = utils.getelementptr(
-            gmem_base_ptr, [gmem_offset], gep_type
-        )
+        if not bound_transfers:
+          gmem_base_ptr = utils.getelementptr(
+              gmem_ref_ptr, [gmem_offset], gep_type
+          )
         smem_base_ptr = utils.memref_ptr(smem_ref)
         bytes_per_transfer = layout.vec_size * element_bitwidth // 8
         cache_modifier = (
@@ -1728,17 +1794,91 @@ class LaunchContext:
             if bytes_per_transfer == 16
             else nvvm.LoadCacheModifierKind.CA
         )
+        gep_bytes = element_bitwidth * offset_scale // 8
+        if bound_transfers:
+          # The end of the contiguous region the run lives in, in ``gep_type``
+          # units. The dimensions major to ``run_dim`` each select a single
+          # element -- whether by being squeezed or by having extent 1 -- so
+          # together they pick out one region of ``prod(ref_extents[run_dim:])``
+          # elements, and an overhang has to zero-fill at that region's end
+          # rather than read on into the next one. Rounded up so the final,
+          # partially filled unit of a sub-byte ref with an odd element count
+          # still counts as in bounds.
+          region_offset = squeezed_offset
+          for d in range(run_dim):
+            term = arith.muli(
+                dyn_base_indices[sliced_dims[d]],
+                c(untransformed_gmem_strides[d], index),
+            )
+            region_offset = (
+                term
+                if region_offset is None
+                else arith.addi(region_offset, term)
+            )
+          gmem_end = c(math.prod(ref_extents[run_dim:]), index)
+          if region_offset is not None:
+            gmem_end = arith.addi(gmem_end, region_offset)
+          # An index past the end of a dimension major to the run picks out a
+          # region that does not exist. Nothing of it is in bounds, so the
+          # whole transfer zero-fills rather than reading whatever the offset
+          # happens to land on -- which, the ref being strided, is usually
+          # another region of the ref rather than memory past its end.
+          # Dimensions minor to the run are pinned to zero by the check above,
+          # and the run's own dimension is covered by ``gmem_end`` itself.
+          in_bounds = None
+          for d in [*squeezed_dims, *(sliced_dims[d] for d in range(run_dim))]:
+            d_in_bounds = arith.cmpi(
+                arith.CmpIPredicate.ult,
+                dyn_base_indices[d],
+                c(full_ref_extents[d], index),
+            )
+            in_bounds = (
+                d_in_bounds
+                if in_bounds is None
+                else arith.andi(in_bounds, d_in_bounds)
+            )
+          if in_bounds is not None:
+            gmem_end = arith.select(in_bounds, gmem_end, c(0, index))
+          if offset_scale > 1:
+            gmem_end = arith.ceildivui(gmem_end, c(offset_scale, index))
+          gmem_end = arith.index_castui(i64, gmem_end)
         for linear_idx in layout.linear_thread_idxs():
           idx = arith.index_castui(i32, linear_idx)
           if offset_scale > 1:
             idx = arith.divui(idx, c(offset_scale, i32))
           smem_ptr = utils.getelementptr(smem_base_ptr, [idx], gep_type)
-          gmem_ptr = utils.getelementptr(gmem_base_ptr, [idx], gep_type)
+          if bound_transfers:
+            offset = arith.addi(gmem_offset, arith.extui(i64, idx))
+            remaining_bytes = arith.muli(
+                arith.subi(gmem_end, arith.minui(offset, gmem_end)),  # pyrefly: ignore[unbound-name]
+                c(gep_bytes, i64),
+            )
+            src_size = arith.trunci(
+                i32, arith.minui(remaining_bytes, c(bytes_per_transfer, i64))
+            )
+            # A zero-sized transfer reads no data, but the hardware still wants
+            # a valid (and suitably aligned) source address, so point it at the
+            # base of the ref.
+            offset = arith.select(
+                arith.cmpi(arith.CmpIPredicate.eq, src_size, c(0, i32)),
+                c(0, i64),
+                offset,
+            )
+            gmem_ptr = utils.getelementptr(gmem_ref_ptr, [offset], gep_type)
+          else:
+            src_size = None  # An unbounded transfer always copies in full.
+            gmem_ptr = utils.getelementptr(gmem_base_ptr, [idx], gep_type)  # pyrefly: ignore[unbound-name]
           nvvm.cp_async_shared_global(
-              smem_ptr, gmem_ptr, bytes_per_transfer, cache_modifier
+              smem_ptr, gmem_ptr, bytes_per_transfer, cache_modifier,
+              cp_size=src_size,
           )
       else:
         assert swizzle is not None
+        if bound_transfers:
+          raise NotImplementedError(
+              "Out-of-bounds handling for tiled CP_ASYNC copies is not"
+              " implemented"
+          )
         swizzle_elems = 8 * swizzle // element_bitwidth
         tiling = (8, swizzle_elems)
         if gmem_transform != (TileTransform(tiling),):
