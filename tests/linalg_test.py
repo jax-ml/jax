@@ -16,6 +16,7 @@ from collections.abc import Iterator
 import concurrent.futures
 from functools import partial
 import itertools
+import unittest
 import numpy as np
 import scipy
 import scipy.linalg
@@ -1283,6 +1284,19 @@ class NumpyLinalgTest(jtu.JaxTestCase):
     self._CompileAndCheck(jnp_fn, args_maker,
                           check_dtypes=False, rtol=1e-3)
 
+  @jtu.sample_product(
+    shape=[(0, 3), (2, 0), (0, 0), (3, 4, 0)],
+    dtype=float_types + complex_types,
+  )
+  @unittest.skipIf(jtu.numpy_version() < (2, 5, 0),
+                   "zero-sized matrices in matrix_rank require NumPy 2.5 or later")
+  def testMatrixRankZeroSize(self, shape, dtype):
+    rng = jtu.rand_default(self.rng())
+    args_maker = lambda: [rng(shape, dtype)]
+    self._CheckAgainstNumpy(np.linalg.matrix_rank, jnp.linalg.matrix_rank,
+                            args_maker, check_dtypes=False)
+    self._CompileAndCheck(jnp.linalg.matrix_rank, args_maker)
+
   def testMatrixRankTol(self):
     x = jnp.ones((3, 3))
     with self.assertRaisesWithLiteralMatch(
@@ -2526,7 +2540,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     self.assertArraysEqual(np.tril(tc, -1), np.zeros_like(tc))
 
   @jtu.sample_product(
-    shape=[(1, 1), (4, 4), (15, 15), (50, 50), (100, 100)],
+    shape=[(0, 0), (1, 1), (4, 4), (15, 15), (50, 50), (100, 100)],
     dtype=float_types + complex_types,
   )
   @jtu.run_on_devices("cpu")
@@ -2615,7 +2629,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
     self._CompileAndCheck(jnp_fun, args_maker, atol=1e-4)
 
   @jtu.sample_product(
-    shape=[(4, 4), (15, 15), (50, 50), (100, 100)],
+    shape=[(0, 0), (4, 4), (15, 15), (50, 50), (100, 100)],
     dtype=float_types + complex_types,
   )
   @jtu.run_on_devices("cpu")
@@ -2905,7 +2919,7 @@ class ScipyLinalgTest(jtu.JaxTestCase):
       jsp.linalg.convolution_matrix(jnp.array(5.0), 3)
 
   @jtu.sample_product(
-    shape=[(2, 3), (4, 6), (50, 7), (100, 110)],
+    shape=[(0, 0), (0, 3), (3, 0), (2, 3), (4, 6), (50, 7), (100, 110)],
     dtype = float_types + complex_types,
     method = ["schur", "eigen"]
   )
