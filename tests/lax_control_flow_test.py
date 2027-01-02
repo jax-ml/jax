@@ -2785,6 +2785,46 @@ class LaxControlFlowTest(jtu.JaxTestCase):
     # In #14058, this was observed to be 31 compiles.
     self.assertLess(count(), 5)
 
+  def test_derivative_transforms_no_recompilation(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/43874
+    def double(x):
+      return 2. * x
+
+    def cond_f(x):
+      return lax.cond(True, double, jnp.sin, x).sum()
+
+    def switch_f(x):
+      return lax.switch(0, [double, jnp.sin], x).sum()
+
+    def scan_body(c, y):
+      return c + y, None
+
+    def scan_f(x):
+      return lax.scan(scan_body, 0., x)[0]
+
+    def while_cond(c):
+      return c[0] < 3
+
+    def while_body(c):
+      return c[0] + 1, c[1] * 2.
+
+    def while_f(x):
+      return lax.while_loop(while_cond, while_body, (0, x))[1]
+
+    xs = jnp.arange(3.)
+    x = jnp.array(2.)
+    cases = [
+        (jax.grad(cond_f), xs),
+        (jax.grad(switch_f), xs),
+        (lambda x: jax.jvp(scan_f, (x,), (jnp.ones_like(x),)), xs),
+        (lambda x: jax.jvp(while_f, (x,), (jnp.ones_like(x),)), x),
+    ]
+    for fun, arg in cases:
+      jax.block_until_ready(fun(arg))
+      with jtu.count_jit_and_pmap_lowerings() as count:
+        jax.block_until_ready(fun(arg))
+      self.assertEqual(count(), 0)
+
   @parameterized.named_parameters(
       {"testcase_name": f"_dtype={dtype.__name__}", "dtype": dtype}
       for dtype in jtu.dtypes.all_integer)

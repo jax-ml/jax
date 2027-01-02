@@ -752,6 +752,10 @@ def _scan_abstract_eval(*args, reverse, length, ft_in, ft_out, jaxpr,
   ys_avals = _map(partial(core.unmapped_leading_aval, length), y_avals)
   return list(out_carry_avals) + list(ys_avals), core.positional_effects(jaxpr)
 
+@weakref_lru_cache
+def _rearrange_scan_jvp_jaxpr(jaxpr, invars, outvars):
+  return jaxpr.replace(invars=invars, outvars=outvars)
+
 def _scan_jvp(primals, tangents, reverse, length, jaxpr, ft_in, ft_out, unroll):
   nonzeros = [type(t) is not ad_util.Zero for t in tangents]
   const_nz, init_nz, xs_nz = ft_in.update(nonzeros).unpack()
@@ -784,9 +788,8 @@ def _scan_jvp(primals, tangents, reverse, length, jaxpr, ft_in, ft_out, unroll):
   invars_zipstar = ft.zipstar(args_ft.update(jaxpr_jvp.invars))
   result_ft = ft.pack((ft_out, ft_out.filter_with_mask(nonzeros_out)))
   outvars_zipstar = ft.zipstar(result_ft.update(jaxpr_jvp.outvars))
-  jaxpr_jvp_rearranged = jaxpr_jvp.replace(
-    invars=invars_zipstar,
-    outvars=outvars_zipstar)
+  jaxpr_jvp_rearranged = _rearrange_scan_jvp_jaxpr(
+    jaxpr_jvp, tuple(invars_zipstar), tuple(outvars_zipstar))
   out_flat = scan_p.bind(
       *args_ft_zipstar, jaxpr=jaxpr_jvp_rearranged,
       ft_in=invars_zipstar.void(),
@@ -1908,6 +1911,17 @@ def _while_loop_batching_rule(axis_data, args, dims, cond_nconsts, cond_jaxpr,
                       body_nconsts=body_nconsts, body_jaxpr=body_jaxpr_batched)
   return outs, carry_dims
 
+@weakref_lru_cache
+def _augment_while_cond_jaxpr(cond_jaxpr, extra_avals):
+  newvar = core.gensym()
+  invars_aug = cond_jaxpr.invars + [newvar(aval) for aval in extra_avals]
+  cond_debug = cond_jaxpr.debug_info
+  augmented_debug = cond_debug
+  if cond_debug is not None and cond_debug.arg_names is not None:
+    augmented_debug = cond_debug._replace(
+        arg_names=cond_debug.arg_names + ('',) * len(extra_avals))
+  return cond_jaxpr.replace(invars=invars_aug, debug_info=augmented_debug)
+
 def _while_loop_jvp(primals, tangents, cond_nconsts, cond_jaxpr, body_nconsts,
                     body_jaxpr):
   nonzeros = [type(t) is not ad_util.Zero for t in tangents]
@@ -1937,18 +1951,11 @@ def _while_loop_jvp(primals, tangents, cond_nconsts, cond_jaxpr, body_nconsts,
 
   body_jvp_rearranged = ad.rearrange_binders(
       body_jvp,
-      [body_nconsts, num_carry], [len(bconst_dot), len(init_dot)],
-      [num_carry], [len(init_dot)])
+      (body_nconsts, num_carry), (len(bconst_dot), len(init_dot)),
+      (num_carry,), (len(init_dot),))
 
-  newvar = core.gensym()
-  invars_aug = cond_jaxpr.invars + [newvar(core.typeof(x)) for x in init_dot]
-  cond_debug = cond_jaxpr.debug_info
-  augmented_debug = cond_debug
-  if cond_debug is not None and cond_debug.arg_names is not None:
-    augmented_debug = cond_debug._replace(
-        arg_names=cond_debug.arg_names + ('',) * len(init_dot))
-  cond_jaxpr_augmented = cond_jaxpr.replace(
-      invars=invars_aug, debug_info=augmented_debug)
+  cond_jaxpr_augmented = _augment_while_cond_jaxpr(
+      cond_jaxpr, tuple(core.typeof(x) for x in init_dot))
 
   out = while_p.bind(
       *(cconst + bconst + bconst_dot + init + init_dot),

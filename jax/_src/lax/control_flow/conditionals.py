@@ -839,41 +839,54 @@ def _join_cond_fwd_res(branches, branch_in_fwd_res, ures_aval_indices,
 # This function augments branch outputs to agree with the merged residual
 # format: each branch is made to return zero-filled values in the places of
 # residual outputs that it does not populate.
+@util.weakref_lru_cache
+def _augment_cond_output_jaxpr(
+    jaxpr: core.Jaxpr, merged_ures_avals, ures_indices, sres_avals,
+    num_primals_out, idx):
+  def f_aug(*args):
+    outs_and_residuals = core.jaxpr_as_fun(jaxpr)(*args)
+    outs, ures, sres = split_list(outs_and_residuals, [num_primals_out, len(ures_indices)])
+    aug_ures = map(ad_util.empty_like_aval, merged_ures_avals)
+    aug_ures = util.subvals(aug_ures, zip(ures_indices, ures))
+    aug_sres = sres_avals.map(ad_util.empty_like_aval).unpack()
+    aug_sres = util.subvals(aug_sres, [(idx, aug_sres[idx].update(sres))])
+    return [*outs, *aug_ures, *itertools.chain.from_iterable(aug_sres)]
+
+  return _make_closed_jaxpr(f_aug, jaxpr.in_avals, jaxpr.debug_info)
+
 def _join_cond_outputs(
     jaxprs, merged_ures_avals, ures_aval_indices_per_jaxpr, sres_avals, num_primals_out
   ) -> list[core.Jaxpr]:
-  def augment_jaxpr(jaxpr: core.Jaxpr, ures_indices, idx):
-    def f_aug(*args):
-      outs_and_residuals = core.jaxpr_as_fun(jaxpr)(*args)
-      outs, ures, sres = split_list(outs_and_residuals, [num_primals_out, len(ures_indices)])
-      aug_ures = map(ad_util.empty_like_aval, merged_ures_avals)
-      aug_ures = util.subvals(aug_ures, zip(ures_indices, ures))
-      aug_sres = sres_avals.map(ad_util.empty_like_aval).unpack()
-      aug_sres = util.subvals(aug_sres, [(idx, aug_sres[idx].update(sres))])
-      return [*outs, *aug_ures, *itertools.chain.from_iterable(aug_sres)]
-
-    return _make_closed_jaxpr(f_aug, jaxpr.in_avals, jaxpr.debug_info)
-
-  return map(augment_jaxpr, jaxprs, ures_aval_indices_per_jaxpr, range(len(jaxprs)))
+  merged_ures_avals = tuple(merged_ures_avals)
+  return [_augment_cond_output_jaxpr(jaxpr, merged_ures_avals, tuple(ures_indices),
+                                     sres_avals, num_primals_out, idx)
+          for idx, (jaxpr, ures_indices) in enumerate(
+              zip(jaxprs, ures_aval_indices_per_jaxpr))]
 
 # This function augments branch inputs to agree with the merged residual format:
 # each branch is made to accept all residuals, even though it will ignore those
 # that it does not read.
+@util.weakref_lru_cache
+def _augment_cond_input_jaxpr(
+    jaxpr: core.Jaxpr, merged_ures_avals, ures_indices, sres_avals,
+    num_tangents, idx):
+  all_ures_vars = map(core.Var, merged_ures_avals)
+  all_sres_vars = sres_avals.map(core.Var).unpack()
+  ures_vars, tangent_vars, sres_vars = \
+      split_list(jaxpr.invars, [len(ures_indices), num_tangents])
+  aug_ures_vars = util.subvals(all_ures_vars, zip(ures_indices, ures_vars))
+  aug_sres_vars = util.subvals(all_sres_vars, [(idx, all_sres_vars[idx].update(sres_vars))])
+  invars = [*aug_ures_vars, *tangent_vars, *itertools.chain.from_iterable(aug_sres_vars)]
+  return jaxpr.replace(invars=invars)
+
 def _join_cond_pe_staged_jaxpr_inputs(
     jaxprs, merged_ures_avals, res_aval_indices_per_jaxpr, sres_avals, num_tangents
   ) -> list[core.Jaxpr]:
-  all_ures_vars = map(core.Var, merged_ures_avals)
-  all_sres_vars = sres_avals.map(core.Var).unpack()
-
-  def augment_jaxpr(jaxpr: core.Jaxpr, ures_indices, idx):
-    ures_vars, tangent_vars, sres_vars = \
-        split_list(jaxpr.invars, [len(ures_indices), num_tangents])
-    aug_ures_vars = util.subvals(all_ures_vars, zip(ures_indices, ures_vars))
-    aug_sres_vars = util.subvals(all_sres_vars, [(idx, all_sres_vars[idx].update(sres_vars))])
-    invars = [*aug_ures_vars, *tangent_vars, *itertools.chain.from_iterable(aug_sres_vars)]
-    return jaxpr.replace(invars=invars)
-
-  return map(augment_jaxpr, jaxprs, res_aval_indices_per_jaxpr, range(len(jaxprs)))
+  merged_ures_avals = tuple(merged_ures_avals)
+  return [_augment_cond_input_jaxpr(jaxpr, merged_ures_avals, tuple(ures_indices),
+                                    sres_avals, num_tangents, idx)
+          for idx, (jaxpr, ures_indices) in enumerate(
+              zip(jaxprs, res_aval_indices_per_jaxpr))]
 
 def _ordered_unique(xs):
   d = collections.OrderedDict((x, None) for x in xs)
