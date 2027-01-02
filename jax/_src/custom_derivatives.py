@@ -2179,8 +2179,8 @@ def _remat_opt_jvp(
   fwd_jaxpr_jvp_, out_nz = ad.jvp_jaxpr(fwd_jaxpr, in_nz, True)
   num_out = len(out_nz) - num_res
   fwd_jaxpr_jvp_ = ad.rearrange_binders(
-      fwd_jaxpr_jvp_, [num_consts, len(primals)],
-      [len(consts_dot), len(tangents)], [num_res, num_out], [num_res, num_out])
+      fwd_jaxpr_jvp_, (num_consts, len(primals)),
+      (len(consts_dot), len(tangents)), (num_res, num_out), (num_res, num_out))
   fwd_jaxpr_jvp = pe.convert_constvars_jaxpr(fwd_jaxpr_jvp_)
   jvp_eqn_ctx = core.current_jaxpr_eqn_context()
 

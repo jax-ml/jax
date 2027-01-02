@@ -1112,6 +1112,7 @@ def _jvp_jaxpr(jaxpr: core.Jaxpr,
   out_nonzeros = [type(t) is not Zero for t in tangent_avals_out]
   return jaxpr, out_nonzeros
 
+@weakref_lru_cache
 def rearrange_binders(jaxpr: core.Jaxpr, primals_in, tangents_in, primals_out, tangents_out):
   new_invars = _perm(primals_in, tangents_in, jaxpr.invars)
   new_outvars = _perm(primals_out, tangents_out, jaxpr.outvars)
