@@ -196,6 +196,16 @@ def _make_transfer_server_factory(
   return _jax.make_transfer_server_interface_factory(**transfer_server_kwargs)
 
 
+def _register_tpu_plugin_c_api(c_api: Any) -> None:
+  _profiler.register_plugin_profiler(c_api)
+  with _plugin_callback_lock:
+    if "tpu" in _backend_factories:
+      _backend_factories["tpu"].c_api = c_api
+    if _plugins_registered:
+      for callback in _plugin_callbacks:
+        callback(c_api=c_api)
+
+
 def make_tpu_client(
     library_path: str | None = None, options: _NameValueMapping | None = None
 ):
@@ -204,7 +214,7 @@ def make_tpu_client(
     c_api = xla_client.load_pjrt_plugin_dynamically(
         "tpu", library_path or "libtpu.so"
     )
-    _profiler.register_plugin_profiler(c_api)
+    _register_tpu_plugin_c_api(c_api)
     assert _jax.pjrt_plugin_loaded('tpu')
   if not _jax.pjrt_plugin_initialized('tpu'):
     _jax.initialize_pjrt_plugin('tpu')
@@ -800,12 +810,11 @@ def register_plugin_callbacks(callback):
     callback: the callback to be called with c_api.
   """
   with _plugin_callback_lock:
+    _plugin_callbacks.append(callback)
     if _plugins_registered:
       for factory in _backend_factories.values():
         if factory.c_api is not None:
           callback(c_api=factory.c_api)
-    else:
-      _plugin_callbacks.append(callback)
 
 
 def backends() -> dict[str, xla_client.Client]:
@@ -1211,7 +1220,7 @@ def make_pjrt_tpu_topology(topology_name='', **kwargs):
           "JAX TPU support not installed; cannot generate TPU topology. See"
           " https://github.com/jax-ml/jax#installation")
     c_api = xla_client.load_pjrt_plugin_dynamically("tpu", library_path)
-    _profiler.register_plugin_profiler(c_api)
+    _register_tpu_plugin_c_api(c_api)
   assert xla_client.pjrt_plugin_loaded("tpu")
   if not xla_client.pjrt_plugin_initialized("tpu"):
     xla_client.initialize_pjrt_plugin("tpu")
