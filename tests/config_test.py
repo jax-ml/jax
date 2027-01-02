@@ -174,6 +174,17 @@ class ConfigTest(jtu.JaxTestCase):
       cloud_tpu_init()
       self.assertEqual(config.jax_platforms.value, 'platform_A')
 
+  def test_config_repr(self):
+    # Regression test for https://github.com/jax-ml/jax/issues/26608
+    self.assertIn("  jax_test_bool_config=True,\n", repr(jax.config))
+    self.assertIn("  jax_test_enum_config='default',\n", repr(jax.config))
+
+    with jtu.global_config_context(jax_test_enum_config='xxx'):
+      self.assertIn("  jax_test_enum_config='xxx',\n", repr(jax.config))
+
+    with jax_test_bool_config(False):
+      self.assertIn("  jax_test_bool_config=False,\n", repr(jax.config))
+
   def test_trace_context_names(self):
     self.assertLen(config.trace_context_names(), len(config.trace_context()))
 
