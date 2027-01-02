@@ -323,6 +323,16 @@ def MosaicGPU_OOBFillMode : I32EnumAttr<"OOBFillMode",
   let cppNamespace = "::mosaic_gpu";
 }
 
+def MosaicGPU_L2CacheHint : I32EnumAttr<"L2CacheHint",
+    "L2 cache eviction policy hint for TMA.",
+    [
+      I32EnumAttrCase<"EvictNormal", 0, "evict_normal">,
+      I32EnumAttrCase<"EvictFirst", 1, "evict_first">,
+      I32EnumAttrCase<"EvictLast", 2, "evict_last">
+    ]>{
+  let cppNamespace = "::mosaic_gpu";
+}
+
 def MosaicGPU_B6x16P32 : MosaicGPU_Type<"B6x16P32", "b6x16_p32", [MemRefElementTypeInterface]> {
   let summary = "Packs 16x6-bit values along with 32-bit padding in a 128-bit element.";
   let parameters = (ins "::mlir::Type":$element_type);
@@ -351,9 +361,9 @@ def MosaicGPU_AsyncLoadOp : Op<MosaicGPU_Dialect, "async_load",
     implementation, and must be omitted on pre-Hopper GPUs, which use the
     `cp.async` implementation. In that case, completion is tracked via cp.async
     commit groups and has to be awaited with `nvvm.cp_async_wait_group` rather
-    than the barrier. When the `barrier` is omitted, `collective` and
-    `leader_tracked` must not be set, and `oob_fill_mode` must be
-    `promise_in_bounds`.
+    than the barrier. When the `barrier` is omitted, `collective`,
+    `leader_tracked`, and `l2_cache_hint` must not be set, and `oob_fill_mode`
+    must be `promise_in_bounds`.
 
     The `indices` and `slice_lengths` inputs define what slice of the GMEM
     `source` corresponds to the SMEM `destination`. Both `indices` and
@@ -390,6 +400,10 @@ def MosaicGPU_AsyncLoadOp : Op<MosaicGPU_Dialect, "async_load",
     accesses. `zeros` and `undefined` are only supported with TMA (Hopper and
     newer); the `cp.async` implementation only supports `promise_in_bounds`.
 
+    The `l2_cache_hint` attribute optionally specifies an L2 cache eviction
+    policy hint (`evict_normal`, `evict_first`, or `evict_last`). Only
+    supported with TMA (Hopper and newer).
+
     The `predicate` allows scheduling the transfer conditionally.
 
     The `gmem_peer_id` parameter specifies a particular device id to load from
@@ -408,7 +422,8 @@ def MosaicGPU_AsyncLoadOp : Op<MosaicGPU_Dialect, "async_load",
     // Attributes
     DenseI64ArrayAttr:$slice_lengths,
     TypedArrayAttrBase<MosaicGPU_Dimension, "dimensions">:$collective,
-    DefaultValuedAttr<MosaicGPU_OOBFillMode, "OOBFillMode::kZeros">:$oob_fill_mode
+    DefaultValuedAttr<MosaicGPU_OOBFillMode, "OOBFillMode::kZeros">:$oob_fill_mode,
+    OptionalAttr<MosaicGPU_L2CacheHint>:$l2_cache_hint
   );
 
   let hasVerifier = 1;
